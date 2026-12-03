@@ -108,7 +108,7 @@ mod needs_view_path_tests {
 impl KernelRuntimeState {
     /// `caller_run_id` is the provider run that made the call: the local run,
     /// or a leased agent's worker run.
-    pub(super) async fn invoke_bound_app_tool(
+    pub(in crate::runtime::state) async fn invoke_bound_app_tool(
         &self,
         agent: &crate::agent::AgentInstance,
         caller_run_id: &str,
@@ -151,6 +151,9 @@ impl KernelRuntimeState {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
+        let Some(_cutover_call_guard) = self.enter_app_view_cutover_call() else {
+            return Err(coded(app_call_errors::cutover_committing_stop()));
+        };
         let lease_result = tokio::select! {
             biased;
             _ = authority_lost() => return Err(unavailable()),
@@ -185,6 +188,14 @@ impl KernelRuntimeState {
                 &tool.name,
             )));
         }
+        let local_tool_name = lease
+            .catalog()
+            .app_catalog()
+            .tools()
+            .find(|entry| entry.name == tool.tool_name)
+            .map(|entry| entry.local_name.clone())
+            .unwrap_or_else(|| tool.tool_name.clone());
+        let watermark_input = input.clone();
         let slot = lease
             .reserve_call(Duration::from_secs(30))
             .map_err(|error| coded(app_call_errors::busy_error(&error)))?;
@@ -249,6 +260,7 @@ impl KernelRuntimeState {
             }
         };
         let owned = self.owned.clone();
+        let cutover_rt = self.clone();
         let reply_epoch = binding_epoch.clone();
         let payload = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -272,6 +284,18 @@ impl KernelRuntimeState {
                 .durable_state_store
                 .accept_app_tool_reply(reply)
                 .map_err(tool_call_error);
+            if let Ok(ref value) = result {
+                let commit_seq = cutover_rt.next_app_cutover_backend_commit_seq();
+                cutover_rt.record_app_cutover_backend_commit_watermark(
+                    current.session_id(),
+                    &tool.name,
+                    current.id(),
+                    &local_tool_name,
+                    &watermark_input,
+                    value,
+                    commit_seq,
+                );
+            }
             drop(agents);
             result
         })

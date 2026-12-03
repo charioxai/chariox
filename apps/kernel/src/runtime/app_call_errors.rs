@@ -49,6 +49,14 @@ pub(crate) fn updating() -> (String, String) {
     owned(UPDATING)
 }
 
+/// Cutover shutdown is committing; new direct App backend calls are fenced.
+pub(crate) fn cutover_committing_stop() -> (String, String) {
+    (
+        "APP_CUTOVER_COMMITTING_STOP".into(),
+        "Cutover shutdown is committing; new App backend calls are fenced".into(),
+    )
+}
+
 /// An agent called, as a plain tool, an action the person must approve. The App never ran.
 pub(crate) fn needs_approval_path(tool: &str, installation: &str) -> (String, String) {
     (

@@ -4568,10 +4568,20 @@ mod tests {
                         .or_else(|| params.get("documentId").or_else(|| params.get("id")))
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    let content = params
+                        .get("input")
+                        .and_then(|v| v.get("content"))
+                        .or_else(|| params.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     let result = if doc_id == "doc-B" {
                         json!({ "id": "save-8", "documentId": "copy-A-irrelevant", "savedRevision": "8" })
                     } else if doc_id == "doc-abandoned" {
                         json!({ "id": "save-9", "documentId": "doc-abandoned", "savedRevision": "9" })
+                    } else if content == "direct-mcp-v2" {
+                        hold_entered_w.notify_one();
+                        hold_release_w.notified().await;
+                        json!({ "id": "save-c2", "documentId": "doc-C", "savedRevision": "2" })
                     } else {
                         hold_entered_w.notify_one();
                         hold_release_w.notified().await;
@@ -4762,6 +4772,7 @@ mod tests {
         hold_doc_a_entered.notified().await;
 
         let rt_for_release = router.runtime_state_for_tests().clone();
+        let hold_doc_a_release_first = hold_doc_a_release.clone();
         let release_task = tokio::spawn(async move {
             for _ in 0..100 {
                 if rt_for_release.enter_app_view_cutover_call().is_none() {
@@ -4773,7 +4784,7 @@ mod tests {
                 rt_for_release.enter_app_view_cutover_call().is_none(),
                 "CommitStop MUST fence new CallUserAppView calls while draining in-flight doc-A save"
             );
-            hold_doc_a_release.notify_one();
+            hold_doc_a_release_first.notify_one();
         });
 
         let (cmd, req) = dispatch_host(
@@ -4817,6 +4828,189 @@ mod tests {
             }
             other => panic!("unexpected in-flight doc-A CallUserAppView response: {other:?}"),
         }
+
+        // 10b. Review 6164152494 Finding 1: Direct runtime MCP App tool save (`invoke_bound_app_tool`)
+        //      racing a held CommitStop MUST acquire the shared cutover write fence, drain before
+        //      CommitStop finalizes, record its commit watermark (superseding the browser receipt
+        //      for rev "4" with rev "5"), reject shutdown with `saved_resolution_superseded`, AND
+        //      fence any new direct MCP tool call with `APP_CUTOVER_COMMITTING_STOP`!
+        let direct_agent = {
+            let rt = router.runtime_state_for_tests();
+            let spawned = rt
+                .owned
+                .spawn_agent(
+                    crate::agent::CreateAgentRequest::new(room_a.id(), "dev-stub")
+                        .with_owner_user_id("owner-1"),
+                )
+                .unwrap();
+            rt.owned
+                .agent_store
+                .grant_extension(
+                    spawned.id(),
+                    crate::extension::ExtensionGrant::app("inst-multi-doc"),
+                )
+                .unwrap()
+        };
+        let direct_tool = {
+            let rt = router.runtime_state_for_tests();
+            let permit = rt.app_control().try_admit().unwrap();
+            rt.app_control()
+                .app_extension_tools_for_agent_admitted(
+                    &direct_agent,
+                    &std::collections::BTreeSet::new(),
+                    &permit,
+                )
+                .unwrap()
+                .into_iter()
+                .find(|t| t.name == "inst-multi-doc")
+                .expect("bound inst-multi-doc must expose save_document tool")
+        };
+        // Bind Room A's browser receipt & Saved resolution to a fresh document "doc-C" at rev "1",
+        // then Verify so CommitStop holds a valid handoffToken before the direct MCP save races it.
+        let md_r_c1 = json!({
+            "saveReceiptId": "ctrl-save:roomA:docC:1",
+            "savedRevision": "1",
+            "sha256": sha_doc_a3,
+            "semanticDigests": [sha_doc_a3],
+            "installation": "inst-multi-doc",
+            "origin": md_origin,
+            "documentKey": "document:doc-C",
+            "recordedAtMs": 1_700_000_040_000u64,
+        });
+        worker_a.save_receipts.lock().unwrap().clear();
+        worker_a.save_receipts.lock().unwrap().push(md_r_c1.clone());
+        worker_a.saved_resolutions.lock().unwrap().clear();
+        worker_a.saved_resolutions.lock().unwrap().push(json!({
+            "itemId": "tab:md-c",
+            "installation": "inst-multi-doc",
+            "origin": md_origin,
+            "documentKey": "document:doc-C",
+            "sha256": sha_doc_a3,
+            "semanticDigests": [sha_doc_a3],
+            "saveReceiptId": "ctrl-save:roomA:docC:1",
+            "savedRevision": "1",
+            "recordedAtMs": 1_700_000_040_000u64,
+        }));
+        let md_bseq_c1 = router
+            .runtime_state_for_tests()
+            .next_app_cutover_backend_commit_seq();
+        router
+            .runtime_state_for_tests()
+            .record_app_cutover_save_receipt_with_commit_seq(
+                room_a.id(),
+                md_r_c1,
+                Some(md_bseq_c1),
+            );
+        let (cmd, req) = dispatch_host(
+            "scope-verify-direct-mcp-race",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Verify,
+                operation_id: Some("op-multi-doc".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        let direct_race_handoff = match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready,
+                blockers,
+                state,
+            } => {
+                assert!(
+                    ready,
+                    "Verify must succeed for doc-C rev 1 before direct MCP race: blockers={blockers:?} state={state:?}"
+                );
+                state["handoffToken"].as_str().unwrap().to_string()
+            }
+            other => panic!("unexpected verify before direct MCP race: {other:?}"),
+        };
+        let rt_for_direct = router.runtime_state_for_tests().clone();
+        let agent_for_direct = direct_agent.clone();
+        let tool_for_direct = direct_tool.clone();
+        let direct_save_task = tokio::spawn(async move {
+            rt_for_direct
+                .invoke_bound_app_tool(
+                    &agent_for_direct,
+                    "run-direct-race-1",
+                    &tool_for_direct,
+                    json!({ "documentId": "doc-C", "content": "direct-mcp-v2" }),
+                    None,
+                )
+                .await
+        });
+        hold_doc_a_entered.notified().await;
+
+        let rt_for_direct_fence = router.runtime_state_for_tests().clone();
+        let agent_for_fence = direct_agent.clone();
+        let tool_for_fence = direct_tool.clone();
+        let direct_release_task = tokio::spawn(async move {
+            for _ in 0..100 {
+                if rt_for_direct_fence.enter_app_view_cutover_call().is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                rt_for_direct_fence.enter_app_view_cutover_call().is_none(),
+                "CommitStop MUST fence new direct MCP App tool calls while draining in-flight save"
+            );
+            let fenced_err = rt_for_direct_fence
+                .invoke_bound_app_tool(
+                    &agent_for_fence,
+                    "run-direct-fenced-2",
+                    &tool_for_fence,
+                    json!({ "documentId": "doc-C", "content": "direct-mcp-blocked" }),
+                    None,
+                )
+                .await
+                .expect_err("new direct MCP App tool call MUST be rejected while CommitStop holds write fence");
+            assert!(
+                fenced_err.to_string().contains("APP_CUTOVER_COMMITTING_STOP"),
+                "expected APP_CUTOVER_COMMITTING_STOP error for fenced direct MCP tool call, got: {fenced_err}"
+            );
+            hold_doc_a_release.notify_one();
+        });
+
+        let (cmd, req) = dispatch_host(
+            "scope-commit-stop-direct-mcp-race",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::CommitStop,
+                operation_id: Some("op-multi-doc".into()),
+                handoff_token: Some(direct_race_handoff.clone()),
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready,
+                blockers,
+                state,
+            } => {
+                assert!(
+                    !ready,
+                    "CommitStop MUST drain in-flight direct MCP save rev 2 and reject rev 1 Saved resolution: state={state:?}"
+                );
+                assert_eq!(state["committed"], json!(false));
+                let sup = blockers
+                    .iter()
+                    .find(|b| b["kind"] == json!("saved_resolution_superseded"))
+                    .expect("expected saved_resolution_superseded blocker for direct MCP save");
+                assert_eq!(sup["currentSavedRevision"], json!("2"));
+            }
+            other => panic!("unexpected direct-MCP-race commit_stop response: {other:?}"),
+        }
+        direct_release_task.await.unwrap();
+        let direct_res = direct_save_task.await.unwrap().unwrap();
+        assert!(direct_res.ok);
+        assert_eq!(direct_res.payload["savedRevision"], json!("2"));
+        assert!(
+            router
+                .runtime_state_for_tests()
+                .enter_app_view_cutover_call()
+                .is_some(),
+            "rejected CommitStop after direct MCP save race MUST release the write fence"
+        );
+        let md_handoff = direct_race_handoff;
 
         // 11. Multi-batch (> 8 Rooms) resumable Begin, abandoned CommitStop lease expiry,
         //     and shortened-TTL Verify + handoff + CommitStop completing strictly past initial TTL!

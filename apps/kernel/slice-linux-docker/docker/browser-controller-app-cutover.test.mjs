@@ -915,9 +915,19 @@ test("readProfileDraftsFromDisk inventories real Chromium LocalStorage (.log & S
   await mkdir(idbTodoDir, { recursive: true });
   await writeFile(join(idbTodoDir, "000003.log"), REAL_CHROME_158_IDB_LOG);
 
+  const encodeUtf16Be = (s) => {
+    const out = Buffer.alloc(s.length * 2);
+    for (let i = 0; i < s.length; i += 1) out.writeUInt16BE(s.charCodeAt(i), i * 2);
+    return out;
+  };
+  const builtInFormMeta = [
+    { key: Buffer.from([0x00, 0x01, 0x00, 0x00, 0x01]), value: encodeUtf16Be("chariox-form-drafts") },
+    { key: Buffer.from([0x00, 0x01, 0x00, 0x00, 0x32, 0x01, 0x00]), value: encodeUtf16Be("drafts") },
+  ];
   const idbEmptyDir = join(profileDir, "Default", "IndexedDB", "https_app.clean.invalid_0.indexeddb.leveldb");
   await mkdir(idbEmptyDir, { recursive: true });
   await writeFile(join(idbEmptyDir, "000003.log"), buildLevelDbLog([
+    ...builtInFormMeta,
     { key: draftKey, value: emptyTombstoneVal },
   ], 1));
 
@@ -941,6 +951,7 @@ test("readProfileDraftsFromDisk inventories real Chromium LocalStorage (.log & S
   const corruptIdbDir = join(corruptIdbProfile, "Default", "IndexedDB", "https_app.todo.invalid_0.indexeddb.leveldb");
   await mkdir(corruptIdbDir, { recursive: true });
   await writeFile(join(corruptIdbDir, "000001.log"), buildLevelDbLog([
+    ...builtInFormMeta,
     { key: draftKey, value: Buffer.from([0x01, 0xff, 20, 0xff, 15, 0x6f, 0x22, 0x7f]) }, // truncated string inside object
   ], 1));
   await assert.rejects(readProfileDraftsFromDisk(corruptIdbProfile), /corrupt predecessor IndexedDB value/i);
@@ -2591,6 +2602,11 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
                 const db = req.result;
                 const tx = db.transaction("drafts", "readwrite");
                 tx.objectStore("drafts").put("", "editorBody");
+                // Review 6164152494 Finding 2: custom DB using the EXACT same key prefix as the
+                // built-in form store (chariox.form-draft.v1:) with both {} and "" MUST NOT
+                // be dropped as a form tombstone or rejected as a corrupt built-in form draft!
+                tx.objectStore("drafts").put({}, "chariox.form-draft.v1:/custom-empty-obj");
+                tx.objectStore("drafts").put("", "chariox.form-draft.v1:/custom-empty-str");
                 tx.oncomplete = () => { db.close(); resolve(); };
                 tx.onerror = () => { db.close(); reject(tx.error); };
               };
@@ -3204,6 +3220,12 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   const coldClearedIdbRec = coldClearedIdbPayload.indexedDB.find((rec) => rec.key === 'str:"editorBody"');
   assert.ok(coldClearedIdbRec, `cold IndexedDB payload missing editorBody record: ${JSON.stringify(coldClearedIdbPayload)}`);
   assert.strictEqual(coldClearedIdbRec.value, "", "cold App-owned IndexedDB recovery MUST preserve explicit '' value");
+  // Review 6164152494 Finding 2: custom store records sharing the built-in `chariox.form-draft.v1:`
+  // key prefix MUST be classified as App-owned (preserving both `{}` and `""`), NEVER as built-in tombstones!
+  const coldCustomPrefixObj = coldClearedIdbPayload.indexedDB.find((rec) => rec.key === 'str:"chariox.form-draft.v1:/custom-empty-obj"');
+  const coldCustomPrefixStr = coldClearedIdbPayload.indexedDB.find((rec) => rec.key === 'str:"chariox.form-draft.v1:/custom-empty-str"');
+  assert.deepEqual(coldCustomPrefixObj?.value, {}, "custom store '{}' under chariox.form-draft.v1:* MUST NOT be skipped as a built-in form tombstone");
+  assert.strictEqual(coldCustomPrefixStr?.value, "", "custom store '' under chariox.form-draft.v1:* MUST be preserved without failing profile scan");
 
   // Review 6163999406 Finding 2: closed-profile standalone ArrayBuffer & DataView records in App-owned
   // IndexedDB store MUST be inventoried with full backing bytes and offsets preserved!
@@ -3356,6 +3378,73 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
       `formatless generic { workbook, version } draft MUST NOT match receipt ${rec.saveReceiptId}`,
     );
   }
+  // Review 6164152494 Finding 3: Lossless 64-bit integer save proof — two distinct 64-bit IDs
+  // that both round to 9007199254740992 in JS Number (9007199254740993 vs 9007199254740992)
+  // MUST NOT share a canonical digest or mark the newer draft Saved!
+  const { browser: bInt64, pageState: psInt64 } = fakeCutoverBrowser();
+  const tabsInt64 = new AppTabs(bInt64, { cutover: { recoveryDir: join(dir, "rec-int64") } });
+  const int64Open = await tabsInt64.open({ origin_label: "int64-app", installation_id: "inst-int64", assets: [asset("index.html", "<p>i</p>")] });
+  const int64Session = [...tabsInt64.apps.keys()][0];
+  psInt64.set(int64Session, {
+    fenced: false,
+    draft: {
+      ok: true,
+      hookInstalled: true,
+      dirty: true,
+      entityId: "chariox.draft.int64",
+      storageKey: "chariox.draft.int64",
+      payload: {
+        localStorage: {
+          "chariox.draft.int64": '{"recordId":9007199254740993,"note":"v2"}',
+        },
+        formDrafts: {},
+      },
+    },
+  });
+  const roundedSaveReceipt = tabsInt64.cutover.recordCommittedSave({
+    targetId: int64Open.target_id,
+    origin: "https://app.int64-app.invalid",
+    installation: "inst-int64",
+    callId: "c-int64-old",
+    method: "save_document",
+    params: { id: "doc-int64" },
+    committedBytes: Buffer.from('{"note":"v2","recordId":9007199254740992}', "utf8"),
+    savedRevision: "1",
+  });
+  const int64Begin = await tabsInt64.beginCutover({ operationId: "op-int64-lossless" });
+  assert.equal(int64Begin.status, "holding", "64-bit ID 9007199254740993 MUST NOT auto-clear against 9007199254740992");
+  const int64Blocker = int64Begin.blockers.find((b) => b.kind === "dirty_tab");
+  assert.ok(int64Blocker);
+  await assert.rejects(
+    tabsInt64.resolveCutoverItem({
+      itemId: int64Blocker.itemId,
+      kind: "saved",
+      sha256: int64Blocker.sha256,
+      savedRevision: roundedSaveReceipt.savedRevision,
+      saveReceiptId: roundedSaveReceipt.saveReceiptId,
+    }),
+    /app_cutover_save_unverified|does not match/i,
+    "save receipt for 9007199254740992 MUST NOT mark 9007199254740993 Saved",
+  );
+  // Conversely, a save receipt with the exact same 64-bit integer 9007199254740993 (different key order/spacing) DOES match!
+  const exactInt64Receipt = tabsInt64.cutover.recordCommittedSave({
+    targetId: int64Open.target_id,
+    origin: "https://app.int64-app.invalid",
+    installation: "inst-int64",
+    callId: "c-int64-exact",
+    method: "save_document",
+    params: { id: "doc-int64" },
+    committedBytes: Buffer.from('{ "note": "v2", "recordId": 9007199254740993 }', "utf8"),
+    savedRevision: "2",
+  });
+  const resolvedInt64 = await tabsInt64.resolveCutoverItem({
+    itemId: int64Blocker.itemId,
+    kind: "saved",
+    sha256: int64Blocker.sha256,
+    savedRevision: exactInt64Receipt.savedRevision,
+    saveReceiptId: exactInt64Receipt.saveReceiptId,
+  });
+  assert.equal(resolvedInt64.kind, "saved");
 
   // Review 6160609906 Finding 2: Browser save receipt takes operation-level `params.id`
   // BEFORE nested JSON content (`{"documentId":"copy-B"}`), matching Rust watermark precedence!

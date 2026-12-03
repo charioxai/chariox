@@ -344,36 +344,181 @@ function isUniverDraftStorageKey(key) {
     || (typeof key === "string" && key.startsWith("chariox.univer.draft."));
 }
 
-function extractSemanticDigestsFromJsonValue(
-  parsed,
+function canonicalizeJsonNumberToken(raw) {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(raw);
+  if (!m) throw new Error(`invalid JSON number token: ${raw}`);
+  const [, sign, intPart, fracPart = "", expPart = "0"] = m;
+  let combined = intPart + fracPart;
+  combined = combined.replace(/^0+/, "");
+  if (!combined) return "0";
+  const withoutTrailingZeros = combined.replace(/0+$/, "");
+  const trailingZeros = BigInt(combined.length - withoutTrailingZeros.length);
+  const exp = BigInt(expPart) - BigInt(fracPart.length) + trailingZeros;
+  return `${sign}${withoutTrailingZeros}e${exp.toString()}`;
+}
+
+/**
+ * Lossless RFC 8259 JSON parser that preserves arbitrary-precision numeric tokens
+ * without IEEE-754 Number rounding (so distinct 64-bit IDs like 9007199254740993
+ * and 9007199254740992 never collide under canonical hashing).
+ */
+function parseLosslessJson(text) {
+  if (typeof text !== "string") return null;
+  const len = text.length;
+  let pos = 0;
+  const skipWs = () => {
+    while (pos < len) {
+      const c = text.charCodeAt(pos);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) pos += 1;
+      else break;
+    }
+  };
+  const parseString = () => {
+    const start = pos;
+    pos += 1; // '"'
+    while (pos < len) {
+      const c = text.charCodeAt(pos);
+      if (c === 0x5c) { // '\\'
+        pos += 2;
+        continue;
+      }
+      if (c === 0x22) { // '"'
+        pos += 1;
+        return JSON.parse(text.slice(start, pos));
+      }
+      if (c < 0x20) throw new Error("invalid control char in JSON string");
+      pos += 1;
+    }
+    throw new Error("unterminated JSON string");
+  };
+  const parseValue = (depth) => {
+    if (depth > 128) throw new Error("JSON nesting limit exceeded");
+    skipWs();
+    if (pos >= len) throw new Error("unexpected EOF");
+    const c = text[pos];
+    if (c === "{") {
+      pos += 1;
+      skipWs();
+      const entries = new Map();
+      if (pos < len && text[pos] === "}") {
+        pos += 1;
+        return { kind: "object", entries };
+      }
+      while (true) {
+        skipWs();
+        if (pos >= len || text[pos] !== '"') throw new Error("expected object key");
+        const key = parseString();
+        skipWs();
+        if (pos >= len || text[pos] !== ":") throw new Error("expected colon");
+        pos += 1;
+        const val = parseValue(depth + 1);
+        entries.set(key, val);
+        skipWs();
+        if (pos < len && text[pos] === ",") {
+          pos += 1;
+          continue;
+        }
+        if (pos < len && text[pos] === "}") {
+          pos += 1;
+          return { kind: "object", entries };
+        }
+        throw new Error("expected ',' or '}'");
+      }
+    }
+    if (c === "[") {
+      pos += 1;
+      skipWs();
+      const items = [];
+      if (pos < len && text[pos] === "]") {
+        pos += 1;
+        return { kind: "array", items };
+      }
+      while (true) {
+        items.push(parseValue(depth + 1));
+        skipWs();
+        if (pos < len && text[pos] === ",") {
+          pos += 1;
+          continue;
+        }
+        if (pos < len && text[pos] === "]") {
+          pos += 1;
+          return { kind: "array", items };
+        }
+        throw new Error("expected ',' or ']'");
+      }
+    }
+    if (c === '"') return { kind: "string", value: parseString() };
+    if (c === "t" && text.startsWith("true", pos)) { pos += 4; return { kind: "boolean", value: true }; }
+    if (c === "f" && text.startsWith("false", pos)) { pos += 5; return { kind: "boolean", value: false }; }
+    if (c === "n" && text.startsWith("null", pos)) { pos += 4; return { kind: "null" }; }
+    const numMatch = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(pos));
+    if (numMatch) {
+      pos += numMatch[0].length;
+      return { kind: "number", canonical: canonicalizeJsonNumberToken(numMatch[0]) };
+    }
+    throw new Error("unexpected JSON token");
+  };
+  try {
+    const node = parseValue(0);
+    skipWs();
+    if (pos !== len) return null;
+    return node;
+  } catch {
+    return null;
+  }
+}
+
+function canonicalizeLosslessJsonNode(node) {
+  switch (node.kind) {
+    case "null": return "null";
+    case "boolean": return node.value ? "true" : "false";
+    case "string": return JSON.stringify(node.value);
+    case "number": return node.canonical;
+    case "array": return `[${node.items.map(canonicalizeLosslessJsonNode).join(",")}]`;
+    case "object": {
+      const sorted = [...node.entries.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      return `{${sorted.map(([k, v]) => `${JSON.stringify(k)}:${canonicalizeLosslessJsonNode(v)}`).join(",")}}`;
+    }
+    default: throw new Error(`unknown lossless JSON node kind: ${node.kind}`);
+  }
+}
+
+function sha256LosslessJsonNode(node) {
+  return sha256Hex(Buffer.from(canonicalizeLosslessJsonNode(node), "utf8"));
+}
+
+function extractSemanticDigestsFromJsonText(
+  rawText,
   out,
   { allowUniverDraftProjection = false, allowUniverSaveProjection = false } = {},
 ) {
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-  out.add(sha256CanonicalJson(parsed));
-  // Require whole-record equivalence for generic drafts and saves; only project `workbook`
-  // under a tagged digest when BOTH sides match the shipped Univer format:
+  const node = parseLosslessJson(rawText);
+  if (!node || node.kind !== "object") return;
+  out.add(sha256LosslessJsonNode(node));
+  // Require whole-record equivalence (without IEEE-754 number rounding) for generic drafts and
+  // saves; only project `workbook` under a tagged digest when BOTH sides match shipped Univer:
   // - draft side: Univer's `chariox.univer.draft*` key with `{ base/baseVersion/baseRevision, workbook }`
   // - save side: `save_workbook` committing `{ format: "chariox-univer-workbook", version: 1, workbook }`
+  const wbNode = node.entries.get("workbook");
   if (
     allowUniverDraftProjection
-    && parsed.workbook
-    && typeof parsed.workbook === "object"
-    && !Array.isArray(parsed.workbook)
-    && Object.keys(parsed).every((k) => UNIVER_DRAFT_META_KEYS.has(k))
+    && wbNode?.kind === "object"
+    && [...node.entries.keys()].every((k) => UNIVER_DRAFT_META_KEYS.has(k))
   ) {
-    out.add(`univer-workbook:${sha256CanonicalJson(parsed.workbook)}`);
+    out.add(`univer-workbook:${sha256LosslessJsonNode(wbNode)}`);
   }
+  const fmtNode = node.entries.get("format");
+  const verNode = node.entries.get("version");
   if (
     allowUniverSaveProjection
-    && parsed.format === "chariox-univer-workbook"
-    && parsed.version === 1
-    && parsed.workbook
-    && typeof parsed.workbook === "object"
-    && !Array.isArray(parsed.workbook)
-    && Object.keys(parsed).every((k) => UNIVER_SAVE_FILE_KEYS.has(k))
+    && fmtNode?.kind === "string"
+    && fmtNode.value === "chariox-univer-workbook"
+    && verNode?.kind === "number"
+    && verNode.canonical === "1e0"
+    && wbNode?.kind === "object"
+    && [...node.entries.keys()].every((k) => UNIVER_SAVE_FILE_KEYS.has(k))
   ) {
-    out.add(`univer-workbook:${sha256CanonicalJson(parsed.workbook)}`);
+    out.add(`univer-workbook:${sha256LosslessJsonNode(wbNode)}`);
   }
 }
 
@@ -381,9 +526,7 @@ function extractSemanticDigestsFromDraftPayload(payload) {
   const digests = new Set();
   if (typeof payload === "string") {
     digests.add(sha256Hex(Buffer.from(payload, "utf8")));
-    try {
-      extractSemanticDigestsFromJsonValue(JSON.parse(payload), digests);
-    } catch {}
+    extractSemanticDigestsFromJsonText(payload, digests);
     return [...digests];
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return [];
@@ -406,11 +549,9 @@ function extractSemanticDigestsFromDraftPayload(payload) {
     if (lsEntries.length === 1) {
       const [storageKey, raw] = lsEntries[0];
       digests.add(sha256Hex(Buffer.from(raw, "utf8")));
-      try {
-        extractSemanticDigestsFromJsonValue(JSON.parse(raw), digests, {
-          allowUniverDraftProjection: isUniverDraftStorageKey(storageKey),
-        });
-      } catch {}
+      extractSemanticDigestsFromJsonText(raw, digests, {
+        allowUniverDraftProjection: isUniverDraftStorageKey(storageKey),
+      });
     }
     return [...digests];
   }
@@ -420,23 +561,19 @@ function extractSemanticDigestsFromDraftPayload(payload) {
   if (entries.length === 1 && typeof entries[0][1] === "string") {
     const [storageKey, raw] = entries[0];
     digests.add(sha256Hex(Buffer.from(raw, "utf8")));
-    try {
-      extractSemanticDigestsFromJsonValue(JSON.parse(raw), digests, {
-        allowUniverDraftProjection: isUniverDraftStorageKey(storageKey),
-      });
-    } catch {}
+    extractSemanticDigestsFromJsonText(raw, digests, {
+      allowUniverDraftProjection: isUniverDraftStorageKey(storageKey),
+    });
   }
-  extractSemanticDigestsFromJsonValue(payload, digests);
+  extractSemanticDigestsFromJsonText(JSON.stringify(payload), digests);
   return [...digests];
 }
 
 function extractSemanticDigestsFromCommittedBytes(bytes, { method = null } = {}) {
   const digests = new Set([sha256Hex(bytes)]);
-  try {
-    extractSemanticDigestsFromJsonValue(JSON.parse(bytes.toString("utf8")), digests, {
-      allowUniverSaveProjection: method === "save_workbook",
-    });
-  } catch {}
+  extractSemanticDigestsFromJsonText(bytes.toString("utf8"), digests, {
+    allowUniverSaveProjection: method === "save_workbook",
+  });
   return [...digests];
 }
 
@@ -659,6 +796,71 @@ export function parseChromiumIdbRecordKey(buf) {
     return { dbId, osId, idxId, encodedKeyHex, stringKey: null, keyLabel: `num:${numStr}` };
   }
   return { dbId, osId, idxId, encodedKeyHex, stringKey: null, keyLabel: `hex:${encodedKeyHex}` };
+}
+
+function decodeUtf16BeCodeUnits(buf, offset, count) {
+  const out = new Uint16Array(count);
+  for (let i = 0; i < count; i += 1) {
+    out[i] = (buf[offset + i * 2] << 8) | buf[offset + i * 2 + 1];
+  }
+  return String.fromCharCode(...out);
+}
+
+/**
+ * Resolves Chromium IndexedDB database IDs and object-store IDs to their real names
+ * from LevelDB metadata records (`DatabaseNameKey` 0xc9, `DatabaseMetaDataKey::kDatabaseName` 1,
+ * `ObjectStoreMetaDataKey::kName` 0x32/0x00, `ObjectStoreNamesKey` 0xc8) so built-in
+ * `chariox-form-drafts`/`drafts` tombstone rules NEVER apply to App-owned databases.
+ */
+function extractChromiumIdbMetadata(live) {
+  const dbNamesById = new Map();
+  const storeNamesByKey = new Map();
+  for (const { key, value } of live.values()) {
+    if (!Buffer.isBuffer(key) || key.length < 5 || !Buffer.isBuffer(value)) continue;
+    const first = key[0];
+    const dbBytes = ((first >> 5) & 0x07) + 1;
+    const osBytes = ((first >> 2) & 0x07) + 1;
+    const idxBytes = (first & 0x03) + 1;
+    const prefixLen = 1 + dbBytes + osBytes + idxBytes;
+    if (prefixLen >= key.length || dbBytes > 8 || osBytes > 8 || idxBytes > 4) continue;
+    let dbId = 0n;
+    for (let i = 0; i < dbBytes; i += 1) dbId = (dbId << 8n) | BigInt(key[1 + i]);
+    let osId = 0n;
+    for (let i = 0; i < osBytes; i += 1) osId = (osId << 8n) | BigInt(key[1 + dbBytes + i]);
+    let idxId = 0n;
+    for (let i = 0; i < idxBytes; i += 1) idxId = (idxId << 8n) | BigInt(key[1 + dbBytes + osBytes + i]);
+    if (osId !== 0n || idxId !== 0n) continue;
+    const metaType = key[prefixLen];
+    if (dbId === 0n && metaType === 0xc9) {
+      // DatabaseNameKey: prefix(0,0,0) + 0xc9 + UTF16BE(origin) + UTF16BE(dbName) -> varint(dbId)
+      const originLen = readVarint(key, prefixLen + 1);
+      if (!originLen) continue;
+      const nameStart = originLen.next + originLen.value * 2;
+      if (nameStart >= key.length) continue;
+      const nameLen = readVarint(key, nameStart);
+      if (!nameLen || nameLen.next + nameLen.value * 2 !== key.length) continue;
+      const targetDbId = readVarint(value, 0);
+      if (!targetDbId) continue;
+      dbNamesById.set(BigInt(targetDbId.value), decodeUtf16BeCodeUnits(key, nameLen.next, nameLen.value));
+    } else if (dbId > 0n && metaType === 0x01 && prefixLen + 1 === key.length && value.length % 2 === 0) {
+      // DatabaseMetaDataKey::kDatabaseName -> raw UTF-16BE dbName
+      dbNamesById.set(dbId, decodeUtf16BeCodeUnits(value, 0, value.length / 2));
+    } else if (dbId > 0n && metaType === 0x32) {
+      // ObjectStoreMetaDataKey: prefix(dbId,0,0) + 0x32 + varint(osId) + metaByte(0=name) -> raw UTF-16BE storeName
+      const osIdInfo = readVarint(key, prefixLen + 1);
+      if (osIdInfo && osIdInfo.next + 1 === key.length && key[osIdInfo.next] === 0x00 && value.length % 2 === 0) {
+        storeNamesByKey.set(`${dbId}:${BigInt(osIdInfo.value)}`, decodeUtf16BeCodeUnits(value, 0, value.length / 2));
+      }
+    } else if (dbId > 0n && metaType === 0xc8) {
+      // ObjectStoreNamesKey: prefix(dbId,0,0) + 0xc8 + UTF16BE(storeName) -> varint(osId)
+      const nameLen = readVarint(key, prefixLen + 1);
+      if (!nameLen || nameLen.next + nameLen.value * 2 !== key.length) continue;
+      const osIdInfo = readVarint(value, 0);
+      if (!osIdInfo) continue;
+      storeNamesByKey.set(`${dbId}:${BigInt(osIdInfo.value)}`, decodeUtf16BeCodeUnits(key, nameLen.next, nameLen.value));
+    }
+  }
+  return { dbNamesById, storeNamesByKey };
 }
 
 export function parseChromiumIdbObjectStoreDataKey(buf) {
@@ -1424,6 +1626,7 @@ export async function readProfileDraftsFromDisk(profileDir) {
       const origin = `https://app.${label}.invalid`;
       const live = await readLevelDbLiveEntries(join(idbRoot, entry.name));
       if (!live || live.size === 0) continue;
+      const { dbNamesById, storeNamesByKey } = extractChromiumIdbMetadata(live);
       const decodedRecords = [];
       const customIdbRecords = [];
       const blobEntriesByRecord = new Map();
@@ -1437,7 +1640,10 @@ export async function readProfileDraftsFromDisk(profileDir) {
           blobEntriesByRecord.set(recordKey, decodeChromiumIdbBlobEntryValue(value));
           continue;
         }
-        if (parsedKey.stringKey && parsedKey.stringKey.startsWith("chariox.form-draft.v1:")) {
+        const isBuiltInFormStore =
+          dbNamesById.get(parsedKey.dbId) === "chariox-form-drafts"
+          && storeNamesByKey.get(`${parsedKey.dbId}:${parsedKey.osId}`) === "drafts";
+        if (isBuiltInFormStore && parsedKey.stringKey && parsedKey.stringKey.startsWith("chariox.form-draft.v1:")) {
           // Decode Blink/V8 structured-clone payload (fails closed on corrupt bytes).
           const decodedVal = decodeBlinkSerializedValue(value);
           if (!decodedVal || typeof decodedVal !== "object" || Array.isArray(decodedVal)) {
