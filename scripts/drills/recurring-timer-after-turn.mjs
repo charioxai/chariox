@@ -10,6 +10,9 @@
 // Fire times are read from the wake itself, sampled from the moment it is armed: each fire's lateness is its fired_at minus
 // the due time the wake had before that fire, the first one's too. Each fire is matched to its own inbox row (by sequence)
 // and through that row's prompt to the turn it started; the drill lets the last fire's delivery settle before judging.
+// A scheduled interval the timer skips (its fire still unread, or the fire late by a whole interval) creates no occurrence
+// and only counts in the wake's missed_fires: both per-fire cells fail on any interval missed from the end of the arming
+// turn to the end of the drill's settle, and on fires that share a prompt.
 // Run: node scripts/drills/recurring-timer-after-turn.mjs --kernel-binary <path> --state-root <dir under ~/.chariox/dev>
 //      --evidence-dir <dir> [--provider opencode|codex] [--codex-profile-path <CODEX_HOME>] [--model <model>] [--observe-ms 270000]
 import { execFileSync } from "node:child_process"
@@ -66,6 +69,7 @@ try {
     const now = Date.now()
     samples.push({ at: new Date(now).toISOString(), state: w.state, fire_count: w.fire_count, next_due_ms: w.next_due_ms, overdue_ms: w.state === "scheduled" && w.next_due_ms ? Math.max(0, now - w.next_due_ms) : 0, last_delivery: w.last_delivery, last_sequence: w.last_sequence, missed_fires: w.missed_fires })
     const before = seen ?? { fire_count: 0, next_due_ms: null }
+    if (seen && w.missed_fires > seen.missed_fires) k.note("missed", { missed_fires: w.missed_fires, before: seen.missed_fires, fire_count: w.fire_count, next_due_ms: w.next_due_ms })
     if (w.fire_count > before.fire_count) {
       // Fires the sampling stepped over have no due time of their own: they are recorded and fail the timing cell.
       for (let n = before.fire_count + 1; n < w.fire_count; n++) fires.push({ fire: n, due_ms: null, fired_ms: null, late_ms: null, sequence: null })
@@ -82,6 +86,7 @@ try {
   const arming = (await turns())[0]
   k.note("arming-turn", { prompt_id: arming?.prompt_id, started_at_ms: arming?.started_at_ms, completed_at_ms: arming?.completed_at_ms })
   const t0 = Date.now()
+  const steadyFrom = await wakeOf()
   while (Date.now() - t0 < observeMs) {
     await delay(2000)
     await sample()
@@ -93,13 +98,17 @@ try {
     for (const f of fires) {
       const row = rows.find(r => r.sequence === f.sequence) ?? rows.find(r => r.occurrence_id === `${seen.id}-fire-${f.fire}`)
       const turn = row?.prompt_id ? allTurns.find(t => t.prompt_id === row.prompt_id) : null
-      Object.assign(f, { sequence: row?.sequence ?? f.sequence, delivery: row?.state ?? null, prompt_id: row?.prompt_id ?? null, turn: turn ? { prompt_id: turn.prompt_id, started_at_ms: turn.started_at_ms, completed_at_ms: turn.completed_at_ms, lifecycle: turn.lifecycle } : null })
+      Object.assign(f, { sequence: row?.sequence ?? f.sequence, delivery: row?.state ?? null, missed_fires: row?.missed_fires ?? null, prompt_id: row?.prompt_id ?? null, turn: turn ? { prompt_id: turn.prompt_id, started_at_ms: turn.started_at_ms, completed_at_ms: turn.completed_at_ms, lifecycle: turn.lifecycle } : null })
     }
     return allTurns
   }
   // The last fire's delivery settles: every fire's prompt has run to its end (or the wait times out and the cells say so).
   await until(async () => { await settle(); return fires.every(f => f.turn?.lifecycle === "completed") }, "the last fire's delivery settles", 240000).catch(() => {})
   const allTurns = await settle()
+  const settled = await wakeOf()
+  // Intervals the timer skipped once the arming turn ended: no occurrence, only the wake's count.
+  const steadyMissed = (settled?.missed_fires ?? 0) - (steadyFrom?.missed_fires ?? 0)
+  k.note("steady-cadence", { missed_fires_from: steadyFrom?.missed_fires ?? null, missed_fires_to: settled?.missed_fires ?? null, steady_missed: steadyMissed })
   writeFileSync(join(evidence, "fires.json"), JSON.stringify(fires, null, 1) + "\n", { mode: 0o600 })
   writeFileSync(join(evidence, "turns.json"), JSON.stringify(allTurns.map(t => ({ prompt_id: t.prompt_id, started_at_ms: t.started_at_ms, completed_at_ms: t.completed_at_ms, lifecycle: t.lifecycle })), null, 1) + "\n", { mode: 0o600 })
   writeFileSync(join(evidence, "fire-rows.json"), JSON.stringify(fireRows(seen.id), null, 1) + "\n", { mode: 0o600 })
@@ -112,8 +121,10 @@ try {
   const queuedWoke = !!queuedFire && woke(queuedFire) && queuedFire.turn.started_at_ms >= ended && (!nextFire || queuedFire.turn.started_at_ms < nextFire.fired_ms)
   cell("c-the-fire-during-the-turn-wakes-the-agent-after-it", queuedWoke, { fire_during_turn: queuedFire ?? null, arming_turn_ended_ms: ended, next_fire_ms: nextFire?.fired_ms ?? null })
   cell("a-the-recurring-timer-keeps-firing-after-the-turn", fires.length >= 3 && last?.state === "scheduled", { fires: fires.length, state: last?.state })
-  cell("a-each-fire-is-on-time", fires.length > 0 && fires.every(f => f.late_ms !== null && f.late_ms <= TOLERANCE_MS), { late_ms: fires.map(f => f.late_ms) })
-  cell("a-each-fire-wakes-the-agent", fires.length >= 3 && fires.every(woke), { fires: fires.map(f => ({ fire: f.fire, sequence: f.sequence, delivery: f.delivery, prompt_id: f.prompt_id, turn: f.turn?.lifecycle ?? null })) })
+  cell("a-each-fire-is-on-time", fires.length > 0 && steadyMissed === 0 && fires.every(f => f.late_ms !== null && f.late_ms <= TOLERANCE_MS), { late_ms: fires.map(f => f.late_ms), steady_missed: steadyMissed })
+  // Each fire has a turn of its own: as many distinct completed prompts as fires, and no interval skipped.
+  const prompts = new Set(fires.filter(woke).map(f => f.turn.prompt_id))
+  cell("a-each-fire-wakes-the-agent", fires.length >= 3 && steadyMissed === 0 && fires.every(woke) && prompts.size === fires.length, { steady_missed: steadyMissed, distinct_prompts: prompts.size, fires: fires.map(f => ({ fire: f.fire, sequence: f.sequence, missed_fires: f.missed_fires, delivery: f.delivery, prompt_id: f.prompt_id, turn: f.turn?.lifecycle ?? null })) })
   const worst = Math.max(0, ...samples.map(s => s.overdue_ms))
   cell("e-never-scheduled-and-overdue", worst <= TOLERANCE_MS, { worst_overdue_ms: worst })
   // The person cancels it from the agent's pane; it fires no more.
