@@ -184,7 +184,7 @@ fn the_persons_prompt_routes_ui_calls_to_their_own_screen_only() {
         let (mut mine, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
         let (mut other, _) = world.surface("sub-other", "relay-client-9", "Office desktop");
 
-        let (ok, refused) = world.tool("chariox.ui_invoke", json!({"action": "app.open", "input": {"app": "vault"}})).await;
+        let (ok, refused) = world.tool("chariox.ui_state", json!({})).await;
         assert!(!ok);
         assert_eq!(refused["code"], "AMBIGUOUS_CLIENT", "no prompt yet, so no origin, and two screens are open");
         let (ok, refused) = world
@@ -366,6 +366,12 @@ impl World {
 
     /// The origin the agent's UI tools see once the stopped turn has drained.
     async fn origin_after_stop(&self) -> Option<String> {
+        self.drain_stopped_turn().await;
+        self.origin().await
+    }
+
+    /// Waits until the stopped turn has drained; the agent's run stays.
+    async fn drain_stopped_turn(&self) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while self.turn_state()["active_prompt_status"] == "Cancelling" {
             assert!(tokio::time::Instant::now() < deadline, "the stopped turn never drained: {}", self.turn_state());
@@ -382,7 +388,6 @@ impl World {
             .map(|run| (run.id().to_owned(), run.state()))
             .collect();
         assert_eq!(runs.len(), 1, "the agent's run: {runs:?}");
-        self.origin().await
     }
 
     async fn origin(&self) -> Option<String> {
@@ -440,5 +445,41 @@ fn a_queued_prompt_keeps_its_own_senders_origin() {
         assert_eq!(world.origin().await.as_deref(), Some("relay-client-7"), "the running turn keeps its own origin");
         world.person_request("relay-client-7", world.stop()).await;
         assert_eq!(world.origin_after_stop().await.as_deref(), Some("relay-client-9"), "the phone's turn is the phone's: {}", world.turn_state());
+    });
+}
+
+#[test]
+fn a_late_call_of_a_stopped_turn_is_withdrawn_and_the_next_turn_acts_for_its_sender() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mut mine, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        let (mut phone, _) = world.surface("sub-phone", "relay-client-9", "iPhone");
+        world.person_prompts("relay-client-7").await;
+        let from_phone = world.person_request("relay-client-9", world.submit(&world.phone_attachment, "open Files")).await;
+        assert!(queued(&from_phone));
+        world.person_request("relay-client-7", world.stop()).await;
+        world.drain_stopped_turn().await;
+
+        // The stopped desktop turn's late call: the phone's prompt waits, not adopted yet.
+        let (ok, payload) = world.tool("chariox.ui_invoke", json!({"action": "app.open", "input": {"app": "vault"}})).await;
+        assert!(!ok);
+        assert_eq!(payload["code"], "CANCELLED", "{payload}");
+        assert!(mine.events.try_recv().is_err() && phone.events.try_recv().is_err(), "the late call was never pushed");
+
+        // The kernel adopts the phone's prompt as the next turn: its calls act for the phone.
+        let state = world.router.runtime_state();
+        let session = state.owned.session_store.get_session(&world.room).unwrap();
+        state.owned.prompt_state_owner.activate_next_queued_prompt(&session, &world.agent, None).unwrap().unwrap();
+        let invoke = world.tool("chariox.ui_invoke", json!({"action": "app.open", "input": {"app": "files"}}));
+        let screen = async {
+            let (call_id, _, _) = pushed_call(&mut phone).await;
+            state
+                .ui_surfaces()
+                .answer("relay-client-9", AnswerUiActionRequest { call_id, ok: true, value: Some(json!("files")), code: None, message: None })
+                .unwrap();
+        };
+        let ((ok, payload), ()) = tokio::join!(invoke, screen);
+        assert!(ok, "{payload}");
+        assert!(mine.events.try_recv().is_err());
     });
 }

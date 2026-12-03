@@ -456,13 +456,27 @@ impl UiSurfaces {
             let (_, surface) = registry.surface(surface_id).ok_or_else(gone)?;
             Arc::clone(&surface.queue)
         };
+        let not_sent = || {
+            refusal(
+                "deadline",
+                format!(
+                    "the screen was busy with earlier calls for {} s; {action:?} was not sent and did not run",
+                    deadline.as_secs()
+                ),
+            )
+        };
         let _turn = tokio::select! {
             turn = queue.lock_owned() => turn,
             () = &mut stopped => return Err(cancelled()),
-            () = tokio::time::sleep_until(until) => return Err(refusal("deadline", format!(
-                "the screen was busy with earlier calls for {} s; {action:?} was not sent and did not run", deadline.as_secs()
-            ))),
+            () = tokio::time::sleep_until(until) => return Err(not_sent()),
         };
+        // The turn may have come with the Stop or the deadline in the same poll: look again before anything is sent.
+        if futures_util::FutureExt::now_or_never(stopped.as_mut()).is_some() {
+            return Err(cancelled());
+        }
+        if tokio::time::Instant::now() >= until {
+            return Err(not_sent());
+        }
         let call_id = format!("uic-{:032x}", rand::random::<u128>());
         let (settle, settled) = oneshot::channel();
         {

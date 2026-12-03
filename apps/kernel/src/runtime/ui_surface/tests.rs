@@ -434,3 +434,24 @@ async fn the_deadline_counts_the_wait_for_the_screens_queue() {
     assert!(waited.message.contains("did not run"), "{}", waited.message);
     assert!(stream.events.try_recv().is_err(), "the queued call was never pushed");
 }
+
+#[tokio::test]
+async fn a_call_already_stopped_or_out_of_time_is_never_pushed() {
+    // The queue is free at once, so the Stop or the deadline arrives in the same poll as the turn.
+    for _ in 0..16 {
+        let surfaces = UiSurfaces::default();
+        let mut stream = open(&surfaces, "sub-1", "client-a");
+        let surface = surfaces
+            .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+            .unwrap();
+        let stopped = surfaces
+            .call(&surface, agent(), "app.open", json!({"app": "files"}), CALL_DEADLINE, std::future::ready(()))
+            .await;
+        assert_eq!(stopped.unwrap_err().code, "CANCELLED");
+        let late = surfaces
+            .call(&surface, agent(), "app.open", json!({"app": "files"}), Duration::ZERO, never())
+            .await;
+        assert_eq!(late.unwrap_err().code, "deadline");
+        assert!(stream.events.try_recv().is_err(), "nothing was pushed, not even a cancel");
+    }
+}

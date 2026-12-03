@@ -25,6 +25,9 @@ const HIGHLIGHT_TOOL: &str = "chariox.ui_highlight";
 const TOOLS: [&str; 6] = [CLIENTS, STATE, CATALOG, INVOKE, POINT_TOOL, HIGHLIGHT_TOOL];
 /// How often a waiting call looks whether the agent's turn was stopped.
 const STOP_POLL: Duration = Duration::from_millis(100);
+/// How long an acting call made between turns waits for the next turn to be adopted before it counts as a late call
+/// of the stopped turn.
+const ADOPTION_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) fn is_ui_tool(name: &str) -> bool {
     TOOLS.contains(&name)
@@ -110,10 +113,14 @@ fn empty_input() -> Value {
     json!({})
 }
 
-#[derive(Clone)]
-struct TurnPrompt {
-    id: String,
-    active: bool,
+/// Where the agent's turns stand when a tool call begins.
+enum TurnState {
+    /// The call belongs to this active prompt's turn.
+    Active(String),
+    /// A stopped turn still drains, or the prompt queued next is not adopted yet: a call now may be a late one of
+    /// the stopped turn or the first of the next, so an acting call waits for the next turn to be adopted.
+    Between,
+    None,
 }
 
 fn stopping(prompt: &crate::session::PromptQueueItem) -> bool {
@@ -127,9 +134,16 @@ fn stopping(prompt: &crate::session::PromptQueueItem) -> bool {
 struct UiTurn {
     agent: UiActionAgent,
     session_id: String,
-    /// The prompt of the turn the call belongs to, and whether it was already the active one.
-    prompt: Option<TurnPrompt>,
+    state: TurnState,
+    /// For reads: the active turn's sender, or between turns the sender of the prompt queued next.
     origin: Option<String>,
+}
+
+fn stopped_turn() -> UiSurfaceError {
+    refusal(
+        "CANCELLED",
+        "your turn was stopped and no next turn of yours started; the call was not sent",
+    )
 }
 
 fn malformed(error: serde_json::Error) -> UiSurfaceError {
@@ -217,21 +231,17 @@ impl KernelRuntimeState {
         };
         let agent_id = run.agent_instance_id().ok_or_else(not_available)?;
         let agent = self.owned.agent_store.get_agent(agent_id)?;
-        // The turn is the active prompt; while a stopped turn drains or before the kernel adopts the provider's next
-        // turn, it is the prompt queued next, which the provider is being given.
         let (active, next) = self
             .owned
             .prompt_state_owner
             .turn_prompts_snapshot(run.session_id(), agent_id);
-        let prompt = match (active, next) {
-            (Some(active), _) if !stopping(&active) => Some((active, true)),
-            (_, Some(next)) => Some((next, false)),
-            (Some(active), None) => Some((active, true)),
-            (None, None) => None,
+        let (state, sender) = match (active, next) {
+            (Some(active), _) if !stopping(&active) => (TurnState::Active(active.id().to_owned()), Some(active)),
+            (active, Some(next)) => (TurnState::Between, Some(next).or(active)),
+            (Some(active), None) => (TurnState::Between, Some(active)),
+            (None, None) => (TurnState::None, None),
         };
-        let origin = prompt
-            .as_ref()
-            .and_then(|(prompt, _)| self.ui_surfaces.origin_client(prompt.source_attachment_id()));
+        let origin = sender.and_then(|prompt| self.ui_surfaces.origin_client(prompt.source_attachment_id()));
         let actor = crate::session::EnvironmentActor::new(
             crate::session::agent_environment_actor_id(agent_id),
             crate::session::EnvironmentActorKind::Agent,
@@ -244,10 +254,7 @@ impl KernelRuntimeState {
                 colour: actor.presentation_color,
             },
             session_id: run.session_id().to_owned(),
-            prompt: prompt.map(|(prompt, active)| TurnPrompt {
-                id: prompt.id().to_owned(),
-                active,
-            }),
+            state,
             origin,
         })
     }
@@ -277,7 +284,8 @@ impl KernelRuntimeState {
                     .map_err(|error| refusal(error.code, error.message))?;
                 declared_actions::check_input(declared, &call.input)
                     .map_err(|error| refusal(error.code, error.message))?;
-                let surface = surfaces.resolve(&call.target, origin)?;
+                let (prompt, origin) = self.acting_turn(turn).await?;
+                let surface = surfaces.resolve(&call.target, origin.as_deref())?;
                 if surfaces
                     .registrations(&surface)?
                     .iter()
@@ -288,38 +296,68 @@ impl KernelRuntimeState {
                         format!("that screen does not handle {:?}; read chariox.ui_catalog", call.action),
                     ));
                 }
-                self.ui_call(turn, &surface, &call.action, call.input).await
+                self.ui_call(turn, &prompt, &surface, &call.action, call.input).await
             }
             POINT_TOOL => {
                 let call: PointArguments = serde_json::from_value(arguments).map_err(malformed)?;
                 let input = point_input(&call)?;
-                let surface = surfaces.resolve(&call.target, origin)?;
-                self.ui_call(turn, &surface, POINT, input).await
+                let (prompt, origin) = self.acting_turn(turn).await?;
+                let surface = surfaces.resolve(&call.target, origin.as_deref())?;
+                self.ui_call(turn, &prompt, &surface, POINT, input).await
             }
             _ => {
                 let call: HighlightArguments =
                     serde_json::from_value(arguments).map_err(malformed)?;
-                let surface = surfaces.resolve(&call.target, origin)?;
-                self.ui_call(turn, &surface, HIGHLIGHT, json!({"control": call.control}))
+                let (prompt, origin) = self.acting_turn(turn).await?;
+                let surface = surfaces.resolve(&call.target, origin.as_deref())?;
+                self.ui_call(turn, &prompt, &surface, HIGHLIGHT, json!({"control": call.control}))
                     .await
             }
+        }
+    }
+
+    /// The active prompt an acting call belongs to, and its sender. Between turns it waits for the next turn to be
+    /// adopted: a call that comes before is a late one of the stopped turn, which the Stop withdrew (`CANCELLED`).
+    async fn acting_turn(&self, turn: &UiTurn) -> Result<(String, Option<String>), UiSurfaceError> {
+        match &turn.state {
+            TurnState::Active(prompt) => return Ok((prompt.clone(), turn.origin.clone())),
+            TurnState::None => {
+                return Err(refusal(
+                    "no_active_turn",
+                    "UI actions run only within a turn of yours; nothing was sent",
+                ))
+            }
+            TurnState::Between => {}
+        }
+        let give_up = tokio::time::Instant::now() + ADOPTION_WAIT;
+        loop {
+            let (active, next) = self
+                .owned
+                .prompt_state_owner
+                .turn_prompts_snapshot(&turn.session_id, &turn.agent.id);
+            match active {
+                Some(active) if !stopping(&active) => {
+                    let origin = self.ui_surfaces.origin_client(active.source_attachment_id());
+                    return Ok((active.id().to_owned(), origin));
+                }
+                None if next.is_none() => return Err(stopped_turn()),
+                _ => {}
+            }
+            if tokio::time::Instant::now() >= give_up {
+                return Err(stopped_turn());
+            }
+            tokio::time::sleep(STOP_POLL).await;
         }
     }
 
     async fn ui_call(
         &self,
         turn: &UiTurn,
+        prompt: &str,
         surface: &str,
         action: &str,
         input: Value,
     ) -> Result<Value, UiSurfaceError> {
-        // Only a turn can be stopped; a call outside one could never be withdrawn by the agent's Stop.
-        let Some(prompt) = turn.prompt.clone() else {
-            return Err(refusal(
-                "no_active_turn",
-                "UI actions run only within a turn of yours; nothing was sent",
-            ));
-        };
         let value = self
             .ui_surfaces
             .call(
@@ -334,32 +372,17 @@ impl KernelRuntimeState {
         Ok(json!({"ok": true, "value": value}))
     }
 
-    /// Resolves once the turn the call belongs to is stopped or over. A queued turn prompt may be promoted under a
-    /// new id; the call then follows the prompt that became active.
-    async fn ui_turn_stopped(&self, turn: &UiTurn, mut prompt: TurnPrompt) {
+    /// Resolves once the call's turn is stopped or over; it looks at once, then every `STOP_POLL`.
+    async fn ui_turn_stopped(&self, turn: &UiTurn, prompt: &str) {
         loop {
-            tokio::time::sleep(STOP_POLL).await;
-            let (active, next) = self
+            let (active, _) = self
                 .owned
                 .prompt_state_owner
                 .turn_prompts_snapshot(&turn.session_id, &turn.agent.id);
-            match active {
-                Some(active) if prompt.active => {
-                    if active.id() != prompt.id || stopping(&active) {
-                        return;
-                    }
-                }
-                // The stopped turn before it still drains.
-                Some(active) if stopping(&active) => {}
-                Some(active) => {
-                    prompt = TurnPrompt {
-                        id: active.id().to_owned(),
-                        active: true,
-                    };
-                }
-                None if prompt.active || next.is_none() => return,
-                None => {}
+            if active.is_none_or(|active| active.id() != prompt || stopping(&active)) {
+                return;
             }
+            tokio::time::sleep(STOP_POLL).await;
         }
     }
 }
