@@ -84,3 +84,20 @@ test('Row 497 a codec library that does not load is refused as incompatible; oth
   assert.match(retryable,/\(Error native_worker_native_codec_unavailable\)$/);
  }
 });
+
+// Row 497 review: the kernel's probe answers 75 when its own codec load reaches its deadline, before this guard
+// expires; that is a timeout, retryable on the next setup, and never a reason to download OpenH264.
+test('Row 497 a probe that timed out (status 75) is retryable and never runs the installer',async()=>{
+ const calls=[];
+ const run=async(command,args)=>{
+  calls.push(args[0]);
+  if(args[0]!=='--display-native-codec-probe')assert.fail('the installer never runs after a timed-out probe');
+  return {code:75,stdout:'',stderr:'MD-DISPLAY: native codec probe timed out: the codec library did not load within 15 s\n'};
+ };
+ const options={worker:'/kernel/worker',python:'python3',environment:{CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:'/kernel/state/timed-out-codecs'},run};
+ for(let attempt=1;attempt<=2;attempt++){
+  try{await prepareNativeCodecEnvironment(options);assert.fail('setup succeeded');}
+  catch(error){assert.match(hostFailureMessage(error),/\(Error native_worker_native_codec_unavailable\)$/);}
+  assert.deepEqual(calls,Array(attempt).fill('--display-native-codec-probe'),'one probe per setup, nothing else');
+ }
+});

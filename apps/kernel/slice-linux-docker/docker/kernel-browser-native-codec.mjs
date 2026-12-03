@@ -22,7 +22,8 @@ function run(command,args,environment,timeoutMs){
 async function prepare({worker,python,root,environment,execute,explicit}){
  const initial=await execute(worker,probeArgs,environment,probeGuardMs);
  if(initial.error)throw Error('codec probe spawn');
- if(initial.expired)throw Error('codec probe timeout');
+ // 75: the kernel's probe stopped a codec load at its own deadline; a later setup asks again, nothing is installed.
+ if(initial.expired||initial.code===75)throw Error('codec probe timeout');
  if(initial.code===0)return undefined;
  // Row 497: the codec library itself does not load (an FFmpeg or x264 ABI this build did not use): no retry or download
  // changes that. Anything else (a missing OpenH264, a timeout, a failed download) can pass on a later setup.
