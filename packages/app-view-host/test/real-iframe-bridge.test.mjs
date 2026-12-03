@@ -221,7 +221,7 @@ async function run() {
     trust: gen1.trust,
     call: async (method, input) => {
       if (method === 'chariox.ui.setFooter') return { ok: true, count: input.items.length };
-      if (method === 'chariox.ui.setAgentPane' || method === 'chariox.ui.setAgentPanel') {
+      if (method === 'chariox.ui.setAgentPane') {
         paneHints.push(input);
         return { ok: true, placement: input.placement };
       }

@@ -38,7 +38,7 @@ function createWiredPage(t, backendCall, options = {}) {
     TextDecoder,
     atob,
     btoa,
-    crypto: options.withoutCrypto ? undefined : crypto,
+    crypto: options.withoutCrypto ? undefined : (options.crypto ?? crypto),
     document: options.document,
     addEventListener: (type, listener) => listeners.push([type, listener]),
   };
@@ -523,4 +523,350 @@ test('beforeUpdate enforces 8-handler limit, bounded deadline timeout, Vault scr
   await waitFor(() => aborts.length === 1, 'handoffAbort delivered');
   assert.deepEqual(aborts, [{ handoffId: 'h-timeout' }]);
   unsubAbort();
+});
+
+test('footer labels and deep links preserve printable ASCII and Unicode while rejecting or stripping ASCII control characters', async t => {
+  const calls = [];
+  const rig = createWiredPage(t, async (method, input) => {
+    calls.push({ method, input });
+    return { ok: true };
+  });
+
+  await rig.chariox.ui.setFooter([
+    { kind: 'status', id: 's1', text: 'Synced\n2s\tago', tone: 'muted' },
+    { kind: 'button', id: 'save', label: 'Save' },
+    { kind: 'button', id: 'uni', label: 'Café\x00—\x7f保存 ✓' },
+  ]);
+  assert.deepEqual(calls[0], {
+    method: 'chariox.ui.setFooter',
+    input: {
+      items: [
+        { kind: 'status', id: 's1', text: 'Synced 2s ago', tone: 'muted' },
+        { kind: 'button', id: 'save', label: 'Save' },
+        { kind: 'button', id: 'uni', label: 'Café — 保存 ✓' },
+      ],
+    },
+  });
+
+  const navs = [];
+  rig.chariox.onNavigate(nav => navs.push(plainJson(nav)));
+  await rig.send({ type: NAVIGATE, route: '/documents/doc-42', params: { label: 'Café — 保存 ✓' } });
+  await rig.send({ type: NAVIGATE, route: '/docs/café-日本語', params: { id: 'doc-42' } });
+  await waitFor(() => navs.length === 2, 'printable and Unicode deep links delivered');
+  assert.deepEqual(navs, [
+    { route: '/documents/doc-42', params: { label: 'Café — 保存 ✓' } },
+    { route: '/docs/café-日本語', params: { id: 'doc-42' } },
+  ]);
+
+  assert.equal(readHostEvent({ type: NAVIGATE, route: '/documents/\x00doc-42', params: {} }), null);
+  assert.equal(readHostEvent({ type: NAVIGATE, route: '/documents/doc-42\x7f', params: {} }), null);
+  assert.equal(readHostEvent({ type: NAVIGATE, route: '/documents/doc-42', params: { q: 'bad\x7f' } }), null);
+});
+
+test('aborted handoff invalidates in-flight async SHA-256 restore and clears matching published initialDraft', async t => {
+  const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+  const deferredDigests = [];
+  const controlledCrypto = {
+    subtle: {
+      digest(algo, data) {
+        const resultPromise = realDigest(algo, data);
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        deferredDigests.push({ release });
+        return gate.then(() => resultPromise);
+      },
+    },
+  };
+
+  const acks = [];
+  const rig = createWiredPage(
+    t,
+    async (method, input) => {
+      if (method === 'chariox.view.handoffApplied') acks.push(input);
+      return { ok: true };
+    },
+    { crypto: controlledCrypto },
+  );
+
+  const restored = [];
+  const aborts = [];
+  rig.chariox.view.onHandoff(r => restored.push(r));
+  rig.chariox.view.onHandoffAbort(a => aborts.push(plainJson(a)));
+
+  // 1) Start a chunked >256 KiB restore; pause inside async crypto.subtle.digest.
+  const largeDraft = 'D'.repeat(260 * 1024);
+  await rig.send({
+    type: HANDOFF_RESTORE,
+    handoff_id: 'h-abort-inflight',
+    entity_id: 'doc-1',
+    base_revision: 'r1',
+    draft: largeDraft,
+    draft_ref: null,
+  });
+  await waitFor(() => deferredDigests.length === 1, 'restore entered async SHA-256 verification');
+
+  // Deliver abort while SHA-256 verification is still pending.
+  await rig.send({ type: HANDOFF_ABORT, handoff_id: 'h-abort-inflight' });
+  await waitFor(() => aborts.length === 1, 'abort delivered before digest completes');
+
+  // Now complete the deferred digest; the canceled restore must never publish initialDraft or call listeners.
+  deferredDigests[0].release();
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(rig.chariox.view.initialDraft, null, 'aborted in-flight restore must not populate initialDraft');
+  assert.equal(restored.length, 0, 'aborted in-flight restore must not invoke onHandoff');
+  assert.equal(acks.length, 0, 'aborted in-flight restore must not emit handoffApplied');
+
+  // 2) Complete a restore so initialDraft is published; aborting another ID preserves it, aborting its ID clears it.
+  await rig.send({
+    type: HANDOFF_RESTORE,
+    handoff_id: 'h-abort-after',
+    entity_id: 'doc-2',
+    base_revision: 'r2',
+    draft: 'inline-draft',
+    draft_ref: null,
+  });
+  await waitFor(() => deferredDigests.length === 2, 'second restore entered digest');
+  deferredDigests[1].release();
+  await waitFor(() => rig.chariox.view.initialDraft?.handoffId === 'h-abort-after', 'second restore published initialDraft');
+
+  await rig.send({ type: HANDOFF_ABORT, handoff_id: 'h-unrelated' });
+  await waitFor(() => aborts.length === 2, 'unrelated abort delivered');
+  assert.equal(rig.chariox.view.initialDraft?.handoffId, 'h-abort-after', 'unrelated abort keeps current initialDraft');
+
+  await rig.send({ type: HANDOFF_ABORT, handoff_id: 'h-abort-after' });
+  await waitFor(() => aborts.length === 3, 'matching abort delivered');
+  assert.equal(rig.chariox.view.initialDraft, null, 'matching abort clears already published initialDraft');
+});
+
+test('chunked >256 KiB draft starting with U+FEFF BOM roundtrips byte-for-byte from capture through restore and snapshot ack', async t => {
+  const bomDraft = '\uFEFF' + JSON.stringify({ note: 'leading-bom', body: '€-😀-'.repeat(30000) });
+  const expectedBytes = new TextEncoder().encode(bomDraft);
+  assert.ok(expectedBytes.length > 256 * 1024, `expected >256 KiB BOM draft, got ${expectedBytes.length}`);
+  const expectedSha = await sha256Digest(expectedBytes);
+
+  // Capture in old frame.
+  const prepares = [];
+  const oldFrame = createWiredPage(t, async (method, input) => {
+    if (method === 'chariox.view.prepareReady') prepares.push(input);
+    return { ok: true };
+  });
+  oldFrame.chariox.view.beforeUpdate(() => ({ entityId: 'doc-bom', baseRevision: 'r1', draft: bomDraft }));
+  await oldFrame.send({ type: BEFORE_UPDATE, handoff_id: 'h-bom', generation: '1', next_generation: '2', deadline_ms: 5000 });
+  await waitFor(() => prepares.length === 1, 'prepareReady captured BOM draft');
+
+  assert.equal(prepares[0].ok, true);
+  assert.equal(prepares[0].draft.draft.startsWith('\uFEFF'), true, 'host decoder preserves leading U+FEFF BOM');
+  assert.equal(prepares[0].draft.draft, bomDraft);
+  assert.equal(prepares[0].draft.total_bytes, expectedBytes.length);
+  assert.equal(prepares[0].draft.sha256, expectedSha);
+  oldFrame.close();
+
+  // Restore in replacement frame using exact prepared draft + original sha256.
+  const acks = [];
+  const newFrame = createWiredPage(t, async (method, input) => {
+    if (method === 'chariox.view.handoffApplied') acks.push(input);
+    return { ok: true };
+  });
+  await newFrame.send({
+    type: HANDOFF_RESTORE,
+    handoff_id: 'h-bom',
+    entity_id: prepares[0].draft.entity_id,
+    base_revision: prepares[0].draft.base_revision,
+    draft: prepares[0].draft.draft,
+    draft_ref: null,
+    sha256: prepares[0].draft.sha256,
+  });
+  await waitFor(() => newFrame.chariox.view.initialDraft !== null, 'replacement frame verified and restored BOM draft');
+
+  assert.equal(newFrame.chariox.view.initialDraft.draft.startsWith('\uFEFF'), true, 'guest decoder preserves leading U+FEFF BOM');
+  assert.equal(newFrame.chariox.view.initialDraft.draft, bomDraft);
+  assert.equal(newFrame.chariox.view.initialDraft.totalBytes, expectedBytes.length);
+  assert.equal(newFrame.chariox.view.initialDraft.sha256, expectedSha);
+
+  // Roundtrip updated BOM draftSnapshot back through handoffApplied.
+  const updatedBomDraft = bomDraft + '!';
+  await newFrame.chariox.view.handoffApplied({
+    handoffId: 'h-bom',
+    draftRestored: true,
+    appliedThroughSeq: 0,
+    draftSnapshot: { entityId: 'doc-bom', baseRevision: 'r1', draft: updatedBomDraft },
+  });
+  assert.equal(acks.length, 1);
+  assert.equal(acks[0].draft_snapshot.draft, updatedBomDraft);
+  assert.equal(acks[0].draft_snapshot.draft.startsWith('\uFEFF'), true);
+});
+
+test('multiple beforeUpdate handlers returning drafts reject explicitly instead of silently discarding earlier drafts', async t => {
+  const prepares = [];
+  const rig = createWiredPage(t, async (method, input) => {
+    if (method === 'chariox.view.prepareReady') prepares.push(input);
+    return { ok: true };
+  });
+
+  // One void/flush handler + one draft handler succeeds.
+  const unsubFlush = rig.chariox.view.beforeUpdate(() => undefined);
+  const unsubFirst = rig.chariox.view.beforeUpdate(() => ({ entityId: 'doc-a', baseRevision: 'r1', draft: 'first' }));
+  await rig.send({ type: BEFORE_UPDATE, handoff_id: 'h-single', generation: '1', next_generation: '2', deadline_ms: 5000 });
+  await waitFor(() => prepares.length === 1, 'single draft handler succeeds');
+  assert.equal(prepares[0].ok, true);
+  assert.equal(prepares[0].draft.entity_id, 'doc-a');
+  assert.equal(prepares[0].draft.draft, 'first');
+
+  // Adding a second handler that also returns a draft rejects explicitly so host keeps the old view open.
+  const unsubSecond = rig.chariox.view.beforeUpdate(() => ({ entityId: 'doc-b', baseRevision: 'r1', draft: 'second' }));
+  await rig.send({ type: BEFORE_UPDATE, handoff_id: 'h-multi', generation: '1', next_generation: '2', deadline_ms: 5000 });
+  await waitFor(() => prepares.length === 2, 'multiple draft handlers rejected');
+  assert.equal(prepares[1].ok, false);
+  assert.equal(prepares[1].reason, 'prepare_failed');
+  assert.equal(prepares[1].draft, undefined);
+  assert.match(prepares[1].message, /multiple beforeUpdate handlers/i);
+
+  unsubFlush();
+  unsubFirst();
+  unsubSecond();
+});
+
+test('automatic form capture preserves repeated field names, checked checkboxes, and multi-select values across restore', async t => {
+  const fakeDocument = {
+    forms: [
+      {
+        id: 'issue-form',
+        elements: [
+          { name: 'title', type: 'text', value: 'Fix handoff' },
+          { name: 'tag', type: 'text', value: 'alpha' },
+          { name: 'tag', type: 'text', value: 'beta' },
+          { name: 'tag', type: 'text', value: 'gamma' },
+          { name: 'flag', type: 'checkbox', value: 'urgent', checked: true },
+          { name: 'flag', type: 'checkbox', value: 'ignored', checked: false },
+          { name: 'flag', type: 'checkbox', value: 'backend', checked: true },
+          {
+            name: 'roles',
+            type: 'select-multiple',
+            selectedOptions: [{ value: 'admin' }, { value: 'editor' }],
+          },
+          { name: 'secret', type: 'password', value: 'never-capture' },
+          { name: 'api_key', type: 'text', value: 'vault-secret', __charioxVaultFilled: true },
+        ],
+      },
+    ],
+  };
+
+  const prepares = [];
+  const oldFrame = createWiredPage(
+    t,
+    async (method, input) => {
+      if (method === 'chariox.view.prepareReady') prepares.push(input);
+      return { ok: true };
+    },
+    { document: fakeDocument },
+  );
+
+  await oldFrame.send({ type: BEFORE_UPDATE, handoff_id: 'h-forms', generation: '3', next_generation: '4', deadline_ms: 5000 });
+  await waitFor(() => prepares.length === 1, 'automatic form capture completed');
+  assert.equal(prepares[0].ok, true);
+  assert.equal(prepares[0].draft.entity_id, '__chariox_forms__');
+  const parsed = JSON.parse(prepares[0].draft.draft);
+  assert.deepEqual(parsed, {
+    forms: [
+      {
+        id: 'issue-form',
+        fields: {
+          title: 'Fix handoff',
+          tag: ['alpha', 'beta', 'gamma'],
+          flag: ['urgent', 'backend'],
+          roles: ['admin', 'editor'],
+        },
+      },
+    ],
+  });
+  oldFrame.close();
+
+  // Verify the captured repeated fields restore intact in the replacement frame.
+  const newFrame = createWiredPage(t, async () => ({ ok: true }));
+  await newFrame.send({
+    type: HANDOFF_RESTORE,
+    handoff_id: 'h-forms',
+    entity_id: prepares[0].draft.entity_id,
+    base_revision: prepares[0].draft.base_revision,
+    draft: prepares[0].draft.draft,
+    draft_ref: null,
+    sha256: prepares[0].draft.sha256,
+  });
+  await waitFor(() => newFrame.chariox.view.initialDraft !== null, 'form draft restored');
+  assert.deepEqual(JSON.parse(newFrame.chariox.view.initialDraft.draft), parsed);
+});
+
+test('reserved chrome calls forward canonical method names and sanitized payloads even via raw chariox.call or direct serveCalls', async t => {
+  const received = [];
+  const rig = createWiredPage(t, async (method, input) => {
+    received.push({ method, input });
+    return { ok: true };
+  });
+
+  // Raw chariox.call with unnormalized array form, control chars, and extra fields.
+  await rig.chariox.call('chariox.ui.setFooter', [
+    { kind: 'status', id: 's1', text: 'Synced\n2s\tago', extra: 'drop-me' },
+    { kind: 'button', id: 'save', label: 'Save\x7f', disabled: false, extra: 123 },
+  ]);
+  await rig.chariox.call('chariox.ui.setAgentPanel', {
+    placement: 'drawer',
+    width: 420.4,
+    open: true,
+    extra: 'drop-me',
+  });
+
+  assert.deepEqual(received, [
+    {
+      method: 'chariox.ui.setFooter',
+      input: {
+        items: [
+          { kind: 'status', id: 's1', text: 'Synced 2s ago' },
+          { kind: 'button', id: 'save', label: 'Save' },
+        ],
+      },
+    },
+    {
+      method: 'chariox.ui.setAgentPane',
+      input: {
+        placement: 'floating',
+        size: 420,
+        open: true,
+      },
+    },
+  ]);
+
+  // Also verify direct serveCalls (without relayCalls) normalizes method and payload before invoking callback.
+  const { port1: client, port2: peer } = new MessageChannel();
+  const directReceived = [];
+  const stop = serveCalls(client, async (method, input) => {
+    directReceived.push({ method, input });
+    return { ok: true };
+  });
+  t.after(() => { stop(); client.close(); peer.close(); });
+
+  const answers = [];
+  peer.onmessage = event => answers.push(event.data);
+  peer.postMessage({
+    type: 'chariox.app-view.call',
+    id: 1,
+    method: 'chariox.ui.setFooter',
+    input: { items: [{ kind: 'button', id: 'ok', label: 'Go\tnow', extra: true }], extraRoot: true },
+  });
+  peer.postMessage({
+    type: 'chariox.app-view.call',
+    id: 2,
+    method: 'chariox.ui.setAgentPanel',
+    input: { preset: 'prompt', height: 240.6, extra: 'ignored' },
+  });
+  await waitFor(() => answers.length === 2, 'direct serveCalls answered both reserved calls');
+  assert.deepEqual(directReceived, [
+    {
+      method: 'chariox.ui.setFooter',
+      input: { items: [{ kind: 'button', id: 'ok', label: 'Go now' }] },
+    },
+    {
+      method: 'chariox.ui.setAgentPane',
+      input: { placement: 'inline-prompt', size: 241 },
+    },
+  ]);
 });
