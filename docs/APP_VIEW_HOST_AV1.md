@@ -267,6 +267,49 @@ non-configurable guest APIs validated at both the guest boundary and the trusted
     `restoreHandoff`, `sendHandoffInput`, `abortHandoff`) with automatic chunking and
     cleanup on `close()`.
 
+### Automatic Form Fallback Draft Format (`__chariox_forms__`)
+
+When `chariox.app-view.before-update` runs and no registered `beforeUpdate` handler
+returns a non-null draft (multiple handlers returning drafts fail preparation with
+`MULTIPLE_DRAFTS` / `prepare_failed`), `bootstrap.mjs` captures unsubmitted DOM forms
+as `{ entityId: "__chariox_forms__", baseRevision: generation, draft: { forms } }`
+(serialized as JSON in `restore.draft`), or omits the draft if every form is untouched.
+
+- **Shared per-name positional indexing rule:** Within each `<form>`, iterate
+  `form.elements` in DOM order. Every element with a non-empty string `name` advances
+  its per-name index (`0, 1, 2, ...`), **including skipped controls** (`disabled`,
+  `password`, `file`, `hidden`, `submit`, `button`, `reset`, `image`, `fieldset`,
+  `output`, and Vault-marked controls carrying `__charioxVaultFilled`,
+  `data-chariox-vault-filled`, or `data-vault-handle`). Restorers must group
+  `form.elements` by non-empty `el.name` in DOM order the same way (including skipped
+  controls) and target `byName.get(entry.name)?.[entry.index]` so repeated controls
+  (including empty slots or controls following a disabled/hidden/Vault-marked
+  same-name control) restore to the exact DOM slot. Because `name` is always stored as
+  a JSON string value inside `entries` rather than an object property key, field names
+  such as `constructor`, `prototype`, and `__proto__` round-trip safely without
+  prototype pollution.
+- **Form payload shape:** Each captured form is `{ id: form.id || String(formIndex), entries: [...] }`, emitted whenever at least one captured control has non-empty/checked data or differs from its default (`defaultValue`, `defaultChecked`, `defaultSelected`, or default single-select index).
+- **Entry kinds and restore rules:**
+  - `kind: "value"` — `{ name, index, kind: "value", value }`: text, textarea, and
+    other string-valued controls (preserves empty `""` slots and cleared defaults).
+    Restore with `target.value = entry.value`.
+  - `kind: "checkbox"` / `kind: "radio"` — `{ name, index, kind, value, checked }`:
+    boolean checked state (including unchecked edits clearing `defaultChecked`).
+    Restore with `target.checked = entry.checked`.
+  - `kind: "select-multiple"` — `{ name, index, kind: "select-multiple", values }`:
+    array of selected option values (including `[]` when all defaults are deselected).
+    Restore by setting each option's `selected` from `entry.values`.
+  - `kind: "select-one"` — `{ name, index, kind: "select-one", value, selectedIndex }`:
+    single-select state with both `value` and integer `selectedIndex`. Restorers must
+    handle `kind: "select-one"` explicitly and restore via `selectedIndex` first:
+    - If `entry.selectedIndex === -1`, set `target.selectedIndex = -1` (cleared /
+      no-selection state). Do **not** restore by `value` alone, because assigning
+      `target.value = ""` conflates `selectedIndex: -1` with selecting an empty-valued
+      `<option value="">` at `selectedIndex: 0`.
+    - Otherwise, if `entry.selectedIndex` is a valid option index whose option matches
+      `entry.value`, assign `target.selectedIndex = entry.selectedIndex`; fall back to
+      `target.value = entry.value` only if the option list changed across generations.
+
 AV3 must bind the single App service port to the admitted descriptor's view,
 owner/Room, generation and declared operations; App messages cannot choose them.
 AV4 must accept only that port in real conversation chrome. An App can emit raw
