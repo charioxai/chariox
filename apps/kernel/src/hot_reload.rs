@@ -995,29 +995,29 @@ pub(crate) fn claim_leased_run(
     Some(run_id)
 }
 
-/// The lease went: its run is no one's, and the process the lease held ends with it.
-pub(crate) fn release_leased_run(session_id: &str, agent_id: &str) {
-    let released: Vec<LeasedRun> = {
-        let mut leased = lock(&LEASED_RUNS);
-        let run_ids: Vec<String> = leased
-            .iter()
-            .filter(|(_, held)| {
-                held.run.session_id() == session_id
-                    && held.run.agent_instance_id() == Some(agent_id)
-            })
-            .map(|(run_id, _)| run_id.clone())
-            .collect();
-        run_ids
-            .iter()
-            .filter_map(|run_id| leased.remove(run_id))
-            .collect()
-    };
-    for provider in released.into_iter().filter_map(|held| held.process) {
-        end_handed_over(
-            provider,
-            "a released lease's handed-over agent turn ends with it",
-        );
+/// The lease went: the process the lease held ends with it, and then its run is no one's. A stop
+/// that fails keeps the run and the process, descriptors included, for the lease's next release.
+pub(crate) fn release_leased_run(session_id: &str, agent_id: &str) -> std::io::Result<()> {
+    let mut leased = lock(&LEASED_RUNS);
+    let run_ids: Vec<String> = leased
+        .iter()
+        .filter(|(_, held)| {
+            held.run.session_id() == session_id && held.run.agent_instance_id() == Some(agent_id)
+        })
+        .map(|(run_id, _)| run_id.clone())
+        .collect();
+    for run_id in run_ids {
+        if let Some(provider) = leased.get(&run_id).and_then(|held| held.process.as_ref()) {
+            end_handed_over(
+                provider,
+                "a released lease's handed-over agent turn ends with it",
+            )?;
+        }
+        if let Some(provider) = leased.remove(&run_id).and_then(|held| held.process) {
+            forget_handed_over(provider);
+        }
     }
+    Ok(())
 }
 
 /// New runs must not take a handed-over run's id.
@@ -1046,29 +1046,56 @@ fn hand_over_unclaimed_providers(handover: &mut Handover) {
 /// Ends handed-over turns no recovered prompt claimed, as a restart would have. A restored lease
 /// keeps its run for the agent's next turn.
 pub(crate) fn end_unclaimed_providers() {
+    const NOT_RESUMED: &str =
+        "a handed-over agent turn was not resumed; ending it as after a restart";
     let unclaimed = std::mem::take(&mut *lock(&RECEIVED_PROVIDERS));
     lock(&UNCLAIMED_RUNS).clear();
-    let leased: Vec<_> = lock(&LEASED_RUNS)
-        .values_mut()
-        .filter_map(|held| held.process.take())
-        .collect();
-    for provider in unclaimed.into_iter().chain(leased) {
-        end_handed_over(
-            provider,
-            "a handed-over agent turn was not resumed; ending it as after a restart",
-        );
+    for provider in unclaimed {
+        if let Err(error) = end_handed_over(&provider, NOT_RESUMED) {
+            warn_child_left_running(provider.pid(), &error);
+        }
+        forget_handed_over(provider);
+    }
+    // A lease's process that does not stop stays the lease's: its release stops it again.
+    for held in lock(&LEASED_RUNS).values_mut() {
+        let Some(provider) = &held.process else {
+            continue;
+        };
+        match end_handed_over(provider, NOT_RESUMED) {
+            Ok(()) => held.process.take().into_iter().for_each(forget_handed_over),
+            Err(error) => warn_child_left_running(provider.pid(), &error),
+        }
     }
 }
 
-/// Ends a handed-over process by the pid the handover recorded, and closes its descriptors.
-fn end_handed_over(provider: ProviderHandover, reason: &'static str) {
-    release_retained_goal_approval(&provider.run_id);
+#[cfg(test)]
+static FAIL_NEXT_HANDED_OVER_STOP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The next stop of a handed-over process fails before it signals anything, as a failed signal
+/// or process-table read does.
+#[cfg(test)]
+pub(crate) fn fail_next_handed_over_stop_for_tests() {
+    FAIL_NEXT_HANDED_OVER_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Ends a handed-over process by the pid the handover recorded. Its descriptors stay open: the
+/// caller closes them with `forget_handed_over` once the process has ended.
+fn end_handed_over(provider: &ProviderHandover, reason: &'static str) -> std::io::Result<()> {
     crate::logging::warn_with_fields(
         "hot_reload",
         reason,
         serde_json::json!({ "provider_run_id": provider.run_id }),
     );
-    end_child(provider.pid());
+    #[cfg(test)]
+    if FAIL_NEXT_HANDED_OVER_STOP.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::other("injected stop failure"));
+    }
+    end_child(provider.pid())
+}
+
+fn forget_handed_over(provider: ProviderHandover) {
+    release_retained_goal_approval(&provider.run_id);
     for fd in provider.fds() {
         unsafe { libc::close(fd) };
     }
@@ -1081,23 +1108,42 @@ fn end_own_child(pid: u32) {
     let mut status = 0;
     let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
     if waited == 0 {
-        end_child(pid);
+        if let Err(error) = end_child(pid) {
+            warn_child_left_running(pid, &error);
+        }
     }
 }
 
-/// Ends and reaps one child tree of this process.
-fn end_child(pid: u32) {
+/// Ends and reaps one child tree of this process. Ok only once the child is reaped: a signal or
+/// process-table read that failed, or a child still there after the wait, is an error.
+fn end_child(pid: u32) -> std::io::Result<()> {
     if pid <= 1 {
-        return;
+        return Err(std::io::Error::other(format!("pid {pid} names no child")));
     }
-    crate::runtime::process_health::terminate_process_tree(pid);
+    let signalled = crate::runtime::process_health::terminate_process_tree(pid);
     for _ in 0..50 {
         let mut status = 0;
         if unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } != 0 {
-            break;
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        if signalled {
+            "the child did not exit after it was killed"
+        } else {
+            "the child's process tree could not be read or signalled"
+        },
+    ))
+}
+
+fn warn_child_left_running(pid: u32, error: &std::io::Error) {
+    crate::logging::warn_with_fields(
+        "hot_reload",
+        "a child process did not stop; it keeps running",
+        serde_json::json!({ "pid": pid, "error": error.to_string() }),
+    );
 }
 
 /// While the kernel stops for a prepared hot reload.
@@ -2019,7 +2065,9 @@ fn end_children_except(kept: &[u32]) {
         })
         .collect();
     for pid in &children {
-        end_child(*pid);
+        if let Err(error) = end_child(*pid) {
+            warn_child_left_running(*pid, &error);
+        }
     }
     if !children.is_empty() {
         crate::logging::info_with_fields(

@@ -435,14 +435,23 @@ fn a_handed_over_claude_turn_goes_over_a_second_swap_before_its_claim() {
     assert_claudes_own_turn_answered(&own_turn, asked);
 }
 
-/// Row 832 review: the lease a swap restores owns the Claude process that went over for its agent.
-/// The home releases the lease before recovery claims the process: the release ends the process,
-/// and the next swap carries neither it nor its run.
-#[test]
-fn a_lease_released_before_its_claim_ends_its_handed_over_claude_turn() {
-    crate::test_support::isolated_env_test!();
+/// A leased agent's Claude turn, running when the worker is replaced: the next program restores
+/// the lease, and the process went over with it.
+struct LeasedTurnAcrossASwap {
+    app: crate::app::DaemonApp,
+    lease_id: String,
+    session_id: String,
+    agent_id: String,
+    run: RuntimeProviderRun,
+    pid: u32,
+    fds: [std::os::fd::RawFd; 3],
+    _stub: TestWorktree,
+    _first_program_watch: std::sync::mpsc::Sender<()>,
+}
+
+fn a_leased_claude_turn_across_a_swap(worker: &str) -> LeasedTurnAcrossASwap {
     let mut config = crate::config::DaemonConfig::for_tests();
-    config.daemon_id = "lease-claude-swap-worker".into();
+    config.daemon_id = worker.into();
     config.accept_remote_leases = true;
     let mut app = crate::app::DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
     let lease = crate::app::RemoteLeaseRuntime::new(&mut app)
@@ -468,34 +477,68 @@ fn a_lease_released_before_its_claim_ends_its_handed_over_claude_turn() {
             None,
         )
         .expect("the home leases an agent");
-    let (_stub, mut request) = stub_claude();
+    let (stub, mut request) = stub_claude();
     request.session_id = leased.backing_session_id.clone();
     let request = request.with_agent_id(leased.backing_agent_id.clone());
     let (run, state) = a_running_turn(&request, |_, _| {});
 
-    // The worker is replaced while the leased agent's turn runs.
-    let _first_program_watch = crate::runtime::process_resources::pause_sampling_for_key(run.id());
+    let first_program_watch = crate::runtime::process_resources::pause_sampling_for_key(run.id());
     let prepared = crate::hot_reload::PreparedForTests::new();
     let handover = hand_over_claude_runtime(state).expect("a running turn is handed over");
-    let pid = handover.pid();
+    let (pid, fds) = (handover.pid(), handover.fds());
     crate::hot_reload::hand_over_claude(&run, handover);
     app.shutdown_cleanup()
         .expect("the worker stops for the hot reload");
     drop(app);
     crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
-    let mut app = crate::app::DaemonApp::bootstrap(config).expect("the next program starts");
+    let app = crate::app::DaemonApp::bootstrap(config).expect("the next program starts");
     app.adopt_handed_over_clients();
-    let went_over = crate::hot_reload::provider_handed_over(
-        &leased.backing_session_id,
-        &leased.backing_agent_id,
+    assert!(
+        crate::hot_reload::provider_handed_over(
+            &leased.backing_session_id,
+            &leased.backing_agent_id
+        ),
+        "the process goes over with the leased agent"
     );
+    LeasedTurnAcrossASwap {
+        app,
+        lease_id: lease.id,
+        session_id: leased.backing_session_id,
+        agent_id: leased.backing_agent_id,
+        run,
+        pid,
+        fds,
+        _stub: stub,
+        _first_program_watch: first_program_watch,
+    }
+}
+
+fn process_exists(pid: u32) -> bool {
+    // SAFETY: signal 0 only asks whether the process exists.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+/// Row 832 review: the lease a swap restores owns the Claude process that went over for its agent.
+/// The home releases the lease before recovery claims the process: the release ends the process,
+/// and the next swap carries neither it nor its run.
+#[test]
+fn a_lease_released_before_its_claim_ends_its_handed_over_claude_turn() {
+    crate::test_support::isolated_env_test!();
+    let LeasedTurnAcrossASwap {
+        mut app,
+        lease_id,
+        session_id,
+        agent_id,
+        run,
+        pid,
+        ..
+    } = a_leased_claude_turn_across_a_swap("lease-claude-swap-worker");
 
     // The home releases the lease before recovery claims the process.
     crate::app::RemoteLeaseRuntime::new(&mut app)
-        .destroy_execution_lease(&lease.id)
+        .destroy_execution_lease(&lease_id)
         .expect("the home releases the lease");
-    // SAFETY: signal 0 only asks whether the process exists.
-    let alive_after_release = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    let alive_after_release = process_exists(pid);
 
     // The program is replaced again before its recovery ran.
     let prepared = crate::hot_reload::PreparedForTests::new();
@@ -504,18 +547,10 @@ fn a_lease_released_before_its_claim_ends_its_handed_over_claude_turn() {
     drop(app);
     crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
     let carried = crate::hot_reload::is_handed_over_run(run.id())
-        || crate::hot_reload::provider_handed_over(
-            &leased.backing_session_id,
-            &leased.backing_agent_id,
-        )
-        || crate::hot_reload::unclaimed_run_for_agent(
-            &leased.backing_session_id,
-            &leased.backing_agent_id,
-        )
-        .is_some();
+        || crate::hot_reload::provider_handed_over(&session_id, &agent_id)
+        || crate::hot_reload::unclaimed_run_for_agent(&session_id, &agent_id).is_some();
     crate::hot_reload::end_unclaimed_providers();
 
-    assert!(went_over, "the process goes over with the leased agent");
     assert!(
         !alive_after_release,
         "releasing the lease ends its handed-over process"
@@ -523,5 +558,50 @@ fn a_lease_released_before_its_claim_ends_its_handed_over_claude_turn() {
     assert!(
         !carried,
         "the next swap carries neither the released lease's process nor its run"
+    );
+}
+
+/// Row 832 review: a release whose stop fails reports the failure and keeps the lease's run, its
+/// process and the process's descriptors in the provider cleanup phase: the home's retry of the
+/// release ends the process, and only then the release succeeds.
+#[test]
+fn a_lease_release_whose_stop_fails_keeps_its_handed_over_claude_turn_for_the_retry() {
+    crate::test_support::isolated_env_test!();
+    let mut turn = a_leased_claude_turn_across_a_swap("lease-claude-stop-worker");
+
+    crate::hot_reload::fail_next_handed_over_stop_for_tests();
+    let failed =
+        crate::app::RemoteLeaseRuntime::new(&mut turn.app).destroy_execution_lease(&turn.lease_id);
+    let alive_after_failure = process_exists(turn.pid);
+    let kept = crate::hot_reload::provider_handed_over(&turn.session_id, &turn.agent_id);
+    // SAFETY: F_GETFD only asks whether the descriptor is open.
+    let fds_open = turn
+        .fds
+        .iter()
+        .all(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } != -1);
+
+    let retried =
+        crate::app::RemoteLeaseRuntime::new(&mut turn.app).destroy_execution_lease(&turn.lease_id);
+    let alive_after_retry = process_exists(turn.pid);
+    let kept_after_retry =
+        crate::hot_reload::provider_handed_over(&turn.session_id, &turn.agent_id);
+    if alive_after_retry {
+        crate::runtime::process_health::terminate_process_tree(turn.pid);
+    }
+    crate::hot_reload::end_unclaimed_providers();
+
+    assert!(
+        failed.is_err(),
+        "a release whose stop fails reports the failure"
+    );
+    assert!(
+        alive_after_failure && kept && fds_open,
+        "the lease keeps its process, run and descriptors for the retry \
+         (alive {alive_after_failure}, kept {kept}, descriptors open {fds_open})"
+    );
+    retried.expect("the home's retry releases the lease");
+    assert!(
+        !alive_after_retry && !kept_after_retry,
+        "the retry ends the process and the lease's run (alive {alive_after_retry}, kept {kept_after_retry})"
     );
 }
