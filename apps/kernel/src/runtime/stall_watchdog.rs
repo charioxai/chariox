@@ -17,6 +17,8 @@ struct Operation {
     threshold: Duration,
     /// The operation's own deadline, when it has one longer than its stall threshold.
     limit: Option<Duration>,
+    /// How many stages it has started: each one is progress.
+    generation: u64,
     reported: bool,
 }
 
@@ -33,9 +35,18 @@ pub(crate) struct Watch {
 
 static REGISTRY: OnceLock<Arc<Mutex<Registry>>> = OnceLock::new();
 
+/// One registered operation at one point of its progress: it stands while the operation is
+/// still registered and has started no stage since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Registration {
+    pub(crate) id: u64,
+    pub(crate) generation: u64,
+}
+
 /// A registered operation that is still open, and for how long (since its last stage).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OpenOperation {
+    pub(crate) registration: Registration,
     pub(crate) component: &'static str,
     pub(crate) operation: &'static str,
     pub(crate) call_site: &'static Location<'static>,
@@ -60,8 +71,12 @@ pub(crate) fn open_operations() -> Vec<OpenOperation> {
 fn snapshot(registry: &Registry, now: Instant) -> Vec<OpenOperation> {
     registry
         .operations
-        .values()
-        .map(|operation| OpenOperation {
+        .iter()
+        .map(|(id, operation)| OpenOperation {
+            registration: Registration {
+                id: *id,
+                generation: operation.generation,
+            },
             component: operation.component,
             operation: operation.operation,
             call_site: operation.location,
@@ -75,6 +90,16 @@ fn snapshot(registry: &Registry, now: Instant) -> Vec<OpenOperation> {
                 .map_or(operation.threshold, |limit| limit + operation.threshold),
         })
         .collect()
+}
+
+/// Runs `act` only while `registration` stands (the same operation, registered, with no stage
+/// started since), and keeps it from ending or advancing (both wait on the registry) until `act`
+/// returns: an action decided on a stalled operation is taken on that same stall, or not at all.
+/// `act` must be quick and take no other lock.
+pub(crate) fn while_stalled<R>(registration: Registration, act: impl FnOnce() -> R) -> Option<R> {
+    let registry = REGISTRY.get()?.lock().unwrap_or_else(|e| e.into_inner());
+    let operation = registry.operations.get(&registration.id)?;
+    (operation.generation == registration.generation).then(act)
 }
 
 #[track_caller]
@@ -163,6 +188,7 @@ fn register(
             started: Instant::now(),
             threshold,
             limit,
+            generation: 0,
             reported: false,
         },
     );
@@ -237,6 +263,7 @@ impl Watch {
             operation.stage = Some(name);
             operation.threshold = threshold;
             operation.limit = None;
+            operation.generation += 1;
             std::thread::current()
                 .name()
                 .unwrap_or("unnamed")
@@ -275,6 +302,7 @@ mod tests {
                 started: now,
                 threshold: STALL_THRESHOLD,
                 limit: None,
+                generation: 0,
                 reported: false,
             },
         );
@@ -312,6 +340,7 @@ mod tests {
                 started: now,
                 threshold: STALL_THRESHOLD,
                 limit: Some(limit),
+                generation: 0,
                 reported: true,
             },
         );

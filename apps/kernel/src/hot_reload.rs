@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::room_terminal::{RoomTerminalService, TerminalHandover};
+use crate::runtime::kernel_wedge_watchdog::Hold;
 use crate::runtime::state::JobHandover;
 
 mod job_state_file;
@@ -1210,8 +1211,8 @@ static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
 /// Why a hot reload was not prepared; the kernel keeps running either way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReloadRefusal {
-    /// It was requested to end one app-lock hold, and that hold was no longer the current one
-    /// when the reload would have committed.
+    /// It was requested to end one hold (the app lock's, or a registered operation's), and that
+    /// hold no longer stood when the reload would have committed.
     HoldEnded,
     Refused(String),
 }
@@ -1220,7 +1221,7 @@ impl std::fmt::Display for ReloadRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::HoldEnded => f.write_str(
-                "the operation this reload was requested for finished; nothing was changed and every agent keeps running",
+                "the operation this reload was requested for finished or moved on; nothing was changed and every agent keeps running",
             ),
             Self::Refused(reason) => f.write_str(reason),
         }
@@ -1242,11 +1243,11 @@ impl From<&str> for ReloadRefusal {
 type RestartAnswer = tokio::sync::oneshot::Sender<Result<(), ReloadRefusal>>;
 /// A requested restart with the deadline its requester's wait gives it, fixed when it was enqueued:
 /// time spent behind another reload counts against it. With `hold`, it commits only while that
-/// app-lock hold is still the current one.
+/// hold stands.
 struct RestartRequest {
     answer: RestartAnswer,
     deadline: Instant,
-    hold: Option<u64>,
+    hold: Option<Hold>,
     /// Who asked, for the kernel log: a reload always names its requester.
     requester: String,
 }
@@ -1523,8 +1524,8 @@ enum SafePointCommit {
 /// spoiled: admission opens again and the caller waits for the next one. The held work is taken
 /// under the same lock, so a hold registered before the reopen is never left behind.
 ///
-/// A reload requested for one app-lock `hold` commits on that same hold: the commit runs while
-/// the hold cannot end (`app_lock::while_held`), so no check is ever stale by the time it acts.
+/// A reload requested for one `hold` commits on that same hold: the commit runs while the hold
+/// cannot end (`Hold::while_stands`), so no check is ever stale by the time it acts.
 fn commit_safe_point_into(
     gate: &std::sync::RwLock<bool>,
     late: &std::sync::atomic::AtomicUsize,
@@ -1532,7 +1533,7 @@ fn commit_safe_point_into(
     held: &Mutex<Vec<HeldForReload>>,
     busy: &(dyn Fn() -> Vec<String> + Sync),
     deadline: Option<Instant>,
-    hold: Option<u64>,
+    hold: Option<Hold>,
 ) -> SafePointCommit {
     let mut closed = gate
         .write()
@@ -1548,7 +1549,7 @@ fn commit_safe_point_into(
     }
     let commit = || committed.store(true, std::sync::atomic::Ordering::SeqCst);
     let hold_ended = match hold {
-        Some(hold) => crate::runtime::app_lock::while_held(hold, commit).is_none(),
+        Some(hold) => hold.while_stands(commit).is_none(),
         None => {
             commit();
             false
@@ -1655,7 +1656,7 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
                 // Its hold already ended: nothing to prepare (the commit checks it again).
                 if request
                     .hold
-                    .is_some_and(|hold| crate::runtime::app_lock::while_held(hold, || ()).is_none())
+                    .is_some_and(|hold| hold.while_stands(|| ()).is_none())
                 {
                     let _ = request.answer.send(Err(ReloadRefusal::HoldEnded));
                     continue;
@@ -1712,10 +1713,10 @@ pub async fn request_restart(requester: String) -> Result<(), String> {
 }
 
 /// `request_restart` for a thread outside the runtime (the kernel's own watchdog): the same
-/// request and wait, to end app-lock `hold` when one held the kernel, so it commits only while
-/// that hold still stands. It cannot use the runtime's timer, which may be what stopped advancing.
+/// request and wait, to end the `hold` that held the kernel, so it commits only while that hold
+/// still stands. It cannot use the runtime's timer, which may be what stopped advancing.
 pub(crate) fn request_restart_from_thread(
-    hold: Option<u64>,
+    hold: Option<Hold>,
     requester: String,
 ) -> Result<(), ReloadRefusal> {
     let Some(requests) = RESTART_REQUESTS.get() else {
@@ -1746,7 +1747,7 @@ pub(crate) fn reload_patience() -> Duration {
 /// Queues a restart request with its deadline, fixed now.
 fn enqueue_restart(
     requests: &tokio::sync::mpsc::UnboundedSender<RestartRequest>,
-    hold: Option<u64>,
+    hold: Option<Hold>,
     requester: String,
 ) -> Result<tokio::sync::oneshot::Receiver<Result<(), ReloadRefusal>>, String> {
     let (answer, reply) = tokio::sync::oneshot::channel();
@@ -1776,7 +1777,7 @@ async fn prepare(
     terminals: &RoomTerminalService,
     handover_path: &std::path::Path,
     requested_deadline: Option<Instant>,
-    hold: Option<u64>,
+    hold: Option<Hold>,
     requester: &str,
 ) -> Result<Vec<(TerminalHandover, OwnedFd)>, ReloadRefusal> {
     crate::logging::info_with_fields(
@@ -1841,7 +1842,7 @@ async fn prepare(
                 hold,
             ),
             None => match hold {
-                Some(hold) if crate::runtime::app_lock::while_held(hold, || ()).is_none() => {
+                Some(hold) if hold.while_stands(|| ()).is_none() => {
                     SafePointCommit::HoldEnded(Vec::new())
                 }
                 _ => SafePointCommit::Committed,
@@ -2329,6 +2330,55 @@ mod tests {
         );
     }
 
+    /// Review P1 (6158077194): a reload the wedge watchdog requested for a stalled registered
+    /// operation commits only on that same stall. Once the operation finished, or started a new
+    /// stage, between the verdict and the commit, nothing commits.
+    #[test]
+    fn a_reload_for_a_registered_operation_that_moved_on_does_not_commit() {
+        use crate::runtime::stall_watchdog::{open_operations, watch, STALL_THRESHOLD};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let late = AtomicUsize::new(0);
+        let committed = AtomicBool::new(false);
+        let no_holds = Mutex::new(Vec::new());
+        let nothing_busy = || Vec::<String>::new();
+        let stalled = |operation: &str| {
+            open_operations()
+                .into_iter()
+                .find(|open| {
+                    (open.component, open.operation) == ("hot_reload_stall_test", operation)
+                })
+                .map(|open| Hold::Operation(open.registration))
+                .expect("the operation is registered")
+        };
+        let commit = |hold| {
+            let gate = std::sync::RwLock::new(true);
+            commit_safe_point_into(
+                &gate,
+                &late,
+                &committed,
+                &no_holds,
+                &nothing_busy,
+                None,
+                Some(hold),
+            )
+        };
+        let finishing = watch("hot_reload_stall_test", "finishes");
+        let decided = stalled("finishes");
+        drop(finishing);
+        assert_eq!(commit(decided), SafePointCommit::HoldEnded(Vec::new()));
+        let advancing = watch("hot_reload_stall_test", "advances");
+        let decided = stalled("advances");
+        advancing.stage("next stage", STALL_THRESHOLD);
+        assert_eq!(commit(decided), SafePointCommit::HoldEnded(Vec::new()));
+        assert!(!committed.load(Ordering::SeqCst), "nothing committed");
+        assert_eq!(
+            commit(stalled("advances")),
+            SafePointCommit::Committed,
+            "the same stall still standing commits"
+        );
+        assert!(committed.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn a_reload_for_a_hold_that_ended_does_not_commit_and_reopens_admission() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2346,7 +2396,7 @@ mod tests {
                 &holds,
                 &nothing_busy,
                 None,
-                Some(u64::MAX)
+                Some(Hold::AppLock(u64::MAX))
             ),
             SafePointCommit::HoldEnded(vec![held("agent-a")])
         );

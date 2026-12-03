@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use crate::runtime::app_lock::AppLockHolder;
 use crate::runtime::router::CommandRouter;
-use crate::runtime::stall_watchdog::OpenOperation;
+use crate::runtime::stall_watchdog::{OpenOperation, Registration};
 
 /// One file per recovery attempt: `kernel-self-restart-<attempt>.json`.
 const MARKER_PREFIX: &str = "kernel-self-restart-";
@@ -44,12 +44,33 @@ pub(crate) enum Verdict {
 /// What held the kernel: the app lock's holder or a registered operation still open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Holder {
-    /// The app-lock hold when the app lock's holder held the kernel: recovery acts only while
-    /// that hold stands. An open operation has none.
-    pub(crate) hold: Option<u64>,
+    /// Recovery acts only while this hold stands.
+    pub(crate) hold: Hold,
     pub(crate) operation: String,
     pub(crate) thread: String,
     pub(crate) held: Duration,
+}
+
+/// The hold a recovery was decided on: the app lock's one continuous hold, or one registered
+/// operation at the progress it had made. Anything else holding the kernel later is not it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold {
+    AppLock(u64),
+    Operation(Registration),
+}
+
+impl Hold {
+    /// Runs `act` only while this hold stands, and keeps it from ending (or the operation from
+    /// advancing) until `act` returns, so a check is never stale by the time it acts. `act` must
+    /// be quick and take no other lock.
+    pub(crate) fn while_stands<R>(self, act: impl FnOnce() -> R) -> Option<R> {
+        match self {
+            Self::AppLock(id) => crate::runtime::app_lock::while_held(id, act),
+            Self::Operation(registration) => {
+                crate::runtime::stall_watchdog::while_stalled(registration, act)
+            }
+        }
+    }
 }
 
 /// The relay token's own lifetime, `exp - iat`; none without a readable token.
@@ -72,7 +93,7 @@ pub(crate) fn judge(
     let app_lock = app_lock
         .filter(|holder| holder.held > token_lifetime)
         .map(|holder| Holder {
-            hold: Some(holder.id),
+            hold: Hold::AppLock(holder.id),
             operation: holder.operation.to_owned(),
             thread: holder.thread,
             held: holder.held,
@@ -81,7 +102,7 @@ pub(crate) fn judge(
         .into_iter()
         .filter(|operation| operation.open > token_lifetime.max(operation.own_limit))
         .map(|operation| Holder {
-            hold: None,
+            hold: Hold::Operation(operation.registration),
             operation: format!(
                 "{} {} at {}",
                 operation.component, operation.operation, operation.call_site
@@ -272,13 +293,7 @@ fn watch(
                         serde_json::json!({ "restart_supervisor": supervisor }),
                     );
                     // The check and the exit are one step: the hold cannot end in between.
-                    match holder.hold {
-                        Some(hold) => {
-                            crate::runtime::app_lock::while_held(hold, || std::process::exit(1))
-                                .is_some()
-                        }
-                        None => std::process::exit(1),
-                    }
+                    holder.hold.while_stands(|| std::process::exit(1)).is_some()
                 };
                 match supervised_recovery(supervision, &record, reload, exit) {
                     WedgeEnd::HoldEnded => crate::logging::warn_with_fields(
@@ -386,15 +401,18 @@ fn supervised_recovery(
     end
 }
 
-/// One try of the product's hot reload, for app-lock `hold` when the app lock held the kernel;
-/// returns when it did not replace the kernel.
-fn try_hot_reload(supervisor: &str, hold: Option<u64>) -> ReloadEnd {
+/// One try of the product's hot reload, committed only while `hold` stands; returns when it did
+/// not replace the kernel.
+fn try_hot_reload(supervisor: &str, hold: Hold) -> ReloadEnd {
     crate::logging::warn_with_fields(
         "kernel.wedge_watchdog",
         "trying a hot reload of the kernel",
         serde_json::json!({ "restart_supervisor": supervisor }),
     );
-    match crate::hot_reload::request_restart_from_thread(hold, "the kernel wedge watchdog".into()) {
+    match crate::hot_reload::request_restart_from_thread(
+        Some(hold),
+        "the kernel wedge watchdog".into(),
+    ) {
         Ok(()) => {
             crate::logging::warn_with_fields(
                 "kernel.wedge_watchdog",
@@ -708,6 +726,10 @@ mod tests {
 
     fn open(open_ms: u64, own_limit_ms: u64) -> OpenOperation {
         OpenOperation {
+            registration: Registration {
+                id: 0,
+                generation: 0,
+            },
             component: "account_profile",
             operation: "lock_wait",
             call_site: std::panic::Location::caller(),
@@ -858,13 +880,13 @@ mod tests {
 
     /// A hold the reload and the exit compare against in the same step as they act, as
     /// `request_restart_from_thread` and `app_lock::while_held` do.
-    struct Hold {
+    struct TestHold {
         held: AtomicBool,
         reloads: std::sync::atomic::AtomicUsize,
         exits: std::sync::atomic::AtomicUsize,
     }
 
-    impl Hold {
+    impl TestHold {
         fn new() -> Self {
             Self {
                 held: AtomicBool::new(true),
@@ -904,7 +926,7 @@ mod tests {
     #[test]
     fn a_unit_that_stops_restarting_during_the_reload_keeps_the_kernel_up_and_reports_no_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let hold = Hold::new();
+        let hold = TestHold::new();
         let end = supervised_recovery(
             answers(&[Some("chariox.service"), None]),
             &record(&dir, 1, 310_000),
@@ -941,7 +963,7 @@ mod tests {
         let fifo = std::ffi::CString::new(staged.to_str().unwrap()).unwrap();
         // SAFETY: a valid NUL-terminated path; mkfifo has no other preconditions.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let hold = Arc::new(Hold::new());
+        let hold = Arc::new(TestHold::new());
         let saving = std::thread::spawn({
             let (hold, staged) = (Arc::clone(&hold), staged.clone());
             move || {
@@ -969,7 +991,7 @@ mod tests {
     #[test]
     fn a_hold_that_ends_during_the_lookup_before_the_exit_does_not_exit() {
         let dir = tempfile::tempdir().unwrap();
-        let hold = Hold::new();
+        let hold = TestHold::new();
         let lookups = std::sync::atomic::AtomicUsize::new(0);
         let end = supervised_recovery(
             || {
@@ -987,10 +1009,76 @@ mod tests {
         assert!(take_marker(dir.path()).is_none());
     }
 
+    /// The hold a wedge of the registered operation `operation` is decided on, as `watch` sees it.
+    fn stalled(operation: &'static str) -> Hold {
+        let open = crate::runtime::stall_watchdog::open_operations()
+            .into_iter()
+            .find(|open| (open.component, open.operation) == ("wedge_watchdog_test", operation))
+            .expect("the operation is registered");
+        let Verdict::Wedged { holder, .. } = judge(
+            None,
+            vec![OpenOperation {
+                open: Duration::from_secs(301),
+                ..open
+            }],
+            Some(Duration::from_secs(300)),
+        ) else {
+            panic!("an operation open past the token lifetime is a wedge");
+        };
+        holder.hold
+    }
+
+    /// Review P1 (6158077194): a registered operation has no app-lock hold, yet the recovery is
+    /// decided on it. When it finishes or starts a new stage while the reload is tried, the
+    /// kernel does not exit: Rooms it never held keep running. Only the same stall still
+    /// standing exits.
+    #[test]
+    fn a_registered_operation_that_finishes_or_advances_during_recovery_is_not_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        for (attempt, case) in [(1, "finishes"), (2, "advances"), (3, "stays stalled")] {
+            let operation = std::sync::Mutex::new(Some(crate::runtime::stall_watchdog::watch(
+                "wedge_watchdog_test",
+                case,
+            )));
+            let hold = stalled(case);
+            let exits = std::sync::atomic::AtomicUsize::new(0);
+            let end = supervised_recovery(
+                || Some("chariox.service".to_owned()),
+                &record(&dir, attempt, 310_000),
+                |_| {
+                    let mut operation = operation.lock().unwrap();
+                    match case {
+                        "finishes" => drop(operation.take()),
+                        "advances" => operation.as_ref().unwrap().stage(
+                            "next stage",
+                            crate::runtime::stall_watchdog::STALL_THRESHOLD,
+                        ),
+                        _ => {}
+                    }
+                    ReloadEnd::NotReplaced
+                },
+                |_| {
+                    hold.while_stands(|| exits.fetch_add(1, Ordering::SeqCst))
+                        .is_some()
+                },
+            );
+            let exited = exits.load(Ordering::SeqCst);
+            if case == "stays stalled" {
+                assert_eq!((end, exited), (WedgeEnd::Exit("chariox.service".into()), 1));
+            } else {
+                assert_eq!((end, exited), (WedgeEnd::HoldEnded, 0), "{case}: no exit");
+            }
+        }
+        assert!(
+            take_marker(dir.path()).is_some(),
+            "only the exit kept its reason"
+        );
+    }
+
     #[test]
     fn a_failed_lookup_does_not_disable_recovery_for_later_wedges() {
         let dir = tempfile::tempdir().unwrap();
-        let hold = Hold::new();
+        let hold = TestHold::new();
         let first = supervised_recovery(
             answers(&[None]),
             &record(&dir, 1, 310_000),
