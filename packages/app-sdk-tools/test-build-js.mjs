@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -39,22 +42,73 @@ test('build-node bundles a TypeScript App into standalone ESM with external char
     assert.match(bundled, /chariox:app\/state@1\.0\.0/);
     assert.match(bundled, /chariox:app\/registry@1\.0\.0/);
 
-    // Verify collected dependency notices, MPL source copy, and SDK license survived into outputDir/notices.
-    const mitNotice = await readFile(join(outDir, 'notices/npm/tiny-mit-1.2.3/LICENSE'), 'utf8');
+    // Verify collected dependency notices, MPL source copy, and SDK license survived into <output>.notices.
+    const noticesDir = `${output}.notices`;
+    const mitNotice = await readFile(join(noticesDir, 'npm/tiny-mit-1.2.3/LICENSE'), 'utf8');
     assert.match(mitNotice, /Copyright Example Tiny MIT Author/);
-    const mplNotice = await readFile(join(outDir, 'notices/npm/tiny-mpl-2.0.0/LICENSE'), 'utf8');
+    const mplNotice = await readFile(join(noticesDir, 'npm/tiny-mpl-2.0.0/LICENSE'), 'utf8');
     assert.match(mplNotice, /Mozilla Public License Version 2\.0/);
-    const mplSource = await readFile(join(outDir, 'notices/npm/tiny-mpl-2.0.0/sources/index.js'), 'utf8');
+    const mplSource = await readFile(join(noticesDir, 'npm/tiny-mpl-2.0.0/sources/index.js'), 'utf8');
     assert.match(mplSource, /mpl-ok/);
-    const inventory = JSON.parse(await readFile(join(outDir, 'notices/npm/inventory.json'), 'utf8'));
+    const inventory = JSON.parse(await readFile(join(noticesDir, 'npm/inventory.json'), 'utf8'));
     assert.deepEqual(
       inventory.map(item => item.name).sort(),
       ['tiny-mit', 'tiny-mpl'],
     );
-    const sdkLicense = await readFile(join(outDir, 'notices/chariox-sdk/LICENSE'), 'utf8');
+    const sdkLicense = await readFile(join(noticesDir, 'chariox-sdk/LICENSE'), 'utf8');
     assert.ok(sdkLicense.length > 0);
-    const buildMeta = JSON.parse(await readFile(join(outDir, 'notices/chariox-sdk/BUILD.json'), 'utf8'));
+    const buildMeta = JSON.parse(await readFile(join(noticesDir, 'chariox-sdk/BUILD.json'), 'utf8'));
     assert.equal(buildMeta.engine, 'node');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('build-node keeps sibling hand-maintained files intact and isolates concurrent bundle notices in one directory', async () => {
+  const directory = await mkdtemp(join(scratchBase(), 'app-concurrent-notices-test-'));
+  try {
+    const outDir = join(directory, 'runtime');
+    const sharedNotices = join(outDir, 'notices');
+    await mkdir(sharedNotices, { recursive: true });
+    await writeFile(join(sharedNotices, 'hand-maintained.txt'), 'owner-written notice\n');
+    await writeFile(join(outDir, 'README.txt'), 'keep me\n');
+
+    for (const [pkg, tag] of [['dep-alpha', 'alpha-ok'], ['dep-beta', 'beta-ok']]) {
+      const pkgDir = join(directory, 'node_modules', pkg);
+      await mkdir(pkgDir, { recursive: true });
+      await writeFile(
+        join(pkgDir, 'package.json'),
+        JSON.stringify({ name: pkg, version: '1.0.0', main: 'index.js', license: 'MIT' }),
+      );
+      await writeFile(join(pkgDir, 'LICENSE'), `MIT License — ${pkg}\n`);
+      await writeFile(join(pkgDir, 'index.js'), `export const tag = "${tag}";\n`);
+    }
+
+    const alphaEntry = join(directory, 'alpha.ts');
+    const betaEntry = join(directory, 'beta.ts');
+    await writeFile(alphaEntry, 'import { tag } from "dep-alpha"; export const handlers = { register() { return tag; } };\n');
+    await writeFile(betaEntry, 'import { tag } from "dep-beta"; export const handlers = { register() { return tag; } };\n');
+
+    const alphaOut = join(outDir, 'alpha.mjs');
+    const betaOut = join(outDir, 'beta.mjs');
+    const env = { ...process.env, TMPDIR: scratchBase() };
+    await Promise.all([
+      execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', alphaEntry, alphaOut], { env }),
+      execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', betaEntry, betaOut], { env }),
+    ]);
+
+    // Rebuild alpha.mjs in place and ensure neither sibling hand-maintained files nor beta's notices are touched.
+    await execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', alphaEntry, alphaOut], { env });
+
+    assert.equal(await readFile(join(sharedNotices, 'hand-maintained.txt'), 'utf8'), 'owner-written notice\n');
+    assert.equal(await readFile(join(outDir, 'README.txt'), 'utf8'), 'keep me\n');
+
+    const alphaInv = JSON.parse(await readFile(join(`${alphaOut}.notices`, 'npm/inventory.json'), 'utf8'));
+    const betaInv = JSON.parse(await readFile(join(`${betaOut}.notices`, 'npm/inventory.json'), 'utf8'));
+    assert.deepEqual(alphaInv.map(item => item.name), ['dep-alpha']);
+    assert.deepEqual(betaInv.map(item => item.name), ['dep-beta']);
+    assert.match(await readFile(join(`${alphaOut}.notices`, 'npm/dep-alpha-1.0.0/LICENSE'), 'utf8'), /dep-alpha/);
+    assert.match(await readFile(join(`${betaOut}.notices`, 'npm/dep-beta-1.0.0/LICENSE'), 'utf8'), /dep-beta/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -68,8 +122,8 @@ test('build-node refuses GPL and unlicensed bundled dependencies and preserves t
     await writeFile(join(dependency, 'index.js'), 'export const value = 1;');
     const entry = join(directory, 'app.js');
     const output = join(directory, 'index.mjs');
-    const existingNotice = join(directory, 'notices/keep.txt');
-    await mkdir(join(directory, 'notices'), { recursive: true });
+    const existingNotice = join(`${output}.notices`, 'keep.txt');
+    await mkdir(`${output}.notices`, { recursive: true });
     await writeFile(existingNotice, 'prior notice');
     await writeFile(
       entry,
@@ -141,7 +195,7 @@ test('scaffold -> build-node -> pack -> validate succeeds end-to-end when chario
     assert.equal(manifest.runtime.entry, 'runtime/index.mjs');
     assert.equal(manifest.brokerContract, '1.0.0');
     assert.deepEqual(manifest.requiredFeatures, ['node-v8']);
-    const noticesPresent = await readFile(join(project, 'bundle/runtime/notices/chariox-sdk/BUILD.json'), 'utf8');
+    const noticesPresent = await readFile(join(project, 'bundle/runtime/index.mjs.notices/chariox-sdk/BUILD.json'), 'utf8');
     assert.equal(JSON.parse(noticesPresent).engine, 'node');
   } finally {
     await rm(directory, { recursive: true, force: true });

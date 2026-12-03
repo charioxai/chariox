@@ -17,7 +17,9 @@ export const bootArtifacts = new Map([
   ['chariox-managed-bootstrap', '/usr/local/bin/chariox-managed-bootstrap'],
   ['chariox-enrollment-observer', '/usr/lib/chariox/enrollment-evidence.mjs'],
   ['chariox-managed-bootstrap.service', '/etc/systemd/system/chariox-managed-bootstrap.service'],
-  // The kernel opens its App workers beside its own executable (WasmRuntime::beside_kernel, NodeRuntime::beside_kernel).
+  // The kernel opens its App workers beside its own executable (WasmRuntime::beside_kernel, NodeRuntime::beside_kernel)
+  // and managed bootstrap verifies the complete three-binary App artifact set.
+  ['chariox-app-package', '/usr/local/bin/chariox-app-package'],
   ['chariox-app-wasm-worker', '/usr/local/bin/chariox-app-wasm-worker'],
   ['chariox-app-node-worker', '/usr/local/bin/chariox-app-node-worker'],
   ['chariox-build-attestation', '/usr/lib/chariox/build-attestation.json'],

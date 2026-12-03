@@ -2671,3 +2671,217 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
         "unexpected lock error: {lock_err:?}"
     );
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use std::process::Command;
+
+    let temp = crate::test_support::TestTempDir::new("boot-release-evidence-parity");
+    let root = temp.path();
+    let inputs = root.join("inputs");
+    let source = root.join("source");
+    let packaged_dir = root.join("packaged");
+    fs::create_dir_all(&inputs).unwrap();
+    fs::create_dir_all(&source).unwrap();
+
+    for (name, content) in [
+        ("chariox-kernel", "#!/bin/sh\nexit 0\n"),
+        ("chariox-managed-bootstrap", "#!/bin/sh\nexit 0\n"),
+        ("chariox-relay", "#!/bin/sh\nexit 0\n"),
+        ("chariox-app-package", "#!/bin/sh\nexit 0\n"),
+        ("chariox-app-wasm-worker", "#!/bin/sh\nexit 0\n"),
+        ("chariox-app-node-worker", "#!/bin/sh\nexit 0\n"),
+        ("enrollment-observer.mjs", "export {}\n"),
+        (
+            "chariox-managed-bootstrap.service",
+            "[Service]\nExecStart=/usr/local/bin/chariox-managed-bootstrap\n",
+        ),
+    ] {
+        fs::write(inputs.join(name), content).unwrap();
+    }
+
+    fs::write(source.join("README"), "boot release source\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "boot source",
+        ][..],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {:?} failed", args);
+    }
+
+    // Generate a real Ed25519 PKCS#8 PEM key for scripts/package-runtime-release.mjs.
+    let key_pem = inputs.join("signing-key.pem");
+    let keygen = Command::new("node")
+        .args([
+            "-e",
+            "const { generateKeyPairSync } = require('node:crypto'); const fs = require('node:fs'); const { privateKey } = generateKeyPairSync('ed25519'); fs.writeFileSync(process.argv[1], privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });",
+            key_pem.to_str().unwrap(),
+        ])
+        .status()
+        .expect("generate Ed25519 signing key");
+    assert!(keygen.success(), "node Ed25519 keygen failed");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root");
+    let packager = repo_root.join("scripts/package-runtime-release.mjs");
+    let output = Command::new("node")
+        .arg(&packager)
+        .args([
+            "--kernel",
+            inputs.join("chariox-kernel").to_str().unwrap(),
+            "--bootstrap",
+            inputs.join("chariox-managed-bootstrap").to_str().unwrap(),
+            "--enrollment-observer",
+            inputs.join("enrollment-observer.mjs").to_str().unwrap(),
+            "--bootstrap-unit",
+            inputs
+                .join("chariox-managed-bootstrap.service")
+                .to_str()
+                .unwrap(),
+            "--app-package",
+            inputs.join("chariox-app-package").to_str().unwrap(),
+            "--worker",
+            inputs.join("chariox-app-wasm-worker").to_str().unwrap(),
+            "--node-worker",
+            inputs.join("chariox-app-node-worker").to_str().unwrap(),
+            "--relay",
+            inputs.join("chariox-relay").to_str().unwrap(),
+            "--signing-key",
+            key_pem.to_str().unwrap(),
+            "--source",
+            source.to_str().unwrap(),
+            "--output",
+            packaged_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run package-runtime-release.mjs");
+    assert!(
+        output.status.success(),
+        "package-runtime-release.mjs failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse packager output");
+    let digest = summary["digest"].as_str().expect("digest");
+    let release_name = digest.strip_prefix("sha256:").expect("sha256 prefix");
+
+    // Materialize the exact boot-release.mjs versioned layout inside `image/`.
+    let image = root.join("image");
+    let chariox_root = image.join("usr/lib/chariox");
+    let release_root = chariox_root.join("releases").join(release_name);
+    let manifest_bytes = fs::read(packaged_dir.join("release-manifest.json")).unwrap();
+    let manifest_sig = fs::read(packaged_dir.join("release-manifest.sig")).unwrap();
+    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    for artifact in manifest_json["artifacts"].as_array().unwrap() {
+        let name = artifact["name"].as_str().unwrap();
+        let rel_path = artifact["path"]
+            .as_str()
+            .unwrap()
+            .strip_prefix('/')
+            .unwrap();
+        let dest = release_root.join(rel_path);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(packaged_dir.join("artifacts").join(name), &dest).unwrap();
+    }
+    let release_meta = release_root.join("usr/lib/chariox");
+    fs::create_dir_all(&release_meta).unwrap();
+    fs::write(release_meta.join("release-manifest.json"), &manifest_bytes).unwrap();
+    fs::write(release_meta.join("release-manifest.sig"), &manifest_sig).unwrap();
+    let builder_pub = fs::read(packaged_dir.join("artifacts/chariox-builder-public-key")).unwrap();
+    fs::write(release_meta.join("release-public-key"), &builder_pub).unwrap();
+
+    // Outside-image trusted builder public key pin.
+    let trusted_builder_key = root.join("trusted-builder-public-key");
+    fs::write(&trusted_builder_key, &builder_pub).unwrap();
+
+    symlink(
+        format!("releases/{release_name}"),
+        chariox_root.join("current"),
+    )
+    .unwrap();
+    for (target, facade) in [
+        (
+            "current/usr/lib/chariox/release-manifest.json",
+            chariox_root.join("release-manifest.json"),
+        ),
+        (
+            "current/usr/lib/chariox/release-manifest.sig",
+            chariox_root.join("release-manifest.sig"),
+        ),
+        (
+            "current/usr/lib/chariox/release-public-key",
+            chariox_root.join("release-public-key"),
+        ),
+    ] {
+        symlink(target, facade).unwrap();
+    }
+    let kernel_facade = image.join("usr/local/bin/chariox-kernel");
+    fs::create_dir_all(kernel_facade.parent().unwrap()).unwrap();
+    symlink(
+        "../../../usr/lib/chariox/current/usr/local/bin/chariox-kernel",
+        &kernel_facade,
+    )
+    .unwrap();
+
+    let verified = super::release::verify_release_evidence_with_kernel_manifest_path(
+        &chariox_root.join("release-manifest.json"),
+        &chariox_root.join("release-manifest.sig"),
+        &chariox_root.join("release-public-key"),
+        digest,
+        &kernel_facade,
+        Path::new("/usr/local/bin/chariox-kernel"),
+        Some(&trusted_builder_key),
+    )
+    .expect("package-runtime-release.mjs output must pass managed_bootstrap verification");
+    assert_eq!(verified.digest, digest);
+    assert_eq!(
+        verified.source_commit,
+        summary["sourceCommit"].as_str().unwrap()
+    );
+    assert_eq!(
+        verified.source_tree,
+        summary["sourceTree"].as_str().unwrap()
+    );
+    assert!(verified.manifest_signature_verified);
+    assert!(verified.manifest_digest_verified);
+    assert!(verified.kernel_artifact_verified);
+
+    // Tampering with chariox-app-node-worker inside the release must fail closed.
+    fs::write(
+        release_root.join("usr/local/bin/chariox-app-node-worker"),
+        "tampered node worker\n",
+    )
+    .unwrap();
+    let tampered = super::release::verify_release_evidence_with_kernel_manifest_path(
+        &chariox_root.join("release-manifest.json"),
+        &chariox_root.join("release-manifest.sig"),
+        &chariox_root.join("release-public-key"),
+        digest,
+        &kernel_facade,
+        Path::new("/usr/local/bin/chariox-kernel"),
+        Some(&trusted_builder_key),
+    );
+    assert!(
+        tampered.is_err(),
+        "tampered chariox-app-node-worker must be rejected by managed_bootstrap verification"
+    );
+}

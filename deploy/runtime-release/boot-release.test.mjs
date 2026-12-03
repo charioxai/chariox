@@ -6,8 +6,8 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 const sha = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`
-const names = ['chariox-kernel', 'chariox-managed-bootstrap', 'chariox-managed-bootstrap.service', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'chariox-build-attestation', 'chariox-build-attestation-signature', 'chariox-builder-public-key', 'chariox-enrollment-observer']
-const paths = ['/usr/local/bin/chariox-kernel', '/usr/local/bin/chariox-managed-bootstrap', '/etc/systemd/system/chariox-managed-bootstrap.service', '/usr/local/bin/chariox-app-wasm-worker', '/usr/local/bin/chariox-app-node-worker', '/usr/lib/chariox/build-attestation.json', '/usr/lib/chariox/build-attestation.sig', '/usr/lib/chariox/builder-public-key', '/usr/lib/chariox/enrollment-evidence.mjs']
+const names = ['chariox-kernel', 'chariox-managed-bootstrap', 'chariox-managed-bootstrap.service', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'chariox-build-attestation', 'chariox-build-attestation-signature', 'chariox-builder-public-key', 'chariox-enrollment-observer']
+const paths = ['/usr/local/bin/chariox-kernel', '/usr/local/bin/chariox-managed-bootstrap', '/etc/systemd/system/chariox-managed-bootstrap.service', '/usr/local/bin/chariox-app-package', '/usr/local/bin/chariox-app-wasm-worker', '/usr/local/bin/chariox-app-node-worker', '/usr/lib/chariox/build-attestation.json', '/usr/lib/chariox/build-attestation.sig', '/usr/lib/chariox/builder-public-key', '/usr/lib/chariox/enrollment-evidence.mjs']
 const { privateKey, publicKey } = generateKeyPairSync('ed25519')
 const key = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64')
 async function fixture(t, alter = () => {}) {
@@ -39,6 +39,7 @@ test('the WASM worker installs read-only beside the kernel and a manifest withou
   const { installBootRelease } = await import('./boot-release.mjs')
   const f = await fixture(t)
   await installBootRelease(f.options)
+  assert.equal((await stat(join(f.root, 'usr/lib/chariox/current/usr/local/bin/chariox-app-package'))).mode & 0o777, 0o755)
   assert.equal((await stat(join(f.root, 'usr/lib/chariox/current/usr/local/bin/chariox-app-wasm-worker'))).mode & 0o777, 0o555)
   assert.equal((await stat(join(f.root, 'usr/lib/chariox/current/usr/local/bin/chariox-app-node-worker'))).mode & 0o777, 0o555)
   assert.equal((await stat(join(f.root, 'usr/lib/chariox/current/usr/local/bin/chariox-kernel'))).mode & 0o777, 0o755)

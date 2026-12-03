@@ -163,10 +163,10 @@ fn source_templates_are_reproducible_and_pass_signed_package_admission() {
         serde_json::from_slice(&fs::read(node_source.join("app.json")).unwrap()).unwrap();
     let mut node_files = collect_bundle_files(&node_source.join("bundle"));
     node_files.insert("runtime/index.mjs".into(), node_bytes);
-    let notices_dir = std::path::Path::new(&directory).join("notices");
+    let notices_dir = std::path::Path::new(&directory).join("node-1.mjs.notices");
     if notices_dir.is_dir() {
         for (rel, bytes) in collect_bundle_files(&notices_dir) {
-            node_files.insert(format!("runtime/notices/{rel}"), bytes);
+            node_files.insert(format!("runtime/index.mjs.notices/{rel}"), bytes);
         }
     }
     let node_package = pack(&node_manifest, &node_files, &key, &[], &Limits::default()).unwrap();

@@ -74,18 +74,20 @@ try {
     `${JSON.stringify({ sdkVersion: '0.1.0', engine: 'node', esbuild: esbuildVersion }, null, 2)}\n`,
   );
 
-  // Publish both the bundle and its `notices/` directory beside the output,
-  // atomically replacing them only after bundling and license checks succeed.
+  // Publish the bundle and its per-bundle `<output>.notices/` directory
+  // atomically from a unique staging directory inside outputDir, never
+  // touching a shared sibling `notices/` directory or other bundles' notices.
   const outputPath = resolve(output);
   const outputDir = dirname(outputPath);
-  const temporary = `${outputPath}.pending-${process.pid}`;
-  const noticesTarget = join(outputDir, 'notices');
-  const noticesPending = join(outputDir, `.notices-pending-${process.pid}`);
-  const noticesBackup = join(outputDir, `.notices-prev-${process.pid}`);
+  const noticesTarget = `${outputPath}.notices`;
+  await mkdir(outputDir, { recursive: true });
+  const stageDir = await mkdtemp(join(outputDir, '.chariox-node-stage-'));
+  const stagedBundle = join(stageDir, 'bundle.mjs');
+  const stagedNotices = join(stageDir, 'notices');
+  const noticesBackup = join(stageDir, 'prev-notices');
   try {
-    await mkdir(outputDir, { recursive: true });
-    await writeFile(temporary, await readFile(bundle), { flag: 'wx' });
-    await cp(noticesStage, noticesPending, { recursive: true });
+    await writeFile(stagedBundle, await readFile(bundle), { flag: 'wx' });
+    await cp(noticesStage, stagedNotices, { recursive: true });
     let hadPreviousNotices = false;
     try {
       await rename(noticesTarget, noticesBackup);
@@ -94,22 +96,17 @@ try {
       if (error?.code !== 'ENOENT') throw error;
     }
     try {
-      await rename(noticesPending, noticesTarget);
-      await rename(temporary, outputPath);
+      await rename(stagedNotices, noticesTarget);
+      await rename(stagedBundle, outputPath);
     } catch (error) {
       await rm(noticesTarget, { recursive: true, force: true });
       if (hadPreviousNotices) {
-        await rename(noticesBackup, noticesTarget).catch(() => {});
+        await rename(noticesBackup, noticesTarget);
       }
       throw error;
     }
-    if (hadPreviousNotices) {
-      await rm(noticesBackup, { recursive: true, force: true });
-    }
   } finally {
-    await rm(temporary, { force: true });
-    await rm(noticesPending, { recursive: true, force: true });
-    await rm(noticesBackup, { recursive: true, force: true });
+    await rm(stageDir, { recursive: true, force: true });
   }
 } finally {
   await rm(scratch, { recursive: true, force: true });

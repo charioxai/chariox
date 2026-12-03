@@ -14,12 +14,27 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     ffi::{CString, OsStr},
     fs::File,
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+
+const MIN_SUPPORTED_NODE_MAJOR: u32 = 22;
+
+fn parse_supported_node_major(version: &str) -> Option<u32> {
+    let stripped = version.trim().strip_prefix('v')?;
+    let major = stripped.split('.').next()?.parse::<u32>().ok()?;
+    (major >= MIN_SUPPORTED_NODE_MAJOR).then_some(major)
+}
+
+fn is_executable_regular_file(path: &Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&canonical).ok()?;
+    (meta.is_file() && meta.mode() & 0o111 != 0).then_some(canonical)
+}
 
 pub struct NodeRuntime {
     executable: File,
@@ -79,6 +94,9 @@ impl NodeRuntime {
         if identity.worker_build != build || identity.node_sha256 != expected_node_sha {
             return Err(AotError::Integrity);
         }
+        if parse_supported_node_major(&identity.node_version).is_none() {
+            return Err(AotError::Incompatible);
+        }
         Ok(Self {
             executable,
             #[cfg(target_os = "macos")]
@@ -88,16 +106,68 @@ impl NodeRuntime {
         })
     }
 
-    /// Open `chariox-app-node-worker` beside the kernel executable, using a
-    /// pinned `node` binary beside it (or `CHARIOX_NODE_BIN` when configured).
+    /// Open `chariox-app-node-worker` inside `parent`, resolving Node.js LTS
+    /// in strict precedence:
+    /// 1. Explicit `explicit_node` (`CHARIOX_NODE_BIN`), if non-empty (fails closed if invalid).
+    /// 2. Sibling `<parent>/node`, if present and supported.
+    /// 3. First supported (`>= v22`) executable `node` on `path_env`.
+    pub fn open_beside_dir(
+        parent: &Path,
+        explicit_node: Option<&OsStr>,
+        path_env: Option<&OsStr>,
+    ) -> Result<Self, AotError> {
+        let worker = parent.join("chariox-app-node-worker");
+        if let Some(explicit) = explicit_node.filter(|value| !value.is_empty()) {
+            return Self::open(&worker, Path::new(explicit));
+        }
+
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_candidate = |path: PathBuf| {
+            if let Some(canonical) = is_executable_regular_file(&path) {
+                if seen.insert(canonical.clone()) {
+                    candidates.push(canonical);
+                }
+            }
+        };
+
+        push_candidate(parent.join("node"));
+        if let Some(paths) = path_env {
+            for dir in std::env::split_paths(paths) {
+                push_candidate(dir.join("node"));
+            }
+        }
+
+        let mut last_error = AotError::Runtime;
+        for candidate in candidates {
+            match Self::open(&worker, &candidate) {
+                Ok(runtime) => return Ok(runtime),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Open `chariox-app-node-worker` beside the kernel executable, using
+    /// `CHARIOX_NODE_BIN`, a sibling `node`, `PATH`, or standard system paths.
     pub fn beside_kernel() -> Result<Self, AotError> {
         let kernel = std::env::current_exe()?;
         let parent = kernel.parent().ok_or(AotError::Incompatible)?;
-        let worker = parent.join("chariox-app-node-worker");
-        let node = std::env::var_os("CHARIOX_NODE_BIN")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| parent.join("node"));
-        Self::open(&worker, &node)
+        let explicit = std::env::var_os("CHARIOX_NODE_BIN");
+        if explicit.as_deref().is_some_and(|value| !value.is_empty()) {
+            return Self::open_beside_dir(parent, explicit.as_deref(), None);
+        }
+        let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).collect())
+            .unwrap_or_default();
+        for fallback in ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"] {
+            let dir = PathBuf::from(fallback);
+            if !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+        let joined = std::env::join_paths(&search_dirs).ok();
+        Self::open_beside_dir(parent, None, joined.as_deref())
     }
 
     pub fn identity(&self) -> &NodeRuntimeIdentity {

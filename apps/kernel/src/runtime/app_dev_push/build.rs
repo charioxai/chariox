@@ -98,12 +98,12 @@ pub(super) fn build(
                         return Err("Built Node bundle exceeds the package file limit.".into());
                     }
                     files.insert(name.to_owned(), bytes);
-                    let notices_dir = scratch.0.join("notices");
+                    let notices_dir = scratch.0.join("index.mjs.notices");
                     if notices_dir.is_dir() {
                         let notice_files = developer::read_bundle(&notices_dir, &limits)
                             .map_err(|error| error.message)?;
                         for (rel, notice_bytes) in notice_files {
-                            files.insert(format!("runtime/notices/{rel}"), notice_bytes);
+                            files.insert(format!("{name}.notices/{rel}"), notice_bytes);
                         }
                     }
                 }
