@@ -2212,6 +2212,114 @@ async fn row664_a_manual_queue_cancellation_racing_readiness_decides_with_the_ac
     runtime.shutdown_cleanup().await.unwrap();
 }
 
+/// Review 1882 r9f (the other cancellers of a task): the owner cancels the continuation's task
+/// from the agent's pane while the restarted provider's readiness, which read the task as
+/// Working, is about to activate the continuation. The cancellation commits after the
+/// activation decision: the turn readiness starts is cancelled as the task's active turn.
+#[tokio::test]
+async fn row664_an_owner_task_cancellation_racing_readiness_commits_after_the_activation_decision()
+{
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = loader_turn_before_a_restart(
+        "row664-owner-cancel-races-readiness",
+        &config,
+        StoppedAt::TaskBound,
+    )
+    .await;
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    runtime.recover_durable_runtime_after_restart().await;
+    await_the_continuation_in_the_room(&runtime, &turn).await;
+    runtime
+        .owned
+        .finish_provider_launch_success(&started, None)
+        .unwrap();
+    let race = Arc::new(std::sync::Mutex::new(None));
+    let hook_race = Arc::clone(&race);
+    let racer = ReadinessRacer::of(&runtime, &turn, &started);
+    super::super::agent_owner_cancellation::AFTER_OWNER_TASK_CANCEL_READ.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            *hook_race.lock().unwrap() = Some(racer.pause_after_the_task_read());
+        }));
+    });
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let owner_terminal = runtime
+        .owned
+        .attach(crate::attachment::AttachRequest::new(
+            &turn.session_id,
+            "owner-terminal",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let request = crate::local::CancelAgentTaskRequest {
+        session_id: turn.session_id.clone(),
+        attachment_id: owner_terminal.id().to_owned(),
+        task_id: turn.prompt_id.clone(),
+        revision: runtime
+            .owned
+            .durable_state_store
+            .agent_task(&turn.prompt_id)
+            .unwrap()
+            .expect("the loader turn's task")
+            .revision,
+    };
+    let mut command = crate::runtime::command::KernelCommand::from_local_request(
+        "row664-owner-task-cancel",
+        None,
+        None,
+        &crate::local::LocalDaemonRequest::CancelAgentTask(request.clone()),
+    );
+    command.caller.user_id = Some(session.owner_user_id().to_owned());
+    command.caller.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+    let cancellation = runtime.cancel_owner_agent_task(&command, request).await;
+    let (readiness, watcher) = race
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or_else(|| panic!("the cancellation read the task: {cancellation:?}"));
+    let cancelled_inside_the_decision = watcher.join().unwrap();
+    let activated = readiness.join().unwrap().expect("readiness ends");
+    assert!(
+        !cancelled_inside_the_decision,
+        "the owner's cancellation never commits between readiness reading the task and activating its turn"
+    );
+    assert!(
+        activated,
+        "readiness, which read the task Working, starts the continuation"
+    );
+    cancellation.expect("the owner cancels the task");
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_task(&turn.prompt_id)
+        .unwrap()
+        .expect("the loader turn's task");
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+        "{task:?}"
+    );
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    assert!(
+        !session
+            .queued_prompts_for_agent(&turn.agent_id)
+            .is_some_and(|queued| queued.iter().any(|prompt| prompt.id() == continuation_id)),
+        "the continuation is not left queued"
+    );
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
 /// The restarted provider's readiness to start `turn`'s queued continuation, raced against a
 /// cancellation of the continuation's task.
 struct ReadinessRacer {

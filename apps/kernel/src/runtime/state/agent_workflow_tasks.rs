@@ -314,14 +314,15 @@ impl KernelRuntimeState {
                     .agent_task_workflow(&task.task_id)?
                     .is_some_and(|(id, _)| id == run)
             {
-                let Outcome::Task(cancelled) =
-                    self.owned
-                        .durable_state_store
-                        .agent_lifecycle(Operation::CancelTask {
-                            task: task.task_id,
-                            owner: owner.clone(),
-                            revision: task.revision,
-                        })?
+                let Outcome::Task(cancelled) = self.owned.commit_task_cancellation(
+                    room,
+                    &task.agent_id,
+                    Operation::CancelTask {
+                        task: task.task_id,
+                        owner: owner.clone(),
+                        revision: task.revision,
+                    },
+                )?
                 else {
                     unreachable!()
                 };

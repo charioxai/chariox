@@ -9,6 +9,23 @@ thread_local! {
     pub(super) static AFTER_PARKED_STOP_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
 }
 impl KernelRuntimeOwnedState {
+    /// Commits `cancellation`, which ends a task of `room`'s `agent`, under the prompt-owner
+    /// lock queued activation decides in: the task's queued turn either started first, and is
+    /// then the task's active turn for the canceller to end, or readiness reads the task
+    /// Cancelled and leaves the turn queued for the canceller to remove.
+    pub(super) fn commit_task_cancellation(
+        &self,
+        room: &str,
+        agent: &str,
+        cancellation: Operation,
+    ) -> Result<Outcome, DaemonError> {
+        let session = self.session_store.get_session(room)?;
+        self.prompt_state_owner
+            .with_active_prompt(&session, agent, |_| {
+                self.durable_state_store.agent_lifecycle(cancellation)
+            })
+    }
+
     /// A01-S01: removed queued prompts never reached a provider. A wake or
     /// message one carried goes back to the inbox as a refused attempt: a
     /// terminal task then expires it and a live receiver gets it later, so it
@@ -221,15 +238,9 @@ impl KernelRuntimeState {
                 .owned
                 .cancel_initiator(&request.attachment_id)
                 .cancel_task(task.task_id, owner.clone(), task.revision);
-            // Queued activation decides under the prompt owner whether the task's turn may start;
-            // committing there too, either the turn already started, and is cancelled below as
-            // an active turn, or it reads the task Cancelled and stays queued for this Stop.
             let Outcome::Task(cancelled) =
                 self.owned
-                    .prompt_state_owner
-                    .with_active_prompt(&session, agent, |_| {
-                        self.owned.durable_state_store.agent_lifecycle(cancel)
-                    })?
+                    .commit_task_cancellation(session.id(), agent, cancel)?
             else {
                 unreachable!()
             };
