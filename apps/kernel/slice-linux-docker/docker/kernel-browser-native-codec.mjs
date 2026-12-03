@@ -18,7 +18,7 @@ function run(command,args,environment,timeoutMs){
  });
 }
 
-async function prepare({worker,python,root,environment,execute}){
+async function prepare({worker,python,root,environment,execute,explicit}){
  const initial=await execute(worker,probeArgs,environment,15_000);
  if(initial.error)throw Error('codec probe spawn');
  if(initial.expired)throw Error('codec probe timeout');
@@ -26,6 +26,8 @@ async function prepare({worker,python,root,environment,execute}){
  // Row 497: the codec library itself does not load (an FFmpeg or x264 ABI this build did not use): no retry or download
  // changes that. Anything else (a missing OpenH264, a timeout, a failed download) can pass on a later setup.
  if(/^MD-DISPLAY: native codec unavailable: requires lib/m.test(initial.stderr))throw Object.assign(Error('codec incompatible'),{incompatible:true});
+ // An explicit OpenH264 library or encoder is the operator's choice: nothing is downloaded in its place.
+ if(explicit)throw Error('codec probe');
  const installed=await execute(python,[installer,'--root',root],environment,45_000);
  const codec=installed.stdout.trim(),expected=path.join(root,'libopenh264.so.8');
  if(installed.error||installed.expired||installed.code!==0||codec!==expected)throw Error('codec install');
@@ -35,13 +37,13 @@ async function prepare({worker,python,root,environment,execute}){
 }
 
 export async function prepareNativeCodecEnvironment({worker,environment=process.env,python=environment.CHARIOX_BROWSER_DISPLAY_PYTHON||'python3',run:execute=run}={}){
- if(environment.CHARIOX_BROWSER_DISPLAY_OPENH264||environment.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER)return environment;
+ const explicit=Boolean(environment.CHARIOX_BROWSER_DISPLAY_OPENH264||environment.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER);
  const root=environment.CHARIOX_BROWSER_DISPLAY_CODEC_ROOT;
- if(!path.isAbsolute(worker??'')||!path.isAbsolute(root??''))throw Object.assign(Error('MP-08/MP-10: native browser display codec state is unavailable; retry after kernel setup'),{nativeStage:'native_codec_unavailable'});
- const key=`${worker}\0${root}\0${python}`;
+ if(!path.isAbsolute(worker??'')||!explicit&&!path.isAbsolute(root??''))throw Object.assign(Error('MP-08/MP-10: native browser display codec state is unavailable; retry after kernel setup'),{nativeStage:'native_codec_unavailable'});
+ const key=[worker,root,python,environment.CHARIOX_BROWSER_DISPLAY_OPENH264,environment.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER].join('\0');
  let setup=setups.get(key);
  if(!setup){
-  setup=prepare({worker,python,root,environment,execute});
+  setup=prepare({worker,python,root,environment,execute,explicit});
   setups.set(key,setup);
   setup.catch(()=>{if(setups.get(key)===setup)setups.delete(key);});
  }

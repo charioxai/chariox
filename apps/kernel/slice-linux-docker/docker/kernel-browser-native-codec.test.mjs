@@ -23,14 +23,28 @@ test('MP-08/MP-10 installs a missing default codec before retrying the native wo
  assert.equal(calls.length,3,'a warm process reuses the successful probe and install');
 });
 
-test('MP-08/MP-10 explicit library and encoder overrides skip codec setup',async()=>{
+// Row 497 review: an explicit OpenH264 or encoder choice downloads nothing, but its codec library is still probed: a
+// library that does not load (a missing x264 soname) is incompatible, a timed-out or failed probe stays retryable.
+test('Row 497 explicit library and encoder overrides are probed and classified without codec setup',async()=>{
+ const abi='MD-DISPLAY: native codec unavailable: requires libx264.so.164 ABI; install that library or rebuild the kernel for this distribution\nMD-DISPLAY: native stage native_codec_unavailable\n';
  for(const environment of [
   {CHARIOX_BROWSER_DISPLAY_OPENH264:'/owned/custom/libopenh264.so.8'},
   {CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER:'libx264'},
  ]){
-  let calls=0;
-  assert.equal(await prepareNativeCodecEnvironment({worker:'/kernel/worker',environment,run:async()=>{calls++;throw Error('unexpected codec setup')}}),environment);
-  assert.equal(calls,0);
+  const calls=[];
+  const probed=answer=>async(command,args,env)=>{calls.push({args,env});assert.equal(args[0],'--display-native-codec-probe','an explicit choice downloads nothing');return answer;};
+  assert.equal(await prepareNativeCodecEnvironment({worker:'/kernel/worker',environment,run:probed({code:0,stdout:'',stderr:''})}),environment);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].env,environment,'the probe sees the explicit choice');
+  let attempt=0;
+  const failure=async answer=>{
+   // A fresh worker each time: a probe that passed is reused, one that failed is asked again.
+   try{await prepareNativeCodecEnvironment({worker:`/kernel/worker-${++attempt}`,environment,run:probed(answer)});}catch(error){return hostFailureMessage(error);}
+   assert.fail('setup succeeded');
+  };
+  assert.match(await failure({code:1,stdout:'',stderr:abi}),/\(Error native_worker_native_codec_incompatible\)$/);
+  assert.match(await failure({code:null,stdout:'',stderr:'',expired:true}),/\(Error native_worker_native_codec_unavailable\)$/);
+  assert.match(await failure({code:1,stdout:'',stderr:'MD-DISPLAY: native stage native_codec_unavailable\n'}),/\(Error native_worker_native_codec_unavailable\)$/);
  }
 });
 
