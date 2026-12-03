@@ -276,6 +276,7 @@ fn validate_schedule_object_schema(
         "if",
         "then",
         "else",
+        "dependencies",
         "dependentSchemas",
         "dependentRequired",
         "patternProperties",

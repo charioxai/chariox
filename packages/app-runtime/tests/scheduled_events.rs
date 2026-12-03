@@ -1177,6 +1177,39 @@ fn subscription_standing_and_lifecycle_standing_are_independent_and_route_cleanu
         "properties": { "occurrenceId": { "type": "string", "pattern": "^fixed$" } }
     }))
     .is_err());
+    // Draft-7 `dependencies` on an otherwise closed schema declaring all 8 fields MUST be rejected!
+    assert!(validate_schedule_event_schema(&json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "scheduleId",
+            "occurrenceId",
+            "eventName",
+            "slotMs",
+            "firedAtMs",
+            "missedFires",
+            "totalMissedFires",
+            "missedFiresTruncated"
+        ],
+        "properties": {
+            "scheduleId": { "type": "string" },
+            "occurrenceId": { "type": "string" },
+            "eventName": { "type": "string" },
+            "slotMs": { "type": "integer" },
+            "firedAtMs": { "type": "integer" },
+            "missedFires": { "type": "integer", "minimum": 0 },
+            "totalMissedFires": { "type": "integer", "minimum": 0 },
+            "missedFiresTruncated": { "type": "boolean" }
+        },
+        "dependencies": {
+            "slotMs": {
+                "properties": {
+                    "totalMissedFires": { "maximum": 50000 }
+                }
+            }
+        }
+    }))
+    .is_err());
     assert!(validate_schedule_event_schema(&json!({
         "type": "object",
         "properties": {
