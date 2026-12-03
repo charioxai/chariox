@@ -297,7 +297,7 @@ impl KernelRuntimeOwnedState {
             .load_prompt_settlement_event(session_id, agent_id, prompt_id)?
             .is_none()
         {
-            match ended_turn.failure.clone() {
+            let written = match ended_turn.failure.clone() {
                 Some(failure) => self.record_failed_prompt_settlement(
                     session_id,
                     agent_id,
@@ -312,6 +312,19 @@ impl KernelRuntimeOwnedState {
                     ended_turn.provider_run_id.as_deref(),
                 ),
             }?;
+            if written == crate::history::PromptSettlementWrite::Skipped {
+                // With history capture off no turn's outcome survives a restart. The durable
+                // removal alone keeps the turn from running again, so it is let go all the same.
+                crate::logging::debug_with_fields(
+                    "daemon.history",
+                    "history capture is off; an ended turn's outcome is not stored",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "prompt_id": prompt_id,
+                    }),
+                );
+            }
         }
         // Only one caller gets it, so its queue is promoted once.
         let Some(ended_turn) = self
@@ -728,7 +741,7 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         prompt: &crate::session::PromptQueueItem,
         provider_run_id: Option<&str>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::history::PromptSettlementWrite, DaemonError> {
         self.record_prompt_ending_settlement(
             session_id,
             agent_id,
@@ -745,7 +758,7 @@ impl KernelRuntimeOwnedState {
         prompt: &crate::session::PromptQueueItem,
         provider_run_id: Option<&str>,
         ending: PromptEnding,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::history::PromptSettlementWrite, DaemonError> {
         // The kernel's failed-delivery mark ends its turn with that failure, as it failed the
         // step, whichever path (a later Stop, restart recovery) finalizes it.
         if let Some(reason) = prompt
@@ -798,7 +811,7 @@ impl KernelRuntimeOwnedState {
         prompt: &crate::session::PromptQueueItem,
         provider_run_id: Option<&str>,
         failure: crate::provider::TurnOutcome,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::history::PromptSettlementWrite, DaemonError> {
         self.record_prompt_settlement(
             session_id,
             agent_id,
@@ -817,7 +830,7 @@ impl KernelRuntimeOwnedState {
         provider_run_id: Option<&str>,
         status: crate::git_observer::CompletedTurnSettlementStatus,
         failure: Option<crate::provider::TurnOutcome>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::history::PromptSettlementWrite, DaemonError> {
         if let Some(run) = provider_run_id.and_then(|id| self.provider_store.get_run(id).ok()) {
             crate::app::clear_claude_context_delivery_for_settled_prompt(&run, prompt.id());
         }
@@ -846,7 +859,7 @@ impl KernelRuntimeOwnedState {
             .mode
             == crate::config::HistoryArchiveMode::External;
         // Acknowledged: a held turn is let go only once history stored its outcome.
-        if let Err(error) = self.operational_history_store.append_prompt_settlement(
+        let written = match self.operational_history_store.append_prompt_settlement(
             archive_enabled,
             session_id,
             agent_id,
@@ -856,18 +869,21 @@ impl KernelRuntimeOwnedState {
             status.as_str(),
             failure.as_ref(),
         ) {
-            crate::logging::warn_with_fields(
-                "daemon.history",
-                "failed to persist prompt settlement history event",
-                serde_json::json!({
-                    "session_id": session_id,
-                    "agent_id": agent_id,
-                    "prompt_id": prompt.id(),
-                    "error": error.to_string(),
-                }),
-            );
-            return Err(error);
-        }
+            Ok(written) => written,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.history",
+                    "failed to persist prompt settlement history event",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "prompt_id": prompt.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+                return Err(error);
+            }
+        };
         self.completed_git_turn_snapshots
             .record_prompt_settlement_with_termination(
                 session_id,
@@ -880,7 +896,7 @@ impl KernelRuntimeOwnedState {
                 None,
                 failure,
             );
-        Ok(())
+        Ok(written)
     }
 
     #[cfg(test)]

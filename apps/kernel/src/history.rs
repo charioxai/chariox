@@ -725,6 +725,15 @@ impl Drop for OperationalHistoryWriter {
     }
 }
 
+/// What `OperationalHistoryStore::append_prompt_settlement` did with a settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptSettlementWrite {
+    /// History stored it.
+    Written,
+    /// Operational history capture is off: nothing was stored.
+    Skipped,
+}
+
 #[derive(Debug, Clone)]
 pub struct OperationalHistoryStore {
     path: PathBuf,
@@ -1214,7 +1223,8 @@ impl OperationalHistoryStore {
         }
     }
 
-    /// The prompt's settlement event, acknowledged: `Ok` once history has stored it.
+    /// The prompt's settlement event, acknowledged: `Written` once history has stored it,
+    /// `Skipped` when operational history capture is off and nothing was stored.
     #[allow(
         clippy::too_many_arguments,
         reason = "Preserve the existing record_prompt_settlement operation signature and explicit context arguments"
@@ -1229,7 +1239,12 @@ impl OperationalHistoryStore {
         settled_at_ms: u64,
         status: &str,
         failure: Option<&crate::provider::TurnOutcome>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<PromptSettlementWrite, DaemonError> {
+        let written = if self.capture_enabled() {
+            PromptSettlementWrite::Written
+        } else {
+            PromptSettlementWrite::Skipped
+        };
         let mut metadata = BTreeMap::from([
             (
                 PROMPT_SETTLED_AT_MS_METADATA_KEY.to_string(),
@@ -1287,7 +1302,7 @@ impl OperationalHistoryStore {
                 );
             }
         }
-        Ok(())
+        Ok(written)
     }
 
     pub fn append(&self, event: &HistoryEvent) -> Result<(), DaemonError> {

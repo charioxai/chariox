@@ -429,13 +429,20 @@ mod tests {
     }
 
     async fn running_workflow_fixture(label: &str) -> WorkflowFailureFixture {
+        running_workflow_fixture_with(label, DaemonConfig::for_tests()).await
+    }
+
+    async fn running_workflow_fixture_with(
+        label: &str,
+        config: DaemonConfig,
+    ) -> WorkflowFailureFixture {
         let worktree = TestWorktree(crate::test_support::test_workspace_root().join(format!(
             "chariox-workflow-{label}-{}-{:032x}",
             std::process::id(),
             rand::random::<u128>()
         )));
         std::fs::create_dir_all(&worktree.0).expect("workflow test worktree should exist");
-        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+        let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
         let (session, agent) = KernelSessionService::new(&mut app)
             .create_session(CreateSessionRequest::new(
                 format!("workspace-{label}"),
@@ -1979,6 +1986,105 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "nothing announced the turn's end"
+        );
+    }
+
+    // Review P1 on #1849 (r10c): with history capture off nothing stores the refused turn's
+    // outcome, so it is let go once its removal is durable. Its successor starts, and after a
+    // restart the refused prompt is neither run again nor shown queued or active, and its step
+    // stays failed.
+    #[tokio::test]
+    async fn with_history_capture_off_a_refused_turn_is_not_run_again_after_a_restart() {
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.history.operational.enabled = false;
+        let fixture = running_workflow_fixture_with("refusal-history-off", config).await;
+        let owned = &fixture.runtime.owned;
+        let session_id = fixture.session_id.clone();
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, next_id, run_id) =
+            step_dispatched_onto_gone_codex_thread(&fixture, true).await;
+        let next_id = next_id.expect("a prompt waits behind the step");
+        push_resume_refusal(&fixture, &run_id, &prompt_id);
+        let first = owned.reap_structured_prompt_jobs();
+        assert_eq!(
+            workflow_step_status(&fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Failed),
+            "the step's failure commits"
+        );
+        assert_eq!(
+            first.project_queue_promotions,
+            vec![(session_id.clone(), agent_id.clone())],
+            "the refused turn's queue moves on"
+        );
+        let session = owned.session_store.get_session(&session_id).unwrap();
+        assert_eq!(
+            owned
+                .prompt_state_owner
+                .activate_next_queued_prompt_for_dispatch(&session, &agent_id, None)
+                .unwrap()
+                .map(|prompt| prompt.id().to_string()),
+            Some(next_id.clone()),
+            "the successor starts"
+        );
+        owned
+            .mark_active_prompt_delivery(
+                &session_id,
+                &agent_id,
+                &next_id,
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                Some(format!("provider-run-{next_id}")),
+                None,
+            )
+            .expect("the successor's dispatch is durable");
+        let stored = stored_prompt_state(&fixture, &agent_id);
+        assert_eq!(
+            stored["active_prompt"]["id"].as_str(),
+            Some(next_id.as_str()),
+            "the successor's start is durable"
+        );
+        assert!(
+            stored.get("ended_turn").is_none(),
+            "no stored state keeps the refused turn"
+        );
+
+        let fixture = restarted(fixture).await;
+        let owned = &fixture.runtime.owned;
+        let _recovery = fixture.runtime.spawn_durable_restart_recovery();
+        let passes = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < passes {
+            owned.reap_structured_prompt_jobs();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let session = owned.session_store.get_session(&session_id).unwrap();
+        let (active, queued) = owned.prompt_state_owner.state_parts(&session, &agent_id);
+        let shown = session
+            .active_prompt_for_agent(&agent_id)
+            .into_iter()
+            .chain(
+                session
+                    .queued_prompts_for_agent(&agent_id)
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(active.iter())
+            .chain(queued.iter())
+            .map(|prompt| prompt.id().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            !shown.contains(&prompt_id),
+            "the refused prompt is neither active nor queued after the restart: {shown:?}"
+        );
+        assert!(
+            owned
+                .prompt_state_owner
+                .held_ended_turn(&session_id, &agent_id)
+                .is_none(),
+            "nothing settles the refused turn again"
+        );
+        assert_eq!(
+            workflow_step_status(&fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Failed),
+            "the step's failure survives the restart"
         );
     }
 
