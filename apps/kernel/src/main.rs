@@ -78,7 +78,7 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
             return Ok(());
         }
         kernel_arguments::Command::SourceCommit => {
-            // Set by the farm's artifact and release builds; a live-drill record checks it against the PR head.
+            // Set by the farm's cargo-slot builds and the release bundle build; a live-drill record checks it against the PR head.
             match option_env!("CHARIOX_SOURCE_COMMIT") {
                 Some(commit) => println!("{commit}"),
                 None => {
