@@ -171,11 +171,19 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             Ok(Outcome::Saved)
         }
-        Operation::ReleaseSpawnOfMovedDelegate {
+        Operation::SpawnReceipt {
             parent,
             delegate,
             obligation,
         } => {
+            super::transitions::apply(
+                tx,
+                Operation::DispatchReceipt {
+                    id: obligation.clone(),
+                    accepted: true,
+                    resource: Some(delegate.clone()),
+                },
+            )?;
             let moved: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM agent_moved_delegates WHERE delegate_id=?1)",

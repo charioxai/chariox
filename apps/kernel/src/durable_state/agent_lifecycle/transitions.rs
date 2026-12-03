@@ -868,7 +868,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         | Operation::DelegateUnavailable { .. }
         | Operation::ReleaseSpawn { .. }
         | Operation::ReleaseMovedDelegate { .. }
-        | Operation::ReleaseSpawnOfMovedDelegate { .. }
+        | Operation::SpawnReceipt { .. }
         | Operation::Sweep { .. }
         | Operation::CancelTask { .. }
         | Operation::CancelTaskByAgent { .. }

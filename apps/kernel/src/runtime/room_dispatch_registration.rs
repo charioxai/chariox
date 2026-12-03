@@ -50,19 +50,18 @@ pub(crate) fn receipt(
 
 /// Records that `spawned` took up its parent's delegate obligation `id`. The owner may move the
 /// published agent before this receipt names it; that move's release then found no claim to end,
-/// and the move's record ends the claim here instead.
+/// and the receipt ends the claim itself, in its own transaction.
 pub(crate) fn spawn_receipt(
     store: &DurableKernelStateStore,
     id: Option<&str>,
     spawned: &AgentInstance,
 ) -> Result<(), DaemonError> {
-    receipt(store, id, true, Some(spawned.id()))?;
     let (Some(obligation), Some(parent)) = (id, spawned.parent_agent_id()) else {
-        return Ok(());
+        return receipt(store, id, true, Some(spawned.id()));
     };
     store
         .agent_lifecycle(
-            crate::durable_state::agent_lifecycle::Operation::ReleaseSpawnOfMovedDelegate {
+            crate::durable_state::agent_lifecycle::Operation::SpawnReceipt {
                 parent: parent.into(),
                 delegate: spawned.id().into(),
                 obligation: obligation.into(),

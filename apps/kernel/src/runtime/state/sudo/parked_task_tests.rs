@@ -1731,8 +1731,9 @@ async fn stop_ends_the_task_of_an_agent_whose_delegate_moved_to_another_parent()
 /// named it, in the order a spawn and a concurrent move can interleave. The move found no claim
 /// to end yet; the receipt finds the move's record and ends the old parent's claim itself. With
 /// `back`, the owner moves the lane away and back to its parent first: that ended the spawn's
-/// delegation too.
-async fn spawn_receipt_after_moves(back: bool) {
+/// delegation too. With `failed_write`, the receipt's write fails: Stop on the old parent then
+/// finds no accepted claim on the moved lane and succeeds.
+async fn spawn_receipt_after_moves(back: bool, failed_write: bool) {
     let f = super::tests::fixture_with_run_profile(None, true, "claude", "claude");
     let room = f.request.session_id.clone();
     let orchestrator = f.request.target_agent_id.clone().unwrap();
@@ -1783,12 +1784,59 @@ async fn spawn_receipt_after_moves(back: bool) {
             .unwrap();
     }
     // The spawn's receipt.
-    crate::runtime::room_dispatch_registration::spawn_receipt(
-        &f.state.owned.durable_state_store,
+    let store = &f.state.owned.durable_state_store;
+    if failed_write {
+        store.agent_ledger_sql_for_test(
+            "CREATE TRIGGER fail_spawn_release BEFORE UPDATE ON agent_registrations
+             BEGIN SELECT RAISE(FAIL, 'injected receipt failure'); END;",
+        );
+    }
+    let received = crate::runtime::room_dispatch_registration::spawn_receipt(
+        store,
         obligation.as_deref(),
         &lane,
-    )
-    .unwrap();
+    );
+    if failed_write {
+        assert!(received.is_err(), "the injected failure reaches the spawn");
+        store.agent_ledger_sql_for_test("DROP TRIGGER fail_spawn_release;");
+        let task = store
+            .agent_tasks(Some(&room), Some(&orchestrator))
+            .unwrap()
+            .into_iter()
+            .find(|t| {
+                t.obligations
+                    .iter()
+                    .any(|o| Some(&o.id) == obligation.as_ref())
+            })
+            .unwrap();
+        let accepted: Vec<_> = task
+            .obligations
+            .iter()
+            .filter(|o| o.status == "open" && o.dispatch_state == "accepted")
+            .collect();
+        assert!(
+            accepted.is_empty(),
+            "back={back}: no accepted claim on the moved lane outlives the failed receipt: {accepted:?}"
+        );
+        // Stop on the old parent: its task ends with the resources it claims.
+        let Outcome::Task(cancelled) = store
+            .agent_lifecycle(Operation::CancelTask {
+                task: task.task_id.clone(),
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                revision: task.revision,
+            })
+            .unwrap()
+        else {
+            panic!("cancelled")
+        };
+        let stopped = f.state.cancel_agent_task_resources(&cancelled).await;
+        assert!(
+            stopped.is_ok(),
+            "back={back}: Stop on the old parent succeeds after the failed receipt: {stopped:?}"
+        );
+    } else {
+        received.unwrap();
+    }
     let open: Vec<_> = f
         .state
         .owned
@@ -1797,7 +1845,11 @@ async fn spawn_receipt_after_moves(back: bool) {
         .unwrap()
         .into_iter()
         .flat_map(|t| t.obligations)
-        .filter(|o| o.kind == "delegate" && o.status == "open")
+        .filter(|o| {
+            o.kind == "delegate"
+                && o.status == "open"
+                && o.resource_id.as_deref() == Some(lane.id())
+        })
         .collect();
     assert!(
         open.is_empty(),
@@ -1807,13 +1859,20 @@ async fn spawn_receipt_after_moves(back: bool) {
 
 #[tokio::test]
 async fn a_spawn_receipt_after_the_lane_moved_ends_the_old_parents_claim() {
-    spawn_receipt_after_moves(false).await;
+    spawn_receipt_after_moves(false, false).await;
 }
 
 // Review P2 on #1870: a lane moved away and back before its spawn receipt.
 #[tokio::test]
 async fn a_spawn_receipt_after_the_lane_moved_away_and_back_ends_the_spawn_claim() {
-    spawn_receipt_after_moves(true).await;
+    spawn_receipt_after_moves(true, false).await;
+}
+
+// Review P1 on #1870: the receipt accepts and ends the moved lane's claim in one write, so a
+// failed write leaves no accepted claim behind for Stop on the old parent to trip over.
+#[tokio::test]
+async fn a_failed_spawn_receipt_after_the_lane_moved_leaves_stop_no_accepted_claim() {
+    spawn_receipt_after_moves(false, true).await;
 }
 
 // Review P1 on #1870: the old parent's claim survives a move whose release write failed; the
