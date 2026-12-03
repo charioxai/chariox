@@ -1172,6 +1172,44 @@ struct MacosVnodeFdInfo {
 const MACOS_FWRITE_FLAG: u32 = 0x2;
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosProcListFdsOutcome {
+    /// Non-negative byte count (including genuinely empty `(0, 0)`).
+    Bytes(usize),
+    /// Target process vanished (`ESRCH`).
+    ProcessGone,
+    /// Inspection failed (`ENOMEM`, `EPERM`, `EACCES`, or any other non-zero errno / negative rc).
+    Failed,
+}
+
+/// Decodes the `(rc, errno)` pair returned by `proc_pidinfo(..., PROC_PIDLISTFDS, ...)` after
+/// clearing `errno` to `0` immediately before the call.
+///
+/// Apple's `proc_pidinfo` returns `0` AND sets `errno` on errors (such as `ENOMEM`, `EPERM`,
+/// or `ESRCH`), so `(0, 0)` is the ONLY empty-list result; `(0, ESRCH)` means the process
+/// exited; any other non-zero `errno` fails closed.
+#[cfg(target_os = "macos")]
+fn decode_macos_proc_listfds_return(
+    rc: libc::c_int,
+    errno: Option<i32>,
+) -> MacosProcListFdsOutcome {
+    if rc > 0 {
+        MacosProcListFdsOutcome::Bytes(rc as usize)
+    } else if rc == 0 {
+        match errno {
+            None | Some(0) => MacosProcListFdsOutcome::Bytes(0),
+            Some(libc::ESRCH) => MacosProcListFdsOutcome::ProcessGone,
+            Some(_) => MacosProcListFdsOutcome::Failed,
+        }
+    } else {
+        match errno {
+            Some(libc::ESRCH) => MacosProcListFdsOutcome::ProcessGone,
+            _ => MacosProcListFdsOutcome::Failed,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn list_pid_fds_with<F>(
     initial_hint_bytes: usize,
     mut query: F,
@@ -1315,16 +1353,16 @@ fn inode_has_open_writer(
             continue;
         }
         clear_errno();
-        let fd_bytes =
+        let fd_bytes_rc =
             unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-        if fd_bytes <= 0 {
-            let err = std::io::Error::last_os_error().raw_os_error();
-            if matches!(err, Some(libc::EPERM) | Some(libc::EACCES)) {
-                return Err(());
-            }
-        }
+        let sizing_errno = std::io::Error::last_os_error().raw_os_error();
+        let fd_bytes = match decode_macos_proc_listfds_return(fd_bytes_rc, sizing_errno) {
+            MacosProcListFdsOutcome::Bytes(n) => n,
+            MacosProcListFdsOutcome::ProcessGone => continue,
+            MacosProcListFdsOutcome::Failed => return Err(()),
+        };
         if fd_bytes > 0 {
-            let fds = list_pid_fds_with(fd_bytes as usize, |buf| {
+            let fds = list_pid_fds_with(fd_bytes, |buf| {
                 clear_errno();
                 let actual_fd_bytes = unsafe {
                     libc::proc_pidinfo(
@@ -1335,17 +1373,11 @@ fn inode_has_open_writer(
                         std::mem::size_of_val(buf) as libc::c_int,
                     )
                 };
-                if actual_fd_bytes < 0 {
-                    Err(std::io::Error::last_os_error().raw_os_error())
-                } else if actual_fd_bytes == 0 {
-                    let err = std::io::Error::last_os_error().raw_os_error();
-                    if matches!(err, Some(libc::EPERM) | Some(libc::EACCES)) {
-                        Err(err)
-                    } else {
-                        Ok(0)
-                    }
-                } else {
-                    Ok((actual_fd_bytes as usize) / fd_entry_size)
+                let err = std::io::Error::last_os_error().raw_os_error();
+                match decode_macos_proc_listfds_return(actual_fd_bytes, err) {
+                    MacosProcListFdsOutcome::Bytes(n) => Ok(n / fd_entry_size),
+                    MacosProcListFdsOutcome::ProcessGone => Err(Some(libc::ESRCH)),
+                    MacosProcListFdsOutcome::Failed => Err(err.or(Some(libc::EIO))),
                 }
             })?;
 
@@ -2262,5 +2294,65 @@ mod macos_writer_scan_tests {
             }),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn macos_decode_proc_listfds_return_distinguishes_empty_esrch_and_failures() {
+        // (0, 0) => genuinely empty FD list.
+        assert_eq!(
+            decode_macos_proc_listfds_return(0, Some(0)),
+            MacosProcListFdsOutcome::Bytes(0)
+        );
+        assert_eq!(
+            decode_macos_proc_listfds_return(0, None),
+            MacosProcListFdsOutcome::Bytes(0)
+        );
+        // (0, ESRCH) => vanished process.
+        assert_eq!(
+            decode_macos_proc_listfds_return(0, Some(libc::ESRCH)),
+            MacosProcListFdsOutcome::ProcessGone
+        );
+        // (0, ENOMEM) and (0, EPERM) => fail closed!
+        assert_eq!(
+            decode_macos_proc_listfds_return(0, Some(libc::ENOMEM)),
+            MacosProcListFdsOutcome::Failed
+        );
+        assert_eq!(
+            decode_macos_proc_listfds_return(0, Some(libc::EPERM)),
+            MacosProcListFdsOutcome::Failed
+        );
+        // Positive byte count succeeds; negative return fails closed (except ESRCH).
+        assert_eq!(
+            decode_macos_proc_listfds_return(128, Some(0)),
+            MacosProcListFdsOutcome::Bytes(128)
+        );
+        assert_eq!(
+            decode_macos_proc_listfds_return(-1, Some(libc::EACCES)),
+            MacosProcListFdsOutcome::Failed
+        );
+
+        // Verify `list_pid_fds_with` wired through the exact production decoder fails closed
+        // on `(0, ENOMEM)` and `(0, EPERM)` while treating `(0, 0)` and `(0, ESRCH)` as empty.
+        let fd_entry_size = std::mem::size_of::<libc::proc_fdinfo>();
+        for (rc, err, expect_ok) in [
+            (0, Some(0), true),
+            (0, Some(libc::ESRCH), true),
+            (0, Some(libc::ENOMEM), false),
+            (0, Some(libc::EPERM), false),
+        ] {
+            let res = list_pid_fds_with(
+                fd_entry_size,
+                |_buf| match decode_macos_proc_listfds_return(rc, err) {
+                    MacosProcListFdsOutcome::Bytes(n) => Ok(n / fd_entry_size),
+                    MacosProcListFdsOutcome::ProcessGone => Err(Some(libc::ESRCH)),
+                    MacosProcListFdsOutcome::Failed => Err(err.or(Some(libc::EIO))),
+                },
+            );
+            assert_eq!(
+                res.is_ok(),
+                expect_ok,
+                "list_pid_fds_with for rc={rc}, errno={err:?} had unexpected outcome"
+            );
+        }
     }
 }

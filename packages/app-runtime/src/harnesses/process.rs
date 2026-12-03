@@ -33,6 +33,7 @@ pub(super) struct ProcessOutput {
 #[derive(Debug, Clone)]
 struct ProcInfo {
     ppid: u32,
+    #[cfg(not(target_os = "linux"))]
     pgid: u32,
     #[cfg(target_os = "macos")]
     uid: u32,
@@ -96,8 +97,10 @@ struct ExecutionDomainState {
     /// Active numeric PID anchor for the root harness; retired to `None` as soon as the
     /// root is reaped so retries can never match a reused PID.
     root_pid: Option<u32>,
-    /// Active PGID anchor (`pgid == root_pid`); retired to `None` as soon as the root is
-    /// reaped so retries can never match a reused process group.
+    /// Active PGID anchor (`pgid == root_pid`) on non-Linux targets; retired to `None` as
+    /// soon as the root is reaped. Linux derives membership strictly from the verified
+    /// per-run subreaper + cgroup + start-time-verified `known_members`.
+    #[cfg(not(target_os = "linux"))]
     root_pgid: Option<u32>,
     #[cfg(target_os = "linux")]
     /// Active numeric PID anchor for the per-run subreaper; retired to `None` as soon as
@@ -167,7 +170,6 @@ impl ExecutionDomainHandle {
         Self {
             state: Arc::new(Mutex::new(ExecutionDomainState {
                 root_pid: Some(root_pid),
-                root_pgid: Some(root_pid),
                 subreaper_pid: Some(subreaper_pid),
                 subreaper_started,
                 cgroup,
@@ -220,7 +222,10 @@ impl ExecutionDomainHandle {
     pub(super) fn retire_root_anchor(&self) {
         let mut state = self.state.lock().expect("domain lock poisoned");
         state.root_pid = None;
-        state.root_pgid = None;
+        #[cfg(not(target_os = "linux"))]
+        {
+            state.root_pgid = None;
+        }
         state.root_started = None;
     }
 
@@ -247,6 +252,38 @@ impl ExecutionDomainHandle {
             .lock()
             .expect("domain lock poisoned")
             .false_empty_scan_for_test = empty;
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn subreaper_pid_for_test(&self) -> Option<u32> {
+        self.state
+            .lock()
+            .expect("domain lock poisoned")
+            .subreaper_pid
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn clear_cgroup_for_test(&self) {
+        self.state.lock().expect("domain lock poisoned").cgroup = None;
+    }
+
+    /// Independently verifies that a per-run Linux cgroup v2 exists, has been killed, and
+    /// reports zero live processes in `cgroup.procs`. Returns `false` if no cgroup is
+    /// attached or `cgroup.procs` cannot be read cleanly.
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_verified_empty_cgroup(&self) -> bool {
+        let cg = self
+            .state
+            .lock()
+            .expect("domain lock poisoned")
+            .cgroup
+            .clone();
+        let Some(cg) = cg else {
+            return false;
+        };
+        cg.try_cgroup_kill();
+        std::fs::read_to_string(cg.dir.join("cgroup.procs"))
+            .is_ok_and(|text| text.lines().all(|line| line.trim().is_empty()))
     }
 
     /// Terminates every live process in the execution domain (root + all descendants,
@@ -398,7 +435,7 @@ impl ExecutionDomainHandle {
                 };
             }
         }
-        let Some((processes, mut unstable)) = snapshot_processes(known_dead_zombies) else {
+        let Some((processes, unstable)) = snapshot_processes(known_dead_zombies) else {
             let mut fallback = Vec::new();
             if include_root && !root_reaped {
                 let state = self.state.lock().expect("domain lock poisoned");
@@ -417,9 +454,55 @@ impl ExecutionDomainHandle {
             };
         };
 
+        // Revalidate root and Linux subreaper start identities AFTER reading the entire
+        // process table so a PID/PGID that exited and was reused mid-scan can never be used
+        // as a parent/PGID seed for later-read unrelated candidates.
+        let (post_scan_root_valid, post_scan_subreaper_valid) = {
+            let state = self.state.lock().expect("domain lock poisoned");
+            let root_valid = if !root_reaped {
+                match (state.root_pid, state.root_started.as_deref()) {
+                    (Some(rpid), Some(expected)) => pid_still_matches_started(rpid, expected),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            #[cfg(target_os = "linux")]
+            let sr_valid = match (state.subreaper_pid, state.subreaper_started.as_deref()) {
+                (Some(sr), Some(expected)) => linux_pid_matches_started(sr, expected),
+                _ => false,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let sr_valid = false;
+            (root_valid, sr_valid)
+        };
+
+        self.collect_live_members_from_snapshot(
+            include_root,
+            root_reaped,
+            &processes,
+            unstable,
+            post_scan_root_valid,
+            post_scan_subreaper_valid,
+        )
+    }
+
+    fn collect_live_members_from_snapshot(
+        &self,
+        include_root: bool,
+        root_reaped: bool,
+        processes: &BTreeMap<u32, ProcInfo>,
+        mut unstable: bool,
+        post_scan_root_valid: bool,
+        post_scan_subreaper_valid: bool,
+    ) -> DomainScan {
+        #[cfg(not(target_os = "linux"))]
+        let _ = post_scan_subreaper_valid;
+
         let self_pid = std::process::id();
         let mut state = self.state.lock().expect("domain lock poisoned");
         let root_pid = state.root_pid.filter(|&pid| pid > 1 && pid != self_pid);
+        #[cfg(not(target_os = "linux"))]
         let root_pgid = state.root_pgid.filter(|&pgid| pgid > 1 && pgid != self_pid);
 
         let mut domain_pids = BTreeSet::new();
@@ -427,44 +510,58 @@ impl ExecutionDomainHandle {
         let mut unverified_reason: Option<String> = None;
         #[cfg(not(target_os = "macos"))]
         let unverified_reason: Option<String> = None;
-        #[cfg(not(target_os = "macos"))]
-        let _ = &mut unstable;
         #[cfg(target_os = "linux")]
         let subreaper_pid = state.subreaper_pid.filter(|&sr| sr > 1 && sr != self_pid);
 
-        // 1. Seed with active (unretired) root PID ONLY when we have positive proof it is
-        //    still our original root (`root_started` exact match). Never adopt a reused PID.
+        // 1. Seed with active (unretired) root PID ONLY when we have positive proof it
+        //    matched `root_started` both in the snapshot AND on post-scan revalidation.
+        //    If the root exited/changed mid-scan, mark `unstable = true` and do NOT expand
+        //    children or PGID from the stale root PID in this scan.
+        #[cfg(not(target_os = "linux"))]
         let mut root_owns_pgid = false;
         if !root_reaped {
             if let Some(rpid) = root_pid {
                 if let Some(root_info) = processes.get(&rpid) {
-                    let matches_root = state
-                        .root_started
-                        .as_deref()
-                        .is_some_and(|expected| expected == root_info.started);
-                    if matches_root {
-                        domain_pids.insert(rpid);
-                        if !root_info.is_zombie && root_info.pgid == rpid {
-                            root_owns_pgid = true;
+                    let matches_live_root = !root_info.is_zombie
+                        && state
+                            .root_started
+                            .as_deref()
+                            .is_some_and(|expected| expected == root_info.started);
+                    if matches_live_root {
+                        if post_scan_root_valid {
+                            domain_pids.insert(rpid);
+                            #[cfg(not(target_os = "linux"))]
+                            if root_info.pgid == rpid {
+                                root_owns_pgid = true;
+                            }
+                        } else {
+                            // Root exited or changed identity mid-scan; rescan instead of
+                            // risking a mid-scan PID/PGID reuse match against later records.
+                            unstable = true;
                         }
                     }
                 }
             }
         }
 
-        // 2. Linux: seed with active (unretired) per-run subreaper ONLY when its start
-        //    identity matches `subreaper_started` (as PPID anchor for reparented `setsid()` /
-        //    double-forked descendants), AND all PIDs in the per-run cgroup v2.
+        // 2. Linux: derive domain membership strictly from the verified per-run subreaper
+        //    (revalidated after the snapshot) + per-run cgroup v2 + verified `known_members`
+        //    (NEVER seeding by numeric `root_pgid`).
         #[cfg(target_os = "linux")]
         {
             if let Some(sr) = subreaper_pid {
                 if let Some(sr_info) = processes.get(&sr) {
-                    let matches_sr = state
-                        .subreaper_started
-                        .as_deref()
-                        .is_some_and(|expected| expected == sr_info.started);
-                    if matches_sr {
-                        domain_pids.insert(sr);
+                    let matches_live_sr = !sr_info.is_zombie
+                        && state
+                            .subreaper_started
+                            .as_deref()
+                            .is_some_and(|expected| expected == sr_info.started);
+                    if matches_live_sr {
+                        if post_scan_subreaper_valid {
+                            domain_pids.insert(sr);
+                        } else {
+                            unstable = true;
+                        }
                     }
                 }
             }
@@ -477,12 +574,13 @@ impl ExecutionDomainHandle {
             }
         }
 
-        // 3. Seed `root_pgid` ONLY when we have positive proof that the live original root
-        //    still exists and owns that process group (never after root exit/reap or PID
-        //    reuse, even if the subreaper status pipe has not been read yet).
+        // 3. Non-Linux (macOS): seed `root_pgid` ONLY when we have positive proof (both in
+        //    the snapshot and post-scan revalidation) that the live original root still owns
+        //    that process group.
+        #[cfg(not(target_os = "linux"))]
         if root_owns_pgid {
             if let Some(pgid) = root_pgid {
-                for (&pid, info) in &processes {
+                for (&pid, info) in processes {
                     if pid > 1 && pid != self_pid && info.pgid == pgid {
                         domain_pids.insert(pid);
                     }
@@ -510,7 +608,7 @@ impl ExecutionDomainHandle {
         #[cfg(target_os = "macos")]
         {
             let self_uid = unsafe { libc::getuid() };
-            for (&pid, info) in &processes {
+            for (&pid, info) in processes {
                 if pid <= 1
                     || pid == self_pid
                     || info.is_zombie
@@ -544,7 +642,7 @@ impl ExecutionDomainHandle {
         //    `subreaper_pid` by the kernel's `PR_SET_CHILD_SUBREAPER`!).
         loop {
             let mut added = false;
-            for (&pid, info) in &processes {
+            for (&pid, info) in processes {
                 if pid <= 1 || pid == self_pid || domain_pids.contains(&pid) {
                     continue;
                 }
@@ -831,7 +929,7 @@ mod platform {
                 saved_root_status: None,
                 saved_stdout: Vec::new(),
                 saved_stderr: Vec::new(),
-                reaped: false,
+                subreaper_state: SubreaperState::Running,
                 domain,
             };
             self.reaped = true;
@@ -867,6 +965,19 @@ mod platform {
         }
     }
 
+    enum SubreaperState {
+        /// Subreaper `S` has not been reaped yet.
+        Running,
+        /// Subreaper `S` exited normally (`status.success()`, i.e. kernel `ECHILD` proof that
+        /// every direct child and reparented descendant exited and was reaped), OR an
+        /// independent per-run cgroup v2 verified zero remaining processes.
+        ReapedClean,
+        /// Subreaper `S` died abnormally (signalled/non-zero exit) or its exit status was
+        /// unavailable (`ECHILD`) without independent cgroup proof: adopted descendants may
+        /// have reparented to PID 1 unobserved. Teardown MUST fail closed across retries.
+        ReapedAbnormal { reason: String },
+    }
+
     pub(in super::super) struct ManagedHarnessProcess {
         pid: u32,
         subreaper_pid: libc::pid_t,
@@ -877,17 +988,17 @@ mod platform {
         saved_root_status: Option<i32>,
         saved_stdout: Vec<u8>,
         saved_stderr: Vec<u8>,
-        reaped: bool,
+        subreaper_state: SubreaperState,
         domain: ExecutionDomainHandle,
     }
 
     impl Drop for ManagedHarnessProcess {
         fn drop(&mut self) {
-            if !self.reaped {
+            if matches!(self.subreaper_state, SubreaperState::Running) {
                 let _ = self.domain.terminate_all();
                 self.keepalive_w.take();
-                let _ = waitpid_reap_status(self.subreaper_pid);
-                self.reaped = true;
+                let _ = waitpid_reap_bounded(self.subreaper_pid, SUBREAPER_REAP_TIMEOUT);
+                self.subreaper_state = SubreaperState::ReapedClean;
                 self.domain.retire_subreaper_anchor();
                 self.domain.retire_root_anchor();
             }
@@ -903,6 +1014,62 @@ mod platform {
             self.domain.clone()
         }
 
+        fn build_saved_output(&mut self) -> ProcessOutput {
+            let (exit_code, signal) = self
+                .saved_root_status
+                .map(|raw| {
+                    let st = ExitStatus::from_raw(raw);
+                    (st.code(), st.signal())
+                })
+                .unwrap_or((None, None));
+            ProcessOutput {
+                exit_code,
+                signal,
+                stdout: std::mem::take(&mut self.saved_stdout),
+                stderr: std::mem::take(&mut self.saved_stderr),
+            }
+        }
+
+        fn record_reaped_subreaper(&mut self, status: Option<ExitStatus>) -> Result<()> {
+            self.keepalive_w.take();
+            self.domain.retire_subreaper_anchor();
+            self.domain.retire_root_anchor();
+            match status {
+                Some(sr_status) if sr_status.success() => {
+                    self.subreaper_state = SubreaperState::ReapedClean;
+                    Ok(())
+                }
+                Some(sr_status) => {
+                    let reason = format!(
+                        "harness subreaper exited abnormally (code={:?}, signal={:?}); unobserved adopted descendants may remain",
+                        sr_status.code(),
+                        sr_status.signal()
+                    );
+                    if self.domain.has_verified_empty_cgroup() {
+                        self.subreaper_state = SubreaperState::ReapedClean;
+                        Ok(())
+                    } else {
+                        self.subreaper_state = SubreaperState::ReapedAbnormal {
+                            reason: reason.clone(),
+                        };
+                        Err(HarnessError::Io(io::Error::other(reason)))
+                    }
+                }
+                None => {
+                    let reason = "harness subreaper exit status unavailable (ECHILD); cannot verify adopted descendants exited".to_string();
+                    if self.domain.has_verified_empty_cgroup() {
+                        self.subreaper_state = SubreaperState::ReapedClean;
+                        Ok(())
+                    } else {
+                        self.subreaper_state = SubreaperState::ReapedAbnormal {
+                            reason: reason.clone(),
+                        };
+                        Err(HarnessError::Io(io::Error::other(reason)))
+                    }
+                }
+            }
+        }
+
         /// Waits for `H` to exit (`status_r` written by subreaper `S`), terminates any
         /// lingering/reparented descendants under `S`, reaps `S` (proving `ECHILD`, i.e.
         /// zero descendants remain), and collects stdout/stderr with a bounded drain timeout.
@@ -910,20 +1077,20 @@ mod platform {
         /// if descendant teardown fails (returning promptly without blocking on `waitpid(S)`),
         /// or if `S` itself exits abnormally.
         pub(in super::super) fn wait_output(&mut self) -> Result<ProcessOutput> {
-            if self.reaped {
-                let (exit_code, signal) = self
-                    .saved_root_status
-                    .map(|raw| {
-                        let st = ExitStatus::from_raw(raw);
-                        (st.code(), st.signal())
-                    })
-                    .unwrap_or((None, None));
-                return Ok(ProcessOutput {
-                    exit_code,
-                    signal,
-                    stdout: std::mem::take(&mut self.saved_stdout),
-                    stderr: std::mem::take(&mut self.saved_stderr),
-                });
+            match &self.subreaper_state {
+                SubreaperState::ReapedClean => return Ok(self.build_saved_output()),
+                SubreaperState::ReapedAbnormal { reason } => {
+                    let reason = reason.clone();
+                    self.domain.retire_subreaper_anchor();
+                    self.domain.retire_root_anchor();
+                    let _ = self.domain.terminate_all();
+                    if self.domain.has_verified_empty_cgroup() {
+                        self.subreaper_state = SubreaperState::ReapedClean;
+                        return Ok(self.build_saved_output());
+                    }
+                    return Err(HarnessError::Io(io::Error::other(reason)));
+                }
+                SubreaperState::Running => {}
             }
             let stdout_reader = self.stdout_r.take().map(BoundedPipeReader::spawn);
             let stderr_reader = self.stderr_r.take().map(BoundedPipeReader::spawn);
@@ -942,36 +1109,55 @@ mod platform {
 
             if wstatus_opt.is_none() {
                 // Subreaper exited unexpectedly without reporting child status — terminate the
-                // entire execution domain (including root) and report teardown failure.
+                // entire execution domain (including root), record abnormal subreaper death so
+                // retries cannot falsely acknowledge, and return error.
                 let _ = self.domain.terminate_all();
-                let _ = waitpid_reap_status(self.subreaper_pid);
-                self.keepalive_w.take();
-                self.reaped = true;
-                self.domain.retire_subreaper_anchor();
-                self.domain.retire_root_anchor();
+                let sr_reap = waitpid_reap_bounded(self.subreaper_pid, SUBREAPER_REAP_TIMEOUT);
                 let _ = stdout_reader.map(|r| r.collect_bounded(PIPE_DRAIN_TIMEOUT));
                 let _ = stderr_reader.map(|r| r.collect_bounded(PIPE_DRAIN_TIMEOUT));
+                if let Some(sr_status) = sr_reap {
+                    let _ = self.record_reaped_subreaper(sr_status);
+                }
+                let reason =
+                    "harness subreaper exited unexpectedly before reporting child exit status"
+                        .to_string();
+                if matches!(self.subreaper_state, SubreaperState::ReapedClean)
+                    && !self.domain.has_verified_empty_cgroup()
+                {
+                    self.subreaper_state = SubreaperState::ReapedAbnormal {
+                        reason: reason.clone(),
+                    };
+                }
                 return Err(HarnessError::Io(io::Error::new(
                     io::ErrorKind::BrokenPipe,
-                    "harness subreaper exited unexpectedly before reporting child exit status",
+                    reason,
                 )));
             }
 
-            // Root `H` has exited and been reaped by `S`: immediately retire the root PID/PGID
-            // anchors so no retry scan can ever seed a reused root PID/PGID.
+            // Root `H` has exited and been reaped by `S`: immediately retire the root PID
+            // anchor so no retry scan can ever seed a reused root PID.
             self.domain.retire_root_anchor();
 
             // Terminate any lingering or reparented (`setsid()` / double-fork) descendants
             // still attached to our per-run subreaper before waiting for `S` to exit.
             if let Err(err) = self.domain.terminate_non_root_descendants() {
-                // Do NOT block on `waitpid(subreaper)` while a descendant may still be alive
-                // and `keepalive_w` is still open: perform a non-blocking `WNOHANG` check only,
-                // preserve any collected output and root exit status, and return promptly so
+                // If `S` has ALREADY exited normally (`status.success()`, i.e. kernel `ECHILD`
+                // proof that every adopted child exited and was reaped), quiescence is
+                // established even if `/proc` had unrelated noise during scanning.
+                // If `S` died abnormally, record `ReapedAbnormal` and fail closed.
+                // If `S` is still running, do NOT block on `waitpid(S)`: return promptly so
                 // `wait_run` transitions to `TeardownFailed` and unblocks callers.
-                if waitpid_try_reap_status(self.subreaper_pid).is_some() {
-                    self.keepalive_w.take();
-                    self.reaped = true;
-                    self.domain.retire_subreaper_anchor();
+                if let Some(sr_status) = waitpid_try_reap_status(self.subreaper_pid) {
+                    if let Some(r) = stdout_reader {
+                        self.saved_stdout
+                            .extend_from_slice(&r.collect_bounded(PIPE_DRAIN_TIMEOUT));
+                    }
+                    if let Some(r) = stderr_reader {
+                        self.saved_stderr
+                            .extend_from_slice(&r.collect_bounded(PIPE_DRAIN_TIMEOUT));
+                    }
+                    self.record_reaped_subreaper(Some(sr_status))?;
+                    return Ok(self.build_saved_output());
                 }
                 if let Some(r) = stdout_reader {
                     self.saved_stdout
@@ -1003,9 +1189,6 @@ mod platform {
                     "harness subreaper did not exit within reap bound after descendant teardown (live adopted child may remain)",
                 )));
             };
-            self.keepalive_w.take();
-            self.reaped = true;
-            self.domain.retire_subreaper_anchor();
 
             if let Some(r) = stdout_reader {
                 self.saved_stdout
@@ -1016,67 +1199,59 @@ mod platform {
                     .extend_from_slice(&r.collect_bounded(PIPE_DRAIN_TIMEOUT));
             }
 
-            if let Some(sr_status) = subreaper_status {
-                if !sr_status.success() {
-                    return Err(HarnessError::Io(io::Error::other(format!(
-                        "harness subreaper exited abnormally (code={:?}, signal={:?})",
-                        sr_status.code(),
-                        sr_status.signal()
-                    ))));
-                }
-            }
-
-            let raw = wstatus_opt.expect("checked above");
-            let st = ExitStatus::from_raw(raw);
-            let (exit_code, signal) = (st.code(), st.signal());
-
-            Ok(ProcessOutput {
-                exit_code,
-                signal,
-                stdout: std::mem::take(&mut self.saved_stdout),
-                stderr: std::mem::take(&mut self.saved_stderr),
-            })
+            self.record_reaped_subreaper(subreaper_status)?;
+            Ok(self.build_saved_output())
         }
 
         /// Terminates the entire execution domain (`H` + all reparented/cgroup descendants),
-        /// reaps the per-run subreaper `S` (guaranteeing zero surviving processes), and
-        /// drains any buffered output non-blockingly.
+        /// reaps the per-run subreaper `S` (requiring verified normal exit status or an
+        /// independently verified empty cgroup), and drains any buffered output non-blockingly.
         pub(in super::super) fn terminate_and_wait(&mut self) -> Result<ProcessOutput> {
-            if self.reaped {
-                // Ensure numeric anchors are retired before any retry scan against verified
-                // surviving `known_members` or cgroup entries.
-                self.domain.retire_subreaper_anchor();
-                self.domain.retire_root_anchor();
+            match &self.subreaper_state {
+                SubreaperState::ReapedClean => {
+                    self.domain.retire_subreaper_anchor();
+                    self.domain.retire_root_anchor();
+                    self.domain.terminate_all()?;
+                    return Ok(self.build_saved_output());
+                }
+                SubreaperState::ReapedAbnormal { reason } => {
+                    let reason = reason.clone();
+                    self.domain.retire_subreaper_anchor();
+                    self.domain.retire_root_anchor();
+                    self.domain.terminate_all()?;
+                    if self.domain.has_verified_empty_cgroup() {
+                        self.subreaper_state = SubreaperState::ReapedClean;
+                        return Ok(self.build_saved_output());
+                    }
+                    // Retain the abnormal subreaper failure across retries so cancellation
+                    // and revocation NEVER drop the run while an unobserved descendant may
+                    // still hold folder access.
+                    return Err(HarnessError::Io(io::Error::other(reason)));
+                }
+                SubreaperState::Running => {}
             }
-            self.domain.terminate_all()?;
-            if self.reaped {
-                let (exit_code, signal) = self
-                    .saved_root_status
-                    .map(|raw| {
-                        let st = ExitStatus::from_raw(raw);
-                        (st.code(), st.signal())
-                    })
-                    .unwrap_or((None, None));
-                return Ok(ProcessOutput {
-                    exit_code,
-                    signal,
-                    stdout: std::mem::take(&mut self.saved_stdout),
-                    stderr: std::mem::take(&mut self.saved_stderr),
-                });
+
+            if let Err(err) = self.domain.terminate_all() {
+                if let Some(sr_status) = waitpid_try_reap_status(self.subreaper_pid) {
+                    self.record_reaped_subreaper(Some(sr_status))?;
+                } else {
+                    return Err(err);
+                }
+            } else {
+                // Bound subreaper reap BEFORE dropping `keepalive_w`: if `terminate_all()`
+                // truly cleared the domain, `S` gets `ECHILD` and exits normally; if a
+                // false-empty scan missed a live adopted child, `S` stays alive and we fail
+                // promptly; if `S` died abnormally or status is unavailable (`ECHILD`),
+                // `record_reaped_subreaper` fails closed and retains the failure across retries.
+                let Some(sr_status) =
+                    waitpid_reap_bounded(self.subreaper_pid, SUBREAPER_REAP_TIMEOUT)
+                else {
+                    return Err(HarnessError::Io(io::Error::other(
+                        "harness subreaper did not exit within reap bound during cancellation teardown (live adopted child may remain)",
+                    )));
+                };
+                self.record_reaped_subreaper(sr_status)?;
             }
-            // Bound subreaper reap BEFORE dropping `keepalive_w`: if `terminate_all()`
-            // truly cleared the domain, `S` gets `ECHILD` and exits immediately; if a
-            // false-empty scan missed a live adopted child, `S` stays alive and we return a
-            // teardown error promptly while retaining ownership for retry.
-            let Some(_) = waitpid_reap_bounded(self.subreaper_pid, SUBREAPER_REAP_TIMEOUT) else {
-                return Err(HarnessError::Io(io::Error::other(
-                    "harness subreaper did not exit within reap bound during cancellation teardown (live adopted child may remain)",
-                )));
-            };
-            self.keepalive_w.take();
-            self.reaped = true;
-            self.domain.retire_subreaper_anchor();
-            self.domain.retire_root_anchor();
 
             let mut wstatus_opt = self.saved_root_status;
             if wstatus_opt.is_none() {
@@ -2227,10 +2402,21 @@ fn signal_verified_member(pid: u32, expected_started: &str, sig: libc::c_int) {
 
 #[cfg(target_os = "linux")]
 fn linux_pid_matches_started(pid: u32, expected_started: &str) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+    std::fs::read(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|stat| parse_linux_stat(&stat))
         .is_some_and(|info| !info.is_zombie && info.started == expected_started)
+}
+
+fn pid_still_matches_started(pid: u32, expected_started: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_pid_matches_started(pid, expected_started)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        unix_pid_matches_started(pid, expected_started)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2469,37 +2655,7 @@ fn snapshot_processes(
 
     #[cfg(target_os = "linux")]
     {
-        let mut out = BTreeMap::new();
-        let mut unstable = false;
-        for entry in std::fs::read_dir("/proc").ok()? {
-            let Ok(entry) = entry else {
-                unstable = true;
-                continue;
-            };
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                Ok(s) => s,
-                Err(_) => {
-                    // Either the enumerated PID disappeared mid-scan or its metadata was
-                    // unreadable: mark unstable so teardown rescans / fails closed instead
-                    // of mistaking an uninspected PID for quiescence.
-                    unstable = true;
-                    continue;
-                }
-            };
-            if let Some(info) = parse_linux_stat(&stat) {
-                out.insert(pid, info);
-            } else {
-                unstable = true;
-            }
-        }
-        Some((out, unstable))
+        snapshot_linux_proc_root(Path::new("/proc"))
     }
 
     #[cfg(target_os = "macos")]
@@ -2615,22 +2771,53 @@ fn snapshot_processes(
 }
 
 #[cfg(target_os = "linux")]
-fn parse_linux_stat(stat: &str) -> Option<ProcInfo> {
-    let tail = stat.rsplit_once(')')?.1;
+fn snapshot_linux_proc_root(proc_root: &Path) -> Option<(BTreeMap<u32, ProcInfo>, bool)> {
+    let mut out = BTreeMap::new();
+    let mut unstable = false;
+    for entry in std::fs::read_dir(proc_root).ok()? {
+        let Ok(entry) = entry else {
+            unstable = true;
+            continue;
+        };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let stat_bytes = match std::fs::read(proc_root.join(pid.to_string()).join("stat")) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                // Either the enumerated PID disappeared mid-scan or its metadata was
+                // unreadable: mark unstable so teardown rescans / fails closed instead
+                // of mistaking an uninspected PID for quiescence.
+                unstable = true;
+                continue;
+            }
+        };
+        if let Some(info) = parse_linux_stat(&stat_bytes) {
+            out.insert(pid, info);
+        } else {
+            unstable = true;
+        }
+    }
+    Some((out, unstable))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_stat(stat: &[u8]) -> Option<ProcInfo> {
+    // Task names inside `(...)` may contain arbitrary non-UTF-8 bytes and literal `)`
+    // characters; locate the LAST `b')'` byte and parse only the ASCII fields after it.
+    let rparen = stat.iter().rposition(|&b| b == b')')?;
+    let tail = std::str::from_utf8(stat.get(rparen + 1..)?).ok()?;
     let fields: Vec<&str> = tail.split_whitespace().collect();
     let state = *fields.first()?;
     let is_zombie = state.starts_with(['Z', 'X', 'x']);
     let ppid = fields.get(1)?.parse::<u32>().ok()?;
-    let pgid = fields
-        .get(2)?
-        .parse::<i64>()
-        .ok()
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(0);
     let started = fields.get(19)?.to_string();
     Some(ProcInfo {
         ppid,
-        pgid,
         started,
         is_zombie,
     })
@@ -3154,6 +3341,7 @@ mod tests {
         let domain = ExecutionDomainHandle {
             state: Arc::new(Mutex::new(ExecutionDomainState {
                 root_pid: Some(unrelated_pid),
+                #[cfg(not(target_os = "linux"))]
                 root_pgid: Some(unrelated_pid),
                 #[cfg(target_os = "linux")]
                 subreaper_pid: Some(unrelated_pid),
@@ -3224,6 +3412,7 @@ mod tests {
         let domain_reused = ExecutionDomainHandle {
             state: Arc::new(Mutex::new(ExecutionDomainState {
                 root_pid: Some(unrelated_pid),
+                #[cfg(not(target_os = "linux"))]
                 root_pgid: Some(unrelated_pid),
                 #[cfg(target_os = "linux")]
                 subreaper_pid: None,
@@ -3253,6 +3442,7 @@ mod tests {
         let domain_absent = ExecutionDomainHandle {
             state: Arc::new(Mutex::new(ExecutionDomainState {
                 root_pid: Some(u32::MAX - 1),
+                #[cfg(not(target_os = "linux"))]
                 root_pgid: Some(unrelated_pid),
                 #[cfg(target_os = "linux")]
                 subreaper_pid: None,
@@ -3288,5 +3478,184 @@ mod tests {
             !found_absent.contains(&unrelated_pid),
             "reused PGID {unrelated_pid} must never be seeded when original root is no longer alive: {found_absent:?}"
         );
+    }
+
+    #[test]
+    fn mid_scan_root_exit_and_pgid_pid_reuse_never_seeds_unrelated_candidate() {
+        let root_pid = 42_001u32;
+        let unrelated_pid = 42_099u32;
+        let mut processes = BTreeMap::new();
+        // Simulated snapshot where `root_pid` was read early while still our original root
+        // (`started == "1000"`), then exited and had its PID/PGID reused BEFORE
+        // `unrelated_pid` was read (so `unrelated_pid` carries `ppid = root_pid, pgid = root_pid`).
+        processes.insert(
+            root_pid,
+            ProcInfo {
+                ppid: 1,
+                #[cfg(not(target_os = "linux"))]
+                pgid: root_pid,
+                #[cfg(target_os = "macos")]
+                uid: unsafe { libc::getuid() },
+                started: "1000".to_string(),
+                is_zombie: false,
+            },
+        );
+        processes.insert(
+            unrelated_pid,
+            ProcInfo {
+                ppid: root_pid,
+                #[cfg(not(target_os = "linux"))]
+                pgid: root_pid,
+                #[cfg(target_os = "macos")]
+                uid: unsafe { libc::getuid() },
+                started: "2000".to_string(),
+                is_zombie: false,
+            },
+        );
+
+        let domain = ExecutionDomainHandle {
+            state: Arc::new(Mutex::new(ExecutionDomainState {
+                root_pid: Some(root_pid),
+                #[cfg(not(target_os = "linux"))]
+                root_pgid: Some(root_pid),
+                #[cfg(target_os = "linux")]
+                subreaper_pid: None,
+                #[cfg(target_os = "linux")]
+                subreaper_started: None,
+                #[cfg(target_os = "linux")]
+                cgroup: None,
+                #[cfg(target_os = "macos")]
+                domain_mach_marker: std::ffi::CString::new(format!(
+                    "{}33333333333333333333333333333333",
+                    crate::harnesses::containment::MACOS_DOMAIN_MACH_PREFIX
+                ))
+                .unwrap(),
+                root_started: Some("1000".to_string()),
+                known_members: HashMap::new(),
+                fail_teardown_for_test: false,
+                #[cfg(target_os = "linux")]
+                false_empty_scan_for_test: false,
+            })),
+        };
+
+        // Post-scan revalidation detects `root_pid` no longer matches `root_started`
+        // (`post_scan_root_valid == false`): MUST NOT seed `unrelated_pid` AND MUST mark
+        // `unstable == true` so teardown rescans instead of declaring quiescence.
+        let scan =
+            domain.collect_live_members_from_snapshot(true, false, &processes, false, false, false);
+        let found: Vec<u32> = scan.members.iter().map(|(pid, _)| *pid).collect();
+        assert!(
+            !found.contains(&unrelated_pid),
+            "mid-scan root exit + PID/PGID reuse must never seed unrelated candidate {unrelated_pid}: {found:?}"
+        );
+        assert!(
+            scan.unstable,
+            "mid-scan root identity change must mark scan unstable = true"
+        );
+
+        // On Linux, `ProcInfo` carries no numeric `pgid` field and membership is derived
+        // strictly from verified subreaper + cgroup + `known_members`. Confirm an unrelated
+        // process with `ppid == 1` is never seeded even when `post_scan_root_valid == true`.
+        #[cfg(target_os = "linux")]
+        {
+            let pgid_only_pid = 42_100u32;
+            processes.insert(
+                pgid_only_pid,
+                ProcInfo {
+                    ppid: 1,
+                    started: "2001".to_string(),
+                    is_zombie: false,
+                },
+            );
+            let linux_scan = domain
+                .collect_live_members_from_snapshot(true, false, &processes, false, true, false);
+            let linux_found: Vec<u32> = linux_scan.members.iter().map(|(pid, _)| *pid).collect();
+            assert!(
+                !linux_found.contains(&pgid_only_pid),
+                "Linux must never seed unrelated processes outside verified subreaper/cgroup/known_members: {linux_found:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_non_utf8_proc_stat_comm_parses_cleanly_without_breaking_teardown() {
+        // Part 1: Direct fake `/proc/<pid>/stat` with invalid UTF-8 bytes AND a literal `)`
+        // inside `(comm)` must parse cleanly with `unstable == false`.
+        let fake_proc =
+            std::env::temp_dir().join(format!("chariox-non-utf8-stat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_proc);
+        let pid_dir = fake_proc.join("55555");
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        let mut raw_stat =
+            b"55555 (bad\xff\xfe)comm) S 123 456 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 987654321 0 0\n"
+                .to_vec();
+        std::fs::write(pid_dir.join("stat"), &raw_stat).unwrap();
+        let (map, unstable) =
+            snapshot_linux_proc_root(&fake_proc).expect("snapshot fake proc root");
+        let _ = std::fs::remove_dir_all(&fake_proc);
+        assert!(
+            !unstable,
+            "non-UTF-8 comm bytes in /proc/<pid>/stat must NOT mark scan unstable"
+        );
+        let info = map.get(&55555).expect("parsed non-UTF-8 stat entry");
+        assert_eq!(info.ppid, 123);
+        assert_eq!(info.started, "987654321");
+        assert!(!info.is_zombie);
+        raw_stat.clear();
+
+        // Part 2: Spawn a real unrelated child process whose kernel task name (`PR_SET_NAME`)
+        // contains non-UTF-8 bytes (`b"bad\xff\xfe)x\0"`), then run a real harness through
+        // `spawn_parked_at_barrier` -> `release_exec` -> `wait_output` and verify clean exit!
+        let (ready_r, ready_w) = create_cloexec_pipe().expect("ready pipe");
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            drop(ready_r);
+            let bad_name: [u8; 9] = *b"bad\xff\xfe)x\0\0";
+            unsafe {
+                libc::prctl(
+                    libc::PR_SET_NAME,
+                    bad_name.as_ptr() as libc::c_ulong,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            let _ = write_all_fd(ready_w.as_raw_fd(), b"R");
+            drop(ready_w);
+            std::thread::sleep(Duration::from_secs(30));
+            unsafe { libc::_exit(0) };
+        }
+        drop(ready_w);
+        let mut b = [0u8; 1];
+        assert_eq!(read_one_fd(ready_r.as_raw_fd(), &mut b).unwrap(), 1);
+
+        let dir =
+            std::env::temp_dir().join(format!("chariox-non-utf8-harness-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws =
+            crate::harnesses::containment::prepare_app_data_workspace(&dir).expect("workspace");
+        let parked = spawn_parked_at_barrier(
+            Path::new("/bin/sh"),
+            &["-c".to_string(), "printf 'ok-non-utf8'".to_string()],
+            &[],
+            &ws,
+        )
+        .expect("spawn parked");
+        let mut managed = parked.release_exec().expect("release exec");
+        let out = managed.wait_output();
+
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            let mut st: libc::c_int = 0;
+            libc::waitpid(child, &mut st, 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let out = out.expect("clean harness exit must succeed despite unrelated non-UTF-8 comm");
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, b"ok-non-utf8");
     }
 }
