@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -95,10 +95,12 @@ test("the user install refuses a kernel without its bundled CLI before installin
   assert.equal(existsSync(join(home, ".local/bin")), false)
 })
 
-test("the user install configures CHARIOX_NODE_BIN and refuses missing, untrusted, or unsupported Node < 22", async t => {
+test("the user install configures CHARIOX_NODE_BIN in node-runtime.env, preserves user kernel.env, and refuses untrusted or unsupported Node < 22", async t => {
   const { base, stubs, home, bundle, run } = await harness(t)
   const kernel = join(bundle, "chariox-kernel")
-  const envFile = join(home, ".config/chariox/kernel.env")
+  const configDir = join(home, ".config/chariox")
+  const nodeEnvFile = join(configDir, "node-runtime.env")
+  const userKernelEnv = join(configDir, "kernel.env")
 
   // Untrusted world-writable Node binary is rejected BEFORE executing --version.
   const trapSentinel = join(base, "trap-ran")
@@ -116,15 +118,31 @@ test("the user install configures CHARIOX_NODE_BIN and refuses missing, untruste
   assert.notEqual(missingNode.status, 0)
   assert.equal(existsSync(join(home, ".local/bin")), false)
 
-  // Valid Node v24 succeeds and persists CHARIOX_NODE_BIN idempotently in the unit's EnvironmentFile.
+  // Pre-existing user kernel.env (even a symlink to dotfiles!) must NEVER be modified or replaced.
+  await mkdir(configDir, { recursive: true })
+  const dotfilesEnv = join(base, "dotfiles-kernel.env")
+  const userEnvContent = "CHARIOX_CUSTOM_FLAG=keep-me\nCHARIOX_LOG_LEVEL=debug\n"
+  await writeFile(dotfilesEnv, userEnvContent)
+  await symlink(dotfilesEnv, userKernelEnv)
+
+  // Valid Node v24 succeeds and persists CHARIOX_NODE_BIN idempotently in node-runtime.env (mode 0600).
   const ok = run("install", "--kernel", kernel)
   assert.equal(ok.status, 0, ok.stderr)
-  assert.match(await readFile(envFile, "utf8"), /^CHARIOX_NODE_BIN=.*\/stubs\/node$/m)
+  assert.match(await readFile(nodeEnvFile, "utf8"), /^CHARIOX_NODE_BIN=.*\/stubs\/node$/m)
+  assert.equal(await mode(nodeEnvFile), 0o600)
+  assert.equal((await lstat(userKernelEnv)).isSymbolicLink(), true, "user kernel.env symlink must stay untouched")
+  assert.equal(await readFile(userKernelEnv, "utf8"), userEnvContent)
+
   const unitFile = join(home, ".config/systemd/user/chariox-kernel.service")
-  assert.match(await readFile(unitFile, "utf8"), /^EnvironmentFile=-%h\/\.config\/chariox\/kernel\.env$/m)
+  const unitText = await readFile(unitFile, "utf8")
+  const nodeEnvIdx = unitText.indexOf("EnvironmentFile=-%h/.config/chariox/node-runtime.env")
+  const kernelEnvIdx = unitText.indexOf("EnvironmentFile=-%h/.config/chariox/kernel.env")
+  assert.ok(nodeEnvIdx >= 0 && kernelEnvIdx > nodeEnvIdx, "unit must load node-runtime.env before user kernel.env")
+
   const again = run("install", "--kernel", kernel)
   assert.equal(again.status, 0, again.stderr)
-  assert.match(again.stdout, /unchanged .*kernel\.env/)
+  assert.match(again.stdout, /unchanged .*node-runtime\.env/)
+  assert.equal(await readFile(userKernelEnv, "utf8"), userEnvContent)
 
   // Unsupported Node v18 is rejected before modifying installed files.
   const oldNode = join(stubs, "old-node")
@@ -133,5 +151,22 @@ test("the user install configures CHARIOX_NODE_BIN and refuses missing, untruste
   const badVer = run("install", "--kernel", kernel, "--node", oldNode)
   assert.notEqual(badVer.status, 0)
   assert.match(badVer.stderr, /Node\.js >= 22 is required/)
-  assert.match(await readFile(envFile, "utf8"), /^CHARIOX_NODE_BIN=.*\/stubs\/node$/m)
+  assert.match(await readFile(nodeEnvFile, "utf8"), /^CHARIOX_NODE_BIN=.*\/stubs\/node$/m)
+
+  // Symlinked node-runtime.env must fail loudly before printing success.
+  await rm(nodeEnvFile)
+  const symlinkTarget = join(base, "victim.env")
+  await writeFile(symlinkTarget, "DO_NOT_OVERWRITE=1\n")
+  await symlink(symlinkTarget, nodeEnvFile)
+  const badLink = run("install", "--kernel", kernel)
+  assert.notEqual(badLink.status, 0)
+  assert.match(badLink.stderr, /must not be a symlink/)
+  assert.doesNotMatch(badLink.stdout, /done: the kernel runs/)
+  assert.equal(await readFile(symlinkTarget, "utf8"), "DO_NOT_OVERWRITE=1\n")
+
+  // Uninstall removes installer-owned node-runtime.env while leaving user kernel.env untouched.
+  assert.equal(run("uninstall").status, 0)
+  assert.equal(existsSync(nodeEnvFile), false)
+  assert.equal((await lstat(userKernelEnv)).isSymbolicLink(), true)
+  assert.equal(await readFile(userKernelEnv, "utf8"), userEnvContent)
 })

@@ -88,6 +88,53 @@ fn verify_trusted_node_binary(path: &Path) -> Option<PathBuf> {
     trusted_file.then_some(canonical)
 }
 
+/// Verifies `path` is a trusted executable regular file (owner/mode/ancestor chain) BEFORE
+/// probing `--version`, then requires Node.js `>= 22`.
+fn probe_trusted_node_binary(path: &Path) -> Result<PathBuf, AotError> {
+    let canonical = verify_trusted_node_binary(path).ok_or(AotError::Runtime)?;
+    let output = compile::run(&canonical, &["--version"], &[], 1024)?;
+    let version = std::str::from_utf8(&output).map_err(|_| AotError::Incompatible)?;
+    if parse_supported_node_major(version).is_none() {
+        return Err(AotError::Incompatible);
+    }
+    Ok(canonical)
+}
+
+fn collect_trusted_node_candidates(parent: &Path, path_env: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_candidate = |path: PathBuf| {
+        if let Some(canonical) = verify_trusted_node_binary(&path) {
+            if seen.insert(canonical.clone()) {
+                candidates.push(canonical);
+            }
+        }
+    };
+    push_candidate(parent.join("node"));
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            push_candidate(dir.join("node"));
+        }
+    }
+    candidates
+}
+
+fn kernel_node_search_path() -> Option<std::ffi::OsString> {
+    let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    for fallback in ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"] {
+        let dir = PathBuf::from(fallback);
+        if !search_dirs.contains(&dir) {
+            search_dirs.push(dir);
+        }
+    }
+    std::env::join_paths(&search_dirs).ok()
+}
+
 pub struct NodeRuntime {
     executable: File,
     #[cfg(target_os = "macos")]
@@ -169,25 +216,7 @@ impl NodeRuntime {
             return Self::open(&worker, Path::new(explicit));
         }
 
-        let mut candidates = Vec::new();
-        let mut seen = HashSet::new();
-        let mut push_candidate = |path: PathBuf| {
-            if let Some(canonical) = verify_trusted_node_binary(&path) {
-                if seen.insert(canonical.clone()) {
-                    candidates.push(canonical);
-                }
-            }
-        };
-
-        push_candidate(parent.join("node"));
-        if let Some(paths) = path_env {
-            for dir in std::env::split_paths(paths) {
-                if !dir.is_absolute() {
-                    continue;
-                }
-                push_candidate(dir.join("node"));
-            }
-        }
+        let candidates = collect_trusted_node_candidates(parent, path_env);
 
         let mut last_error = AotError::Runtime;
         for candidate in candidates {
@@ -199,6 +228,41 @@ impl NodeRuntime {
         Err(last_error)
     }
 
+    /// Resolve and verify a trusted Node.js `>= v22` binary using the exact same precedence as
+    /// `open_beside_dir` (`explicit_node` -> `<parent>/node` -> trusted absolute `path_env`).
+    pub fn resolve_node_binary(
+        parent: &Path,
+        explicit_node: Option<&OsStr>,
+        path_env: Option<&OsStr>,
+    ) -> Result<PathBuf, AotError> {
+        if let Some(explicit) = explicit_node.filter(|value| !value.is_empty()) {
+            return probe_trusted_node_binary(Path::new(explicit));
+        }
+        let candidates = collect_trusted_node_candidates(parent, path_env);
+        let mut last_error = AotError::Runtime;
+        for candidate in candidates {
+            match probe_trusted_node_binary(&candidate) {
+                Ok(verified) => return Ok(verified),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Resolve and verify the trusted Node.js `>= v22` binary for the kernel process using the
+    /// exact same precedence as `NodeRuntime::beside_kernel` (`CHARIOX_NODE_BIN` -> sibling
+    /// `<kernel_dir>/node` -> trusted `PATH` + standard system paths).
+    pub fn resolve_node_binary_for_kernel() -> Result<PathBuf, AotError> {
+        let kernel = std::env::current_exe()?;
+        let parent = kernel.parent().ok_or(AotError::Incompatible)?;
+        let explicit = std::env::var_os("CHARIOX_NODE_BIN");
+        if explicit.as_deref().is_some_and(|value| !value.is_empty()) {
+            return Self::resolve_node_binary(parent, explicit.as_deref(), None);
+        }
+        let joined = kernel_node_search_path();
+        Self::resolve_node_binary(parent, None, joined.as_deref())
+    }
+
     /// Open `chariox-app-node-worker` beside the kernel executable, using
     /// `CHARIOX_NODE_BIN`, a sibling `node`, `PATH`, or standard system paths.
     pub fn beside_kernel() -> Result<Self, AotError> {
@@ -208,16 +272,7 @@ impl NodeRuntime {
         if explicit.as_deref().is_some_and(|value| !value.is_empty()) {
             return Self::open_beside_dir(parent, explicit.as_deref(), None);
         }
-        let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|paths| std::env::split_paths(&paths).collect())
-            .unwrap_or_default();
-        for fallback in ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"] {
-            let dir = PathBuf::from(fallback);
-            if !search_dirs.contains(&dir) {
-                search_dirs.push(dir);
-            }
-        }
-        let joined = std::env::join_paths(&search_dirs).ok();
+        let joined = kernel_node_search_path();
         Self::open_beside_dir(parent, None, joined.as_deref())
     }
 

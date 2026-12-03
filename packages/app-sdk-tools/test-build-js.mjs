@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { execFile, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -123,7 +125,110 @@ test('build-node keeps sibling hand-maintained files intact and isolates concurr
       await readFile(join(`${sharedOut}.notices`, `npm/${expectedPkg}-1.0.0/LICENSE`), 'utf8'),
       new RegExp(expectedPkg),
     );
+    assert.equal(existsSync(`${sharedOut}.chariox-publish.lock`), false, 'output dir must not contain lockfile clutter');
   } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('build-node uses un-revocable OS flock across stale lockfiles and active lock holders', async () => {
+  const directory = await mkdtemp(join(scratchBase(), 'app-flock-contention-test-'));
+  let holder = null;
+  try {
+    const outDir = join(directory, 'runtime');
+    await mkdir(outDir, { recursive: true });
+    for (const [pkg, tag] of [['dep-one', 'one-ok'], ['dep-two', 'two-ok']]) {
+      const pkgDir = join(directory, 'node_modules', pkg);
+      await mkdir(pkgDir, { recursive: true });
+      await writeFile(
+        join(pkgDir, 'package.json'),
+        JSON.stringify({ name: pkg, version: '1.0.0', main: 'index.js', license: 'MIT' }),
+      );
+      await writeFile(join(pkgDir, 'LICENSE'), `MIT License — ${pkg}\n`);
+      await writeFile(join(pkgDir, 'index.js'), `export const tag = "${tag}";\n`);
+    }
+    const oneEntry = join(directory, 'one.ts');
+    const twoEntry = join(directory, 'two.ts');
+    await writeFile(oneEntry, 'import { tag } from "dep-one"; export const handlers = { register() { return tag; } };\n');
+    await writeFile(twoEntry, 'import { tag } from "dep-two"; export const handlers = { register() { return tag; } };\n');
+
+    const sharedOut = join(outDir, 'shared.mjs');
+    const canonicalOut = join(await realpath(outDir), 'shared.mjs');
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+    const lockDir = join(tmpdir(), `chariox-build-locks-${uid}`);
+    await mkdir(lockDir, { recursive: true, mode: 0o700 });
+    const lockPath = join(lockDir, `${createHash('sha256').update(canonicalOut).digest('hex')}.lock`);
+    const env = { ...process.env, TMPDIR: scratchBase() };
+
+    // (a) Pre-existing leftover/stale lockfile (> 10 minutes old) does not break concurrent publishers.
+    await writeFile(lockPath, 'stale-pid\n', { mode: 0o600 });
+    const oldTime = new Date(Date.now() - 10 * 60_000);
+    await utimes(lockPath, oldTime, oldTime);
+    await Promise.all([
+      execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', oneEntry, sharedOut], { env }),
+      execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', twoEntry, sharedOut], { env }),
+    ]);
+    const firstBundle = await readFile(sharedOut, 'utf8');
+    const firstInv = JSON.parse(await readFile(join(`${sharedOut}.notices`, 'npm/inventory.json'), 'utf8'));
+    const firstPkg = firstBundle.includes('one-ok') ? 'dep-one' : 'dep-two';
+    assert.deepEqual(firstInv.map(item => item.name), [firstPkg]);
+
+    // (b) While an external active flock holder owns LOCK_EX (even with an old mtime),
+    // two concurrent publishers MUST wait without stealing or overwriting the output,
+    // and then serialize cleanly once the holder releases the lock.
+    await writeFile(sharedOut, 'sentinel-before-lock\n');
+    const holdScript = [
+      'import fcntl, os, sys',
+      'fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)',
+      'fcntl.flock(fd, fcntl.LOCK_EX)',
+      'sys.stdout.write("HELD\\n")',
+      'sys.stdout.flush()',
+      'sys.stdin.read()',
+    ].join('; ');
+    holder = spawn('python3', ['-c', holdScript, lockPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+    await new Promise((resolveHeld, rejectHeld) => {
+      let buf = '';
+      holder.stdout.on('data', chunk => {
+        buf += chunk.toString('utf8');
+        if (buf.includes('HELD\n')) resolveHeld();
+      });
+      holder.once('error', rejectHeld);
+      holder.once('exit', code => rejectHeld(Error(`holder exited early: ${code}`)));
+    });
+    await utimes(lockPath, oldTime, oldTime);
+
+    let settled = 0;
+    const buildOne = execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', oneEntry, sharedOut], { env })
+      .then(res => { settled += 1; return res; });
+    const buildTwo = execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', twoEntry, sharedOut], { env })
+      .then(res => { settled += 1; return res; });
+
+    // Give both publishers time to compile and block on LOCK_EX; neither may displace the active holder.
+    await new Promise(resolveWait => setTimeout(resolveWait, 600));
+    assert.equal(settled, 0, 'concurrent publishers must wait while active flock holder owns the lock');
+    assert.equal(await readFile(sharedOut, 'utf8'), 'sentinel-before-lock\n');
+
+    // Release the active holder and verify both queued publishers finish cleanly with matching bundle & notices.
+    await new Promise(resolveExit => {
+      holder.once('exit', () => resolveExit());
+      holder.stdin.end();
+    });
+    holder = null;
+    await Promise.all([buildOne, buildTwo]);
+    assert.equal(settled, 2);
+
+    const finalBundle = await readFile(sharedOut, 'utf8');
+    const finalInv = JSON.parse(await readFile(join(`${sharedOut}.notices`, 'npm/inventory.json'), 'utf8'));
+    const finalPkg = finalBundle.includes('one-ok') ? 'dep-one' : 'dep-two';
+    assert.deepEqual(finalInv.map(item => item.name), [finalPkg]);
+    assert.match(
+      await readFile(join(`${sharedOut}.notices`, `npm/${finalPkg}-1.0.0/LICENSE`), 'utf8'),
+      new RegExp(finalPkg),
+    );
+  } finally {
+    if (holder && holder.exitCode === null) {
+      holder.stdin.end();
+    }
     await rm(directory, { recursive: true, force: true });
   }
 });

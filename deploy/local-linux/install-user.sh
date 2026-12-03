@@ -22,7 +22,7 @@ WORKER=$HOME/.local/bin/chariox-app-wasm-worker
 NODE_WORKER=$HOME/.local/bin/chariox-app-node-worker
 START=$HOME/.local/lib/chariox/start-kernel.sh
 UNIT=$HOME/.config/systemd/user/chariox-kernel.service
-ENV_FILE=$HOME/.config/chariox/kernel.env
+NODE_ENV_FILE=$HOME/.config/chariox/node-runtime.env
 SERVICE=chariox-kernel.service
 
 say() { printf '[chariox-install] %s\n' "$*"; }
@@ -105,23 +105,29 @@ resolve_node_bin() {
   printf '%s\n' "$candidate"
 }
 
+# Returns 0 if updated, 10 if unchanged, or exits via die on any error.
 configure_node_env() {
   local node_bin=$1
   local line="CHARIOX_NODE_BIN=$node_bin"
-  local tmp="$ENV_FILE.chariox-new"
-  if [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]]; then
-    if grep -qxF "$line" -- "$ENV_FILE"; then
-      say "unchanged $ENV_FILE"
-      return 1
+  local tmp="$NODE_ENV_FILE.chariox-new"
+  [[ ! -L "$NODE_ENV_FILE" ]] || die "$NODE_ENV_FILE must not be a symlink"
+  [[ ! -e "$NODE_ENV_FILE" || -f "$NODE_ENV_FILE" ]] || die "$NODE_ENV_FILE must be a regular file"
+  [[ ! -L "$tmp" ]] || die "$tmp must not be a symlink"
+  rm -f -- "$tmp" || die "failed to clear staging file $tmp"
+  printf '%s\n' "$line" > "$tmp" || die "failed to write $tmp"
+  chmod 0600 "$tmp" || die "failed to set mode on $tmp"
+  if [[ -f "$NODE_ENV_FILE" && ! -L "$NODE_ENV_FILE" ]]; then
+    local existing_mode
+    existing_mode=$(stat -c %a -- "$NODE_ENV_FILE" 2>/dev/null || true)
+    [[ -n "$existing_mode" ]] || die "failed to stat $NODE_ENV_FILE"
+    if [[ "$existing_mode" == "600" ]] && cmp -s -- "$tmp" "$NODE_ENV_FILE"; then
+      rm -f -- "$tmp" || die "failed to remove staging file $tmp"
+      say "unchanged $NODE_ENV_FILE"
+      return 10
     fi
-    grep -vxE '^CHARIOX_NODE_BIN=.*' -- "$ENV_FILE" > "$tmp" || true
-  else
-    : > "$tmp"
   fi
-  printf '%s\n' "$line" >> "$tmp"
-  chmod 0600 "$tmp"
-  mv -f -- "$tmp" "$ENV_FILE"
-  say "configure $ENV_FILE ($line)"
+  mv -f -- "$tmp" "$NODE_ENV_FILE" || die "failed to publish $NODE_ENV_FILE"
+  say "configure $NODE_ENV_FILE ($line)"
   return 0
 }
 
@@ -156,7 +162,13 @@ case "$command" in
     put "$node_worker" "$NODE_WORKER" 0555 && restart=1
     put "$kernel" "$KERNEL" 0755 && restart=1
     put "$here/start-kernel.sh" "$START" 0755 && restart=1
-    configure_node_env "$node_bin" && restart=1
+    node_env_rc=0
+    configure_node_env "$node_bin" || node_env_rc=$?
+    if (( node_env_rc == 0 )); then
+      restart=1
+    elif (( node_env_rc != 10 )); then
+      die "failed to configure $NODE_ENV_FILE (exit $node_env_rc)"
+    fi
     if put "$here/chariox-kernel.service" "$UNIT" 0644; then
       restart=1
       say "reload systemd --user units"
@@ -181,8 +193,8 @@ case "$command" in
       say "stop and disable $SERVICE"
       systemctl --user disable --now --quiet "$SERVICE"
     fi
-    for path in "$UNIT" "$START" "$KERNEL" "$CLI" "$WORKER" "$NODE_WORKER"; do
-      if [[ -e "$path" ]]; then say "remove $path"; rm -f -- "$path"; fi
+    for path in "$UNIT" "$START" "$KERNEL" "$CLI" "$WORKER" "$NODE_WORKER" "$NODE_ENV_FILE"; do
+      if [[ -e "$path" || -L "$path" ]]; then say "remove $path"; rm -f -- "$path"; fi
     done
     systemctl --user daemon-reload
     say "done: kept $HOME/.chariox. Apps keep their storage until they are uninstalled with their data"

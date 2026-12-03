@@ -2,9 +2,11 @@
 // Bundle a TypeScript/JavaScript App for the contained Node.js LTS worker (`runtime.engine: "node"`).
 // Signing and package admission remain in `app-package::v2`.
 import { build, version as esbuildVersion } from 'esbuild';
-import { spawnSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { npmPackages } from './npm-notices.mjs';
 
@@ -74,54 +76,102 @@ try {
     `${JSON.stringify({ sdkVersion: '0.1.0', engine: 'node', esbuild: esbuildVersion }, null, 2)}\n`,
   );
 
-  // Serialize publication and rollback per destination output path using an
-  // atomic O_CREAT|O_EXCL lockfile so concurrent builds targeting the same
-  // output never interleave renames or leave mismatched bundle/notices pairs.
+  // Serialize publication and rollback per canonical destination output path using an
+  // OS-enforced exclusive flock (fcntl.flock LOCK_EX) in a user-private 0700 directory.
+  // Lockfiles are never unlinked so concurrent publishers cannot race on inode replacement
+  // or steal an active writer's lock, and the OS releases the lock automatically on exit.
   const outputPath = resolve(output);
   const outputDir = dirname(outputPath);
   const noticesTarget = `${outputPath}.notices`;
-  const publishLock = `${outputPath}.chariox-publish.lock`;
   await mkdir(outputDir, { recursive: true });
+  const canonicalOutputPath = join(await realpath(outputDir), basename(outputPath));
   const stageDir = await mkdtemp(join(outputDir, '.chariox-node-stage-'));
   const stagedBundle = join(stageDir, 'bundle.mjs');
   const stagedNotices = join(stageDir, 'notices');
   const noticesBackup = join(stageDir, 'prev-notices');
 
-  const acquirePublishLock = async () => {
-    const deadline = Date.now() + 30_000;
-    while (true) {
-      try {
-        const handle = await open(publishLock, 'wx', 0o600);
-        try {
-          await handle.writeFile(`${process.pid}\n`);
-        } finally {
-          await handle.close();
-        }
-        return;
-      } catch (error) {
-        if (error?.code !== 'EEXIST') throw error;
-        // Reclaim stale lock left by a crashed publisher (> 60s old).
-        try {
-          const info = await stat(publishLock);
-          if (Date.now() - info.mtimeMs > 60_000) {
-            await rm(publishLock, { force: true });
-            continue;
-          }
-        } catch {
-          continue;
-        }
-        if (Date.now() >= deadline) {
-          throw Error(`timed out waiting for publish lock ${publishLock}`);
-        }
-        await new Promise(resolveWait => setTimeout(resolveWait, 25));
+  const ensurePrivateLockDir = async () => {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    const lockDir = join(tmpdir(), `chariox-build-locks-${uid ?? 'user'}`);
+    await mkdir(lockDir, { recursive: true, mode: 0o700 });
+    let info = await lstat(lockDir);
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw Error(`refusing unsafe publish lock directory ${lockDir}`);
+    }
+    if (uid !== null && info.uid !== uid) {
+      throw Error(`publish lock directory ${lockDir} is not owned by current user`);
+    }
+    if ((info.mode & 0o777) !== 0o700) {
+      await chmod(lockDir, 0o700);
+      info = await lstat(lockDir);
+      if ((info.mode & 0o777) !== 0o700) {
+        throw Error(`could not restrict publish lock directory ${lockDir} to mode 0700`);
       }
     }
+    return lockDir;
+  };
+
+  const acquirePublishLock = async () => {
+    const lockDir = await ensurePrivateLockDir();
+    const lockName = `${createHash('sha256').update(canonicalOutputPath).digest('hex')}.lock`;
+    const lockPath = join(lockDir, lockName);
+    const flockScript = [
+      'import fcntl, os, sys',
+      'flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)',
+      'fd = os.open(sys.argv[1], flags, 0o600)',
+      'fcntl.flock(fd, fcntl.LOCK_EX)',
+      'sys.stdout.write("LOCKED\\n")',
+      'sys.stdout.flush()',
+      'sys.stdin.read()',
+    ].join('; ');
+    const child = spawn('python3', ['-c', flockScript, lockPath], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const stderrChunks = [];
+    child.stderr.on('data', chunk => stderrChunks.push(chunk));
+    await new Promise((resolveLock, rejectLock) => {
+      let stdoutBuf = '';
+      const onData = chunk => {
+        stdoutBuf += chunk.toString('utf8');
+        if (stdoutBuf.includes('LOCKED\n')) {
+          cleanup();
+          resolveLock();
+        }
+      };
+      const onError = err => {
+        cleanup();
+        rejectLock(err);
+      };
+      const onExit = (code, signal) => {
+        cleanup();
+        const detail = Buffer.concat(stderrChunks).toString('utf8').trim();
+        rejectLock(Error(`publish lock helper exited before locking (code=${code}, signal=${signal}): ${detail}`));
+      };
+      const cleanup = () => {
+        child.stdout.off('data', onData);
+        child.off('error', onError);
+        child.off('exit', onExit);
+      };
+      child.stdout.on('data', onData);
+      child.once('error', onError);
+      child.once('exit', onExit);
+    });
+    return async () => {
+      await new Promise(resolveRelease => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolveRelease();
+          return;
+        }
+        child.once('exit', () => resolveRelease());
+        child.stdin.end();
+      });
+    };
   };
 
   try {
     await writeFile(stagedBundle, await readFile(bundle), { flag: 'wx' });
     await cp(noticesStage, stagedNotices, { recursive: true });
-    await acquirePublishLock();
+    const releaseLock = await acquirePublishLock();
     try {
       let hadPreviousNotices = false;
       try {
@@ -141,7 +191,7 @@ try {
         throw error;
       }
     } finally {
-      await rm(publishLock, { force: true });
+      await releaseLock();
     }
   } finally {
     await rm(stageDir, { recursive: true, force: true });

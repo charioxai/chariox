@@ -77,7 +77,11 @@ pub(super) fn build(
                             )
                         }
                     };
-                    let mut command = Command::new("node");
+                    let node_bin = chariox_app_runtime::worker_process::node::NodeRuntime::resolve_node_binary_for_kernel()
+                        .map_err(|_| {
+                            "Could not locate a trusted Node.js >= 22 executable to build this Node App; install Node.js 22+ LTS or set CHARIOX_NODE_BIN, then retry."
+                        })?;
+                    let mut command = Command::new(&node_bin);
                     command
                         .arg(tools.join("build-node.mjs"))
                         .arg(root.join(entry_src))
@@ -396,6 +400,115 @@ mod tests {
             err.message.contains("QuickJS-in-WASM"),
             "unexpected error: {}",
             err.message
+        );
+    }
+
+    #[test]
+    fn dev_push_build_uses_verified_chariox_node_bin_outside_stripped_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = crate::env_lock::lock();
+        let dir = crate::test_support::TestWorktree::new("app-dev-push-node-bin");
+        let scratch = dir.path().join("scratch");
+        let source = dir.path().join("source");
+        let tools = dir.path().join("tools");
+        let empty_path = dir.path().join("empty-path");
+        let private_node_dir = dir.path().join("custom-node");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(source.join("bundle/ui")).unwrap();
+        fs::create_dir_all(source.join("bundle/schemas")).unwrap();
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(&empty_path).unwrap();
+        fs::create_dir_all(&private_node_dir).unwrap();
+        fs::set_permissions(&private_node_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        fs::write(source.join("bundle/ui/index.html"), b"<!doctype html>").unwrap();
+        fs::write(source.join("bundle/schemas/tools.json"), br#"{"tools":[]}"#).unwrap();
+        fs::write(
+            source.join("app.ts"),
+            b"export const handlers = { register() {} };\n",
+        )
+        .unwrap();
+        let manifest = json!({
+            "schema": "chariox.app.v2",
+            "appId": "com.example.dev.node.custom",
+            "version": "1.0.0",
+            "publisher": { "id": "local_dev", "keyId": "kernel-dev", "name": "Local Dev" },
+            "appContractVersion": 2,
+            "resourcePolicy": "chariox.app.resources.v1",
+            "brokerContract": "1.1.0",
+            "requiredFeatures": ["node-v8"],
+            "runtime": { "engine": "node", "entry": "runtime/index.mjs" },
+            "build": { "language": "typescript", "toolchain": "node-lts@24", "sdkVersion": "0.1.0" },
+            "ui": { "entry": "ui/index.html" },
+            "tools": "schemas/tools.json",
+            "capabilities": {}
+        });
+        fs::write(
+            source.join("app.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Trusted Node >= v22 executable outside PATH (mimics installer-configured CHARIOX_NODE_BIN).
+        let custom_node = private_node_dir.join("node-custom");
+        let marker = dir.path().join("custom-node-ran");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v24.11.0; exit 0; fi\nprintf '%s' \"$0\" > '{}'\nout=\"$3\"\nprintf 'export const handlers = {{ register() {{}} }};\\n' > \"$out\"\n",
+            marker.display()
+        );
+        fs::write(&custom_node, script).unwrap();
+        fs::set_permissions(&custom_node, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            tools.join("build-node.mjs"),
+            b"// invoked via custom_node\n",
+        )
+        .unwrap();
+
+        // Strip PATH so bare `node` is absent; CHARIOX_NODE_BIN must be used.
+        std::env::set_var("PATH", &empty_path);
+        std::env::set_var("CHARIOX_APP_SDK_TOOLS", &tools);
+        std::env::set_var("CHARIOX_NODE_BIN", &custom_node);
+
+        let stopped = AtomicBool::new(false);
+        let built = match build(&source, &scratch, &stopped) {
+            Ok(built) => built,
+            Err(err) => panic!(
+                "dev push with CHARIOX_NODE_BIN outside PATH failed: {}",
+                err.message
+            ),
+        };
+        assert_eq!(built.app_id, "com.example.dev.node.custom");
+        assert!(built.digest.starts_with("sha256:"));
+        assert!(
+            marker.exists(),
+            "dev push must invoke the configured CHARIOX_NODE_BIN"
+        );
+
+        // Untrusted world-writable CHARIOX_NODE_BIN must be rejected BEFORE execution.
+        let trap_marker = dir.path().join("trap-ran");
+        let trap_node = private_node_dir.join("trap-node");
+        fs::write(
+            &trap_node,
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho v24.11.0\n",
+                trap_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&trap_node, fs::Permissions::from_mode(0o777)).unwrap();
+        std::env::set_var("CHARIOX_NODE_BIN", &trap_node);
+        let err = build(&source, &scratch, &stopped)
+            .err()
+            .expect("world-writable CHARIOX_NODE_BIN must fail closed");
+        assert!(
+            err.message.contains("trusted Node.js >= 22"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(
+            !trap_marker.exists(),
+            "untrusted CHARIOX_NODE_BIN must never execute"
         );
     }
 }
