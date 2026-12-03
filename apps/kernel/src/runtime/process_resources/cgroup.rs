@@ -343,12 +343,16 @@ impl Domain {
     }
 
     pub fn terminate(&self) {
+        // A member asleep where no signal is taken stays, whether or not a
+        // test lets the run's members be read.
         #[cfg(test)]
-        if self.pids().unwrap_or_default().iter().any(|pid| {
-            WITHHELD
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(pid)
+        if std::fs::read_to_string(self.path.join("cgroup.procs")).is_ok_and(|procs| {
+            parse_members(&procs).iter().any(|pid| {
+                WITHHELD
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(pid)
+            })
         }) {
             return;
         }

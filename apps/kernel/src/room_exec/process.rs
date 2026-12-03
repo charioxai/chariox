@@ -47,18 +47,22 @@ impl Process {
     }
 
     /// After the command's result: the leader is reaped here once its run's
-    /// record allows. An end not over yet goes to the run's watch with the
-    /// unreaped leader, which keeps the session's witness until the end is
-    /// over (`ProcessDomain::finish_end_later`).
+    /// record allows. An end not over yet stays registered with the unreaped
+    /// leader, which keeps the session's witness until the end is over
+    /// (`ProcessDomain::finish_end_later`).
     pub(super) fn settle(mut self) {
         if self.domain.may_reap() {
             let _ = self.child.try_wait();
             return;
         }
-        let Some(handover) = self.domain.finish_end_later() else {
+        let (Some(handover), Some(leader)) = (self.domain.finish_end_later(), self.child.id())
+        else {
             return;
         };
-        handover.give(Box::new(move || !matches!(self.child.try_wait(), Ok(None))));
+        handover.give(
+            leader,
+            Box::new(move || !matches!(self.child.try_wait(), Ok(None))),
+        );
     }
 }
 

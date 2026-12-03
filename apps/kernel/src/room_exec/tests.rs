@@ -797,33 +797,25 @@ fn run_unreadable(leader: u32) -> impl FnOnce() {
     }
 }
 
-/// The command `id` prints its shell's PID, waits for `go`, leaves a job (printing
-/// its PID; on macOS in a group of its own) and exits. Its run cannot be
-/// read from before `go` until after its result: the result still comes,
-/// but the leader is not reaped then. Once the run can be read again, the
-/// run's watch finishes the end and only then reaps the leader; the job is
-/// gone.
+/// Reads the command `id` until its result (bounded): `printed` gets each
+/// line of its stdout that is a PID, with the line's index, as it comes.
+/// Returns those PIDs in order.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn leader_stays_unreaped_until_its_run_ends(service: &RoomExecService, id: &str, go: &Path) {
+async fn pids_until_result(
+    service: &RoomExecService,
+    id: &str,
+    mut printed: impl FnMut(usize, u32),
+) -> Vec<u32> {
     let mut cursor = 0;
     let mut stdout = Vec::new();
-    let pid_on = |stdout: &[u8], line: usize| -> Option<u32> {
-        String::from_utf8_lossy(stdout)
-            .lines()
-            .nth(line)?
-            .trim()
-            .parse()
-            .ok()
-    };
+    let mut pids = Vec::new();
     let mut outcome = None;
-    let mut run = None;
     // Bounded: a result that never comes fails here, never hangs the run.
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while outcome.is_none() {
         assert!(
             std::time::Instant::now() < deadline,
-            "no result within a minute (printed its PID, run made unreadable: {}); stdout: {:?}",
-            run.is_some(),
+            "no result within a minute; stdout: {:?}",
             String::from_utf8_lossy(&stdout)
         );
         let page = service
@@ -841,15 +833,63 @@ async fn leader_stays_unreaped_until_its_run_ends(service: &RoomExecService, id:
         }
         cursor = page.next_cursor;
         outcome = page.outcome;
-        if let (None, Some(printed)) = (&run, pid_on(&stdout, 0)) {
-            let leader = leader_of(printed);
-            let readable = run_unreadable(leader);
-            std::fs::write(go, b"").unwrap();
-            run = Some((leader, readable));
+        let text = String::from_utf8_lossy(&stdout).into_owned();
+        // Only whole lines: a PID may come in two chunks.
+        for line in text.split_inclusive('\n').skip(pids.len()) {
+            let Some(pid) = line
+                .strip_suffix('\n')
+                .and_then(|pid| pid.trim().parse().ok())
+            else {
+                break;
+            };
+            printed(pids.len(), pid);
+            pids.push(pid);
         }
     }
+    pids
+}
+
+/// The command `id` prints its shell's PID, waits for `go`, leaves a job
+/// (printing its PID; on macOS in a group of its own) and exits. Its run
+/// cannot be read from before `go` until after its result: the result
+/// still comes, but its end is pending. Returns the leader, the job and
+/// the call that makes the run readable again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn result_while_unreadable(
+    service: &RoomExecService,
+    id: &str,
+    go: &Path,
+) -> (u32, Option<u32>, impl FnOnce()) {
+    let mut run = None;
+    let pids = pids_until_result(service, id, |line, pid| {
+        if line == 0 {
+            let leader = leader_of(pid);
+            run = Some((leader, run_unreadable(leader)));
+            std::fs::write(go, b"").unwrap();
+        }
+    })
+    .await;
     let (leader, readable) = run.expect("the command printed its PID");
-    let job = pid_on(&stdout, 1);
+    (leader, pids.get(1).copied(), readable)
+}
+
+/// Kills the job a test's command left, if it still runs; whether it ran.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn job_ran(job: Option<u32>) -> bool {
+    let ran = job.is_some_and(|job| crate::test_support::process_alive(job as i32));
+    if let Some(job) = job {
+        // SAFETY: the positive PID of the job this test started; never a group.
+        unsafe { libc::kill(job as i32, libc::SIGKILL) };
+    }
+    ran
+}
+
+/// After `result_while_unreadable`: the leader is not reaped then. Once the
+/// run can be read again, the run's watch finishes the end and only then
+/// reaps the leader; the job is gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn leader_stays_unreaped_until_its_run_ends(service: &RoomExecService, id: &str, go: &Path) {
+    let (leader, job, readable) = result_while_unreadable(service, id, go).await;
     let (unreaped, _) = unreaped_and_reaped(leader);
     readable();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -857,12 +897,8 @@ async fn leader_stays_unreaped_until_its_run_ends(service: &RoomExecService, id:
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let (_, reaped) = unreaped_and_reaped(leader);
-    let job_ran = job.is_some_and(|job| crate::test_support::process_alive(job as i32));
-    if let Some(job) = job {
-        // SAFETY: the positive PID of the job this test started; never a group.
-        unsafe { libc::kill(job as i32, libc::SIGKILL) };
-    }
-    assert!(job.is_some(), "the command printed no job: {outcome:?}");
+    let job_ran = job_ran(job);
+    assert!(job.is_some(), "the command printed no job");
     assert!(
         unreaped,
         "the leader was reaped while its run's end was still pending"
@@ -936,6 +972,89 @@ async fn an_offloaded_job_whose_run_cannot_be_read_past_its_wait_keeps_its_leade
         .unwrap();
     service.close_stdin("room", &id, offset).unwrap();
     leader_stays_unreaped_until_its_run_ends(&service, &id, &go).await;
+}
+
+/// The command prints its shell's PID, waits for `go`, leaves a job and
+/// prints its PID, waits for `go2`, and exits.
+#[cfg(target_os = "linux")]
+fn leaving_a_job_on_cue(go: &Path, go2: &Path) -> String {
+    format!(
+        "echo $$; while [ ! -e '{}' ]; do sleep 0.05; done; sleep 307 & echo $!; \
+         while [ ! -e '{}' ]; do sleep 0.05; done; exit 0",
+        go.display(),
+        go2.display()
+    )
+}
+
+/// The run's watch stops on a sampling error while the run's end is
+/// pending (the job sleeps where no signal is taken, and the run's members
+/// cannot be read, so the sampler never saw it). Once the job can be ended,
+/// the next Stop of the command's owner ends it and reaps the leader.
+/// Linux only: on macOS the sampler finds the job by its marker, and a
+/// watch stopped by a sampling error ends what it found.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_pending_end_whose_watch_stopped_still_ends_with_the_next_stop() {
+    let directory = crate::test_support::TestWorktree::new("exec-end-pending-watch-gone");
+    let (go, go2) = (directory.path().join("go"), directory.path().join("go2"));
+    let service = RoomExecService::default();
+    let id = open(&service, &leaving_a_job_on_cue(&go, &go2));
+    let mut run = None;
+    let pids = pids_until_result(&service, &id, |line, pid| match line {
+        0 => {
+            let leader = leader_of(pid);
+            // The sampler reads the run's members: it cannot see the job
+            // either.
+            run = Some((leader, run_unreadable(leader)));
+            std::fs::write(&go, b"").unwrap();
+        }
+        1 => {
+            crate::runtime::process_resources::Run::withhold_kill_for_test(pid, true);
+            std::fs::write(&go2, b"").unwrap();
+        }
+        _ => {}
+    })
+    .await;
+    let (leader, readable) = run.expect("the command printed its PID");
+    let job = pids.get(1).copied();
+    let pending = unreaped_and_reaped(leader).0;
+    // A table the watch cannot use stops it on its next tick. The job sleeps
+    // on past any one-off cleanup attempt that might follow (a second).
+    crate::runtime::process_resources::table_fails_for_test(leader, Some(libc::EINVAL));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    crate::runtime::process_resources::table_fails_for_test(leader, None);
+    let kept = unreaped_and_reaped(leader).0;
+    readable();
+    if let Some(job) = job {
+        crate::runtime::process_resources::Run::withhold_kill_for_test(job, false);
+    }
+    // With the watch gone nothing ends the job before the Stop: three of
+    // the watch's ticks pass first.
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let ran_until_stop = job.is_some_and(|job| crate::test_support::process_alive(job as i32));
+    let owner = crate::runtime::process_resources::SessionProcessOwner::Terminal(id.clone());
+    tokio::task::spawn_blocking(move || {
+        crate::runtime::process_resources::stop_released(Some("room"), Some(&owner));
+    })
+    .await
+    .unwrap();
+    let (_, reaped) = unreaped_and_reaped(leader);
+    let job_ran = job_ran(job);
+    assert!(job.is_some(), "the command printed no job");
+    assert!(pending, "the leader was reaped before its watch stopped");
+    assert!(
+        kept,
+        "the leader was reaped with its run's end pending once its watch stopped"
+    );
+    assert!(
+        ran_until_stop,
+        "the job ended before the Stop: the stopped watch still ended it"
+    );
+    assert!(!job_ran, "a job the command left outlived the next Stop");
+    assert!(
+        reaped,
+        "the next Stop did not reap the leader once its end was over"
+    );
 }
 
 #[tokio::test]

@@ -140,7 +140,8 @@ impl AdoptedChild {
                 .as_mut()
                 .and_then(ProcessDomain::finish_end_later)
             {
-                handover.give(Box::new(move || self.reap()));
+                let leader = self.pid;
+                handover.give(leader, Box::new(move || self.reap()));
                 return;
             }
         }

@@ -823,7 +823,7 @@ impl PreparedDomain {
         let (stop, stopped) = mpsc::channel();
         state.lock().unwrap_or_else(|e| e.into_inner()).control = Some(stop.clone());
         let mut released = handed_over;
-        let mut leftover: Option<Leftover> = None;
+        let mut leftover: Option<Arc<PendingEnd>> = None;
         // OOM kills of the owner's unit already told, so each is told once.
         #[cfg(target_os = "linux")]
         let mut oom_seen = oom_baseline;
@@ -1041,7 +1041,7 @@ impl PreparedDomain {
                 };
                 // An end its owner left unfinished goes one step further on
                 // each tick, and its leader is reaped once the record allows.
-                if leftover.as_mut().is_some_and(Leftover::settled) {
+                if leftover.as_ref().is_some_and(PendingEnd::step) {
                     leftover = None;
                 }
                 if ended && leftover.is_none() {
@@ -1609,27 +1609,94 @@ impl Observation {
     }
 }
 
-/// A run whose end its owner could not wait out, on its way to the run's
-/// watch (`ProcessDomain::finish_end_later`).
+/// A run whose end its owner could not wait out, on its way to the runs
+/// whose end is pending (`ProcessDomain::finish_end_later`).
 pub(crate) struct EndHandover {
     run: Run,
-    watch: mpsc::Sender<WatchCommand>,
+    listing: Option<projection::Listing>,
+    /// The run's watch, which takes the end one step further on its ticks.
+    watch: Option<mpsc::Sender<WatchCommand>>,
 }
 
 impl EndHandover {
-    /// Gives the watch the run and the leader's owner: `reap` reaps the
-    /// leader once it has exited and answers whether it is reaped (or can no
-    /// longer be). A watch already gone drops it, as it drops what it owned.
-    pub(crate) fn give(self, reap: Box<dyn FnMut() -> bool + Send>) {
-        let _ = self.watch.send(WatchCommand::FinishEnd(Leftover {
-            run: self.run,
-            reap,
-        }));
+    /// Registers the run with its unreaped `leader` and the leader's owner:
+    /// `reap` reaps the leader once it has exited and answers whether it is
+    /// reaped (or can no longer be). The run stays registered until its end
+    /// is over and its leader reaped, whether or not a watch is left to take
+    /// it further: Stop ends it from the registry (`stop_released`), and on
+    /// macOS the stop deadline still finds its group.
+    pub(crate) fn give(self, leader: u32, reap: Box<dyn FnMut() -> bool + Send>) {
+        let pending = Arc::new(PendingEnd {
+            leader,
+            listing: self.listing,
+            end: Mutex::new(Leftover {
+                run: self.run,
+                reap,
+            }),
+        });
+        pending_ends().push(pending.clone());
+        if let Some(watch) = self.watch {
+            // A watch already gone leaves it to the registry.
+            let _ = watch.send(WatchCommand::FinishEnd(pending));
+        }
     }
 }
 
-/// An end the run's watch finishes, with its leader's owner.
-pub(super) struct Leftover {
+/// The runs whose end is pending (`EndHandover::give`).
+static PENDING_ENDS: Mutex<Vec<Arc<PendingEnd>>> = Mutex::new(Vec::new());
+
+fn pending_ends() -> std::sync::MutexGuard<'static, Vec<Arc<PendingEnd>>> {
+    PENDING_ENDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A run whose end is pending, under the owner its workload was listed
+/// under.
+pub(super) struct PendingEnd {
+    leader: u32,
+    listing: Option<projection::Listing>,
+    end: Mutex<Leftover>,
+}
+
+impl PendingEnd {
+    /// One step of the end, on a tick of the run's watch; whether it is over
+    /// and the leader reaped.
+    fn step(self: &Arc<Self>) -> bool {
+        self.settle(Leftover::settled)
+    }
+
+    /// The run's whole end, waited for as `Run::end` waits, and the
+    /// leader's reap once the record allows; whether both are done.
+    fn end_now(self: &Arc<Self>) -> bool {
+        self.settle(|left| {
+            left.run.end();
+            left.settled()
+        })
+    }
+
+    fn settle(self: &Arc<Self>, step: impl FnOnce(&mut Leftover) -> bool) -> bool {
+        let settled = step(&mut self.end.lock().unwrap_or_else(|e| e.into_inner()));
+        if settled {
+            pending_ends().retain(|pending| !Arc::ptr_eq(pending, self));
+        }
+        settled
+    }
+}
+
+/// Stop: ends the pending runs whose listing `select` names (none: a run
+/// whose owner is not known ends with a Stop of every owner).
+fn end_pending_of(select: impl Fn(Option<&projection::Listing>) -> bool) {
+    let chosen: Vec<_> = pending_ends()
+        .iter()
+        .filter(|pending| select(pending.listing.as_ref()))
+        .cloned()
+        .collect();
+    for pending in chosen {
+        pending.end_now();
+    }
+}
+
+/// A pending run's end, with its leader's owner.
+struct Leftover {
     run: Run,
     reap: Box<dyn FnMut() -> bool + Send>,
 }
@@ -1675,13 +1742,20 @@ impl ProcessDomain {
     }
 
     /// The run's end was not over when the workload's owner took its result.
-    /// The watch keeps the run from here, with the unreaped leader its owner
-    /// gives it (`EndHandover::give`): on each of its ticks it takes the end
-    /// one step, reaps the leader once the record allows, and then ends with
-    /// the run's last process, as a released workload does. None without a
-    /// run: nothing is left to finish.
+    /// The run is registered from here with the unreaped leader its owner
+    /// gives it (`EndHandover::give`), under the workload's listing. The
+    /// watch takes the end one step on each of its ticks, reaps the leader
+    /// once the record allows, and then ends with the run's last process,
+    /// as a released workload does. None without a run: nothing is left to
+    /// finish.
     pub(crate) fn finish_end_later(&mut self) -> Option<EndHandover> {
         let run = self.run.clone()?;
+        let listing = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .listed
+            .clone();
         registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1690,7 +1764,8 @@ impl ProcessDomain {
         self.released = true;
         Some(EndHandover {
             run,
-            watch: self.stop.clone(),
+            listing,
+            watch: Some(self.stop.clone()),
         })
     }
 
@@ -1830,6 +1905,14 @@ fn registry(
     > = std::sync::OnceLock::new();
     REGISTRY.get_or_init(Mutex::default)
 }
+/// The process table reads of the watch of `root` fail with `errno`, or
+/// work again (none). A failure that is no shortage stops the watch, as a
+/// table it cannot use does.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn table_fails_for_test(root: u32, errno: Option<i32>) {
+    sampling::table_failure::set(root, errno);
+}
+
 /// Runs `f` while this thread holds the registry lock, as worker cleanup does.
 #[cfg(test)]
 pub(crate) fn with_registry_held<R>(f: impl FnOnce() -> R) -> R {
