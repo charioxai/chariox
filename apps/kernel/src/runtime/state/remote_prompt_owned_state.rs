@@ -133,19 +133,31 @@ impl KernelRuntimeOwnedState {
                         // records that.
                         agents.clear_ended_remote_worker_run(&dispatch.agent_id);
                     } else {
-                        agents.set_remote_execution_active_worker_provider_run_id(
-                            &dispatch.agent_id,
-                            delivered_run_id.map(str::to_string),
-                        )?;
-                    }
-                    if delivered_run_id.is_some() {
-                        if agent.state() == crate::agent::AgentState::Error {
+                        // The binding's durable write carries the whole agent, so the acknowledged
+                        // turn clears a failed predecessor's Error first: a replay of this write
+                        // then shows the running successor, not the old Error.
+                        let clears_error = delivered_run_id.is_some()
+                            && agent.state() == crate::agent::AgentState::Error;
+                        if clears_error {
                             agents.set_agent_state(
                                 &dispatch.agent_id,
                                 crate::agent::AgentState::Idle,
                             )?;
                         }
-                    } else {
+                        if let Err(error) = agents.set_remote_execution_active_worker_provider_run_id(
+                            &dispatch.agent_id,
+                            delivered_run_id.map(str::to_string),
+                        ) {
+                            if clears_error {
+                                agents.set_agent_state(
+                                    &dispatch.agent_id,
+                                    crate::agent::AgentState::Error,
+                                )?;
+                            }
+                            return Err(error);
+                        }
+                    }
+                    if delivered_run_id.is_none() {
                         agents.set_agent_processing(&dispatch.agent_id, false)?;
                         let state = if waiting_for_memory {
                             crate::agent::AgentState::Idle
