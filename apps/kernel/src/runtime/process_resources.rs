@@ -297,12 +297,7 @@ impl Run {
     /// reload) at `path`, as `Run::path` named it.
     #[cfg(target_os = "linux")]
     pub(crate) fn adopt(path: &std::path::Path) -> Option<Self> {
-        let unit = path.parent()?.file_name()?.to_string_lossy().into_owned();
-        Some(Self(Arc::new(RunRecord::new(cgroup::Domain::adopt(
-            &pool::Pool::shared().budget().ok()?,
-            &unit,
-            path,
-        )?))))
+        Self::handed_over(path)?.ok()
     }
 
     /// Ends the run a record at `path` names, which this kernel life or an
@@ -384,6 +379,16 @@ impl Run {
             .insert(path.to_path_buf(), times);
     }
 
+    /// The next `times` opens of the run's cgroup at `path` fail, as a
+    /// descriptor shortage would.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn opens_fail_at_for_test(path: &std::path::Path, times: usize) {
+        cgroup::UNOPENABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_path_buf(), times);
+    }
+
     /// The next `times` pins of member `pid` fail, as a descriptor shortage
     /// would.
     #[cfg(all(test, target_os = "linux"))]
@@ -449,7 +454,7 @@ impl Run {
         owner: SessionProcessOwner,
     ) -> EndHandover {
         EndHandover {
-            run: self.clone(),
+            run: LeftRun::Run(self.clone()),
             listing: Some(projection::Listing {
                 session_id: session_id.to_string(),
                 owner,
@@ -471,11 +476,14 @@ impl Run {
         self.0.group.hand_over()
     }
 
-    /// The run the previous program handed over (`hand_over`); none when
-    /// nothing of it is left to take.
+    /// The run the previous program handed over (`hand_over`); none when it
+    /// is no run of this kernel's, an error while its cgroup cannot be opened
+    /// (short of descriptors).
     #[cfg(target_os = "linux")]
-    fn handed_over(path: std::path::PathBuf) -> Option<Self> {
-        Self::adopt(&path)
+    fn handed_over(path: &std::path::Path) -> Option<std::io::Result<Self>> {
+        let unit = path.parent()?.file_name()?.to_string_lossy().into_owned();
+        let domain = cgroup::Domain::adopt(&pool::Pool::shared().budget().ok()?, &unit, path)?;
+        Some(domain.map(|domain| Self(Arc::new(RunRecord::new(domain)))))
     }
 
     #[cfg(target_os = "macos")]
@@ -676,7 +684,9 @@ impl PreparedDomain {
         {
             let pool = pool::Pool::shared();
             let cgroup = match previous {
-                Some(previous) => cgroup::Domain::adopt(&pool.budget()?, unit, previous),
+                Some(previous) => {
+                    cgroup::Domain::adopt(&pool.budget()?, unit, previous).and_then(Result::ok)
+                }
                 None => None,
             };
             if cgroup.is_none() {
@@ -1660,7 +1670,7 @@ impl Observation {
 /// whose end is pending (`ProcessDomain::finish_end_later`,
 /// `Run::finish_end_later`).
 pub(crate) struct EndHandover {
-    run: Run,
+    run: LeftRun,
     listing: Option<projection::Listing>,
     /// The run's watch, which takes the end one step further on its ticks.
     watch: Option<mpsc::Sender<WatchCommand>>,
@@ -1735,18 +1745,19 @@ impl PendingEnd {
     }
 
     fn request_whole_end(&self) {
-        self.end
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .run
-            .request_end(EndKind::Whole);
+        // A run not opened yet has its whole end asked once it opens.
+        if let Some(run) = self.end.lock().unwrap_or_else(|e| e.into_inner()).run() {
+            run.request_end(EndKind::Whole);
+        }
     }
 
     /// The run's whole end, waited for as `Run::end` waits, and the
     /// leader's reap once the record allows; whether both are done.
     fn end_now(self: &Arc<Self>) -> bool {
         self.settle(|left| {
-            left.run.end();
+            if let Some(run) = left.run() {
+                run.end();
+            }
             left.settled()
         })
     }
@@ -1847,16 +1858,27 @@ pub(crate) fn adopt_pending(handed_over: Vec<PendingHandover>) {
             // error means it can no longer be reaped.
             unsafe { libc::waitpid(leader as libc::pid_t, &mut status, libc::WNOHANG) != 0 }
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let run = Run::handed_over(pending.run);
+        #[cfg(target_os = "linux")]
+        let run = match Run::handed_over(&pending.run) {
+            Some(Ok(run)) => Some(LeftRun::Run(run)),
+            // Its cgroup could not be opened (short of descriptors): it may
+            // still hold the run's processes, so the run stays with its
+            // leader and every step opens it again.
+            Some(Err(_)) => Some(LeftRun::Unopened(pending.run)),
+            None => None,
+        };
+        #[cfg(target_os = "macos")]
+        let run = Run::handed_over(pending.run).map(LeftRun::Run);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let run: Option<Run> = None;
+        let run: Option<LeftRun> = None;
         let Some(run) = run else {
-            // Nothing of the run is left to end.
+            // No run of this kernel's: nothing of it is left to end.
             reap();
             continue;
         };
-        run.request_end(EndKind::Whole);
+        if let LeftRun::Run(run) = &run {
+            run.request_end(EndKind::Whole);
+        }
         EndHandover {
             run,
             listing: pending.listing,
@@ -1877,7 +1899,7 @@ pub(crate) fn exec_for_test() {
         let mut left = pending.end.lock().unwrap_or_else(|e| e.into_inner());
         // A watch still holding the entry finds an empty run, reaped.
         let gone = Leftover {
-            run: Run::new("exec-for-test").expect("a run"),
+            run: LeftRun::Run(Run::new("exec-for-test").expect("a run")),
             reap: Box::new(|| true),
         };
         std::mem::forget(std::mem::replace(&mut *left, gone));
@@ -1886,15 +1908,71 @@ pub(crate) fn exec_for_test() {
 
 /// A pending run's end, with its leader's owner.
 struct Leftover {
-    run: Run,
+    run: LeftRun,
     reap: Box<dyn FnMut() -> bool + Send>,
 }
 
 impl Leftover {
+    /// The run, opened now if it could not be before (its whole end asked
+    /// from then on); none while it still cannot be.
+    fn run(&mut self) -> Option<&Run> {
+        #[cfg(target_os = "linux")]
+        if let LeftRun::Unopened(path) = &self.run {
+            let run = Run::handed_over(path)?.ok()?;
+            run.request_end(EndKind::Whole);
+            self.run = LeftRun::Run(run);
+        }
+        match &self.run {
+            LeftRun::Run(run) => Some(run),
+            #[cfg(target_os = "linux")]
+            LeftRun::Unopened(_) => None,
+        }
+    }
+
     /// One step of the end: whether it is over and the leader reaped, which
     /// the record allows only then.
     fn settled(&mut self) -> bool {
-        self.run.poll_end() == EndPoll::Ended && self.run.may_reap() && (self.reap)()
+        let over = match self.run() {
+            Some(run) => run.poll_end() == EndPoll::Ended && run.may_reap(),
+            None => self.run.found_empty(),
+        };
+        over && (self.reap)()
+    }
+}
+
+/// A pending run as its end finds it.
+enum LeftRun {
+    Run(Run),
+    /// A run the previous program handed over (hot reload) whose cgroup this
+    /// program could not open yet (short of descriptors): never taken for
+    /// an empty one, it is over only once found empty or gone.
+    #[cfg(target_os = "linux")]
+    Unopened(std::path::PathBuf),
+}
+
+impl LeftRun {
+    /// Whether a run not opened yet holds no process any more.
+    fn found_empty(&self) -> bool {
+        match self {
+            Self::Run(_) => false,
+            #[cfg(target_os = "linux")]
+            Self::Unopened(path) => !cgroup::populated(path),
+        }
+    }
+
+    /// What the next program needs to end the run (hot reload).
+    #[cfg(target_os = "linux")]
+    fn hand_over(&self) -> std::path::PathBuf {
+        match self {
+            Self::Run(run) => run.hand_over(),
+            Self::Unopened(path) => path.clone(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hand_over(&self) -> Option<crate::runtime::containment::GroupHandover> {
+        let Self::Run(run) = self;
+        run.hand_over()
     }
 }
 
@@ -1952,7 +2030,7 @@ impl ProcessDomain {
         // The watch thread owns itself from here (`Drop`).
         self.released = true;
         Some(EndHandover {
-            run,
+            run: LeftRun::Run(run),
             listing,
             watch: Some(self.stop.clone()),
             started: self.started,

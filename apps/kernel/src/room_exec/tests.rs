@@ -780,11 +780,17 @@ fn leader_of(mut pid: u32) -> u32 {
 /// makes it readable again.
 #[cfg(target_os = "linux")]
 fn run_unreadable(leader: u32) -> impl FnOnce() {
-    let cgroup = std::fs::read_to_string(format!("/proc/{leader}/cgroup")).unwrap();
-    let relative = cgroup.lines().find_map(|line| line.strip_prefix("0::"));
-    let path = Path::new("/sys/fs/cgroup").join(relative.unwrap().trim_start_matches('/'));
+    let path = cgroup_of(leader);
     crate::runtime::process_resources::Run::reads_fail_at_for_test(&path, usize::MAX);
     move || crate::runtime::process_resources::Run::reads_fail_at_for_test(&path, 0)
+}
+
+/// The cgroup `pid` runs in.
+#[cfg(target_os = "linux")]
+fn cgroup_of(pid: u32) -> std::path::PathBuf {
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let relative = cgroup.lines().find_map(|line| line.strip_prefix("0::"));
+    Path::new("/sys/fs/cgroup").join(relative.unwrap().trim_start_matches('/'))
 }
 
 #[cfg(target_os = "macos")]
@@ -1097,17 +1103,39 @@ fn in_a_process_of_its_own(case: &str) -> bool {
 #[tokio::test]
 async fn a_reload_hands_a_pending_end_to_the_next_program_which_finishes_it_once_its_run_can_be_read(
 ) {
-    if !in_a_process_of_its_own(
+    if in_a_process_of_its_own(
         "a_reload_hands_a_pending_end_to_the_next_program_which_finishes_it_once_its_run_can_be_read",
     ) {
-        return;
+        a_reload_with_a_pending_end(|_| {}).await;
     }
+}
+
+/// As above, and the next program's first open of the handed-over run fails
+/// (short of descriptors): the run is no empty one. It stays with its
+/// unreaped leader, a later pass opens it, and the job ends.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_handed_over_run_the_next_program_cannot_open_at_first_still_ends_with_its_job() {
+    if in_a_process_of_its_own(
+        "a_handed_over_run_the_next_program_cannot_open_at_first_still_ends_with_its_job",
+    ) {
+        a_reload_with_a_pending_end(|job| {
+            crate::runtime::process_resources::Run::opens_fail_at_for_test(&cgroup_of(job), 1);
+        })
+        .await;
+    }
+}
+
+/// The reload case: `before` gets the job right before the replacement.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn a_reload_with_a_pending_end(before: impl FnOnce(u32)) {
     let directory = crate::test_support::TestWorktree::new("exec-end-pending-reload");
     let (go, go2) = (directory.path().join("go"), directory.path().join("go2"));
     let service = RoomExecService::default();
     let id = open(&service, &leaving_a_job_on_cue(&go, &go2));
     let (leader, job, release) = result_with_the_job_held(&service, &id, &go, &go2).await;
     let pending = unreaped_and_reaped(leader).0;
+    before(job.expect("the command printed no job"));
     tokio::task::spawn_blocking(move || crate::hot_reload::replace_program_for_test(&[leader]))
         .await
         .unwrap();

@@ -158,10 +158,21 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
+/// Runs whose cgroup files a test fails to open, as a descriptor shortage
+/// would, each with how many more opens fail.
+#[cfg(test)]
+pub(super) static UNOPENABLE: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
 /// Whether a test fails this read of the run at `path` (`UNREADABLE`).
 #[cfg(test)]
 fn read_fails_for_test(path: &Path) -> bool {
-    UNREADABLE
+    fails_for_test(&UNREADABLE, path)
+}
+
+/// Whether `failing` fails this use of the run at `path`, once more.
+#[cfg(test)]
+fn fails_for_test(failing: &Mutex<BTreeMap<PathBuf, usize>>, path: &Path) -> bool {
+    failing
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(path)
@@ -193,8 +204,13 @@ impl Domain {
     /// The run `previous` that the previous kernel program started (hot
     /// reload): this program owns it from here, by its path, so it can stop
     /// it. The PID survives the reload and with it `runs`: only a run there is
-    /// taken.
-    pub fn adopt(budget: &Arc<Budget>, unit_key: &str, previous: &Path) -> Option<Self> {
+    /// taken (none otherwise). An error while its cgroup cannot be opened
+    /// (short of descriptors): it may still hold processes.
+    pub fn adopt(
+        budget: &Arc<Budget>,
+        unit_key: &str,
+        previous: &Path,
+    ) -> Option<io::Result<Self>> {
         let unit = previous.parent()?;
         let named = |path: &Path, prefix: &str| {
             path.file_name()
@@ -207,7 +223,7 @@ impl Domain {
             return None;
         }
         let unit = budget.adopt_unit(unit_key, unit);
-        Self::open(previous.to_path_buf(), unit, budget.memory).ok()
+        Some(Self::open(previous.to_path_buf(), unit, budget.memory))
     }
 
     /// The run `previous` that an earlier life of this kernel started, as its
@@ -253,6 +269,10 @@ impl Domain {
 
     fn open(path: PathBuf, unit: Arc<Unit>, memory: bool) -> io::Result<Self> {
         let open = |name: &str| -> io::Result<OwnedFd> {
+            #[cfg(test)]
+            if fails_for_test(&UNOPENABLE, &path) {
+                return Err(io::Error::from_raw_os_error(libc::EMFILE));
+            }
             Ok(std::fs::OpenOptions::new()
                 .write(true)
                 .open(path.join(name))?
@@ -832,7 +852,8 @@ mod tests {
             std::fs::write(path.join("cgroup.kill"), "").unwrap();
         }
         let adopted = Domain::adopt(&budget, "owner", &runs.join("unit-a/process-b"))
-            .expect("this kernel's run");
+            .expect("this kernel's run")
+            .expect("its cgroup opens");
         assert_eq!(adopted.path(), runs.join("unit-a/process-b"));
         assert!(
             Domain::adopt(&budget, "owner", &root.join("elsewhere/unit-a/process-b")).is_none()
