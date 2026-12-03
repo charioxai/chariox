@@ -59,6 +59,7 @@
     "mail_search",
     "mail_send_preview",
     "mail_setup_discover",
+    "mail_setup_plan",
     "view_account",
     "view_actions",
     "view_changes",

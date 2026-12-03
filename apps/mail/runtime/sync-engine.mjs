@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createBrokerImapClient } from './broker-transport.mjs';
 import { computeOccurrenceId } from './canonical.mjs';
 import { parseMimeWithMailparser, resolveThreadId } from './html-sanitize.mjs';
+import { classifyMailAuthError } from './oauth-setup.mjs';
 
 const SPECIAL_USE_MAP = {
   '\\Inbox': 'inbox',
@@ -120,8 +121,22 @@ export class MailSyncEngine {
       this.onChange('sync_completed', { accountId, newMessages: totalNew, purged: totalPurged });
       return { accountId, ok: true, newMessages: totalNew, purged: totalPurged };
     } catch (err) {
-      this.db.setAccountStatus(accountId, 'error', err?.code || 'SYNC_FAILED');
-      this.log?.write?.('warn', 'mail sync failed', JSON.stringify({ accountId, error: err?.message ?? String(err) }));
+      const classified = classifyMailAuthError(err, {
+        providerId: account.providerId || null,
+        email: account.email || null,
+      });
+      const typedCode = classified && classified.code !== 'unknown_auth_error'
+        ? classified.code
+        : (err?.code || 'SYNC_FAILED');
+      this.db.setAccountStatus(accountId, 'error', typedCode);
+      this.log?.write?.('warn', 'mail sync failed', JSON.stringify({ accountId, code: typedCode }));
+      if (classified && classified.code !== 'unknown_auth_error') {
+        const cleanErr = new Error(classified.inAppPanel?.summary || classified.summary || typedCode);
+        cleanErr.code = typedCode;
+        cleanErr.guidance = classified.inAppPanel;
+        cleanErr.agentCard = classified.agentCard;
+        throw cleanErr;
+      }
       throw err;
     } finally {
       try {

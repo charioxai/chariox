@@ -520,6 +520,21 @@
       }
     },
     {
+      "name": "mail_setup_plan",
+      "description": "Build a provider-aware OAuth 2.0 or app-password onboarding plan and diagnose auth errors with registered cards",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email"],
+        "properties": {
+          "email": { "type": "string", "minLength": 3, "maxLength": 256 },
+          "preferredRoute": { "type": "string", "enum": ["oauth2", "app_password"] },
+          "providerId": { "type": "string", "maxLength": 64 },
+          "authError": { "type": "string", "maxLength": 1024 }
+        }
+      }
+    },
+    {
       "name": "mail_undo",
       "description": "Undo a recent recoverable mail action by undoToken",
       "inputSchema": {

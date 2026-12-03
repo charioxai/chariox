@@ -11,9 +11,13 @@ pub(crate) mod stream;
 #[cfg(test)]
 mod tests;
 
-use crate::durable_state::app_accounts::AccountBinding;
+use crate::durable_state::app_accounts::{AccountAuthKind, AccountBinding};
 use crate::durable_state::DurableKernelStateStore;
 use crate::runtime::app_lifecycle::EventConfig;
+use crate::runtime::app_oauth::{
+    OAuthCredentialStore, OAuthError, OAuthErrorCode, OAuthTokenManager, StoredOAuthCredential,
+    UreqOAuthHttpClient,
+};
 use base64::Engine;
 use chariox_app_package::VerifiedApp;
 use chariox_app_runtime::wire::RemoteError;
@@ -84,9 +88,34 @@ pub(crate) trait TcpAccountVault: Send + Sync {
         host: &str,
         port: u16,
     ) -> Result<(Option<String>, Zeroizing<String>), (&'static str, String)>;
+
+    fn update_secret(
+        &self,
+        _credential_id: &str,
+        _host: &str,
+        _port: u16,
+        _new_secret: &str,
+    ) -> Result<(), (&'static str, String)> {
+        Ok(())
+    }
 }
 
 pub(crate) struct KernelTcpAccountVault(pub(crate) EventConfig);
+
+impl KernelTcpAccountVault {
+    fn open_service(&self) -> Result<crate::secret::RuntimeSecretService, (&'static str, String)> {
+        let config = self
+            .0
+            .get()
+            .ok_or(("ACCOUNT_UNAVAILABLE", "Kernel secret service unavailable".into()))?;
+        crate::secret::RuntimeSecretService::with_vault_config(
+            crate::credential::load_user_credentials()
+                .map_err(|_| ("ACCOUNT_UNAVAILABLE", "Failed to load user credentials".into()))?,
+            &config.snapshot().user_config.credential_vault,
+        )
+        .map_err(|_| ("ACCOUNT_UNAVAILABLE", "Failed to initialize Vault service".into()))
+    }
+}
 
 impl TcpAccountVault for KernelTcpAccountVault {
     fn secret(
@@ -95,19 +124,109 @@ impl TcpAccountVault for KernelTcpAccountVault {
         host: &str,
         port: u16,
     ) -> Result<(Option<String>, Zeroizing<String>), (&'static str, String)> {
-        let config = self
-            .0
-            .get()
-            .ok_or(("ACCOUNT_UNAVAILABLE", "Kernel secret service unavailable".into()))?;
-        let service = crate::secret::RuntimeSecretService::with_vault_config(
-            crate::credential::load_user_credentials()
-                .map_err(|_| ("ACCOUNT_UNAVAILABLE", "Failed to load user credentials".into()))?,
-            &config.snapshot().user_config.credential_vault,
-        )
-        .map_err(|_| ("ACCOUNT_UNAVAILABLE", "Failed to initialize Vault service".into()))?;
-        service
+        self.open_service()?
             .app_tcp_account_secret(credential_id, host, port)
             .map_err(|error| ("ACCOUNT_UNAVAILABLE", error.to_string()))
+    }
+
+    fn update_secret(
+        &self,
+        credential_id: &str,
+        host: &str,
+        port: u16,
+        new_secret: &str,
+    ) -> Result<(), (&'static str, String)> {
+        self.open_service()?
+            .update_app_tcp_account_secret(credential_id, host, port, new_secret)
+            .map_err(|error| ("ACCOUNT_UNAVAILABLE", error.to_string()))
+    }
+}
+
+/// Bridges `TcpAccountVault` to `app_oauth::OAuthCredentialStore` using the
+/// peer `(host, port)` validated by `tcp.bind_account`.
+struct TcpVaultOAuthStore {
+    vault: Arc<dyn TcpAccountVault>,
+    endpoints: Mutex<BTreeMap<String, (String, u16)>>,
+}
+
+impl TcpVaultOAuthStore {
+    fn new(vault: Arc<dyn TcpAccountVault>) -> Self {
+        Self {
+            vault,
+            endpoints: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn record_endpoint(&self, credential_id: &str, host: &str, port: u16) {
+        self.endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(credential_id.to_owned(), (host.to_owned(), port));
+    }
+
+    fn endpoint_for(&self, credential_id: &str) -> Result<(String, u16), OAuthError> {
+        self.endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(credential_id)
+            .cloned()
+            .ok_or_else(|| {
+                OAuthError::new(
+                    OAuthErrorCode::ClientNotConfigured,
+                    None,
+                    "OAuth endpoint context missing for credential",
+                    false,
+                )
+            })
+    }
+}
+
+impl OAuthCredentialStore for TcpVaultOAuthStore {
+    fn load_oauth_credential(
+        &self,
+        credential_id: &str,
+    ) -> Result<StoredOAuthCredential, OAuthError> {
+        let (host, port) = self.endpoint_for(credential_id)?;
+        let (vault_username, raw) =
+            self.vault
+                .secret(credential_id, &host, port)
+                .map_err(|(_, msg)| {
+                    if msg.to_ascii_lowercase().contains("lock") {
+                        OAuthError::vault_locked("Chariox Vault is locked; unlock Vault to refresh OAuth token")
+                    } else {
+                        OAuthError::new(OAuthErrorCode::VaultLocked, None, msg, true)
+                    }
+                })?;
+        let mut parsed: StoredOAuthCredential =
+            serde_json::from_str(raw.as_str()).map_err(|_| {
+                OAuthError::reauth_required(
+                    None,
+                    "Stored OAuth credential payload is malformed; re-authentication required",
+                )
+            })?;
+        if parsed.username.is_none() {
+            parsed.username = vault_username;
+        }
+        Ok(parsed)
+    }
+
+    fn save_oauth_credential(
+        &self,
+        credential_id: &str,
+        credential: &StoredOAuthCredential,
+    ) -> Result<(), OAuthError> {
+        let (host, port) = self.endpoint_for(credential_id)?;
+        let serialized = Zeroizing::new(serde_json::to_string(credential).map_err(|_| {
+            OAuthError::new(
+                OAuthErrorCode::ProviderError,
+                Some(&credential.provider_id),
+                "Failed to serialize refreshed OAuth credential",
+                false,
+            )
+        })?);
+        self.vault
+            .update_secret(credential_id, &host, port, serialized.as_str())
+            .map_err(|(_, msg)| OAuthError::new(OAuthErrorCode::VaultLocked, None, msg, true))
     }
 }
 
@@ -129,6 +248,8 @@ struct AppTcpBrokerInner {
     runtime: tokio::runtime::Handle,
     policy: Option<Arc<AppTcpPolicy>>,
     vault: Arc<dyn TcpAccountVault>,
+    oauth_store: Arc<TcpVaultOAuthStore>,
+    oauth: Arc<OAuthTokenManager>,
     streams: Mutex<BTreeMap<String, Arc<ManagedStream>>>,
     inflight_connects: std::sync::atomic::AtomicUsize,
     draining: std::sync::atomic::AtomicBool,
@@ -157,6 +278,11 @@ impl AppTcpBroker {
             Some(access) => Some(Arc::new(AppTcpPolicy::compile(access.clone())?)),
             None => None,
         };
+        let oauth_store = Arc::new(TcpVaultOAuthStore::new(Arc::clone(&context.vault)));
+        let oauth = Arc::new(OAuthTokenManager::new(
+            Arc::clone(&oauth_store) as Arc<dyn OAuthCredentialStore>,
+            Arc::new(UreqOAuthHttpClient::from_env()),
+        ));
         let inner = Arc::new(AppTcpBrokerInner {
             store,
             owner,
@@ -164,6 +290,8 @@ impl AppTcpBroker {
             runtime: context.runtime,
             policy,
             vault: context.vault,
+            oauth_store,
+            oauth,
             streams: Mutex::new(BTreeMap::new()),
             inflight_connects: std::sync::atomic::AtomicUsize::new(0),
             draining: std::sync::atomic::AtomicBool::new(false),
@@ -486,11 +614,26 @@ impl AppTcpBroker {
             ));
         }
 
-        let (vault_username, secret) = self
-            .inner
-            .vault
-            .secret(&binding.vault_credential_id, &stream.peer_host, stream.peer_port)
-            .map_err(|(c, m)| remote(c, m))?;
+        let (vault_username, secret) = if binding.auth_kind == AccountAuthKind::Oauth2 {
+            self.inner.oauth_store.record_endpoint(
+                &binding.vault_credential_id,
+                &stream.peer_host,
+                stream.peer_port,
+            );
+            self.inner
+                .oauth
+                .valid_access_token(&binding.vault_credential_id)
+                .await
+                .map_err(|err| {
+                    let (code, message) = err.to_tcp_vault_error();
+                    remote(code, message)
+                })?
+        } else {
+            self.inner
+                .vault
+                .secret(&binding.vault_credential_id, &stream.peer_host, stream.peer_port)
+                .map_err(|(c, m)| remote(c, m))?
+        };
         let effective_user = params.username.filter(|u| !u.is_empty()).or(vault_username);
         let placeholder = format!(
             "__CHARIOX_VAULT_SECRET_{:016x}{:016x}__",
@@ -524,6 +667,7 @@ impl AppTcpBroker {
             "placeholder": placeholder,
             "username": effective_user,
             "bindingId": binding.vault_binding_id,
+            "authKind": binding.auth_kind.as_str(),
         }))
     }
 
