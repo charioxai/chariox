@@ -605,7 +605,7 @@ async fn an_oversize_input_is_cut_with_the_count_of_what_is_left_out() {
 }
 
 /// Installs a signed v2 WASM App whose backend serves `view_actions`, `view_state`,
-/// `preview_pay`, and a `person_confirmed` `pay` action with `confirmationView: "preview_pay"`.
+/// `preview_pay`, `pay` (`person_confirmed` with `confirmationView: "preview_pay"`), and `verify_pin`.
 fn install_signed_desktop_confirm_app(rig: &Rig, installation_id: &str) {
     use crate::durable_state::{
         app_installation_staging::AppVerifiedInstallationMutation as Install,
@@ -680,6 +680,15 @@ fn install_signed_desktop_confirm_app(rig: &Rig, installation_id: &str) {
             "memo": {"type": "string"}
         }
     });
+    let verify_pin_input = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "fieldHandle": {"type": "string"},
+            "pin": {"type": "string"},
+            "amount": {"type": "integer"}
+        }
+    });
     let files = BTreeMap::from([
         ("runtime/app.wasm".into(), component.clone()),
         (
@@ -713,6 +722,12 @@ fn install_signed_desktop_confirm_app(rig: &Rig, installation_id: &str) {
                         "description": "Submit confirmed payment",
                         "inputSchema": pay_input,
                         "outputSchema": {"type": "object"}
+                    },
+                    {
+                        "name": "verify_pin",
+                        "description": "Verify PIN or order",
+                        "inputSchema": verify_pin_input,
+                        "outputSchema": {"type": "object"}
                     }
                 ]
             }))
@@ -728,6 +743,12 @@ fn install_signed_desktop_confirm_app(rig: &Rig, installation_id: &str) {
                         "inputSchema": pay_input,
                         "effect": "person_confirmed",
                         "confirmationView": "preview_pay"
+                    },
+                    {
+                        "name": "verify_pin",
+                        "description": "Verify PIN or order",
+                        "inputSchema": verify_pin_input,
+                        "effect": "read"
                     }
                 ]
             }))
@@ -1252,4 +1273,518 @@ async fn tabless_desktop_user_view_routes_app_view_invoke_to_signed_confirmation
         .await
         .unwrap_err();
     assert_eq!(unrelated_err.message, "Order 4829 failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_tabless_desktop_user_view_cancels_in_flight_backend_call() {
+    use chariox_app_package::{verify, VerificationPolicy};
+    use chariox_app_runtime::{
+        release_store::{ReleaseStore, StageBudget},
+        worker_process::test_fixture::Mode,
+    };
+
+    let mut rig = rig_for_catalog(true);
+    rig.grant().await;
+    let store = rig.runtime.owned.durable_state_store.clone();
+    let (bytes, publisher) = crate::durable_state::app_state::fixture_tool_package();
+    let package = verify(
+        &bytes,
+        &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
+    )
+    .unwrap();
+    ReleaseStore::open_or_create(store.path())
+        .unwrap()
+        .stage(
+            &package,
+            &bytes,
+            StageBudget {
+                max_stage_bytes: 1024 * 1024,
+                reserved_bytes: 1024 * 1024,
+                host_reserve_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap();
+    let observations = rig
+        .runtime
+        .app_control()
+        .lifecycle()
+        .fixture_inbox_workers_with_mode(Mode::ToolStall);
+    rig.runtime
+        .app_control()
+        .lifecycle()
+        .start_active_blocking("alice", APP, tokio::runtime::Handle::current())
+        .unwrap();
+
+    let tool_name = store
+        .active_app_event_catalog("alice", APP)
+        .unwrap()
+        .app_catalog()
+        .tools()
+        .next()
+        .unwrap()
+        .local_name
+        .clone();
+    let generation = store.get_app_installation("alice", APP).unwrap().generation;
+    let binding = AppViewBinding {
+        owner: "alice".into(),
+        installation: APP.into(),
+        generation,
+        panel: Default::default(),
+        logical_tab: None,
+    };
+    let user_views = rig.runtime.app_control().user_views().clone();
+    let tabless_view = user_views
+        .open("alice", binding.clone(), "desktop-cancel-test")
+        .unwrap();
+    assert!(tabless_view.browser.is_none());
+    rig.runtime.app_control().views().register(
+        &tabless_view.view_id,
+        &tabless_view.view_id,
+        binding.clone(),
+    );
+
+    let context = rig
+        .runtime
+        .view_context(&rig.agent, &tabless_view.view_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        context.host,
+        ViewHost::User {
+            browser_target: None,
+            ..
+        }
+    ));
+
+    let runtime = rig.runtime.clone();
+    let ctx_for_call = context.clone();
+    let call_task = tokio::spawn(async move {
+        runtime
+            .backend_view_call(
+                &ctx_for_call,
+                ViewAgentCallKind::Invoke,
+                Some((&tool_name, json!({"text": "stalled"}))),
+                None,
+            )
+            .await
+    });
+
+    // Wait until the stalling worker actually receives the in-flight tool invocation.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while observations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.tool_invocations())
+            .sum::<u64>()
+            == 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("in-flight backend tool call reached stalling worker");
+
+    // Closing/forgetting the tabless Desktop UserAppView must immediately cancel the in-flight call.
+    rig.runtime
+        .forget_user_app_view("alice", &tabless_view.view_id);
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), call_task)
+        .await
+        .expect("closing tabless Desktop view must cancel in-flight backend call promptly")
+        .expect("call task joined");
+    let err = outcome.expect_err("cancelled call must return error");
+    assert_eq!(err.code, "CANCELLED");
+
+    rig.runtime
+        .app_control()
+        .lifecycle()
+        .stop_blocking("alice", APP)
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_backed_app_installation_id_routes_to_browser_view_even_when_tabless_view_is_open()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    // `rig_for_catalog(true)` + `stage_signed_v2_fixture()` installs a browser-backed App whose
+    // signed catalog declares `echo` but NO backend `view_actions` / `view_state` tools.
+    let mut rig = rig_for_catalog(true);
+    rig.grant().await;
+    rig.stage_signed_v2_fixture();
+    rig.start_signed_v2_fixture_worker().await;
+
+    let generation = rig.installation_generation();
+    let binding = AppViewBinding {
+        owner: "alice".into(),
+        installation: APP.into(),
+        generation,
+        panel: Default::default(),
+        logical_tab: None,
+    };
+    let user_views = rig.runtime.app_control().user_views().clone();
+    // Open a tabless native UserAppView FIRST so it appears ahead of any browser-backed view in
+    // `user_views.list("alice")`.
+    let tabless_view = user_views
+        .open("alice", binding.clone(), "native-tabless")
+        .unwrap();
+    assert!(tabless_view.browser.is_none());
+    rig.runtime.app_control().views().register(
+        &tabless_view.view_id,
+        &tabless_view.view_id,
+        binding.clone(),
+    );
+
+    // Also open a browser-backed UserAppView for the same installation.
+    let browser_view_id = rig.open_user_view(None);
+    let controller = rig.root.join("browser-routing-controller.sh");
+    let registrations_json = serde_json::to_string(&json!([
+        {
+            "name": "verify_pin",
+            "description": "Verify PIN or order",
+            "effect": "read",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "amount": {"type": "integer"}
+                }
+            }
+        }
+    ]))
+    .unwrap();
+    std::fs::write(
+        &controller,
+        format!(
+            r#"#!/bin/sh
+while IFS= read -r request; do
+  id=${{request#*:}}; id=${{id%%,*}}
+  case "$request" in
+    *'"method":"health"'*) printf '{{"id":%s,"ok":true,"result":{{"state":"ready","process_id":%s,"diagnostic_code":null}}}}\n' "$id" "$$" ;;
+    *'"call":"state"'*) printf '{{"id":%s,"ok":true,"result":{{"ok":true,"value":{{"source":"browser-view"}}}}}}\n' "$id" ;;
+    *'"call":"registrations"'*) printf '{{"id":%s,"ok":true,"result":{{"ok":true,"value":{regs}}}}}\n' "$id" ;;
+    *'"call":"invoke"'*) printf '{{"id":%s,"ok":true,"result":{{"ok":true,"value":{{"invoked":"browser-view"}}}}}}\n' "$id" ;;
+    *) printf '{{"id":%s,"ok":true,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#,
+            regs = registrations_json
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&controller, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host = rig.runtime.kernel_browser_host_for_test();
+    host.install_fixture_backend("alice", &controller, &rig.root);
+    host.protected_request(
+        "alice",
+        None,
+        "host.browser",
+        json!({"op":"start"}),
+        json!({"values":[],"targets":[],"unknown":false}),
+    )
+    .unwrap();
+
+    // Installation-ID handle must route to the browser-backed view, NOT the tabless view!
+    let resolved = rig.runtime.view_context(&rig.agent, APP).await.unwrap();
+    assert!(matches!(
+        resolved.host,
+        ViewHost::User {
+            ref view_id,
+            browser_target: Some(_),
+            ..
+        } if view_id == &browser_view_id
+    ));
+
+    let state = rig
+        .runtime
+        .app_view_tool(&rig.run, &rig.agent, STATE, json!({ "view": APP }))
+        .await
+        .expect("app_view_state routed to browser-backed view");
+    assert_eq!(state, json!({ "source": "browser-view" }));
+
+    // Invoking through the resolved browser-backed view routes to the browser controller
+    // instead of failing on missing backend `view_actions` / `view_state` tools.
+    let invoked = rig
+        .runtime
+        .view_call(
+            &resolved,
+            ViewAgentCallKind::Invoke,
+            Some(("verify_pin", json!({ "amount": 42 }))),
+            None,
+        )
+        .await
+        .expect("app_view_invoke routed to browser-backed view");
+    assert_eq!(invoked, json!({ "invoked": "browser-view" }));
+
+    // `chariox.app_view_invoke` by installation ID also resolves the browser-backed view and
+    // checks its signed declarations instead of failing on missing backend tools.
+    let invoke_err = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            INVOKE,
+            json!({
+                "view": APP,
+                "action": "verify_pin",
+                "input": { "amount": 42 },
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(invoke_err.code, "unknown_action");
+
+    // Even when ONLY the tabless UserAppView remains open (browser UserAppView closed),
+    // `bound_user_view` by installation ID skips the tabless view so Room browser routing stays intact.
+    rig.runtime.forget_user_app_view("alice", &browser_view_id);
+    assert!(
+        rig.runtime
+            .bound_user_view(&rig.agent, APP)
+            .await
+            .unwrap()
+            .is_none(),
+        "tabless UserAppView of a browser-backed App must not intercept installation-ID routing"
+    );
+
+    rig.runtime
+        .app_control()
+        .lifecycle()
+        .stop_blocking("alice", APP)
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tabless_desktop_view_carries_vault_provenance_to_value_only_errors_and_formatted_results()
+{
+    use crate::runtime::client_app_view_vault::{
+        AppViewVaultScope, OwnerVaultFillRequest, VaultFieldKind, VAULT_MASK_PLACEHOLDER,
+    };
+
+    const DESKTOP_PIN_APP: &str = "desktop-pin-provenance";
+    let mut rig = rig_with_installation(false);
+    install_signed_desktop_confirm_app(&rig, DESKTOP_PIN_APP);
+    let store = &rig.runtime.owned.durable_state_store;
+
+    rig.agent = rig
+        .runtime
+        .grant_agent_extension(
+            rig.agent.id(),
+            ExtensionGrant::app(DESKTOP_PIN_APP),
+            "alice",
+        )
+        .await
+        .unwrap();
+
+    let generation = store
+        .get_app_installation("alice", DESKTOP_PIN_APP)
+        .unwrap()
+        .generation;
+    let binding = AppViewBinding {
+        owner: "alice".into(),
+        installation: DESKTOP_PIN_APP.into(),
+        generation,
+        panel: Default::default(),
+        logical_tab: None,
+    };
+    let user_views = rig.runtime.app_control().user_views().clone();
+    let filled_view = user_views
+        .open("alice", binding.clone(), "pin-filled")
+        .unwrap();
+    let other_view = user_views
+        .open("alice", binding.clone(), "pin-other")
+        .unwrap();
+    for view_id in [&filled_view.view_id, &other_view.view_id] {
+        rig.runtime
+            .app_control()
+            .views()
+            .register(view_id, view_id, binding.clone());
+    }
+
+    // Fill 4-digit PIN "4829" ONLY on `filled_view`.
+    let vault = rig.runtime.app_control().client_view_vault();
+    let filled_scope = AppViewVaultScope {
+        owner_id: "alice".into(),
+        installation_id: DESKTOP_PIN_APP.into(),
+        view_id: filled_view.view_id.clone(),
+        generation,
+    };
+    let pin_handle = vault
+        .register_field_handle(&filled_scope, "pin", VaultFieldKind::PaymentSecret)
+        .unwrap();
+    vault
+        .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+            owner_id: "alice",
+            field_handle: &pin_handle.field_handle,
+            vault_credential_id: "vault://pin/4829",
+            resolved_secret_value: "4829",
+            filling_agent_id: Some(rig.agent.id()),
+        })
+        .unwrap();
+
+    let declared = rig
+        .runtime
+        .view_context(&rig.agent, &filled_view.view_id)
+        .await
+        .unwrap()
+        .declared;
+    backend::test_backend::serve(
+        &rig.session,
+        "view_actions",
+        serde_json::to_value(&declared).unwrap(),
+    );
+
+    // (a) Value-only backend validation error (no field name/handle repeated in message)
+    // returned from an invocation touching the Vault-filled handle or field masks `"4829"`.
+    backend::test_backend::serve_error(
+        &rig.session,
+        "verify_pin",
+        "validation_error",
+        "Rejected value: 4829 (code 48290)",
+    );
+    let err_by_handle = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            INVOKE,
+            json!({
+                "view": filled_view.view_id,
+                "action": "verify_pin",
+                "input": { "fieldHandle": pin_handle.field_handle },
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_by_handle.message,
+        format!("Rejected value: {VAULT_MASK_PLACEHOLDER} (code 48290)")
+    );
+
+    let err_by_field_key = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            INVOKE,
+            json!({
+                "view": filled_view.view_id,
+                "action": "verify_pin",
+                "input": { "pin": VAULT_MASK_PLACEHOLDER },
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_by_field_key.message,
+        format!("Rejected value: {VAULT_MASK_PLACEHOLDER} (code 48290)")
+    );
+
+    // Non-Vault invocation on the same view preserves unrelated `"Order 4829 failed"` untouched.
+    backend::test_backend::serve_error(
+        &rig.session,
+        "verify_pin",
+        "order_error",
+        "Order 4829 failed",
+    );
+    let non_vault_err = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            INVOKE,
+            json!({
+                "view": filled_view.view_id,
+                "action": "verify_pin",
+                "input": { "amount": 250 },
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(non_vault_err.message, "Order 4829 failed");
+
+    // Unrelated view (`other_view`) keeps unrelated `"9999"` untouched.
+    backend::test_backend::serve_error(
+        &rig.session,
+        "verify_pin",
+        "validation_error",
+        "Rejected value: 9999",
+    );
+    let other_view_err = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            INVOKE,
+            json!({
+                "view": other_view.view_id,
+                "action": "verify_pin",
+                "input": { "pin": "9999" },
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(other_view_err.message, "Rejected value: 9999");
+
+    // (b) Structured JSON results with formatted text under a matching key or field descriptor
+    // scrub `"4829"` while leaving `"9999"` and unrelated descriptors untouched.
+    backend::test_backend::serve(
+        &rig.session,
+        "view_state",
+        json!({
+            "pin": "PIN 4829 rejected (code 48290)",
+            "fields": [
+                { "name": "pin", "text": "Entered: 4829" },
+                { "name": "pin", "text": "Entered: 9999" },
+                { "name": "order", "text": "Order 4829" }
+            ]
+        }),
+    );
+    let state = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            STATE,
+            json!({ "view": filled_view.view_id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state["pin"],
+        format!("PIN {VAULT_MASK_PLACEHOLDER} rejected (code 48290)")
+    );
+    assert_eq!(
+        state["fields"][0]["text"],
+        format!("Entered: {VAULT_MASK_PLACEHOLDER}")
+    );
+    assert_eq!(state["fields"][1]["text"], "Entered: 9999");
+    assert_eq!(state["fields"][2]["text"], "Order 4829");
+
+    // Value-only JSON result from an invocation touching the Vault-filled handle also masks `"4829"`.
+    backend::test_backend::serve(
+        &rig.session,
+        "verify_pin",
+        json!({ "detail": "Rejected value: 4829", "code": 48290, "entered": "9999" }),
+    );
+    let inv_result = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            INVOKE,
+            json!({
+                "view": filled_view.view_id,
+                "action": "verify_pin",
+                "input": { "fieldHandle": pin_handle.field_handle },
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inv_result["detail"],
+        format!("Rejected value: {VAULT_MASK_PLACEHOLDER}")
+    );
+    assert_eq!(inv_result["code"], 48290);
+    assert_eq!(inv_result["entered"], "9999");
 }

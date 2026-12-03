@@ -415,15 +415,17 @@ impl KernelRuntimeState {
         };
         // Not `view_call`: the run itself checks the release, and a label that is not a bound
         // account covers nothing, so only the secret scrub applies here.
+        let account_input = json!({ "repo": repo });
+        let invocation = self.invocation_vault_provenance(context, Some(&account_input));
         let answer = self
             .backend_view_call(
                 context,
                 ViewAgentCallKind::Invoke,
-                Some((backend::ACCOUNT_TOOL, json!({ "repo": repo }))),
+                Some((backend::ACCOUNT_TOOL, account_input)),
                 None,
             )
             .await;
-        let answer = self.scrub_answer(context, answer);
+        let answer = self.scrub_answer_with_provenance(context, &invocation, answer);
         match answer {
             Ok(answer) => match answer["account"].as_str().filter(|label| !label.is_empty()) {
                 Some(label) => input[&declared.account] = json!(label),
@@ -686,6 +688,16 @@ impl KernelRuntimeState {
         .unwrap_or(false)
     }
 
+    async fn installation_serves_backend_view(&self, owner: &str, installation: &str) -> bool {
+        let store = self.owned.durable_state_store.clone();
+        let (owner, app) = (owner.to_owned(), installation.to_owned());
+        tokio::task::spawn_blocking(move || store.active_app_event_catalog(&owner, &app))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|catalog| backend::serves_view(catalog.app_catalog()))
+    }
+
     /// A user-domain App is reachable only through its owner's retained view
     /// record and an exact grant on that record's installation.
     async fn bound_user_view(
@@ -697,16 +709,27 @@ impl KernelRuntimeState {
         let views = self.app_control().user_views().clone();
         for owner in self.user_domain_owner_aliases(&canonical_owner) {
             for listed in views.list(&owner) {
-                let matches_request = listed.installation_id == requested
-                    || listed.view_id == requested
+                let matches_view_or_tab = listed.view_id == requested
                     || listed
                         .browser
                         .as_ref()
                         .is_some_and(|browser| browser.tab_id == requested);
-                if !matches_request {
+                let matches_installation = listed.installation_id == requested;
+                if !matches_installation && !matches_view_or_tab {
                     continue;
                 }
                 if !agent.has_extension_grant(ExtensionKind::App, &listed.installation_id) {
+                    continue;
+                }
+                // Preserve installation-ID routing for browser-backed Apps: never pick a tabless
+                // client view over a browser-backed view unless the signed catalog declares
+                // backend view_actions/view_state support.
+                if listed.browser.is_none()
+                    && !matches_view_or_tab
+                    && !self
+                        .installation_serves_backend_view(&owner, &listed.installation_id)
+                        .await
+                {
                     continue;
                 }
                 let Some(retained) = views.get(&owner, &listed.view_id) else {
@@ -1024,14 +1047,30 @@ impl KernelRuntimeState {
         invoke: Option<(&str, Value)>,
         changes: Option<(u64, u64)>,
     ) -> Result<Value, ViewError> {
+        let invocation =
+            self.invocation_vault_provenance(context, invoke.as_ref().map(|(_, input)| input));
         let answer = self.controller_call(context, kind, invoke, changes).await;
         self.ensure_context_current(context).await?;
-        self.scrub_answer(context, answer)
+        self.scrub_answer_with_provenance(context, &invocation, answer)
     }
 
+    #[cfg(test)]
     fn scrub_answer(
         &self,
         context: &ViewContext,
+        answer: Result<Value, ViewError>,
+    ) -> Result<Value, ViewError> {
+        self.scrub_answer_with_provenance(
+            context,
+            &crate::runtime::client_app_view_vault::InvocationVaultProvenance::default(),
+            answer,
+        )
+    }
+
+    fn scrub_answer_with_provenance(
+        &self,
+        context: &ViewContext,
+        invocation: &crate::runtime::client_app_view_vault::InvocationVaultProvenance,
         answer: Result<Value, ViewError>,
     ) -> Result<Value, ViewError> {
         let (protection, scope) = match &context.host {
@@ -1058,7 +1097,7 @@ impl KernelRuntimeState {
                 ..error
             }),
         };
-        self.mask_desktop_vault_answer(context, scrubbed)
+        self.mask_desktop_vault_answer(context, invocation, scrubbed)
     }
 
     async fn ensure_context_current(&self, context: &ViewContext) -> Result<(), ViewError> {
