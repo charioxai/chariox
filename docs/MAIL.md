@@ -9,14 +9,14 @@ Companion documents:
 
 1. **Built-in Chariox App, not kernel mail code.** The mail engine is a signed Apps v2 package (`com.chariox.mail`) shipped preinstalled with every kernel. Mail parsing, IMAP/SMTP synchronization, threading, and local search live inside the App; the kernel never parses MIME or speaks IMAP/SMTP.
 2. **General kernel services only.** Every capability the Mail App needs that other Apps will also need is added to the kernel as a general Apps v2 service:
-   - brokered outbound TCP/TLS + DNS SRV with kernel-side Vault secret injection;
-   - Vault-held OAuth 2.0 token refresh & account-scoped secret bindings;
+   - brokered outbound TCP/TLS + DNS SRV/MX with kernel-side Vault secret injection;
+   - Vault-held OAuth 2.0 token refresh & owner-authorized account-scoped secret bindings;
    - account-scoped standing permissions (`StandingClass::SendMessage`);
    - preinstalled built-in App activation through the standard v2 lifecycle;
    - typed App outgoing events flowing through the existing Notification Center and agent-trigger path.
-3. **One engine, shared mailboxes.** The person's UI view and subscribed Room agents read and act on the same local SQLite store inside the Mail App installation. Cloud never proxies or stores mail content or mail credentials.
+3. **One engine, shared mailboxes.** The person's UI view and subscribed Room agents read and act on the same local SQLite store inside the Mail App installation. Cloud never proxies or stores mail content, OAuth authorization codes, or mail credentials.
 4. **Strict secret isolation.** OAuth refresh tokens, OAuth client secrets, and app passwords live exclusively in the Chariox Encrypted Vault (`CharioxEncryptedCredentialVaultStore`). Zero secret material is ever written to logs, App SQLite data, Room transcripts, or model context.
-5. **Human gate on outbound mail.** By default an agent drafts and the person sends (`person_confirmed` action with kernel-rendered preview card). An agent can send autonomously only when the owner has explicitly granted a per-account standing send permission.
+5. **Human gate on outbound mail.** By default an agent drafts and the person sends (`person_confirmed` action via `app_view_confirmation` with full envelope + body review). An agent can send without a new confirmation card only when (a) the owner has granted an active per-account standing send permission (`GrantAppStanding`, `StandingClass::SendMessage`), or (b) the calling agent is executing inside a live owner-approved `/sudo` task, preserving `APP-CONFIRM-01` (`docs/APPS_V2_CONTRACTS.md` §9).
 
 ## 2. System Topology
 
@@ -25,7 +25,7 @@ Companion documents:
 │ Web / Desktop / Phone Client (Cloud new shell c#923 + c#928)            │
 │  ┌──────────────────────────────┐   ┌────────────────────────────────┐  │
 │  │ Mail App View (iframe)       │   │ Room / Agents Panel / Inbox    │  │
-│  │ via app-view-host (#1907)    │   │ Person cards & transcripts     │  │
+│  │ via app-view-host (#1907)    │   │ Registered cards & transcripts │  │
 │  └──────────────┬───────────────┘   └───────────────┬────────────────┘  │
 └─────────────────┼───────────────────────────────────┼───────────────────┘
                   │ E2EE relay / local WS (existing kernel protocol)
@@ -33,11 +33,11 @@ Companion documents:
 │ Chariox Kernel (runtime authority)                                      │
 │  ├─ Built-in App Loader (activates signed com.chariox.mail v2 package)  │
 │  ├─ App Backend Broker                                                  │
-│  │   ├─ tcp / tls / dns_srv broker (host/port policy + write_secret)    │
+│  │   ├─ tcp / tls / dns broker (host/port policy + write_secret)        │
 │  │   ├─ Vault OAuth & Secret Service (refresh + scrub + account bind)   │
 │  │   ├─ Standing Permission & Confirmation Gate (APP-CONFIRM-01)        │
 │  │   └─ App Event Pump -> Notification Center & Agent Triggers          │
-│  ├─ Kernel Browser (OAuth consent / app-password setup + person cards)  │
+│  ├─ Kernel Browser (OAuth consent / app-password setup + live cards)    │
 │  └─ Contained Node.js LTS Worker (PR #1906, seccomp/Landlock/Seatbelt)  │
 │      └─ com.chariox.mail backend                                        │
 │          ├─ Autoconfig (ISPDB + HTTPS + MX + Autodiscover + SRV)        │
@@ -50,7 +50,7 @@ Companion documents:
 
 ## 3. General Kernel Services (Reusable Across Apps)
 
-### 3.1 Brokered TCP/TLS & DNS SRV (`capabilities.tcp`)
+### 3.1 Brokered TCP/TLS & DNS SRV/MX (`capabilities.tcp`)
 
 PR #1906 (`packages/app-node-worker`) enforces default-deny OS containment (seccomp + Landlock on Linux, Seatbelt on macOS): outbound `socket`/`connect` syscalls are blocked inside the worker. Rather than weakening containment, the kernel broker exposes a general stream capability for any v2 App declaring `capabilities.tcp` (`RequiredFeature::TcpTls`, broker contract `1.2.0`):
 
@@ -81,30 +81,35 @@ PR #1906 (`packages/app-node-worker`) enforces default-deny OS containment (secc
   - `dns.resolve_srv { name } -> { records: [{ priority, weight, port, target }] }`
   - `dns.resolve_mx { domain } -> { records: [{ priority, exchange }] }`
 
-### 3.2 Vault-Held OAuth & Secret Injection Service
+### 3.2 Vault-Held OAuth, Owner-Authorized Account Binding & Secret Injection
 
 Building on `CharioxEncryptedCredentialVaultStore` (M26), `GrantAppAccount` (`docs/APPS_V2_CONTRACTS.md` §10), and `room_secret_observations.scrub`:
 
 - **Credential kinds stored in Vault** (never in App SQLite or config):
   1. `app_password` — username + password bound to an App installation account label and allowed IMAP/SMTP hostnames.
   2. `oauth2` — provider id, client id, token endpoint, scopes, refresh token, and cached short-lived access token + expiry.
+- **Owner authority for account binding (`GrantAppAccount`):**
+  - Preserves Apps v2 §10 strictly: **only the owner may bind an account to an App installation (`GrantAppAccount`); there is no agent tool that binds silently.**
+  - **Direct UI setup (human actor):** When the owner completes Add Account inside the Mail App view, the owner's client invokes `GrantAppAccount` directly after Vault secret storage / OAuth token capture.
+  - **Agent-driven setup:** An agent may run autoconfig discovery and drive the kernel browser up to sign-in/2FA/consent (`popup_browser_region` / `owner_handoff_click` / `owner_handoff_input`) or request an app password (`vault_secret_request` / `credential_secret_capture`). Binding the resulting Vault entry to `com.chariox.mail` ALWAYS requires an explicit owner decision through the existing registered `app_binding_permission` card (naming the App, account label, IMAP/SMTP hosts, and Vault entry ID); only the owner's approval executes `GrantAppAccount` in the kernel.
+  - Each binding carries an immutable `vault_binding_id` (generation + `vault_credential_id`) so rebinding or revoking an account invalidates prior standing grants and pending agent-authorized outbox items (section 4.4).
 - **Zero-secret worker authentication (`tcp.write_secret`):**
   - Requires an active TLS stream (`tls == true` or post-`upgrade_tls`) whose verified peer host matches the bound account's allowed hosts.
-  - For `app_password`: the worker sends a structured auth template (e.g., IMAP `LOGIN` / `AUTHENTICATE PLAIN`, SMTP `AUTH PLAIN` / `AUTH LOGIN`) with `${username}` and `${secret}` placeholders; the kernel resolves the Vault secret, encodes it (`plain` or `base64_sasl_plain` / `imap_quoted`), writes directly to the TLS socket, and registers the secret with the scrubber so no echoed bytes or errors leak it back to the worker.
-  - For `oauth2`: the kernel checks the cached access token; if missing or within 120 s of expiry, the kernel performs the HTTPS `grant_type=refresh_token` exchange directly (using deployment client credentials if confidential, or public PKCE client id), updates the Vault if the refresh token rotated, and injects the fresh SASL `XOAUTH2` payload (`base64("user=" + user + "\x01auth=Bearer " + accessToken + "\x01\x01")`) directly onto the TLS stream via `tcp.write_secret`.
+  - For `app_password`: the worker sends a structured auth template (e.g. IMAP `LOGIN` / `AUTHENTICATE PLAIN`, SMTP `AUTH PLAIN` / `AUTH LOGIN`) with `${username}` and `${secret}` placeholders; the kernel resolves the Vault secret, encodes it (`plain`, `base64_sasl_plain`, or `imap_quoted`), writes directly to the TLS socket, and registers the secret with the scrubber so no echoed bytes or errors leak it back to the worker.
+  - For `oauth2`: the kernel checks the cached access token; if missing or within 120 s of expiry, the kernel performs the HTTPS `grant_type=refresh_token` exchange directly, updates the Vault if the refresh token rotated, and injects the fresh SASL `XOAUTH2` payload (`base64("user=" + user + "\x01auth=Bearer " + accessToken + "\x01\x01")`) directly onto the TLS stream via `tcp.write_secret`.
   - Refresh tokens never leave the kernel process. Even access tokens and app passwords stay outside the Node worker heap, logs, and SQLite.
-  - If the Vault is locked when a sync/send runs, the kernel raises the standard M26 `Unlock Chariox Vault` `RuntimeInteraction` card and resumes once unlocked.
-  - If an OAuth refresh returns `invalid_grant` (revoked/expired), the kernel marks the binding `reauth_required` and emits a typed `reauth_required` status so the UI/Notification Center surfaces one clear re-sign-in card (no raw OAuth error JSON).
+  - If the Vault is locked when a sync/send runs, the kernel raises the existing registered `vault_unlock` card and resumes once unlocked.
+  - If an OAuth refresh returns `invalid_grant` (revoked/expired) or an M365 tenant blocks IMAP, the kernel returns a typed error code (`reauth_required`, `imap_disabled_by_tenant`, `cert_untrusted`) to the Mail App without raising an unregistered runtime card type (section 3.6).
 
 ### 3.3 Account-Scoped Standing Permissions (`StandingClass::SendMessage`)
 
-`docs/APPS_V2_CONTRACTS.md` §1 and §9 already implement owner-only standing permissions (`GrantAppStanding`, `RevokeAppStanding`, `ListAppStanding`, `/app standing grant|list|revoke`) with expiry and usage counting, currently scoped to GitHub repositories (`repo: owner/name`, `StandingClass::{Merge, Close, DeleteBranch, Review}`).
+`docs/APPS_V2_CONTRACTS.md` §1 and §9 implement owner-only standing permissions (`GrantAppStanding`, `RevokeAppStanding`, `ListAppStanding`, `/app standing grant|list|revoke`) with expiry and usage counting, currently scoped to GitHub repositories (`repo: owner/name`, `StandingClass::{Merge, Close, DeleteBranch, Review}`).
 
-In M5 (or M1 schema prep), we generalize this cleanly for any account-scoped App:
+We generalize this for account-scoped Apps:
 - Add `StandingClass::SendMessage` (`"send_message"`).
-- Allow `standing.repo` in `UiActionDeclaration` and `GrantAppStandingRequest.repo` to be optional when `standing.account` is present (an account-scoped standing permission covers `(owner, installation_id, account, class)`).
-- Existing repo-scoped classes (`merge`, `close`, `delete_branch`, `review`) keep requiring `repo`.
-- Revoking or rebinding the account's Vault entry automatically invalidates its standing send permission (matching §9's invariant).
+- Allow `standing.repo` in `UiActionDeclaration` and `GrantAppStandingRequest.repo` to be optional when `standing.account` is present; an account-scoped standing permission covers `(owner, installation_id, account, vault_binding_id, class)`.
+- Existing repo-scoped classes (`merge`, `close`, `delete_branch`, `review`) continue to require `repo`.
+- Revoking or rebinding the account's Vault entry (`vault_binding_id` change) automatically invalidates its standing send permission (matching §9's invariant).
 
 ### 3.4 Preinstalled Built-in App Lifecycle
 
@@ -118,14 +123,35 @@ Every kernel ships `com.chariox.mail` preinstalled:
 ### 3.5 Incoming Mail Events -> Notification Center & Agent Triggers
 
 Mail uses the single existing notification path (`docs/NOTIFICATION_CENTER_PLAN.md` §2, §6.1a, §6.2; `docs/EVENT_TRIGGER_PROTOCOL.md`):
-- `com.chariox.mail` declares outgoing event `mail.received` (version 1) in `schemas/events.json`, with 4 source-declared options (matching the §6.2 maximum of 4):
+- `com.chariox.mail` declares outgoing event `mail.received` (version 1) in `schemas/events.json`, with 4 source-declared options (`x-chariox-options`, matching §6.2's maximum of 4):
   1. `account` (`text`) — account email/id
-  2. `folder` (`text`) — folder role or name (e.g. `INBOX`)
+  2. `folder` (`text`) — canonical folder role or path (e.g. `INBOX`)
   3. `from_domain` (`text`) — normalized sender domain
   4. `is_important` (`boolean`) — server importance/VIP flag
-- When IDLE or polling detects a newly synced message (not during initial historical backfill), the worker emits `events.emit` with deterministic `occurrenceId = sha256(accountId, folderUidValidity, uid)` so restarts or duplicate IDLE notifications never fire twice.
-- `WorkflowOutputPayload.data` carries only those 4 declared option fields; `message` carries the one-line summary (`"<Sender>: <Subject>"`). Full body stays in Mail SQLite and is read by subscribed agents via `mail.read` after reading the occurrence from `chariox.events.inbox`.
-- Agents subscribe via `chariox.notification.subscribe` (with `prompt`, optional `options`, `mode: queue|steer`). People subscribe via Notification Center (`SubscribePerson`). Both survive kernel restarts.
+- **Unambiguous occurrence identity & retrievable message reference:**
+  - Because IMAP `UID` and `UIDVALIDITY` are mailbox-scoped (two folders in one account can share both), the worker computes `occurrenceId = sha256(accountId + "\0" + folderId + "\0" + folderUidValidity + "\0" + uid)`, where `folderId` is the folder's stable canonical identifier (immutable per mailbox path within the account). Two folders with identical `UIDVALIDITY` and `UID` therefore always produce distinct occurrence IDs and never suppress each other.
+  - The event payload stored in the agent's `chariox.events.inbox` carries `{ message_id, thread_id, account_id, folder_id, account, folder, from, from_domain, subject, date_ms, snippet, is_important, has_attachments }`, where `message_id` is the stable unique Mail message primary key passed directly to `mail.read { messageId }`.
+  - `WorkflowOutputPayload.data` carries only the 4 declared option fields (`account`, `folder`, `from_domain`, `is_important`); `message` carries the one-line summary (`"<Sender>: <Subject>"`). Full bodies stay in Mail SQLite and are fetched by the subscribed agent via `mail.read { messageId }`.
+- When IDLE or polling detects a newly synced message (not during initial historical backfill), the worker emits `events.emit`. Agents subscribe via `chariox.notification.subscribe` (`prompt`, optional `options`, `mode: queue|steer`); people subscribe via Notification Center (`SubscribePerson`). Both survive kernel restarts.
+
+### 3.6 Registered Runtime Cards & Non-Card Surfaces (`docs/RUNTIME_CARD_RULES.md`)
+
+Per `docs/RUNTIME_CARD_RULES.md`, only individually registered types in `docs/runtime-card-types.json` (with matching approval in `docs/card-decisions.json`) may be raised as kernel runtime cards. Chariox Mail introduces **zero unregistered card types** for M1–M5 and maps every flow strictly onto existing registered types or in-app UI surfaces:
+
+| Mail flow | Surface | Registered card type (from `docs/runtime-card-types.json`) or non-card surface |
+|---|---|---|
+| OAuth login, 2FA, passkey, CAPTCHA, consent, or app-password web page in kernel browser | Live browser card | `popup_browser_region`, `owner_handoff_click`, `owner_handoff_input` |
+| Vault locked during sync / send / setup | Vault card | `vault_unlock` |
+| Redacted app-password entry / browser secret capture | Vault card | `vault_secret_request`, `credential_secret_capture`, `credential_enrollment` |
+| Owner approval to bind a newly authenticated mail account to `com.chariox.mail` during agent setup | App binding card | `app_binding_permission` |
+| Agent invoking `mail.send` (when no standing grant or `/sudo`) or `mail.delete_permanent` | Confirmation card (`APP-CONFIRM-01`) | `app_view_confirmation` |
+| Agent invoking `mail.unsubscribe` | Action approval card | `app_view_action` |
+| Agent asking owner to decide next step during setup (e.g. M365 tenant blocks IMAP -> ask admin vs switch account; untrusted server certificate) | Agent question card | `Question` |
+| Agent notifying owner of mail triage result when asked | Notice | `notify_person_notice_origin_agent` |
+| Account re-sign-in needed, M365 IMAP disabled, missing Sent folder, sync error | **In-app Mail status banner / dialog** (non-card) | Rendered inside the Mail App view with clear human guidance and a one-click Reconnect / Fix action; zero raw IMAP/OAuth error text. No unregistered runtime card is emitted. |
+| Mail notification actions on phone (Archive, Delete, Mark Read, Reply) | Mail App notification surface / OS notification action | Invokes Mail App view/backend actions directly; does not create an unregistered runtime card type. |
+
+If Miguel later chooses to add dedicated Mail card types to `docs/runtime-card-types.json`, that approval is tracked separately in `docs/MAIL_SITTING.md` and is not a prerequisite for M1–M5.
 
 ## 4. Mail Engine Design (`apps/mail/`)
 
@@ -141,64 +167,73 @@ Mail uses the single existing notification path (`docs/NOTIFICATION_CENTER_PLAN.
 ### 4.2 Local SQLite Schema (`data/mail.db`)
 
 WAL mode, single SQLite database per installation with strict `account_id` partitioning and schema migrations (`PRAGMA user_version`):
-- `accounts` — `id`, `email`, `display_name`, `color`, `avatar_json`, `imap_config_json`, `smtp_config_json`, `auth_kind` (`app_password` | `oauth2`), `vault_account_label`, `provider_id`, `sync_settings_json`, `delete_policy_json`, `status`, `last_error_code`, `created_at_ms`. (Zero secrets stored here.)
+- `accounts` — `id`, `email`, `display_name`, `color`, `avatar_json`, `imap_config_json`, `smtp_config_json`, `auth_kind` (`app_password` | `oauth2`), `vault_account_label`, `vault_binding_id`, `provider_id`, `sync_settings_json`, `delete_policy_json`, `status`, `last_error_code`, `created_at_ms`. (Zero secrets stored here.)
 - `identities` — `id`, `account_id`, `name`, `email`, `reply_to`, `signature_text`, `signature_html`, `signature_position`, `is_default`.
 - `folders` — `id`, `account_id`, `path`, `delimiter`, `special_use` (`inbox|archive|drafts|sent|spam|trash|all`), `uid_validity`, `uid_next`, `highest_modseq`, `sync_enabled`, `push_enabled`, `notify_enabled`, `in_top_group`, `visible`, `unread_count`, `total_count`.
-- `messages` — `id`, `account_id`, `folder_id`, `uid`, `modseq`, `message_id`, `in_reply_to`, `references_json`, `thread_id`, `gm_msgid`, `gm_thrid`, `subject`, `from_json`, `to_json`, `cc_json`, `bcc_json`, `date_ms`, `arrival_ms`, `snippet`, `flags_json` (`\Seen`, `\Flagged`, `\Answered`, `\Draft`, `\Deleted`), `labels_json`, `has_attachments`, `size_bytes`, `body_fetched`, `list_unsubscribe_json`.
+- `messages` — `id` (stable unique primary key), `account_id`, `folder_id`, `uid`, `modseq`, `message_id` (RFC 5322), `in_reply_to`, `references_json`, `thread_id`, `gm_msgid`, `gm_thrid`, `subject`, `from_json`, `to_json`, `cc_json`, `bcc_json`, `date_ms`, `arrival_ms`, `snippet`, `flags_json` (`\Seen`, `\Flagged`, `\Answered`, `\Draft`, `\Deleted`), `labels_json`, `has_attachments`, `size_bytes`, `body_fetched`, `list_unsubscribe_json`.
 - `message_bodies` — `message_id`, `text_body`, `html_body`, `raw_headers`, `fetched_at_ms` (populated on demand; evicted LRU if cache exceeds configured cap).
-- `attachments` — `id`, `message_id`, `part_id`, `filename`, `content_type`, `size_bytes`, `content_id`, `is_inline`, `local_blob_path` (downloaded on open into `data/blobs/`).
-- `messages_fts` — SQLite FTS5 virtual table indexing `subject`, `from_text`, `to_text`, `snippet`, `text_body`, `attachment_names`.
-- `outbox` — `id`, `account_id`, `identity_id`, `draft_json`, `attachments_json`, `send_after_ms`, `status` (`queued|sending|sent|failed`), `attempts`, `last_error_code`, `created_at_ms`.
+- `attachments` — `id`, `message_id`, `part_id`, `filename`, `content_type`, `size_bytes`, `sha256`, `content_id`, `is_inline`, `local_blob_path` (downloaded on open into `data/blobs/`).
+- `drafts` — `id`, `account_id`, `identity_id`, `version` (monotonically incremented on every edit), `remote_uid`, `envelope_json` (`from`, `to`, `cc`, `bcc`, `subject`), `text_body`, `html_body`, `attachments_json`, `message_digest`, `updated_at_ms`.
+- `messages_fts` — SQLite FTS5 virtual table indexing `subject`, `from_text`, `to_text`, `snippet`, `text_body`, `attachment_names`, synchronized atomically whenever messages are inserted, updated, or purged.
+- `outbox` — `id`, `account_id`, `identity_id`, `snapshot_json` (immutable confirmed envelope + body + attachment refs), `message_digest`, `auth_origin_json` (`human` | `agent_person_confirmed` | `agent_standing` | `agent_sudo`), `vault_binding_id`, `send_after_ms`, `status` (`queued|sending|sent|failed|authorization_revoked`), `attempts`, `last_error_code`, `created_at_ms`.
 - `pending_ops` — offline mutation journal (`mark_read`, `flag`, `move`, `copy`, `delete`, `label`, `expunge`) replayed on reconnect; also stores inverse metadata for Undo.
 - `remote_image_allowlist` — `(account_id, sender_address, allowed_at_ms)` for per-sender remote image approval.
 - `preferences` — general display/interaction/notification/privacy settings JSON.
 
-### 4.3 Sync, IDLE & Reconnect Semantics
+### 4.3 Sync, IDLE, Offline Expunge Reconciliation & Reconnect Semantics
 
 1. **Initial sync per folder:** `SELECT` folder -> record `uidValidity`, `uidNext`, `highestModseq` -> fetch last `local_folder_size` (default 250) headers + `BODYSTRUCTURE` + snippet (`BODY.PEEK[TEXT]<0.512>`). Initial backfill suppresses `mail.received` notifications.
-2. **Incremental sync & restart recovery:**
-   - If `uidValidity` matches and server supports `CONDSTORE`/`QRESYNC`: fetch changed flags via `CHANGEDSINCE highestModseq` + new messages `UID uidNext:*`.
-   - If `CONDSTORE` is absent: fetch new messages `UID uidNext:*` and reconcile flags for the synced window.
-   - If `uidValidity` changed: invalidate folder cache and resync that folder cleanly.
-   - A kernel restart reopens SQLite, reads saved `uidValidity`/`uidNext`/`highestModseq`, reconnects IDLE, and fetches only deltas — never a full resync (`mail/M1-SYNC-PUSH`).
-3. **Real-time push:** Maintain `imapflow` IDLE on up to `max_push_folders` (default 5: INBOX first, then user-enabled push folders). Re-issue IDLE every 24 minutes (before RFC 2177's 29-minute timeout). Exponential backoff (2s -> 5s -> 15s -> 60s) on transient disconnects.
+2. **Incremental sync, offline expunge reconciliation & restart recovery:**
+   - **UIDVALIDITY changed:** invalidate that folder's cached rows (including `message_bodies` and `messages_fts` entries) and resync cleanly.
+   - **QRESYNC (RFC 7162) supported:** open folder with `QRESYNC (uidValidity highestModseq knownUidSet)`. Apply `VANISHED (EARLIER)` responses to purge messages expunged while disconnected (deleting from `messages`, `message_bodies`, `attachments`, and `messages_fts`), apply flag deltas from `FETCH`, and fetch new UIDs `uidNext:*`.
+   - **CONDSTORE only or plain IMAP4rev1 (no QRESYNC):**
+     1. Fetch new messages `UID uidNext:*`.
+     2. Fetch flag deltas (`CHANGEDSINCE highestModseq` when `CONDSTORE` is supported, else `UID FETCH <cachedUidSet> (FLAGS)`).
+     3. **Expunge reconciliation:** run `UID SEARCH <minCachedUid>:<maxCachedUid>` (or compare UIDs returned by the `UID FETCH <cachedUidSet> (FLAGS)` pass) against the locally cached UID set for that window; compute `expunged = localCachedUids \ serverUids` and delete all `expunged` rows from `messages`, `message_bodies`, `attachments`, and `messages_fts`.
+   - A kernel restart reopens SQLite, reads saved `uidValidity`/`uidNext`/`highestModseq`, reconnects IDLE, and reconciles only deltas and expunges — never a full body/header resync (`mail/M1-SYNC-PUSH`).
+3. **Real-time push:** Maintain `imapflow` IDLE on up to `max_push_folders` (default 5: INBOX first, then user-enabled push folders). Re-issue IDLE every 24 minutes (before RFC 2177's 29-minute timeout). Handle live `EXISTS`, `EXPUNGE`/`VANISHED`, and `FLAGS` updates immediately. Exponential backoff (2s -> 5s -> 15s -> 60s) on transient disconnects.
 4. **Polling fallback:** Register kernel `schedule.set` wakes for folders configured with polling or servers lacking IDLE.
-5. **Two-way flag & folder sync:** Local actions update SQLite optimistically, append to `pending_ops`, push to IMAP immediately when online, and reconcile server-side changes via IDLE `EXISTS`/`EXPUNGE`/`FLAGS` updates.
+5. **Two-way flag & folder sync:** Local actions update SQLite optimistically, append to `pending_ops`, push to IMAP immediately when online, and reconcile server-side changes via IDLE/reconnect.
 
-### 4.4 Autoconfig Pipeline (`mail/M1-AUTOCONFIG`)
+### 4.4 Outbox Authority Preservation & Revalidation Across Disconnects
+
+When a message is queued in `outbox` (offline compose or scheduled send), its authorization provenance is persisted and revalidated by the kernel before SMTP transmission on reconnect:
+- **`human`:** owner initiated send in Mail UI -> on reconnect, verify `vault_binding_id` still matches the active `GrantAppAccount` binding for `account_id`. If revoked or rebound, mark `authorization_revoked` and notify in-app.
+- **`agent_person_confirmed { message_digest, vault_binding_id }`:** owner confirmed this exact `message_digest` via `app_view_confirmation` -> preserves one-time consent across disconnect/restart for that exact unmodified snapshot, provided `vault_binding_id` is still active and unchanged. If revoked or rebound while offline, mark `authorization_revoked` (do not send).
+- **`agent_standing { standing_id, vault_binding_id, message_digest }`:** authorized by a standing send permission -> BEFORE transmitting on reconnect, the kernel re-checks that `standing_id` is still active (not revoked, not expired) AND still bound to the same `vault_binding_id`. If the standing grant expired, was revoked, or the account was rebound while offline, mark `authorization_revoked` (never send silently).
+- **`agent_sudo { sudo_task_id, vault_binding_id, message_digest }`:** authorized under a live `/sudo` task -> on reconnect, re-checks that `sudo_task_id` is still active and `vault_binding_id` is unchanged; otherwise marks `authorization_revoked`.
+
+### 4.5 Autoconfig Pipeline (`mail/M1-AUTOCONFIG`)
 
 Follows Thunderbird for Android's `PriorityParallelRunner` order (matching `feature/autodiscovery`):
 1. **Bundled Thunderbird ISPDB** (JSON snapshot built from Mozilla ISPDB XMLs, refreshed at release time) — instant, zero network latency, covers Gmail, Outlook/Hotmail/Live/Office365, Yahoo, AOL, iCloud, Fastmail, GMX, WEB.DE, mail.com, Zoho, and ~1,000+ global providers.
 2. **Provider HTTPS Autoconfig** (via brokered `http.fetch`):
    - `https://autoconfig.<domain>/mail/config-v1.1.xml?emailaddress=<email>`
    - `https://<domain>/.well-known/autoconfig/mail/config-v1.1.xml`
-3. **MX-domain ISPDB + Autoconfig:** resolve `MX` for `<domain>` via `broker.dns.resolve_mx`, extract base domain (e.g. `aspmx.l.google.com` -> `google.com` / `gmail.com`, `*.mail.protection.outlook.com` -> `outlook.com`), and look up ISPDB/autoconfig for the MX host domain. This auto-detects custom-domain Google Workspace, M365, Fastmail, and Zoho accounts with zero typing.
+3. **MX-domain ISPDB + Autoconfig:** resolve `MX` for `<domain>` via `broker.dns.resolve_mx`, extract base domain (e.g. `aspmx.l.google.com` -> `google.com`/`gmail.com`, `*.mail.protection.outlook.com` -> `outlook.com`), and look up ISPDB/autoconfig for the MX host domain. Auto-detects custom-domain Google Workspace, M365, Fastmail, and Zoho accounts with zero typing.
 4. **Microsoft Autodiscover** (`https://autodiscover.<domain>/autodiscover/autodiscover.xml` / `https://<domain>/autodiscover/autodiscover.xml` when MX or domain hints Exchange/M365).
 5. **DNS SRV (RFC 6186)** via `broker.dns.resolve_srv`:
    - `_imaps._tcp.<domain>` (preferred) -> fallback `_imap._tcp.<domain>`
    - `_submissions._tcp.<domain>` (preferred) -> fallback `_submission._tcp.<domain>`
 6. **Manual entry:** shown only if steps 1–5 fail or user explicitly chooses manual edit.
 
-### 4.5 Provider Sign-in Matrix & OAuth Endpoints
+### 4.6 Provider Sign-in Matrix & Kernel-Owned OAuth Redirect Contract
 
-OAuth endpoints and scopes verified against `thunderbird-android`'s `TbOAuthConfigurationFactory.kt`:
+OAuth endpoints and scopes verified against `thunderbird-android`'s `TbOAuthConfigurationFactory.kt`.
+**Invariant:** Chariox Cloud NEVER hosts an OAuth callback endpoint and NEVER receives an authorization code, refresh token, or access token. Every provider uses a verified kernel-local return path captured directly by the user's kernel:
 
-| Provider | IMAP / SMTP | Auth route | OAuth endpoints / scopes (Chariox registered apps) | Notes |
-|---|---|---|---|---|
-| **Gmail / Google Workspace** | `imap.gmail.com:993` / `smtp.gmail.com:465` (TLS) | OAuth 2.0 (XOAUTH2) or App Password | Auth: `https://accounts.google.com/o/oauth2/v2/auth`<br>Token: `https://oauth2.googleapis.com/token`<br>Scope: `https://mail.google.com/` | Unverified Google app at M2 (warning screen, <=100 test users); restricted-scope verification started at sitting. App password (2SV required) bridges all users until verification passes. `X-GM-EXT-1` enabled. |
-| **Outlook.com / Hotmail / Live / Microsoft 365** | `outlook.office365.com:993` / `smtp.office365.com:587` (STARTTLS) | OAuth 2.0 (XOAUTH2) only | Auth: `https://login.microsoftonline.com/common/oauth2/v2.0/authorize`<br>Token: `https://login.microsoftonline.com/common/oauth2/v2.0/token`<br>Scopes: `openid profile email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send` | Basic auth permanently disabled by Microsoft. Detect M365 IMAP-disabled (`AUTHENTICATE failed` / AADSTS admin consent / protocol disabled) -> surface clear guidance card, never raw error text (`mail/M2-BLOCKED`). |
-| **Yahoo Mail** | `imap.mail.yahoo.com:993` / `smtp.mail.yahoo.com:465` (TLS) | OAuth 2.0 (XOAUTH2) or App Password | Auth: `https://api.login.yahoo.com/oauth2/request_auth`<br>Token: `https://api.login.yahoo.com/oauth2/get_token`<br>Scope: `mail-w` | |
-| **AOL Mail** | `imap.aol.com:993` / `smtp.aol.com:465` (TLS) | OAuth 2.0 (XOAUTH2) or App Password | Auth: `https://api.login.aol.com/oauth2/request_auth`<br>Token: `https://api.login.aol.com/oauth2/get_token`<br>Scope: `mail-w` | Shares Yahoo developer platform |
-| **iCloud Mail** | `imap.mail.me.com:993` / `smtp.mail.me.com:587` (STARTTLS) | App-specific password | — | Apple offers no third-party OAuth; agent navigates `account.apple.com` in kernel browser, person confirms Apple ID 2FA card, generated password stored directly in Vault. |
-| **Fastmail** | `imap.fastmail.com:993` / `smtp.fastmail.com:465` (TLS) | App password (OAuth/JMAP later) | — | Fastmail app passwords support scoped IMAP+SMTP; JMAP stays a future option. |
-| **GMX / WEB.DE / mail.com** | `imap.gmx.net:993` / `mail.gmx.net:587` (etc. via ISPDB) | Password / App password | — | Agent enables "POP3/IMAP Abruf" in webmail settings when IMAP returns disabled, raising person card only for login/2FA/CAPTCHA. |
-| **Zoho Mail** | `imap.zoho.com` (or `.eu`/`.in`) `:993` / `smtp.zoho.com:465` | App password (OAuth later) | — | Region detected from MX/domain. |
-| **Generic IMAP/SMTP** | Autoconfig / SRV / Manual | Password / App password | — | Includes self-hosted Dovecot+Postfix drill server. |
-| **Proton Mail** | Out of v1 scope | — | — | See §9 "Decisions taken for Miguel". |
-
-**OAuth Redirect URI strategy:**
-- Chariox Cloud provides a stateless OAuth redirect landing endpoint `https://app.chariox.com/oauth/mail/callback` (and loopback `http://127.0.0.1:<ephemeral>/oauth/callback` for local/kernel-browser flows).
-- In the kernel-browser flow (used by both the Add Account screen and agent-driven setup), the kernel binds a loopback listener on `127.0.0.1` (RFC 8252 native-app loopback redirect, supported by Google, Microsoft, and Yahoo without Cloud ever touching an authorization code!). The authorization code + PKCE verifier stay strictly inside the user's kernel, which exchanges them directly at the provider's token endpoint and writes the refresh token straight into the Vault. Cloud never sees authorization codes or tokens.
+| Provider | IMAP / SMTP | Auth route | OAuth endpoints / scopes | Verified kernel-owned redirect contract | Notes |
+|---|---|---|---|---|---|
+| **Gmail / Google Workspace** | `imap.gmail.com:993` / `smtp.gmail.com:465` (TLS) | OAuth 2.0 (XOAUTH2) or App Password | Auth: `https://accounts.google.com/o/oauth2/v2/auth`<br>Token: `https://oauth2.googleapis.com/token`<br>Scope: `https://mail.google.com/` | **RFC 8252 ephemeral loopback:** `http://127.0.0.1:<ephemeral>/oauth/callback` (officially supported by Google Desktop OAuth clients without pre-registering ports). PKCE (`S256`). | Unverified Google app at M2 (warning screen, <=100 test users); restricted-scope verification started at sitting. App password bridges everyone until verification passes. `X-GM-EXT-1` enabled. |
+| **Outlook.com / Hotmail / Live / Microsoft 365** | `outlook.office365.com:993` / `smtp.office365.com:587` (STARTTLS) | OAuth 2.0 (XOAUTH2) only | Auth: `https://login.microsoftonline.com/common/oauth2/v2.0/authorize`<br>Token: `https://login.microsoftonline.com/common/oauth2/v2.0/token`<br>Scopes: `openid profile email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send` | **RFC 8252 loopback:** registered `http://localhost` on Entra ID Mobile & Desktop public client; kernel binds `127.0.0.1:<ephemeral>` accessed as `http://localhost:<ephemeral>/oauth/callback` (officially supported by Microsoft Identity Platform v2.0). PKCE (`S256`), public client (no client secret). | Basic auth off at Microsoft. Detect M365 IMAP-disabled / admin consent -> in-app guidance panel + `Question` card during agent setup; zero raw error text (`mail/M2-BLOCKED`). |
+| **Yahoo Mail** | `imap.mail.yahoo.com:993` / `smtp.mail.yahoo.com:465` (TLS) | OAuth 2.0 (XOAUTH2) or App Password | Auth: `https://api.login.yahoo.com/oauth2/request_auth`<br>Token: `https://api.login.yahoo.com/oauth2/get_token`<br>Scope: `mail-w` | **Kernel-browser intercepted custom scheme** `com.chariox.mail://oauth2redirect` (matching Thunderbird's `${APPLICATION_ID}://oauth2redirect` pattern; intercepted inside the kernel browser's navigation handler before any external OS launch so the code never leaves the kernel), or fixed loopback `http://127.0.0.1:43188/oauth/callback` if Yahoo Portal permits it. **Fallback gate:** if Yahoo registration rejects both kernel-owned redirect URIs and mandates a public HTTPS callback, Yahoo OAuth stays `BLOCKED` (do not route codes through Cloud) and Yahoo uses App Password. | Verified during Yahoo registration in `MAIL_SITTING.md`. |
+| **AOL Mail** | `imap.aol.com:993` / `smtp.aol.com:465` (TLS) | OAuth 2.0 (XOAUTH2) or App Password | Auth: `https://api.login.aol.com/oauth2/request_auth`<br>Token: `https://api.login.aol.com/oauth2/get_token`<br>Scope: `mail-w` | Same verified kernel-browser custom-scheme (`com.chariox.mail://oauth2redirect`) or fixed-loopback contract and `BLOCKED` fallback gate as Yahoo. | Shares Yahoo developer platform. |
+| **iCloud Mail** | `imap.mail.me.com:993` / `smtp.mail.me.com:587` (STARTTLS) | App-specific password | — | — | Apple offers no third-party OAuth; agent navigates `account.apple.com` in kernel browser, person confirms Apple ID 2FA on `popup_browser_region`, generated password stored in Vault + owner confirms `app_binding_permission`. |
+| **Fastmail** | `imap.fastmail.com:993` / `smtp.fastmail.com:465` (TLS) | App password in v1 (OAuth & JMAP deferred to Post-v1) | *(Post-v1: `https://api.fastmail.com/oauth/authorize`, scopes `protocol-imap`/`protocol-smtp`)* | — | Fastmail third-party OAuth requires partner client registration (`TbOAuthConfigurationFactory.kt` uses Mozilla's registered client); explicitly deferred to Post-v1 in `MAIL_PARITY.md` (`ACC-09b`). App password provides full scoped IMAP/SMTP in M1. |
+| **GMX / WEB.DE / mail.com** | `imap.gmx.net:993` / `mail.gmx.net:587` (via ISPDB) | Password / App password | — | — | Agent enables "POP3/IMAP Abruf" in webmail settings when IMAP returns disabled, raising live browser cards only for login/2FA/CAPTCHA. |
+| **Zoho Mail** | `imap.zoho.com` (`.eu`/`.in`) `:993` / `smtp.zoho.com:465` | App password (OAuth Post-v1) | — | — | Region detected from MX/domain. |
+| **Generic IMAP/SMTP** | Autoconfig / SRV / Manual | Password / App password | — | — | Includes self-hosted Dovecot+Postfix drill server. |
+| **Proton Mail** | Out of v1 scope | — | — | — | See §9 "Decisions taken for Miguel". |
 
 ## 5. Agent Surface & Signed Declarations (`schemas/ui-actions.json`)
 
@@ -208,21 +243,22 @@ All actions follow `docs/APPS_V2_CONTRACTS.md` §8 and §9:
 |---|---|---|---|---|
 | `mail.accounts` | `read` | `{}` | `{ accounts: [{ id, email, displayName, provider, status, unreadCount, sendPermitted }] }` | No secrets returned |
 | `mail.search` | `read` | `{ query?, accountId?, folder?, from?, to?, unreadOnly?, starredOnly?, hasAttachment?, sinceMs?, beforeMs?, includeServer?, limit? }` | `{ messages: [{ id, threadId, accountId, folder, subject, from, dateMs, snippet, unread, starred, labels, hasAttachments }] }` | Scrubbed via `room_secret_observations` |
-| `mail.read` | `read` | `{ messageId?, threadId?, includeRawHeaders? }` | `{ threadId, messages: [{ id, subject, from, to, cc, dateMs, textBody, sanitizedHtmlExcerpt, attachments: [{ id, filename, contentType, sizeBytes }] }] }` | Marks read only if `markRead: true` |
-| `mail.draft` | `write` | `{ accountId, identityId?, to, cc?, bcc?, subject, textBody?, htmlBody?, replyToMessageId?, replyAll?, attachmentPaths? }` | `{ draftId, accountId, subject }` | Saved to SQLite + IMAP Drafts; Undo deletes draft |
-| `mail.send` | `person_confirmed` | `{ draftId? \| (accountId, to, cc?, bcc?, subject, textBody?, htmlBody?, replyToMessageId?, attachmentPaths?) }` | `{ outboxId, sent, queuedOffline, messageId }` | `confirmationView: "mail_send_preview"` (renders To/CC/Subject/Body excerpt/Attachments); `standing: { class: "send_message", account: "accountId" }`. Blocked without card unless owner granted per-account standing send permission (`mail/M5-SEND-PERM`). |
+| `mail.read` | `read` | `{ messageId?, threadId?, markRead?, includeRawHeaders? }` | `{ threadId, messages: [{ id, subject, from, to, cc, dateMs, textBody, sanitizedHtmlExcerpt, attachments: [{ id, filename, contentType, sizeBytes }] }] }` | Marks read only when `markRead: true` |
+| `mail.draft` | `write` | `{ accountId, identityId?, to, cc?, bcc?, subject, textBody?, htmlBody?, replyToMessageId?, replyAll?, attachmentPaths? }` | `{ draftId, draftVersion, sendSnapshot }` | Saved to SQLite + IMAP Drafts; returns full immutable `sendSnapshot` (incl. `bcc`, `attachments` digests, `messageDigest`); Undo deletes draft |
+| `mail.send` | `person_confirmed` | **Complete immutable snapshot required (never a bare `draftId`):** `{ accountId, identityId, from, to, cc, bcc, subject, textBody, htmlBody?, attachments: [{ id, filename, contentType, sizeBytes, sha256 }], draftId?, draftVersion?, messageDigest }` | `{ outboxId, sent, queuedOffline, messageId }` | `confirmationView: "mail_send_preview"` renders full `From`, `To`, `Cc`, `Bcc`, `Subject`, all attachments (name, size, SHA-256), and full scrollable body. `standing: { class: "send_message", account: "accountId" }`. Backend verifies `messageDigest` + `draftVersion` + `accountId` after approval (refuses `DRAFT_MODIFIED` on mismatch) and sends only the pinned snapshot. Runs without a new card only under an active owner `GrantAppStanding(send_message, accountId)` or a live `/sudo` task (`APP-CONFIRM-01`). |
 | `mail.move` | `write` | `{ messageIds, targetFolder }` | `{ moved, undoToken }` | Logged in Room transcript; Undo restores prior folder |
 | `mail.flag` | `write` | `{ messageIds, seen?, flagged? }` | `{ updated, undoToken }` | Logged in Room transcript; Undo restores prior flags |
 | `mail.label` | `write` | `{ messageIds, add?, remove? }` | `{ updated, undoToken }` | Gmail `X-GM-LABELS` or IMAP keywords; Undo reverses |
 | `mail.archive` | `write` | `{ messageIds }` | `{ archived, undoToken }` | Moves to Archive folder; Undo restores prior folder |
-| `mail.delete` | `write` | `{ messageIds, permanent? }` | `{ deleted, undoToken }` | Moves to Trash by default (`permanent: true` requires `approval` / confirmation); Undo restores from Trash |
-| `mail.unsubscribe` | `approval` | `{ messageId }` | `{ method, status }` | Uses RFC 8058 one-click POST or mailto unsubscribe; requires approval card (`approvalReason`) |
+| `mail.delete` | `write` | `{ messageIds }` | `{ deleted, undoToken }` | **Strictly recoverable:** moves to Trash only (no `permanent` parameter); Undo restores from Trash |
+| `mail.delete_permanent` | `person_confirmed` | `{ accountId, messageIds, summaryDigest }` | `{ expungedCount }` | Separate gated action for permanent deletion / expunge (`confirmationView: "mail_delete_permanent_preview"`, no standing bypass); requires explicit `app_view_confirmation` card |
+| `mail.unsubscribe` | `approval` | `{ messageId }` | `{ method, status }` | Uses RFC 8058 one-click POST or mailto unsubscribe; requires `app_view_action` approval card (`approvalReason`) |
 
 **Agent-driven account onboarding:**
 When a person says "add my Gmail / iCloud / Fastmail / Outlook":
-1. Agent invokes Mail App setup helper (`mail.setup.discover { email }`) to determine provider, IMAP/SMTP settings, and auth method (`oauth2` vs `app_password`).
-2. For `oauth2`: kernel starts OAuth PKCE flow in the kernel browser; the login/2FA/consent page projects as the existing Chariox live-page person card (`browser-live-region`). Once the person completes consent, the loopback callback lands in the kernel, exchanges the code, stores the refresh token in Vault, binds the account, and triggers initial sync.
-3. For `app_password`: either (a) the agent navigates the provider's security settings in the kernel browser, raising person cards only for sign-in/2FA/CAPTCHA, and captures the generated app password via a kernel-side secret capture / redacted Vault entry, OR (b) asks the person for an existing app password via `chariox.request_credential_secret`. The password is stored directly in Vault and bound to the account; it never enters model context.
+1. Agent invokes Mail setup discovery (`mail.setup_discover { email }`, `effect: "read"`) to determine provider, IMAP/SMTP settings, and auth method (`oauth2` vs `app_password`).
+2. For `oauth2`: kernel starts the provider's kernel-owned OAuth PKCE flow in the kernel browser; login/2FA/consent renders via registered live browser cards (`popup_browser_region` / `owner_handoff_*`). Once consent completes, the kernel captures the authorization code locally, exchanges it directly, stores the refresh token in Vault, and raises an `app_binding_permission` card for the owner to authorize `GrantAppAccount` before initial sync starts.
+3. For `app_password`: either (a) the agent navigates the provider's security settings in the kernel browser, raising live browser cards only for sign-in/2FA/CAPTCHA, and captures the generated password via `credential_secret_capture`, OR (b) asks the person via `vault_secret_request`. The owner approves `app_binding_permission` to execute `GrantAppAccount`, binding the Vault entry to `com.chariox.mail`. Secrets never enter model context.
 
 ## 6. UI Architecture (Desktop, Web & Phone)
 
@@ -232,7 +268,7 @@ When a person says "add my Gmail / iCloud / Fastmail / Outlook":
   - **Desktop (`>= 1024px`):** 3-pane layout — Account & Folder rail | Message/Thread list | Reader / Composer pane (plus collapsible Triage / Agent activity drawer in M5).
   - **Medium (`768px–1023px`):** 2-pane layout (collapsible folder drawer + list + reader split or slide-over).
   - **Phone (`< 768px`, M4):** Single-pane navigation stack aligned with the `uimobile` phone plan — Drawer (accounts + folders) -> Thread list (with configurable swipe actions & pull-to-refresh & compose FAB) -> Thread reader -> Full-screen composer. Touch targets `>= 44px`.
-- **HTML rendering safety:** Every HTML email renders inside `<iframe sandbox="" referrerpolicy="no-referrer" srcdoc="...">` with strict CSP (`default-src 'none'; style-src 'unsafe-inline'; img-src data: cid:; font-src data:`). External links open via `chariox.host.openLink` with confirmation if deceptive. Remote images are stripped/blocked until the user clicks "Load once" or "Always allow for <sender>".
+- **HTML rendering safety:** Every HTML email renders inside `<iframe sandbox="" referrerpolicy="no-referrer" srcdoc="...">` with strict CSP (`default-src 'none'; style-src 'unsafe-inline'; img-src data: cid:; font-src data:`). External links open via `chariox.host.openLink` (`app_open_link`) with confirmation if deceptive. Remote images are stripped/blocked until the user clicks "Load once" or "Always allow for <sender>".
 - **State preservation across App updates:** Composer registers `chariox.view.beforeUpdate` (Apps v2 §8) to flush unsaved draft changes to SQLite/web storage before reload.
 
 ## 7. Protocol Change Plan (AGENTS.md Protocol Change Rule)
@@ -240,9 +276,9 @@ When a person says "add my Gmail / iCloud / Fastmail / Outlook":
 - **M0 (this PR):** Docs only. Zero protocol changes.
 - **M1:** Bump `LOCAL_DAEMON_PROTOCOL_VERSION` (+1) and rehash snapshots for:
   - `RequiredFeature::TcpTls` and `Capabilities.tcp` in `chariox-app-package`;
-  - generalized account credential binding (`GrantAppAccount` supporting TCP/TLS host targets + Vault `app_password` / `oauth2` kinds);
+  - generalized account credential binding (`GrantAppAccount` supporting TCP/TLS host targets + Vault `app_password` / `oauth2` kinds and immutable `vault_binding_id`);
   - built-in App metadata on `AppInstallationSummary` if needed.
-- **M2:** Bump `LOCAL_DAEMON_PROTOCOL_VERSION` (+1) only if OAuth account-auth start/status requests add new `LocalDaemonRequest` variants (prefer reusing existing `StartAppAccountAuth` / `RuntimeInteraction` shapes where possible).
+- **M2:** Bump `LOCAL_DAEMON_PROTOCOL_VERSION` (+1) only if OAuth account-auth start/status requests add new `LocalDaemonRequest` variants.
 - **M5:** Bump `LOCAL_DAEMON_PROTOCOL_VERSION` (+1) and rehash snapshots for `StandingClass::SendMessage` and optional `repo` on `GrantAppStandingRequest`.
 
 ## 8. Phases & Live Validation Matrix (`mail/*`)
@@ -251,25 +287,25 @@ Every code PR runs its phase's cells live on that exact PR head on a rented `boa
 
 | Cell | Phase | Pre-sitting live drill target | Sitting live drill target | Pass criteria |
 |---|---|---|---|---|
-| `mail/M0-DOC` | M0 | Docs review clean (no kernel build) | Miguel reviews M0 in sitting | `docs/MAIL.md`, `docs/MAIL_PARITY.md`, `docs/MAIL_SITTING.md` review-clean |
-| `mail/M1-ADD-APPPW` | M1 | Self-hosted IMAP/SMTP + Vault app-password card (`PASS (stand-in)` for local; iCloud/Fastmail `BLOCKED (sitting)`) | iCloud / Fastmail end-to-end with real agent + 2FA card | Account added with no manual server typing; secret only in Vault |
-| `mail/M1-AUTOCONFIG` | M1 | 5 real/synthetic providers covering bundled ISPDB (Gmail, Fastmail, GMX), HTTPS autoconfig (local), DNS SRV (local) | Same | All 5 resolve IMAP+SMTP host/port/TLS with zero manual typing |
-| `mail/M1-SYNC-PUSH` | M1 | Self-hosted Dovecot + Postfix | Real provider + self-hosted | New mail appears <= 10 s via IDLE; read/star flags sync both ways; kernel restart resumes incrementally (`UIDVALIDITY`/`MODSEQ`) without full resync |
-| `mail/M1-SEND` | M1 | Self-hosted Dovecot + Postfix | Real provider | Compose with attachment -> send -> appears in server Sent; reply sets `In-Reply-To`/`References` and threads cleanly |
-| `mail/M1-EVENT-AGENT` | M1 | Self-hosted + scripted stand-in agent (`PASS (stand-in)`) | Real Codex (`ma.gutierrez`) agent | Incoming mail emits `mail.received`, wakes subscribed agent, agent labels + drafts reply, both visible in Room transcript with Undo |
-| `mail/M1-OFFLINE` | M1 | Self-hosted (network paused/dropped) | Same | Compose offline -> persisted in Outbox -> survives kernel restart -> auto-sends on reconnect with zero loss |
+| `mail/M0-DOC` | M0 | Docs review clean + source-ref & card-registry verification | Miguel reviews M0 in sitting | `docs/MAIL.md`, `docs/MAIL_PARITY.md`, `docs/MAIL_SITTING.md` review-clean; `chariox/live-drill` recorded |
+| `mail/M1-ADD-APPPW` | M1 | Self-hosted IMAP/SMTP + Vault app-password + `app_binding_permission` (`PASS (stand-in)` local; iCloud/Fastmail `BLOCKED (sitting)`) | iCloud / Fastmail end-to-end with real agent + 2FA card + owner binding approval | Account added with no manual server typing; owner approves binding; secret only in Vault |
+| `mail/M1-AUTOCONFIG` | M1 | 5 providers covering bundled ISPDB (Gmail, Fastmail, GMX), HTTPS autoconfig (local), DNS SRV (local) | Same | All 5 resolve IMAP+SMTP host/port/TLS with zero manual typing |
+| `mail/M1-SYNC-PUSH` | M1 | Self-hosted Dovecot + Postfix | Real provider + self-hosted | New mail appears <= 10 s via IDLE; read/star flags sync both ways; restart resumes incrementally (`UIDVALIDITY`/`MODSEQ`); message deleted/expunged by a second IMAP client during disconnect is removed from local cache & FTS5 on reconnect |
+| `mail/M1-SEND` | M1 | Self-hosted Dovecot + Postfix | Real provider | Compose with attachment -> send -> appears in server Sent; reply sets `In-Reply-To`/`References` and threads cleanly; `mail.send` confirmation rejects modified draft (`DRAFT_MODIFIED`) and displays full envelope incl. Bcc |
+| `mail/M1-EVENT-AGENT` | M1 | Self-hosted + scripted stand-in agent (`PASS (stand-in)`) | Real Codex (`ma.gutierrez`) agent | Incoming mail emits `mail.received`, wakes subscribed agent, agent labels + drafts reply, both visible in Room transcript with Undo. Includes collision check: two folders with identical `UIDVALIDITY` and `UID` emit two distinct wakes and each resolves to its exact message via `mail.read { messageId }`. |
+| `mail/M1-OFFLINE` | M1 | Self-hosted (network paused/dropped) | Same | Compose offline -> persisted in Outbox -> survives kernel restart -> auto-sends on reconnect with zero loss. Includes authority revalidation: revoking or rebinding the account while offline prevents sending (`authorization_revoked`). |
 | `mail/M1-SECRETS` | M1 | Self-hosted + full kernel home grep | Real provider + OAuth | Recursive grep of kernel home (excluding encrypted `vault.db`), logs, SQLite, transcripts, and agent context finds zero plaintext passwords/tokens |
-| `mail/M2-MS-OAUTH` | M2 | `BLOCKED (sitting)` (mock OAuth token-refresh test passes on boat) | Outlook.com + M365 tenant | Agent-driven OAuth with consent card; IMAP/SMTP XOAUTH2 works; refresh token renews access token cleanly |
-| `mail/M2-YAHOO-OAUTH` | M2 | `BLOCKED (sitting)` | Yahoo + AOL | Same as Microsoft OAuth |
-| `mail/M2-GMAIL-OAUTH` | M2 | `BLOCKED (sitting)` | `arroba.fortytwo@gmail.com` via unverified Chariox Google app | Warning screen accepted on card; IMAP/SMTP XOAUTH2 + `X-GM-*` labels work |
-| `mail/M2-GMAIL-APPPW` | M2 | `BLOCKED (sitting)` | `arroba.fortytwo@gmail.com` | Agent-created app password with 2FA card; password only in Vault |
-| `mail/M2-BLOCKED` | M2 | Simulated M365 IMAP-blocked response on boat + `BLOCKED (sitting)` for live M365 tenant | Real M365 tenant with IMAP disabled | Clear actionable person card shown; zero raw IMAP/OAuth error text in UI |
+| `mail/M2-MS-OAUTH` | M2 | `BLOCKED (sitting)` (mock OAuth token-refresh test passes on boat) | Outlook.com + M365 tenant | Agent-driven OAuth (`http://localhost` loopback PKCE) with consent card + owner binding approval; IMAP/SMTP XOAUTH2 works; refresh token renews access token cleanly |
+| `mail/M2-YAHOO-OAUTH` | M2 | `BLOCKED (sitting)` | Yahoo + AOL | Kernel-owned redirect contract verified during registration; IMAP/SMTP XOAUTH2 works (or explicitly marked `BLOCKED` -> app password if portal rejects kernel-local redirects) |
+| `mail/M2-GMAIL-OAUTH` | M2 | `BLOCKED (sitting)` | `arroba.fortytwo@gmail.com` via unverified Chariox Google app | Loopback PKCE + warning screen accepted on card + owner binding approval; IMAP/SMTP XOAUTH2 + `X-GM-*` labels work |
+| `mail/M2-GMAIL-APPPW` | M2 | `BLOCKED (sitting)` | `arroba.fortytwo@gmail.com` | Agent-created app password with 2FA card + owner binding approval; password only in Vault |
+| `mail/M2-BLOCKED` | M2 | Simulated M365 IMAP-blocked response on boat + `BLOCKED (sitting)` for live M365 tenant | Real M365 tenant with IMAP disabled | Clear in-app guidance panel (and registered `Question` card during agent setup); zero raw IMAP/OAuth error text; zero unregistered card types |
 | `mail/M3-PARITY` | M3 | Self-hosted + Playwright visual audit | Same | Every M3 row in `MAIL_PARITY.md` verified on web, Light & Dark, DPR 1 & 2 with screenshots |
 | `mail/M3-SEARCH` | M3 | Self-hosted (multi-account) | Same + real accounts | Local FTS5 + IMAP server-side search across multiple accounts with structured filters |
 | `mail/M3-REMOTE-IMG` | M3 | Self-hosted + local tracking-pixel HTTP trap | Same | Zero requests hit pixel server by default; "Always allow for sender" loads images for that sender only and persists |
 | `mail/M4-PHONE` | M4 | Self-hosted + mobile viewport (`390x844`, `uimobile` plan) | Same + real device/mobile check | Phone flows, swipe actions, notification actions, offline compose/sync verified with screenshots |
 | `mail/M5-RULES` | M5 | Self-hosted + scripted stand-in agent (`PASS (stand-in)`) | Real Codex agent | Standing rule ("file receipts" / "draft replies to X") fires on new mail and survives kernel restart |
-| `mail/M5-SEND-PERM` | M5 | Self-hosted + scripted stand-in agent (`PASS (stand-in)`) | Real Codex agent | Without permission: `mail.send` blocked on `person_confirmed` card; with owner `GrantAppStanding(send_message, account)`: sends autonomously and logs audit trail |
+| `mail/M5-SEND-PERM` | M5 | Self-hosted + scripted stand-in agent (`PASS (stand-in)`) | Real Codex agent | Without permission: `mail.send` blocked on `app_view_confirmation` card (full envelope incl. Bcc + body); with owner `GrantAppStanding(send_message, account)`: sends autonomously and logs audit trail; under live `/sudo` task: preserves `APP-CONFIRM-01` owner consent without extra card; revoking/expiring standing grant or rebinding account while offline blocks queued send (`authorization_revoked`) |
 
 ## 9. Decisions Taken for Miguel
 
@@ -281,9 +317,12 @@ Per `MAIL_PLAN.md` §7 and §8, implementation does not stop for open product de
 2. **OpenPGP -> Deferred to post-v1 (after M5).**
    - *Rationale:* Thunderbird for Android delegates OpenPGP to an external Android app (OpenKeychain) over Android IPC, which does not exist on web/desktop/kernel. Building key management, WKD/Autocrypt, and MIME PGP verification cleanly inside Vault + Mail App is a standalone milestone and should not delay core mail + OAuth + phone + agent parity.
    - *Reversibility:* MIME pipeline and message headers preserve `multipart/encrypted` / `multipart/signed` parts cleanly so OpenPGP can plug in later without schema migration.
-3. **Local database in Node worker -> Node 24 built-in `node:sqlite` (`DatabaseSync`).**
+3. **Fastmail OAuth -> Deferred to post-v1 (app password in M1).**
+   - *Rationale:* Fastmail requires partner registration for third-party OAuth client IDs (`TbOAuthConfigurationFactory.kt` uses Mozilla's partner client ID), whereas Fastmail app passwords already support scoped IMAP+SMTP immediately with zero registration blocker.
+   - *Reversibility:* Fastmail OAuth + JMAP can be added cleanly once Chariox registers as a Fastmail partner.
+4. **Local database in Node worker -> Node 24 built-in `node:sqlite` (`DatabaseSync`).**
    - *Rationale:* Runs natively inside the PR #1906 contained Node.js 24 LTS worker with zero native C++ addon builds, full FTS5 support, and identical behavior on Linux and macOS.
-4. **Secret handling for IMAP/SMTP -> Kernel-side `tcp.write_secret` injection.**
+5. **Secret handling for IMAP/SMTP -> Kernel-side `tcp.write_secret` injection.**
    - *Rationale:* Stronger than handing plaintext passwords or tokens into the Node worker: neither app passwords nor OAuth refresh/access tokens ever enter the worker's JS heap, SQLite, or logs, making `mail/M1-SECRETS` structurally enforced by the kernel boundary.
-5. **Pre-sitting drill mail server -> Dovecot + Postfix + local DNS/autoconfig on each boat.dev drill sandbox.**
+6. **Pre-sitting drill mail server -> Dovecot + Postfix + local DNS/autoconfig on each boat.dev drill sandbox.**
    - *Rationale:* Exercises real IMAP4rev1 IDLE, CONDSTORE, QRESYNC, `SPECIAL-USE`, MIME attachments, SMTP submission with STARTTLS/TLS, and RFC 6186 SRV + HTTP autoconfig without depending on external providers or Miguel's sitting.
