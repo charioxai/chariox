@@ -1,0 +1,657 @@
+/**
+ * Composer & Outbox Recovery Drawer Component
+ * Covers: ACC-05, ACC-06, CMP-01..CMP-09, M1-OFFLINE outbox recovery states.
+ * - From identity selector with per-identity signature (above/below quote)
+ * - To/Cc/Bcc address chips with correspondent autocomplete
+ * - Plain / Rich HTML editor toggle
+ * - Chunked attachment staging (`mail_attachment_stage` <= 256 KiB chunks) + drag-and-drop
+ * - Autosave drafts + `chariox.view.beforeUpdate` flush serialization
+ * - Outbox recovery drawer (`paused_rebind`, `partial_failure`, `uncertain`, `queued`, `failed`)
+ */
+import {
+  MAX_DRAFT_SNAPSHOT_BYTES,
+  buildOutboxReconcileInput,
+  composeBodyWithSignatureAndQuote,
+  formatBytes,
+  getOutboxActionsForRow,
+  normalizeSenderEmail,
+  stageAttachmentChunks,
+} from './utils.mjs';
+
+function createChipField(containerEl, inputEl, datalistId, onChange) {
+  let chips = [];
+
+  function renderChips() {
+    const existing = containerEl.querySelectorAll('.addr-chip');
+    existing.forEach((n) => n.remove());
+    for (const addr of chips) {
+      const span = document.createElement('span');
+      span.className = 'addr-chip';
+      span.textContent = addr;
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.textContent = '×';
+      rm.setAttribute('aria-label', `Remove ${addr}`);
+      rm.addEventListener('click', () => {
+        chips = chips.filter((c) => c !== addr);
+        renderChips();
+        onChange();
+      });
+      span.append(rm);
+      containerEl.insertBefore(span, inputEl);
+    }
+  }
+
+  function commitInput() {
+    const raw = inputEl.value.trim();
+    if (!raw) return;
+    const parts = raw.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
+    for (const p of parts) {
+      if (!chips.includes(p)) chips.push(p);
+    }
+    inputEl.value = '';
+    renderChips();
+    onChange();
+  }
+
+  if (datalistId) inputEl.setAttribute('list', datalistId);
+  inputEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ',' || e.key === ';') {
+      e.preventDefault();
+      commitInput();
+    } else if (e.key === 'Backspace' && !inputEl.value && chips.length > 0) {
+      chips.pop();
+      renderChips();
+      onChange();
+    }
+  });
+  inputEl.addEventListener('blur', commitInput);
+
+  return {
+    getValues() {
+      commitInput();
+      return [...chips];
+    },
+    setValues(values = []) {
+      chips = [...new Set(values.map((v) => String(v || '').trim()).filter(Boolean))];
+      inputEl.value = '';
+      renderChips();
+    },
+  };
+}
+
+export function createComposerController({
+  modalEl,
+  titleEl,
+  identitySelectEl,
+  toWrapEl,
+  toInputEl,
+  ccWrapEl,
+  ccInputEl,
+  bccWrapEl,
+  bccInputEl,
+  subjectInputEl,
+  modeToggleBtnEl,
+  formatBarEl,
+  plainTextareaEl,
+  htmlEditorEl,
+  dropzoneEl,
+  fileInputEl,
+  attachmentsEl,
+  readReceiptEl,
+  scheduleInputEl,
+  autosaveStatusEl,
+  correspondentDatalistEl,
+  saveDraftBtnEl,
+  discardBtnEl,
+  sendBtnEl,
+  closeBtnEl,
+  outboxModalEl,
+  outboxListEl,
+  outboxFlushBtnEl,
+  outboxCloseBtnEl,
+  callBackend,
+  callbacks,
+}) {
+  let isOpen = false;
+  let dirty = false;
+  let autosaveTimer = null;
+  let activeDraftId = null;
+  let activeDraftVersion = 0;
+  let replyContext = { inReplyTo: null, references: [], replyToMessageId: null, replyAll: false };
+  let isHtmlMode = false;
+  let stagedParts = []; // [{ stagedPartId, filename, contentType, disposition, sizeBytes }]
+  let availableIdentities = [];
+
+  const toField = createChipField(toWrapEl, toInputEl, correspondentDatalistEl?.id, markDirty);
+  const ccField = createChipField(ccWrapEl, ccInputEl, correspondentDatalistEl?.id, markDirty);
+  const bccField = createChipField(bccWrapEl, bccInputEl, correspondentDatalistEl?.id, markDirty);
+
+  function markDirty() {
+    dirty = true;
+    if (autosaveStatusEl) autosaveStatusEl.textContent = 'Unsaved changes';
+    clearTimeout(autosaveTimer);
+    autosaveTimer = setTimeout(() => {
+      if (isOpen && dirty && toField.getValues().length > 0) {
+        void saveDraft({ silent: true });
+      }
+    }, 3000);
+  }
+
+  subjectInputEl?.addEventListener('input', markDirty);
+  plainTextareaEl?.addEventListener('input', markDirty);
+  htmlEditorEl?.addEventListener('input', markDirty);
+
+  modeToggleBtnEl?.addEventListener('click', () => {
+    isHtmlMode = !isHtmlMode;
+    if (isHtmlMode) {
+      htmlEditorEl.textContent = plainTextareaEl.value;
+    } else {
+      plainTextareaEl.value = htmlEditorEl.innerText || htmlEditorEl.textContent || '';
+    }
+    syncEditorMode();
+    markDirty();
+  });
+
+  formatBarEl?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-cmd]');
+    if (!btn) return;
+    const cmd = btn.dataset.cmd;
+    if (cmd === 'createLink') {
+      const url = window.prompt('Link URL (https://...)');
+      if (url && /^https?:\/\//i.test(url)) document.execCommand('createLink', false, url);
+    } else {
+      document.execCommand(cmd, false, null);
+    }
+    htmlEditorEl?.focus();
+    markDirty();
+  });
+
+  function syncEditorMode() {
+    formatBarEl?.classList.toggle('hidden', !isHtmlMode);
+    htmlEditorEl?.classList.toggle('hidden', !isHtmlMode);
+    plainTextareaEl?.classList.toggle('hidden', isHtmlMode);
+    if (modeToggleBtnEl) modeToggleBtnEl.textContent = isHtmlMode ? 'Switch to Plain' : 'Switch to Rich HTML';
+  }
+
+  function renderAttachments() {
+    if (!attachmentsEl) return;
+    attachmentsEl.replaceChildren(
+      ...stagedParts.map((part) => {
+        const chip = document.createElement('span');
+        chip.className = 'att-chip';
+        chip.textContent = `📎 ${part.filename} `;
+        const sz = document.createElement('span');
+        sz.className = 'att-size';
+        sz.textContent = formatBytes(part.sizeBytes);
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'btn-icon';
+        rm.textContent = '×';
+        rm.setAttribute('aria-label', `Remove ${part.filename}`);
+        rm.addEventListener('click', () => {
+          stagedParts = stagedParts.filter((p) => p.stagedPartId !== part.stagedPartId);
+          renderAttachments();
+          markDirty();
+        });
+        chip.append(sz, rm);
+        return chip;
+      }),
+    );
+  }
+
+  async function stageFiles(fileList) {
+    for (const file of Array.from(fileList || [])) {
+      if (autosaveStatusEl) autosaveStatusEl.textContent = `Staging ${file.name}…`;
+      try {
+        const buf = new Uint8Array(await file.arrayBuffer());
+        const res = await stageAttachmentChunks(callBackend, buf, {
+          filename: file.name,
+          contentType: file.type || 'application/octet-stream',
+          disposition: 'attachment',
+        });
+        if (res?.part) {
+          stagedParts.push({
+            stagedPartId: res.part.stagedPartId || res.part.id,
+            filename: res.part.filename,
+            contentType: res.part.contentType,
+            disposition: res.part.disposition,
+            sizeBytes: res.part.sizeBytes,
+          });
+          renderAttachments();
+          markDirty();
+        }
+        if (autosaveStatusEl) autosaveStatusEl.textContent = `Staged ${file.name}`;
+      } catch (err) {
+        if (autosaveStatusEl) autosaveStatusEl.textContent = err?.message || `Failed to stage ${file.name}`;
+      }
+    }
+  }
+
+  fileInputEl?.addEventListener('change', (e) => {
+    void stageFiles(e.target.files);
+    e.target.value = '';
+  });
+
+  dropzoneEl?.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dropzoneEl.classList.add('dragover');
+  });
+  dropzoneEl?.addEventListener('dragleave', () => dropzoneEl.classList.remove('dragover'));
+  dropzoneEl?.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropzoneEl.classList.remove('dragover');
+    void stageFiles(e.dataTransfer?.files);
+  });
+
+  function populateIdentities(state) {
+    const accounts = state.accounts ?? [];
+    availableIdentities = [];
+    for (const acc of accounts) {
+      const customIdentities = state.identitiesByAccount?.[acc.id];
+      if (Array.isArray(customIdentities) && customIdentities.length > 0) {
+        for (const id of customIdentities) {
+          availableIdentities.push({ ...id, accountId: acc.id, accountEmail: acc.email });
+        }
+      } else {
+        availableIdentities.push({
+          id: `id-${acc.id}-default`,
+          accountId: acc.id,
+          name: acc.displayName || acc.email,
+          email: acc.email,
+          replyTo: '',
+          signatureText: '',
+          signaturePosition: 'below_quote',
+        });
+      }
+    }
+    if (identitySelectEl) {
+      identitySelectEl.replaceChildren(
+        ...availableIdentities.map((ident) => {
+          const opt = document.createElement('option');
+          opt.value = `${ident.accountId}::${ident.id}`;
+          opt.textContent = ident.name && ident.name !== ident.email
+            ? `${ident.name} <${ident.email}>`
+            : ident.email;
+          return opt;
+        }),
+      );
+    }
+
+    // Update autocomplete correspondents from cached messages
+    if (correspondentDatalistEl) {
+      const emails = new Set();
+      for (const m of state.messages ?? []) {
+        const f = normalizeSenderEmail(m.from);
+        if (f) emails.add(f);
+        for (const t of m.to ?? []) {
+          const addr = normalizeSenderEmail(t);
+          if (addr) emails.add(addr);
+        }
+      }
+      correspondentDatalistEl.replaceChildren(
+        ...[...emails].sort().slice(0, 100).map((addr) => {
+          const opt = document.createElement('option');
+          opt.value = addr;
+          return opt;
+        }),
+      );
+    }
+  }
+
+  function getSelectedIdentity() {
+    const val = identitySelectEl?.value || '';
+    const [accountId, identityId] = val.split('::');
+    return (
+      availableIdentities.find((i) => i.accountId === accountId && i.id === identityId) ||
+      availableIdentities[0] ||
+      null
+    );
+  }
+
+  function buildDraftInput(preferences = {}) {
+    const ident = getSelectedIdentity();
+    if (!ident) throw new Error('Add an account before composing.');
+    const textBody = isHtmlMode
+      ? (htmlEditorEl?.innerText || htmlEditorEl?.textContent || '')
+      : (plainTextareaEl?.value || '');
+    const htmlBody = isHtmlMode ? (htmlEditorEl?.innerHTML || '') : undefined;
+
+    const payload = {
+      ...(activeDraftId ? { draftId: activeDraftId } : {}),
+      accountId: ident.accountId,
+      identityId: ident.id,
+      ...(ident.replyTo ? { replyTo: ident.replyTo } : {}),
+      to: toField.getValues(),
+      cc: ccField.getValues(),
+      bcc: bccField.getValues(),
+      subject: subjectInputEl?.value || '',
+      ...(replyContext.inReplyTo ? { inReplyTo: replyContext.inReplyTo } : {}),
+      ...(replyContext.references?.length ? { references: replyContext.references } : {}),
+      ...(replyContext.replyToMessageId ? { replyToMessageId: replyContext.replyToMessageId } : {}),
+      ...(replyContext.replyAll ? { replyAll: true } : {}),
+      ...(readReceiptEl?.checked ? { dispositionNotificationTo: ident.email } : {}),
+      hideUserAgent: Boolean(preferences.hideUserAgent),
+      hideTimezone: Boolean(preferences.hideTimezone),
+      textBody,
+      ...(htmlBody !== undefined ? { htmlBody } : {}),
+      ...(stagedParts.length > 0
+        ? {
+            parts: stagedParts.map((p) => ({
+              stagedPartId: p.stagedPartId,
+              filename: p.filename,
+              contentType: p.contentType,
+              disposition: p.disposition,
+            })),
+          }
+        : {}),
+    };
+
+    const encodedBytes = new TextEncoder().encode(JSON.stringify(payload)).length;
+    if (encodedBytes > MAX_DRAFT_SNAPSHOT_BYTES) {
+      throw new Error('Draft exceeds 192 KiB message budget. Attach large content as a file instead.');
+    }
+    return payload;
+  }
+
+  async function saveDraft({ silent = false } = {}) {
+    try {
+      const prefs = callbacks.getPreferences?.() ?? {};
+      const input = buildDraftInput(prefs);
+      if (!silent && autosaveStatusEl) autosaveStatusEl.textContent = 'Saving draft…';
+      const res = await callBackend('mail_draft', input);
+      activeDraftId = res.draftId;
+      activeDraftVersion = res.draftVersion;
+      dirty = false;
+      if (autosaveStatusEl) autosaveStatusEl.textContent = `Draft saved (v${res.draftVersion})`;
+      return res;
+    } catch (err) {
+      if (!silent && autosaveStatusEl) autosaveStatusEl.textContent = err?.message || 'Draft save failed';
+      throw err;
+    }
+  }
+
+  async function sendMail() {
+    try {
+      if (toField.getValues().length === 0) {
+        if (autosaveStatusEl) autosaveStatusEl.textContent = 'Add at least one recipient in To.';
+        return;
+      }
+      if (autosaveStatusEl) autosaveStatusEl.textContent = 'Preparing & sending…';
+      const draft = await saveDraft({ silent: true });
+      const res = await callBackend('mail_send', draft.sendSnapshot);
+      close();
+      callbacks.onSent?.(res);
+    } catch (err) {
+      if (autosaveStatusEl) autosaveStatusEl.textContent = err?.message || 'Send failed';
+    }
+  }
+
+  function open(state, { mode = 'new', message = null, restoreDraft = null } = {}) {
+    populateIdentities(state);
+    isOpen = true;
+    dirty = false;
+    activeDraftId = restoreDraft?.draftId || null;
+    activeDraftVersion = restoreDraft?.draftVersion || 0;
+    stagedParts = restoreDraft?.stagedParts ? [...restoreDraft.stagedParts] : [];
+    isHtmlMode = Boolean(restoreDraft?.isHtmlMode);
+    replyContext = { inReplyTo: null, references: [], replyToMessageId: null, replyAll: false };
+
+    if (restoreDraft) {
+      if (titleEl) titleEl.textContent = 'Restored Draft';
+      toField.setValues(restoreDraft.to ?? []);
+      ccField.setValues(restoreDraft.cc ?? []);
+      bccField.setValues(restoreDraft.bcc ?? []);
+      if (subjectInputEl) subjectInputEl.value = restoreDraft.subject || '';
+      if (plainTextareaEl) plainTextareaEl.value = restoreDraft.textBody || '';
+      if (htmlEditorEl) htmlEditorEl.innerHTML = restoreDraft.htmlBody || '';
+    } else if (message && mode !== 'new') {
+      const ident = getSelectedIdentity();
+      const senderAddr = normalizeSenderEmail(message.from);
+      if (mode === 'reply' || mode === 'reply_all') {
+        if (titleEl) titleEl.textContent = mode === 'reply_all' ? 'Reply All' : 'Reply';
+        toField.setValues(senderAddr ? [senderAddr] : []);
+        if (mode === 'reply_all') {
+          const selfEmail = normalizeSenderEmail(ident?.email);
+          const ccList = [...(message.to ?? []), ...(message.cc ?? [])]
+            .map((a) => normalizeSenderEmail(a))
+            .filter((a) => a && a !== selfEmail && a !== senderAddr);
+          ccField.setValues(ccList);
+        } else {
+          ccField.setValues([]);
+        }
+        bccField.setValues([]);
+        const subj = message.subject || '';
+        if (subjectInputEl) subjectInputEl.value = /^re:/i.test(subj) ? subj : `Re: ${subj}`;
+        replyContext = {
+          inReplyTo: message.messageId || null,
+          references: [...(message.references ?? []), ...(message.messageId ? [message.messageId] : [])],
+          replyToMessageId: message.id,
+          replyAll: mode === 'reply_all',
+        };
+      } else if (mode === 'forward') {
+        if (titleEl) titleEl.textContent = 'Forward';
+        toField.setValues([]);
+        ccField.setValues([]);
+        bccField.setValues([]);
+        const subj = message.subject || '';
+        if (subjectInputEl) subjectInputEl.value = /^fwd?:/i.test(subj) ? subj : `Fwd: ${subj}`;
+      } else if (mode === 'edit_as_new') {
+        if (titleEl) titleEl.textContent = 'Edit as New';
+        toField.setValues((message.to ?? []).map(normalizeSenderEmail));
+        ccField.setValues((message.cc ?? []).map(normalizeSenderEmail));
+        bccField.setValues([]);
+        if (subjectInputEl) subjectInputEl.value = message.subject || '';
+      }
+
+      const body = mode === 'edit_as_new'
+        ? (message.textBody || '')
+        : composeBodyWithSignatureAndQuote({
+            replyMode: mode === 'forward' ? 'forward' : 'reply',
+            originalMessage: message,
+            signatureText: ident?.signatureText || '',
+            signaturePosition: ident?.signaturePosition || 'below_quote',
+          });
+      if (plainTextareaEl) plainTextareaEl.value = body;
+      if (htmlEditorEl) htmlEditorEl.textContent = body;
+    } else {
+      const ident = getSelectedIdentity();
+      if (titleEl) titleEl.textContent = 'New Message';
+      toField.setValues([]);
+      ccField.setValues([]);
+      bccField.setValues([]);
+      if (subjectInputEl) subjectInputEl.value = '';
+      const body = composeBodyWithSignatureAndQuote({
+        replyMode: 'new',
+        signatureText: ident?.signatureText || '',
+      });
+      if (plainTextareaEl) plainTextareaEl.value = body;
+      if (htmlEditorEl) htmlEditorEl.textContent = body;
+    }
+
+    if (readReceiptEl) readReceiptEl.checked = false;
+    if (scheduleInputEl) scheduleInputEl.value = '';
+    if (autosaveStatusEl) autosaveStatusEl.textContent = '';
+    syncEditorMode();
+    renderAttachments();
+    modalEl?.classList.remove('hidden');
+    toInputEl?.focus();
+  }
+
+  function close() {
+    clearTimeout(autosaveTimer);
+    isOpen = false;
+    dirty = false;
+    modalEl?.classList.add('hidden');
+  }
+
+  saveDraftBtnEl?.addEventListener('click', () => {
+    void saveDraft({ silent: false }).then(() => {
+      callbacks.onDraftSaved?.();
+    });
+  });
+  sendBtnEl?.addEventListener('click', () => void sendMail());
+  discardBtnEl?.addEventListener('click', () => {
+    close();
+    callbacks.onDraftDiscarded?.();
+  });
+  closeBtnEl?.addEventListener('click', () => {
+    if (dirty && toField.getValues().length > 0) {
+      void saveDraft({ silent: true }).finally(close);
+    } else {
+      close();
+    }
+  });
+
+  // Handoff snapshot for `chariox.view.beforeUpdate`
+  async function flushBeforeUpdate() {
+    if (!isOpen) return null;
+    if (dirty && toField.getValues().length > 0) {
+      try {
+        await saveDraft({ silent: true });
+      } catch {
+        // Still hand off raw editor contents to host so zero typing is lost.
+      }
+    }
+    return {
+      entityId: activeDraftId || 'compose-unsaved',
+      baseRevision: String(activeDraftVersion || 0),
+      draft: JSON.stringify({
+        draftId: activeDraftId,
+        draftVersion: activeDraftVersion,
+        to: toField.getValues(),
+        cc: ccField.getValues(),
+        bcc: bccField.getValues(),
+        subject: subjectInputEl?.value || '',
+        isHtmlMode,
+        textBody: plainTextareaEl?.value || '',
+        htmlBody: htmlEditorEl?.innerHTML || '',
+        stagedParts,
+      }),
+    };
+  }
+
+  // ---- Outbox Recovery Drawer ----
+  function renderOutboxDrawer(outboxRows = []) {
+    if (!outboxListEl) return;
+    if (outboxRows.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'list-empty';
+      empty.textContent = 'Outbox is empty — all messages delivered.';
+      outboxListEl.replaceChildren(empty);
+      return;
+    }
+
+    outboxListEl.replaceChildren(
+      ...outboxRows.map((row) => {
+        const card = document.createElement('div');
+        card.className = 'outbox-item';
+        card.dataset.outboxId = row.id;
+
+        const head = document.createElement('div');
+        head.className = 'outbox-item-head';
+        const subj = document.createElement('strong');
+        subj.textContent = row.subject || '(no subject)';
+        const badge = document.createElement('span');
+        badge.className = `outbox-status-badge ${row.status}`;
+        badge.textContent = String(row.status || '').replace(/_/g, ' ');
+        head.append(subj, badge);
+
+        const meta = document.createElement('div');
+        meta.style.fontSize = 'var(--text-xs)';
+        meta.style.color = 'var(--muted)';
+        meta.textContent = `To: ${(row.to ?? []).join(', ') || '(none)'} · Account: ${row.accountId}`;
+
+        card.append(head, meta);
+
+        // Status explanation
+        const note = document.createElement('div');
+        note.style.fontSize = 'var(--text-xs)';
+        if (row.status === 'paused_rebind') {
+          note.textContent = 'Paused because account credentials were updated. Confirm sending with the new account or discard.';
+        } else if (row.status === 'partial_failure') {
+          note.textContent = 'Some recipients were accepted while others failed. Retry failed recipients or discard.';
+        } else if (row.status === 'uncertain') {
+          note.textContent = 'Delivery was interrupted after handoff. Check your Sent folder before choosing Mark as sent or Send again.';
+        } else if (row.status === 'queued') {
+          note.textContent = 'Queued for delivery (will auto-send when online).';
+        } else if (row.status === 'failed') {
+          note.textContent = `Delivery failed${row.lastErrorCode ? ` (${row.lastErrorCode})` : ''}.`;
+        }
+        if (note.textContent) card.append(note);
+
+        // Per-recipient breakdown (partial_failure / uncertain / failed)
+        const accepted = row.acceptedRecipients ?? [];
+        const rejected = row.rejectedRecipients ?? [];
+        if (accepted.length > 0 || rejected.length > 0) {
+          const rcptWrap = document.createElement('div');
+          rcptWrap.className = 'recipient-status-list';
+          for (const addr of accepted) {
+            const p = document.createElement('span');
+            p.className = 'rcpt-pill accepted';
+            p.textContent = `✓ ${addr}`;
+            rcptWrap.append(p);
+          }
+          for (const rej of rejected) {
+            const addr = typeof rej === 'string' ? rej : rej.address;
+            const kind = typeof rej === 'object' && rej.status === 'rejected_permanent'
+              ? 'rejected_permanent'
+              : 'rejected_retryable';
+            const code = typeof rej === 'object' && rej.smtpCode ? ` (${rej.smtpCode})` : '';
+            const p = document.createElement('span');
+            p.className = `rcpt-pill ${kind}`;
+            p.textContent = `✕ ${addr}${code}`;
+            rcptWrap.append(p);
+          }
+          card.append(rcptWrap);
+        }
+
+        // Action buttons
+        const actions = getOutboxActionsForRow(row);
+        if (actions.length > 0) {
+          const btnRow = document.createElement('div');
+          btnRow.className = 'reader-toolbar-group';
+          for (const act of actions) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className =
+              act.variant === 'primary'
+                ? 'btn-primary'
+                : act.variant === 'danger'
+                  ? 'btn-danger-ghost'
+                  : 'btn-secondary';
+            btn.textContent = act.label;
+            btn.addEventListener('click', async () => {
+              const input = buildOutboxReconcileInput(row.id, act.id, row.status);
+              if (!input) return;
+              await callBackend('mail_outbox_reconcile', input);
+              callbacks.onOutboxUpdated?.();
+            });
+            btnRow.append(btn);
+          }
+          card.append(btnRow);
+        }
+
+        return card;
+      }),
+    );
+  }
+
+  outboxFlushBtnEl?.addEventListener('click', async () => {
+    await callBackend('mail_outbox_reconcile', {});
+    callbacks.onOutboxUpdated?.();
+  });
+  outboxCloseBtnEl?.addEventListener('click', () => outboxModalEl?.classList.add('hidden'));
+
+  return {
+    open,
+    close,
+    isOpen: () => isOpen,
+    flushBeforeUpdate,
+    openOutbox(outboxRows) {
+      renderOutboxDrawer(outboxRows);
+      outboxModalEl?.classList.remove('hidden');
+    },
+    renderOutboxDrawer,
+  };
+}

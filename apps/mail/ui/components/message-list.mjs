@@ -1,0 +1,376 @@
+/**
+ * Message List Component
+ * Covers: SRC-01, SRC-02, SRC-03, LST-01..LST-08, LST-12.
+ * Structured search (local FTS5 + "Search server" toggle + filters), density toggle,
+ * sort keys, thread grouping, account color chips, multi-select bulk toolbar.
+ */
+import {
+  colorForString,
+  formatTimestamp,
+  getMonogram,
+  parseSearchQuery,
+} from './utils.mjs';
+
+export function groupMessagesByThread(messages = [], threaded = true) {
+  if (!threaded) {
+    return messages.map((m) => ({
+      ...m,
+      threadCount: 1,
+      threadMessageIds: [m.id],
+    }));
+  }
+  const byThread = new Map();
+  for (const m of messages) {
+    const key = m.threadId || m.id;
+    const existing = byThread.get(key);
+    if (!existing) {
+      byThread.set(key, {
+        ...m,
+        threadCount: 1,
+        threadMessageIds: [m.id],
+      });
+    } else {
+      existing.threadCount += 1;
+      existing.threadMessageIds.push(m.id);
+      if (m.unread) existing.unread = true;
+      if (m.starred) existing.starred = true;
+      if (m.hasAttachments) existing.hasAttachments = true;
+      if ((m.dateMs || 0) > (existing.dateMs || 0)) {
+        existing.dateMs = m.dateMs;
+        existing.snippet = m.snippet || existing.snippet;
+        existing.from = m.from || existing.from;
+      }
+    }
+  }
+  return [...byThread.values()];
+}
+
+export function sortMessageItems(items = [], sortBy = 'date', sortDir = 'desc') {
+  const dir = sortDir === 'asc' ? 1 : -1;
+  return [...items].sort((a, b) => {
+    let cmp = 0;
+    switch (sortBy) {
+      case 'arrival':
+        cmp = (a.arrivalMs || a.dateMs || 0) - (b.arrivalMs || b.dateMs || 0);
+        break;
+      case 'subject':
+        cmp = String(a.subject || '').localeCompare(String(b.subject || ''));
+        break;
+      case 'sender':
+        cmp = String(a.from?.name || a.from?.address || '').localeCompare(
+          String(b.from?.name || b.from?.address || ''),
+        );
+        break;
+      case 'starred':
+        cmp = Number(Boolean(a.starred)) - Number(Boolean(b.starred));
+        break;
+      case 'unread':
+        cmp = Number(Boolean(a.unread)) - Number(Boolean(b.unread));
+        break;
+      case 'attachment':
+        cmp = Number(Boolean(a.hasAttachments)) - Number(Boolean(b.hasAttachments));
+        break;
+      case 'date':
+      default:
+        cmp = (a.dateMs || 0) - (b.dateMs || 0);
+        break;
+    }
+    if (cmp === 0) cmp = (a.dateMs || 0) - (b.dateMs || 0);
+    return cmp * dir;
+  });
+}
+
+export function createMessageListView({
+  searchInputEl,
+  searchServerToggleEl,
+  searchAdvToggleEl,
+  searchAdvPanelEl,
+  filterFromEl,
+  filterToEl,
+  filterAfterEl,
+  filterBeforeEl,
+  quickFilterBarEl,
+  sortSelectEl,
+  sortDirBtnEl,
+  densitySelectEl,
+  threadedToggleBtnEl,
+  folderMenuBtnEl,
+  folderMenuEl,
+  bulkToolbarEl,
+  bulkCountEl,
+  bulkSelectAllEl,
+  listEl,
+  statusEl,
+  callbacks,
+}) {
+  let searchDebounce = null;
+
+  function emitSearchUpdate() {
+    const parsed = parseSearchQuery(searchInputEl?.value || '');
+    const fromVal = filterFromEl?.value.trim() || parsed.from;
+    const toVal = filterToEl?.value.trim() || parsed.to;
+    const afterMs = filterAfterEl?.value ? Date.parse(filterAfterEl.value) : parsed.sinceMs;
+    const beforeMs = filterBeforeEl?.value ? Date.parse(filterBeforeEl.value) : parsed.beforeMs;
+
+    callbacks.onSearchChange({
+      rawQuery: searchInputEl?.value || '',
+      query: parsed.query,
+      from: fromVal || '',
+      to: toVal || '',
+      folder: parsed.folder || '',
+      accountId: parsed.accountId || '',
+      unreadOnly: parsed.unreadOnly,
+      starredOnly: parsed.starredOnly,
+      hasAttachment: parsed.hasAttachment,
+      sinceMs: Number.isFinite(afterMs) ? afterMs : null,
+      beforeMs: Number.isFinite(beforeMs) ? beforeMs : null,
+      includeServer: Boolean(searchServerToggleEl?.checked),
+    });
+  }
+
+  searchInputEl?.addEventListener('input', () => {
+    clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(emitSearchUpdate, 180);
+  });
+  searchInputEl?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      clearTimeout(searchDebounce);
+      emitSearchUpdate();
+    }
+  });
+  searchServerToggleEl?.addEventListener('change', emitSearchUpdate);
+  [filterFromEl, filterToEl, filterAfterEl, filterBeforeEl].forEach((input) => {
+    input?.addEventListener('change', emitSearchUpdate);
+  });
+
+  searchAdvToggleEl?.addEventListener('click', () => {
+    const hidden = searchAdvPanelEl?.classList.toggle('hidden');
+    searchAdvToggleEl.setAttribute('aria-expanded', String(!hidden));
+  });
+
+  quickFilterBarEl?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-filter]');
+    if (!btn) return;
+    callbacks.onQuickFilter(btn.dataset.filter);
+  });
+
+  sortSelectEl?.addEventListener('change', () => {
+    callbacks.onSortChange(sortSelectEl.value, undefined);
+  });
+  sortDirBtnEl?.addEventListener('click', () => {
+    const next = sortDirBtnEl.dataset.dir === 'desc' ? 'asc' : 'desc';
+    callbacks.onSortChange(undefined, next);
+  });
+
+  densitySelectEl?.addEventListener('change', () => {
+    callbacks.onDensityChange(densitySelectEl.value);
+  });
+
+  threadedToggleBtnEl?.addEventListener('click', () => {
+    callbacks.onToggleThreaded();
+  });
+
+  folderMenuBtnEl?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    folderMenuEl?.classList.toggle('hidden');
+  });
+  folderMenuEl?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-folder-action]');
+    if (!btn) return;
+    folderMenuEl.classList.add('hidden');
+    callbacks.onFolderMaintenance(btn.dataset.folderAction);
+  });
+
+  bulkSelectAllEl?.addEventListener('change', () => {
+    callbacks.onSelectAllToggle(Boolean(bulkSelectAllEl.checked));
+  });
+
+  bulkToolbarEl?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-bulk-action]');
+    if (!btn) return;
+    callbacks.onBulkAction(btn.dataset.bulkAction);
+  });
+
+  function render(state) {
+    const accountsById = new Map((state.accounts ?? []).map((a) => [a.id, a]));
+    const grouped = groupMessagesByThread(state.messages ?? [], state.uiPrefs.threadedView !== false);
+    const items = sortMessageItems(grouped, state.sortBy, state.sortDir);
+
+    // Sync controls state
+    if (sortSelectEl) sortSelectEl.value = state.sortBy;
+    if (sortDirBtnEl) {
+      sortDirBtnEl.dataset.dir = state.sortDir;
+      sortDirBtnEl.textContent = state.sortDir === 'desc' ? '↓' : '↑';
+      sortDirBtnEl.title = state.sortDir === 'desc' ? 'Descending (newest first)' : 'Ascending';
+    }
+    if (densitySelectEl) densitySelectEl.value = state.preferences.messageListDensity || 'comfortable';
+    if (threadedToggleBtnEl) {
+      const threaded = state.uiPrefs.threadedView !== false;
+      threadedToggleBtnEl.setAttribute('aria-pressed', String(threaded));
+      threadedToggleBtnEl.classList.toggle('active', threaded);
+    }
+
+    // Quick filter pills
+    if (quickFilterBarEl) {
+      for (const btn of quickFilterBarEl.querySelectorAll('button[data-filter]')) {
+        btn.classList.toggle('active', btn.dataset.filter === state.quickFilter);
+      }
+    }
+
+    // Bulk toolbar
+    const selectedCount = state.selectedIds.size;
+    if (bulkToolbarEl) {
+      bulkToolbarEl.classList.toggle('hidden', selectedCount === 0);
+      if (bulkCountEl) bulkCountEl.textContent = `${selectedCount} selected`;
+      if (bulkSelectAllEl) {
+        bulkSelectAllEl.checked = items.length > 0 && selectedCount >= items.length;
+      }
+    }
+
+    if (statusEl) {
+      const folderName = state.selectedFolder || 'All Mail';
+      statusEl.textContent = `${folderName} · ${items.length} ${state.uiPrefs.threadedView !== false ? 'conversations' : 'messages'}${state.searchFilters.includeServer ? ' (incl. server)' : ''}`;
+    }
+
+    if (!listEl) return;
+    if (items.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'list-empty';
+      empty.textContent = state.searchFilters.rawQuery
+        ? 'No messages match your search.'
+        : 'No messages in this folder.';
+      listEl.replaceChildren(empty);
+      return;
+    }
+
+    const dateMode = state.uiPrefs.dateFormat || 'contextual';
+    const showAccountChip = state.unifiedInbox || (state.accounts?.length ?? 0) > 1;
+    const isSentFolder = String(state.selectedFolder || '').toLowerCase() === 'sent';
+
+    listEl.replaceChildren(
+      ...items.map((m) => {
+        const li = document.createElement('li');
+        const isCurrent = state.selectedMessage?.id === m.id || state.selectedThreadId === m.threadId;
+        const isChecked = state.selectedIds.has(m.id);
+        li.className = `msg-row${m.unread ? ' unread' : ''}${isCurrent ? ' selected' : ''}${isChecked ? ' checked' : ''}`;
+        li.dataset.messageId = m.id;
+        li.dataset.threadId = m.threadId || '';
+        li.setAttribute('role', 'option');
+        li.setAttribute('aria-selected', String(isCurrent));
+
+        // Col 1: Checkbox + unread dot
+        const selectCol = document.createElement('div');
+        selectCol.className = 'msg-select-col';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = isChecked;
+        cb.setAttribute('aria-label', `Select ${m.subject || 'message'}`);
+        cb.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          callbacks.onToggleSelect(m.id, cb.checked);
+        });
+        const dot = document.createElement('span');
+        dot.className = `unread-dot${m.unread ? '' : ' read'}`;
+        dot.title = m.unread ? 'Unread' : 'Read';
+        selectCol.append(cb, dot);
+
+        // Col 2: Sender avatar monogram
+        const correspondent = isSentFolder && m.to?.[0]
+          ? `To: ${m.to[0].name || m.to[0].address}`
+          : m.from?.name || m.from?.address || '(unknown)';
+        const avatar = document.createElement('span');
+        avatar.className = 'account-avatar';
+        avatar.style.background = colorForString(m.from?.address || correspondent);
+        avatar.textContent = getMonogram(correspondent);
+
+        // Col 3: Content
+        const main = document.createElement('div');
+        main.className = 'msg-main';
+
+        const top = document.createElement('div');
+        top.className = 'msg-top-line';
+
+        if (showAccountChip) {
+          const acc = accountsById.get(m.accountId);
+          const chip = document.createElement('span');
+          chip.className = 'account-chip';
+          chip.style.background = acc?.color || colorForString(m.accountId);
+          chip.title = acc ? `${acc.displayName} <${acc.email}>` : m.accountId;
+          top.append(chip);
+        }
+
+        const sender = document.createElement('span');
+        sender.className = 'msg-sender';
+        sender.textContent = correspondent;
+        top.append(sender);
+
+        if (m.threadCount > 1) {
+          const cnt = document.createElement('span');
+          cnt.className = 'msg-thread-count';
+          cnt.textContent = String(m.threadCount);
+          cnt.title = `${m.threadCount} messages in thread`;
+          top.append(cnt);
+        }
+
+        const date = document.createElement('span');
+        date.className = 'msg-date';
+        date.textContent = formatTimestamp(m.dateMs, dateMode);
+        top.append(date);
+
+        const subjLine = document.createElement('div');
+        subjLine.className = 'msg-subject-line';
+
+        const subj = document.createElement('span');
+        subj.className = 'msg-subject';
+        subj.textContent = m.subject || '(no subject)';
+
+        const indicators = document.createElement('span');
+        indicators.className = 'msg-indicators';
+        if (m.hasAttachments) {
+          const att = document.createElement('span');
+          att.title = 'Has attachment';
+          att.textContent = '📎';
+          att.style.fontSize = '11px';
+          indicators.append(att);
+        }
+        const star = document.createElement('button');
+        star.type = 'button';
+        star.className = `star-btn${m.starred ? ' starred' : ''}`;
+        star.textContent = m.starred ? '★' : '☆';
+        star.title = m.starred ? 'Unstar' : 'Star';
+        star.setAttribute('aria-label', m.starred ? 'Remove star' : 'Star message');
+        star.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          callbacks.onToggleStar(m.id, !m.starred);
+        });
+        indicators.append(star);
+
+        subjLine.append(subj, indicators);
+
+        const snippet = document.createElement('div');
+        snippet.className = 'msg-snippet';
+        snippet.textContent = m.snippet || '';
+
+        main.append(top, subjLine, snippet);
+
+        if (Array.isArray(m.labels) && m.labels.length > 0) {
+          const labelsRow = document.createElement('div');
+          labelsRow.className = 'msg-labels';
+          for (const lbl of m.labels.slice(0, 4)) {
+            const tag = document.createElement('span');
+            tag.className = 'label-tag';
+            tag.textContent = lbl;
+            labelsRow.append(tag);
+          }
+          main.append(labelsRow);
+        }
+
+        li.append(selectCol, avatar, main);
+        li.addEventListener('click', () => callbacks.onOpenMessage(m));
+        return li;
+      }),
+    );
+  }
+
+  return { render };
+}

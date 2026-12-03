@@ -1,0 +1,573 @@
+/**
+ * Chariox Mail UI — Pure Utilities & Contracts
+ * Zero DOM coupling so every security, chunking, shortcut, search, and Outbox helper
+ * is directly unit-testable in Node.
+ */
+
+export const SUPPORTED_MAIL_PORTS = Object.freeze([143, 465, 587, 993, 2525]);
+export const MAX_ATTACHMENT_CHUNK_BYTES = 256 * 1024;
+export const MAX_DRAFT_SNAPSHOT_BYTES = 192 * 1024;
+
+export const ACTOR_COLORS = Object.freeze([
+  { id: 'blue', label: 'Blue', hex: '#3b6fb6', token: 'var(--actor-blue)' },
+  { id: 'green', label: 'Green', hex: '#34775e', token: 'var(--actor-green)' },
+  { id: 'rose', label: 'Rose', hex: '#b44370', token: 'var(--actor-rose)' },
+  { id: 'cyan', label: 'Cyan', hex: '#2b7f8c', token: 'var(--actor-cyan)' },
+  { id: 'amber', label: 'Amber', hex: '#a8741a', token: 'var(--actor-amber)' },
+  { id: 'orange', label: 'Orange', hex: '#b8591f', token: 'var(--actor-orange)' },
+  { id: 'violet', label: 'Violet', hex: '#6f55b0', token: 'var(--actor-violet)' },
+  { id: 'slate', label: 'Slate', hex: '#5b6573', token: 'var(--actor-slate)' },
+]);
+
+export const ACCOUNT_AVATAR_ICONS = Object.freeze([
+  { id: 'mail', glyph: '✉', label: 'Envelope' },
+  { id: 'briefcase', glyph: '⌘', label: 'Work' },
+  { id: 'star', glyph: '★', label: 'Personal' },
+  { id: 'shield', glyph: '◈', label: 'Secure' },
+  { id: 'globe', glyph: '◎', label: 'Public' },
+  { id: 'bolt', glyph: '⚡', label: 'Alerts' },
+]);
+
+export function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+export function formatAddress(addr) {
+  if (!addr) return '';
+  if (typeof addr === 'string') return addr;
+  const name = String(addr.name || '').trim();
+  const email = String(addr.address || '').trim();
+  if (name && email && name !== email) return `${name} <${email}>`;
+  return email || name || '(unknown)';
+}
+
+export function normalizeSenderEmail(from) {
+  if (!from) return '';
+  const raw = typeof from === 'string' ? from : from.address || '';
+  const match = raw.match(/<([^>]+)>/);
+  return (match ? match[1] : raw).trim().toLowerCase();
+}
+
+export function getMonogram(label) {
+  const clean = String(label || '?').replace(/<[^>]*>/g, '').trim();
+  if (!clean) return '?';
+  const parts = clean.split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return clean.slice(0, 2).toUpperCase();
+}
+
+export function colorForString(seed) {
+  const s = String(seed || '');
+  let hash = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    hash = ((hash << 5) - hash + s.charCodeAt(i)) | 0;
+  }
+  return ACTOR_COLORS[Math.abs(hash) % ACTOR_COLORS.length].hex;
+}
+
+export function formatTimestamp(ms, mode = 'contextual', nowMs = Date.now()) {
+  if (!ms) return '';
+  const d = new Date(Number(ms));
+  if (Number.isNaN(d.getTime())) return '';
+  if (mode === 'iso') {
+    return d.toISOString().replace('T', ' ').slice(0, 16) + 'Z';
+  }
+  if (mode === 'full') {
+    return d.toLocaleString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+  const now = new Date(nowMs);
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  }
+  if (d.getFullYear() === now.getFullYear()) {
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+  return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+export function validateMailPort(port, role = 'mail') {
+  const num = Number(port);
+  if (!Number.isInteger(num) || !SUPPORTED_MAIL_PORTS.includes(num)) {
+    return {
+      ok: false,
+      code: 'UNSUPPORTED_PORT',
+      message: `Unsupported ${role} port ${port}. Allowed ports: ${SUPPORTED_MAIL_PORTS.join(', ')}.`,
+    };
+  }
+  return { ok: true, port: num };
+}
+
+/**
+ * Parses structured search tokens (`from:`, `to:`, `subject:`, `has:attachment`,
+ * `is:unread`, `is:starred`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`, `in:`, `account:`)
+ * alongside free-text FTS5 terms.
+ */
+export function parseSearchQuery(rawQuery = '') {
+  const result = {
+    query: '',
+    from: '',
+    to: '',
+    folder: '',
+    accountId: '',
+    unreadOnly: false,
+    starredOnly: false,
+    hasAttachment: false,
+    sinceMs: null,
+    beforeMs: null,
+  };
+  const freeTerms = [];
+  const tokens = String(rawQuery || '').match(/(?:[^\s"]+|"[^"]*")+/g) ?? [];
+  for (const raw of tokens) {
+    const idx = raw.indexOf(':');
+    if (idx <= 0) {
+      freeTerms.push(raw);
+      continue;
+    }
+    const key = raw.slice(0, idx).toLowerCase();
+    const val = raw.slice(idx + 1).replace(/^"|"$/g, '');
+    if (!val) continue;
+    if (key === 'from') result.from = val;
+    else if (key === 'to') result.to = val;
+    else if (key === 'in' || key === 'folder') result.folder = val;
+    else if (key === 'account') result.accountId = val;
+    else if (key === 'is' && val.toLowerCase() === 'unread') result.unreadOnly = true;
+    else if (key === 'is' && val.toLowerCase() === 'starred') result.starredOnly = true;
+    else if (key === 'has' && val.toLowerCase().startsWith('attach')) result.hasAttachment = true;
+    else if (key === 'after' || key === 'since') {
+      const ts = Date.parse(val);
+      if (!Number.isNaN(ts)) result.sinceMs = ts;
+    } else if (key === 'before') {
+      const ts = Date.parse(val);
+      if (!Number.isNaN(ts)) result.beforeMs = ts;
+    } else {
+      freeTerms.push(raw);
+    }
+  }
+  result.query = freeTerms.join(' ').trim();
+  return result;
+}
+
+/**
+ * Builds strict CSP + sanitized `<iframe sandbox="" referrerpolicy="no-referrer" srcdoc="...">`
+ * document for HTML emails.
+ */
+export function buildSafeHtmlCsp({ allowRemoteImages = false } = {}) {
+  const imgSrc = allowRemoteImages ? 'data: cid: https: http:' : 'data: cid:';
+  return `default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrc}; font-src data:;`;
+}
+
+export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false } = {}) {
+  let html = String(rawHtml || '')
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
+    .replace(/<object\b[\s\S]*?<\/object>/gi, '')
+    .replace(/<embed\b[^>]*>/gi, '')
+    .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/href\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'href="#"');
+
+  let blockedCount = 0;
+  if (allowRemoteImages) {
+    html = html.replace(
+      /(<img\b[^>]*?\s)data-blocked-src\s*=\s*(["'])(https?:\/\/[^"']+)\2/gi,
+      (_m, prefix, quote, url) => `${prefix}src=${quote}${url}${quote}`,
+    );
+  } else {
+    html = html.replace(
+      /(<img\b[^>]*?\s)src\s*=\s*(["'])(https?:\/\/[^"']+)\2/gi,
+      (_m, prefix, quote, url) => {
+        blockedCount += 1;
+        return `${prefix}data-blocked-src=${quote}${url}${quote}`;
+      },
+    );
+    const preBlocked = (html.match(/\sdata-blocked-src\s*=/gi) ?? []).length;
+    if (preBlocked > blockedCount) blockedCount = preBlocked;
+  }
+  return { html, blockedCount };
+}
+
+export function buildReaderIframeSpec(rawHtml, {
+  allowRemoteImages = false,
+  readerTheme = 'light',
+  fixedWidth = false,
+  zoomPercent = 100,
+} = {}) {
+  const csp = buildSafeHtmlCsp({ allowRemoteImages });
+  const { html, blockedCount } = sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages });
+  const isDark = readerTheme === 'dark';
+  const bg = isDark ? '#121212' : '#ffffff';
+  const fg = isDark ? '#f2f2f2' : '#111111';
+  const link = isDark ? '#9dccff' : '#1f5fa8';
+  const border = isDark ? '#292929' : '#dedede';
+  const fontFamily = fixedWidth
+    ? '"SF Mono", ui-monospace, monospace'
+    : '-apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif';
+  const fontSizePx = Math.round((14 * Math.min(200, Math.max(50, Number(zoomPercent) || 100))) / 100);
+
+  const srcdoc = [
+    '<!doctype html>',
+    '<html><head><meta charset="utf-8">',
+    `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">`,
+    '<meta name="referrer" content="no-referrer">',
+    '<style>',
+    `html,body{margin:0;padding:0;background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
+    `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
+    `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,
+    `pre,code{font-family:ui-monospace,monospace;white-space:pre-wrap;}`,
+    '</style></head>',
+    `<body>${html}</body></html>`,
+  ].join('');
+
+  return {
+    sandbox: '',
+    referrerPolicy: 'no-referrer',
+    csp,
+    srcdoc,
+    blockedCount,
+  };
+}
+
+/**
+ * Pure state machine for per-message "Load once" and per-sender "Always allow" remote images.
+ */
+export function createRemoteImagePolicy(initialAllowedSenders = []) {
+  const allowedSenders = new Set(initialAllowedSenders.map((s) => normalizeSenderEmail(s)).filter(Boolean));
+  const loadOnceMessageIds = new Set();
+
+  return {
+    isAllowed(messageId, senderAddress, globalBlockRemoteImages = true) {
+      if (!globalBlockRemoteImages) return true;
+      if (messageId && loadOnceMessageIds.has(messageId)) return true;
+      const email = normalizeSenderEmail(senderAddress);
+      return Boolean(email && allowedSenders.has(email));
+    },
+    loadOnce(messageId) {
+      if (messageId) loadOnceMessageIds.add(messageId);
+    },
+    allowSender(senderAddress) {
+      const email = normalizeSenderEmail(senderAddress);
+      if (email) allowedSenders.add(email);
+      return email;
+    },
+    revokeSender(senderAddress) {
+      const email = normalizeSenderEmail(senderAddress);
+      if (email) allowedSenders.delete(email);
+      return email;
+    },
+    listAllowedSenders() {
+      return [...allowedSenders].sort();
+    },
+    clearTransient() {
+      loadOnceMessageIds.clear();
+    },
+  };
+}
+
+/**
+ * Chunks a Uint8Array attachment into `<= 256 KiB` raw chunks for `mail_attachment_stage`.
+ */
+export function encodeUint8ToBase64(bytes) {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  }
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(binary);
+}
+
+export function chunkBytesForStaging(bytes, {
+  filename,
+  contentType = 'application/octet-stream',
+  disposition = 'attachment',
+  contentId = undefined,
+  chunkSize = MAX_ATTACHMENT_CHUNK_BYTES,
+} = {}) {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes ?? []);
+  const maxChunk = Math.min(Math.max(1, Number(chunkSize) || MAX_ATTACHMENT_CHUNK_BYTES), MAX_ATTACHMENT_CHUNK_BYTES);
+  const chunks = [];
+  if (data.length === 0) {
+    chunks.push({
+      filename,
+      contentType,
+      disposition,
+      ...(contentId ? { contentId } : {}),
+      offset: 0,
+      dataBase64: '',
+      final: true,
+    });
+    return chunks;
+  }
+  for (let offset = 0; offset < data.length; offset += maxChunk) {
+    const end = Math.min(offset + maxChunk, data.length);
+    const slice = data.subarray(offset, end);
+    chunks.push({
+      filename,
+      contentType,
+      disposition,
+      ...(contentId ? { contentId } : {}),
+      offset,
+      dataBase64: encodeUint8ToBase64(slice),
+      final: end >= data.length,
+    });
+  }
+  return chunks;
+}
+
+export async function stageAttachmentChunks(callBackend, bytes, meta) {
+  const chunks = chunkBytesForStaging(bytes, meta);
+  let uploadId;
+  let lastRes = null;
+  for (const chunk of chunks) {
+    const payload = uploadId ? { uploadId, ...chunk } : chunk;
+    lastRes = await callBackend('mail_attachment_stage', payload);
+    if (lastRes?.uploadId) uploadId = lastRes.uploadId;
+  }
+  return lastRes;
+}
+
+/**
+ * Outbox status classification, counts, and recovery action mapping.
+ */
+export const OUTBOX_ACTION_MAP = Object.freeze({
+  paused_rebind: Object.freeze([
+    { id: 'send_new_account', label: 'Send with new account', resolution: 'send_again', variant: 'primary' },
+    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
+  ]),
+  partial_failure: Object.freeze([
+    { id: 'retry_failed', label: 'Retry failed', resolution: 'retry_rejected', variant: 'primary' },
+    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
+  ]),
+  uncertain: Object.freeze([
+    { id: 'mark_sent', label: 'Mark as sent', resolution: 'mark_sent', variant: 'secondary' },
+    { id: 'send_again', label: 'Send again', resolution: 'send_again', variant: 'primary' },
+    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
+  ]),
+  queued: Object.freeze([
+    { id: 'send_now', label: 'Send now', resolution: 'send_again', variant: 'primary' },
+    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
+  ]),
+  failed: Object.freeze([
+    { id: 'send_again', label: 'Send again', resolution: 'send_again', variant: 'primary' },
+    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
+  ]),
+  sending: Object.freeze([]),
+});
+
+export function getOutboxActionsForRow(row) {
+  const status = row?.status || 'queued';
+  return OUTBOX_ACTION_MAP[status] ?? [];
+}
+
+export function buildOutboxReconcileInput(outboxId, actionId, status) {
+  const actions = OUTBOX_ACTION_MAP[status] ?? [];
+  const found = actions.find((a) => a.id === actionId);
+  if (!found) return null;
+  return {
+    resolveOutboxId: outboxId,
+    resolution: found.resolution,
+  };
+}
+
+export function summarizeOutboxCounts(outboxRows = []) {
+  const counts = {
+    total: 0,
+    queued: 0,
+    sending: 0,
+    partial_failure: 0,
+    paused_rebind: 0,
+    uncertain: 0,
+    failed: 0,
+    needsAttention: 0,
+  };
+  for (const row of outboxRows) {
+    const st = row?.status;
+    if (!st || st === 'sent') continue;
+    counts.total += 1;
+    if (st in counts) counts[st] += 1;
+    if (st === 'partial_failure' || st === 'paused_rebind' || st === 'uncertain' || st === 'failed') {
+      counts.needsAttention += 1;
+    }
+  }
+  return counts;
+}
+
+/**
+ * Keyboard shortcut dispatcher (`j`/`k`, `e`, `#`, `r`, `a`, `f`, `c`, `s`, `/`, `u`, `?`, `Escape`).
+ */
+export const KEYBOARD_SHORTCUT_MAP = Object.freeze({
+  j: 'next_message',
+  k: 'prev_message',
+  e: 'archive',
+  '#': 'delete',
+  r: 'reply',
+  a: 'reply_all',
+  f: 'forward',
+  c: 'compose',
+  s: 'star',
+  '/': 'focus_search',
+  u: 'undo',
+  '?': 'help',
+  Escape: 'escape',
+});
+
+export function resolveKeyboardShortcut(event, { modalOpen = false } = {}) {
+  if (!event || event.ctrlKey || event.metaKey || event.altKey) return null;
+  const key = event.key;
+  if (key === 'Escape') return 'escape';
+  if (modalOpen) return null;
+
+  const target = event.target;
+  const tag = String(target?.tagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+    return null;
+  }
+  return KEYBOARD_SHORTCUT_MAP[key] ?? null;
+}
+
+/**
+ * Builds a nested collapsible folder tree from flat IMAP folder paths.
+ */
+export function buildFolderTree(folders = [], filterText = '') {
+  const q = String(filterText || '').trim().toLowerCase();
+  const root = [];
+  const byPath = new Map();
+
+  const sorted = [...folders].sort((a, b) => {
+    const order = { inbox: 0, drafts: 1, sent: 2, archive: 3, spam: 4, trash: 5 };
+    const oa = a.specialUse && a.specialUse in order ? order[a.specialUse] : 99;
+    const ob = b.specialUse && b.specialUse in order ? order[b.specialUse] : 99;
+    if (oa !== ob) return oa - ob;
+    return String(a.path || '').localeCompare(String(b.path || ''));
+  });
+
+  for (const f of sorted) {
+    if (f.visible === false) continue;
+    const delimiter = f.delimiter || '/';
+    const rawPath = String(f.path || '');
+    const parts = rawPath.split(delimiter).filter(Boolean);
+    const label = f.label || parts[parts.length - 1] || rawPath;
+    if (q && !rawPath.toLowerCase().includes(q) && !label.toLowerCase().includes(q)) {
+      continue;
+    }
+    const node = {
+      ...f,
+      label,
+      depth: Math.max(0, parts.length - 1),
+      children: [],
+    };
+    byPath.set(rawPath, node);
+    const parentPath = parts.length > 1 ? parts.slice(0, -1).join(delimiter) : null;
+    if (parentPath && byPath.has(parentPath)) {
+      byPath.get(parentPath).children.push(node);
+    } else {
+      root.push(node);
+    }
+  }
+  return root;
+}
+
+/**
+ * Extracts SPF / DKIM / DMARC pass/fail summary from RFC 5322 Authentication-Results headers.
+ */
+export function parseAuthResultsSummary(rawHeaders = '') {
+  const text = String(rawHeaders || '');
+  const extract = (mech) => {
+    const m = text.match(new RegExp(`\\b${mech}=(pass|fail|softfail|neutral|none|temperror|permerror)\\b`, 'i'));
+    return m ? m[1].toLowerCase() : null;
+  };
+  return {
+    spf: extract('spf'),
+    dkim: extract('dkim'),
+    dmarc: extract('dmarc'),
+  };
+}
+
+/**
+ * Formats a quoted reply / forward block and inserts per-identity signature above or below quote.
+ */
+export function composeBodyWithSignatureAndQuote({
+  replyMode = 'new',
+  originalMessage = null,
+  signatureText = '',
+  signaturePosition = 'below_quote',
+  quotePrefix = '> ',
+} = {}) {
+  const sig = String(signatureText || '').trim();
+  const sigBlock = sig ? `-- \n${sig}` : '';
+
+  if (replyMode === 'new' || !originalMessage) {
+    return sigBlock ? `\n\n${sigBlock}` : '';
+  }
+
+  const fromLabel = formatAddress(originalMessage.from);
+  const dateLabel = originalMessage.dateMs ? new Date(originalMessage.dateMs).toLocaleString() : '';
+  const origText = String(originalMessage.textBody || '');
+
+  let quoteBlock = '';
+  if (replyMode === 'forward') {
+    quoteBlock = [
+      '---------- Forwarded message ----------',
+      `From: ${fromLabel}`,
+      `Date: ${dateLabel}`,
+      `Subject: ${originalMessage.subject || ''}`,
+      '',
+      origText,
+    ].join('\n');
+  } else {
+    const prefixed = origText
+      .split('\n')
+      .map((line) => `${quotePrefix}${line}`)
+      .join('\n');
+    quoteBlock = `On ${dateLabel}, ${fromLabel} wrote:\n${prefixed}`;
+  }
+
+  if (!sigBlock) return `\n\n${quoteBlock}`;
+  if (signaturePosition === 'above_quote') {
+    return `\n\n${sigBlock}\n\n${quoteBlock}`;
+  }
+  return `\n\n${quoteBlock}\n\n${sigBlock}`;
+}
+
+/**
+ * Translates backend error codes into clean human-friendly guidance (zero raw IMAP/OAuth dumps).
+ */
+export function describeAccountError(errorCode) {
+  switch (errorCode) {
+    case 'reauth_required':
+      return 'Sign-in expired. Open Account Settings to reconnect this account.';
+    case 'imap_disabled_by_tenant':
+      return 'IMAP access is disabled by your organization admin. Ask your admin to enable IMAP or use another account.';
+    case 'cert_untrusted':
+      return 'Server TLS certificate could not be verified. Check server hostname and certificate trust in Account Settings.';
+    case 'ACCOUNT_REBOUND':
+      return 'Account credentials changed. Review paused Outbox messages before sending.';
+    case 'UNSUPPORTED_PORT':
+      return 'Selected port is not supported. Use 143, 465, 587, 993, or 2525.';
+    default:
+      return errorCode ? 'Connection or sync issue detected. Try syncing again or check Account Settings.' : '';
+  }
+}

@@ -1,37 +1,864 @@
+/**
+ * Chariox Mail — App View Coordinator (M3)
+ * Clean wiring only: connects `window.chariox` (`chariox.call`, `chariox.changes`,
+ * `chariox.view.beforeUpdate`, `chariox.view.onHandoff`, `chariox.onNavigate`),
+ * global keyboard shortcuts, offline/account health banners, Undo toast, and view modules.
+ */
+import { createComposerController } from './components/composer.mjs';
+import { createMessageListView, groupMessagesByThread, sortMessageItems } from './components/message-list.mjs';
+import { createRailView } from './components/rail.mjs';
+import { createReaderView } from './components/reader.mjs';
+import { createSettingsController } from './components/settings.mjs';
+import {
+  createRemoteImagePolicy,
+  describeAccountError,
+  resolveKeyboardShortcut,
+} from './components/utils.mjs';
+
+const el = (id) => document.getElementById(id);
+
+const UI_PREFS_STORAGE_KEY = 'chariox.mail.uiPrefs.v1';
+
+function loadLocalUiPrefs() {
+  try {
+    const raw = window.localStorage?.getItem(UI_PREFS_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalUiPrefs(obj) {
+  try {
+    window.localStorage?.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // Opaque storage quota fallback
+  }
+}
+
+const storedUi = loadLocalUiPrefs();
+
 const state = {
+  revision: 0,
+  offline: false,
   accounts: [],
   folders: [],
   messages: [],
   outboxPending: [],
+  unifiedInbox: true,
   selectedAccountId: null,
-  selectedFolder: null,
+  selectedFolder: 'inbox',
   selectedMessage: null,
-  searchQuery: '',
+  selectedThreadId: null,
+  selectedThreadMessages: [],
+  selectedIds: new Set(),
+  quickFilter: 'all',
+  sortBy: 'date',
+  sortDir: 'desc',
+  searchFilters: {
+    rawQuery: '',
+    query: '',
+    from: '',
+    to: '',
+    folder: '',
+    accountId: '',
+    unreadOnly: false,
+    starredOnly: false,
+    hasAttachment: false,
+    sinceMs: null,
+    beforeMs: null,
+    includeServer: false,
+  },
+  preferences: {
+    hideUserAgent: true,
+    hideTimezone: false,
+    blockRemoteImages: true,
+    defaultView: 'unified',
+    messageListDensity: 'comfortable',
+    swipeLeft: 'archive',
+    swipeRight: 'toggle_read',
+    confirmDelete: false,
+    undoSendDelaySeconds: 0,
+    theme: 'system',
+    disabledAgentActions: [],
+  },
+  availableAgentActions: [],
+  uiPrefs: {
+    threadedView: true,
+    fontScale: 'default',
+    dateFormat: 'contextual',
+    previewLines: 2,
+    splitViewMode: 'auto',
+    deletePolicy: 'trash',
+    postRemoveNav: 'next',
+    markReadOnDelete: true,
+    subscribedOnly: false,
+    reducedMotion: false,
+    ...storedUi.uiPrefs,
+  },
+  accountAppearance: storedUi.accountAppearance || {},
+  identitiesByAccount: storedUi.identitiesByAccount || {},
+  remoteImagePolicy: createRemoteImagePolicy(storedUi.allowedImageSenders || []),
+  lastUndoToken: null,
 };
 
-const el = (id) => document.getElementById(id);
+function persistLocalPrefs() {
+  saveLocalUiPrefs({
+    uiPrefs: state.uiPrefs,
+    accountAppearance: state.accountAppearance,
+    identitiesByAccount: state.identitiesByAccount,
+    allowedImageSenders: state.remoteImagePolicy.listAllowedSenders(),
+  });
+}
+
+function applyDocumentTokens() {
+  const root = document.documentElement;
+  const theme = state.preferences.theme || 'system';
+  if (theme === 'light' || theme === 'dark') {
+    root.dataset.theme = theme;
+  } else {
+    delete root.dataset.theme;
+  }
+  root.dataset.density = state.preferences.messageListDensity || 'comfortable';
+  root.dataset.fontScale = state.uiPrefs.fontScale || 'default';
+  root.dataset.previewLines = String(state.uiPrefs.previewLines ?? 2);
+  root.style.setProperty('--preview-lines', String(state.uiPrefs.previewLines ?? 2));
+  root.dataset.reducedMotion = String(Boolean(state.uiPrefs.reducedMotion));
+
+  const shell = el('mail-shell');
+  if (shell) {
+    shell.dataset.split = state.uiPrefs.splitViewMode || 'auto';
+  }
+}
 
 function setStatus(text) {
-  el('status-pill').textContent = text;
+  const pill = el('status-pill');
+  if (pill) pill.textContent = text;
+}
+
+let toastTimer = null;
+function showToast(text, { undoToken = null } = {}) {
+  const bar = el('toast-bar');
+  const txt = el('toast-text');
+  const undoBtn = el('btn-toast-undo');
+  if (!bar || !txt) return;
+  txt.textContent = text;
+  state.lastUndoToken = undoToken;
+  undoBtn?.classList.toggle('hidden', !undoToken);
+  bar.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    bar.classList.add('hidden');
+  }, 6000);
+}
+
+function showGlobalBanner(text, { tone = 'warn', actionLabel = null, onAction = null } = {}) {
+  const banner = el('global-banner');
+  const txt = el('global-banner-text');
+  const btn = el('btn-banner-action');
+  if (!banner || !txt) return;
+  if (!text) {
+    banner.classList.add('hidden');
+    return;
+  }
+  banner.classList.remove('hidden', 'tone-danger');
+  if (tone === 'danger') banner.classList.add('tone-danger');
+  txt.textContent = text;
+  if (btn) {
+    if (actionLabel && onAction) {
+      btn.textContent = actionLabel;
+      btn.classList.remove('hidden');
+      btn.onclick = onAction;
+    } else {
+      btn.classList.add('hidden');
+      btn.onclick = null;
+    }
+  }
 }
 
 async function callBackend(method, input = {}) {
   if (!window.chariox?.call) {
     throw new Error('Chariox host bridge unavailable');
   }
-  return await window.chariox.call(method, input);
+  try {
+    const res = await window.chariox.call(method, input);
+    if (state.offline) {
+      state.offline = false;
+      updateHealthBanner();
+    }
+    return res;
+  } catch (err) {
+    if (err?.code === 'OFFLINE' || err?.code === 'VIEW_CLOSED' || /network|offline|unavailable/i.test(err?.message || '')) {
+      state.offline = true;
+      updateHealthBanner();
+    }
+    throw err;
+  }
+}
+
+function updateHealthBanner() {
+  if (state.offline) {
+    showGlobalBanner('Offline mode — showing cached mail. Actions and outgoing messages are queued locally.', {
+      tone: 'warn',
+      actionLabel: 'Retry sync',
+      onAction: () => void triggerSync(),
+    });
+    return;
+  }
+  const errored = state.accounts.find((a) => a.lastErrorCode);
+  if (errored) {
+    showGlobalBanner(`${errored.displayName || errored.email}: ${describeAccountError(errored.lastErrorCode)}`, {
+      tone: 'danger',
+      actionLabel: 'Account settings',
+      onAction: () => settings.open(state, 'accounts'),
+    });
+    return;
+  }
+  const needsOutbox = state.outboxPending.filter((o) =>
+    ['paused_rebind', 'partial_failure', 'uncertain'].includes(o.status),
+  );
+  if (needsOutbox.length > 0) {
+    showGlobalBanner(`${needsOutbox.length} Outbox message(s) require your review before delivery.`, {
+      tone: 'warn',
+      actionLabel: 'Open Outbox',
+      onAction: () => composer.openOutbox(state.outboxPending),
+    });
+    return;
+  }
+  showGlobalBanner('');
+}
+
+function mergeAccountAppearance(accounts) {
+  return accounts.map((acc) => {
+    const local = state.accountAppearance[acc.id];
+    if (!local) return acc;
+    return {
+      ...acc,
+      displayName: local.displayName || acc.displayName,
+      color: local.color || acc.color,
+      avatar: local.avatar || acc.avatar,
+    };
+  });
+}
+
+// ---- Action Modal helper (Move / Label / Permanent Delete confirm) ----
+function openActionModal({ title, bodyEl, confirmLabel = 'Confirm', danger = false, onConfirm }) {
+  const modal = el('action-modal');
+  const titleEl = el('action-modal-title');
+  const body = el('action-modal-body');
+  const confirmBtn = el('btn-action-confirm');
+  if (!modal || !titleEl || !body || !confirmBtn) return;
+
+  titleEl.textContent = title;
+  body.replaceChildren(bodyEl);
+  confirmBtn.textContent = confirmLabel;
+  confirmBtn.className = danger ? 'btn-danger' : 'btn-primary';
+  confirmBtn.onclick = async () => {
+    modal.classList.add('hidden');
+    await onConfirm();
+  };
+  modal.classList.remove('hidden');
+}
+
+function closeActionModal() {
+  el('action-modal')?.classList.add('hidden');
+}
+
+function promptMoveMessages(messageIds) {
+  const wrap = document.createElement('label');
+  wrap.className = 'field';
+  wrap.innerHTML = '<span>Destination folder</span>';
+  const sel = document.createElement('select');
+  const uniquePaths = [...new Set(['INBOX', 'Archive', 'Trash', 'Spam', ...state.folders.map((f) => f.path)])];
+  for (const p of uniquePaths) {
+    const opt = document.createElement('option');
+    opt.value = p;
+    opt.textContent = p;
+    sel.append(opt);
+  }
+  wrap.append(sel);
+  openActionModal({
+    title: `Move ${messageIds.length} message(s)`,
+    bodyEl: wrap,
+    confirmLabel: 'Move',
+    onConfirm: async () => {
+      const res = await callBackend('mail_move', { messageIds, targetFolder: sel.value });
+      state.selectedIds.clear();
+      showToast(`Moved ${res.moved ?? messageIds.length} message(s) to ${sel.value}`, { undoToken: res.undoToken });
+      await refreshAll();
+    },
+  });
+}
+
+function promptLabelMessages(messageIds) {
+  const wrap = document.createElement('div');
+  wrap.style.display = 'flex';
+  wrap.style.flexDirection = 'column';
+  wrap.style.gap = '8px';
+  const addField = document.createElement('label');
+  addField.className = 'field';
+  addField.innerHTML = '<span>Add labels (comma-separated)</span>';
+  const addInp = document.createElement('input');
+  addInp.type = 'text';
+  addInp.placeholder = 'Important, Receipts';
+  addField.append(addInp);
+
+  const rmField = document.createElement('label');
+  rmField.className = 'field';
+  rmField.innerHTML = '<span>Remove labels (comma-separated)</span>';
+  const rmInp = document.createElement('input');
+  rmInp.type = 'text';
+  rmInp.placeholder = 'Optional';
+  rmField.append(rmInp);
+  wrap.append(addField, rmField);
+
+  openActionModal({
+    title: `Label ${messageIds.length} message(s)`,
+    bodyEl: wrap,
+    confirmLabel: 'Apply labels',
+    onConfirm: async () => {
+      const add = addInp.value.split(',').map((s) => s.trim()).filter(Boolean);
+      const remove = rmInp.value.split(',').map((s) => s.trim()).filter(Boolean);
+      if (add.length === 0 && remove.length === 0) return;
+      const res = await callBackend('mail_label', { messageIds, add, remove });
+      showToast(`Updated labels on ${res.updated ?? messageIds.length} message(s)`, { undoToken: res.undoToken });
+      await refreshAll();
+    },
+  });
+}
+
+function promptPermanentDelete(messageIds) {
+  const p = document.createElement('p');
+  p.style.margin = '0';
+  p.textContent = `Permanently expunge ${messageIds.length} message(s)? This cannot be undone.`;
+  openActionModal({
+    title: 'Permanent Delete',
+    bodyEl: p,
+    confirmLabel: 'Delete permanently',
+    danger: true,
+    onConfirm: async () => {
+      await callBackend('mail_delete_permanent', { messageIds });
+      state.selectedIds.clear();
+      if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
+        clearReaderSelection();
+      }
+      showToast(`Permanently deleted ${messageIds.length} message(s)`);
+      await refreshAll();
+    },
+  });
+}
+
+// ---- Component instances ----
+const rail = createRailView({
+  accountListEl: el('account-list'),
+  favoritesListEl: el('favorites-list'),
+  favoritesSectionEl: el('favorites-section'),
+  folderListEl: el('folder-list'),
+  folderFilterInputEl: el('folder-filter'),
+  outboxBtnEl: el('btn-outbox'),
+  outboxSummaryEl: el('outbox-summary-pill'),
+  unifiedToggleBtnEl: el('btn-unified-inbox'),
+  callbacks: {
+    onSelectAccount(accountId) {
+      state.unifiedInbox = false;
+      state.selectedAccountId = accountId;
+      state.selectedFolder = 'inbox';
+      state.selectedIds.clear();
+      setMobilePane('list');
+      closeDrawer();
+      renderAll();
+      void refreshMessages();
+    },
+    onSelectFolder(folderKey, accountId) {
+      if (accountId) {
+        state.unifiedInbox = false;
+        state.selectedAccountId = accountId;
+      }
+      state.selectedFolder = folderKey;
+      state.selectedIds.clear();
+      setMobilePane('list');
+      closeDrawer();
+      renderAll();
+      void refreshMessages();
+    },
+    onFolderFilterChange() {
+      rail.render(state);
+    },
+  },
+});
+
+const messageList = createMessageListView({
+  searchInputEl: el('search-input'),
+  searchServerToggleEl: el('toggle-search-server'),
+  searchAdvToggleEl: el('btn-search-adv'),
+  searchAdvPanelEl: el('search-adv-panel'),
+  filterFromEl: el('filter-from'),
+  filterToEl: el('filter-to'),
+  filterAfterEl: el('filter-after'),
+  filterBeforeEl: el('filter-before'),
+  quickFilterBarEl: el('quick-filter-bar'),
+  sortSelectEl: el('sort-select'),
+  sortDirBtnEl: el('btn-sort-dir'),
+  densitySelectEl: el('density-select'),
+  threadedToggleBtnEl: el('btn-toggle-threaded'),
+  folderMenuBtnEl: el('btn-folder-menu'),
+  folderMenuEl: el('folder-menu'),
+  bulkToolbarEl: el('bulk-toolbar'),
+  bulkCountEl: el('bulk-count'),
+  bulkSelectAllEl: el('bulk-select-all'),
+  listEl: el('message-list'),
+  statusEl: el('list-summary'),
+  callbacks: {
+    onSearchChange(filters) {
+      state.searchFilters = filters;
+      void refreshMessages();
+    },
+    onQuickFilter(filter) {
+      state.quickFilter = filter;
+      void refreshMessages();
+    },
+    onSortChange(sortBy, sortDir) {
+      if (sortBy) state.sortBy = sortBy;
+      if (sortDir) state.sortDir = sortDir;
+      messageList.render(state);
+    },
+    onDensityChange(density) {
+      void updatePreferences({ messageListDensity: density });
+    },
+    onToggleThreaded() {
+      state.uiPrefs.threadedView = !state.uiPrefs.threadedView;
+      persistLocalPrefs();
+      messageList.render(state);
+    },
+    onToggleSelect(messageId, checked) {
+      if (checked) state.selectedIds.add(messageId);
+      else state.selectedIds.delete(messageId);
+      messageList.render(state);
+    },
+    onSelectAllToggle(checked) {
+      state.selectedIds.clear();
+      if (checked) {
+        for (const m of state.messages) state.selectedIds.add(m.id);
+      }
+      messageList.render(state);
+    },
+    onToggleStar(messageId, starred) {
+      void runFlag([messageId], { starred });
+    },
+    onOpenMessage(msg) {
+      void openConversation(msg);
+    },
+    onBulkAction(action) {
+      const ids = [...state.selectedIds];
+      if (ids.length === 0) return;
+      if (action === 'read') void runFlag(ids, { read: true });
+      else if (action === 'unread') void runFlag(ids, { read: false });
+      else if (action === 'star') void runFlag(ids, { starred: true });
+      else if (action === 'archive') void runArchive(ids);
+      else if (action === 'move') promptMoveMessages(ids);
+      else if (action === 'label') promptLabelMessages(ids);
+      else if (action === 'delete') void runDelete(ids);
+      else if (action === 'delete_permanent') promptPermanentDelete(ids);
+    },
+    async onFolderMaintenance(action) {
+      if (action === 'mark_all_read') {
+        const unreadIds = state.messages.filter((m) => m.unread).map((m) => m.id);
+        if (unreadIds.length > 0) await runFlag(unreadIds, { read: true });
+      } else if (action === 'send_queued') {
+        await callBackend('mail_outbox_reconcile', {});
+        showToast('Flushed queued Outbox messages');
+        await refreshAll();
+      } else if (action === 'empty_trash' || action === 'empty_spam') {
+        const folder = action === 'empty_trash' ? 'trash' : 'spam';
+        const res = await callBackend('mail_search', { folder, limit: 200 });
+        const ids = (res.messages ?? []).map((m) => m.id);
+        if (ids.length === 0) {
+          showToast(`${folder} is already empty`);
+          return;
+        }
+        promptPermanentDelete(ids);
+      }
+    },
+  },
+});
+
+const reader = createReaderView({
+  emptyEl: el('reader-empty'),
+  shellEl: el('reader-shell'),
+  subjectEl: el('reader-subject'),
+  bannersEl: el('reader-banners'),
+  threadListEl: el('reader-thread-list'),
+  toolbarEl: el('reader-toolbar'),
+  rawModalEl: el('raw-headers-modal'),
+  rawAuthBadgesEl: el('raw-auth-badges'),
+  rawHeadersCodeEl: el('raw-headers-code'),
+  callbacks: {
+    onRerenderReader() {
+      reader.render(state);
+    },
+    onToggleStar(messageId, starred) {
+      void runFlag([messageId], { starred });
+    },
+    onLoadImagesOnce(messageId) {
+      state.remoteImagePolicy.loadOnce(messageId);
+      reader.render(state);
+    },
+    onAlwaysAllowSender(senderEmail) {
+      state.remoteImagePolicy.allowSender(senderEmail);
+      persistLocalPrefs();
+      showToast(`Always allowing remote images from ${senderEmail}`);
+      reader.render(state);
+    },
+    async onLoadMoreBody(messageId, nextBodyOffset) {
+      setStatus('Loading full message…');
+      const res = await callBackend('mail_read', { messageId, bodyOffset: nextBodyOffset });
+      const chunk = res.messages?.[0];
+      if (chunk) {
+        const target = state.selectedThreadMessages.find((m) => m.id === messageId);
+        if (target) {
+          target.textBody = (target.textBody || '') + (chunk.textBody || '');
+          target.nextBodyOffset = chunk.nextBodyOffset;
+        }
+        reader.render(state);
+      }
+      setStatus('Ready');
+    },
+    onDownloadAttachment(_msg, att) {
+      showToast(`Attachment "${att.filename}" (${att.contentType}) ready.`);
+    },
+    async onUnsubscribe(messageId) {
+      setStatus('Unsubscribing…');
+      try {
+        const res = await callBackend('mail_unsubscribe', { messageId });
+        if (res.unsubscribed) {
+          showToast('Unsubscribed via RFC 8058 one-click request.');
+        } else if (res.url) {
+          showToast(`Sender requires web unsubscribe: ${res.url}`);
+        } else {
+          showToast('No one-click unsubscribe endpoint available.');
+        }
+      } catch (err) {
+        showToast(err?.message || 'Unsubscribe failed');
+      } finally {
+        setStatus('Ready');
+      }
+    },
+    async onReaderAction(action) {
+      const msg = state.selectedMessage;
+      if (!msg) return;
+      if (action === 'reply') composer.open(state, { mode: 'reply', message: msg });
+      else if (action === 'reply_all') composer.open(state, { mode: 'reply_all', message: msg });
+      else if (action === 'forward') composer.open(state, { mode: 'forward', message: msg });
+      else if (action === 'edit_as_new') composer.open(state, { mode: 'edit_as_new', message: msg });
+      else if (action === 'archive') await runArchive([msg.id]);
+      else if (action === 'delete') await runDelete([msg.id]);
+      else if (action === 'delete_permanent') promptPermanentDelete([msg.id]);
+      else if (action === 'move') promptMoveMessages([msg.id]);
+      else if (action === 'label') promptLabelMessages([msg.id]);
+      else if (action === 'toggle-read') await runFlag([msg.id], { read: Boolean(msg.unread) });
+      else if (action === 'star') await runFlag([msg.id], { starred: !msg.starred });
+      else if (action === 'raw_headers') {
+        const res = await callBackend('mail_read', { messageId: msg.id, includeRawHeaders: true });
+        reader.showRawHeadersModal(res.messages?.[0] || msg);
+      } else if (action === 'export_eml') {
+        const res = await callBackend('mail_read', { messageId: msg.id, includeRawHeaders: true });
+        const full = res.messages?.[0] || msg;
+        const eml = `${full.rawHeaders || `Subject: ${full.subject || ''}`}\r\n\r\n${full.textBody || ''}`;
+        const blob = new Blob([eml], { type: 'message/rfc822' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${(full.subject || 'message').replace(/[^a-z0-9_-]/gi, '_').slice(0, 48)}.eml`;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+    },
+  },
+});
+
+const composer = createComposerController({
+  modalEl: el('compose-modal'),
+  titleEl: el('compose-title'),
+  identitySelectEl: el('cmp-identity'),
+  toWrapEl: el('cmp-to-wrap'),
+  toInputEl: el('cmp-to-input'),
+  ccWrapEl: el('cmp-cc-wrap'),
+  ccInputEl: el('cmp-cc-input'),
+  bccWrapEl: el('cmp-bcc-wrap'),
+  bccInputEl: el('cmp-bcc-input'),
+  subjectInputEl: el('cmp-subject'),
+  modeToggleBtnEl: el('btn-compose-mode'),
+  formatBarEl: el('cmp-format-bar'),
+  plainTextareaEl: el('cmp-plain-body'),
+  htmlEditorEl: el('cmp-html-editor'),
+  dropzoneEl: el('cmp-dropzone'),
+  fileInputEl: el('cmp-file-input'),
+  attachmentsEl: el('cmp-attachments'),
+  readReceiptEl: el('cmp-read-receipt'),
+  scheduleInputEl: el('cmp-schedule'),
+  autosaveStatusEl: el('compose-autosave'),
+  correspondentDatalistEl: el('correspondent-list'),
+  saveDraftBtnEl: el('btn-save-draft'),
+  discardBtnEl: el('btn-discard-draft'),
+  sendBtnEl: el('btn-send-mail'),
+  closeBtnEl: el('btn-compose-close'),
+  outboxModalEl: el('outbox-modal'),
+  outboxListEl: el('outbox-list'),
+  outboxFlushBtnEl: el('btn-outbox-flush'),
+  outboxCloseBtnEl: el('btn-outbox-close'),
+  callBackend,
+  callbacks: {
+    getPreferences: () => state.preferences,
+    onDraftSaved: () => {
+      showToast('Draft saved');
+      void refreshAll();
+    },
+    onDraftDiscarded: () => showToast('Draft discarded'),
+    onSent: (res) => {
+      showToast(res?.sent ? 'Message sent' : `Message queued (${res?.status || 'outbox'})`);
+      void refreshAll();
+    },
+    onOutboxUpdated: async () => {
+      await refreshAll();
+      composer.renderOutboxDrawer(state.outboxPending);
+    },
+  },
+});
+
+const settings = createSettingsController({
+  modalEl: el('settings-modal'),
+  tabsEl: el('settings-tabs'),
+  panelsByTab: {
+    setup: el('settings-panel-setup'),
+    accounts: el('settings-panel-accounts'),
+    display: el('settings-panel-display'),
+    privacy: el('settings-panel-privacy'),
+  },
+  closeBtnEl: el('btn-settings-close'),
+  callBackend,
+  callbacks: {
+    onTabChange: () => settings.render(state),
+    onAccountsChanged: () => void refreshAll(),
+    onUpdateAccountAppearance(accountId, patch) {
+      state.accountAppearance[accountId] = {
+        displayName: patch.displayName,
+        color: patch.color,
+        avatar: patch.avatar,
+      };
+      if (patch.identity) {
+        state.identitiesByAccount[accountId] = [patch.identity];
+      }
+      state.accounts = mergeAccountAppearance(state.accounts);
+      persistLocalPrefs();
+      renderAll();
+      showToast('Account appearance & identity saved');
+    },
+    onUpdatePreferences: (patch) => void updatePreferences(patch),
+    onUpdateUiPrefs(patch) {
+      state.uiPrefs = { ...state.uiPrefs, ...patch };
+      persistLocalPrefs();
+      applyDocumentTokens();
+      renderAll();
+    },
+    onRevokeAllowedSender(sender) {
+      state.remoteImagePolicy.revokeSender(sender);
+      persistLocalPrefs();
+      reader.render(state);
+    },
+    onExportSettings() {
+      const payload = {
+        schema: 'chariox.mail.settings.v1',
+        exportedAt: new Date().toISOString(),
+        preferences: state.preferences,
+        uiPrefs: state.uiPrefs,
+        accountAppearance: state.accountAppearance,
+        identitiesByAccount: state.identitiesByAccount,
+        allowedImageSenders: state.remoteImagePolicy.listAllowedSenders(),
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'chariox-mail-settings.json';
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('Exported non-secret settings JSON');
+    },
+    async onImportSettings(parsed) {
+      if (parsed.preferences) await updatePreferences(parsed.preferences);
+      if (parsed.uiPrefs) state.uiPrefs = { ...state.uiPrefs, ...parsed.uiPrefs };
+      if (parsed.accountAppearance) state.accountAppearance = { ...state.accountAppearance, ...parsed.accountAppearance };
+      if (parsed.identitiesByAccount) state.identitiesByAccount = { ...state.identitiesByAccount, ...parsed.identitiesByAccount };
+      if (Array.isArray(parsed.allowedImageSenders)) {
+        for (const s of parsed.allowedImageSenders) state.remoteImagePolicy.allowSender(s);
+      }
+      persistLocalPrefs();
+      applyDocumentTokens();
+      renderAll();
+      settings.render(state);
+      showToast('Settings imported (re-authenticate accounts in Vault as needed)');
+    },
+  },
+});
+
+// ---- Core Actions & State Refresh ----
+function setMobilePane(pane) {
+  const shell = el('mail-shell');
+  if (shell) {
+    shell.dataset.mobilePane = pane;
+    shell.dataset.paneFocus = pane;
+  }
+}
+
+function closeDrawer() {
+  const shell = el('mail-shell');
+  if (shell) shell.dataset.drawerOpen = 'false';
+}
+
+function clearReaderSelection() {
+  state.selectedMessage = null;
+  state.selectedThreadId = null;
+  state.selectedThreadMessages = [];
+  reader.resetOverrides();
+  reader.render(state);
+  setMobilePane('list');
+}
+
+async function updatePreferences(patch) {
+  state.preferences = { ...state.preferences, ...patch };
+  applyDocumentTokens();
+  renderAll();
+  if (settings.isOpen()) settings.render(state);
+  try {
+    const res = await callBackend('mail_preferences', { update: patch });
+    if (res?.preferences) {
+      state.preferences = { ...state.preferences, ...res.preferences };
+      applyDocumentTokens();
+      if (settings.isOpen()) settings.render(state);
+    }
+  } catch {
+    // Keep optimistic local preference
+  }
+}
+
+async function runFlag(messageIds, flagPatch) {
+  const res = await callBackend('mail_flag', { messageIds, ...flagPatch });
+  showToast('Updated message flags', { undoToken: res?.undoToken });
+  await refreshAll();
+}
+
+async function runArchive(messageIds) {
+  const res = await callBackend('mail_archive', { messageIds });
+  state.selectedIds.clear();
+  if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
+    advanceAfterRemoval(state.selectedMessage.id);
+  }
+  showToast(`Archived ${res?.moved ?? messageIds.length} message(s)`, { undoToken: res?.undoToken });
+  await refreshAll();
+}
+
+async function runDelete(messageIds) {
+  if (state.preferences.confirmDelete && !window.confirm(`Move ${messageIds.length} message(s) to Trash?`)) {
+    return;
+  }
+  const res = await callBackend('mail_delete', { messageIds });
+  state.selectedIds.clear();
+  if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
+    advanceAfterRemoval(state.selectedMessage.id);
+  }
+  showToast(`Moved ${res?.moved ?? messageIds.length} message(s) to Trash`, { undoToken: res?.undoToken });
+  await refreshAll();
+}
+
+function getVisibleListItems() {
+  const grouped = groupMessagesByThread(state.messages, state.uiPrefs.threadedView !== false);
+  return sortMessageItems(grouped, state.sortBy, state.sortDir);
+}
+
+function advanceAfterRemoval(removedId) {
+  const nav = state.uiPrefs.postRemoveNav || 'next';
+  if (nav === 'list') {
+    clearReaderSelection();
+    return;
+  }
+  const items = getVisibleListItems();
+  const idx = items.findIndex((m) => m.id === removedId);
+  const nextItem = nav === 'prev' ? items[idx - 1] : items[idx + 1];
+  if (nextItem) {
+    void openConversation(nextItem);
+  } else {
+    clearReaderSelection();
+  }
+}
+
+async function openConversation(msg) {
+  if (!msg) return;
+  setStatus('Opening…');
+  try {
+    const query = state.uiPrefs.threadedView !== false && msg.threadId
+      ? { threadId: msg.threadId, markRead: true }
+      : { messageId: msg.id, markRead: true };
+    const res = await callBackend('mail_read', query);
+    const msgs = res.messages ?? [];
+    if (msgs.length === 0) return;
+    state.selectedThreadId = res.threadId || msg.threadId || msg.id;
+    state.selectedThreadMessages = msgs;
+    state.selectedMessage = msgs[msgs.length - 1];
+    reader.resetOverrides();
+    setMobilePane('reader');
+    renderAll();
+    void refreshMessages();
+    setStatus('Ready');
+  } catch (err) {
+    setStatus(err?.message || 'Read error');
+  }
+}
+
+async function refreshMessages() {
+  const f = state.searchFilters;
+  const input = { limit: 150 };
+  const effectiveAccount = f.accountId || (!state.unifiedInbox ? state.selectedAccountId : null);
+  const effectiveFolder = f.folder || state.selectedFolder;
+  if (effectiveAccount) input.accountId = effectiveAccount;
+  if (effectiveFolder) input.folder = effectiveFolder;
+  if (f.query) input.query = f.query;
+  if (f.from) input.from = f.from;
+  if (f.to) input.to = f.to;
+  if (f.sinceMs) input.sinceMs = f.sinceMs;
+  if (f.beforeMs) input.beforeMs = f.beforeMs;
+  if (f.includeServer) input.includeServer = true;
+  if (f.unreadOnly || state.quickFilter === 'unread') input.unreadOnly = true;
+  if (f.starredOnly || state.quickFilter === 'starred') input.starredOnly = true;
+  if (f.hasAttachment || state.quickFilter === 'attachments') input.hasAttachment = true;
+
+  const res = await callBackend('mail_search', input);
+  state.messages = res.messages ?? [];
+  messageList.render(state);
 }
 
 async function refreshAll() {
   setStatus('Loading…');
   try {
-    const view = await callBackend('view_state', {});
-    state.accounts = view.accounts ?? [];
+    const [view, prefRes] = await Promise.all([
+      callBackend('view_state', {}),
+      callBackend('mail_preferences', {}).catch(() => null),
+    ]);
+    state.revision = view.revision ?? state.revision;
+    state.accounts = mergeAccountAppearance(view.accounts ?? []);
     state.folders = view.folders ?? [];
     state.outboxPending = view.outboxPending ?? [];
-    renderAccounts();
-    renderFolders();
-    renderOutboxBanner();
+    if (Array.isArray(view.availableAgentActions)) {
+      state.availableAgentActions = view.availableAgentActions;
+    }
+    if (Array.isArray(view.disabledAgentActions)) {
+      state.preferences = { ...state.preferences, disabledAgentActions: view.disabledAgentActions };
+    }
+    if (prefRes?.preferences) {
+      state.preferences = { ...state.preferences, ...prefRes.preferences };
+      applyDocumentTokens();
+    }
+    updateHealthBanner();
+    renderAll();
     await refreshMessages();
     setStatus('Ready');
   } catch (err) {
@@ -39,346 +866,221 @@ async function refreshAll() {
   }
 }
 
-async function refreshMessages() {
-  const filters = { limit: 100 };
-  if (state.selectedAccountId) filters.accountId = state.selectedAccountId;
-  if (state.selectedFolder) filters.folder = state.selectedFolder;
-  if (state.searchQuery.trim()) filters.query = state.searchQuery.trim();
-  const res = await callBackend('mail_search', filters);
-  state.messages = res.messages ?? [];
-  renderMessageList();
-}
-
-function renderAccounts() {
-  const ul = el('account-list');
-  const items = [];
-  const allLi = document.createElement('li');
-  allLi.className = `nav-item${state.selectedAccountId === null ? ' active' : ''}`;
-  allLi.textContent = 'All Inboxes';
-  allLi.onclick = () => {
-    state.selectedAccountId = null;
-    state.selectedFolder = 'inbox';
-    renderAccounts();
-    renderFolders();
-    refreshMessages();
-  };
-  items.push(allLi);
-
-  for (const acc of state.accounts) {
-    const li = document.createElement('li');
-    li.className = `nav-item${state.selectedAccountId === acc.id ? ' active' : ''}`;
-    const name = document.createElement('span');
-    name.textContent = acc.displayName || acc.email;
-    li.append(name);
-    if (acc.unreadCount > 0) {
-      const badge = document.createElement('span');
-      badge.className = 'badge';
-      badge.textContent = String(acc.unreadCount);
-      li.append(badge);
-    }
-    li.onclick = () => {
-      state.selectedAccountId = acc.id;
-      state.selectedFolder = null;
-      renderAccounts();
-      renderFolders();
-      refreshMessages();
-    };
-    items.push(li);
-  }
-  ul.replaceChildren(...items);
-
-  const select = el('cmp-account');
-  select.replaceChildren(
-    ...state.accounts.map((acc) => {
-      const opt = document.createElement('option');
-      opt.value = acc.id;
-      opt.textContent = `${acc.displayName || acc.id} <${acc.email}>`;
-      return opt;
-    }),
-  );
-}
-
-function renderFolders() {
-  const ul = el('folder-list');
-  const visible = state.selectedAccountId
-    ? state.folders.filter((f) => f.accountId === state.selectedAccountId)
-    : [
-        { path: 'inbox', label: 'Inbox' },
-        { path: 'sent', label: 'Sent' },
-        { path: 'drafts', label: 'Drafts' },
-        { path: 'archive', label: 'Archive' },
-        { path: 'trash', label: 'Trash' },
-      ];
-  ul.replaceChildren(
-    ...visible.map((f) => {
-      const li = document.createElement('li');
-      const key = f.specialUse || f.path;
-      li.className = `nav-item${state.selectedFolder === key ? ' active' : ''}`;
-      const label = document.createElement('span');
-      label.textContent = f.label || f.path;
-      li.append(label);
-      if (f.unreadCount > 0) {
-        const b = document.createElement('span');
-        b.className = 'badge';
-        b.textContent = String(f.unreadCount);
-        li.append(b);
-      }
-      li.onclick = () => {
-        state.selectedFolder = key;
-        renderFolders();
-        refreshMessages();
-      };
-      return li;
-    }),
-  );
-}
-
-function renderOutboxBanner() {
-  const banner = el('outbox-banner');
-  const uncertain = state.outboxPending.filter((o) => o.status === 'uncertain');
-  if (uncertain.length === 0) {
-    banner.classList.add('hidden');
-    return;
-  }
-  banner.classList.remove('hidden');
-  banner.textContent = `${uncertain.length} message(s) have uncertain delivery status.`;
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'btn-ghost';
-  btn.textContent = 'Mark as sent';
-  btn.onclick = async () => {
-    await callBackend('mail_outbox_reconcile', {
-      resolveOutboxId: uncertain[0].id,
-      resolution: 'mark_sent',
-    });
-    await refreshAll();
-  };
-  banner.append(btn);
-}
-
-function renderMessageList() {
-  const ul = el('message-list');
-  if (state.messages.length === 0) {
-    const empty = document.createElement('li');
-    empty.className = 'msg-row';
-    empty.textContent = 'No messages';
-    ul.replaceChildren(empty);
-    return;
-  }
-  ul.replaceChildren(
-    ...state.messages.map((m) => {
-      const li = document.createElement('li');
-      li.className = `msg-row${m.unread ? ' unread' : ''}${state.selectedMessage?.id === m.id ? ' selected' : ''}`;
-      const top = document.createElement('div');
-      top.className = 'msg-top';
-      const from = document.createElement('span');
-      from.className = 'msg-from';
-      from.textContent = m.from?.name || m.from?.address || '(unknown)';
-      const date = document.createElement('span');
-      date.className = 'msg-date';
-      date.textContent = new Date(m.dateMs).toLocaleDateString();
-      top.append(from, date);
-
-      const subj = document.createElement('div');
-      subj.className = 'msg-subject';
-      subj.textContent = m.subject || '(no subject)';
-      const snip = document.createElement('div');
-      snip.className = 'msg-snippet';
-      snip.textContent = m.snippet || '';
-      li.append(top, subj, snip);
-      li.onclick = () => openMessage(m.id);
-      return li;
-    }),
-  );
-}
-
-async function openMessage(messageId) {
-  setStatus('Opening…');
-  try {
-    const res = await callBackend('mail_read', { messageId, markRead: true });
-    const msg = res.messages?.[0];
-    if (!msg) return;
-    state.selectedMessage = msg;
-    el('reader-empty').classList.add('hidden');
-    el('reader-view').classList.remove('hidden');
-    el('reader-subject').textContent = msg.subject || '(no subject)';
-    el('reader-meta').textContent = `From: ${msg.from?.name ? `${msg.from.name} <${msg.from.address}>` : msg.from?.address || ''} • Date: ${new Date(msg.dateMs).toLocaleString()}`;
-    el('reader-body').textContent = msg.textBody || '(no plain text body)';
-    const imgBanner = el('remote-image-banner');
-    if (msg.blockedRemoteImages > 0) {
-      imgBanner.classList.remove('hidden');
-      imgBanner.textContent = `${msg.blockedRemoteImages} remote image(s) blocked for privacy.`;
-    } else {
-      imgBanner.classList.add('hidden');
-    }
-    el('reader-attachments').replaceChildren(
-      ...(msg.attachments ?? []).map((att) => {
-        const chip = document.createElement('span');
-        chip.className = 'att-chip';
-        chip.textContent = `${att.filename} (${att.sizeBytes} B)`;
-        return chip;
-      }),
-    );
-    await refreshMessages();
-    setStatus('Ready');
-  } catch (err) {
-    setStatus(err?.message || 'Failed to read');
-  }
-}
-
-el('btn-sync').onclick = async () => {
+async function triggerSync() {
   setStatus('Syncing…');
   try {
-    await callBackend('mail_sync', state.selectedAccountId ? { accountId: state.selectedAccountId } : {});
+    const input = !state.unifiedInbox && state.selectedAccountId ? { accountId: state.selectedAccountId } : {};
+    await callBackend('mail_sync', input);
     await refreshAll();
   } catch (err) {
     setStatus(err?.message || 'Sync error');
   }
-};
+}
 
-el('search-input').addEventListener('input', (e) => {
-  state.searchQuery = e.target.value;
-  refreshMessages();
+function renderAll() {
+  rail.render(state);
+  messageList.render(state);
+  reader.render(state);
+}
+
+// ---- Global Buttons & Modals Wiring ----
+el('btn-unified-inbox')?.addEventListener('click', () => {
+  state.unifiedInbox = true;
+  state.selectedAccountId = null;
+  state.selectedFolder = 'inbox';
+  state.selectedIds.clear();
+  setMobilePane('list');
+  closeDrawer();
+  renderAll();
+  void refreshMessages();
 });
 
-el('btn-archive').onclick = async () => {
-  if (!state.selectedMessage) return;
-  await callBackend('mail_archive', { messageIds: [state.selectedMessage.id] });
-  state.selectedMessage = null;
-  el('reader-view').classList.add('hidden');
-  el('reader-empty').classList.remove('hidden');
+el('btn-sync')?.addEventListener('click', () => void triggerSync());
+el('btn-compose')?.addEventListener('click', () => composer.open(state, { mode: 'new' }));
+el('btn-mobile-fab')?.addEventListener('click', () => composer.open(state, { mode: 'new' }));
+el('btn-outbox')?.addEventListener('click', () => composer.openOutbox(state.outboxPending));
+el('btn-add-account')?.addEventListener('click', () => settings.open(state, 'setup'));
+el('btn-settings')?.addEventListener('click', () => settings.open(state, 'display'));
+el('btn-raw-close')?.addEventListener('click', () => el('raw-headers-modal')?.classList.add('hidden'));
+el('btn-action-close')?.addEventListener('click', closeActionModal);
+el('btn-action-cancel')?.addEventListener('click', closeActionModal);
+el('btn-banner-dismiss')?.addEventListener('click', () => showGlobalBanner(''));
+el('btn-toast-close')?.addEventListener('click', () => el('toast-bar')?.classList.add('hidden'));
+el('btn-toast-undo')?.addEventListener('click', async () => {
+  if (!state.lastUndoToken) return;
+  const tok = state.lastUndoToken;
+  state.lastUndoToken = null;
+  el('toast-bar')?.classList.add('hidden');
+  await callBackend('mail_undo', { undoToken: tok });
+  showToast('Action undone');
   await refreshAll();
-};
+});
 
-el('btn-delete').onclick = async () => {
-  if (!state.selectedMessage) return;
-  await callBackend('mail_delete', { messageIds: [state.selectedMessage.id] });
-  state.selectedMessage = null;
-  el('reader-view').classList.add('hidden');
-  el('reader-empty').classList.remove('hidden');
-  await refreshAll();
-};
+el('btn-clear-search')?.addEventListener('click', () => {
+  el('search-input').value = '';
+  el('filter-from').value = '';
+  el('filter-to').value = '';
+  el('filter-after').value = '';
+  el('filter-before').value = '';
+  el('toggle-search-server').checked = false;
+  state.searchFilters = {
+    rawQuery: '', query: '', from: '', to: '', folder: '', accountId: '',
+    unreadOnly: false, starredOnly: false, hasAttachment: false,
+    sinceMs: null, beforeMs: null, includeServer: false,
+  };
+  void refreshMessages();
+});
 
-el('btn-toggle-read').onclick = async () => {
-  if (!state.selectedMessage) return;
-  await callBackend('mail_flag', {
-    messageIds: [state.selectedMessage.id],
-    read: state.selectedMessage.unread,
-  });
-  await refreshAll();
-};
+el('btn-open-drawer')?.addEventListener('click', () => {
+  const shell = el('mail-shell');
+  if (!shell) return;
+  if (window.innerWidth < 768) setMobilePane('rail');
+  else shell.dataset.drawerOpen = 'true';
+});
+el('btn-close-drawer')?.addEventListener('click', () => {
+  closeDrawer();
+  if (window.innerWidth < 768) setMobilePane('list');
+});
+el('btn-mobile-back')?.addEventListener('click', () => setMobilePane('list'));
 
-el('btn-star').onclick = async () => {
-  if (!state.selectedMessage) return;
-  await callBackend('mail_flag', {
-    messageIds: [state.selectedMessage.id],
-    starred: !state.selectedMessage.starred,
-  });
-  await refreshAll();
-};
+document.addEventListener('click', () => {
+  el('folder-menu')?.classList.add('hidden');
+});
 
-el('btn-compose').onclick = () => el('compose-modal').classList.remove('hidden');
-el('btn-compose-close').onclick = () => el('compose-modal').classList.add('hidden');
+// ---- Global Keyboard Shortcuts ----
+document.addEventListener('keydown', (event) => {
+  const modalOpen =
+    composer.isOpen() ||
+    settings.isOpen() ||
+    !el('outbox-modal')?.classList.contains('hidden') ||
+    !el('raw-headers-modal')?.classList.contains('hidden') ||
+    !el('action-modal')?.classList.contains('hidden');
 
-el('btn-reply').onclick = () => {
-  if (!state.selectedMessage) return;
-  el('cmp-to').value = state.selectedMessage.from?.address || '';
-  el('cmp-subject').value = state.selectedMessage.subject?.startsWith('Re:')
-    ? state.selectedMessage.subject
-    : `Re: ${state.selectedMessage.subject || ''}`;
-  el('compose-modal').classList.remove('hidden');
-};
+  const action = resolveKeyboardShortcut(event, { modalOpen });
+  if (!action) return;
 
-function splitEmails(val) {
-  return String(val || '').split(',').map((s) => s.trim()).filter(Boolean);
-}
-
-async function createCurrentDraft() {
-  const accountId = el('cmp-account').value || state.accounts[0]?.id;
-  if (!accountId) throw new Error('No account configured');
-  return await callBackend('mail_draft', {
-    accountId,
-    to: splitEmails(el('cmp-to').value),
-    cc: splitEmails(el('cmp-cc').value),
-    bcc: splitEmails(el('cmp-bcc').value),
-    subject: el('cmp-subject').value,
-    textBody: el('cmp-body').value,
-  });
-}
-
-el('btn-save-draft').onclick = async () => {
-  setStatus('Saving draft…');
-  try {
-    await createCurrentDraft();
-    el('compose-modal').classList.add('hidden');
-    setStatus('Draft saved');
-  } catch (err) {
-    setStatus(err?.message || 'Draft error');
-  }
-};
-
-el('btn-send-mail').onclick = async () => {
-  setStatus('Sending…');
-  try {
-    const draft = await createCurrentDraft();
-    const res = await callBackend('mail_send', draft.sendSnapshot);
-    el('compose-modal').classList.add('hidden');
-    el('cmp-to').value = '';
-    el('cmp-cc').value = '';
-    el('cmp-bcc').value = '';
-    el('cmp-subject').value = '';
-    el('cmp-body').value = '';
-    setStatus(res.sent ? 'Sent' : `Outbox: ${res.status}`);
-    await refreshAll();
-  } catch (err) {
-    setStatus(err?.message || 'Send failed');
-  }
-};
-
-el('btn-add-account').onclick = () => el('setup-modal').classList.remove('hidden');
-el('btn-setup-close').onclick = () => el('setup-modal').classList.add('hidden');
-el('btn-setup-discover').onclick = async () => {
-  const email = el('setup-email').value.trim();
-  if (!email) return;
-  el('setup-result').textContent = 'Discovering…';
-  try {
-    const res = await callBackend('mail_setup_discover', { email });
-    el('setup-result').textContent = JSON.stringify(res, null, 2);
-  } catch (err) {
-    el('setup-result').textContent = err?.message || 'Discovery failed';
-  }
-};
-
-async function registerAgentViewBridge() {
-  if (!window.chariox?.call) return;
-  if (typeof window.chariox.view?.state === 'function') {
-    window.chariox.view.state(() => ({
-      selectedAccountId: state.selectedAccountId,
-      selectedFolder: state.selectedFolder,
-      selectedMessageId: state.selectedMessage?.id ?? null,
-      accountCount: state.accounts.length,
-      unreadTotal: state.accounts.reduce((acc, a) => acc + (a.unreadCount || 0), 0),
-      outboxPendingCount: state.outboxPending.length,
-    }));
-  }
-  if (typeof window.chariox.action !== 'function') return;
-  try {
-    const declarations = await callBackend('view_actions', {});
-    if (!Array.isArray(declarations)) return;
-    for (const decl of declarations) {
-      window.chariox.action(decl, async (input, caller) => {
-        const invoker = caller?.call ? caller : window.chariox;
-        const result = await invoker.call(decl.name, input ?? {});
-        if (decl.effect !== 'read') {
-          void refreshAll();
-        }
-        return result;
-      });
+  if (action === 'escape') {
+    if (composer.isOpen()) composer.close();
+    else if (settings.isOpen()) settings.close();
+    else if (!el('outbox-modal')?.classList.contains('hidden')) el('outbox-modal')?.classList.add('hidden');
+    else if (!el('raw-headers-modal')?.classList.contains('hidden')) el('raw-headers-modal')?.classList.add('hidden');
+    else if (!el('action-modal')?.classList.contains('hidden')) closeActionModal();
+    else if (state.selectedIds.size > 0) {
+      state.selectedIds.clear();
+      messageList.render(state);
     }
+    return;
+  }
+
+  event.preventDefault();
+  const items = getVisibleListItems();
+  const curIdx = state.selectedMessage ? items.findIndex((m) => m.id === state.selectedMessage.id) : -1;
+
+  switch (action) {
+    case 'next_message': {
+      const next = items[Math.min(items.length - 1, curIdx + 1)];
+      if (next) void openConversation(next);
+      break;
+    }
+    case 'prev_message': {
+      const prev = items[Math.max(0, curIdx <= 0 ? 0 : curIdx - 1)];
+      if (prev) void openConversation(prev);
+      break;
+    }
+    case 'archive':
+      if (state.selectedMessage) void runArchive([state.selectedMessage.id]);
+      break;
+    case 'delete':
+      if (state.selectedMessage) void runDelete([state.selectedMessage.id]);
+      break;
+    case 'reply':
+      if (state.selectedMessage) composer.open(state, { mode: 'reply', message: state.selectedMessage });
+      break;
+    case 'reply_all':
+      if (state.selectedMessage) composer.open(state, { mode: 'reply_all', message: state.selectedMessage });
+      break;
+    case 'forward':
+      if (state.selectedMessage) composer.open(state, { mode: 'forward', message: state.selectedMessage });
+      break;
+    case 'compose':
+      composer.open(state, { mode: 'new' });
+      break;
+    case 'star':
+      if (state.selectedMessage) void runFlag([state.selectedMessage.id], { starred: !state.selectedMessage.starred });
+      break;
+    case 'focus_search':
+      el('search-input')?.focus();
+      el('search-input')?.select();
+      break;
+    case 'undo':
+      if (state.lastUndoToken) el('btn-toast-undo')?.click();
+      break;
+    case 'help':
+      showToast('Shortcuts: j/k next/prev · c compose · r reply · a reply all · f forward · e archive · # delete · s star · / search · u undo');
+      break;
+  }
+});
+
+// ---- Chariox View Host Bridge Integration (beforeUpdate, onHandoff, onNavigate, view_changes) ----
+if (window.chariox?.view?.beforeUpdate) {
+  window.chariox.view.beforeUpdate(async () => {
+    const flushed = await composer.flushBeforeUpdate();
+    return flushed || undefined;
+  });
+}
+
+function handleHandoffRestore(restore) {
+  if (!restore?.draft) return;
+  try {
+    const parsed = typeof restore.draft === 'string' ? JSON.parse(restore.draft) : restore.draft;
+    composer.open(state, { restoreDraft: parsed });
+    window.chariox?.view?.handoffApplied?.({
+      handoffId: restore.handoffId,
+      draftRestored: true,
+      appliedThroughSeq: -1,
+    });
   } catch {
-    // Host bridge or backend view_actions unavailable during offline bootstrap
+    // Ignore malformed handoff draft
   }
 }
 
-registerAgentViewBridge();
-refreshAll();
+if (window.chariox?.view?.onHandoff) {
+  window.chariox.view.onHandoff(handleHandoffRestore);
+}
+if (window.chariox?.view?.initialDraft) {
+  handleHandoffRestore(window.chariox.view.initialDraft);
+}
+
+if (window.chariox?.onNavigate) {
+  window.chariox.onNavigate((nav) => {
+    if (nav.route === 'compose') {
+      composer.open(state, { mode: 'new' });
+    } else if (nav.route === 'message' && nav.params?.messageId) {
+      void openConversation({ id: nav.params.messageId });
+    } else if (nav.route === 'outbox') {
+      composer.openOutbox(state.outboxPending);
+    } else if (nav.route === 'settings') {
+      settings.open(state, nav.params?.tab || 'setup');
+    }
+  });
+}
+
+async function startChangeFeedLoop() {
+  if (!window.chariox?.changes) return;
+  for (;;) {
+    try {
+      const feed = await window.chariox.changes(state.revision, 25000);
+      if (feed?.dropped || (Array.isArray(feed?.changes) && feed.changes.length > 0)) {
+        state.revision = feed.latest ?? state.revision;
+        await refreshAll();
+      }
+    } catch {
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+}
+
+applyDocumentTokens();
+void refreshAll().then(() => {
+  void startChangeFeedLoop();
+});
