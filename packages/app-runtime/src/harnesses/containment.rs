@@ -328,7 +328,16 @@ fn sync_back_staging_via_broker(
                     published: true,
                 });
             }
-            Err(err) => return Err(map_sync_error(err)),
+            Err(err) => {
+                if published_any {
+                    return Err(HarnessError::SyncBackPartialFailure {
+                        failed_path: rel.clone(),
+                        preserved_staging_dir: staging_root.to_path_buf(),
+                        reason: err.to_string(),
+                    });
+                }
+                return Err(map_sync_error(err));
+            }
         }
     }
 
@@ -367,7 +376,16 @@ fn sync_back_staging_via_broker(
                     published: true,
                 });
             }
-            Err(err) => return Err(map_sync_error(err)),
+            Err(err) => {
+                if published_any {
+                    return Err(HarnessError::SyncBackPartialFailure {
+                        failed_path: rel.clone(),
+                        preserved_staging_dir: staging_root.to_path_buf(),
+                        reason: err.to_string(),
+                    });
+                }
+                return Err(map_sync_error(err));
+            }
         }
     }
     Ok(())

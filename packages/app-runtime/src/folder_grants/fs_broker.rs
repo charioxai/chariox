@@ -740,25 +740,34 @@ fn publish_swap_verified(
             };
             if attempted_reverse_swap {
                 // Verify `stage_dir/tmp_name` STILL refers to our exact untouched staged temp
-                // inode (matching dev, ino, and staged_hash). If a newer host save replaced
-                // `leaf_c` between the identity check and the reverse swap, `stage_dir/tmp_name`
-                // now holds that newer host file — NEVER leave it hidden or report ordinary
-                // Conflict; preserve it under a visible recovery path!
-                let reverse_returned_our_staged_file =
-                    fstatat_nofollow(stage_dir, &staged.tmp_name)
-                        .is_ok_and(|st| st.st_dev == staged_dev && st.st_ino == staged_ino)
-                        && read_file_at_cstr(stage_dir, &staged.tmp_name, max_file_bytes)
-                            .is_ok_and(|bytes| {
-                                let actual: [u8; 32] = Sha256::digest(&bytes).into();
-                                actual == staged.staged_hash
-                            });
-                if reverse_returned_our_staged_file {
-                    staged.cleanup = StageCleanup::UnlinkStagedTemp;
-                    return Err(FolderGrantError::Conflict {
-                        path: staged.rel_path.clone(),
-                        reason: "file was modified concurrently on host; host edit preserved"
-                            .to_string(),
-                    });
+                // inode (matching dev, ino, and staged_hash) AND establish full unlink safety
+                // (zero open write FDs and zero writable shared mmaps on `staged_ino`!).
+                // If an editor opened `leaf_c` (`staged_ino`) during the brief visible window
+                // before the reverse swap — OR if a newer host save replaced `leaf_c` in the
+                // gap — NEVER unlink `stage_dir/tmp_name`; preserve it under a visible recovery
+                // path and return `PublishedRecoveryPreserved`!
+                let same_staged_inode = fstatat_nofollow(stage_dir, &staged.tmp_name)
+                    .is_ok_and(|st| st.st_dev == staged_dev && st.st_ino == staged_ino);
+                if same_staged_inode {
+                    if let DisplacedCheck::SafeToUnlink { _guard_fd } =
+                        verify_displaced_safe_to_unlink(
+                            stage_dir,
+                            &staged.tmp_name,
+                            staged.staged_hash,
+                            max_file_bytes,
+                            None,
+                        )
+                    {
+                        unsafe {
+                            libc::unlinkat(stage_dir, staged.tmp_name.as_ptr(), 0);
+                        }
+                        drop(_guard_fd);
+                        return Err(FolderGrantError::Conflict {
+                            path: staged.rel_path.clone(),
+                            reason: "file was modified concurrently on host; host edit preserved"
+                                .to_string(),
+                        });
+                    }
                 }
             }
 
@@ -908,7 +917,9 @@ impl NoOpenWriterGuard {
         match self {
             #[cfg(target_os = "linux")]
             Self::LinuxLease => unsafe { libc::fcntl(fd, libc::F_GETLEASE) == libc::F_RDLCK },
-            Self::ScanVerified => !inode_has_open_writer(st.st_dev, st.st_ino, fd).unwrap_or(true),
+            Self::ScanVerified => {
+                !inode_has_open_writer(st.st_dev, st.st_ino, fd, true).unwrap_or(true)
+            }
         }
     }
 }
@@ -920,7 +931,8 @@ fn acquire_no_open_writer_guard(
     #[cfg(target_os = "linux")]
     {
         // On Linux, `F_SETLEASE(F_RDLCK)` atomically verifies kernel-global
-        // `inode->i_writecount == 0` across all processes and UIDs.
+        // `inode->i_writecount == 0` across all processes, UIDs, open write FDs, AND
+        // closed-FD writable shared memory mappings (`MAP_SHARED | PROT_WRITE`).
         let rc = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) };
         if rc == 0 {
             return Ok(NoOpenWriterGuard::LinuxLease);
@@ -930,8 +942,9 @@ fn acquire_no_open_writer_guard(
             return Err(());
         }
         // Filesystem does not support leases (e.g. EINVAL/EOPNOTSUPP/EACCES): fall back to
-        // scanning `/proc/*/fd` for open write descriptors on `(st_dev, st_ino)`.
-        match inode_has_open_writer(st.st_dev, st.st_ino, fd) {
+        // scanning `/proc/*/fd` and `/proc/*/maps` for open write descriptors or writable
+        // shared mappings on `(st_dev, st_ino)`.
+        match inode_has_open_writer(st.st_dev, st.st_ino, fd, false) {
             Ok(false) => Ok(NoOpenWriterGuard::ScanVerified),
             Ok(true) | Err(()) => Err(()),
         }
@@ -939,7 +952,7 @@ fn acquire_no_open_writer_guard(
 
     #[cfg(target_os = "macos")]
     {
-        match inode_has_open_writer(st.st_dev, st.st_ino, fd) {
+        match inode_has_open_writer(st.st_dev, st.st_ino, fd, false) {
             Ok(false) => Ok(NoOpenWriterGuard::ScanVerified),
             Ok(true) | Err(()) => Err(()),
         }
@@ -957,8 +970,11 @@ fn inode_has_open_writer(
     target_dev: libc::dev_t,
     target_ino: libc::ino_t,
     ignore_self_fd: RawFd,
+    check_shared_mmaps: bool,
 ) -> std::result::Result<bool, ()> {
     let self_pid = std::process::id();
+    let target_dev_major = libc::major(target_dev);
+    let target_dev_minor = libc::minor(target_dev);
     let entries = std::fs::read_dir("/proc").map_err(|_| ())?;
     for entry in entries.flatten() {
         let Some(pid) = entry
@@ -968,35 +984,71 @@ fn inode_has_open_writer(
         else {
             continue;
         };
-        let Ok(fd_dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-            continue;
-        };
-        for fd_entry in fd_dir.flatten() {
-            let Some(fd_num) = fd_entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.parse::<RawFd>().ok())
-            else {
-                continue;
-            };
-            if pid == self_pid && fd_num == ignore_self_fd {
-                continue;
+        if let Ok(fd_dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+            for fd_entry in fd_dir.flatten() {
+                let Some(fd_num) = fd_entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.parse::<RawFd>().ok())
+                else {
+                    continue;
+                };
+                if pid == self_pid && fd_num == ignore_self_fd {
+                    continue;
+                }
+                let fd_path = fd_entry.path();
+                let Ok(meta) = std::fs::metadata(&fd_path) else {
+                    continue;
+                };
+                use std::os::unix::fs::MetadataExt;
+                if meta.dev() != target_dev || meta.ino() != target_ino {
+                    continue;
+                }
+                let Ok(info) = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd_num}"))
+                else {
+                    return Err(());
+                };
+                if let Some(flags_line) = info.lines().find_map(|l| l.strip_prefix("flags:")) {
+                    if let Ok(flags) = i32::from_str_radix(flags_line.trim(), 8) {
+                        if (flags & libc::O_ACCMODE) != libc::O_RDONLY {
+                            return Ok(true);
+                        }
+                    }
+                }
             }
-            let fd_path = fd_entry.path();
-            let Ok(meta) = std::fs::metadata(&fd_path) else {
-                continue;
-            };
-            use std::os::unix::fs::MetadataExt;
-            if meta.dev() != target_dev || meta.ino() != target_ino {
-                continue;
-            }
-            let Ok(info) = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd_num}")) else {
-                return Err(());
-            };
-            if let Some(flags_line) = info.lines().find_map(|l| l.strip_prefix("flags:")) {
-                if let Ok(flags) = i32::from_str_radix(flags_line.trim(), 8) {
-                    if (flags & libc::O_ACCMODE) != libc::O_RDONLY {
-                        return Ok(true);
+        }
+        if check_shared_mmaps {
+            if let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+                for line in maps.lines() {
+                    let mut parts = line.split_whitespace();
+                    let (_range, Some(perms), _offset, Some(dev_str), Some(ino_str)) = (
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                    ) else {
+                        continue;
+                    };
+                    // Shared writable file mapping (`w` + `s`, e.g. `rw-s`).
+                    if !perms.contains('w') || !perms.ends_with('s') {
+                        continue;
+                    }
+                    let Ok(ino) = ino_str.parse::<u64>() else {
+                        continue;
+                    };
+                    if ino != target_ino {
+                        continue;
+                    }
+                    if let Some((maj_s, min_s)) = dev_str.split_once(':') {
+                        if let (Ok(maj), Ok(min)) = (
+                            u32::from_str_radix(maj_s, 16),
+                            u32::from_str_radix(min_s, 16),
+                        ) {
+                            if maj == target_dev_major && min == target_dev_minor {
+                                return Ok(true);
+                            }
+                        }
                     }
                 }
             }
@@ -1027,10 +1079,17 @@ fn inode_has_open_writer(
     target_dev: libc::dev_t,
     target_ino: libc::ino_t,
     ignore_self_fd: RawFd,
+    check_shared_mmaps: bool,
 ) -> std::result::Result<bool, ()> {
     const PROC_UID_ONLY: u32 = 4;
     const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+    const PROC_PIDREGIONINFO: libc::c_int = 7;
+    const PROC_PIDREGIONPATHINFO: libc::c_int = 8;
     const FWRITE_FLAG: u32 = 0x2;
+    const VM_PROT_WRITE: u32 = 0x2;
+    const SM_COW: u32 = 1;
+    const SM_EMPTY: u32 = 3;
+
     let uid = unsafe { libc::geteuid() };
     let nbytes = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
     if nbytes <= 0 {
@@ -1059,53 +1118,142 @@ fn inode_has_open_writer(
         }
         let fd_bytes =
             unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-        if fd_bytes <= 0 {
-            continue;
-        }
-        let fd_cap = ((fd_bytes as usize) / fd_entry_size).min(4096) + 8;
-        let mut fds = vec![
-            libc::proc_fdinfo {
-                proc_fd: 0,
-                proc_fdtype: 0,
-            };
-            fd_cap
-        ];
-        let actual_fd_bytes = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDLISTFDS,
-                0,
-                fds.as_mut_ptr().cast(),
-                (fds.len() * fd_entry_size) as libc::c_int,
-            )
-        };
-        if actual_fd_bytes <= 0 {
-            continue;
-        }
-        let actual_fds = (actual_fd_bytes as usize) / fd_entry_size;
-        for fd_info in &fds[..actual_fds] {
-            if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
-                continue;
-            }
-            if pid == self_pid && fd_info.proc_fd == ignore_self_fd {
-                continue;
-            }
-            let mut vinfo: MacosVnodeFdInfo = unsafe { std::mem::zeroed() };
-            let rc = unsafe {
-                libc::proc_pidfdinfo(
+        if fd_bytes > 0 {
+            let fd_cap = ((fd_bytes as usize) / fd_entry_size).min(4096) + 8;
+            let mut fds = vec![
+                libc::proc_fdinfo {
+                    proc_fd: 0,
+                    proc_fdtype: 0,
+                };
+                fd_cap
+            ];
+            let actual_fd_bytes = unsafe {
+                libc::proc_pidinfo(
                     pid,
-                    fd_info.proc_fd,
-                    PROC_PIDFDVNODEINFO,
-                    (&mut vinfo as *mut MacosVnodeFdInfo).cast(),
-                    std::mem::size_of::<MacosVnodeFdInfo>() as libc::c_int,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    fds.as_mut_ptr().cast(),
+                    (fds.len() * fd_entry_size) as libc::c_int,
                 )
             };
-            if rc > 0
-                && (vinfo.pfi.fi_openflags & FWRITE_FLAG) != 0
-                && vinfo.pvi.vi_stat.vst_dev == target_dev as u32
-                && vinfo.pvi.vi_stat.vst_ino == target_ino
-            {
-                return Ok(true);
+            if actual_fd_bytes > 0 {
+                let actual_fds = (actual_fd_bytes as usize) / fd_entry_size;
+                for fd_info in &fds[..actual_fds] {
+                    if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                        continue;
+                    }
+                    if pid == self_pid && fd_info.proc_fd == ignore_self_fd {
+                        continue;
+                    }
+                    let mut vinfo: MacosVnodeFdInfo = unsafe { std::mem::zeroed() };
+                    let rc = unsafe {
+                        libc::proc_pidfdinfo(
+                            pid,
+                            fd_info.proc_fd,
+                            PROC_PIDFDVNODEINFO,
+                            (&mut vinfo as *mut MacosVnodeFdInfo).cast(),
+                            std::mem::size_of::<MacosVnodeFdInfo>() as libc::c_int,
+                        )
+                    };
+                    if rc > 0
+                        && (vinfo.pfi.fi_openflags & FWRITE_FLAG) != 0
+                        && vinfo.pvi.vi_stat.vst_dev == target_dev as u32
+                        && vinfo.pvi.vi_stat.vst_ino == target_ino
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+
+        // Also detect writable shared memory mappings (`MAP_SHARED | PROT_WRITE`) whose
+        // underlying file descriptor was already closed (`close(fd)` after `mmap()`).
+        if check_shared_mmaps {
+            #[repr(C)]
+            struct MacosProcRegionInfo {
+                pri_protection: u32,
+                pri_max_protection: u32,
+                pri_inheritance: u32,
+                pri_flags: u32,
+                pri_offset: u64,
+                pri_behavior: u32,
+                pri_user_wired_count: u32,
+                pri_user_tag: u32,
+                pri_pages_resident: u32,
+                pri_pages_shared_now_private: u32,
+                pri_pages_swapped_out: u32,
+                pri_pages_dirtied: u32,
+                pri_ref_count: u32,
+                pri_shadow_depth: u32,
+                pri_share_mode: u32,
+                pri_private_pages_resident: u32,
+                pri_shared_pages_resident: u32,
+                pri_obj_id: u32,
+                pri_depth: u32,
+                pri_address: u64,
+                pri_size: u64,
+            }
+            #[repr(C)]
+            struct MacosVnodeInfoPath {
+                vip_vi: libc::vnode_info,
+                vip_path: [libc::c_char; 1024],
+            }
+            #[repr(C)]
+            struct MacosProcRegionWithPathInfo {
+                prp_prinfo: MacosProcRegionInfo,
+                prp_vip: MacosVnodeInfoPath,
+            }
+            const _: () = assert!(std::mem::size_of::<MacosProcRegionInfo>() == 96);
+            const _: () = assert!(std::mem::size_of::<MacosVnodeInfoPath>() == 1176);
+            const _: () = assert!(std::mem::size_of::<MacosProcRegionWithPathInfo>() == 1272);
+
+            let mut addr: u64 = 0;
+            loop {
+                let mut ri: MacosProcRegionInfo = unsafe { std::mem::zeroed() };
+                clear_errno();
+                let rc = unsafe {
+                    libc::proc_pidinfo(
+                        pid,
+                        PROC_PIDREGIONINFO,
+                        addr,
+                        (&mut ri as *mut MacosProcRegionInfo).cast(),
+                        std::mem::size_of::<MacosProcRegionInfo>() as libc::c_int,
+                    )
+                };
+                if rc <= 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if addr == 0 && matches!(err, Some(libc::EPERM) | Some(libc::EACCES)) {
+                        return Err(());
+                    }
+                    break;
+                }
+                if (ri.pri_max_protection & VM_PROT_WRITE) != 0
+                    && ri.pri_share_mode != SM_COW
+                    && ri.pri_share_mode != SM_EMPTY
+                    && ri.pri_obj_id != 0
+                {
+                    let mut rpi: MacosProcRegionWithPathInfo = unsafe { std::mem::zeroed() };
+                    let prc = unsafe {
+                        libc::proc_pidinfo(
+                            pid,
+                            PROC_PIDREGIONPATHINFO,
+                            ri.pri_address,
+                            (&mut rpi as *mut MacosProcRegionWithPathInfo).cast(),
+                            std::mem::size_of::<MacosProcRegionWithPathInfo>() as libc::c_int,
+                        )
+                    };
+                    if prc > 0
+                        && rpi.prp_vip.vip_vi.vi_stat.vst_dev == target_dev as u32
+                        && rpi.prp_vip.vip_vi.vi_stat.vst_ino == target_ino
+                    {
+                        return Ok(true);
+                    }
+                }
+                let next = ri.pri_address.saturating_add(ri.pri_size);
+                if next <= addr {
+                    break;
+                }
+                addr = next;
             }
         }
     }

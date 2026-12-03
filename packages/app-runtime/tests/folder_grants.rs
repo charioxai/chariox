@@ -1393,3 +1393,264 @@ fn cas_reverse_swap_gap_preserves_newer_host_file_under_visible_recovery_path() 
         "unexpected hidden temp files left behind after reverse-swap gap recovery: {hidden_leftovers:?}"
     );
 }
+
+#[test]
+fn cas_reverse_swap_preserves_staged_inode_when_native_editor_opens_it_before_reverse_swap() {
+    use sha2::{Digest, Sha256};
+    use std::io::{Seek, SeekFrom, Write};
+    use std::sync::{Arc, Mutex};
+
+    let tmp = TempDir::new("cas-reverse-swap-editor");
+    let granted = tmp.path().join("workspace");
+    fs::create_dir_all(&granted).unwrap();
+    fs::write(granted.join("rev-editor.md"), b"v1-base").unwrap();
+    let v1_hash: [u8; 32] = Sha256::digest(b"v1-base").into();
+
+    let store = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let grant = store
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-1".to_string(),
+            label: "Reverse Swap Editor".to_string(),
+            root_path: granted.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    // 1. Host edits `rev-editor.md` to v2 before exchange (forcing reverse swap rollback).
+    // 2. While `staged_ino` is briefly exposed at `rev-editor.md` (before reverse swap),
+    //    a native editor opens `rev-editor.md` with O_RDWR (no writes yet).
+    // 3. Broker reverse-swaps v2 back to `rev-editor.md`, sees `staged_ino` now at the temp
+    //    name has an active writer, and MUST preserve it at a visible recovery path instead
+    //    of unlinking it.
+    let target_pre = granted.join("rev-editor.md");
+    let target_open = granted.join("rev-editor.md");
+    let held_editor_fd: Arc<Mutex<Option<fs::File>>> = Arc::new(Mutex::new(None));
+    let held_editor_fd_hook = Arc::clone(&held_editor_fd);
+    let err = store
+        .write_file_if_base_matches_with_reverse_swap_gap_hook(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "rev-editor.md",
+            b"harness-v2",
+            v1_hash,
+            move || {
+                fs::write(&target_pre, b"host-v2-displaced").unwrap();
+                Ok(())
+            },
+            move || {
+                let fd = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&target_open)
+                    .unwrap();
+                *held_editor_fd_hook.lock().unwrap() = Some(fd);
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "PUBLISHED_RECOVERY_PRESERVED");
+    assert!(err.is_post_publish_uncertain());
+    let recovery_path = match err {
+        FolderGrantError::PublishedRecoveryPreserved {
+            path,
+            recovery_path,
+            ..
+        } => {
+            assert_eq!(path, "rev-editor.md");
+            recovery_path
+        }
+        other => panic!("expected PublishedRecoveryPreserved, got {other:?}"),
+    };
+
+    // Native editor saves through its open FD AFTER the broker returned.
+    {
+        let mut guard = held_editor_fd.lock().unwrap();
+        let fd = guard.as_mut().expect("editor FD was opened");
+        fd.set_len(0).unwrap();
+        fd.seek(SeekFrom::Start(0)).unwrap();
+        fd.write_all(b"editor-saved-on-staged-inode").unwrap();
+        fd.sync_all().unwrap();
+    }
+    drop(held_editor_fd);
+
+    assert_eq!(
+        fs::read(granted.join("rev-editor.md")).unwrap(),
+        b"host-v2-displaced",
+        "live path must hold restored host-v2"
+    );
+    assert_eq!(
+        fs::read(granted.join(&recovery_path)).unwrap(),
+        b"editor-saved-on-staged-inode",
+        "native editor save on briefly visible staged inode must survive at visible recovery path"
+    );
+    let hidden_leftovers: Vec<String> = fs::read_dir(&granted)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(".chariox-stage-"))
+        .collect();
+    assert!(
+        hidden_leftovers.is_empty(),
+        "unexpected hidden temp files left behind: {hidden_leftovers:?}"
+    );
+}
+
+#[test]
+fn cas_write_and_remove_preserve_displaced_inode_when_closed_fd_writable_shared_mmap_exists() {
+    use sha2::{Digest, Sha256};
+    use std::os::fd::AsRawFd;
+
+    let tmp = TempDir::new("cas-closed-fd-mmap");
+    let granted = tmp.path().join("workspace");
+    fs::create_dir_all(&granted).unwrap();
+    let initial = b"v1-base-padding-for-mmap";
+    let updated_write = b"MMAP-WRITE-AFTER-CLOSE!!";
+    let updated_remove = b"MMAP-REMOV-AFTER-CLOSE!!";
+    assert_eq!(initial.len(), updated_write.len());
+    assert_eq!(initial.len(), updated_remove.len());
+
+    fs::write(granted.join("mmap-doc.md"), initial).unwrap();
+    fs::write(granted.join("mmap-del.md"), initial).unwrap();
+    let v1_hash: [u8; 32] = Sha256::digest(initial).into();
+
+    let store = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let grant = store
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-1".to_string(),
+            label: "Closed-FD Writable Shared Mmap".to_string(),
+            root_path: granted.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    // Case 1 (Write): map `mmap-doc.md` with MAP_SHARED | PROT_WRITE, then IMMEDIATELY close
+    // the file descriptor so zero open FDs exist before CAS write runs.
+    let map_write_ptr = {
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(granted.join("mmap-doc.md"))
+            .unwrap();
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                initial.len(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED, "mmap(MAP_SHARED|PROT_WRITE) failed");
+        drop(f);
+        ptr
+    };
+
+    let err = store
+        .write_file_if_base_matches(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "mmap-doc.md",
+            b"harness-v2",
+            Some(v1_hash),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "PUBLISHED_RECOVERY_PRESERVED");
+    assert!(err.is_post_publish_uncertain());
+    let write_recovery = match err {
+        FolderGrantError::PublishedRecoveryPreserved {
+            path,
+            recovery_path,
+            ..
+        } => {
+            assert_eq!(path, "mmap-doc.md");
+            recovery_path
+        }
+        other => panic!("expected PublishedRecoveryPreserved, got {other:?}"),
+    };
+
+    // Write through the still-live writable shared mapping AFTER CAS write returned!
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            updated_write.as_ptr(),
+            map_write_ptr as *mut u8,
+            updated_write.len(),
+        );
+        assert_eq!(
+            libc::msync(map_write_ptr, updated_write.len(), libc::MS_SYNC),
+            0
+        );
+        assert_eq!(libc::munmap(map_write_ptr, updated_write.len()), 0);
+    }
+    assert_eq!(
+        fs::read(granted.join("mmap-doc.md")).unwrap(),
+        b"harness-v2"
+    );
+    assert_eq!(
+        fs::read(granted.join(&write_recovery)).unwrap(),
+        updated_write,
+        "bytes written via closed-FD writable shared mmap must survive at recovery path"
+    );
+
+    // Case 2 (Remove): map `mmap-del.md` with MAP_SHARED | PROT_WRITE, close FD immediately,
+    // then run CAS remove.
+    let map_del_ptr = {
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(granted.join("mmap-del.md"))
+            .unwrap();
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                initial.len(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED, "mmap(MAP_SHARED|PROT_WRITE) failed");
+        drop(f);
+        ptr
+    };
+
+    let err = store
+        .remove_file_if_base_matches("owner-1", "inst-1", &grant.grant_id, "mmap-del.md", v1_hash)
+        .unwrap_err();
+    assert_eq!(err.code(), "PUBLISHED_RECOVERY_PRESERVED");
+    assert!(err.is_post_publish_uncertain());
+    let del_recovery = match err {
+        FolderGrantError::PublishedRecoveryPreserved {
+            path,
+            recovery_path,
+            ..
+        } => {
+            assert_eq!(path, "mmap-del.md");
+            recovery_path
+        }
+        other => panic!("expected PublishedRecoveryPreserved, got {other:?}"),
+    };
+
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            updated_remove.as_ptr(),
+            map_del_ptr as *mut u8,
+            updated_remove.len(),
+        );
+        assert_eq!(
+            libc::msync(map_del_ptr, updated_remove.len(), libc::MS_SYNC),
+            0
+        );
+        assert_eq!(libc::munmap(map_del_ptr, updated_remove.len()), 0);
+    }
+    assert!(!granted.join("mmap-del.md").exists());
+    assert_eq!(
+        fs::read(granted.join(&del_recovery)).unwrap(),
+        updated_remove,
+        "bytes written via closed-FD writable shared mmap during remove must survive at recovery path"
+    );
+}

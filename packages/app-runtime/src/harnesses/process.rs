@@ -108,7 +108,14 @@ struct ExecutionDomainState {
 
 struct DomainScan {
     members: Vec<(u32, String)>,
+    unstable: bool,
     unverified_reason: Option<String>,
+}
+
+impl DomainScan {
+    fn is_clean_and_stable(&self) -> bool {
+        self.members.is_empty() && !self.unstable && self.unverified_reason.is_none()
+    }
 }
 
 /// Tracks a harness process and its entire OS-enforced execution domain:
@@ -133,7 +140,7 @@ impl ExecutionDomainHandle {
     fn new_linux(root_pid: u32, subreaper_pid: u32, cgroup: Option<Arc<LinuxCgroup>>) -> Self {
         let mut known_members = HashMap::new();
         let mut root_started = None;
-        if let Some(snapshot) = snapshot_processes() {
+        if let Some((snapshot, _)) = snapshot_processes() {
             if let Some(root) = snapshot.get(&root_pid) {
                 root_started = Some(root.started.clone());
                 known_members.insert(root_pid, root.started.clone());
@@ -156,7 +163,7 @@ impl ExecutionDomainHandle {
     fn new_unix(root_pid: u32, #[cfg(target_os = "macos")] domain_token: String) -> Self {
         let mut known_members = HashMap::new();
         let mut root_started = None;
-        if let Some(snapshot) = snapshot_processes() {
+        if let Some((snapshot, _)) = snapshot_processes() {
             if let Some(root) = snapshot.get(&root_pid) {
                 root_started = Some(root.started.clone());
                 known_members.insert(root_pid, root.started.clone());
@@ -165,7 +172,7 @@ impl ExecutionDomainHandle {
         #[cfg(target_os = "macos")]
         let domain_mach_marker = std::ffi::CString::new(format!(
             "{}{domain_token}",
-            super::containment::MACOS_DOMAIN_MACH_PREFIX
+            crate::harnesses::containment::MACOS_DOMAIN_MACH_PREFIX
         ))
         .expect("hex domain token contains no NUL");
         Self {
@@ -219,24 +226,42 @@ impl ExecutionDomainHandle {
             }
         }
         let initial = self.collect_live_members(include_root, root_reaped);
-        if initial.members.is_empty() && initial.unverified_reason.is_none() {
-            return Ok(());
+        if initial.is_clean_and_stable() {
+            // Require two consecutive stable empty scans so a member that spawned a child
+            // right as it exited during the first scan cannot escape undetected.
+            let confirm = self.collect_live_members(include_root, root_reaped);
+            if confirm.is_clean_and_stable() {
+                return Ok(());
+            }
         }
         for (pid, started) in &initial.members {
             signal_verified_member(*pid, started, libc::SIGTERM);
         }
         let deadline = Instant::now() + TERM_GRACE_PERIOD;
+        let mut grace_stable_empty = 0usize;
         while Instant::now() < deadline {
             let scan = self.collect_live_members(include_root, root_reaped);
-            if scan.members.is_empty() && scan.unverified_reason.is_none() {
-                return Ok(());
+            if scan.is_clean_and_stable() {
+                grace_stable_empty += 1;
+                if grace_stable_empty >= 2 {
+                    return Ok(());
+                }
+                continue;
             }
-            if scan.members.is_empty() {
+            grace_stable_empty = 0;
+            if scan.members.is_empty() && !scan.unstable {
                 break;
+            }
+            if !scan.members.is_empty() {
+                for (pid, started) in &scan.members {
+                    signal_verified_member(*pid, started, libc::SIGTERM);
+                }
             }
             std::thread::sleep(KILL_POLL_INTERVAL);
         }
         let mut last_unverified: Option<String> = None;
+        let mut last_unstable = false;
+        let mut stable_empty_scans = 0usize;
         for _ in 0..MAX_KILL_ROUNDS {
             #[cfg(target_os = "linux")]
             {
@@ -253,23 +278,39 @@ impl ExecutionDomainHandle {
                 }
             }
             let scan = self.collect_live_members(include_root, root_reaped);
-            if scan.members.is_empty() && scan.unverified_reason.is_none() {
-                return Ok(());
+            if scan.is_clean_and_stable() {
+                stable_empty_scans += 1;
+                if stable_empty_scans >= 2 {
+                    return Ok(());
+                }
+                continue;
             }
-            last_unverified = scan.unverified_reason;
+            stable_empty_scans = 0;
+            last_unstable = scan.unstable;
+            if scan.unverified_reason.is_some() {
+                last_unverified = scan.unverified_reason;
+            }
             for (pid, started) in &scan.members {
                 signal_verified_member(*pid, started, libc::SIGKILL);
             }
             std::thread::sleep(KILL_POLL_INTERVAL);
         }
         let final_scan = self.collect_live_members(include_root, root_reaped);
-        if final_scan.members.is_empty() && final_scan.unverified_reason.is_none() {
-            return Ok(());
+        if final_scan.is_clean_and_stable() {
+            let confirm = self.collect_live_members(include_root, root_reaped);
+            if confirm.is_clean_and_stable() {
+                return Ok(());
+            }
         }
         if let Some(reason) = final_scan.unverified_reason.or(last_unverified) {
             return Err(HarnessError::Io(io::Error::other(format!(
                 "harness domain teardown could not verify quiescence: {reason}"
             ))));
+        }
+        if final_scan.unstable || last_unstable {
+            return Err(HarnessError::Io(io::Error::other(
+                "harness domain teardown could not achieve a stable quiescent scan (disappearing candidates)",
+            )));
         }
         Err(HarnessError::Io(io::Error::other(format!(
             "harness execution domain still has {} live process(es) after SIGKILL",
@@ -278,7 +319,7 @@ impl ExecutionDomainHandle {
     }
 
     fn collect_live_members(&self, include_root: bool, root_reaped: bool) -> DomainScan {
-        let Some(processes) = snapshot_processes() else {
+        let Some((processes, mut unstable)) = snapshot_processes() else {
             let mut fallback = Vec::new();
             if include_root && !root_reaped {
                 let state = self.state.lock().expect("domain lock poisoned");
@@ -291,6 +332,7 @@ impl ExecutionDomainHandle {
             }
             return DomainScan {
                 members: fallback,
+                unstable: true,
                 unverified_reason: Some(
                     "unable to inspect live process table during harness teardown".to_string(),
                 ),
@@ -303,6 +345,7 @@ impl ExecutionDomainHandle {
         if root_pid <= 1 || root_pid == self_pid {
             return DomainScan {
                 members: Vec::new(),
+                unstable: false,
                 unverified_reason: None,
             };
         }
@@ -318,6 +361,8 @@ impl ExecutionDomainHandle {
         let mut unverified_reason: Option<String> = None;
         #[cfg(not(target_os = "macos"))]
         let unverified_reason: Option<String> = None;
+        #[cfg(not(target_os = "macos"))]
+        let _ = &mut unstable;
         #[cfg(target_os = "linux")]
         let subreaper_pid = state.subreaper_pid;
 
@@ -373,9 +418,9 @@ impl ExecutionDomainHandle {
 
         // 5. macOS: catch detached/reparented (`setsid()` + double-fork) same-UID descendants
         //    strictly via kernel-enforced Seatbelt MACF per-run `mach-register` token queried
-        //    through `sandbox_check`. Inherited unconditionally across `fork()`, `setsid()`,
-        //    FD closure, `chdir("/")`, `env_clear()`, and `execve()` — cannot be dropped by any
-        //    descendant and never false-positives on unrelated or concurrently-launching processes.
+        //    through `sandbox_check`. Any candidate that disappears or changes start identity
+        //    before `sandbox_check` completes marks the scan `unstable = true` so teardown
+        //    rescans instead of mistaking a departed spawner for quiescence.
         #[cfg(target_os = "macos")]
         {
             let self_uid = unsafe { libc::getuid() };
@@ -388,16 +433,21 @@ impl ExecutionDomainHandle {
                 {
                     continue;
                 }
-                match macos_pid_in_seatbelt_domain(pid, &state.domain_mach_marker) {
-                    Ok(true) => {
+                match macos_pid_in_seatbelt_domain(pid, &info.started, &state.domain_mach_marker) {
+                    MacosDomainCheck::Member => {
                         domain_pids.insert(pid);
                     }
-                    Ok(false) => {}
-                    Err(err) => {
+                    MacosDomainCheck::NotMember => {}
+                    MacosDomainCheck::Disappeared => {
+                        unstable = true;
+                    }
+                    MacosDomainCheck::Error(err) => {
                         if unix_pid_alive(pid) && unverified_reason.is_none() {
                             unverified_reason = Some(format!(
                                 "macOS sandbox_check could not verify PID {pid}: {err}"
                             ));
+                        } else {
+                            unstable = true;
                         }
                     }
                 }
@@ -457,6 +507,7 @@ impl ExecutionDomainHandle {
         });
         DomainScan {
             members: live,
+            unstable,
             unverified_reason,
         }
     }
@@ -836,6 +887,7 @@ mod platform {
         /// reaps the per-run subreaper `S` (guaranteeing zero surviving processes), and
         /// drains any buffered output non-blockingly.
         pub(in super::super) fn terminate_and_wait(&mut self) -> Result<ProcessOutput> {
+            self.domain.terminate_all()?;
             if self.reaped {
                 return Ok(ProcessOutput {
                     exit_code: None,
@@ -844,7 +896,6 @@ mod platform {
                     stderr: Vec::new(),
                 });
             }
-            let teardown_res = self.domain.terminate_all();
             self.keepalive_w.take();
             let _ = waitpid_reap_status(self.subreaper_pid);
             self.reaped = true;
@@ -867,8 +918,6 @@ mod platform {
                 .take()
                 .map(drain_fd_nonblocking)
                 .unwrap_or_default();
-
-            teardown_res?;
 
             let (exit_code, signal) = wstatus_opt
                 .map(|raw| {
@@ -1402,7 +1451,6 @@ mod platform {
                 }
             },
             c"/proc/self/fd",
-            None,
         )
     }
 
@@ -1410,7 +1458,6 @@ mod platform {
         keep: &[RawFd],
         mut try_close_range: F,
         proc_fd_path: &std::ffi::CStr,
-        override_rlimit_cur: Option<Option<u64>>,
     ) -> std::result::Result<(), i32>
     where
         F: FnMut(u32, u32) -> std::result::Result<(), i32>,
@@ -1521,37 +1568,9 @@ mod platform {
             );
         }
 
-        // Final fallback ONLY when `RLIMIT_NOFILE` proves a finite upper bound <= 65536 so
-        // every possible open FD can be closed exhaustively. Otherwise fail closed (refuse
-        // to launch) rather than proceeding with unscrubbed descriptors.
-        let rlim_cur = match override_rlimit_cur {
-            Some(v) => v,
-            None => {
-                let mut lim = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0
-                    && lim.rlim_cur != libc::RLIM_INFINITY
-                {
-                    Some(lim.rlim_cur)
-                } else {
-                    None
-                }
-            }
-        };
-        if let Some(limit) = rlim_cur {
-            if limit <= 65536 {
-                let max_fd = limit as RawFd;
-                for fd in 0..max_fd {
-                    if !sorted[..uniq].contains(&fd) {
-                        libc::close(fd);
-                    }
-                }
-                return Ok(());
-            }
-        }
-
+        // Fail closed if neither `close_range` nor `/proc/self/fd` enumeration succeeded.
+        // Never fall back to `0..RLIMIT_NOFILE`: lowering soft `RLIMIT_NOFILE` only restricts
+        // new FD allocations and leaves already-open higher-numbered descriptors unclosed.
         Err(close_range_err.or(proc_err).unwrap_or(libc::EPERM))
     }
 
@@ -1729,6 +1748,16 @@ mod platform {
         }
 
         pub(in super::super) fn terminate_and_wait(&mut self) -> Result<ProcessOutput> {
+            if let Err(err) = self.domain.terminate_all() {
+                if let Some(mut child) = self.child.take() {
+                    if child.try_wait().ok().flatten().is_none() {
+                        // Keep unreaped live child so subsequent retry can kill & reap it
+                        // without blocking indefinitely here.
+                        self.child = Some(child);
+                    }
+                }
+                return Err(err);
+            }
             let Some(mut child) = self.child.take() else {
                 return Ok(ProcessOutput {
                     exit_code: None,
@@ -1739,12 +1768,6 @@ mod platform {
             };
             let stdout_fd = child.stdout.take().map(OwnedFd::from);
             let stderr_fd = child.stderr.take().map(OwnedFd::from);
-
-            if let Err(err) = self.domain.terminate_all() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err);
-            }
 
             let status = child.wait()?;
             let stdout = stdout_fd.map(drain_fd_nonblocking).unwrap_or_default();
@@ -1969,7 +1992,84 @@ fn linux_pid_matches_started(pid: u32, expected_started: &str) -> bool {
         .is_some_and(|info| !info.is_zombie && info.started == expected_started)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+const MACOS_PROC_UID_ONLY: u32 = 4;
+#[cfg(target_os = "macos")]
+const MACOS_SZOMB: u32 = 5;
+
+#[cfg(target_os = "macos")]
+fn macos_proc_bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let raw_pid = libc::pid_t::try_from(pid).ok()?;
+    if raw_pid <= 0 {
+        return None;
+    }
+    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut bsd as *mut libc::proc_bsdinfo).cast(),
+            std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+        )
+    };
+    if rc as usize >= std::mem::size_of::<libc::proc_bsdinfo>() {
+        Some(bsd)
+    } else {
+        None
+    }
+}
+
+/// Checks via `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID, pid)` whether `pid` is an
+/// already-dead unreaped zombie (`p_stat == SZOMB`). On macOS XNU, `proc_listpids`
+/// still returns unreaped zombies while `proc_pidinfo(PROC_PIDTBSDINFO)` returns `0`
+/// (`ESRCH`) for them; distinguishing zombies from truly disappeared live processes
+/// prevents our own unreaped root child from falsely flagging scans as unstable.
+#[cfg(target_os = "macos")]
+fn macos_pid_is_zombie(pid: u32) -> bool {
+    const KINFO_PROC_SIZE: usize = 648;
+    const KP_PROC_P_STAT_OFFSET: usize = 36;
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        raw_pid,
+    ];
+    let mut buf = [0u8; KINFO_PROC_SIZE];
+    let mut len = buf.len();
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    rc == 0 && len == KINFO_PROC_SIZE && u32::from(buf[KP_PROC_P_STAT_OFFSET]) == MACOS_SZOMB
+}
+
+#[cfg(target_os = "macos")]
+fn macos_format_started(bsd: &libc::proc_bsdinfo) -> String {
+    format!("{}:{}", bsd.pbi_start_tvsec, bsd.pbi_start_tvusec)
+}
+
+#[cfg(target_os = "macos")]
+fn unix_pid_matches_started(pid: u32, expected_started: &str) -> bool {
+    let Some(bsd) = macos_proc_bsd_info(pid) else {
+        return false;
+    };
+    bsd.pbi_status != MACOS_SZOMB && macos_format_started(&bsd) == expected_started
+}
+
+#[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
 fn unix_pid_matches_started(pid: u32, expected_started: &str) -> bool {
     let Ok(out) = std::process::Command::new("/bin/ps")
         .args(["-o", "state=,lstart=", "-p", &pid.to_string()])
@@ -2011,6 +2111,15 @@ fn unix_pid_alive(pid: u32) -> bool {
     io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+enum MacosDomainCheck {
+    Member,
+    NotMember,
+    Disappeared,
+    Error(io::Error),
+}
+
 /// Queries the macOS XNU Seatbelt MACF kernel policy to verify whether `pid` runs inside
 /// this harness run's exact Seatbelt sandbox profile.
 ///
@@ -2021,14 +2130,16 @@ fn unix_pid_alive(pid: u32) -> bool {
 /// 3. `sandbox_check(pid, "mach-register", GLOBAL_NAME | NO_REPORT, deny_probe) == 1`
 ///    (unrelated `(allow default)` sandboxes are excluded because our profile denies default).
 ///
-/// Seatbelt profiles are kernel-enforced and inherited unconditionally across `fork()`,
-/// `setsid()`, double-fork (reparenting to PID 1), closing all FDs, `chdir("/")`, wiping the
-/// environment, and `execve()`.
+/// If `pid` disappears (`ESRCH`) OR its exact microsecond start time changes before or during
+/// the policy check (e.g. a detached domain member spawned a helper and exited right after
+/// enumeration), returns `MacosDomainCheck::Disappeared` so teardown treats the scan as
+/// unstable and rescans instead of mistaking a departed spawner for quiescence.
 #[cfg(target_os = "macos")]
 fn macos_pid_in_seatbelt_domain(
     pid: u32,
+    expected_started: &str,
     domain_mach_marker: &std::ffi::CStr,
-) -> std::result::Result<bool, io::Error> {
+) -> MacosDomainCheck {
     extern "C" {
         fn sandbox_check(
             pid: libc::pid_t,
@@ -2042,18 +2153,22 @@ fn macos_pid_in_seatbelt_domain(
     const SANDBOX_CHECK_NO_REPORT: libc::c_int = 0x4000_0000;
 
     let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
-        return Ok(false);
+        return MacosDomainCheck::NotMember;
     };
     let is_sb = unsafe { sandbox_check(raw_pid, std::ptr::null(), SANDBOX_FILTER_NONE) };
     if is_sb == 0 {
-        return Ok(false);
+        return if unix_pid_matches_started(pid, expected_started) {
+            MacosDomainCheck::NotMember
+        } else {
+            MacosDomainCheck::Disappeared
+        };
     }
     if is_sb < 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(false);
+            return MacosDomainCheck::Disappeared;
         }
-        return Err(err);
+        return MacosDomainCheck::Error(err);
     }
 
     let op = c"mach-register";
@@ -2063,12 +2178,19 @@ fn macos_pid_in_seatbelt_domain(
     if allow_rc < 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(false);
+            return MacosDomainCheck::Disappeared;
         }
-        return Err(err);
+        return MacosDomainCheck::Error(err);
     }
     if allow_rc != 0 {
-        return Ok(false);
+        // On macOS, `sandbox_check` for a just-exited PID can return `1` (denied) with
+        // errno=0 instead of `ESRCH`. Re-check exact microsecond start identity so a
+        // departing spawner is NEVER mistaken for a live non-member!
+        return if unix_pid_matches_started(pid, expected_started) {
+            MacosDomainCheck::NotMember
+        } else {
+            MacosDomainCheck::Disappeared
+        };
     }
 
     let deny_probe = std::ffi::CString::new(super::containment::MACOS_DOMAIN_MACH_DENY_PROBE)
@@ -2077,14 +2199,22 @@ fn macos_pid_in_seatbelt_domain(
     if deny_rc < 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(false);
+            return MacosDomainCheck::Disappeared;
         }
-        return Err(err);
+        return MacosDomainCheck::Error(err);
     }
-    Ok(deny_rc == 1)
+    if deny_rc == 1 {
+        MacosDomainCheck::Member
+    } else if unix_pid_matches_started(pid, expected_started) {
+        MacosDomainCheck::NotMember
+    } else {
+        MacosDomainCheck::Disappeared
+    }
 }
 
-fn snapshot_processes() -> Option<BTreeMap<u32, ProcInfo>> {
+/// Snapshots live processes, returning `(process_map, unstable)` where `unstable == true`
+/// indicates an enumerated process disappeared before its metadata could be inspected.
+fn snapshot_processes() -> Option<(BTreeMap<u32, ProcInfo>, bool)> {
     #[cfg(target_os = "linux")]
     {
         let mut out = BTreeMap::new();
@@ -2104,10 +2234,63 @@ fn snapshot_processes() -> Option<BTreeMap<u32, ProcInfo>> {
                 out.insert(pid, info);
             }
         }
-        Some(out)
+        Some((out, false))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let uid = unsafe { libc::getuid() };
+        let nbytes =
+            unsafe { libc::proc_listpids(MACOS_PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
+        if nbytes <= 0 {
+            return None;
+        }
+        let cap = (nbytes as usize / std::mem::size_of::<libc::pid_t>()) + 64;
+        let mut pids = vec![0 as libc::pid_t; cap];
+        let actual_bytes = unsafe {
+            libc::proc_listpids(
+                MACOS_PROC_UID_ONLY,
+                uid,
+                pids.as_mut_ptr().cast(),
+                (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+            )
+        };
+        if actual_bytes <= 0 {
+            return None;
+        }
+        let count = actual_bytes as usize / std::mem::size_of::<libc::pid_t>();
+        let mut out = BTreeMap::new();
+        let mut unstable = false;
+        for &raw_pid in &pids[..count] {
+            if raw_pid <= 0 {
+                continue;
+            }
+            let pid = raw_pid as u32;
+            let Some(bsd) = macos_proc_bsd_info(pid) else {
+                // On macOS XNU, `proc_listpids` still includes unreaped zombies while
+                // `proc_pidinfo(PROC_PIDTBSDINFO)` returns 0 for them. Only mark the scan
+                // unstable when an enumerated PID actually vanished or failed inspection
+                // without being an already-dead zombie.
+                if !macos_pid_is_zombie(pid) {
+                    unstable = true;
+                }
+                continue;
+            };
+            out.insert(
+                pid,
+                ProcInfo {
+                    ppid: bsd.pbi_ppid,
+                    pgid: bsd.pbi_pgid,
+                    uid: bsd.pbi_uid,
+                    started: macos_format_started(&bsd),
+                    is_zombie: bsd.pbi_status == MACOS_SZOMB,
+                },
+            );
+        }
+        Some((out, unstable))
+    }
+
+    #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
     {
         let output = std::process::Command::new("/bin/ps")
             .args(["-axo", "pid=,ppid=,pgid=,uid=,state=,lstart="])
@@ -2147,14 +2330,12 @@ fn snapshot_processes() -> Option<BTreeMap<u32, ProcInfo>> {
                 ProcInfo {
                     ppid,
                     pgid,
-                    #[cfg(target_os = "macos")]
-                    uid,
                     started,
                     is_zombie: state_s.starts_with('Z'),
                 },
             );
         }
-        Some(out)
+        Some((out, false))
     }
 }
 
@@ -2385,7 +2566,6 @@ mod tests {
                     &[ack_w_raw],
                     |_, _| Err(libc::EPERM),
                     c"/proc/self/fd",
-                    None,
                 );
                 let byte = match res {
                     Ok(()) => {
@@ -2419,18 +2599,97 @@ mod tests {
             libc::waitpid(child, &mut st, 0);
         }
 
-        // Part 2: When `close_range` returns `EPERM`, `/proc/self/fd` is unavailable, AND
-        // `RLIMIT_NOFILE` cannot bound the descriptor table (e.g. > 65536), scrubbing MUST
-        // fail closed with `Err(EPERM)` rather than silently returning Ok.
-        let res = unsafe {
-            platform::close_all_fds_except_with(
-                &[0, 1, 2],
-                |_, _| Err(libc::EPERM),
-                c"/nonexistent-proc-self-fd",
-                Some(Some(1_048_576)),
-            )
-        };
-        assert_eq!(res, Err(libc::EPERM));
+        // Part 2: When BOTH `close_range` and `/proc/self/fd` fail — even when soft
+        // `RLIMIT_NOFILE` was lowered below an already-open high FD (200 > 64) — scrubbing
+        // MUST fail closed with `Err(EPERM)` instead of looping `0..rlim_cur` and silently
+        // succeeding while FD 200 stays open!
+        let (high_ack_r, high_ack_w) = create_cloexec_pipe().expect("high ack pipe");
+        let high_ack_w_raw = high_ack_w.as_raw_fd();
+        let child2 = unsafe { libc::fork() };
+        assert!(child2 >= 0, "fork failed");
+        if child2 == 0 {
+            unsafe {
+                let mut fds = [0 as libc::c_int; 2];
+                if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+                    let _ = write_all_fd(high_ack_w_raw, b"P");
+                    libc::_exit(1);
+                }
+                let high_fd = libc::fcntl(fds[1], libc::F_DUPFD_CLOEXEC, 200);
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+                if high_fd < 200 {
+                    let _ = write_all_fd(high_ack_w_raw, b"D");
+                    libc::_exit(1);
+                }
+                let mut lim = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+                    let _ = write_all_fd(high_ack_w_raw, b"G");
+                    libc::_exit(1);
+                }
+                lim.rlim_cur = 64.min(lim.rlim_max);
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+                let res = platform::close_all_fds_except_with(
+                    &[high_ack_w_raw],
+                    |_, _| Err(libc::EPERM),
+                    c"/nonexistent-proc-self-fd",
+                );
+                let byte = if res == Err(libc::EPERM) { b'F' } else { b'S' };
+                let _ = write_all_fd(high_ack_w_raw, &[byte]);
+                libc::_exit(0);
+            }
+        }
+        drop(high_ack_w);
+        let mut ack2 = [0u8; 1];
+        assert_eq!(read_one_fd(high_ack_r.as_raw_fd(), &mut ack2).unwrap(), 1);
+        let mut st2: libc::c_int = 0;
+        unsafe {
+            libc::waitpid(child2, &mut st2, 0);
+        }
+        assert_eq!(
+            ack2[0], b'F',
+            "close_all_fds_except must fail closed with EPERM when both close_range and /proc/self/fd fail (even with lowered soft RLIMIT_NOFILE < open high FD)"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_disappearing_candidate_during_scan_is_detected_as_disappeared() {
+        let marker = std::ffi::CString::new(format!(
+            "{}deadbeefdeadbeefdeadbeefdeadbeef",
+            crate::harnesses::containment::MACOS_DOMAIN_MACH_PREFIX
+        ))
+        .unwrap();
+
+        // Spawn a short-lived child, record its exact start time from PROC_PIDTBSDINFO, let
+        // it exit & get reaped, then check `macos_pid_in_seatbelt_domain`: MUST return
+        // `Disappeared` (never `NotMember`) so teardown treats the scan as unstable and rescans!
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("0.05")
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+        let bsd = macos_proc_bsd_info(pid).expect("bsd info while child is live");
+        let started = macos_format_started(&bsd);
+        // While live, unsandboxed child is cleanly `NotMember`.
+        assert!(matches!(
+            macos_pid_in_seatbelt_domain(pid, &started, &marker),
+            MacosDomainCheck::NotMember
+        ));
+        // Wrong start identity on a live PID (simulating PID reuse) MUST be `Disappeared`.
+        assert!(matches!(
+            macos_pid_in_seatbelt_domain(pid, "0:0", &marker),
+            MacosDomainCheck::Disappeared
+        ));
+        let _ = child.wait();
+        // After child exits, even if `sandbox_check` returns 1 (denied) with errno=0 instead
+        // of ESRCH, `macos_pid_in_seatbelt_domain` MUST return `Disappeared`!
+        assert!(matches!(
+            macos_pid_in_seatbelt_domain(pid, &started, &marker),
+            MacosDomainCheck::Disappeared
+        ));
     }
 
     #[cfg(target_os = "linux")]

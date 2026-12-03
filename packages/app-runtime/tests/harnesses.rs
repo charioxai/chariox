@@ -2181,3 +2181,142 @@ fn sync_back_recovery_preserved_exposes_host_recovery_path_on_wait_and_cancel() 
     }
     assert_eq!(fs::read(workspace.join("note.txt")).unwrap(), b"harness-v2");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sync_back_partial_failure_after_first_publish_preserves_staging_for_wait_and_cancel() {
+    use chariox_app_runtime::folder_grants::FolderQuotas;
+
+    let tmp = TempDir::new("sync-back-partial-failure");
+    let quotas = FolderQuotas {
+        max_file_bytes: 64,
+        ..FolderQuotas::default()
+    };
+    let grants =
+        FolderGrantStore::open_with_quotas(&tmp.path().join("grants.sqlite"), quotas).unwrap();
+    let workspace = tmp.path().join("notes");
+    let staging_root = tmp.path().join("staging");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Partial Sync Failure".to_string(),
+            root_path: workspace.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, staging_root).unwrap();
+    // Harness writes two files in lexicographical order:
+    // - `a-ok.txt` (10 bytes <= 64): publishes cleanly to host.
+    // - `b-too-big.txt` (128 bytes > 64): fails broker quota AFTER `a-ok.txt` published!
+    let big_payload = "X".repeat(128);
+    let handle = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id),
+            requires_write: true,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec![
+                "-c".to_string(),
+                format!(
+                    "printf 'published!' > ./a-ok.txt && printf '{big_payload}' > ./b-too-big.txt"
+                ),
+            ],
+            env: vec![],
+        })
+        .unwrap();
+
+    let entered_publishing = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_publishing = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_t = Arc::clone(&entered_publishing);
+    let release_t = Arc::clone(&release_publishing);
+    let sup_waiter = supervisor.clone();
+    let run_id_waiter = handle.run_id.clone();
+
+    let waiter = std::thread::spawn(move || {
+        sup_waiter.wait_run_with_publish_hook(&run_id_waiter, move || {
+            {
+                let (lock, cv) = &*entered_t;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (lock, cv) = &*release_t;
+            let mut go = lock.lock().unwrap();
+            while !*go {
+                go = cv.wait(go).unwrap();
+            }
+        })
+    });
+
+    {
+        let (lock, cv) = &*entered_publishing;
+        let mut entered = lock.lock().unwrap();
+        while !*entered {
+            entered = cv.wait(entered).unwrap();
+        }
+    }
+
+    // Race `cancel_run` against `Publishing` so we prove BOTH `wait_run` AND `cancel_run`
+    // receive `SyncBackPartialFailure` with `is_post_publish_uncertain() == true` and
+    // intact preserved staging directory!
+    let sup_canceller = supervisor.clone();
+    let run_id_canceller = handle.run_id.clone();
+    let canceller = std::thread::spawn(move || sup_canceller.cancel_run(&run_id_canceller));
+    std::thread::sleep(Duration::from_millis(60));
+
+    {
+        let (lock, cv) = &*release_publishing;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let wait_err = waiter.join().unwrap().unwrap_err();
+    let cancel_err = canceller.join().unwrap().unwrap_err();
+
+    assert_eq!(
+        fs::read(workspace.join("a-ok.txt")).unwrap(),
+        b"published!",
+        "first file must have published before second file failed quota"
+    );
+    assert!(
+        !workspace.join("b-too-big.txt").exists(),
+        "oversized second file must not have published to host"
+    );
+
+    for (label, err) in [("wait_run", wait_err), ("cancel_run", cancel_err)] {
+        assert_eq!(
+            err.code(),
+            "SYNC_BACK_PARTIAL_FAILURE",
+            "{label}: expected SYNC_BACK_PARTIAL_FAILURE, got {err:?}"
+        );
+        assert!(
+            err.is_post_publish_uncertain(),
+            "{label}: partial post-publish failure must be classified post-publish uncertain"
+        );
+        match err {
+            HarnessError::SyncBackPartialFailure {
+                failed_path,
+                preserved_staging_dir,
+                ..
+            } => {
+                assert_eq!(failed_path, "b-too-big.txt", "{label}");
+                assert!(
+                    preserved_staging_dir.exists(),
+                    "{label}: staging dir must be preserved after partial sync failure"
+                );
+                assert_eq!(
+                    fs::read_to_string(preserved_staging_dir.join("b-too-big.txt")).unwrap(),
+                    big_payload,
+                    "{label}: unpublished file must remain intact inside preserved staging dir"
+                );
+            }
+            other => panic!("{label}: expected SyncBackPartialFailure, got {other:?}"),
+        }
+    }
+}
