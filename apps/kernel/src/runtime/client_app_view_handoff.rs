@@ -332,7 +332,9 @@ impl ClientAppViewHandoffCoordinator {
         Ok(state.active_generation)
     }
 
-    /// Removes a closed view from the active view set.
+    /// Removes a closed or expired view from the active view set. If `PreparingUpdate`
+    /// is active and the view was a snapshotted participant, removes it from the pending
+    /// participant set and closes prepare-save admission if no unready participants remain.
     pub fn unregister_open_view(
         &self,
         owner_id: &str,
@@ -345,6 +347,16 @@ impl ClientAppViewHandoffCoordinator {
             .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
         if let Some(state) = map.get_mut(&(owner_id.to_owned(), installation_id.to_owned())) {
             state.open_views.remove(view_id);
+            if let Some(prep) = state.preparing.as_mut() {
+                if prep.participants.remove(view_id) {
+                    prep.ready_views.remove(view_id);
+                    if prep.participants.len() <= prep.ready_views.len() {
+                        prep.prepare_saves_open = false;
+                    }
+                    let next = prep.progress_tx.borrow().wrapping_add(1);
+                    let _ = prep.progress_tx.send(next);
+                }
+            }
         }
         Ok(())
     }
@@ -793,6 +805,59 @@ impl ClientAppViewHandoffCoordinator {
                 .cleanup_handoff_uploads(owner_id, installation_id, &timed_out.0.handoff_id);
         let _ = timed_out.1.send(true);
         Ok(Some(timed_out.0))
+    }
+
+    /// Finalizes the active handoff once the durable writer confirms `committed_generation`.
+    /// No-op if no matching handoff is active.
+    pub fn commit_active_handoff_for_generation(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        committed_generation: u64,
+    ) -> Result<Option<CommitOutcome>, HandoffError> {
+        let handoff_id = {
+            let map = self
+                .installations
+                .lock()
+                .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+            let Some(state) = map.get(&(owner_id.to_owned(), installation_id.to_owned())) else {
+                return Ok(None);
+            };
+            let Some(prep) = &state.preparing else {
+                return Ok(None);
+            };
+            if prep.next_generation != committed_generation {
+                return Ok(None);
+            }
+            prep.handoff_id.clone()
+        };
+        self.commit_update(owner_id, installation_id, &handoff_id)
+            .map(Some)
+    }
+
+    /// Aborts any active handoff on `(owner_id, installation_id)` (e.g. when a lifecycle
+    /// start fails or cancels before the durable writer commits a new generation).
+    pub fn abort_active_handoff(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<Option<AbortOutcome>, HandoffError> {
+        let handoff_id = {
+            let map = self
+                .installations
+                .lock()
+                .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+            let Some(state) = map.get(&(owner_id.to_owned(), installation_id.to_owned())) else {
+                return Ok(None);
+            };
+            let Some(prep) = &state.preparing else {
+                return Ok(None);
+            };
+            prep.handoff_id.clone()
+        };
+        self.abort_update(owner_id, installation_id, &handoff_id, reason)
+            .map(Some)
     }
 
     /// Returns whether `generation` has been permanently fenced by a committed update.

@@ -184,6 +184,7 @@ impl ActiveWorkers {
 pub(crate) struct AppWorkerPublisher {
     workers: ActiveWorkers,
     event_pump: crate::runtime::app_event_pump::AppEventPump,
+    handoff: Option<crate::runtime::client_app_view_handoff::ClientAppViewHandoffCoordinator>,
 }
 impl AppWorkerPublisher {
     pub(super) fn new(
@@ -193,6 +194,33 @@ impl AppWorkerPublisher {
         Self {
             workers,
             event_pump,
+            handoff: None,
+        }
+    }
+    pub(super) fn with_handoff(
+        mut self,
+        handoff: Option<crate::runtime::client_app_view_handoff::ClientAppViewHandoffCoordinator>,
+    ) -> Self {
+        self.handoff = handoff;
+        self
+    }
+    pub(crate) fn finalize_handoff_commit(
+        &self,
+        owner: &str,
+        installation: &str,
+        committed_generation: u64,
+    ) {
+        if let Some(handoff) = &self.handoff {
+            let _ = handoff.commit_active_handoff_for_generation(
+                owner,
+                installation,
+                committed_generation,
+            );
+        }
+    }
+    pub(crate) fn abort_handoff_precommit(&self, owner: &str, installation: &str, reason: &str) {
+        if let Some(handoff) = &self.handoff {
+            let _ = handoff.abort_active_handoff(owner, installation, reason);
         }
     }
     pub(crate) fn publish(&self, owner: &str, worker: ActivatedApp) -> Result<(), AppWorkerError> {

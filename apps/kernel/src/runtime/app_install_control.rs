@@ -58,7 +58,7 @@ struct Shared {
     preparation: AppPackagePreparation,
     admission: Arc<Semaphore>,
     lifecycle: AppLifecycleService,
-    handoff: ClientAppViewHandoffCoordinator,
+    handoff: Result<ClientAppViewHandoffCoordinator, String>,
 }
 struct State {
     entries: BTreeMap<Key, Entry>,
@@ -132,7 +132,7 @@ impl AppInstallControl {
         preparation: AppPackagePreparation,
         admission: Arc<Semaphore>,
         lifecycle: AppLifecycleService,
-        handoff: ClientAppViewHandoffCoordinator,
+        handoff: Result<ClientAppViewHandoffCoordinator, String>,
     ) -> Self {
         Self(Arc::new(Inner {
             shared: Arc::new(Shared {

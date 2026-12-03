@@ -183,6 +183,13 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
                     Err(_) => return,
                 },
             };
+            if matches!(context.kind, StartKind::First { replace: true, .. }) {
+                context.publisher.abort_handoff_precommit(
+                    &context.owner,
+                    &context.installation,
+                    "install_claim_failed",
+                );
+            }
             let _ = manual_stop::persist(
                 &context.store,
                 &context.owner,
@@ -233,6 +240,15 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
     };
     // Cleanup records must still be writable after the stop flag/revocation;
     // exact attempt CAS prevents a late old owner overwriting a replacement.
+    if admission.active().is_none()
+        && matches!(context.kind, StartKind::First { replace: true, .. })
+    {
+        context.publisher.abort_handoff_precommit(
+            &context.owner,
+            &context.installation,
+            failure.as_deref().unwrap_or("install_precommit_failed"),
+        );
+    }
     if let Some(active) = admission.active() {
         let manual_requested = context.control.manual.load(Ordering::Acquire);
         let recorded = context.store.record_app_worker(

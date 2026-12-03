@@ -124,13 +124,17 @@ impl AppControlService {
             store.clone(),
             admission.clone(),
         );
+        let client_views = super::client_app_views::ClientAppViews::open_durable(
+            &store.path().with_extension("client-app-view-handoff.db"),
+        );
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let workers = workers::ActiveWorkers::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let lifecycle = super::app_lifecycle::AppLifecycleService::new(
             store.clone(),
             admission.clone(),
-            AppWorkerPublisher::new(workers.clone(), event_pump.clone()),
+            AppWorkerPublisher::new(workers.clone(), event_pump.clone())
+                .with_handoff(client_views.handoff_slot().ok()),
         );
         let preparation = super::app_package_preparation::AppPackagePreparation::new(
             store.clone(),
@@ -138,16 +142,13 @@ impl AppControlService {
             vault_config,
             kernel_id,
         );
-        let client_views = super::client_app_views::ClientAppViews::open_durable(
-            &store.path().with_extension("client-app-view-handoff.db"),
-        );
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let installs = super::app_install_control::AppInstallControl::new(
             store.clone(),
             preparation.clone(),
             admission.clone(),
             lifecycle.clone(),
-            client_views.handoff().clone(),
+            client_views.handoff_slot(),
         );
         let request_receipts = request_receipts::AppRequestReceipts::new(
             store.path().with_extension("app-command-results.jsonl"),
@@ -247,6 +248,36 @@ impl AppControlService {
         owner: &str,
         request: crate::local::ClientAppViewRequest,
     ) -> Result<crate::local::ClientAppViewResponse, crate::local::AppRequestErrorCode> {
+        if let crate::local::ClientAppViewRequest::Open { installation_id } = request {
+            for _ in 0..8 {
+                let permit = self.try_admit()?;
+                let (views, store, owner_owned, inst_owned) = (
+                    self.client_views.clone(),
+                    self.store.clone(),
+                    owner.to_owned(),
+                    installation_id.clone(),
+                );
+                let step = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    views.open_or_held(&store, &owner_owned, &inst_owned)
+                })
+                .await
+                .map_err(|_| crate::local::AppRequestErrorCode::StorageUnavailable)??;
+                match step {
+                    Ok(response) => return Ok(response),
+                    Err(waiter) => {
+                        // Blocking permit is already released before awaiting the handoff barrier.
+                        if tokio::time::timeout(std::time::Duration::from_secs(10), waiter.wait())
+                            .await
+                            .is_err()
+                        {
+                            return Err(crate::local::AppRequestErrorCode::Conflict);
+                        }
+                    }
+                }
+            }
+            return Err(crate::local::AppRequestErrorCode::Conflict);
+        }
         let permit = self.try_admit()?;
         let (views, store, owner) = (
             self.client_views.clone(),

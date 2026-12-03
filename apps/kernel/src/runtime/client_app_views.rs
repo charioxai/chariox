@@ -5,7 +5,9 @@ use crate::{
         AppRequestErrorCode as Error, ClientAppViewDescriptor as Descriptor,
         ClientAppViewRequest as Request, ClientAppViewResponse as Response, ClientAppViewTrust,
     },
-    runtime::client_app_view_handoff::{ClientAppViewHandoffCoordinator, HandoffStore, OpenGate},
+    runtime::client_app_view_handoff::{
+        ClientAppViewHandoffCoordinator, HandoffStore, OpenGate, OpenWaiter,
+    },
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chariox_app_package::{VerifiedApp, VerifiedAppPackage};
@@ -39,32 +41,71 @@ impl Drop for Delivery {
 #[derive(Clone)]
 pub(crate) struct ClientAppViews {
     views: Arc<Mutex<BTreeMap<String, Arc<Delivery>>>>,
-    handoff: ClientAppViewHandoffCoordinator,
+    handoff: Result<ClientAppViewHandoffCoordinator, String>,
 }
 
 impl Default for ClientAppViews {
     fn default() -> Self {
-        let store = HandoffStore::open_in_memory().expect("in-memory handoff store initializes");
+        let handoff = HandoffStore::open_in_memory()
+            .map(ClientAppViewHandoffCoordinator::new)
+            .map_err(|err| err.to_string());
         Self {
             views: Arc::new(Mutex::new(BTreeMap::new())),
-            handoff: ClientAppViewHandoffCoordinator::new(store),
+            handoff,
         }
     }
 }
 
 impl ClientAppViews {
+    /// Opens the durable migration-exempt handoff store beside the kernel DB.
+    /// Never silently falls back to volatile in-memory storage on failure.
     pub(crate) fn open_durable(db_path: &Path) -> Self {
-        let store = HandoffStore::open(db_path).unwrap_or_else(|_| {
-            HandoffStore::open_in_memory().expect("fallback in-memory handoff store initializes")
-        });
+        let handoff = HandoffStore::open(db_path)
+            .map(ClientAppViewHandoffCoordinator::new)
+            .map_err(|err| err.to_string());
         Self {
             views: Arc::new(Mutex::new(BTreeMap::new())),
-            handoff: ClientAppViewHandoffCoordinator::new(store),
+            handoff,
         }
     }
 
+    pub(crate) fn handoff_slot(&self) -> Result<ClientAppViewHandoffCoordinator, String> {
+        self.handoff.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn handoff(&self) -> &ClientAppViewHandoffCoordinator {
-        &self.handoff
+        self.handoff
+            .as_ref()
+            .expect("test handoff coordinator available")
+    }
+
+    pub(crate) fn open_or_held(
+        &self,
+        store: &DurableKernelStateStore,
+        owner: &str,
+        installation: &str,
+    ) -> Result<Result<Response, OpenWaiter>, Error> {
+        if installation.is_empty() || installation.len() > 128 {
+            return Err(Error::InvalidRequest);
+        }
+        let handoff = self
+            .handoff
+            .as_ref()
+            .map_err(|_| Error::StorageUnavailable)?;
+        let release = store
+            .active_app_release(owner, installation)
+            .map_err(Error::from)?;
+        handoff
+            .register_installation(owner, installation, release.generation())
+            .map_err(|_| Error::StorageUnavailable)?;
+        if let OpenGate::Held { waiter, .. } = handoff
+            .check_open_admission(owner, installation)
+            .map_err(|_| Error::StorageUnavailable)?
+        {
+            return Ok(Err(waiter));
+        }
+        self.open_verified(store, handoff, owner, installation, release)
     }
 
     pub(crate) fn handle(
@@ -161,11 +202,10 @@ impl ClientAppViews {
             .ok()
             .and_then(|mut views| views.remove(id));
         if let Some(view) = removed {
-            let _ = self.handoff.unregister_open_view(
-                &view.owner,
-                &view.descriptor.installation_id,
-                id,
-            );
+            if let Ok(handoff) = &self.handoff {
+                let _ =
+                    handoff.unregister_open_view(&view.owner, &view.descriptor.installation_id, id);
+            }
         }
     }
 
@@ -175,23 +215,20 @@ impl ClientAppViews {
         owner: &str,
         installation: &str,
     ) -> Result<Response, Error> {
-        if installation.is_empty() || installation.len() > 128 {
-            return Err(Error::InvalidRequest);
+        match self.open_or_held(store, owner, installation)? {
+            Ok(response) => Ok(response),
+            Err(_) => Err(Error::Conflict),
         }
-        let release = store
-            .active_app_release(owner, installation)
-            .map_err(Error::from)?;
-        self.handoff
-            .register_installation(owner, installation, release.generation())
-            .map_err(|_| Error::StorageUnavailable)?;
-        if matches!(
-            self.handoff
-                .check_open_admission(owner, installation)
-                .map_err(|_| Error::StorageUnavailable)?,
-            OpenGate::Held { .. }
-        ) {
-            return Err(Error::Conflict);
-        }
+    }
+
+    fn open_verified(
+        &self,
+        store: &DurableKernelStateStore,
+        handoff: &ClientAppViewHandoffCoordinator,
+        owner: &str,
+        installation: &str,
+        release: crate::durable_state::app_active_release::ActiveRelease,
+    ) -> Result<Result<Response, OpenWaiter>, Error> {
         let verified = release.verify().map_err(Error::from)?;
         let VerifiedAppPackage::Wasm(package) = &verified else {
             return Err(Error::InvalidRequest);
@@ -231,7 +268,7 @@ impl ClientAppViews {
         let expired_owner = owner.to_owned();
         let expired_installation = installation.to_owned();
         let weak = Arc::downgrade(&self.views);
-        let handoff_for_expiry = self.handoff.clone();
+        let handoff_for_expiry = handoff.clone();
         let expiration = tokio::spawn(async move {
             tokio::time::sleep(LEASE_DURATION).await;
             if let Some(views) = weak.upgrade() {
@@ -258,24 +295,55 @@ impl ClientAppViews {
             expires: Instant::now() + LEASE_DURATION,
             expiration: expiration.abort_handle(),
         });
-        {
+        let swept: Vec<(String, String, String)> = {
+            let now = Instant::now();
             let mut views = self.views.lock().map_err(|_| Error::StorageUnavailable)?;
-            views.retain(|_, view| view.expires > Instant::now());
+            let mut expired = Vec::new();
+            views.retain(|view_id, existing| {
+                if existing.expires > now {
+                    true
+                } else {
+                    expired.push((
+                        existing.owner.clone(),
+                        existing.descriptor.installation_id.clone(),
+                        view_id.clone(),
+                    ));
+                    false
+                }
+            });
             if views.len() >= 128 || views.values().filter(|view| view.owner == owner).count() >= 32
             {
+                drop(views);
+                for (exp_owner, exp_inst, exp_id) in expired {
+                    let _ = handoff.unregister_open_view(&exp_owner, &exp_inst, &exp_id);
+                }
                 return Err(Error::LimitExceeded);
             }
-            if self
-                .handoff
+            if handoff
                 .register_open_view(owner, installation, &id)
                 .is_err()
             {
-                return Err(Error::Conflict);
+                let waiter = match handoff.check_open_admission(owner, installation) {
+                    Ok(OpenGate::Held { waiter, .. }) => Some(waiter),
+                    _ => None,
+                };
+                drop(views);
+                for (exp_owner, exp_inst, exp_id) in expired {
+                    let _ = handoff.unregister_open_view(&exp_owner, &exp_inst, &exp_id);
+                }
+                return match waiter {
+                    Some(waiter) => Ok(Err(waiter)),
+                    None => Err(Error::Conflict),
+                };
             }
             views.insert(id.clone(), view.clone());
+            expired
+        };
+        for (exp_owner, exp_inst, exp_id) in swept {
+            let _ = handoff.unregister_open_view(&exp_owner, &exp_inst, &exp_id);
         }
         self.check(store, owner, &id, &view)?;
-        Ok(Response::Opened(Box::new(descriptor)))
+        Ok(Ok(Response::Opened(Box::new(descriptor))))
     }
 }
 

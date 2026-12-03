@@ -462,3 +462,119 @@ async fn client_app_views_open_closes_during_preparing_update_and_reopens_after_
         .check_quiescence_ready("alice", "installed", &next_notice.handoff_id)
         .unwrap());
 }
+
+#[tokio::test]
+async fn opportunistic_expiry_sweep_unregisters_expired_view_and_closing_view_unblocks_prepare() {
+    let (_scratch, store) = setup();
+    let views = ClientAppViews::default();
+    let expired_view = open(&views, &store);
+
+    // Expire `expired_view` before its timer fires, then open a second view which sweeps it.
+    {
+        let mut registry = views.views.lock().unwrap();
+        Arc::get_mut(registry.get_mut(&expired_view.view_id).unwrap())
+            .unwrap()
+            .expires = Instant::now() - Duration::from_secs(1);
+    }
+    let live_view = open(&views, &store);
+
+    // Entering PreparingUpdate must contain ONLY `live_view`, NOT the swept `expired_view`!
+    let notice = views
+        .handoff()
+        .begin_prepare_update("alice", "installed", 2, 1_000, None)
+        .unwrap();
+    assert_eq!(notice.participants, vec![live_view.view_id.clone()]);
+    assert!(!views
+        .handoff()
+        .check_quiescence_ready("alice", "installed", &notice.handoff_id)
+        .unwrap());
+
+    // Closing `live_view` during PreparingUpdate immediately unblocks quiescence!
+    views
+        .handle(
+            &store,
+            "alice",
+            Request::Close {
+                view_id: live_view.view_id,
+            },
+        )
+        .unwrap();
+    assert!(views
+        .handoff()
+        .check_quiescence_ready("alice", "installed", &notice.handoff_id)
+        .unwrap());
+}
+
+#[tokio::test]
+async fn open_durable_surfaces_storage_failure_and_open_or_held_resumes_after_abort() {
+    let (scratch, store) = setup();
+
+    // Pointing open_durable at an existing directory (unopenable as SQLite file) must fail
+    // loudly with StorageUnavailable instead of silently switching to volatile memory.
+    let broken_views = ClientAppViews::open_durable(&scratch.0);
+    assert!(matches!(
+        broken_views.handle(
+            &store,
+            "alice",
+            Request::Open {
+                installation_id: "installed".into()
+            }
+        ),
+        Err(Error::StorageUnavailable)
+    ));
+
+    // A held Open receives an OpenWaiter that wakes immediately when the update aborts,
+    // allowing the caller to retry and succeed on the active generation.
+    let views = ClientAppViews::open_durable(&scratch.0.join("handoff.db"));
+    let first = open(&views, &store);
+    let _notice = views
+        .handoff()
+        .begin_prepare_update("alice", "installed", 2, 1_000, None)
+        .unwrap();
+    let Err(waiter) = views.open_or_held(&store, "alice", "installed").unwrap() else {
+        panic!("expected held OpenWaiter during PreparingUpdate");
+    };
+    views
+        .handoff()
+        .abort_active_handoff("alice", "installed", "precommit_failed")
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(200), waiter.wait())
+        .await
+        .expect("held waiter wakes on abort");
+    let Ok(Response::Opened(resumed)) = views.open_or_held(&store, "alice", "installed").unwrap()
+    else {
+        panic!("expected Open to succeed after abort");
+    };
+    assert_eq!(resumed.generation, first.generation);
+
+    // After precommit abort, a retry prepare from the same base generation succeeds cleanly,
+    // and finalize only commits when the writer-confirmed generation matches!
+    let retry_notice = views
+        .handoff()
+        .begin_prepare_update("alice", "installed", 2, 2_000, None)
+        .unwrap();
+    for view_id in [first.view_id, resumed.view_id] {
+        views
+            .handoff()
+            .mark_prepare_ready(
+                "alice",
+                "installed",
+                &retry_notice.handoff_id,
+                &view_id,
+                None,
+                2_010,
+            )
+            .unwrap();
+    }
+    assert!(views
+        .handoff()
+        .commit_active_handoff_for_generation("alice", "installed", 99)
+        .unwrap()
+        .is_none());
+    let committed = views
+        .handoff()
+        .commit_active_handoff_for_generation("alice", "installed", 2)
+        .unwrap()
+        .expect("matching generation commits active handoff");
+    assert_eq!(committed.active_generation, 2);
+}

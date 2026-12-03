@@ -87,6 +87,11 @@ pub(super) fn activate(
         context
             .store
             .commit_first_app_install(admission, report, commit.fork(|| false))?;
+    context.publisher.finalize_handoff_commit(
+        &context.owner,
+        &context.installation,
+        committed.active.binding().token().generation,
+    );
     #[cfg(test)]
     if context
         .fixture
