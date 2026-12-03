@@ -110,11 +110,25 @@ fn empty_input() -> Value {
     json!({})
 }
 
+#[derive(Clone)]
+struct TurnPrompt {
+    id: String,
+    active: bool,
+}
+
+fn stopping(prompt: &crate::session::PromptQueueItem) -> bool {
+    matches!(
+        prompt.status(),
+        crate::session::PromptStatus::Cancelling | crate::session::PromptStatus::Cancelled
+    )
+}
+
 /// The calling agent and its current turn, fixed when the tool call begins.
 struct UiTurn {
     agent: UiActionAgent,
     session_id: String,
-    prompt_id: Option<String>,
+    /// The prompt of the turn the call belongs to, and whether it was already the active one.
+    prompt: Option<TurnPrompt>,
     origin: Option<String>,
 }
 
@@ -203,14 +217,21 @@ impl KernelRuntimeState {
         };
         let agent_id = run.agent_instance_id().ok_or_else(not_available)?;
         let agent = self.owned.agent_store.get_agent(agent_id)?;
-        let session = self.owned.session_store.get_session(run.session_id())?;
-        let active = self
+        // The turn is the active prompt; while a stopped turn drains or before the kernel adopts the provider's next
+        // turn, it is the prompt queued next, which the provider is being given.
+        let (active, next) = self
             .owned
             .prompt_state_owner
-            .active_prompt_for_agent(&session, agent_id);
-        let origin = active
+            .turn_prompts_snapshot(run.session_id(), agent_id);
+        let prompt = match (active, next) {
+            (Some(active), _) if !stopping(&active) => Some((active, true)),
+            (_, Some(next)) => Some((next, false)),
+            (Some(active), None) => Some((active, true)),
+            (None, None) => None,
+        };
+        let origin = prompt
             .as_ref()
-            .and_then(|prompt| self.ui_surfaces.origin_client(prompt.source_attachment_id()));
+            .and_then(|(prompt, _)| self.ui_surfaces.origin_client(prompt.source_attachment_id()));
         let actor = crate::session::EnvironmentActor::new(
             crate::session::agent_environment_actor_id(agent_id),
             crate::session::EnvironmentActorKind::Agent,
@@ -223,7 +244,10 @@ impl KernelRuntimeState {
                 colour: actor.presentation_color,
             },
             session_id: run.session_id().to_owned(),
-            prompt_id: active.map(|prompt| prompt.id().to_owned()),
+            prompt: prompt.map(|(prompt, active)| TurnPrompt {
+                id: prompt.id().to_owned(),
+                active,
+            }),
             origin,
         })
     }
@@ -289,6 +313,13 @@ impl KernelRuntimeState {
         action: &str,
         input: Value,
     ) -> Result<Value, UiSurfaceError> {
+        // Only a turn can be stopped; a call outside one could never be withdrawn by the agent's Stop.
+        let Some(prompt) = turn.prompt.clone() else {
+            return Err(refusal(
+                "no_active_turn",
+                "UI actions run only within a turn of yours; nothing was sent",
+            ));
+        };
         let value = self
             .ui_surfaces
             .call(
@@ -297,39 +328,37 @@ impl KernelRuntimeState {
                 action,
                 input,
                 CALL_DEADLINE,
-                self.ui_turn_stopped(turn),
+                self.ui_turn_stopped(turn, prompt),
             )
             .await?;
         Ok(json!({"ok": true, "value": value}))
     }
 
-    /// Resolves once the turn the call belongs to is stopped or over. A call outside a turn is never stopped.
-    async fn ui_turn_stopped(&self, turn: &UiTurn) {
-        let Some(prompt_id) = turn.prompt_id.as_deref() else {
-            return std::future::pending().await;
-        };
+    /// Resolves once the turn the call belongs to is stopped or over. A queued turn prompt may be promoted under a
+    /// new id; the call then follows the prompt that became active.
+    async fn ui_turn_stopped(&self, turn: &UiTurn, mut prompt: TurnPrompt) {
         loop {
             tokio::time::sleep(STOP_POLL).await;
-            let running = self
+            let (active, next) = self
                 .owned
-                .session_store
-                .get_session(&turn.session_id)
-                .ok()
-                .and_then(|session| {
-                    self.owned
-                        .prompt_state_owner
-                        .active_prompt_for_agent(&session, &turn.agent.id)
-                })
-                .is_some_and(|prompt| {
-                    prompt.id() == prompt_id
-                        && !matches!(
-                            prompt.status(),
-                            crate::session::PromptStatus::Cancelling
-                                | crate::session::PromptStatus::Cancelled
-                        )
-                });
-            if !running {
-                return;
+                .prompt_state_owner
+                .turn_prompts_snapshot(&turn.session_id, &turn.agent.id);
+            match active {
+                Some(active) if prompt.active => {
+                    if active.id() != prompt.id || stopping(&active) {
+                        return;
+                    }
+                }
+                // The stopped turn before it still drains.
+                Some(active) if stopping(&active) => {}
+                Some(active) => {
+                    prompt = TurnPrompt {
+                        id: active.id().to_owned(),
+                        active: true,
+                    };
+                }
+                None if prompt.active || next.is_none() => return,
+                None => {}
             }
         }
     }

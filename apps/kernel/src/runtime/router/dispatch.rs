@@ -44,6 +44,13 @@ impl CommandRouter {
                 Box::pin(router.dispatch_authorized(command, request)),
             )
             .await;
+        if let Ok(accepted) = &response {
+            router.runtime_state.ui_surfaces().note_prompt_origin(
+                &response_command.caller,
+                &follow_request,
+                accepted,
+            );
+        }
         if let (Some(grant_id), Ok(response)) =
             (response_command.external_grant_id(), &mut response)
         {
@@ -370,9 +377,6 @@ impl CommandRouter {
                 "submit /sudo individually so each entry has its own popup",
             ));
         }
-        self.runtime_state
-            .ui_surfaces()
-            .note_prompt_origin(&command.caller, &request);
         // MD-4: keep transport callers independent of unrelated pre-lane futures.
         match Box::pin(self.dispatch_pre_lane(&command, &request, &caller_user_id, &view_user_id))
             .await

@@ -224,6 +224,7 @@ pub(super) async fn handle_relay_subscribe(
                 relay_subscription_id,
                 client_public_key,
                 heartbeat_interval,
+                subscriber: subscriber_caller(router, grant, caller_identity.clone()),
             },
         )
         .await;
@@ -257,16 +258,7 @@ pub(super) async fn handle_relay_subscribe(
     }
     let subscriber = RelaySubscriber {
         heartbeat_interval,
-        caller: grant
-            .map(|grant| {
-                crate::runtime::command::KernelCaller::from_paired_terminal(
-                    grant,
-                    router.self_host_terminal_owner_user_id(),
-                )
-            })
-            .unwrap_or_else(|| {
-                crate::runtime::command::KernelCaller::for_relay_request(caller_identity.clone())
-            }),
+        caller: subscriber_caller(router, grant, caller_identity.clone()),
         user_id: if paired {
             router.self_host_terminal_owner_user_id()
         } else {
@@ -512,6 +504,23 @@ pub(super) async fn handle_relay_subscribe(
         },
     );
     Ok(())
+}
+
+/// The caller a subscription is admitted as: the paired terminal, else the relay identity.
+fn subscriber_caller(
+    router: &CommandRouter,
+    grant: Option<crate::config::PersistedClientPairing>,
+    caller_identity: Option<RelayCallerIdentity>,
+) -> crate::runtime::command::KernelCaller {
+    grant.map_or_else(
+        || crate::runtime::command::KernelCaller::for_relay_request(caller_identity),
+        |grant| {
+            crate::runtime::command::KernelCaller::from_paired_terminal(
+                grant,
+                router.self_host_terminal_owner_user_id(),
+            )
+        },
+    )
 }
 
 fn relay_subscription_caller_user_id(caller_identity: Option<&RelayCallerIdentity>) -> String {

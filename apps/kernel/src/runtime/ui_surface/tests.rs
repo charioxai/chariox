@@ -32,6 +32,13 @@ fn agent() -> UiActionAgent {
     }
 }
 
+/// A `ui_surface` subscription opened by `owner` with a key of its own.
+fn open(surfaces: &UiSurfaces, subscription: &str, owner: &str) -> UiSurfaceStream {
+    surfaces
+        .open_stream(subscription, owner, &format!("key-{owner}"))
+        .unwrap()
+}
+
 fn never() -> std::future::Pending<()> {
     std::future::pending()
 }
@@ -65,7 +72,7 @@ fn the_shell_catalogue_parses_with_unique_names() {
 #[test]
 fn a_registration_must_match_the_compiled_catalogue() {
     let surfaces = UiSurfaces::default();
-    let _stream = surfaces.open_stream("sub-1");
+    let _stream = open(&surfaces, "sub-1", "client-a");
 
     let mut undeclared = registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1);
     let mut invented = declared("app.open");
@@ -105,8 +112,8 @@ fn a_registration_must_match_the_compiled_catalogue() {
 #[tokio::test]
 async fn a_call_reaches_only_the_target_surface_and_returns_its_answer() {
     let surfaces = UiSurfaces::default();
-    let mut desk = surfaces.open_stream("sub-desk");
-    let mut other = surfaces.open_stream("sub-other");
+    let mut desk = open(&surfaces, "sub-desk", "client-a");
+    let mut other = open(&surfaces, "sub-other", "client-b");
     let target = surfaces
         .register("client-a", registration("sub-desk", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
@@ -118,14 +125,14 @@ async fn a_call_reaches_only_the_target_surface_and_returns_its_answer() {
     let client = async {
         let (call_id, action) = next_call(&mut desk).await;
         assert_eq!(action, "app.open");
-        surfaces.answer(answer_ok(&call_id, json!({"opened": "vault"}))).unwrap();
+        surfaces.answer("client-a", answer_ok(&call_id, json!({"opened": "vault"}))).unwrap();
         call_id
     };
     let (result, call_id) = tokio::join!(call, client);
     assert_eq!(result.unwrap(), json!({"opened": "vault"}));
     assert!(other.events.try_recv().is_err(), "the other surface got nothing");
     assert_eq!(
-        surfaces.answer(answer_ok(&call_id, Value::Null)).unwrap_err().code,
+        surfaces.answer("client-a", answer_ok(&call_id, Value::Null)).unwrap_err().code,
         "unknown_ui_call",
         "an answered call is not answered twice"
     );
@@ -134,7 +141,7 @@ async fn a_call_reaches_only_the_target_surface_and_returns_its_answer() {
     let client = async {
         let (call_id, _) = next_call(&mut desk).await;
         surfaces
-            .answer(AnswerUiActionRequest {
+            .answer("client-a", AnswerUiActionRequest {
                 call_id,
                 ok: false,
                 value: None,
@@ -150,7 +157,7 @@ async fn a_call_reaches_only_the_target_surface_and_returns_its_answer() {
 #[tokio::test]
 async fn a_closed_subscription_ends_its_call_gone_and_it_never_runs_again() {
     let surfaces = UiSurfaces::default();
-    let mut stream = surfaces.open_stream("sub-1");
+    let mut stream = open(&surfaces, "sub-1", "client-a");
     let surface = surfaces
         .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
@@ -162,7 +169,7 @@ async fn a_closed_subscription_ends_its_call_gone_and_it_never_runs_again() {
     };
     let (result, call_id) = tokio::join!(call, close);
     assert_eq!(result.unwrap_err().code, "UI_CLIENT_GONE");
-    assert_eq!(surfaces.answer(answer_ok(&call_id, Value::Null)).unwrap_err().code, "unknown_ui_call");
+    assert_eq!(surfaces.answer("client-a", answer_ok(&call_id, Value::Null)).unwrap_err().code, "unknown_ui_call");
     assert_eq!(surfaces.state(&surface).unwrap_err().code, "UI_CLIENT_GONE");
     assert_eq!(
         surfaces.resolve(&UiTarget::default(), None).unwrap_err().code,
@@ -174,7 +181,7 @@ async fn a_closed_subscription_ends_its_call_gone_and_it_never_runs_again() {
 #[tokio::test]
 async fn registering_again_mid_call_ends_the_old_call_gone() {
     let surfaces = UiSurfaces::default();
-    let mut stream = surfaces.open_stream("sub-1");
+    let mut stream = open(&surfaces, "sub-1", "client-a");
     let surface = surfaces
         .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
@@ -194,7 +201,7 @@ async fn registering_again_mid_call_ends_the_old_call_gone() {
 #[tokio::test]
 async fn a_call_past_its_deadline_is_withdrawn_from_the_surface() {
     let surfaces = UiSurfaces::default();
-    let mut stream = surfaces.open_stream("sub-1");
+    let mut stream = open(&surfaces, "sub-1", "client-a");
     let surface = surfaces
         .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
@@ -209,13 +216,13 @@ async fn a_call_past_its_deadline_is_withdrawn_from_the_surface() {
         }
         other => panic!("expected ui_action_cancelled, got {other:?}"),
     }
-    assert_eq!(surfaces.answer(answer_ok(&call_id, Value::Null)).unwrap_err().code, "unknown_ui_call");
+    assert_eq!(surfaces.answer("client-a", answer_ok(&call_id, Value::Null)).unwrap_err().code, "unknown_ui_call");
 }
 
 #[tokio::test]
 async fn the_agents_stop_cancels_the_call_and_tells_the_surface() {
     let surfaces = UiSurfaces::default();
-    let mut stream = surfaces.open_stream("sub-1");
+    let mut stream = open(&surfaces, "sub-1", "client-a");
     let surface = surfaces
         .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
@@ -240,7 +247,7 @@ async fn the_agents_stop_cancels_the_call_and_tells_the_surface() {
     let next = surfaces.call(&surface, agent(), "app.open", json!({"app": "vault"}), CALL_DEADLINE, never());
     let client = async {
         let (call_id, _) = next_call(&mut stream).await;
-        surfaces.answer(answer_ok(&call_id, json!(true))).unwrap();
+        surfaces.answer("client-a", answer_ok(&call_id, json!(true))).unwrap();
     };
     let (result, ()) = tokio::join!(next, client);
     assert_eq!(result.unwrap(), json!(true));
@@ -253,9 +260,9 @@ fn the_target_is_the_named_screen_else_the_origin_else_the_only_open_one() {
     let error = surfaces.resolve(&none, None).unwrap_err();
     assert_eq!(error.code, "UI_CLIENT_NOT_OPEN");
 
-    let _a1 = surfaces.open_stream("a1");
-    let _a2 = surfaces.open_stream("a2");
-    let _b = surfaces.open_stream("b");
+    let _a1 = open(&surfaces, "a1", "client-a");
+    let _a2 = open(&surfaces, "a2", "client-a");
+    let _b = open(&surfaces, "b", "client-b");
     let a_old = surfaces
         .register("client-a", registration("a1", "Mac · Chrome", UiSurfaceKind::Desktop, 10))
         .unwrap();
@@ -270,12 +277,12 @@ fn the_target_is_the_named_screen_else_the_origin_else_the_only_open_one() {
     assert_eq!(surfaces.resolve(&none, Some("client-b")).unwrap(), b, "the origin client");
     assert_eq!(surfaces.resolve(&none, Some("client-a")).unwrap(), a_focused);
     surfaces
-        .update_state(UpdateUiStateRequest { surface_id: a_old.clone(), revision: 1, state: json!({"focused_at_ms": 30}) })
+        .update_state("client-a", UpdateUiStateRequest { surface_id: a_old.clone(), revision: 1, state: json!({"focused_at_ms": 30}) })
         .unwrap();
     assert_eq!(surfaces.resolve(&none, Some("client-a")).unwrap(), a_old, "focus moved to the other tab");
     assert_eq!(
         surfaces
-            .update_state(UpdateUiStateRequest { surface_id: a_old.clone(), revision: 1, state: json!({"focused_at_ms": 1}) })
+            .update_state("client-a", UpdateUiStateRequest { surface_id: a_old.clone(), revision: 1, state: json!({"focused_at_ms": 1}) })
             .unwrap(),
         1,
         "an equal revision is ignored"
@@ -318,22 +325,112 @@ fn only_a_persons_connection_gives_a_prompt_an_origin() {
             attachments: Vec::new(),
         })
     };
+    let accepted: crate::local::LocalDaemonResponse = serde_json::from_value(json!({"PromptSubmitted": {"session_id": "room",
+        "outcome": {"Started": {"prompt": {"id": "p", "target_agent_id": "a", "status": "Running", "created_at_ms": 0, "updated_at_ms": 0}}}}}))
+    .unwrap();
     let mut person = KernelCaller::default();
     person.client_id = Some("relay-client-7".into());
     person.connection_class = Some(KernelConnectionClass::Terminal);
-    surfaces.note_prompt_origin(&person, &submit("att-person"));
+    surfaces.note_prompt_origin(&person, &submit("att-person"), &accepted);
     assert_eq!(surfaces.origin_client("att-person").as_deref(), Some("relay-client-7"));
 
     let mut agent = person.clone();
     agent.connection_class = Some(KernelConnectionClass::KernelAgent);
-    surfaces.note_prompt_origin(&agent, &submit("att-agent"));
+    surfaces.note_prompt_origin(&agent, &submit("att-agent"), &accepted);
     let mut metaagent = person.clone();
     metaagent.metaagent_id = Some("meta-1".into());
-    surfaces.note_prompt_origin(&metaagent, &submit("att-meta"));
+    surfaces.note_prompt_origin(&metaagent, &submit("att-meta"), &accepted);
     let mut kernel_owned = person;
     kernel_owned.connection_class = None;
-    surfaces.note_prompt_origin(&kernel_owned, &submit("att-kernel"));
+    surfaces.note_prompt_origin(&kernel_owned, &submit("att-kernel"), &accepted);
     for attachment in ["att-agent", "att-meta", "att-kernel"] {
         assert_eq!(surfaces.origin_client(attachment), None, "{attachment}");
     }
+}
+
+#[tokio::test]
+async fn only_the_owning_client_uses_its_subscription_surface_and_calls() {
+    let surfaces = UiSurfaces::default();
+    let mut stream = open(&surfaces, "sub-a", "client-a");
+    let _foreign_stream = open(&surfaces, "sub-b", "client-b");
+    assert_eq!(
+        surfaces.open_stream("sub-a", "client-b", "key-client-b").err().unwrap().code,
+        "ui_surface_not_yours",
+        "another subscriber cannot take over the id"
+    );
+    assert_eq!(
+        surfaces
+            .register("client-b", registration("sub-a", "Stolen", UiSurfaceKind::Desktop, 1))
+            .unwrap_err()
+            .code,
+        "ui_surface_not_yours"
+    );
+    let surface = surfaces
+        .register("client-a", registration("sub-a", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+        .unwrap();
+    let call = surfaces.call(&surface, agent(), "app.open", json!({"app": "files"}), CALL_DEADLINE, never());
+    let clients = async {
+        let (call_id, _) = next_call(&mut stream).await;
+        let foreign = [
+            surfaces.answer("client-b", answer_ok(&call_id, json!("forged"))).unwrap_err(),
+            surfaces
+                .update_state("client-b", UpdateUiStateRequest { surface_id: surface.clone(), revision: 9, state: json!({}) })
+                .unwrap_err(),
+            surfaces.unregister("client-b", &surface).unwrap_err(),
+            surfaces
+                .register("client-b", registration("sub-a", "Stolen", UiSurfaceKind::Desktop, 1))
+                .unwrap_err(),
+        ];
+        for refused in foreign {
+            assert_eq!(refused.code, "ui_surface_not_yours");
+        }
+        surfaces.answer("client-a", answer_ok(&call_id, json!("mine"))).unwrap();
+    };
+    let (result, ()) = tokio::join!(call, clients);
+    assert_eq!(result.unwrap(), json!("mine"), "the owner's call was untouched by the foreign requests");
+    assert_eq!(surfaces.state(&surface).unwrap()["revision"], 0);
+    surfaces.unregister("client-a", &surface).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_meets_the_deadline_is_reported_as_run() {
+    for _ in 0..32 {
+        let surfaces = UiSurfaces::default();
+        let mut stream = open(&surfaces, "sub-1", "client-a");
+        let surface = surfaces
+            .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+            .unwrap();
+        let call = surfaces.call(&surface, agent(), "app.open", json!({"app": "files"}), Duration::from_millis(50), never());
+        let client = async {
+            let (call_id, _) = next_call(&mut stream).await;
+            surfaces.answer("client-a", answer_ok(&call_id, json!("ran"))).unwrap();
+            tokio::time::advance(Duration::from_millis(100)).await;
+        };
+        let (result, ()) = tokio::join!(call, client);
+        assert_eq!(result.unwrap(), json!("ran"), "the client ran it, so the agent must not hear deadline and retry");
+    }
+}
+
+#[tokio::test]
+async fn the_deadline_counts_the_wait_for_the_screens_queue() {
+    let surfaces = UiSurfaces::default();
+    let mut stream = open(&surfaces, "sub-1", "client-a");
+    let surface = surfaces
+        .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+        .unwrap();
+    let busy = surfaces.call(&surface, agent(), "app.open", json!({"app": "files"}), CALL_DEADLINE, never());
+    let queued = async {
+        let (first, _) = next_call(&mut stream).await;
+        let waited = surfaces
+            .call(&surface, agent(), "app.open", json!({"app": "vault"}), Duration::from_millis(100), never())
+            .await;
+        surfaces.answer("client-a", answer_ok(&first, json!(1))).unwrap();
+        waited
+    };
+    let (first, waited) = tokio::join!(busy, queued);
+    assert_eq!(first.unwrap(), json!(1));
+    let waited = waited.unwrap_err();
+    assert_eq!(waited.code, "deadline");
+    assert!(waited.message.contains("did not run"), "{}", waited.message);
+    assert!(stream.events.try_recv().is_err(), "the queued call was never pushed");
 }

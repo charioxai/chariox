@@ -16,6 +16,8 @@ pub(super) struct UiSurfaceSubscription {
     pub(super) relay_subscription_id: String,
     pub(super) client_public_key: String,
     pub(super) heartbeat_interval: Duration,
+    /// The admitted subscriber; only a person's client opens a UI surface.
+    pub(super) subscriber: KernelCaller,
 }
 
 pub(super) async fn handle_subscribe(
@@ -30,7 +32,31 @@ pub(super) async fn handle_subscribe(
         relay_subscription_id,
         client_public_key,
         heartbeat_interval,
+        subscriber,
     } = subscription;
+    // Opened before the ack, so a register right after it finds the stream.
+    let stream = person_client(&subscriber)
+        .ok_or_else(not_a_person)
+        .and_then(|owner| {
+            router.runtime_state().ui_surfaces().open_stream(
+                &relay_subscription_id,
+                &owner,
+                &client_public_key,
+            )
+        });
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(refused) => {
+            return send_outgoing_envelope(
+                outgoing_tx,
+                RelayEnvelope::DaemonResponse {
+                    relay_request_id,
+                    encrypted_response: None,
+                    error: Some(relay_refusal(refused)),
+                },
+            );
+        }
+    };
     let ack = match encrypt_json_response(
         router,
         &client_public_key,
@@ -64,11 +90,6 @@ pub(super) async fn handle_subscribe(
         Some(UI_SURFACE_SUBSCRIPTION_SCOPE),
         &relay_subscription_id,
     );
-    // Opened before the task runs, so a register right after the ack finds it.
-    let stream = router
-        .runtime_state()
-        .ui_surfaces()
-        .open_stream(&relay_subscription_id);
     let end_notice = super::subscriptions::SubscriptionEndNotice {
         router: Arc::clone(router),
         outgoing_tx: outgoing_tx.clone(),
@@ -134,41 +155,51 @@ pub(super) async fn handle_subscribe(
     Ok(())
 }
 
+fn not_a_person() -> UiSurfaceError {
+    crate::runtime::ui_surface::refusal(
+        "invalid_ui_surface",
+        "only a person's client opens or uses a UI surface",
+    )
+}
+
 fn relay_refusal(error: UiSurfaceError) -> RelayError {
     relay_error(&error.code, &error.message, false)
 }
 
-/// Answers the four requests of a UI surface; `None` for any other request.
+/// Answers the four requests of a UI surface, each only for the client that owns it; `None` for any other request.
 pub(super) fn answer(
     router: &CommandRouter,
     caller: &KernelCaller,
     request: &LocalDaemonRequest,
 ) -> Option<Result<LocalDaemonResponse, RelayError>> {
+    if !matches!(
+        request,
+        LocalDaemonRequest::RegisterUiSurface(_)
+            | LocalDaemonRequest::UpdateUiState(_)
+            | LocalDaemonRequest::AnswerUiAction(_)
+            | LocalDaemonRequest::UnregisterUiSurface(_)
+    ) {
+        return None;
+    }
+    let Some(client) = person_client(caller) else {
+        return Some(Err(relay_refusal(not_a_person())));
+    };
     let surfaces = router.runtime_state().ui_surfaces().clone();
     let answered = match request {
-        LocalDaemonRequest::RegisterUiSurface(register) => {
-            let Some(client) = person_client(caller) else {
-                return Some(Err(relay_error(
-                    "invalid_ui_surface",
-                    "only a person's client registers a UI surface",
-                    false,
-                )));
-            };
-            surfaces
-                .register(&client, register.clone())
-                .map(|surface_id| LocalDaemonResponse::UiSurfaceRegistered { surface_id })
-        }
+        LocalDaemonRequest::RegisterUiSurface(register) => surfaces
+            .register(&client, register.clone())
+            .map(|surface_id| LocalDaemonResponse::UiSurfaceRegistered { surface_id }),
         LocalDaemonRequest::UpdateUiState(update) => surfaces
-            .update_state(update.clone())
+            .update_state(&client, update.clone())
             .map(|revision| LocalDaemonResponse::UiStateUpdated { revision }),
         LocalDaemonRequest::AnswerUiAction(answer) => {
             let call_id = answer.call_id.clone();
             surfaces
-                .answer(answer.clone())
+                .answer(&client, answer.clone())
                 .map(|()| LocalDaemonResponse::UiActionAnswered { call_id })
         }
         LocalDaemonRequest::UnregisterUiSurface(unregister) => surfaces
-            .unregister(&unregister.surface_id)
+            .unregister(&client, &unregister.surface_id)
             .map(|()| LocalDaemonResponse::UiSurfaceUnregistered {
                 surface_id: unregister.surface_id.clone(),
             }),
@@ -176,3 +207,6 @@ pub(super) fn answer(
     };
     Some(answered.map_err(relay_refusal))
 }
+
+#[cfg(test)]
+mod tests;

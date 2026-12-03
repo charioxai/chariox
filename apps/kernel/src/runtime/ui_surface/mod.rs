@@ -91,6 +91,9 @@ struct Registry {
 
 struct Stream {
     generation: u64,
+    /// The person client that opened the subscription, and the key it signed it with: only they may use it.
+    owner: String,
+    key: String,
     push: mpsc::UnboundedSender<KernelEvent>,
     surface: Option<Surface>,
 }
@@ -181,6 +184,13 @@ impl Registry {
     }
 }
 
+fn not_yours() -> UiSurfaceError {
+    refusal(
+        "ui_surface_not_yours",
+        "this ui_surface subscription, surface or call belongs to another client",
+    )
+}
+
 fn unknown_surface() -> UiSurfaceError {
     refusal(
         "unknown_ui_surface",
@@ -230,15 +240,31 @@ impl UiSurfaces {
 
     /// Opens the stream of one `ui_surface` subscription. A subscribe again with the same id replaces it, and the
     /// surface on the old one ends.
-    pub(crate) fn open_stream(&self, subscription_id: &str) -> UiSurfaceStream {
+    /// `owner` is the subscriber's person client and `key` the public key it signed the subscription with; another
+    /// subscriber cannot take over the id.
+    pub(crate) fn open_stream(
+        &self,
+        subscription_id: &str,
+        owner: &str,
+        key: &str,
+    ) -> Result<UiSurfaceStream, UiSurfaceError> {
         let (push, events) = mpsc::unbounded_channel();
         let mut registry = self.lock();
+        if registry
+            .streams
+            .get(subscription_id)
+            .is_some_and(|stream| stream.owner != owner || stream.key != key)
+        {
+            return Err(not_yours());
+        }
         registry.next_generation += 1;
         let generation = registry.next_generation;
         let previous = registry.streams.insert(
             subscription_id.to_owned(),
             Stream {
                 generation,
+                owner: owner.to_owned(),
+                key: key.to_owned(),
                 push,
                 surface: None,
             },
@@ -246,12 +272,12 @@ impl UiSurfaces {
         if let Some(previous) = previous {
             registry.end_surface(previous.surface);
         }
-        UiSurfaceStream {
+        Ok(UiSurfaceStream {
             surfaces: self.clone(),
             subscription_id: subscription_id.to_owned(),
             generation,
             events,
-        }
+        })
     }
 
     /// Registers the surface of `client` on its subscription, replacing the one there before.
@@ -278,6 +304,9 @@ impl UiSurfaces {
                 "open a ui_surface subscription on this kernel link, then register with its relay subscription id",
             ));
         };
+        if stream.owner != client {
+            return Err(not_yours());
+        }
         let previous = stream.surface.replace(Surface {
             id: id.clone(),
             client: client.to_owned(),
@@ -294,12 +323,19 @@ impl UiSurfaces {
     }
 
     /// Keeps the newer state; answers the revision the kernel now holds.
-    pub(crate) fn update_state(&self, request: UpdateUiStateRequest) -> Result<u64, UiSurfaceError> {
+    pub(crate) fn update_state(
+        &self,
+        client: &str,
+        request: UpdateUiStateRequest,
+    ) -> Result<u64, UiSurfaceError> {
         let focused_at_ms = checked_state(&request.state)?;
         let mut registry = self.lock();
         let surface = registry
             .surface_mut(&request.surface_id)
             .ok_or_else(unknown_surface)?;
+        if surface.client != client {
+            return Err(not_yours());
+        }
         if request.revision > surface.revision {
             surface.revision = request.revision;
             surface.state = request.state;
@@ -308,8 +344,12 @@ impl UiSurfaces {
         Ok(surface.revision)
     }
 
-    pub(crate) fn unregister(&self, surface_id: &str) -> Result<(), UiSurfaceError> {
+    pub(crate) fn unregister(&self, client: &str, surface_id: &str) -> Result<(), UiSurfaceError> {
         let mut registry = self.lock();
+        let (_, surface) = registry.surface(surface_id).ok_or_else(unknown_surface)?;
+        if surface.client != client {
+            return Err(not_yours());
+        }
         let surface = registry
             .streams
             .values_mut()
@@ -320,7 +360,11 @@ impl UiSurfaces {
         Ok(())
     }
 
-    pub(crate) fn answer(&self, answer: AnswerUiActionRequest) -> Result<(), UiSurfaceError> {
+    pub(crate) fn answer(
+        &self,
+        client: &str,
+        answer: AnswerUiActionRequest,
+    ) -> Result<(), UiSurfaceError> {
         let size = serde_json::to_vec(&answer).map_or(usize::MAX, |bytes| bytes.len());
         if size > ANSWER_LIMIT {
             return Err(refusal(
@@ -328,13 +372,26 @@ impl UiSurfaces {
                 format!("the answer is {size} bytes; at most {ANSWER_LIMIT}"),
             ));
         }
-        let call = self.lock().calls.remove(&answer.call_id).ok_or_else(|| {
-            refusal(
-                "unknown_ui_call",
-                "this call already ended (deadline, the agent's Stop, or answered); do not run it",
-            )
-        })?;
-        let _ = call.settle.send(Settled::Answered(answer));
+        let mut registry = self.lock();
+        let surface_id = registry
+            .calls
+            .get(&answer.call_id)
+            .map(|call| call.surface_id.clone())
+            .ok_or_else(|| {
+                refusal(
+                    "unknown_ui_call",
+                    "this call already ended (deadline, the agent's Stop, or answered); do not run it",
+                )
+            })?;
+        if registry
+            .surface(&surface_id)
+            .is_none_or(|(_, surface)| surface.client != client)
+        {
+            return Err(not_yours());
+        }
+        if let Some(call) = registry.calls.remove(&answer.call_id) {
+            let _ = call.settle.send(Settled::Answered(answer));
+        }
         Ok(())
     }
 
@@ -381,8 +438,8 @@ impl UiSurfaces {
     }
 
     /// One call on one surface: waits its turn in the surface's queue, is pushed on the surface's subscription and
-    /// ends answered, at `deadline`, when `stopped` resolves (`CANCELLED`) or when the surface goes (`UI_CLIENT_GONE`).
-    /// Dropping the future withdraws the call as `CANCELLED`.
+    /// ends answered, at `deadline` (counted from the call, queue wait included), when `stopped` resolves
+    /// (`CANCELLED`) or when the surface goes (`UI_CLIENT_GONE`). Dropping the future withdraws the call as `CANCELLED`.
     pub(crate) async fn call(
         &self,
         surface_id: &str,
@@ -393,6 +450,7 @@ impl UiSurfaces {
         stopped: impl Future<Output = ()>,
     ) -> Result<Value, UiSurfaceError> {
         tokio::pin!(stopped);
+        let until = tokio::time::Instant::now() + deadline;
         let queue = {
             let registry = self.lock();
             let (_, surface) = registry.surface(surface_id).ok_or_else(gone)?;
@@ -401,6 +459,9 @@ impl UiSurfaces {
         let _turn = tokio::select! {
             turn = queue.lock_owned() => turn,
             () = &mut stopped => return Err(cancelled()),
+            () = tokio::time::sleep_until(until) => return Err(refusal("deadline", format!(
+                "the screen was busy with earlier calls for {} s; {action:?} was not sent and did not run", deadline.as_secs()
+            ))),
         };
         let call_id = format!("uic-{:032x}", rand::random::<u128>());
         let (settle, settled) = oneshot::channel();
@@ -413,7 +474,12 @@ impl UiSurfaces {
                 agent,
                 action: action.to_owned(),
                 input,
-                deadline_ms: u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+                deadline_ms: u64::try_from(
+                    until
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX),
             });
             if pushed.is_err() {
                 return Err(gone());
@@ -431,7 +497,10 @@ impl UiSurfaces {
             call_id,
             code: "CANCELLED",
         };
+        // Biased: an answer that arrives with the deadline or the Stop wins, so a call that ran is never reported as
+        // not run (the agent would retry it).
         tokio::select! {
+            biased;
             settled = settled => {
                 withdrawal.code = "";
                 match settled {
@@ -443,10 +512,11 @@ impl UiSurfaces {
                     Ok(Settled::Gone) | Err(_) => Err(gone()),
                 }
             }
-            () = tokio::time::sleep(deadline) => {
+            () = tokio::time::sleep_until(until) => {
                 withdrawal.code = "deadline";
                 Err(refusal("deadline", format!(
-                    "the screen did not answer {action:?} within {} s; it was told to drop the call", deadline.as_secs()
+                    "the screen did not answer {action:?} within {} s; it may have run: read chariox.ui_state before retrying",
+                    deadline.as_secs()
                 )))
             }
             () = &mut stopped => Err(cancelled()),
@@ -489,25 +559,30 @@ pub(crate) fn person_client(caller: &crate::runtime::command::KernelCaller) -> O
 }
 
 impl UiSurfaces {
-    /// Records the origin of the prompts a person's connection submits, before they are queued.
+    /// Records the origin of the prompts a person's connection submitted, once the kernel accepted them: a refused
+    /// submission never changes an attachment's origin.
     pub(crate) fn note_prompt_origin(
         &self,
         caller: &crate::runtime::command::KernelCaller,
         request: &crate::local::LocalDaemonRequest,
+        response: &crate::local::LocalDaemonResponse,
     ) {
+        use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
         let Some(client) = person_client(caller) else {
             return;
         };
-        match request {
-            crate::local::LocalDaemonRequest::SubmitPrompt(prompt) => {
+        match (request, response) {
+            (LocalDaemonRequest::SubmitPrompt(prompt), LocalDaemonResponse::PromptSubmitted { .. }) => {
                 self.note_origin(&prompt.attachment_id, &client);
             }
-            crate::local::LocalDaemonRequest::SubmitPrompts(batch) => {
-                self.note_origin(&batch.attachment_id, &client);
-                for item in &batch.prompts {
-                    if let Some(attachment_id) = &item.attachment_id {
-                        self.note_origin(attachment_id, &client);
-                    }
+            (LocalDaemonRequest::SubmitPrompts(batch), LocalDaemonResponse::PromptsSubmitted { results, .. }) => {
+                for result in results {
+                    let attachment_id = batch
+                        .prompts
+                        .get(result.index)
+                        .and_then(|item| item.attachment_id.as_deref())
+                        .unwrap_or(&batch.attachment_id);
+                    self.note_origin(attachment_id, &client);
                 }
             }
             _ => {}

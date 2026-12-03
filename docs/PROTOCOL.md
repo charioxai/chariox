@@ -2985,11 +2985,14 @@ Event    ui_action_cancelled { surface_id, call_id, code }                      
   surface. A call in flight on a surface that ends fails `UI_CLIENT_GONE` and is never sent again.
 - Registrations are checked against the compiled `apps/kernel/src/runtime/ui_surface/shell-ui-actions.json` with
   `check_registration` (`ui_action_mismatch`). State is at most 64 KiB, an answer at most 256 KiB.
+- The subscription belongs to the person client that opened it (its authenticated identity and subscription key);
+  Register, UpdateUiState, AnswerUiAction and UnregisterUiSurface from any other client are refused `ui_surface_not_yours`.
 - The surface's client is the requester's authenticated identity (`KernelCaller.client_id`). A person connection's
   `SubmitPrompt`/`SubmitPrompts` records that identity for the prompt's attachment, which is the origin the turn's UI tools use.
 - Runtime tools `chariox.ui_clients`, `ui_state`, `ui_catalog`, `ui_invoke`, `ui_point`, `ui_highlight`. Target: named
   (`client`, `name`, `kind`), else the origin client, else the only open client; `UI_CLIENT_NOT_OPEN`, `AMBIGUOUS_CLIENT`.
-  One queue per surface, 20 s deadline, the agent's Stop withdraws the call (`CANCELLED`). Focused check:
+  One queue per surface, a 20 s deadline counted from the call (queue wait included), the agent's Stop withdraws the
+  call (`CANCELLED`), and an answer that arrives with the deadline or the Stop wins. Acting tools need a turn (`no_active_turn`). Focused check:
   `cargo test -p chariox-kernel --lib -- ui_surface ui_agent`.
 
 ## 4.1.1 Kernel Resource Subscription
