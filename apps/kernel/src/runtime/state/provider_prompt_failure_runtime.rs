@@ -200,7 +200,8 @@ impl KernelRuntimeState {
                 .settle_leased_workflow_provider_failure_if_matches(
                     session_id,
                     &agent_id,
-                    provider_run_id,
+                    &provider_run,
+                    message,
                     Some(expected_prompt_id),
                     provider_termination.clone(),
                     failure.clone(),
@@ -213,7 +214,6 @@ impl KernelRuntimeState {
                         .record_terminal_diagnostic(provider_run_id, message.to_string())?;
                     owned.provider_run_projection.update(diagnosed);
                 }
-                self.clear_failed_provider_resume_state_from_message(&provider_run, message)?;
                 self.retire_owned_provider_run_after_terminal_failure(session_id, provider_run_id)
                     .await;
                 return Ok(true);
@@ -251,13 +251,13 @@ impl KernelRuntimeState {
             .settle_leased_workflow_provider_failure(
                 session_id,
                 &agent_id,
-                provider_run_id,
+                &provider_run,
+                message,
                 provider_termination.clone(),
                 failure.clone(),
             )
             .await?
         {
-            self.clear_failed_provider_resume_state_from_message(&provider_run, message)?;
             self.retire_owned_provider_run_after_terminal_failure(session_id, provider_run_id)
                 .await;
             return Ok(true);
@@ -518,6 +518,7 @@ impl KernelRuntimeState {
             Some(provider_run.id()),
             Some(failure),
             Some(failed_thread),
+            provider_termination,
         ) {
             Ok(completed) => {
                 owned
@@ -724,14 +725,16 @@ impl KernelRuntimeState {
         &self,
         session_id: &str,
         agent_id: &str,
-        provider_run_id: &str,
+        provider_run: &crate::provider::RuntimeProviderRun,
+        message: &str,
         provider_termination: Option<crate::provider::ProviderRunTermination>,
         failure: crate::provider::TurnOutcome,
     ) -> Result<bool, DaemonError> {
         self.settle_leased_workflow_provider_failure_if_matches(
             session_id,
             agent_id,
-            provider_run_id,
+            provider_run,
+            message,
             None,
             provider_termination,
             failure,
@@ -739,11 +742,16 @@ impl KernelRuntimeState {
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The failed run and its message decide whether the turn retires its thread"
+    )]
     async fn settle_leased_workflow_provider_failure_if_matches(
         &self,
         session_id: &str,
         agent_id: &str,
-        provider_run_id: &str,
+        provider_run: &crate::provider::RuntimeProviderRun,
+        message: &str,
         expected_prompt_id: Option<&str>,
         provider_termination: Option<crate::provider::ProviderRunTermination>,
         failure: crate::provider::TurnOutcome,
@@ -751,48 +759,42 @@ impl KernelRuntimeState {
         let leased_context = self
             .with_app_side_effect(|app| {
                 crate::app::RemoteLeaseRuntime::new(app)
-                    .leased_workflow_turn_context_for_provider_run(provider_run_id)
+                    .leased_workflow_turn_context_for_provider_run(provider_run.id())
             })
             .await;
         let Some(_) = leased_context else {
             return Ok(false);
         };
-        if let Some(expected_prompt_id) = expected_prompt_id {
-            let session = self.owned.session_store.get_session(session_id)?;
-            let Some(active_prompt) = self
-                .owned
-                .prompt_state_owner
-                .active_prompt_for_agent(&session, agent_id)
-            else {
-                return Ok(false);
-            };
-            if active_prompt.id() != expected_prompt_id {
-                return Ok(false);
-            }
-        }
+        let session = self.owned.session_store.get_session(session_id)?;
+        let Some(prompt_id) = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .map(|prompt| prompt.id().to_string())
+            .filter(|prompt_id| expected_prompt_id.is_none_or(|expected| expected == prompt_id))
+        else {
+            return Ok(false);
+        };
         // The home learns failure through the same correlated, replayable runtime
         // projection as completion. Worker settlement must not wait for the home
-        // to be reachable or admit another turn on this failed provider.
-        let completion = match self
-            .owned
-            .fail_local_prompt_without_advance_with_termination_if_matches(
-                session_id,
-                agent_id,
-                Some(provider_run_id),
-                expected_prompt_id,
-                provider_termination,
-                failure,
-            ) {
+        // to be reachable or admit another turn on this failed provider. A thread the
+        // failure retires goes with the turn's settlement, as for a local turn.
+        let completion = match self.fail_turn_of_provider_run(
+            session_id,
+            agent_id,
+            provider_run,
+            &prompt_id,
+            message,
+            provider_termination,
+            failure,
+        ) {
             Ok(completion) => completion,
             Err(DaemonError::NoActivePrompt { .. }) if expected_prompt_id.is_some() => {
                 return Ok(false)
             }
             Err(error) => return Err(error),
         };
-        if completion.is_none() {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(completion.is_some())
     }
 
     pub(super) async fn settle_repeated_structured_poll_failure_if_matches(

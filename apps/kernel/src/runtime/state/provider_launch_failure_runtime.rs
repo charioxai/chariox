@@ -250,7 +250,8 @@ impl KernelRuntimeState {
                         .settle_leased_workflow_provider_failure(
                             started.run.session_id(),
                             agent_id,
-                            started.run.id(),
+                            &started.run,
+                            &diagnostic,
                             None,
                             crate::provider::TurnOutcome::classify(
                                 started.run.adapter_key(),

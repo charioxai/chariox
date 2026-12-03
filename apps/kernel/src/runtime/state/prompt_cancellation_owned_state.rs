@@ -123,7 +123,14 @@ impl KernelRuntimeOwnedState {
         provider_run_id: Option<&str>,
         failure: Option<crate::provider::TurnOutcome>,
     ) -> Result<crate::session::PromptQueueItem, DaemonError> {
-        self.end_active_prompt_retiring_thread(session_id, agent_id, provider_run_id, failure, None)
+        self.end_active_prompt_retiring_thread(
+            session_id,
+            agent_id,
+            provider_run_id,
+            failure,
+            None,
+            None,
+        )
     }
 
     /// The same removal for a turn whose failure retires the provider thread it ran on: the turn
@@ -136,6 +143,7 @@ impl KernelRuntimeOwnedState {
         provider_run_id: Option<&str>,
         failure: Option<crate::provider::TurnOutcome>,
         failed_thread: Option<crate::durable_prompt_state::FailedProviderThread>,
+        provider_termination: Option<crate::provider::ProviderRunTermination>,
     ) -> Result<crate::session::PromptQueueItem, DaemonError> {
         let agent = self.agent_store.get_agent(agent_id)?;
         if agent.session_id() != session_id {
@@ -163,6 +171,7 @@ impl KernelRuntimeOwnedState {
             }),
             failure,
             failed_thread,
+            provider_termination,
         };
         let activity_mutation = self.begin_managed_activity_mutation();
         // Begun before the turn leaves its slot, so nothing starts in it until the removal commits
@@ -338,6 +347,7 @@ impl KernelRuntimeOwnedState {
                     &ended_turn.prompt,
                     ended_turn.provider_run_id.as_deref(),
                     failure,
+                    ended_turn.provider_termination.clone(),
                 ),
                 None => self.record_cancelled_prompt_settlement(
                     session_id,
@@ -814,6 +824,7 @@ impl KernelRuntimeOwnedState {
                 prompt,
                 provider_run_id,
                 failure,
+                None,
             );
         }
         let (status, failure) = match ending {
@@ -833,6 +844,7 @@ impl KernelRuntimeOwnedState {
             provider_run_id,
             status,
             failure,
+            None,
         )
     }
 
@@ -845,6 +857,7 @@ impl KernelRuntimeOwnedState {
         prompt: &crate::session::PromptQueueItem,
         provider_run_id: Option<&str>,
         failure: crate::provider::TurnOutcome,
+        provider_termination: Option<crate::provider::ProviderRunTermination>,
     ) -> Result<crate::history::PromptSettlementWrite, DaemonError> {
         self.record_prompt_settlement(
             session_id,
@@ -853,6 +866,7 @@ impl KernelRuntimeOwnedState {
             provider_run_id,
             crate::git_observer::CompletedTurnSettlementStatus::Failed,
             Some(failure),
+            provider_termination,
         )
     }
 
@@ -864,6 +878,7 @@ impl KernelRuntimeOwnedState {
         provider_run_id: Option<&str>,
         status: crate::git_observer::CompletedTurnSettlementStatus,
         failure: Option<crate::provider::TurnOutcome>,
+        provider_termination: Option<crate::provider::ProviderRunTermination>,
     ) -> Result<crate::history::PromptSettlementWrite, DaemonError> {
         if let Some(run) = provider_run_id.and_then(|id| self.provider_store.get_run(id).ok()) {
             crate::app::clear_claude_context_delivery_for_settled_prompt(&run, prompt.id());
@@ -927,7 +942,7 @@ impl KernelRuntimeOwnedState {
                 settled_at_ms,
                 Some(prompt.created_at_ms()),
                 status,
-                None,
+                provider_termination,
                 failure,
             );
         Ok(written)

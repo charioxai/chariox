@@ -283,6 +283,7 @@ impl KernelRuntimeState {
                         &settled_prompt,
                         settled_prompt.durable_delivery_provider_run_id(),
                         failure,
+                        None,
                     );
                     if let (Some(workflow_run_id), Some(workflow_node_run_id)) = (
                         settled_prompt.workflow_run_id(),

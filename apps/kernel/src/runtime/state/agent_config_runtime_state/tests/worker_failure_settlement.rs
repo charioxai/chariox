@@ -249,3 +249,200 @@ async fn assert_offline_worker_failure_settlement(
         "provider termination must survive unacknowledged completion replay"
     );
 }
+
+/// Review r10d sibling of #1849: a leased worker's Codex turn fails because its thread is gone
+/// while the write that retires the thread fails. The turn is held with its thread and nothing is
+/// announced; once storage recovers the settlement's retry retires the thread and ends the turn
+/// failed once, and the home's completion keeps how the provider ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leased_turn_whose_thread_retirement_fails_is_finished_by_its_retry() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.accept_remote_leases = true;
+    config.relay_url = Some(format!("ws://{address}"));
+    config.relay_token = Some("offline-relay".to_string());
+    let (app, runtime, _, _) = agent_config_runtime_with_config(config).await;
+    let (leased_agent, provider_run_id) = {
+        let mut app = app.lock().await;
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease(
+                "offline-home",
+                "home-room",
+                "home-agent",
+                false,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            )
+            .unwrap();
+        let leased = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                Some("default".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        RemoteLeaseRuntime::new(&mut app)
+            .begin_leased_prompt_receipt(&leased.id, "home-prompt-1")
+            .unwrap();
+        let (run_id, _) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt_with_workflow_context(
+                &leased.id,
+                "review on a gone thread",
+                Vec::new(),
+                Some(crate::execution_lease::RemoteWorkflowTurnContext {
+                    home_kernel_id: "offline-home".into(),
+                    home_session_id: "home-room".into(),
+                    home_agent_id: "home-agent".into(),
+                    workflow_run_id: "home-run".into(),
+                    workflow_node_run_id: "home-node-run".into(),
+                    delivery_token: "home-turn-token".into(),
+                }),
+                Some(RemoteGitTurnContext {
+                    home_session_id: "home-room".into(),
+                    home_agent_id: "home-agent".into(),
+                    home_prompt_id: "home-prompt-1".into(),
+                    home_turn_id: "home-prompt-1".into(),
+                    source_attachment_id: None,
+                    workspace_live_sync_mode: None,
+                    prompt_origin: Some(crate::session::PromptOrigin::Chariox),
+                    external_provider: None,
+                    external_provider_session_id: None,
+                    external_provider_turn_id: None,
+                    prompt_summary: "review on a gone thread".into(),
+                }),
+                Vec::new(),
+                crate::extension::RemoteExtensionManifest::default(),
+            )
+            .unwrap();
+        // The worker's turn runs on Codex, resuming the thread `stale-thread`.
+        app.agents
+            .set_agent_runtime_profile(
+                &leased.backing_agent_id,
+                "codex",
+                Some("gpt-5.5".to_string()),
+                Some("default".to_string()),
+                crate::provider::ProviderResumeState::from_codex_thread_id("stale-thread"),
+            )
+            .unwrap();
+        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            &run_id,
+            leased.backing_session_id.clone(),
+            Some(leased.backing_agent_id.clone()),
+            "codex".to_string(),
+        );
+        run.set_resume_state(crate::provider::ProviderResumeState::from_codex_thread_id(
+            "stale-thread",
+        ));
+        run.mark_running();
+        app.providers_mut().insert_run_for_test(run);
+        assert!(RemoteLeaseRuntime::new(&mut app)
+            .leased_workflow_turn_context_for_provider_run(&run_id)
+            .is_some());
+        (leased, run_id)
+    };
+    let (session_id, agent_id) = (
+        leased_agent.backing_session_id.clone(),
+        leased_agent.backing_agent_id.clone(),
+    );
+    let owned = runtime.owned.clone();
+    let prompt_id = owned
+        .session_snapshot(&session_id)
+        .unwrap()
+        .active_prompt_for_agent(&agent_id)
+        .expect("the leased turn is active")
+        .id()
+        .to_string();
+    let connection = rusqlite::Connection::open(owned.durable_state_store.path())
+        .expect("durable database should open for failure injection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_thread_retirement
+             BEFORE INSERT ON durable_state_events
+             WHEN NEW.kind = 'agent.runtime_profile_updated'
+             BEGIN
+               SELECT RAISE(FAIL, 'injected thread retirement failure');
+             END;",
+        )
+        .expect("thread retirement failure trigger should install");
+    let termination = crate::provider::ProviderRunTermination::process_exit(1, 45);
+    let _ = runtime
+        .fail_owned_provider_prompt_with_termination(
+            &session_id,
+            &provider_run_id,
+            "no rollout found for thread id stale-thread",
+            true,
+            Some(termination.clone()),
+        )
+        .await;
+    let thread = || {
+        owned
+            .agent_store
+            .get_agent(&agent_id)
+            .unwrap()
+            .provider_resume_state()
+            .codex_thread_id()
+            .map(str::to_string)
+    };
+    assert_eq!(thread(), Some("stale-thread".to_string()));
+    assert!(
+        owned
+            .operational_history_store
+            .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+            .unwrap()
+            .is_none(),
+        "the turn's end waits for its thread's retirement"
+    );
+
+    connection
+        .execute_batch("DROP TRIGGER fail_thread_retirement;")
+        .expect("thread retirement failure trigger should be removed");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while owned
+            .prompt_state_owner
+            .held_ended_turn(&session_id, &agent_id)
+            .is_some()
+        {
+            owned.reap_structured_prompt_jobs();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the settlement's retry ends the turn");
+    assert_eq!(thread(), None, "the thread is retired");
+    let settlement = owned
+        .operational_history_store
+        .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+        .unwrap()
+        .expect("the turn's end is stored");
+    assert_eq!(
+        settlement
+            .metadata
+            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            .and_then(serde_json::Value::as_str),
+        Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str())
+    );
+    let mut app = app.lock().await;
+    let (_, event) = RemoteLeaseRuntime::new(&mut app)
+        .drain_leased_runtime_projection_with_recovery(
+            &leased_agent.id,
+            &provider_run_id,
+            false,
+            true,
+        )
+        .unwrap()
+        .expect("the settled failure is ready for the home");
+    let RelayPeerEvent::LeasedRuntimeProjection { completions, .. } = event;
+    assert_eq!(completions.len(), 1, "the turn ends once");
+    assert_eq!(
+        completions[0].provider_termination,
+        Some(termination),
+        "the home learns how the provider ended"
+    );
+}
