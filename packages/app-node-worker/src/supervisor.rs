@@ -40,8 +40,7 @@ struct InFlightCall {
 }
 
 struct NodeChild {
-    child: Child,
-    pid: libc::pid_t,
+    child: Option<Child>,
     watchdog: MemoryWatchdog,
     #[cfg(target_os = "linux")]
     cgroup: Option<crate::containment::cgroup::CgroupGuard>,
@@ -61,12 +60,19 @@ impl NodeChild {
 
     fn kill_and_reap(&mut self) {
         self.watchdog.stop();
-        if self.pid > 1 {
-            unsafe {
-                libc::kill(self.pid, libc::SIGKILL);
+        // Take ownership of the child handle so a second call or Drop never
+        // signals a reaped (and potentially recycled) PID.
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+            if pid > 1 {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
             }
         }
-        let _ = self.child.wait();
+        let _ = child.wait();
     }
 }
 
@@ -74,6 +80,41 @@ impl Drop for NodeChild {
     fn drop(&mut self) {
         self.kill_and_reap();
     }
+}
+
+struct TaskAbortGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for TaskAbortGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Run `wire::Reader::receive` inside a dedicated task so `tokio::select!` in
+/// the coordinator never drops an in-progress frame read mid-header or mid-body.
+fn spawn_reader_task(
+    mut reader: chariox_app_runtime::wire::Reader<tokio::io::ReadHalf<TokioUnixStream>>,
+) -> (
+    tokio::sync::mpsc::Receiver<Result<Message, String>>,
+    TaskAbortGuard,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(128);
+    let handle = tokio::spawn(async move {
+        loop {
+            match reader.receive(FRAME_TIMEOUT).await {
+                Ok(msg) => {
+                    if tx.send(Ok(msg)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err.to_string())).await;
+                    break;
+                }
+            }
+        }
+    });
+    (rx, TaskAbortGuard(handle))
 }
 
 fn wall_ms() -> u64 {
@@ -209,8 +250,7 @@ fn spawn_contained_node(
     // Release the contained Node child only after cgroup + RSS watchdog are active.
     if let Err(err) = parent_gate.write_all(b"GO") {
         let mut guard = NodeChild {
-            child,
-            pid,
+            child: Some(child),
             watchdog,
             #[cfg(target_os = "linux")]
             cgroup,
@@ -226,8 +266,7 @@ fn spawn_contained_node(
 
     Ok((
         NodeChild {
-            child,
-            pid,
+            child: Some(child),
             watchdog,
             #[cfg(target_os = "linux")]
             cgroup,
@@ -276,7 +315,8 @@ pub async fn serve(
 
     let kernel_channel = Channel::new(kernel_stream, generation.clone(), Sender::Supervisor)
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let (mut kernel_reader, mut kernel_writer) = kernel_channel.split();
+    let (kernel_reader, mut kernel_writer) = kernel_channel.split();
+    let (mut kernel_rx, _kernel_reader_guard) = spawn_reader_task(kernel_reader);
 
     let mut initial_registration: Option<Value> = None;
     let mut migrations_done = launch.migrations.is_empty();
@@ -290,7 +330,8 @@ pub async fn serve(
             limits,
             !migrations_done,
         )?;
-        let (mut child_reader, mut child_writer) = child_channel.split();
+        let (child_reader, mut child_writer) = child_channel.split();
+        let (mut child_rx, child_reader_guard) = spawn_reader_task(child_reader);
         let mut child_broker_ids: BTreeSet<String> = BTreeSet::new();
 
         // If this is a restart after trap/OOM, wait for the replacement Node
@@ -300,7 +341,12 @@ pub async fn serve(
         if let Some(expected_ready) = &initial_registration {
             let ready_wait = tokio::time::timeout(RESTART_READY_TIMEOUT, async {
                 loop {
-                    let msg = child_reader.receive(FRAME_TIMEOUT).await?;
+                    let msg = match child_rx.recv().await {
+                        Some(Ok(msg)) => msg,
+                        Some(Err(_)) | None => {
+                            return Err(chariox_app_runtime::wire::WireError::Closed);
+                        }
+                    };
                     match msg {
                         Message::Request {
                             id, method, params, ..
@@ -340,6 +386,7 @@ pub async fn serve(
             .await;
 
             if !matches!(ready_wait, Ok(Ok(()))) {
+                drop(child_reader_guard);
                 child.kill_and_reap();
                 for (id, _) in in_flight.drain() {
                     let _ = kernel_writer
@@ -417,10 +464,10 @@ pub async fn serve(
                     }
                 }
 
-                // Messages from kernel -> Node child.
-                kernel_msg = kernel_reader.receive(FRAME_TIMEOUT) => {
+                // Messages from kernel -> Node child (read by dedicated cancel-safe task).
+                kernel_msg = kernel_rx.recv() => {
                     match kernel_msg {
-                        Ok(msg) => match &msg {
+                        Some(Ok(msg)) => match &msg {
                             Message::Request { id, method, params, deadline_ms, .. } => {
                                 if in_flight.contains_key(id) {
                                     return Err(io::Error::other("duplicate active call id from supervisor"));
@@ -481,18 +528,20 @@ pub async fn serve(
                                 let _ = child_writer.send(&msg, FRAME_TIMEOUT).await;
                             }
                         }
-                        Err(_) => {
+                        Some(Err(_)) | None => {
                             // Kernel closed FD3: clean shutdown.
+                            drop(child_reader_guard);
                             child.kill_and_reap();
                             return Ok(());
                         }
                     }
                 }
 
-                // Messages from Node child -> kernel (validated strictly by wire::Channel!).
-                child_msg = child_reader.receive(FRAME_TIMEOUT) => {
+                // Messages from Node child -> kernel (read by dedicated cancel-safe task,
+                // validated strictly by wire::Channel!).
+                child_msg = child_rx.recv() => {
                     match child_msg {
-                        Ok(msg) => match &msg {
+                        Some(Ok(msg)) => match &msg {
                             Message::Request { id, method, params, .. } => {
                                 if method == "worker.ready" {
                                     if initial_registration.is_some() {
@@ -504,6 +553,7 @@ pub async fn serve(
                                 }
                                 child_broker_ids.insert(id.clone());
                                 if kernel_writer.send(&msg, FRAME_TIMEOUT).await.is_err() {
+                                    drop(child_reader_guard);
                                     child.kill_and_reap();
                                     return Ok(());
                                 }
@@ -512,6 +562,7 @@ pub async fn serve(
                                 if in_flight.remove(id).is_some()
                                     && kernel_writer.send(&msg, FRAME_TIMEOUT).await.is_err()
                                 {
+                                    drop(child_reader_guard);
                                     child.kill_and_reap();
                                     return Ok(());
                                 }
@@ -524,7 +575,7 @@ pub async fn serve(
                                 let _ = kernel_writer.send(&msg, FRAME_TIMEOUT).await;
                             }
                         }
-                        Err(err) => {
+                        Some(Err(err)) => {
                             let code = if child.oom_killed() {
                                 "APP_MEMORY_LIMIT"
                             } else {
@@ -532,10 +583,20 @@ pub async fn serve(
                             };
                             break Some((None, code, format!("Node child exited or violated FD3 wire: {err}")));
                         }
+                        None => {
+                            let code = if child.oom_killed() {
+                                "APP_MEMORY_LIMIT"
+                            } else {
+                                "APP_TRAPPED"
+                            };
+                            break Some((None, code, "Node child reader task closed".into()));
+                        }
                     }
                 }
             }
         };
+
+        drop(child_reader_guard);
 
         let Some((culprit, loss_code, cause)) = loss else {
             child.kill_and_reap();
@@ -628,5 +689,38 @@ pub async fn serve(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kill_and_reap_consumes_child_handle_so_drop_is_noop() {
+        let child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as libc::pid_t;
+        let watchdog = MemoryWatchdog::start(pid, 512 * 1024 * 1024, Duration::from_millis(50));
+        let mut guard = NodeChild {
+            child: Some(child),
+            watchdog,
+            #[cfg(target_os = "linux")]
+            cgroup: None,
+        };
+        assert!(guard.child.is_some());
+        guard.kill_and_reap();
+        assert!(
+            guard.child.is_none(),
+            "first kill_and_reap must consume child handle so Drop cannot re-signal a reaped PID"
+        );
+        // Second call and Drop must both be clean no-ops.
+        guard.kill_and_reap();
+        drop(guard);
     }
 }

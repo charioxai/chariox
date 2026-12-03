@@ -144,10 +144,12 @@ impl AppPackagePreparation {
     ) -> Result<PreparedAppPackage> {
         let service = self.clone();
         admitted_blocking(Arc::clone(&self.preparation), admission, move || {
-            // With the native WASM runtime installed, accept portable packages
-            // only; without it the enrolled Node path stays usable.
+            // With a native v2 runtime installed, accept portable packages
+            // only; without one the enrolled legacy path stays usable.
             let portable_only =
-                chariox_app_runtime::worker_process::wasm::WasmRuntime::beside_kernel().is_ok();
+                chariox_app_runtime::worker_process::wasm::WasmRuntime::beside_kernel().is_ok()
+                    || chariox_app_runtime::worker_process::node::NodeRuntime::beside_kernel()
+                        .is_ok();
             service.prepare_at(
                 &trusted_owner,
                 &upload_handle,

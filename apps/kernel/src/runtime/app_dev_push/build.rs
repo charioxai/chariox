@@ -43,25 +43,86 @@ pub(super) fn build(
     let mut files =
         developer::read_bundle(&root.join("bundle"), &limits).map_err(|error| error.message)?;
     if manifest["schema"] == "chariox.app.v2" {
-        let scratch = Scratch::new(scratch_parent)?;
-        let output = scratch.0.join("app.wasm");
-        let tools = std::env::var_os("CHARIOX_APP_SDK_TOOLS").map(PathBuf::from)
-            .ok_or("Set CHARIOX_APP_SDK_TOOLS to the installed pinned App SDK tools directory, then retry.")?;
-        let mut command = match manifest["build"]["language"].as_str() {
-            Some("typescript" | "javascript") => {
-                let mut command = Command::new("node");
-                let entry = if manifest["build"]["language"] == "typescript" {
-                    "app.ts"
-                } else {
-                    "app.js"
-                };
-                command
-                    .arg(tools.join("build-js.mjs"))
-                    .arg(root.join(entry))
-                    .arg(&output);
-                command
+        match manifest["runtime"]["engine"].as_str() {
+            Some("node") => {
+                let name = manifest["runtime"]["entry"]
+                    .as_str()
+                    .ok_or("app.json needs runtime.entry.")?;
+                if Path::new(name)
+                    .components()
+                    .any(|part| !matches!(part, Component::Normal(_)))
+                    || !name.starts_with("runtime/")
+                    || !(name.ends_with(".mjs") || name.ends_with(".js"))
+                {
+                    return Err(
+                        "runtime.entry must be a relative path inside runtime/ ending in .mjs or .js."
+                            .into(),
+                    );
+                }
+                if !files.contains_key(name) {
+                    let scratch = Scratch::new(scratch_parent)?;
+                    let output = scratch.0.join("index.mjs");
+                    let tools = std::env::var_os("CHARIOX_APP_SDK_TOOLS")
+                        .map(PathBuf::from)
+                        .ok_or(
+                            "Set CHARIOX_APP_SDK_TOOLS to the installed pinned App SDK tools directory, or pre-bundle runtime.entry in bundle/, then retry.",
+                        )?;
+                    let entry_src = match manifest["build"]["language"].as_str() {
+                        Some("typescript") => "app.ts",
+                        Some("javascript") => "app.js",
+                        _ => {
+                            return Err(
+                                "Node App source must either include runtime.entry under bundle/ or set build.language to typescript or javascript."
+                                    .into(),
+                            )
+                        }
+                    };
+                    let mut command = Command::new("node");
+                    command
+                        .arg(tools.join("build-node.mjs"))
+                        .arg(root.join(entry_src))
+                        .arg(&output)
+                        .current_dir(&root)
+                        .env("TMPDIR", &scratch.0)
+                        .stdin(Stdio::null());
+                    run(&mut command, &scratch.0, stopped)?;
+                    let mut built =
+                        File::open(output).map_err(|_| "Build did not produce a Node bundle.")?;
+                    let mut bytes = Vec::new();
+                    built
+                        .by_ref()
+                        .take(limits.max_file_bytes as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|_| "Could not read built Node bundle.")?;
+                    if bytes.len() > limits.max_file_bytes {
+                        return Err("Built Node bundle exceeds the package file limit.".into());
+                    }
+                    files.insert(name.to_owned(), bytes);
+                }
             }
-            Some("rust") => {
+            Some("wasm") | None => {
+                match manifest["build"]["language"].as_str() {
+                    Some("rust") => {}
+                    Some("typescript" | "javascript") => {
+                        return Err(
+                            "TypeScript and JavaScript Apps target runtime.engine \"node\"; QuickJS-in-WASM has been retired."
+                                .into(),
+                        )
+                    }
+                    _ => {
+                        return Err(
+                            "Unsupported App build language; use the pinned Rust WASM SDK or runtime.engine \"node\"."
+                                .into(),
+                        )
+                    }
+                }
+                let scratch = Scratch::new(scratch_parent)?;
+                let output = scratch.0.join("app.wasm");
+                let tools = std::env::var_os("CHARIOX_APP_SDK_TOOLS")
+                    .map(PathBuf::from)
+                    .ok_or(
+                        "Set CHARIOX_APP_SDK_TOOLS to the installed pinned App SDK tools directory, then retry.",
+                    )?;
                 let mut command = if let Some(runner) = std::env::var_os("CHARIOX_APP_CARGO_RUNNER")
                 {
                     let mut command = Command::new(runner);
@@ -73,41 +134,38 @@ pub(super) fn build(
                 command
                     .arg(tools.join("build-rust.py"))
                     .arg(root.join("Cargo.toml"))
-                    .arg(&output);
-                command
+                    .arg(&output)
+                    .current_dir(&root)
+                    .env("TMPDIR", &scratch.0)
+                    .stdin(Stdio::null());
+                run(&mut command, &scratch.0, stopped)?;
+                let name = manifest["runtime"]["component"]
+                    .as_str()
+                    .ok_or("app.json needs runtime.component.")?;
+                if Path::new(name)
+                    .components()
+                    .any(|part| !matches!(part, Component::Normal(_)))
+                    || name.is_empty()
+                {
+                    return Err("runtime.component must be a relative package path.".into());
+                }
+                let mut component =
+                    File::open(output).map_err(|_| "Build did not produce a component.")?;
+                let mut bytes = Vec::new();
+                component
+                    .by_ref()
+                    .take(limits.max_file_bytes as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| "Could not read built component.")?;
+                if bytes.len() > limits.max_file_bytes {
+                    return Err("Built component exceeds the package file limit.".into());
+                }
+                files.insert(name.to_owned(), bytes);
             }
-            _ => {
-                return Err(
-                    "Unsupported App build language; use the pinned JS/TS or Rust SDK.".into(),
-                )
+            Some(_) => {
+                return Err("Unsupported runtime.engine; expected \"node\" or \"wasm\".".into())
             }
-        };
-        command
-            .current_dir(&root)
-            .env("TMPDIR", &scratch.0)
-            .stdin(Stdio::null());
-        run(&mut command, &scratch.0, stopped)?;
-        let name = manifest["runtime"]["component"]
-            .as_str()
-            .ok_or("app.json needs runtime.component.")?;
-        if Path::new(name)
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-            || name.is_empty()
-        {
-            return Err("runtime.component must be a relative package path.".into());
         }
-        let mut component = File::open(output).map_err(|_| "Build did not produce a component.")?;
-        let mut bytes = Vec::new();
-        component
-            .by_ref()
-            .take(limits.max_file_bytes as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "Could not read built component.")?;
-        if bytes.len() > limits.max_file_bytes {
-            return Err("Built component exceeds the package file limit.".into());
-        }
-        files.insert(name.to_owned(), bytes);
     }
     pack(manifest, files, app_id, &limits).map_err(Into::into)
 }
@@ -250,5 +308,86 @@ impl Drop for BuildChild {
             }
         }
         let _ = self.child.bounded_wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dev_push_build_accepts_prebundled_node_v2_bundle_and_refuses_quickjs_wasm() {
+        let dir = crate::test_support::TestWorktree::new("app-dev-push-node-v2");
+        let scratch = dir.path().join("scratch");
+        let source = dir.path().join("source");
+        fs::create_dir_all(source.join("bundle/runtime")).unwrap();
+        fs::create_dir_all(source.join("bundle/ui")).unwrap();
+        fs::create_dir_all(source.join("bundle/schemas")).unwrap();
+        fs::write(
+            source.join("bundle/runtime/index.mjs"),
+            b"export const handlers = { register() {} };\n",
+        )
+        .unwrap();
+        fs::write(source.join("bundle/ui/index.html"), b"<!doctype html>").unwrap();
+        fs::write(source.join("bundle/schemas/tools.json"), br#"{"tools":[]}"#).unwrap();
+        let node_manifest = json!({
+            "schema": "chariox.app.v2",
+            "appId": "com.example.dev.node",
+            "version": "1.0.0",
+            "publisher": { "id": "local_dev", "keyId": "kernel-dev", "name": "Local Dev" },
+            "appContractVersion": 2,
+            "resourcePolicy": "chariox.app.resources.v1",
+            "brokerContract": "1.1.0",
+            "requiredFeatures": ["node-v8"],
+            "runtime": { "engine": "node", "entry": "runtime/index.mjs" },
+            "build": { "language": "javascript", "toolchain": "node-lts@24", "sdkVersion": "0.1.0" },
+            "ui": { "entry": "ui/index.html" },
+            "tools": "schemas/tools.json",
+            "capabilities": {}
+        });
+        fs::write(
+            source.join("app.json"),
+            serde_json::to_vec(&node_manifest).unwrap(),
+        )
+        .unwrap();
+        let stopped = AtomicBool::new(false);
+        let built = match build(&source, &scratch, &stopped) {
+            Ok(built) => built,
+            Err(err) => panic!("node v2 dev build should succeed: {}", err.message),
+        };
+        assert_eq!(built.app_id, "com.example.dev.node");
+        assert!(built.digest.starts_with("sha256:"));
+        assert!(!built.bytes.is_empty());
+
+        // TypeScript targeting runtime.engine "wasm" (retired QuickJS-in-WASM) is rejected.
+        let retired_manifest = json!({
+            "schema": "chariox.app.v2",
+            "appId": "com.example.dev.retired",
+            "version": "1.0.0",
+            "publisher": { "id": "local_dev", "keyId": "kernel-dev", "name": "Local Dev" },
+            "appContractVersion": 2,
+            "resourcePolicy": "chariox.app.resources.v1",
+            "world": "chariox:app/app@1.0.0",
+            "requiredFeatures": ["wasm-component"],
+            "runtime": { "engine": "wasm", "component": "runtime/app.wasm" },
+            "build": { "language": "typescript" },
+            "ui": { "entry": "ui/index.html" },
+            "tools": "schemas/tools.json",
+            "capabilities": {}
+        });
+        fs::write(
+            source.join("app.json"),
+            serde_json::to_vec(&retired_manifest).unwrap(),
+        )
+        .unwrap();
+        let err = build(&source, &scratch, &stopped)
+            .err()
+            .expect("retired QuickJS wasm build must fail");
+        assert!(
+            err.message.contains("QuickJS-in-WASM"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 }

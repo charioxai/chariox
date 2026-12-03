@@ -42,7 +42,7 @@ test('breaking a response loop or exceeding a buffer limit drops the body', asyn
   }
 });
 
-test('pending raw import gets QuickJS cancel and late response cleanup', async () => {
+test('pending raw import gets cancel and late response cleanup', async () => {
   let finish, cancelled = 0, dropped = 0;
   let started;
   const opened = new Promise(resolve => { started = resolve; });

@@ -317,162 +317,67 @@ async fn call(
 #[tokio::test(flavor = "current_thread")]
 async fn todo_templates_run_in_one_shared_instance() -> wasmtime::Result<()> {
     let directory = std::env::var("CHARIOX_SDK_COMPONENTS")?;
-    for language in ["js", "rust"] {
-        let (mut store, app, counts) = instance(&format!("{directory}/{language}-1.wasm")).await?;
-        assert_eq!(store.data().registered, ["list", "add"]);
-        call(&mut store, &app, "add", r#"{"title":"Todo 🍋"}"#, None)
-            .await?
-            .unwrap();
-        let output = call(&mut store, &app, "list", "{}", None).await?.unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&output)?,
-            serde_json::json!([{ "title": "Todo 🍋" }])
-        );
-        assert_eq!(
-            counts.cancel_closed.load(Ordering::SeqCst),
-            2,
-            "{language}: cancel futures must be released after normal completion"
-        );
-    }
+    let (mut store, app, counts) = instance(&format!("{directory}/rust-1.wasm")).await?;
+    assert_eq!(store.data().registered, ["list", "add"]);
+    call(&mut store, &app, "add", r#"{"title":"Todo 🍋"}"#, None)
+        .await?
+        .unwrap();
+    let output = call(&mut store, &app, "list", "{}", None).await?.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output)?,
+        serde_json::json!([{ "title": "Todo 🍋" }])
+    );
+    assert_eq!(
+        counts.cancel_closed.load(Ordering::SeqCst),
+        2,
+        "rust: cancel futures must be released after normal completion"
+    );
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn cancelled_todo_add_never_starts_a_transaction() -> wasmtime::Result<()> {
     let directory = std::env::var("CHARIOX_SDK_COMPONENTS")?;
-    for language in ["js", "rust"] {
-        let (mut store, app, counts) = instance(&format!("{directory}/{language}-1.wasm")).await?;
-        let gate = Arc::new(StateGate::default());
-        store.data_mut().state_gate = Some(gate.clone());
-        let result = store
-            .run_concurrent(async |accessor| {
-                let entered = gate.clone();
-                let cancel = accessor.with(|mut access| {
-                    FutureReader::new(&mut access, async move {
-                        entered.entered.notified().await;
-                        Ok::<_, wasmtime::Error>("cancel pending Todo read".to_string())
-                    })
-                })?;
-                let result = app
-                    .chariox_app1_0_0_handlers()
-                    .call_call_tool(
-                        accessor,
-                        "add".into(),
-                        r#"{"title":"must not be written"}"#.into(),
-                        context(),
-                        cancel,
-                    )
-                    .await?;
-                assert_eq!(result.as_ref().unwrap_err().code, "CANCELLED", "{language}");
-                // Release only after cancellation has returned to the caller.
-                // Keep driving the instance so a detached JS continuation runs.
-                gate.release.notify_one();
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                Ok::<_, wasmtime::Error>(result)
-            })
-            .await??;
-        assert_eq!(result.unwrap_err().code, "CANCELLED");
-        assert_eq!(counts.opened.load(Ordering::SeqCst), 1, "{language}");
-        assert_eq!(counts.closed.load(Ordering::SeqCst), 1, "{language}");
-        assert_eq!(
-            counts.transactions.load(Ordering::SeqCst),
-            0,
-            "{language}: cancelled add started a transaction after its read completed"
-        );
-        assert!(
-            store.data().records.is_empty(),
-            "{language}: cancelled add wrote state"
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn quickjs_abandoned_import_and_response_release_host_resources() -> wasmtime::Result<()> {
-    let directory = std::env::var("CHARIOX_SDK_COMPONENTS")?;
-    let (mut store, app, counts) = instance(&format!("{directory}/resources.wasm")).await?;
-    for (name, delay) in [
-        ("abandon", Some(Duration::from_millis(5))),
-        ("abandon", None),
-        ("consume", None),
-        ("late", Some(Duration::from_millis(5))),
-    ] {
-        let result = call(&mut store, &app, name, "{}", delay)
-            .await
-            .map_err(|error| {
-                error.context(format!(
-                    "QuickJS resource case {name}, cancelled={}",
-                    delay.is_some()
-                ))
+    let (mut store, app, counts) = instance(&format!("{directory}/rust-1.wasm")).await?;
+    let gate = Arc::new(StateGate::default());
+    store.data_mut().state_gate = Some(gate.clone());
+    let result = store
+        .run_concurrent(async |accessor| {
+            let entered = gate.clone();
+            let cancel = accessor.with(|mut access| {
+                FutureReader::new(&mut access, async move {
+                    entered.entered.notified().await;
+                    Ok::<_, wasmtime::Error>("cancel pending Todo read".to_string())
+                })
             })?;
-        if delay.is_some() {
-            assert_eq!(result.unwrap_err().code, "CANCELLED");
-        } else {
-            result.unwrap();
-        }
-        if name == "late" {
-            assert_eq!(
-                counts.closed_when_returned.load(Ordering::SeqCst) + 1,
-                counts.opened.load(Ordering::SeqCst),
-                "response must still be pending when cancellation returns"
-            );
-        }
-        eprintln!(
-            "resource case {name}, cancelled={}: opened={}, closed={}, closedAtReturn={}",
-            delay.is_some(),
-            counts.opened.load(Ordering::SeqCst),
-            counts.closed.load(Ordering::SeqCst),
-            counts.closed_when_returned.load(Ordering::SeqCst)
-        );
-        assert_eq!(
-            counts.opened.load(Ordering::SeqCst),
-            counts.closed.load(Ordering::SeqCst),
-            "host resource leaked after {name}, cancelled={}",
-            delay.is_some()
-        );
-    }
-    let encoded = call(&mut store, &app, "encoding", "{}", None)
-        .await?
-        .unwrap();
-    assert_eq!(encoded, "\"Todo 🍋 日本語\"");
-    assert_eq!(counts.cancel_closed.load(Ordering::SeqCst), 5);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn quickjs_aborted_response_body_rejects_without_a_chunk() -> wasmtime::Result<()> {
-    let directory = std::env::var("CHARIOX_SDK_COMPONENTS")?;
-    let (mut store, app, counts) = instance(&format!("{directory}/resources.wasm")).await?;
-    for name in ["abortBody", "abortUnreadBody"] {
-        let error = call(&mut store, &app, name, "{}", None)
-            .await?
-            .expect_err("an aborted response body must not return successful bytes");
-        assert_eq!(error.code, "CANCELLED", "{name}");
-        assert_eq!(error.message, "abort response body", "{name}");
-        assert_eq!(
-            counts.opened.load(Ordering::SeqCst),
-            counts.closed.load(Ordering::SeqCst),
-            "{name}: aborted body must release the host stream"
-        );
-    }
-    assert_eq!(counts.cancel_closed.load(Ordering::SeqCst), 2);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn npm_spike_entries_run_through_the_production_sdk() -> wasmtime::Result<()> {
-    let directory = std::env::var("CHARIOX_SDK_COMPONENTS")?;
-    let expected: BTreeMap<String, serde_json::Value> =
-        serde_json::from_slice(&std::fs::read(format!("{directory}/npm-expected.json"))?)?;
-    for (name, expected) in expected {
-        let (mut store, app, _) = instance(&format!("{directory}/npm-{name}.wasm")).await?;
-        let output = call(&mut store, &app, "run", "{}", None).await?.unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&output)?,
-            expected,
-            "npm compatibility: {name}"
-        );
-    }
+            let result = app
+                .chariox_app1_0_0_handlers()
+                .call_call_tool(
+                    accessor,
+                    "add".into(),
+                    r#"{"title":"must not be written"}"#.into(),
+                    context(),
+                    cancel,
+                )
+                .await?;
+            assert_eq!(result.as_ref().unwrap_err().code, "CANCELLED");
+            gate.release.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok::<_, wasmtime::Error>(result)
+        })
+        .await??;
+    assert_eq!(result.unwrap_err().code, "CANCELLED");
+    assert_eq!(counts.opened.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.closed.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        counts.transactions.load(Ordering::SeqCst),
+        0,
+        "rust: cancelled add started a transaction after its read completed"
+    );
+    assert!(
+        store.data().records.is_empty(),
+        "rust: cancelled add wrote state"
+    );
     Ok(())
 }
 
@@ -493,76 +398,5 @@ async fn rust_cancellation_drops_its_pending_import() -> wasmtime::Result<()> {
     assert_eq!(error.code, "CANCELLED");
     assert_eq!(counts.opened.load(Ordering::SeqCst), 1);
     assert_eq!(counts.closed.load(Ordering::SeqCst), 1);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn quickjs_timer_cleanup_preserves_concurrent_invocations() -> wasmtime::Result<()> {
-    let directory = std::env::var("CHARIOX_SDK_COMPONENTS")?;
-    let (mut store, app, _) = instance(&format!("{directory}/resources.wasm")).await?;
-    let (slow, fast) = store
-        .run_concurrent(async |accessor| {
-            let slow_signal = accessor.with(|mut access| {
-                FutureReader::new(
-                    &mut access,
-                    std::future::pending::<wasmtime::Result<String>>(),
-                )
-            })?;
-            let fast_signal = accessor.with(|mut access| {
-                FutureReader::new(
-                    &mut access,
-                    std::future::pending::<wasmtime::Result<String>>(),
-                )
-            })?;
-            let slow = app.chariox_app1_0_0_handlers().call_call_tool(
-                accessor,
-                "timer".into(),
-                "{}".into(),
-                context(),
-                slow_signal,
-            );
-            let fast = async {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                app.chariox_app1_0_0_handlers()
-                    .call_call_tool(
-                        accessor,
-                        "encoding".into(),
-                        "{}".into(),
-                        context(),
-                        fast_signal,
-                    )
-                    .await
-            };
-            let (slow, fast) = tokio::join!(slow, fast);
-            Ok::<_, wasmtime::Error>((slow?, fast?))
-        })
-        .await??;
-    assert_eq!(slow.unwrap(), "0");
-    fast.unwrap();
-    assert_eq!(
-        call(&mut store, &app, "timerHits", "{}", None)
-            .await?
-            .unwrap(),
-        "0",
-        "detached timer must not fire after its invocation completes"
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn quickjs_randomness_is_fresh_in_separate_instances() -> wasmtime::Result<()> {
-    let directory = std::env::var("CHARIOX_SDK_COMPONENTS")?;
-    let mut values = vec![];
-    for _ in 0..2 {
-        let (mut store, app, _) = instance(&format!("{directory}/resources.wasm")).await?;
-        let result = call(&mut store, &app, "random", "{}", None).await?.unwrap();
-        let value: f64 = serde_json::from_str(&result)?;
-        assert!((0.0..1.0).contains(&value));
-        values.push(value);
-    }
-    assert_ne!(
-        values[0], values[1],
-        "snapshot must not freeze Math.random's state"
-    );
     Ok(())
 }
