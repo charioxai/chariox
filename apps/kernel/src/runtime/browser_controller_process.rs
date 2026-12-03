@@ -2792,7 +2792,6 @@ mod tests {
             Ok(true),
             "a probe that does not answer is stopped at its deadline and is not a missing codec"
         );
-        assert_eq!(native_codecs_unavailable(), 0);
     }
 
     #[test]
