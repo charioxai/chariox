@@ -22,11 +22,12 @@ WORKER=$HOME/.local/bin/chariox-app-wasm-worker
 NODE_WORKER=$HOME/.local/bin/chariox-app-node-worker
 START=$HOME/.local/lib/chariox/start-kernel.sh
 UNIT=$HOME/.config/systemd/user/chariox-kernel.service
+ENV_FILE=$HOME/.config/chariox/kernel.env
 SERVICE=chariox-kernel.service
 
 say() { printf '[chariox-install] %s\n' "$*"; }
 die() { printf '[chariox-install] error: %s\n' "$*" >&2; exit 1; }
-usage() { echo "usage: install-user.sh install --kernel PATH | install-user.sh uninstall"; }
+usage() { echo "usage: install-user.sh install --kernel PATH [--node PATH] | install-user.sh uninstall"; }
 # put SOURCE DEST MODE: copy unless DEST already has the same bytes and mode.
 # Returns 1 when unchanged.
 put() {
@@ -38,15 +39,103 @@ put() {
   install -D -m "$3" -- "$1" "$2.chariox-new" && mv -f -- "$2.chariox-new" "$2" || die "failed to install $2"
 }
 
+verify_trusted_dir_chain() {
+  local dir=$1
+  local euid=$2
+  local depth=0
+  while true; do
+    [[ -d "$dir" ]] || return 1
+    local uid mode
+    uid=$(stat -c %u -- "$dir" 2>/dev/null || true)
+    mode=$(stat -c %a -- "$dir" 2>/dev/null || true)
+    [[ -n "$uid" && -n "$mode" ]] || return 1
+    if (( uid != 0 && uid != euid )); then
+      return 1
+    fi
+    if (( (8#$mode & 022) != 0 )); then
+      # Allow root-owned sticky ancestors (e.g. /tmp) above the immediate parent.
+      if (( depth == 0 || uid != 0 || (8#$mode & 01000) == 0 )); then
+        return 1
+      fi
+    fi
+    [[ "$dir" == "/" ]] && break
+    dir=$(dirname -- "$dir")
+    depth=$((depth + 1))
+  done
+  return 0
+}
+
+resolve_node_bin() {
+  local requested=${1:-}
+  local kernel_dir=$2
+  local candidate=
+  if [[ -n "$requested" ]]; then
+    candidate=$requested
+  elif [[ -n "${CHARIOX_NODE_BIN:-}" ]]; then
+    candidate=$CHARIOX_NODE_BIN
+  elif [[ -x "$kernel_dir/node" ]]; then
+    candidate="$kernel_dir/node"
+  else
+    candidate=$(command -v node 2>/dev/null || true)
+  fi
+  [[ -n "$candidate" ]] || die "Node.js >= 22 is required for Node Apps; install Node.js 22+ LTS or pass --node PATH"
+  [[ "$candidate" == /* ]] || die "Node.js binary path must be absolute: $candidate"
+  [[ "$candidate" != *$'\n'* ]] || die "Node.js binary path must not contain newlines"
+  local euid
+  euid=$(id -u)
+  verify_trusted_dir_chain "$(dirname -- "$candidate")" "$euid" \
+    || die "$candidate is in an untrusted or group/world-writable directory; install Node.js in a trusted non-shared location"
+  candidate=$(realpath -e -- "$candidate" 2>/dev/null) || die "Node.js binary not found: $candidate"
+  [[ -f "$candidate" && -x "$candidate" ]] || die "$candidate is not an executable file"
+  verify_trusted_dir_chain "$(dirname -- "$candidate")" "$euid" \
+    || die "$candidate is in an untrusted or group/world-writable directory; install Node.js in a trusted non-shared location"
+  local file_uid file_mode
+  file_uid=$(stat -c %u -- "$candidate" 2>/dev/null || true)
+  file_mode=$(stat -c %a -- "$candidate" 2>/dev/null || true)
+  if (( file_uid != 0 && file_uid != euid )) || (( (8#${file_mode:-777} & 022) != 0 )); then
+    die "$candidate is untrusted or writable by group/other; install Node.js in a trusted non-shared location"
+  fi
+  local version major
+  version=$("$candidate" --version 2>/dev/null || true)
+  if [[ ! "$version" =~ ^v([0-9]+)\. ]]; then
+    die "could not determine Node.js version from $candidate (got: $version)"
+  fi
+  major=${BASH_REMATCH[1]}
+  (( major >= 22 )) || die "Node.js >= 22 is required for Node Apps; $candidate is $version"
+  printf '%s\n' "$candidate"
+}
+
+configure_node_env() {
+  local node_bin=$1
+  local line="CHARIOX_NODE_BIN=$node_bin"
+  local tmp="$ENV_FILE.chariox-new"
+  if [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]]; then
+    if grep -qxF "$line" -- "$ENV_FILE"; then
+      say "unchanged $ENV_FILE"
+      return 1
+    fi
+    grep -vxE '^CHARIOX_NODE_BIN=.*' -- "$ENV_FILE" > "$tmp" || true
+  else
+    : > "$tmp"
+  fi
+  printf '%s\n' "$line" >> "$tmp"
+  chmod 0600 "$tmp"
+  mv -f -- "$tmp" "$ENV_FILE"
+  say "configure $ENV_FILE ($line)"
+  return 0
+}
+
 [[ "$(id -u)" != 0 ]] || die "run this as the kernel's ordinary user, not root"
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 command=${1:-}; shift || true
 case "$command" in
   install)
     kernel=
+    node_arg=
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --kernel) kernel=${2:?--kernel needs a path}; shift 2 ;;
+        --node) node_arg=${2:?--node needs a path}; shift 2 ;;
         *) usage >&2; die "unknown argument: $1" ;;
       esac
     done
@@ -59,6 +148,7 @@ case "$command" in
     [[ -f "$node_worker" && -x "$node_worker" ]] || die "$node_worker is missing; an installed kernel cannot run Node Apps without the worker built with it"
     cli=$(dirname -- "$kernel")/chariox
     [[ -f "$cli" && -x "$cli" ]] || die "$cli is missing; use the chariox CLI bundled with this kernel"
+    node_bin=$(resolve_node_bin "$node_arg" "$(dirname -- "$kernel")")
     restart=0
     install -d -m 0700 "$HOME/.chariox" "$HOME/.chariox/logs" "$HOME/.config/chariox"
     put "$cli" "$CLI" 0755 || :
@@ -66,6 +156,7 @@ case "$command" in
     put "$node_worker" "$NODE_WORKER" 0555 && restart=1
     put "$kernel" "$KERNEL" 0755 && restart=1
     put "$here/start-kernel.sh" "$START" 0755 && restart=1
+    configure_node_env "$node_bin" && restart=1
     if put "$here/chariox-kernel.service" "$UNIT" 0644; then
       restart=1
       say "reload systemd --user units"

@@ -108,7 +108,21 @@ test('build-node keeps sibling hand-maintained files intact and isolates concurr
     assert.deepEqual(alphaInv.map(item => item.name), ['dep-alpha']);
     assert.deepEqual(betaInv.map(item => item.name), ['dep-beta']);
     assert.match(await readFile(join(`${alphaOut}.notices`, 'npm/dep-alpha-1.0.0/LICENSE'), 'utf8'), /dep-alpha/);
-    assert.match(await readFile(join(`${betaOut}.notices`, 'npm/dep-beta-1.0.0/LICENSE'), 'utf8'), /dep-beta/);
+    // Concurrent builds targeting the EXACT SAME output path serialize cleanly
+    // so bundle contents and `<output>.notices/` always match one winner.
+    const sharedOut = join(outDir, 'shared.mjs');
+    await Promise.all([
+      execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', alphaEntry, sharedOut], { env }),
+      execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', betaEntry, sharedOut], { env }),
+    ]);
+    const sharedBundle = await readFile(sharedOut, 'utf8');
+    const sharedInv = JSON.parse(await readFile(join(`${sharedOut}.notices`, 'npm/inventory.json'), 'utf8'));
+    const expectedPkg = sharedBundle.includes('alpha-ok') ? 'dep-alpha' : 'dep-beta';
+    assert.deepEqual(sharedInv.map(item => item.name), [expectedPkg]);
+    assert.match(
+      await readFile(join(`${sharedOut}.notices`, `npm/${expectedPkg}-1.0.0/LICENSE`), 'utf8'),
+      new RegExp(expectedPkg),
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

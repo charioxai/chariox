@@ -30,10 +30,62 @@ fn parse_supported_node_major(version: &str) -> Option<u32> {
     (major >= MIN_SUPPORTED_NODE_MAJOR).then_some(major)
 }
 
-fn is_executable_regular_file(path: &Path) -> Option<PathBuf> {
+fn trusted_owner_and_dir_mode(uid: u32, mode: u32, euid: u32, allow_root_sticky: bool) -> bool {
+    let trusted_owner = uid == 0 || uid == euid;
+    if !trusted_owner {
+        return false;
+    }
+    if mode & 0o022 == 0 {
+        return true;
+    }
+    allow_root_sticky && uid == 0 && (mode & 0o1000 != 0)
+}
+
+fn verify_trusted_directory_chain(dir: &Path, euid: u32) -> bool {
+    if !dir.is_absolute() {
+        return false;
+    }
+    for (depth, ancestor) in dir.ancestors().enumerate() {
+        let Ok(meta) = std::fs::metadata(ancestor) else {
+            return false;
+        };
+        if !meta.is_dir() {
+            return false;
+        }
+        // Immediate parent directory must never be group/world-writable (even sticky);
+        // higher root-owned sticky directories (e.g. /tmp) prevent other users from
+        // replacing owner-private subdirectories beneath them.
+        let allow_root_sticky = depth > 0;
+        if !trusted_owner_and_dir_mode(meta.uid(), meta.mode(), euid, allow_root_sticky) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies that `path` is an absolute path to a trusted executable regular file
+/// whose symlink parent and canonical ancestor chain are not writable by other users,
+/// before any process is ever spawned for identity probing.
+fn verify_trusted_node_binary(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let euid = unsafe { libc::geteuid() };
+    let link_parent = path.parent()?;
+    if !verify_trusted_directory_chain(link_parent, euid) {
+        return None;
+    }
     let canonical = std::fs::canonicalize(path).ok()?;
+    let canonical_parent = canonical.parent()?;
+    if !verify_trusted_directory_chain(canonical_parent, euid) {
+        return None;
+    }
     let meta = std::fs::metadata(&canonical).ok()?;
-    (meta.is_file() && meta.mode() & 0o111 != 0).then_some(canonical)
+    let trusted_file = meta.is_file()
+        && (meta.mode() & 0o111 != 0)
+        && (meta.uid() == 0 || meta.uid() == euid)
+        && (meta.mode() & 0o022 == 0);
+    trusted_file.then_some(canonical)
 }
 
 pub struct NodeRuntime {
@@ -59,11 +111,7 @@ impl NodeRuntime {
         {
             return Err(AotError::Runtime);
         }
-        let canonical_node = std::fs::canonicalize(node_binary).map_err(|_| AotError::Runtime)?;
-        let node_meta = std::fs::metadata(&canonical_node).map_err(|_| AotError::Runtime)?;
-        if !node_meta.is_file() || node_meta.mode() & 0o111 == 0 {
-            return Err(AotError::Runtime);
-        }
+        let canonical_node = verify_trusted_node_binary(node_binary).ok_or(AotError::Runtime)?;
         let expected_node_sha = sha256_file(&canonical_node)?;
 
         #[cfg(target_os = "linux")]
@@ -124,7 +172,7 @@ impl NodeRuntime {
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
         let mut push_candidate = |path: PathBuf| {
-            if let Some(canonical) = is_executable_regular_file(&path) {
+            if let Some(canonical) = verify_trusted_node_binary(&path) {
                 if seen.insert(canonical.clone()) {
                     candidates.push(canonical);
                 }
@@ -134,6 +182,9 @@ impl NodeRuntime {
         push_candidate(parent.join("node"));
         if let Some(paths) = path_env {
             for dir in std::env::split_paths(paths) {
+                if !dir.is_absolute() {
+                    continue;
+                }
                 push_candidate(dir.join("node"));
             }
         }

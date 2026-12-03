@@ -18,8 +18,11 @@ async function harness(t) {
   const bundle = join(base, "bundle/bin")
   for (const dir of [stubs, home, bundle]) await mkdir(dir, { recursive: true })
   const stub = async (name, body) => { await writeFile(join(stubs, name), `#!/bin/sh\n${body}\n`); await chmod(join(stubs, name), 0o755) }
-  await stub("id", 'case "$1" in -u) echo 1000 ;; -un) echo alice ;; esac')
+  const stubUid = process.getuid() || 1000
+  await stub("id", `case "$1" in -u) echo ${stubUid} ;; -un) echo alice ;; esac`)
   await stub("python3", "exit 0")
+  await stub("node", 'case "$1" in --version|-v) echo v24.11.0 ;; esac')
+  await chmod(stubs, 0o700)
   await stub("systemctl", `echo "$*" >> "${base}/systemctl.log"; case "$*" in *is-active*|*is-enabled*) [ -e "${base}/active" ] ;; esac; case "$*" in *start*) touch "${base}/active" ;; esac`)
   for (const name of ["chariox", "chariox-kernel", "chariox-app-wasm-worker", "chariox-app-node-worker"]) {
     await writeFile(join(bundle, name), `#!/bin/sh\necho ${name}\n`)
@@ -28,7 +31,7 @@ async function harness(t) {
   const run = (...args) => spawnSync("bash", [installer, ...args], {
     encoding: "utf8", env: { PATH: `${stubs}:${process.env.PATH}`, HOME: home, XDG_RUNTIME_DIR: join(base, "run") },
   })
-  return { base, home, bundle, run }
+  return { base, stubs, home, bundle, run }
 }
 
 const mode = async path => (await stat(path)).mode & 0o777
@@ -90,4 +93,45 @@ test("the user install refuses a kernel without its bundled CLI before installin
   assert.notEqual(result.status, 0)
   assert.match(result.stderr, /chariox is missing/)
   assert.equal(existsSync(join(home, ".local/bin")), false)
+})
+
+test("the user install configures CHARIOX_NODE_BIN and refuses missing, untrusted, or unsupported Node < 22", async t => {
+  const { base, stubs, home, bundle, run } = await harness(t)
+  const kernel = join(bundle, "chariox-kernel")
+  const envFile = join(home, ".config/chariox/kernel.env")
+
+  // Untrusted world-writable Node binary is rejected BEFORE executing --version.
+  const trapSentinel = join(base, "trap-ran")
+  const trapNode = join(stubs, "world-writable-node")
+  await writeFile(trapNode, `#!/bin/sh\necho executed > "${trapSentinel}"\necho v24.11.0\n`)
+  await chmod(trapNode, 0o777)
+  const badPerms = run("install", "--kernel", kernel, "--node", trapNode)
+  assert.notEqual(badPerms.status, 0)
+  assert.match(badPerms.stderr, /untrusted or writable by group\/other/)
+  assert.equal(existsSync(trapSentinel), false, "untrusted Node candidate must never be executed")
+  assert.equal(existsSync(join(home, ".local/bin")), false)
+
+  // Missing Node is rejected before installing anything.
+  const missingNode = run("install", "--kernel", kernel, "--node", join(stubs, "no-such-node"))
+  assert.notEqual(missingNode.status, 0)
+  assert.equal(existsSync(join(home, ".local/bin")), false)
+
+  // Valid Node v24 succeeds and persists CHARIOX_NODE_BIN idempotently in the unit's EnvironmentFile.
+  const ok = run("install", "--kernel", kernel)
+  assert.equal(ok.status, 0, ok.stderr)
+  assert.match(await readFile(envFile, "utf8"), /^CHARIOX_NODE_BIN=.*\/stubs\/node$/m)
+  const unitFile = join(home, ".config/systemd/user/chariox-kernel.service")
+  assert.match(await readFile(unitFile, "utf8"), /^EnvironmentFile=-%h\/\.config\/chariox\/kernel\.env$/m)
+  const again = run("install", "--kernel", kernel)
+  assert.equal(again.status, 0, again.stderr)
+  assert.match(again.stdout, /unchanged .*kernel\.env/)
+
+  // Unsupported Node v18 is rejected before modifying installed files.
+  const oldNode = join(stubs, "old-node")
+  await writeFile(oldNode, '#!/bin/sh\necho v18.20.0\n')
+  await chmod(oldNode, 0o755)
+  const badVer = run("install", "--kernel", kernel, "--node", oldNode)
+  assert.notEqual(badVer.status, 0)
+  assert.match(badVer.stderr, /Node\.js >= 22 is required/)
+  assert.match(await readFile(envFile, "utf8"), /^CHARIOX_NODE_BIN=.*\/stubs\/node$/m)
 })

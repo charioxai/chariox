@@ -3,7 +3,7 @@
 // Signing and package admission remain in `app-package::v2`.
 import { build, version as esbuildVersion } from 'esbuild';
 import { spawnSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { npmPackages } from './npm-notices.mjs';
@@ -74,36 +74,74 @@ try {
     `${JSON.stringify({ sdkVersion: '0.1.0', engine: 'node', esbuild: esbuildVersion }, null, 2)}\n`,
   );
 
-  // Publish the bundle and its per-bundle `<output>.notices/` directory
-  // atomically from a unique staging directory inside outputDir, never
-  // touching a shared sibling `notices/` directory or other bundles' notices.
+  // Serialize publication and rollback per destination output path using an
+  // atomic O_CREAT|O_EXCL lockfile so concurrent builds targeting the same
+  // output never interleave renames or leave mismatched bundle/notices pairs.
   const outputPath = resolve(output);
   const outputDir = dirname(outputPath);
   const noticesTarget = `${outputPath}.notices`;
+  const publishLock = `${outputPath}.chariox-publish.lock`;
   await mkdir(outputDir, { recursive: true });
   const stageDir = await mkdtemp(join(outputDir, '.chariox-node-stage-'));
   const stagedBundle = join(stageDir, 'bundle.mjs');
   const stagedNotices = join(stageDir, 'notices');
   const noticesBackup = join(stageDir, 'prev-notices');
+
+  const acquirePublishLock = async () => {
+    const deadline = Date.now() + 30_000;
+    while (true) {
+      try {
+        const handle = await open(publishLock, 'wx', 0o600);
+        try {
+          await handle.writeFile(`${process.pid}\n`);
+        } finally {
+          await handle.close();
+        }
+        return;
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error;
+        // Reclaim stale lock left by a crashed publisher (> 60s old).
+        try {
+          const info = await stat(publishLock);
+          if (Date.now() - info.mtimeMs > 60_000) {
+            await rm(publishLock, { force: true });
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw Error(`timed out waiting for publish lock ${publishLock}`);
+        }
+        await new Promise(resolveWait => setTimeout(resolveWait, 25));
+      }
+    }
+  };
+
   try {
     await writeFile(stagedBundle, await readFile(bundle), { flag: 'wx' });
     await cp(noticesStage, stagedNotices, { recursive: true });
-    let hadPreviousNotices = false;
+    await acquirePublishLock();
     try {
-      await rename(noticesTarget, noticesBackup);
-      hadPreviousNotices = true;
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw error;
-    }
-    try {
-      await rename(stagedNotices, noticesTarget);
-      await rename(stagedBundle, outputPath);
-    } catch (error) {
-      await rm(noticesTarget, { recursive: true, force: true });
-      if (hadPreviousNotices) {
-        await rename(noticesBackup, noticesTarget);
+      let hadPreviousNotices = false;
+      try {
+        await rename(noticesTarget, noticesBackup);
+        hadPreviousNotices = true;
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
       }
-      throw error;
+      try {
+        await rename(stagedNotices, noticesTarget);
+        await rename(stagedBundle, outputPath);
+      } catch (error) {
+        await rm(noticesTarget, { recursive: true, force: true });
+        if (hadPreviousNotices) {
+          await rename(noticesBackup, noticesTarget);
+        }
+        throw error;
+      }
+    } finally {
+      await rm(publishLock, { force: true });
     }
   } finally {
     await rm(stageDir, { recursive: true, force: true });
