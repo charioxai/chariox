@@ -190,13 +190,6 @@ impl KernelRuntimeOwnedState {
         )?;
         let workflow_prompt_settled =
             active_prompt.workflow_run_id().is_some() && !owner_cancelled_first;
-        if workflow_prompt_settled {
-            if let Err(error) =
-                self.end_blocked_task_of_failed_step(session_id, agent_id, prompt_id)
-            {
-                tracing::warn!(%error, "blocked task of a failed workflow step was not ended");
-            }
-        }
         self.agent_store
             .set_agent_state(agent_id, crate::agent::AgentState::Error)?;
         let released_claim = self.clear_prompt_activity(provider_run_id);

@@ -4133,6 +4133,8 @@ mod tests {
         PollingRefusal,
         /// The provider fails the turn locally.
         ProviderFailure,
+        /// Codex refuses the resume of the step's dispatch, which blocked the step's task.
+        RefusedResume,
     }
 
     /// The write that fails, so the kernel stops after the write before it.
@@ -4154,7 +4156,7 @@ mod tests {
         use CrashBefore::*;
         use EndingPath::*;
         const STEP_FAILED: &str = "workflow_provider_prompt_failed";
-        let table: [(EndingPath, &[CrashBefore]); 5] = [
+        let table: [(EndingPath, &[CrashBefore]); 6] = [
             (PersonStop, &[Settlement, Nothing]),
             (
                 OwnedStop,
@@ -4169,6 +4171,7 @@ mod tests {
                 ProviderFailure,
                 &[StepEnd(STEP_FAILED), Settlement, Nothing],
             ),
+            (RefusedResume, &[StepEnd(STEP_FAILED), Settlement, Nothing]),
         ];
         for (path, crashes) in table {
             for crash in crashes {
@@ -4239,6 +4242,9 @@ mod tests {
                 None,
             )
         };
+        // The refusal blocks the step's task.
+        let task =
+            (path == EndingPath::RefusedResume).then(|| begin_step_task(&fixture, &prompt_id));
         match path {
             EndingPath::PersonStop => {
                 let _ = fixture
@@ -4280,6 +4286,10 @@ mod tests {
                         false,
                     )
                     .await;
+            }
+            EndingPath::RefusedResume => {
+                push_resume_refusal(&fixture, &run_id, &prompt_id);
+                owned.reap_structured_prompt_jobs();
             }
         }
         if let Some(fault) = fault {
@@ -4357,6 +4367,9 @@ mod tests {
                 "{case}: the thread stays retired"
             );
         }
+        if let Some(task) = task {
+            assert_step_task_ended(&fixture, &task, &case);
+        }
         assert!(
             owned
                 .prompt_state_owner
@@ -4375,5 +4388,86 @@ mod tests {
             1,
             "{case}: the queue moves on once: {ids:?}"
         );
+    }
+
+    /// Gives the admitted step `prompt_id` a working task, in a Room whose agents keep tasks, so
+    /// a failed delivery blocks it.
+    fn begin_step_task(
+        fixture: &WorkflowFailureFixture,
+        prompt_id: &str,
+    ) -> crate::durable_state::agent_lifecycle::AgentTaskExecution {
+        use crate::durable_state::agent_lifecycle::Operation;
+        let owned = &fixture.runtime.owned;
+        let mut config = owned.config_projection.snapshot();
+        config.room_agent_tools = true;
+        owned.config_projection.update(config);
+        owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Begin {
+                owner: "local".into(),
+                room: fixture.session_id.clone(),
+                agent: fixture.prompt.target_agent_id().into(),
+                prompt: prompt_id.into(),
+                run: None,
+                now: 1,
+            })
+            .expect("the step has a task");
+        owned
+            .durable_state_store
+            .agent_tasks(Some(&fixture.session_id), None)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.prompt_id == prompt_id)
+            .expect("the step's task exists")
+    }
+
+    /// The failed step's task ended as the agent's own: no Blocked row waits on a step that ended.
+    fn assert_step_task_ended(
+        fixture: &WorkflowFailureFixture,
+        task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
+        case: &str,
+    ) {
+        let ended = fixture
+            .runtime
+            .owned
+            .durable_state_store
+            .agent_task(&task.task_id)
+            .unwrap()
+            .expect("the task is kept");
+        assert_eq!(
+            ended.state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+            "{case}: the failed step's task ends, not Blocked"
+        );
+        assert!(!ended.stopped_by_owner(), "{case}: the agent's own stop");
+    }
+
+    // Review P2 on #1849 (r10f): the history write that announces a refused step's turn fails
+    // after the turn's removal commits. The settlement's retry finishes the turn, and with it ends
+    // the step's task the refusal blocked.
+    #[tokio::test]
+    async fn a_failed_steps_task_ends_when_the_retry_finishes_its_turn() {
+        let fixture = running_workflow_fixture("failed-step-task-retry").await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, _, run_id) = step_dispatched_onto_gone_codex_thread(&fixture, false).await;
+        store_running_workflow(&fixture);
+        let task = begin_step_task(&fixture, &prompt_id);
+        let fault = install_settlement_history_failure(&fixture, &prompt_id);
+        push_resume_refusal(&fixture, &run_id, &prompt_id);
+        fixture.runtime.owned.reap_structured_prompt_jobs();
+        assert!(
+            fixture
+                .runtime
+                .owned
+                .prompt_state_owner
+                .held_ended_turn(&fixture.session_id, &agent_id)
+                .is_some(),
+            "the turn waits for its settlement"
+        );
+        fault
+            .execute_batch("DROP TRIGGER fail_settlement_history;")
+            .expect("settlement history failure trigger should clear");
+        settled_by_retry(&fixture, &agent_id, &prompt_id).await;
+        assert_step_task_ended(&fixture, &task, "retry");
     }
 }

@@ -152,7 +152,7 @@ impl KernelRuntimeOwnedState {
         // The step's end comes first after the commit, so nothing the turn's end does later
         // holds its workflow up; `publish_ended_turn` repeats it as a no-op.
         let finished_turn = self
-            .end_ended_workflow_step(session_id, &ended_turn)
+            .end_ended_workflow_step(session_id, agent_id, &ended_turn)
             .and_then(|()| {
                 self.finish_prompt_owner_agent_state_commit(
                     &committed,
@@ -177,15 +177,20 @@ impl KernelRuntimeOwnedState {
         Ok(ended_turn.prompt)
     }
 
-    /// Ends the workflow step the ended turn's record names, as the record says. Done again it
-    /// changes nothing: a step already stopped or failed only has its claim released.
+    /// Ends the workflow step the ended turn's record names, as the record says, then the step's
+    /// blocked task. Done again it changes nothing: a step already stopped or failed only has its
+    /// claim released, and an ended task is no longer blocked.
     fn end_ended_workflow_step(
         &self,
         session_id: &str,
+        agent_id: &str,
         ended_turn: &crate::durable_prompt_state::EndedTurnSettlement,
     ) -> Result<(), DaemonError> {
+        if ended_turn.workflow_step.is_none() {
+            return Ok(());
+        }
         // Only an ended run leaves the Room (for the archive): its step's end is already written.
-        if ended_turn
+        let run_archived = ended_turn
             .prompt
             .workflow_run_id()
             .is_some_and(|workflow_run_id| {
@@ -193,24 +198,25 @@ impl KernelRuntimeOwnedState {
                     .read()
                     .resolve_workflow_run_ref(session_id, workflow_run_id)
                     .is_err()
-            })
-        {
-            return Ok(());
-        }
-        match &ended_turn.workflow_step {
-            Some(crate::durable_prompt_state::EndedWorkflowStep::Stopped) => {
-                self.workflow_cancel_prompt(session_id, &ended_turn.prompt)
+            });
+        if !run_archived {
+            match &ended_turn.workflow_step {
+                Some(crate::durable_prompt_state::EndedWorkflowStep::Stopped) => {
+                    self.workflow_cancel_prompt(session_id, &ended_turn.prompt)?
+                }
+                Some(crate::durable_prompt_state::EndedWorkflowStep::Failed { reason }) => {
+                    self.workflow_fail_provider_prompt_without_queue_advance(
+                        session_id,
+                        &ended_turn.prompt,
+                        ended_turn.provider_run_id.as_deref(),
+                        reason,
+                    )?;
+                }
+                None => {}
             }
-            Some(crate::durable_prompt_state::EndedWorkflowStep::Failed { reason }) => self
-                .workflow_fail_provider_prompt_without_queue_advance(
-                    session_id,
-                    &ended_turn.prompt,
-                    ended_turn.provider_run_id.as_deref(),
-                    reason,
-                )
-                .map(|_| ()),
-            None => Ok(()),
         }
+        // Once the turn is off the Room no blocked-task sweep finds its step, so the task ends here.
+        self.end_blocked_task_of_ended_step(session_id, agent_id, ended_turn.prompt.id())
     }
 
     /// `end_turn`'s commit: the turn's removal and its record in one append, then the Room.
@@ -370,7 +376,7 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(None);
         };
-        self.end_ended_workflow_step(session_id, &ended_turn)?;
+        self.end_ended_workflow_step(session_id, agent_id, &ended_turn)?;
         if let Some(thread) = ended_turn.failed_thread.as_ref() {
             // Retired before the turn's end is announced, so no later turn resumes it.
             self.clear_provider_resume_state_for_identity(
