@@ -1102,4 +1102,196 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_no_lease_fallback_preserves_displaced_inode_with_temporarily_readonly_shared_mmap() {
+        use sha2::{Digest, Sha256};
+        use std::os::fd::AsRawFd;
+
+        struct FallbackResetGuard;
+        impl Drop for FallbackResetGuard {
+            fn drop(&mut self) {
+                fs_broker::set_force_no_lease_fallback_for_test(false);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "chariox-linux-mprotect-mmap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let granted = dir.join("workspace");
+        std::fs::create_dir_all(&granted).unwrap();
+        let initial = b"v1-base-padding-for-mmap";
+        let updated_write = b"MPROTECT-WRITE-RECOVERY!";
+        let updated_remove = b"MPROTECT-REMOV-RECOVERY!";
+        assert_eq!(initial.len(), updated_write.len());
+        assert_eq!(initial.len(), updated_remove.len());
+        std::fs::write(granted.join("mp-doc.md"), initial).unwrap();
+        std::fs::write(granted.join("mp-del.md"), initial).unwrap();
+        let v1_hash: [u8; 32] = Sha256::digest(initial).into();
+
+        let store = FolderGrantStore::open(&dir.join("grants.sqlite")).unwrap();
+        let grant = store
+            .create_grant(CreateFolderGrant {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                label: "Linux No-Lease Mprotect Mmap".to_string(),
+                root_path: granted.clone(),
+                access_mode: FolderAccessMode::ReadWrite,
+            })
+            .unwrap();
+
+        let _reset = FallbackResetGuard;
+        fs_broker::set_force_no_lease_fallback_for_test(true);
+
+        // Case 1 (Write): map `mp-doc.md` as MAP_SHARED | PROT_WRITE, temporarily flip to
+        // `PROT_READ` via `mprotect` (`r--s` in `/proc/self/maps`), then close the FD!
+        let write_ptr = {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(granted.join("mp-doc.md"))
+                .unwrap();
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    initial.len(),
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED);
+            assert_eq!(
+                unsafe { libc::mprotect(ptr, initial.len(), libc::PROT_READ) },
+                0
+            );
+            drop(f);
+            ptr
+        };
+
+        let write_err = store
+            .write_file_if_base_matches(
+                "owner-1",
+                "inst-1",
+                &grant.grant_id,
+                "mp-doc.md",
+                b"harness-v2",
+                Some(v1_hash),
+            )
+            .unwrap_err();
+        assert_eq!(write_err.code(), "PUBLISHED_RECOVERY_PRESERVED");
+        let write_recovery = match write_err {
+            FolderGrantError::PublishedRecoveryPreserved {
+                path,
+                recovery_path,
+                ..
+            } => {
+                assert_eq!(path, "mp-doc.md");
+                recovery_path
+            }
+            other => panic!("expected PublishedRecoveryPreserved, got {other:?}"),
+        };
+
+        // Flip mapping back to `PROT_READ | PROT_WRITE` AFTER broker returned, write bytes,
+        // and prove they land intact in the preserved recovery file!
+        unsafe {
+            assert_eq!(
+                libc::mprotect(
+                    write_ptr,
+                    updated_write.len(),
+                    libc::PROT_READ | libc::PROT_WRITE
+                ),
+                0
+            );
+            std::ptr::copy_nonoverlapping(
+                updated_write.as_ptr(),
+                write_ptr as *mut u8,
+                updated_write.len(),
+            );
+            assert_eq!(
+                libc::msync(write_ptr, updated_write.len(), libc::MS_SYNC),
+                0
+            );
+            assert_eq!(libc::munmap(write_ptr, updated_write.len()), 0);
+        }
+        assert_eq!(
+            std::fs::read(granted.join("mp-doc.md")).unwrap(),
+            b"harness-v2"
+        );
+        assert_eq!(
+            std::fs::read(granted.join(&write_recovery)).unwrap(),
+            updated_write
+        );
+
+        // Case 2 (Remove): same temporarily read-only `MAP_SHARED` + closed FD on `mp-del.md`.
+        let del_ptr = {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(granted.join("mp-del.md"))
+                .unwrap();
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    initial.len(),
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED);
+            assert_eq!(
+                unsafe { libc::mprotect(ptr, initial.len(), libc::PROT_READ) },
+                0
+            );
+            drop(f);
+            ptr
+        };
+
+        let del_err = store
+            .remove_file_if_base_matches("owner-1", "inst-1", &grant.grant_id, "mp-del.md", v1_hash)
+            .unwrap_err();
+        assert_eq!(del_err.code(), "PUBLISHED_RECOVERY_PRESERVED");
+        let del_recovery = match del_err {
+            FolderGrantError::PublishedRecoveryPreserved {
+                path,
+                recovery_path,
+                ..
+            } => {
+                assert_eq!(path, "mp-del.md");
+                recovery_path
+            }
+            other => panic!("expected PublishedRecoveryPreserved, got {other:?}"),
+        };
+
+        unsafe {
+            assert_eq!(
+                libc::mprotect(
+                    del_ptr,
+                    updated_remove.len(),
+                    libc::PROT_READ | libc::PROT_WRITE
+                ),
+                0
+            );
+            std::ptr::copy_nonoverlapping(
+                updated_remove.as_ptr(),
+                del_ptr as *mut u8,
+                updated_remove.len(),
+            );
+            assert_eq!(libc::msync(del_ptr, updated_remove.len(), libc::MS_SYNC), 0);
+            assert_eq!(libc::munmap(del_ptr, updated_remove.len()), 0);
+        }
+        assert!(!granted.join("mp-del.md").exists());
+        assert_eq!(
+            std::fs::read(granted.join(&del_recovery)).unwrap(),
+            updated_remove
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

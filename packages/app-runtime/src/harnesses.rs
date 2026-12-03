@@ -2073,6 +2073,174 @@ mod teardown_failure_tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_false_empty_scan_with_live_adopted_child_returns_error_promptly_instead_of_blocking() {
+        fn set_false_empty(supervisor: &HarnessSupervisor, run_id: &str, empty: bool) {
+            let run_state = supervisor
+                .runs
+                .lock()
+                .unwrap()
+                .get(run_id)
+                .cloned()
+                .expect("active run present");
+            let lc = run_state.lifecycle.lock().unwrap();
+            match &*lc {
+                RunLifecycle::Running { process, .. } => {
+                    process.domain().set_false_empty_scan_for_test(empty);
+                }
+                RunLifecycle::WaitingForReap { domain }
+                | RunLifecycle::TeardownFailed { domain, .. } => {
+                    domain.set_false_empty_scan_for_test(empty);
+                }
+                _ => panic!("unexpected lifecycle for false_empty_scan test"),
+            }
+        }
+
+        let tmp = ScopedTmp::new("linux-false-empty-scan");
+        let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+        let ws1 = tmp.path().join("ws1");
+        let ws2 = tmp.path().join("ws2");
+        let staging_root = tmp.path().join("staging");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+
+        let grant1 = grants
+            .create_grant(CreateFolderGrant {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                label: "False Empty Wait".to_string(),
+                root_path: ws1.clone(),
+                access_mode: FolderAccessMode::ReadWrite,
+            })
+            .unwrap();
+        let grant2 = grants
+            .create_grant(CreateFolderGrant {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                label: "False Empty Cancel".to_string(),
+                root_path: ws2.clone(),
+                access_mode: FolderAccessMode::ReadWrite,
+            })
+            .unwrap();
+        let supervisor = HarnessSupervisor::new(grants, staging_root).unwrap();
+
+        let perl_script = concat!(
+            "use POSIX qw(setsid); ",
+            "my $p = fork(); die unless defined $p; ",
+            "if ($p == 0) { ",
+            "  setsid(); ",
+            "  my $g = fork(); die unless defined $g; ",
+            "  if ($g == 0) { ",
+            "    open my $fh, '>', 'adopted.pid' or die; ",
+            "    print $fh $$; close $fh; ",
+            "    exec '/bin/sleep', '30'; ",
+            "  } ",
+            "  exit 0; ",
+            "} ",
+            "while (!-s 'adopted.pid') { select(undef, undef, undef, 0.01); } ",
+            "exit 0;"
+        );
+
+        // Case 1 (`wait_run` path): false-empty scan misses live adopted child -> bounded
+        // subreaper reap MUST fail promptly (< 2s) and retain run in `TeardownFailed`.
+        let h1 = supervisor
+            .launch(HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(grant1.grant_id.clone()),
+                requires_write: true,
+                app_data_dir: None,
+                program: PathBuf::from("/usr/bin/perl"),
+                args: vec!["-e".to_string(), perl_script.to_string()],
+                env: vec![],
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pid1 = None;
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(ws1.join("adopted.pid")) {
+                if let Ok(p) = raw.trim().parse::<u32>() {
+                    pid1 = Some(p);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid1 = pid1.expect("adopted child 1 wrote pid");
+
+        set_false_empty(&supervisor, &h1.run_id, true);
+        let t0 = Instant::now();
+        let err1 = supervisor.wait_run(&h1.run_id).unwrap_err();
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "wait_run hung on false-empty scan with live adopted child ({:?})",
+            t0.elapsed()
+        );
+        assert!(
+            err1.to_string().contains("did not exit within reap bound"),
+            "unexpected error on false-empty wait_run: {err1}"
+        );
+        assert!(supervisor.runs.lock().unwrap().contains_key(&h1.run_id));
+
+        set_false_empty(&supervisor, &h1.run_id, false);
+        let r1 = supervisor
+            .revoke_grant("owner-1", &grant1.grant_id)
+            .unwrap();
+        assert_eq!(r1.terminated_runs, 1);
+        assert_ne!(unsafe { libc::kill(pid1 as libc::pid_t, 0) }, 0);
+
+        // Case 2 (`cancel_run` / `terminate_and_wait` path): false-empty scan misses live
+        // adopted child -> bounded subreaper reap MUST fail promptly (< 2s) and retain run.
+        let h2 = supervisor
+            .launch(HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(grant2.grant_id.clone()),
+                requires_write: true,
+                app_data_dir: None,
+                program: PathBuf::from("/usr/bin/perl"),
+                args: vec!["-e".to_string(), perl_script.to_string()],
+                env: vec![],
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pid2 = None;
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(ws2.join("adopted.pid")) {
+                if let Ok(p) = raw.trim().parse::<u32>() {
+                    pid2 = Some(p);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid2 = pid2.expect("adopted child 2 wrote pid");
+
+        set_false_empty(&supervisor, &h2.run_id, true);
+        let t1 = Instant::now();
+        let err2 = supervisor.cancel_run(&h2.run_id).unwrap_err();
+        assert!(
+            t1.elapsed() < Duration::from_secs(3),
+            "cancel_run hung on false-empty scan with live adopted child ({:?})",
+            t1.elapsed()
+        );
+        assert!(
+            err2.to_string().contains("did not exit within reap bound"),
+            "unexpected error on false-empty cancel_run: {err2}"
+        );
+        assert!(supervisor.runs.lock().unwrap().contains_key(&h2.run_id));
+
+        set_false_empty(&supervisor, &h2.run_id, false);
+        let r2 = supervisor
+            .revoke_grant("owner-1", &grant2.grant_id)
+            .unwrap();
+        assert_eq!(r2.terminated_runs, 1);
+        assert_ne!(unsafe { libc::kill(pid2 as libc::pid_t, 0) }, 0);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn first_publish_uncertain_sync_failure_preserves_staging_for_wait_and_cancel() {

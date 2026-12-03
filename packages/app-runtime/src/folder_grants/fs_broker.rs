@@ -934,6 +934,11 @@ std::thread_local! {
     static INJECT_POST_PUBLISH_SYNC_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(all(test, target_os = "linux"))]
+std::thread_local! {
+    static FORCE_NO_LEASE_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(test)]
 pub(crate) fn set_inject_writer_inspection_failure_for_test(fail: bool) {
     INJECT_WRITER_INSPECTION_FAILURE.with(|c| c.set(fail));
@@ -942,6 +947,11 @@ pub(crate) fn set_inject_writer_inspection_failure_for_test(fail: bool) {
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn set_inject_post_publish_sync_failure_for_test(fail: bool) {
     INJECT_POST_PUBLISH_SYNC_FAILURE.with(|c| c.set(fail));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_force_no_lease_fallback_for_test(force: bool) {
+    FORCE_NO_LEASE_FALLBACK.with(|c| c.set(force));
 }
 
 fn acquire_no_open_writer_guard(
@@ -955,20 +965,27 @@ fn acquire_no_open_writer_guard(
 
     #[cfg(target_os = "linux")]
     {
-        // On Linux, `F_SETLEASE(F_RDLCK)` atomically verifies kernel-global
-        // `inode->i_writecount == 0` across all processes, UIDs, open write FDs, AND
-        // closed-FD writable shared memory mappings (`MAP_SHARED | PROT_WRITE`).
-        let rc = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) };
-        if rc == 0 {
-            return Ok(NoOpenWriterGuard::LinuxLease);
-        }
-        let errno = std::io::Error::last_os_error().raw_os_error();
-        if errno == Some(libc::EAGAIN) {
-            return Err(());
+        #[cfg(test)]
+        let skip_lease = FORCE_NO_LEASE_FALLBACK.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let skip_lease = false;
+
+        if !skip_lease {
+            // On Linux, `F_SETLEASE(F_RDLCK)` atomically verifies kernel-global
+            // `inode->i_writecount == 0` across all processes, UIDs, open write FDs, AND
+            // closed-FD writable shared memory mappings (`MAP_SHARED | PROT_WRITE`).
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) };
+            if rc == 0 {
+                return Ok(NoOpenWriterGuard::LinuxLease);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if errno == Some(libc::EAGAIN) {
+                return Err(());
+            }
         }
         // Filesystem does not support leases (e.g. EINVAL/EOPNOTSUPP/EACCES): fall back to
         // fail-closed scanning of `/proc/*/fd` and `/proc/*/maps` for open write descriptors
-        // or writable shared mappings on `(st_dev, st_ino)`.
+        // or shared file mappings on `(st_dev, st_ino)`.
         match inode_has_open_writer(st.st_dev, st.st_ino, fd, true) {
             Ok(false) => Ok(NoOpenWriterGuard::ScanVerified),
             Ok(true) | Err(()) => Err(()),
@@ -1099,8 +1116,10 @@ fn inode_has_open_writer_in_proc_root(
                         ) else {
                             continue;
                         };
-                        // Shared writable file mapping (`w` + `s`, e.g. `rw-s`).
-                        if !perms.contains('w') || !perms.ends_with('s') {
+                        // Any shared file mapping (`s`, including temporarily read-only `r--s`
+                        // via `mprotect(PROT_READ)` that can later be flipped back to `rw-s`
+                        // even after closing the original FD) is treated as a potential writer.
+                        if !perms.ends_with('s') {
                             continue;
                         }
                         let Ok(ino) = ino_str.parse::<u64>() else {
@@ -1150,6 +1169,107 @@ struct MacosVnodeFdInfo {
 }
 
 #[cfg(target_os = "macos")]
+const MACOS_FWRITE_FLAG: u32 = 0x2;
+
+#[cfg(target_os = "macos")]
+fn list_pid_fds_with<F>(
+    initial_hint_bytes: usize,
+    mut query: F,
+) -> std::result::Result<Vec<libc::proc_fdinfo>, ()>
+where
+    F: FnMut(&mut [libc::proc_fdinfo]) -> std::result::Result<usize, Option<i32>>,
+{
+    const MAX_FD_BUF_ENTRIES: usize = 1 << 20;
+    let fd_entry_size = std::mem::size_of::<libc::proc_fdinfo>();
+    let mut cap = (initial_hint_bytes / fd_entry_size)
+        .max(64)
+        .saturating_add(64);
+    if cap > MAX_FD_BUF_ENTRIES {
+        return Err(());
+    }
+    for _ in 0..16 {
+        let mut fds = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0,
+            };
+            cap
+        ];
+        match query(&mut fds) {
+            Ok(actual_fds) => {
+                if actual_fds < fds.len() {
+                    fds.truncate(actual_fds);
+                    return Ok(fds);
+                }
+                // Buffer completely filled — target may have more FDs than `cap`; grow and retry.
+                let Some(next_cap) = cap.checked_mul(2).filter(|&n| n <= MAX_FD_BUF_ENTRIES) else {
+                    return Err(());
+                };
+                cap = next_cap;
+            }
+            Err(Some(libc::ESRCH)) => return Ok(Vec::new()),
+            Err(_) => return Err(()),
+        }
+    }
+    Err(())
+}
+
+#[cfg(target_os = "macos")]
+fn scan_vnode_fds_with<F>(
+    fds: &[libc::proc_fdinfo],
+    ignore_fd: Option<i32>,
+    target_dev: u32,
+    target_ino: u64,
+    mut query_vnode: F,
+) -> std::result::Result<bool, ()>
+where
+    F: FnMut(i32) -> std::result::Result<MacosVnodeFdInfo, Option<i32>>,
+{
+    let mut had_vnode_success = false;
+    let mut had_vnode_eperm = false;
+    for fd_info in fds {
+        if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+            continue;
+        }
+        if ignore_fd == Some(fd_info.proc_fd) {
+            continue;
+        }
+        match query_vnode(fd_info.proc_fd) {
+            Ok(vinfo) => {
+                had_vnode_success = true;
+                if (vinfo.pfi.fi_openflags & MACOS_FWRITE_FLAG) != 0
+                    && vinfo.pvi.vi_stat.vst_dev == target_dev
+                    && vinfo.pvi.vi_stat.vst_ino == target_ino
+                {
+                    return Ok(true);
+                }
+            }
+            Err(Some(libc::EBADF | libc::ENOENT | libc::ESRCH)) => {
+                // FD closed or process vanished between PROC_PIDLISTFDS and PROC_PIDFDVNODEINFO.
+            }
+            Err(Some(libc::EPERM)) => {
+                // Track `EPERM` separately: on macOS XNU, `mac_vnode_check_stat` returns `EPERM`
+                // on SIP/TCC-protected vnodes of system agents (e.g. UserEventAgent/lsd) even
+                // when `proc_security_policy` allows inspecting that process's other vnode FDs.
+                // A vnode our own process cannot `stat()` cannot be our already-opened target,
+                // whereas a process where ZERO vnode FDs succeed is a process-wide denial and
+                // fails closed below.
+                had_vnode_eperm = true;
+            }
+            Err(_) => {
+                // Any other inspection failure (e.g. EACCES, EIO, ENOMEM, EINVAL, or rc<=0
+                // without a benign vanished-FD errno): fail closed.
+                return Err(());
+            }
+        }
+    }
+    if had_vnode_eperm && !had_vnode_success {
+        return Err(());
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
 fn inode_has_open_writer(
     target_dev: libc::dev_t,
     target_ino: libc::ino_t,
@@ -1164,7 +1284,6 @@ fn inode_has_open_writer(
     const PROC_PIDFDVNODEINFO: libc::c_int = 1;
     const PROC_PIDREGIONINFO: libc::c_int = 7;
     const PROC_PIDREGIONPATHINFO: libc::c_int = 8;
-    const FWRITE_FLAG: u32 = 0x2;
     const VM_PROT_WRITE: u32 = 0x2;
     const SM_COW: u32 = 1;
     const SM_EMPTY: u32 = 3;
@@ -1205,56 +1324,51 @@ fn inode_has_open_writer(
             }
         }
         if fd_bytes > 0 {
-            let fd_cap = ((fd_bytes as usize) / fd_entry_size).min(4096) + 8;
-            let mut fds = vec![
-                libc::proc_fdinfo {
-                    proc_fd: 0,
-                    proc_fdtype: 0,
+            let fds = list_pid_fds_with(fd_bytes as usize, |buf| {
+                clear_errno();
+                let actual_fd_bytes = unsafe {
+                    libc::proc_pidinfo(
+                        pid,
+                        libc::PROC_PIDLISTFDS,
+                        0,
+                        buf.as_mut_ptr().cast(),
+                        std::mem::size_of_val(buf) as libc::c_int,
+                    )
                 };
-                fd_cap
-            ];
-            clear_errno();
-            let actual_fd_bytes = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDLISTFDS,
-                    0,
-                    fds.as_mut_ptr().cast(),
-                    (fds.len() * fd_entry_size) as libc::c_int,
-                )
-            };
-            if actual_fd_bytes <= 0 {
-                let err = std::io::Error::last_os_error().raw_os_error();
-                if matches!(err, Some(libc::EPERM) | Some(libc::EACCES)) {
-                    return Err(());
+                if actual_fd_bytes < 0 {
+                    Err(std::io::Error::last_os_error().raw_os_error())
+                } else if actual_fd_bytes == 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if matches!(err, Some(libc::EPERM) | Some(libc::EACCES)) {
+                        Err(err)
+                    } else {
+                        Ok(0)
+                    }
+                } else {
+                    Ok((actual_fd_bytes as usize) / fd_entry_size)
                 }
-            } else {
-                let actual_fds = (actual_fd_bytes as usize) / fd_entry_size;
-                for fd_info in &fds[..actual_fds] {
-                    if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
-                        continue;
-                    }
-                    if pid == self_pid && fd_info.proc_fd == ignore_self_fd {
-                        continue;
-                    }
-                    let mut vinfo: MacosVnodeFdInfo = unsafe { std::mem::zeroed() };
-                    let rc = unsafe {
-                        libc::proc_pidfdinfo(
-                            pid,
-                            fd_info.proc_fd,
-                            PROC_PIDFDVNODEINFO,
-                            (&mut vinfo as *mut MacosVnodeFdInfo).cast(),
-                            std::mem::size_of::<MacosVnodeFdInfo>() as libc::c_int,
-                        )
-                    };
-                    if rc > 0
-                        && (vinfo.pfi.fi_openflags & FWRITE_FLAG) != 0
-                        && vinfo.pvi.vi_stat.vst_dev == target_dev as u32
-                        && vinfo.pvi.vi_stat.vst_ino == target_ino
-                    {
-                        return Ok(true);
-                    }
+            })?;
+
+            let ignore_fd = (pid == self_pid).then_some(ignore_self_fd);
+            if scan_vnode_fds_with(&fds, ignore_fd, target_dev as u32, target_ino, |proc_fd| {
+                let mut vinfo: MacosVnodeFdInfo = unsafe { std::mem::zeroed() };
+                clear_errno();
+                let rc = unsafe {
+                    libc::proc_pidfdinfo(
+                        pid,
+                        proc_fd,
+                        PROC_PIDFDVNODEINFO,
+                        (&mut vinfo as *mut MacosVnodeFdInfo).cast(),
+                        std::mem::size_of::<MacosVnodeFdInfo>() as libc::c_int,
+                    )
+                };
+                if rc > 0 {
+                    Ok(vinfo)
+                } else {
+                    Err(std::io::Error::last_os_error().raw_os_error())
                 }
+            })? {
+                return Ok(true);
             }
         }
 
@@ -2028,6 +2142,125 @@ mod linux_writer_scan_tests {
             Ok(false)
         );
 
+        // Temporarily read-only shared mapping (`r--s` from `MAP_SHARED` + `mprotect(PROT_READ)`)
+        // with closed FD MUST be detected as `Ok(true)` (not missed by requiring `w`), whereas
+        // private read-only mapping (`r--p`) returns `Ok(false)`.
+        let target_dev = libc::makedev(8, 1);
+        let target_ino = 987654u64;
+        std::fs::create_dir_all(&fd_dir).unwrap();
+        std::fs::write(
+            &maps_file,
+            format!("7f0000000000-7f0000001000 r--p 00000000 08:01 {target_ino} /tmp/doc.md\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            inode_has_open_writer_in_proc_root(&fake_proc, target_dev, target_ino, -1, true),
+            Ok(false)
+        );
+        std::fs::write(
+            &maps_file,
+            format!("7f0000000000-7f0000001000 r--s 00000000 08:01 {target_ino} /tmp/doc.md\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            inode_has_open_writer_in_proc_root(&fake_proc, target_dev, target_ino, -1, true),
+            Ok(true)
+        );
+
         let _ = std::fs::remove_dir_all(&fake_proc);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_writer_scan_tests {
+    use super::*;
+
+    #[test]
+    fn macos_list_pid_fds_grows_past_4104_without_truncating_and_fails_closed_on_overflow() {
+        let fd_entry_size = std::mem::size_of::<libc::proc_fdinfo>();
+        let total_entries = 5000usize;
+        let mut attempts = 0usize;
+        // Start with a tiny initial hint (100 entries) while the target actually has 5000 FDs
+        // (well above the old 4104 cap). Helper MUST grow until the entire 5000-entry list fits.
+        let listed = list_pid_fds_with(100 * fd_entry_size, |buf| {
+            attempts += 1;
+            let n = buf.len().min(total_entries);
+            for (i, slot) in buf[..n].iter_mut().enumerate() {
+                slot.proc_fd = i as i32;
+                slot.proc_fdtype = libc::PROX_FDTYPE_VNODE as u32;
+            }
+            Ok(n)
+        })
+        .expect("dynamic buffer growth must return full 5000-entry FD list");
+        assert!(attempts > 1, "must have grown and re-queried");
+        assert_eq!(listed.len(), total_entries);
+        assert_eq!(listed.last().unwrap().proc_fd, (total_entries - 1) as i32);
+
+        // If every query fills the buffer even at maximum cap, must fail closed (`Err(())`).
+        let overflow = list_pid_fds_with(100 * fd_entry_size, |buf| Ok(buf.len()));
+        assert!(overflow.is_err());
+    }
+
+    #[test]
+    fn macos_vnode_fd_scan_fails_closed_on_unexpected_errors_and_process_wide_eperm() {
+        let fds = vec![
+            libc::proc_fdinfo {
+                proc_fd: 10,
+                proc_fdtype: libc::PROX_FDTYPE_VNODE as u32,
+            },
+            libc::proc_fdinfo {
+                proc_fd: 11,
+                proc_fdtype: libc::PROX_FDTYPE_VNODE as u32,
+            },
+        ];
+
+        // 1. Benign vanished-FD errors (`EBADF`, `ENOENT`, `ESRCH`) do not fail closed.
+        assert_eq!(
+            scan_vnode_fds_with(&fds, None, 1, 2, |fd| {
+                if fd == 10 {
+                    Err(Some(libc::EBADF))
+                } else {
+                    Err(Some(libc::ENOENT))
+                }
+            }),
+            Ok(false)
+        );
+
+        // 2. Unexpected per-FD error (`EACCES`, `EIO`, `EINVAL`, or errno=None) fails closed.
+        for err in [
+            Some(libc::EACCES),
+            Some(libc::EIO),
+            Some(libc::EINVAL),
+            None,
+        ] {
+            assert_eq!(
+                scan_vnode_fds_with(&fds, None, 1, 2, |_| Err(err)),
+                Err(()),
+                "unexpected FD inspection error {err:?} must fail closed"
+            );
+        }
+
+        // 3. Process-wide `EPERM` (zero vnode FDs succeeded) fails closed.
+        assert_eq!(
+            scan_vnode_fds_with(&fds, None, 1, 2, |_| Err(Some(libc::EPERM))),
+            Err(()),
+            "process-wide EPERM with zero readable vnode FDs must fail closed"
+        );
+
+        // 4. Single SIP/TCC-protected vnode `EPERM` alongside a readable vnode FD on the same
+        //    process proves process-level inspection succeeded and does not false-positive.
+        assert_eq!(
+            scan_vnode_fds_with(&fds, None, 1, 2, |fd| {
+                if fd == 10 {
+                    let mut ok_non_match: MacosVnodeFdInfo = unsafe { std::mem::zeroed() };
+                    ok_non_match.pvi.vi_stat.vst_dev = 99;
+                    ok_non_match.pvi.vi_stat.vst_ino = 999;
+                    Ok(ok_non_match)
+                } else {
+                    Err(Some(libc::EPERM))
+                }
+            }),
+            Ok(false)
+        );
     }
 }
