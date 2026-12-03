@@ -45,7 +45,7 @@ pub(super) fn launch(
         ));
     }
     #[cfg(target_os = "macos")]
-    if !matches!(files.len(), 5 | 9 | 10) {
+    if !matches!(files.len(), 5 | 7 | 9 | 10) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "worker descriptor count",

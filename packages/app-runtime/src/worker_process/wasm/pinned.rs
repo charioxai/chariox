@@ -55,7 +55,7 @@ impl Drop for Directory {
     }
 }
 
-pub(super) struct PrivateCopy {
+pub(in crate::worker_process) struct PrivateCopy {
     _directory: Directory,
     path: PathBuf,
     pinned: Fingerprint,
@@ -64,7 +64,7 @@ pub(super) struct PrivateCopy {
 impl PrivateCopy {
     /// Streams `installed` once into a private read-only copy. Returns the copy
     /// opened read-only, its guard and the digest of the bytes written.
-    pub(super) fn create(
+    pub(in crate::worker_process) fn create(
         installed: &mut File,
         parent: &std::path::Path,
     ) -> Result<(File, Self, String), AotError> {
@@ -120,7 +120,7 @@ impl PrivateCopy {
     }
 
     /// The path to exec, only while it still names the verified bytes.
-    pub(super) fn path(&self, executable: &File) -> Result<PathBuf, AotError> {
+    pub(in crate::worker_process) fn path(&self, executable: &File) -> Result<PathBuf, AotError> {
         let held = Fingerprint::of(&executable.metadata()?);
         let named = std::fs::symlink_metadata(&self.path)?;
         if held != self.pinned

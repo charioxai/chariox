@@ -1,0 +1,632 @@
+//! Bidirectional FD3 supervisor managing one contained Node.js LTS child process.
+//! Enforces 64-call concurrency, per-call deadlines, cancellation grace,
+//! wire validation of all child frames, cgroup v2 + RSS OOM enforcement,
+//! and clean restart with idempotent-tool replay on trap/OOM.
+use crate::{
+    containment::{ContainmentPaths, PreparedContainment},
+    harness::HarnessFile,
+    limits::Limits,
+    watchdog::MemoryWatchdog,
+};
+use chariox_app_runtime::{
+    wire::{Channel, Failure, Message, Outcome, RemoteError, Sender, Success, WIRE_VERSION},
+    worker_process::node_config::NodeLaunch,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io::{self, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::net::UnixStream as TokioUnixStream;
+
+const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+struct InFlightCall {
+    request: Message,
+    idempotent: bool,
+    attempts: u8,
+    deadline: Instant,
+    cancelled: Option<&'static str>,
+    cancel_grace_at: Option<Instant>,
+}
+
+struct NodeChild {
+    child: Child,
+    pid: libc::pid_t,
+    watchdog: MemoryWatchdog,
+    #[cfg(target_os = "linux")]
+    cgroup: Option<crate::containment::cgroup::CgroupGuard>,
+}
+
+impl NodeChild {
+    fn oom_killed(&self) -> bool {
+        if self.watchdog.triggered() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if self.cgroup.as_ref().is_some_and(|cg| cg.oom_killed()) {
+            return true;
+        }
+        false
+    }
+
+    fn kill_and_reap(&mut self) {
+        self.watchdog.stop();
+        if self.pid > 1 {
+            unsafe {
+                libc::kill(self.pid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for NodeChild {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn remote_error(code: &str, message: impl Into<String>, retryable: Option<bool>) -> RemoteError {
+    RemoteError {
+        code: code.to_owned(),
+        message: message.into(),
+        retryable,
+    }
+}
+
+fn dup_above_four(stream: &UnixStream) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 5) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn spawn_contained_node(
+    launch: &NodeLaunch,
+    harness: &HarnessFile,
+    containment_paths: &ContainmentPaths,
+    limits: Limits,
+    include_migrations: bool,
+) -> io::Result<(NodeChild, Channel<TokioUnixStream>)> {
+    let prepared = PreparedContainment::prepare(containment_paths)?;
+    let (parent_sdk, child_sdk) = UnixStream::pair()?;
+    let (mut parent_gate, child_gate) = UnixStream::pair()?;
+    parent_sdk.set_nonblocking(true)?;
+    let sdk_dup = dup_above_four(&child_sdk)?;
+    let gate_dup = dup_above_four(&child_gate)?;
+    let sdk_raw = sdk_dup.as_raw_fd();
+    let gate_raw = gate_dup.as_raw_fd();
+
+    let entry_rel = launch.manifest.runtime.node_entry().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "manifest is not node engine")
+    })?;
+    let broker_contract = launch
+        .manifest
+        .broker_contract
+        .as_deref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing brokerContract"))?;
+    let release_real = std::fs::canonicalize(&containment_paths.release_root)?;
+    let entry_path = release_real.join(entry_rel);
+    let data_dir = containment_paths
+        .writable_dirs
+        .first()
+        .map(std::fs::canonicalize)
+        .transpose()?;
+    let tmp_dir = containment_paths
+        .writable_dirs
+        .get(1)
+        .map(std::fs::canonicalize)
+        .transpose()?;
+
+    let migrations = if include_migrations {
+        launch
+            .migrations
+            .iter()
+            .map(|m| json!({ "from": m.from, "to": m.to, "entry": m.entry }))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+
+    let node_config = json!({
+        "generation": launch.generation,
+        "installationId": launch.installation_id,
+        "brokerContract": broker_contract,
+        "releaseRoot": release_real.to_string_lossy(),
+        "entryPath": entry_path.to_string_lossy(),
+        "dataDir": data_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "tmpDir": tmp_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "migrations": migrations,
+    });
+    let node_config_json = serde_json::to_string(&node_config)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+    let node_bin = std::fs::canonicalize(&containment_paths.node_binary)?;
+    let mut cmd = Command::new(&node_bin);
+    cmd.arg(format!("--max-old-space-size={}", limits.v8_heap_mib))
+        .arg("--no-deprecation")
+        .arg(harness.path())
+        .env_clear()
+        .env("LANG", "C.UTF-8")
+        .env("TZ", "UTC")
+        .env("OPENSSL_CONF", "/dev/null")
+        .env("CHARIOX_NODE_CONFIG", node_config_json)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // Set CWD to the installation root before pre_exec/containment so relative
+    // `data/...` and `tmp/...` paths match WASI preopens while `.migration` and
+    // parent entries remain unreachable under Landlock/Seatbelt.
+    if let Some(root) = launch.installation_root.as_deref() {
+        cmd.current_dir(std::fs::canonicalize(root)?);
+    }
+
+    // SAFETY: `apply_in_child` and `dup2` perform only async-signal-safe syscalls
+    // using data pre-allocated before `fork()`.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(sdk_raw, 3) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::dup2(gate_raw, 4) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            prepared.apply_in_child()
+        });
+    }
+
+    let child = cmd.spawn()?;
+    drop((child_sdk, child_gate, sdk_dup, gate_dup));
+    let pid = child.id() as libc::pid_t;
+
+    #[cfg(target_os = "linux")]
+    let cgroup = crate::containment::cgroup::CgroupGuard::attach(pid, limits.memory_bytes);
+
+    let watchdog = MemoryWatchdog::start(
+        pid,
+        limits.memory_bytes,
+        Duration::from_millis(limits.watchdog_interval_ms),
+    );
+
+    // Release the contained Node child only after cgroup + RSS watchdog are active.
+    if let Err(err) = parent_gate.write_all(b"GO") {
+        let mut guard = NodeChild {
+            child,
+            pid,
+            watchdog,
+            #[cfg(target_os = "linux")]
+            cgroup,
+        };
+        guard.kill_and_reap();
+        return Err(err);
+    }
+    drop(parent_gate);
+
+    let tokio_sdk = TokioUnixStream::from_std(parent_sdk)?;
+    let channel = Channel::new(tokio_sdk, launch.generation.clone(), Sender::Worker)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    Ok((
+        NodeChild {
+            child,
+            pid,
+            watchdog,
+            #[cfg(target_os = "linux")]
+            cgroup,
+        },
+        channel,
+    ))
+}
+
+pub fn build_containment_paths(
+    launch: &NodeLaunch,
+    harness: &HarnessFile,
+) -> io::Result<ContainmentPaths> {
+    let mut writable_dirs = Vec::new();
+    if let Some(root) = launch.installation_root.as_deref() {
+        let base = Path::new(root);
+        let data = base.join("data");
+        let tmp = base.join("tmp");
+        if !data.is_dir() || !tmp.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "installation data/tmp directories are missing",
+            ));
+        }
+        writable_dirs.push(data);
+        writable_dirs.push(tmp);
+    }
+    Ok(ContainmentPaths {
+        node_binary: PathBuf::from(&launch.node_binary),
+        release_root: PathBuf::from(&launch.release_root),
+        harness_file: harness.path().to_path_buf(),
+        writable_dirs,
+    })
+}
+
+pub async fn serve(
+    launch: NodeLaunch,
+    limits: Limits,
+    kernel_stream: TokioUnixStream,
+) -> io::Result<()> {
+    limits.validate()?;
+    let harness = HarnessFile::materialize()?;
+    let containment_paths = build_containment_paths(&launch, &harness)?;
+    let idempotent_tools: BTreeSet<String> =
+        launch.manifest.idempotent_tools.iter().cloned().collect();
+    let generation = launch.generation.clone();
+
+    let kernel_channel = Channel::new(kernel_stream, generation.clone(), Sender::Supervisor)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let (mut kernel_reader, mut kernel_writer) = kernel_channel.split();
+
+    let mut initial_registration: Option<Value> = None;
+    let mut migrations_done = launch.migrations.is_empty();
+    let mut in_flight: HashMap<String, InFlightCall> = HashMap::new();
+
+    loop {
+        let (mut child, child_channel) = spawn_contained_node(
+            &launch,
+            &harness,
+            &containment_paths,
+            limits,
+            !migrations_done,
+        )?;
+        let (mut child_reader, mut child_writer) = child_channel.split();
+        let mut child_broker_ids: BTreeSet<String> = BTreeSet::new();
+
+        // If this is a restart after trap/OOM, wait for the replacement Node
+        // child to emit `worker.ready`, verify registration matches, ack it
+        // locally (never sending duplicate worker.ready to kernel), then replay
+        // eligible idempotent calls!
+        if let Some(expected_ready) = &initial_registration {
+            let ready_wait = tokio::time::timeout(RESTART_READY_TIMEOUT, async {
+                loop {
+                    let msg = child_reader.receive(FRAME_TIMEOUT).await?;
+                    match msg {
+                        Message::Request {
+                            id, method, params, ..
+                        } if method == "worker.ready" => {
+                            if &params != expected_ready {
+                                return Err(chariox_app_runtime::wire::WireError::Invalid(
+                                    "registration changed after restart",
+                                ));
+                            }
+                            child_writer
+                                .send(
+                                    &Message::Response {
+                                        version: WIRE_VERSION,
+                                        generation: generation.clone(),
+                                        id,
+                                        outcome: Outcome::Success(Success {
+                                            result: Value::Null,
+                                        }),
+                                    },
+                                    FRAME_TIMEOUT,
+                                )
+                                .await?;
+                            return Ok(());
+                        }
+                        Message::Event { .. } => {
+                            // Forward startup log events during restart.
+                            let _ = kernel_writer.send(&msg, FRAME_TIMEOUT).await;
+                        }
+                        _ => {
+                            return Err(chariox_app_runtime::wire::WireError::Invalid(
+                                "unexpected frame before restart worker.ready",
+                            ));
+                        }
+                    }
+                }
+            })
+            .await;
+
+            if !matches!(ready_wait, Ok(Ok(()))) {
+                child.kill_and_reap();
+                for (id, _) in in_flight.drain() {
+                    let _ = kernel_writer
+                        .send(
+                            &Message::Response {
+                                version: WIRE_VERSION,
+                                generation: generation.clone(),
+                                id,
+                                outcome: Outcome::Failure(Failure {
+                                    error: remote_error(
+                                        "APP_UNAVAILABLE",
+                                        "App could not restart",
+                                        Some(false),
+                                    ),
+                                }),
+                            },
+                            FRAME_TIMEOUT,
+                        )
+                        .await;
+                }
+                return Err(io::Error::other("Node worker failed to restart cleanly"));
+            }
+
+            // Replay surviving idempotent calls on the fresh Node instance.
+            let replay_ids: Vec<String> = in_flight.keys().cloned().collect();
+            for id in replay_ids {
+                if let Some(entry) = in_flight.get(&id) {
+                    if child_writer
+                        .send(&entry.request, FRAME_TIMEOUT)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let loss: Option<(Option<String>, &'static str, String)> = loop {
+            tokio::select! {
+                biased;
+
+                // Watchdog / deadline / cancel-grace tick.
+                _ = tick.tick() => {
+                    if child.oom_killed() {
+                        break Some((None, "APP_MEMORY_LIMIT", "Node worker exceeded memory limit".into()));
+                    }
+                    let now = Instant::now();
+                    let mut hung_id: Option<(String, &'static str)> = None;
+                    let mut newly_expired: Vec<String> = Vec::new();
+                    for (id, entry) in &mut in_flight {
+                        if let Some(grace) = entry.cancel_grace_at {
+                            if now >= grace {
+                                hung_id = Some((id.clone(), entry.cancelled.unwrap_or("CANCELLED")));
+                                break;
+                            }
+                        } else if now >= entry.deadline {
+                            entry.cancelled = Some("DEADLINE_EXCEEDED");
+                            entry.cancel_grace_at = Some(now + Duration::from_millis(limits.cancel_grace_ms));
+                            newly_expired.push(id.clone());
+                        }
+                    }
+                    for id in newly_expired {
+                        let _ = child_writer.send(&Message::Cancel {
+                            version: WIRE_VERSION,
+                            generation: generation.clone(),
+                            id,
+                        }, FRAME_TIMEOUT).await;
+                    }
+                    if let Some((culprit, code)) = hung_id {
+                        break Some((Some(culprit), code, "Node worker call unresponsive after cancellation".into()));
+                    }
+                }
+
+                // Messages from kernel -> Node child.
+                kernel_msg = kernel_reader.receive(FRAME_TIMEOUT) => {
+                    match kernel_msg {
+                        Ok(msg) => match &msg {
+                            Message::Request { id, method, params, deadline_ms, .. } => {
+                                if in_flight.contains_key(id) {
+                                    return Err(io::Error::other("duplicate active call id from supervisor"));
+                                }
+                                if in_flight.len() >= limits.max_calls {
+                                    let _ = kernel_writer.send(&Message::Response {
+                                        version: WIRE_VERSION,
+                                        generation: generation.clone(),
+                                        id: id.clone(),
+                                        outcome: Outcome::Failure(Failure {
+                                            error: remote_error("APP_BUSY", "App has 64 calls in flight", Some(true)),
+                                        }),
+                                    }, FRAME_TIMEOUT).await;
+                                    continue;
+                                }
+                                let remaining = deadline_ms.saturating_sub(wall_ms()).min(limits.call_ms);
+                                if remaining == 0 {
+                                    let _ = kernel_writer.send(&Message::Response {
+                                        version: WIRE_VERSION,
+                                        generation: generation.clone(),
+                                        id: id.clone(),
+                                        outcome: Outcome::Failure(Failure {
+                                            error: remote_error("DEADLINE_EXCEEDED", "App call deadline already expired", Some(false)),
+                                        }),
+                                    }, FRAME_TIMEOUT).await;
+                                    continue;
+                                }
+                                let idempotent = method == "tools.invoke"
+                                    && params.get("name").and_then(Value::as_str).is_some_and(|n| idempotent_tools.contains(n));
+                                in_flight.insert(id.clone(), InFlightCall {
+                                    request: msg.clone(),
+                                    idempotent,
+                                    attempts: 0,
+                                    deadline: Instant::now() + Duration::from_millis(remaining),
+                                    cancelled: None,
+                                    cancel_grace_at: None,
+                                });
+                                if child_writer.send(&msg, FRAME_TIMEOUT).await.is_err() {
+                                    let code = if child.oom_killed() { "APP_MEMORY_LIMIT" } else { "APP_TRAPPED" };
+                                    break Some((Some(id.clone()), code, "Node child channel closed during dispatch".into()));
+                                }
+                            }
+                            Message::Cancel { id, .. } => {
+                                if let Some(entry) = in_flight.get_mut(id) {
+                                    entry.cancelled = Some("CANCELLED");
+                                    entry.cancel_grace_at = Some(Instant::now() + Duration::from_millis(limits.cancel_grace_ms));
+                                }
+                                let _ = child_writer.send(&msg, FRAME_TIMEOUT).await;
+                            }
+                            Message::Response { id, .. } => {
+                                child_broker_ids.remove(id);
+                                if child_writer.send(&msg, FRAME_TIMEOUT).await.is_err() {
+                                    let code = if child.oom_killed() { "APP_MEMORY_LIMIT" } else { "APP_TRAPPED" };
+                                    break Some((None, code, "Node child channel closed during broker response".into()));
+                                }
+                            }
+                            Message::Event { .. } => {
+                                let _ = child_writer.send(&msg, FRAME_TIMEOUT).await;
+                            }
+                        }
+                        Err(_) => {
+                            // Kernel closed FD3: clean shutdown.
+                            child.kill_and_reap();
+                            return Ok(());
+                        }
+                    }
+                }
+
+                // Messages from Node child -> kernel (validated strictly by wire::Channel!).
+                child_msg = child_reader.receive(FRAME_TIMEOUT) => {
+                    match child_msg {
+                        Ok(msg) => match &msg {
+                            Message::Request { id, method, params, .. } => {
+                                if method == "worker.ready" {
+                                    if initial_registration.is_some() {
+                                        // Rogue duplicate worker.ready from child.
+                                        break Some((None, "APP_TRAPPED", "duplicate worker.ready from Node child".into()));
+                                    }
+                                    initial_registration = Some(params.clone());
+                                    migrations_done = true;
+                                }
+                                child_broker_ids.insert(id.clone());
+                                if kernel_writer.send(&msg, FRAME_TIMEOUT).await.is_err() {
+                                    child.kill_and_reap();
+                                    return Ok(());
+                                }
+                            }
+                            Message::Response { id, .. } => {
+                                if in_flight.remove(id).is_some()
+                                    && kernel_writer.send(&msg, FRAME_TIMEOUT).await.is_err()
+                                {
+                                    child.kill_and_reap();
+                                    return Ok(());
+                                }
+                            }
+                            Message::Cancel { id, .. } => {
+                                child_broker_ids.remove(id);
+                                let _ = kernel_writer.send(&msg, FRAME_TIMEOUT).await;
+                            }
+                            Message::Event { .. } => {
+                                let _ = kernel_writer.send(&msg, FRAME_TIMEOUT).await;
+                            }
+                        }
+                        Err(err) => {
+                            let code = if child.oom_killed() {
+                                "APP_MEMORY_LIMIT"
+                            } else {
+                                "APP_TRAPPED"
+                            };
+                            break Some((None, code, format!("Node child exited or violated FD3 wire: {err}")));
+                        }
+                    }
+                }
+            }
+        };
+
+        let Some((culprit, loss_code, cause)) = loss else {
+            child.kill_and_reap();
+            return Ok(());
+        };
+
+        // Reap the failed/OOM'd Node child before deciding on restart.
+        let oom = child.oom_killed();
+        let final_code = if oom { "APP_MEMORY_LIMIT" } else { loss_code };
+        child.kill_and_reap();
+        eprintln!("App Node instance stopped: {final_code}; cause: {cause}");
+
+        // Cancel any open broker requests from the dead child.
+        for broker_id in child_broker_ids {
+            let _ = kernel_writer
+                .send(
+                    &Message::Cancel {
+                        version: WIRE_VERSION,
+                        generation: generation.clone(),
+                        id: broker_id,
+                    },
+                    FRAME_TIMEOUT,
+                )
+                .await;
+        }
+
+        // If initial startup failed before `worker.ready`, fail startup rather than looping.
+        if initial_registration.is_none() {
+            return Err(io::Error::other(format!(
+                "Node App failed before ready ({final_code}): {cause}"
+            )));
+        }
+
+        // Determine culprit if only one call was in flight when OOM/trap happened.
+        let effective_culprit = culprit.or_else(|| {
+            if in_flight.len() == 1 {
+                in_flight.keys().next().cloned()
+            } else {
+                None
+            }
+        });
+
+        let now = Instant::now();
+        let ids: Vec<String> = in_flight.keys().cloned().collect();
+        for id in ids {
+            let should_replay = in_flight.get(&id).is_some_and(|entry| {
+                Some(&id) != effective_culprit.as_ref()
+                    && entry.cancelled.is_none()
+                    && entry.attempts == 0
+                    && entry.idempotent
+                    && entry.deadline > now
+            });
+            if should_replay {
+                if let Some(entry) = in_flight.get_mut(&id) {
+                    entry.attempts = 1;
+                }
+            } else if let Some(entry) = in_flight.remove(&id) {
+                let code = if let Some(reason) = entry.cancelled {
+                    reason
+                } else if entry.deadline <= now {
+                    "DEADLINE_EXCEEDED"
+                } else if Some(&id) == effective_culprit.as_ref()
+                    || final_code == "APP_MEMORY_LIMIT"
+                {
+                    final_code
+                } else {
+                    "APP_INSTANCE_RESTARTED"
+                };
+                let retryable = Some(code == "APP_INSTANCE_RESTARTED" && entry.idempotent);
+                if kernel_writer
+                    .send(
+                        &Message::Response {
+                            version: WIRE_VERSION,
+                            generation: generation.clone(),
+                            id,
+                            outcome: Outcome::Failure(Failure {
+                                error: remote_error(
+                                    code,
+                                    format!("App instance lost: {cause}"),
+                                    retryable,
+                                ),
+                            }),
+                        },
+                        FRAME_TIMEOUT,
+                    )
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}

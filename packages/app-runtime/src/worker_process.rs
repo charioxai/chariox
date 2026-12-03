@@ -14,6 +14,8 @@ pub use private_data::{
     PreparedDataReplace, PrivateData, PrivateDataError, TreeCopy, TreeFile, TreeLimits,
     DATA_QUOTA_BYTES,
 };
+pub mod node;
+pub mod node_config;
 mod record;
 mod spawn;
 #[cfg(feature = "test-fixtures")]

@@ -1,0 +1,39 @@
+(version 1)
+(deny default)
+(deny file-map-executable)
+; Contained Node.js LTS App worker: default-deny Seatbelt policy.
+; No outbound network, no process-fork, no host filesystem access.
+; Already-open IPC/log descriptors (FD0..FD4) remain usable.
+(allow signal (target self))
+(allow process-info-pidinfo (target self))
+(allow process-info-rusage (target self))
+(allow dynamic-code-generation)
+; Allow exec strictly for the pinned Node.js binary itself (no process-fork).
+(allow process-exec (literal (param "NODE_BIN")))
+(allow file-read* file-map-executable
+    (literal (param "NODE_BIN"))
+    (subpath "/usr/lib")
+    (subpath "/System/Library")
+    (subpath "/private/var/db/dyld"))
+(allow file-read* file-write-data (literal "/dev/null"))
+(allow file-read-data (literal "/"))
+(allow file-read*
+    (literal "/dev/urandom")
+    (literal "/dev/zero"))
+; Read-only App release payload and supervisor-owned host harness.
+(allow file-read*
+    (subpath (param "RELEASE_ROOT"))
+    (literal (param "HARNESS_FILE")))
+(allow sysctl-read
+    (sysctl-name "hw.activecpu") (sysctl-name "hw.ncpu")
+    (sysctl-name "hw.logicalcpu") (sysctl-name "hw.logicalcpu_max")
+    (sysctl-name "hw.physicalcpu") (sysctl-name "hw.physicalcpu_max")
+    (sysctl-name "hw.memsize") (sysctl-name "hw.cachelinesize")
+    (sysctl-name-prefix "hw.pagesize")
+    (sysctl-name "hw.cputype") (sysctl-name "hw.cpusubtype")
+    (sysctl-name-prefix "hw.optional.") (sysctl-name "hw.machine")
+    (sysctl-name "hw.model")
+    (sysctl-name "kern.hostname")
+    (sysctl-name "kern.osrelease") (sysctl-name "kern.ostype")
+    (sysctl-name "kern.osversion") (sysctl-name "kern.version")
+    (sysctl-name "kern.maxfilesperproc"))

@@ -18,6 +18,11 @@ pub(super) enum PreparedLaunch {
         installation: String,
         release_digest: String,
     },
+    Node {
+        generation: String,
+        installation: String,
+        release_digest: String,
+    },
 }
 #[cfg(any(test, feature = "test-fixtures"))]
 impl From<LaunchRecord> for PreparedLaunch {
@@ -30,14 +35,16 @@ impl PreparedLaunch {
         match self {
             #[cfg(any(test, feature = "test-fixtures"))]
             Self::Fixture(record) => &record.generation,
-            Self::Wasm { generation, .. } | Self::Gate { generation, .. } => generation,
+            Self::Wasm { generation, .. }
+            | Self::Node { generation, .. }
+            | Self::Gate { generation, .. } => generation,
         }
     }
     pub fn installation(&self) -> &str {
         match self {
             #[cfg(any(test, feature = "test-fixtures"))]
             Self::Fixture(record) => &record.installation,
-            Self::Wasm { installation, .. } => installation,
+            Self::Wasm { installation, .. } | Self::Node { installation, .. } => installation,
             Self::Gate { entry_id, .. } => entry_id,
         }
     }
@@ -45,7 +52,7 @@ impl PreparedLaunch {
         match self {
             #[cfg(any(test, feature = "test-fixtures"))]
             Self::Fixture(record) => &record.release_digest,
-            Self::Wasm { release_digest, .. } => release_digest,
+            Self::Wasm { release_digest, .. } | Self::Node { release_digest, .. } => release_digest,
             Self::Gate { module_sha256, .. } => module_sha256,
         }
     }
@@ -53,7 +60,7 @@ impl PreparedLaunch {
         match self {
             #[cfg(any(test, feature = "test-fixtures"))]
             Self::Fixture(record) => record.encode(),
-            Self::Wasm { .. } | Self::Gate { .. } => {
+            Self::Wasm { .. } | Self::Node { .. } | Self::Gate { .. } => {
                 self.validate()?;
                 Ok(Vec::new())
             }

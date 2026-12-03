@@ -160,8 +160,8 @@ fn created_scaffold_targets_wasm_without_signing_secrets_or_machine_paths() {
     let manifest: crate::v2::ManifestV2 =
         serde_json::from_slice(&disk::read(project.join("app.json")).unwrap()).unwrap();
     manifest.validate(&Limits::default()).unwrap();
-    assert_eq!(manifest.runtime.engine, crate::v2::RuntimeEngineV2::Wasm);
-    assert_eq!(manifest.runtime.component, "runtime/app.wasm");
+    assert_eq!(manifest.runtime.engine(), crate::v2::RuntimeEngineV2::Wasm);
+    assert_eq!(manifest.runtime.wasm_component(), Some("runtime/app.wasm"));
     assert!(disk::read_to_string(project.join("src/app.ts"))
         .unwrap()
         .contains("@chariox/app-sdk-wasm"));

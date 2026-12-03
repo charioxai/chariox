@@ -20,7 +20,10 @@ pub use identity::{
     registration_outcome, AppId, Namespace, RegistrationOutcome, RegistrationRefusal,
     SignerPrincipal, DEV_PUBLISHER_ID,
 };
-pub use manifest::{Build, ManifestV2, RequiredFeature, RuntimeEngineV2, RuntimeV2};
+pub use manifest::{
+    Build, ManifestV2, RequiredFeature, RuntimeEngineV2, RuntimeV2, BROKER_CONTRACT_1_0,
+    BROKER_CONTRACT_1_1,
+};
 pub use package::{
     pack, verify, PackageDigests, PolicyV2, ReviewEntry, SignedViewControls, UnverifiedReview,
     VerifiedPackageV2, MAX_REVIEWS, MAX_REVIEW_BYTES, REVIEW_DIR, REVIEW_SCHEMA,

@@ -28,7 +28,7 @@ fn main() {
     };
     let mut files = BTreeMap::from([
         (
-            manifest.runtime.component.clone(),
+            manifest.runtime.entry_path().to_owned(),
             view_signing::component(&core),
         ),
         (manifest.ui.entry.clone(), std::fs::read(view).unwrap()),
