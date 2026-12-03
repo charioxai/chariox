@@ -14,6 +14,11 @@ impl KernelRuntimeState {
         self.owned.agent_run_waiters.discard_paused_claim();
     }
 
+    /// The worker answer recovery a kernel runs when it starts.
+    pub(crate) async fn recover_worker_answers_for_test(&self) -> Result<(), DaemonError> {
+        self.recover_child_completions().await
+    }
+
     /// `agent`'s admitted turn begins, arms a timer it never waits on and is blocked; returns the
     /// task id.
     pub(crate) fn block_admitted_task_for_test(&self, room: &str, agent: &str) -> String {

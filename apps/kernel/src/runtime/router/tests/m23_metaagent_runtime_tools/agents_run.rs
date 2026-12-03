@@ -541,6 +541,66 @@ async fn recovers_committed_worker_end() {
 }
 
 #[test]
+fn startup_recovery_leaves_a_worker_end_in_flight_to_its_call() {
+    run_large_stack_async_test("agents-run-recovery-race", recovery_beside_a_live_end);
+}
+
+/// Row 816 review: the worker answer recovery of a kernel that just started reads a worker end
+/// whose handoff to the blocking call is still in flight. The call gets the end, and the
+/// caller's inbox gets no second one.
+async fn recovery_beside_a_live_end() {
+    let world = world("agents-run-recovery-race").await;
+    let caller = world.ids["a"].clone();
+    let prompt = running_turn_of(&world, &caller).await;
+    let mut call = Box::pin(world.router.dispatch_agents_run(
+        &world.tokens["a"],
+        serde_json::json!({
+            "workers": [{"name": "only", "brief": "answer now"}],
+            "origin_prompt_id": prompt,
+        }),
+    ));
+    let workers = tokio::select! {
+        outcome = &mut call => panic!("the call returned before its worker ended: {outcome:?}"),
+        workers = started_workers(&world, &["only"]) => workers,
+    };
+    let runtime = world.router.runtime_state.clone();
+    // The worker's end has left the waiter map and is not sent yet.
+    let reached = runtime.pause_next_worker_claim();
+    let ending = {
+        let (state, room, worker) = (runtime.clone(), world.room.clone(), workers[0].1.clone());
+        tokio::spawn(async move {
+            state
+                .end_agent_turn_for_test(&room, &worker, "only answer")
+                .await
+        })
+    };
+    tokio::select! {
+        outcome = &mut call => panic!("the call returned before its end was sent: {outcome:?}"),
+        reached = reached => reached.unwrap(),
+    }
+    runtime.recover_worker_answers_for_test().await.unwrap();
+    // The paused handoff goes on and sends the end to the call.
+    runtime.discard_paused_worker_claim();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), &mut call)
+        .await
+        .expect("the call returns with its worker's end")
+        .unwrap();
+    ending.await.unwrap().unwrap();
+    assert!(result.ok, "{:?}", result.payload);
+    assert_eq!(
+        result.payload["workers"][0]["answer"], "only answer",
+        "{:?}",
+        result.payload
+    );
+    let store = world.app.lock().await.durable_state_store();
+    let inbox = store.agent_inbox(&world.room, &caller, 0).unwrap();
+    assert!(
+        inbox.iter().all(|event| event.kind != "child_finished"),
+        "the call took the end; the inbox gets no second one: {inbox:?}"
+    );
+}
+
+#[test]
 fn cold_restart_envelope_keeps_the_workers_answer_in_its_task() {
     run_large_stack_async_test(
         "agents-run-recovery-envelope",

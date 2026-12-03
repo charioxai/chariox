@@ -199,8 +199,10 @@ fn child_finished_answer(
 }
 
 impl KernelRuntimeState {
-    /// A blocking waiter stopped with the old kernel. Reuse the exact answer
-    /// already recorded for its task and let the inbox deliver it once.
+    /// A blocking waiter stopped with the old kernel. Its end is told like any other, from the
+    /// task's publication claim and under the same hold: an end a live path tells right now, or
+    /// told already, is left alone. A task without a claim is claimed with the exact answer
+    /// already recorded for it.
     pub(super) async fn recover_child_completions(&self) -> Result<(), DaemonError> {
         let store = &self.owned.durable_state_store;
         for end in store.agent_undelivered_delegate_ends()? {
@@ -221,9 +223,7 @@ impl KernelRuntimeState {
                 .and_then(|answer| answer.get("outcome"))
                 .cloned()
                 .and_then(|outcome| serde_json::from_value::<TurnOutcome>(outcome).ok());
-            // This tells the end its publication claimed, if the old kernel stopped before
-            // telling it: the claim is marked told with it, so the publisher does not tell it again.
-            self.record_child_finished(&task, failure.as_ref(), end.answer.as_ref(), true)
+            self.publish_to_parent_once(&task, failure.as_ref(), end.answer.as_ref(), None)
                 .await?;
         }
         Ok(())
