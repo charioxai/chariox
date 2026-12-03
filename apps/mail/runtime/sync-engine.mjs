@@ -468,7 +468,7 @@ export class MailSyncEngine {
     for (const op of ops) {
       const sourceBindingId = op.payload?.sourceBindingId || '';
       if (sourceBindingId && account.vaultBindingId && sourceBindingId !== account.vaultBindingId) {
-        this.db.markPendingOpStale(op.id, 'stale_binding');
+        this.#dropStalePendingOp(op, 'stale_binding');
         this.onChange('pending_op_dropped_binding', { opId: op.id, opType: op.opType });
         continue;
       }
@@ -519,7 +519,7 @@ export class MailSyncEngine {
           try {
             const currentUidValidity = Number(opClient.mailbox?.uidValidity ?? 0);
             if (sourceUidValidity && currentUidValidity && currentUidValidity !== sourceUidValidity) {
-              this.db.markPendingOpStale(op.id, 'stale_uid_validity');
+              this.#dropStalePendingOp(op, 'stale_uid_validity');
               this.onChange('pending_op_dropped_uid_validity', { opId: op.id, folderPath: sourceFolder });
               continue;
             }
@@ -597,11 +597,19 @@ export class MailSyncEngine {
         this.db.markPendingOpDone(op.id);
       } catch (err) {
         if (String(err?.code ?? '').toUpperCase() === 'BINDING_MISMATCH') {
-          this.db.markPendingOpStale(op.id, 'stale_binding');
+          this.#dropStalePendingOp(op, 'stale_binding');
           this.onChange('pending_op_dropped_binding', { opId: op.id, opType: op.opType });
         } else {
-          // Return running op to pending so next sync retries (unless undo_requested was set).
-          this.db.requeueRunningPendingOp(op.id);
+          const fresh = this.db.getPendingOp(op.id);
+          if (fresh?.status === 'undo_requested') {
+            // Undo was requested while this op was running, and the server call failed:
+            // cancel the op and restore the local row back to its original folder/UID or flags.
+            this.db.restoreLocalOpInverse(fresh);
+            this.db.cancelPendingOpAny(op.id);
+          } else {
+            // Return running op to pending so next sync retries cleanly.
+            this.db.requeueRunningPendingOp(op.id);
+          }
           this.log?.write?.(
             'warn',
             'pending op replay failed',
@@ -616,6 +624,21 @@ export class MailSyncEngine {
         }
       }
     }
+  }
+
+  #dropStalePendingOp(op, reason) {
+    if (op.opType === 'move') {
+      const touched = new Set();
+      for (const item of op.payload?.items ?? []) {
+        const row = this.db.getMessageById(item.messageId);
+        if (row && Number(row.uid) <= 0) {
+          this.db.db.prepare('DELETE FROM messages WHERE id = ? AND uid <= 0').run(item.messageId);
+          touched.add(row.folderId);
+        }
+      }
+      for (const fid of touched) this.db.recomputeFolderCounts(fid);
+    }
+    this.db.markPendingOpStale(op.id, reason);
   }
 
   #enqueueDeferredInverseMove(accountId, op, movedUids) {

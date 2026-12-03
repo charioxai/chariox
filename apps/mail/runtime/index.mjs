@@ -81,6 +81,11 @@ export default {
   lifecycle: {
     async startup() {
       try {
+        db.recoverInterruptedPendingOps();
+      } catch (err) {
+        log.write('warn', 'startup pending_ops recovery failed', JSON.stringify({ error: err?.message ?? String(err) }));
+      }
+      try {
         await outbox.reconcileOutbox({ retryQueued: true });
       } catch (err) {
         log.write('warn', 'startup outbox reconciliation failed', JSON.stringify({ error: err?.message ?? String(err) }));

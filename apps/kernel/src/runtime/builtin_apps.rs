@@ -52,6 +52,10 @@ pub(crate) fn builtin_apps_dir() -> Option<PathBuf> {
             }
         }
     }
+    let system_dir = PathBuf::from("/usr/local/share/chariox/apps");
+    if system_dir.is_dir() {
+        return Some(system_dir);
+    }
     None
 }
 

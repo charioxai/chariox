@@ -1169,6 +1169,66 @@ export class MailDatabase {
     return Number(res.changes ?? 0) === 1;
   }
 
+  cancelPendingOpAny(id) {
+    const res = this.db
+      .prepare("UPDATE pending_ops SET status = 'cancelled' WHERE id = ? AND status IN ('pending', 'running', 'undo_requested')")
+      .run(id);
+    return Number(res.changes ?? 0) === 1;
+  }
+
+  restoreLocalOpInverse(op) {
+    if (!op?.inverse) return;
+    if (op.inverse.opType === 'move') {
+      const touched = new Set();
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const item of op.inverse.items ?? []) {
+          const cur = this.getMessageById(item.messageId);
+          if (!cur) continue;
+          if (Number(cur.uid) <= 0 || cur.folderId === op.inverse.targetFolderId) {
+            this.db
+              .prepare('UPDATE messages SET folder_id = ?, uid = ? WHERE id = ?')
+              .run(item.sourceFolderId, item.sourceUid, item.messageId);
+            touched.add(item.sourceFolderId);
+            if (op.inverse.targetFolderId) touched.add(op.inverse.targetFolderId);
+          }
+        }
+        for (const fid of touched) this.recomputeFolderCounts(fid);
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } else if (op.inverse.opType === 'restore_flags') {
+      for (const item of op.inverse.items ?? []) {
+        this.updateMessageFlags(item.messageId, item.flags ?? []);
+      }
+    }
+  }
+
+  recoverInterruptedPendingOps() {
+    const requeued = Number(
+      this.db.prepare("UPDATE pending_ops SET status = 'pending' WHERE status = 'running'").run().changes ?? 0,
+    );
+    const interruptedUndos = this.db
+      .prepare("SELECT * FROM pending_ops WHERE status = 'undo_requested' ORDER BY created_at_ms ASC")
+      .all()
+      .map((r) => ({
+        id: r.id,
+        accountId: r.account_id,
+        opType: r.op_type,
+        payload: JSON.parse(r.payload_json),
+        inverse: JSON.parse(r.inverse_json),
+        undoToken: r.undo_token,
+        status: r.status,
+      }));
+    for (const op of interruptedUndos) {
+      this.restoreLocalOpInverse(op);
+      this.cancelPendingOpAny(op.id);
+    }
+    return { requeued, restoredUndos: interruptedUndos.length };
+  }
+
   updatePendingOpInverse(id, inverse) {
     this.db.prepare('UPDATE pending_ops SET inverse_json = ? WHERE id = ?').run(JSON.stringify(inverse), id);
   }

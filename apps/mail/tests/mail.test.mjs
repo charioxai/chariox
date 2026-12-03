@@ -1755,6 +1755,60 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     assert.equal(db.getOutboxRow(obRaceId).status, 'sent');
     assert.ok(!reconcileRes.some((r) => r.outboxId === obRaceId && r.status === 'uncertain'));
 
+    // R4 P2 #2a: Worker restart recovers interrupted `running` pending_ops back to `pending` so they replay!
+    seedMsg('restart-msg-888', inbox.id, 888, 'Restart Msg 888');
+    const restartMove = actions.mailMove({ messageIds: ['restart-msg-888'], targetFolder: 'Trash' });
+    const restartOp = db.listPendingOpsByUndoToken(restartMove.undoToken)[0];
+    assert.equal(db.claimPendingOpForRun(restartOp.id), true, 'simulate crash mid-IMAP after claiming running');
+    assert.equal(db.listPendingOps('r2').length, 0, 'running op is hidden before restart recovery');
+    const recovered = db.recoverInterruptedPendingOps();
+    assert.equal(recovered.requeued, 1, 'startup recovery must reset running -> pending');
+    assert.equal(db.listPendingOps('r2').length, 1, 'recovered op is pending again');
+    await sync.flushPendingOps('r2');
+    assert.equal(db.getPendingOp(restartOp.id).status, 'done');
+
+    // R4 P2 #2b: Failed server move while `undo_requested` must cancel op and restore original (folder_id, uid)!
+    seedMsg('fail-undo-999', inbox.id, 999, 'Fail Undo 999');
+    let releaseFailMove;
+    const failMoveStarted = new Promise((r) => {
+      releaseFailMove = r;
+    });
+    let triggerMoveFailure;
+    const failMoveGate = new Promise((r) => {
+      triggerMoveFailure = r;
+    });
+    const failingSync = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: {},
+      createImapClient: () => ({
+        mailbox: { uidValidity: 100, uidNext: 1000 },
+        async connect() {},
+        async logout() {},
+        async getMailboxLock() {
+          return { release() {} };
+        },
+        async messageMove() {
+          releaseFailMove();
+          await failMoveGate;
+          throw new Error('simulated network drop during MOVE');
+        },
+      }),
+    });
+    const failMove = actions.mailMove({ messageIds: ['fail-undo-999'], targetFolder: 'Trash' });
+    const failFlushPromise = failingSync.flushPendingOps('r2');
+    await failMoveStarted;
+    const failUndo = actions.mailUndo({ undoToken: failMove.undoToken });
+    assert.equal(failUndo.undone, true);
+    assert.equal(failUndo.deferred, true);
+    triggerMoveFailure();
+    await failFlushPromise;
+    const failOpAfter = db.listPendingOpsByUndoToken(failMove.undoToken)[0];
+    assert.equal(failOpAfter.status, 'cancelled', 'failed server move under undo_requested must cancel cleanly');
+    const restoredAfterFail = db.getMessageById('fail-undo-999');
+    assert.equal(restoredAfterFail.folderId, inbox.id, 'row restored to INBOX');
+    assert.equal(restoredAfterFail.uid, 999, 'row restored to original INBOX UID 999');
+
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
