@@ -282,12 +282,12 @@ sleep 600
   assert.equal(event.value.source_kind, "owner_action")
   assert.equal(event.value.display_name, "Agent needs your action")
   assert(/^work-blocked-/.test(event.refs.interaction_id), "the decision of a blocked task")
-  assert(event.refs.task_id, "the task")
+  assert(event.refs.work_id, "the work")
   assert.equal(JSON.parse(file("wait-1.out")).events.filter(e => e.type === "notification").length, 1, "exactly one notification")
   assert.equal(file("answer.rc").trim(), "0", `the holder answered the decision: ${file("answer.err")}`)
   assert.equal(file("calls.log").split("\n").filter(l => / start wait-/.test(l)).length, 1, "one wait, no polling")
   await until(async () => !((await home.rpc({ GetSessionState: { session_id: home.sessionId } })).SessionState.session.active_interactions ?? []).some(x => x.id === event.refs.interaction_id), "the decision is closed", 30000)
-  results.ownerAction = { provider, model: agentDefaults.model, wake_after_prompt_ms: woke - sent, interaction_id: event.refs.interaction_id, task_id: event.refs.task_id, summary: event.summary, answer: "cancel", answered_rc: 0 }
+  results.ownerAction = { provider, model: agentDefaults.model, wake_after_prompt_ms: woke - sent, interaction_id: event.refs.interaction_id, work_id: event.refs.work_id, summary: event.summary, answer: "cancel", answered_rc: 0 }
   for (const f of ["calls.log", "wait-1.out", "answer.rc", "answer.err", "follow.out"]) if (file(f) !== null) writeFileSync(join(evidence, `holder-owner-action-${f}`), file(f))
   note("owner-action", results.ownerAction)
 }

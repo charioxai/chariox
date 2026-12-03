@@ -46,7 +46,7 @@ const results = []
 const verdict = (name, pass, data = {}) => { results.push({ cell: name, result: pass ? "PASS" : "FAIL", ...data }); save("results.json", results); k.note(`cell ${name} ${pass ? "PASS" : "FAIL"}`, data) }
 const query = sql => JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", join(home, "state.db"), sql]).toString() || "[]")
 const session = async room => (await k.rpc({ GetSessionState: { session_id: room } })).SessionState.session
-const tasks = async room => (await session(room)).agent_tasks ?? []
+const tasks = async room => (await session(room)).agent_work ?? []
 const clients = []
 let exitCode = 0
 
@@ -81,7 +81,7 @@ async function fixtureAgent(room, agent, label, startTurn = null) {
     // A child is hidden from its Room's task list: its parent's prompt names the turn, and that prompt is the task.
     const started = await startTurn()
     k.note(`${label}-turn-started`, started)
-    task = { task_id: started.prompt_id, prompt_id: started.prompt_id }
+    task = { work_id: started.prompt_id, prompt_id: started.prompt_id }
   } else {
     await send(requests.submitPromptRequest(room, attachment, agent, "Keep this fixture turn open.", []))
     task = await until(async () => (await tasks(room)).find(t => t.agent_id === agent && t.state === "working"), `${label} working task`, 60000)
@@ -92,7 +92,7 @@ async function fixtureAgent(room, agent, label, startTurn = null) {
   async function call(name, args = {}, timeoutMs = 60000) {
     const started = Date.now()
     for (let attempt = 0; attempt < 3; attempt++) {
-      const authority = name.startsWith("chariox.events.") ? { task_id: task.task_id, origin_prompt_id: origin }
+      const authority = name.startsWith("chariox.events.") ? { work_id: task.work_id, origin_prompt_id: origin }
         : name === "chariox.send_agent_message" ? { origin_prompt_id: origin } : {}
       const response = await fixtureMcp.call("tools/call", { name, arguments: { ...authority, ...args } }, { rawEnvelope: true, timeoutMs })
       const message = response.error?.message ?? (response.result?.isError ? response.result.content?.map(b => b.text).join("\n") : null)
@@ -186,7 +186,7 @@ async function replyCells(variants) {
       "31b": `3) Do NOT call the chariox events ack tool and do NOT send any message to anyone.`,
       "515": `3) Call the chariox events ack tool with handled true and the sequence of the message from agent ${main}. 4) Call the chariox send_agent_message tool with agent "${main}" and message exactly "${answer}" (leave urgent and reply_requested unset).`,
     }[variant]
-    const brief = `This is a scripted test. Do exactly these steps and nothing else. 1) Run the shell command \`sleep 20\` with your Bash tool in the foreground (not in the background) and wait for it to finish. 2) Call the chariox events inbox tool (chariox.events.inbox) once, with the task_id and origin_prompt_id from this turn's context. ${middle} Then end your turn with the single word DONE.`
+    const brief = `This is a scripted test. Do exactly these steps and nothing else. 1) Run the shell command \`sleep 20\` with your Bash tool in the foreground (not in the background) and wait for it to finish. 2) Call the chariox events inbox tool (chariox.events.inbox) once, with the work_id and origin_prompt_id from this turn's context. ${middle} Then end your turn with the single word DONE.`
     await k.rpc(requests.submitPromptRequest(room, owner, receiver, brief, []))
     await until(async () => (await tasks(room)).find(t => t.agent_id === receiver && t.state === "working"), `${alias} working`, 180000)
     await delay(3000)
@@ -196,14 +196,14 @@ async function replyCells(variants) {
     await until(async () => {
       const s = await session(room)
       const p = s.prompt_states?.[receiver]
-      return !p?.active_prompt && !p?.queued_prompts?.length && !(s.agent_tasks ?? []).some(t => t.agent_id === receiver && t.state === "working")
+      return !p?.active_prompt && !p?.queued_prompts?.length && !(s.agent_work ?? []).some(t => t.agent_id === receiver && t.state === "working")
     }, `${alias} turn ends`, 300000)
     k.note("receiver-turn-ended", { variant })
     await delay(20000)
     const occurrences = query(`SELECT occurrence_id,success,public_answer FROM agent_source_occurrences WHERE source_id='${source}'`)
     const request = query(`SELECT json_extract(payload,'$.state') AS state FROM agent_inbox WHERE sequence=${Number(sent.sequence)}`)[0]
     const askerEvents = await asker.readAll()
-    const askerTask = (await tasks(room)).find(t => t.task_id === asker.task.task_id)
+    const askerTask = (await tasks(room)).find(t => t.work_id === asker.task.work_id)
     const obligation = askerTask?.obligations?.find(o => o.resource_id === source || o.id?.includes(source))
     const outline = (await k.rpc({ GetSessionHistoryOutline: { session_id: room, agent_ids: [receiver], latest_prompt_count: 4, include_prefetched_content: true } })).SessionHistoryOutline
     save(`${variant}-receiver-history.json`, outline)

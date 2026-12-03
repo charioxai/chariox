@@ -105,7 +105,7 @@ On the reply wake, or when the reply already completed:
     assert.equal(replies.length, 1, "one causal requested reply reaches the sender")
     assert(replies[0].state === "handled" && JSON.stringify(replies[0].payload).includes("FIVE"))
     const replySource = replies[0].source_id
-    assert(report.reply_events.some(e => e.sequence === replies[0].sequence || (e.kind === "child_finished" && e.payload.child_task_id === replySource && JSON.stringify(e.payload).includes("FIVE"))), "parent read the requested reply or its deduplicated child-finished outcome")
+    assert(report.reply_events.some(e => e.sequence === replies[0].sequence || (e.kind === "child_finished" && e.payload.child_work_id === replySource && JSON.stringify(e.payload).includes("FIVE"))), "parent read the requested reply or its deduplicated child-finished outcome")
     save("reply-receiver-inbox.json", recipient)
     verdict = { cell: "agent-orchestration/AO-IN-02", provider, remote, tui: !!d.tui, batchEvents: completions.length, batchPrompt: durable[0].prompt_id, completionWakeTurns: 1, totalWakePrompts: wakes.size, replyEvents: report.reply_events.length, replyRecipientEvents: 1, pass: true }
   } else {

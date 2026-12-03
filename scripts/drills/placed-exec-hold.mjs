@@ -46,13 +46,13 @@ async function fixtureRoom(k,alias){
  let run=launch.ProviderRunsLaunchAccepted.provider_runs[0].provider_run
  await until(async()=>{const r=Object.values(await k.rpc(requests.getProviderRunRequest(run.id)))[0];const next=r.provider_run??r;if(next.state==='Running'){run=next;return true}return false},alias+' fixture running',60000)
  await k.rpc(requests.submitPromptRequest(room,attachment,agent,'go',[]))
- const working=async()=>{const s=(await k.rpc({GetSessionState:{session_id:room}})).SessionState;return(s.agent_tasks??s.session.agent_tasks??[]).find(t=>t.agent_id===agent&&t.state==='working')}
+ const working=async()=>{const s=(await k.rpc({GetSessionState:{session_id:room}})).SessionState;return(s.agent_work??s.session.agent_work??[]).find(t=>t.agent_id===agent&&t.state==='working')}
  await until(async()=>!!await working(),alias+' fixture task working',60000)
  const fx=bindProviderMcpFixture(run,{client:k.client,requests,sessionId:room,attachmentId:attachment})
  await fx.fixtureMcp.call('fixture/input-digest',{},{timeoutMs:10000})
  const tool=async(name,args)=>{
   const task=await working();assert(task,'active fixture task')
-  const response=await fx.fixtureMcp.call('tools/call',{name,arguments:{...args,task_id:task.task_id,origin_prompt_id:task.prompt_id}},{timeoutMs:120000,rawEnvelope:true})
+  const response=await fx.fixtureMcp.call('tools/call',{name,arguments:{...args,work_id:task.work_id,origin_prompt_id:task.prompt_id}},{timeoutMs:120000,rawEnvelope:true})
   if(response.error)throw Error(response.error.message)
   const value=response.result??response;assert(!value.isError,JSON.stringify(value.content).slice(0,300))
   return value.structuredContent??JSON.parse(value.content.find(c=>c.type==='text').text)

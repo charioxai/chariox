@@ -38,14 +38,14 @@ async function until(check, why, ms=30000) {
 async function caller(room,agent,attachment,run){
  const fx=bindProviderMcpFixture(run,{client,requests,sessionId:room,attachmentId:attachment});
  await fx.fixtureMcp.call('fixture/input-digest',{}, {timeoutMs:10000});
- let origin,taskId;
+ let origin,workId;
  return async(name,args)=>{
   for(let attempt=0;attempt<4;attempt++){
    const state=(await rpc({GetSessionState:{session_id:room}})).SessionState;
    const task=(state.agent_work??state.session.agent_work??[]).find(t=>t.agent_id===agent&&t.state==='working');assert(task,'active fixture task');
-   if(taskId!==task.task_id){taskId=task.task_id;origin=task.prompt_id}
+   if(workId!==task.work_id){workId=task.work_id;origin=task.prompt_id}
    let settled=false;
-   const pending=fx.fixtureMcp.call('tools/call',{name,arguments:{...args,work_id:taskId,origin_prompt_id:origin}},{timeoutMs:120000,rawEnvelope:true}).finally(()=>{settled=true});
+   const pending=fx.fixtureMcp.call('tools/call',{name,arguments:{...args,work_id:workId,origin_prompt_id:origin}},{timeoutMs:120000,rawEnvelope:true}).finally(()=>{settled=true});
    const consent=(async()=>{while(!settled){
     const current=Object.values(await rpc(requests.getProviderRunRequest(run.id)))[0];assert((current.provider_run??current).state==='Running','provider fixture exited during MCP request');
     const state=(await rpc({GetSessionState:{session_id:room}})).SessionState;

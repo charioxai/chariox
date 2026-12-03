@@ -52,13 +52,13 @@ async function until(check,why,ms=30000){const end=Date.now()+ms;while(Date.now(
 async function caller(room,agent,attachment,run){
  const fx=bindProviderMcpFixture(run,{client,requests,sessionId:room,attachmentId:attachment});
  await fx.fixtureMcp.call('fixture/input-digest',{},{timeoutMs:10000});
- let origin,taskId;
+ let origin,workId;
  return async(name,args)=>{
   for(let attempt=0;attempt<4;attempt++){
    const state=(await rpc({GetSessionState:{session_id:room}})).SessionState;
-   const task=(state.agent_tasks??state.session.agent_tasks??[]).find(t=>t.agent_id===agent&&t.state==='working');assert(task,'active fixture task');
-   if(taskId!==task.task_id){taskId=task.task_id;origin=task.prompt_id}
-   const response=await fx.fixtureMcp.call('tools/call',{name,arguments:{...args,task_id:taskId,origin_prompt_id:origin}},{timeoutMs:120000,rawEnvelope:true});
+   const task=(state.agent_work??state.session.agent_work??[]).find(t=>t.agent_id===agent&&t.state==='working');assert(task,'active fixture task');
+   if(workId!==task.work_id){workId=task.work_id;origin=task.prompt_id}
+   const response=await fx.fixtureMcp.call('tools/call',{name,arguments:{...args,work_id:workId,origin_prompt_id:origin}},{timeoutMs:120000,rawEnvelope:true});
    if(response.error){const next=response.error.message?.match(/origin_prompt_id is `([^`]+)`/);if(next){origin=next[1];continue}throw Error(response.error.message)}
    const value=response.result??response;assert(!value.isError,JSON.stringify(value.content).slice(0,300));
    return value.structuredContent??JSON.parse(value.content.find(c=>c.type==='text').text);
@@ -96,7 +96,7 @@ try{
  let run=launch.ProviderRunsLaunchAccepted.provider_runs[0].provider_run;
  await until(async()=>{const r=Object.values(await rpc(requests.getProviderRunRequest(run.id)))[0];const next=r.provider_run??r;if(next.state==='Running'){run=next;return true}return false},'provider fixture running');
  await rpc(requests.submitPromptRequest(room,attachment,agentId,'go',[]));
- await until(async()=>{const s=(await rpc({GetSessionState:{session_id:room}})).SessionState;return(s.agent_tasks??s.session.agent_tasks??[]).some(t=>t.agent_id===agentId&&t.state==='working')},'fixture task working');
+ await until(async()=>{const s=(await rpc({GetSessionState:{session_id:room}})).SessionState;return(s.agent_work??s.session.agent_work??[]).some(t=>t.agent_id===agentId&&t.state==='working')},'fixture task working');
  tool=await caller(room,agentId,attachment,run);
  const status=id=>tool('chariox.jobs.status',{job_id:id});
 
