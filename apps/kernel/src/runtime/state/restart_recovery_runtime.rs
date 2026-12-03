@@ -195,6 +195,7 @@ impl KernelRuntimeState {
                 }
             }
             state.resolve_stored_agent_models().await;
+            state.owned.settle_ended_turns_after_restart();
             state.resume_idle_agent_trigger_queues(idle_queue_agents);
             for (session_id, agent_id, prompt_id) in uncertain_steer_targets {
                 state.spawn_remote_queued_steer_receipt_reconciliation(

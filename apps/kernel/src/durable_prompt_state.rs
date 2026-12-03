@@ -20,6 +20,21 @@ pub(crate) struct DurablePromptStateEventPayload {
     pub(crate) last_prompt_sent_at_ms: Option<u64>,
     #[serde(default)]
     pub(crate) last_activity_at_ms: u64,
+    /// The turn this state took off the Room whose settlement is not published yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ended_turn: Option<EndedTurnSettlement>,
+}
+
+/// A turn taken off the Room and what its settlement publishes: its outcome (failed with
+/// `failure`, else cancelled) and its completion. The append that removes the turn carries it, so
+/// a failure or a restart after that commit settles the turn from here instead of losing it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EndedTurnSettlement {
+    pub(crate) prompt: PromptQueueItem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failure: Option<crate::provider::TurnOutcome>,
 }
 
 impl DurablePromptStateEventPayload {
@@ -52,6 +67,7 @@ impl DurablePromptStateEventPayload {
                 .iter()
                 .find(|agent| agent.id() == agent_id)
                 .and_then(|agent| agent.last_prompt_sent_at_ms()),
+            ended_turn: None,
         }
     }
 
@@ -78,11 +94,22 @@ pub(crate) fn append_durable_prompt_state_event(
     session: &RuntimeSession,
     agent_id: &str,
 ) -> Result<(), DaemonError> {
-    let payload = serde_json::to_value(DurablePromptStateEventPayload::capture(session, agent_id))
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "durable_state.encode_prompt_state_event",
-            message: error.to_string(),
-        })?;
+    append_durable_prompt_state_event_ending(store, session, agent_id, None)
+}
+
+/// The agent's prompt state, with the turn it ended whose settlement is not published yet.
+pub(crate) fn append_durable_prompt_state_event_ending(
+    store: &DurableKernelStateStore,
+    session: &RuntimeSession,
+    agent_id: &str,
+    ended_turn: Option<&EndedTurnSettlement>,
+) -> Result<(), DaemonError> {
+    let mut payload = DurablePromptStateEventPayload::capture(session, agent_id);
+    payload.ended_turn = ended_turn.cloned();
+    let payload = serde_json::to_value(payload).map_err(|error| DaemonError::LocalTransport {
+        operation: "durable_state.encode_prompt_state_event",
+        message: error.to_string(),
+    })?;
     store.append_event(
         DURABLE_PROMPT_STATE_EVENT_KIND,
         Some(session.id().to_string()),

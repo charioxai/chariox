@@ -330,6 +330,33 @@ impl KernelRuntimeOwnedState {
         activity_mutation: super::managed_activity_runtime_state::ManagedActivityMutation<'_>,
         sweep_stale_interactions: bool,
     ) -> Result<(), DaemonError> {
+        let (session, finished) = self.commit_prompt_owner_agent_state(
+            session_id,
+            agent_id,
+            active_prompt,
+            queued_prompts,
+            None,
+        )?;
+        self.finish_prompt_owner_agent_state_commit(
+            &session,
+            agent_id,
+            finished,
+            activity_mutation,
+            sweep_stale_interactions,
+        )
+    }
+
+    /// The durable commit of a mirror: the Room takes the owner's state and one append stores
+    /// it, with `ended_turn` when it takes that turn off the Room. Returns the mirrored Room and
+    /// whether the agent's prompt work finished.
+    pub(super) fn commit_prompt_owner_agent_state(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        active_prompt: Option<crate::session::PromptQueueItem>,
+        queued_prompts: std::collections::VecDeque<crate::session::PromptQueueItem>,
+        ended_turn: Option<&crate::durable_prompt_state::EndedTurnSettlement>,
+    ) -> Result<(crate::session::RuntimeSession, bool), DaemonError> {
         let before = self.session_store.get_session(session_id)?;
         let had_prompt_work = before.active_prompt_for_agent(agent_id).is_some()
             || before
@@ -355,7 +382,30 @@ impl KernelRuntimeOwnedState {
             active_prompt,
             queued_prompts,
         )?;
-        self.persist_prompt_session_state(&session, agent_id)?;
+        match ended_turn {
+            Some(ended_turn) => {
+                crate::durable_prompt_state::append_durable_prompt_state_event_ending(
+                    &self.durable_state_store,
+                    &session,
+                    agent_id,
+                    Some(ended_turn),
+                )?
+            }
+            None => self.persist_prompt_session_state(&session, agent_id)?,
+        }
+        Ok((session, finished))
+    }
+
+    /// What a mirror does once its prompt state is durable.
+    pub(super) fn finish_prompt_owner_agent_state_commit(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        finished: bool,
+        activity_mutation: super::managed_activity_runtime_state::ManagedActivityMutation<'_>,
+        sweep_stale_interactions: bool,
+    ) -> Result<(), DaemonError> {
+        let session_id = session.id();
         for prompt in session.active_prompt_for_agent(agent_id).into_iter().chain(
             session
                 .queued_prompts_for_agent(agent_id)
@@ -375,7 +425,7 @@ impl KernelRuntimeOwnedState {
             self.unhide_agent(agent_id)?;
         }
         activity_mutation.record();
-        self.apply_agent_profile_after_turn(&session, agent_id)?;
+        self.apply_agent_profile_after_turn(session, agent_id)?;
         if sweep_stale_interactions {
             self.withdraw_stale_agent_interactions();
         }
@@ -384,15 +434,20 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// Every later append of the agent's state keeps carrying a held ended turn, so its
+    /// settlement survives a restart until it is published.
     pub(super) fn persist_prompt_session_state(
         &self,
         session: &crate::session::RuntimeSession,
         agent_id: &str,
     ) -> Result<(), DaemonError> {
-        crate::durable_prompt_state::append_durable_prompt_state_event(
+        crate::durable_prompt_state::append_durable_prompt_state_event_ending(
             &self.durable_state_store,
             session,
             agent_id,
+            self.prompt_state_owner
+                .held_ended_turn(session.id(), agent_id)
+                .as_ref(),
         )
     }
 

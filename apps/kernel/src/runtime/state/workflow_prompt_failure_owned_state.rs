@@ -352,6 +352,7 @@ mod tests {
         workflow_node_run_id: String,
         prompt: PromptQueueItem,
         claim_id: String,
+        config: DaemonConfig,
         _worktree: TestWorktree,
     }
 
@@ -502,6 +503,7 @@ mod tests {
         let agent_id = agent.id().to_string();
         let attachment_id = attachment.id().to_string();
         let workflow_run_id = workflow_run.id().to_string();
+        let config = app.config().clone();
         let app = Arc::new(Mutex::new(app));
         let runtime = owned_runtime_state(&app).await;
         let claim_id = runtime.owned.workflow_dispatch_claim_id(
@@ -535,7 +537,39 @@ mod tests {
             workflow_node_run_id,
             prompt,
             claim_id,
+            config,
             _worktree: worktree,
+        }
+    }
+
+    /// The kernel exits and starts again over the same durable state.
+    async fn restarted(fixture: WorkflowFailureFixture) -> WorkflowFailureFixture {
+        let WorkflowFailureFixture {
+            runtime,
+            session_id,
+            host_daemon_id,
+            attachment_id,
+            workflow_run_id,
+            workflow_node_run_id,
+            prompt,
+            claim_id,
+            config,
+            _worktree,
+        } = fixture;
+        drop(runtime);
+        let app = crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await;
+        let runtime = owned_runtime_state(&Arc::new(Mutex::new(app))).await;
+        WorkflowFailureFixture {
+            runtime,
+            session_id,
+            host_daemon_id,
+            attachment_id,
+            workflow_run_id,
+            workflow_node_run_id,
+            prompt,
+            claim_id,
+            config,
+            _worktree,
         }
     }
 
@@ -1867,6 +1901,285 @@ mod tests {
             ))
             .expect("turn removal failure trigger should install");
         connection
+    }
+
+    /// Stages a model change for the agent's next turn, which ending its turn writes after the
+    /// turn's removal, and fails every write of that change until the returned connection drops
+    /// the trigger.
+    fn install_staged_profile_failure(
+        fixture: &WorkflowFailureFixture,
+        agent_id: &str,
+    ) -> rusqlite::Connection {
+        {
+            let mut agents = fixture.runtime.owned.agent_store.write();
+            let mut agent = agents.get_agent(agent_id).unwrap();
+            let account_profile = agent.provider_account_profile().to_string();
+            agent.set_pending_profile(Some(crate::agent::PendingAgentProfile {
+                provider: agent.provider().to_string(),
+                model: Some("staged-model".to_string()),
+                effort: None,
+                account_profile,
+            }));
+            agents.restore_agent(agent);
+        }
+        let connection =
+            rusqlite::Connection::open(fixture.runtime.owned.durable_state_store.path())
+                .expect("durable database should open for failure injection");
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_staged_profile_append
+                 BEFORE INSERT ON durable_state_events
+                 WHEN NEW.kind = 'agent.updated' AND NEW.subject_id = '{agent_id}'
+                 BEGIN
+                   SELECT RAISE(FAIL, 'injected staged profile append');
+                 END;"
+            ))
+            .expect("staged profile failure trigger should install");
+        connection
+    }
+
+    /// The agent's last stored prompt state.
+    fn stored_prompt_state(fixture: &WorkflowFailureFixture, agent_id: &str) -> serde_json::Value {
+        fixture
+            .runtime
+            .owned
+            .durable_state_store
+            .load_events_by_kind(crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|event| event.payload["agent_id"] == agent_id)
+            .expect("the agent's prompt state is stored")
+            .payload
+    }
+
+    /// The settlement events the history holds for `prompt_id`.
+    fn settlement_event_count(
+        fixture: &WorkflowFailureFixture,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> usize {
+        let (events, _) = fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .load_newest_agent_events(&fixture.session_id, agent_id, 16 * 1024 * 1024)
+            .unwrap();
+        events
+            .iter()
+            .filter(|event| {
+                event.prompt_id.as_deref() == Some(prompt_id)
+                    && event
+                        .metadata
+                        .contains_key(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            })
+            .count()
+    }
+
+    /// A step dispatched onto Codex's gone thread with a prompt accepted behind it, whose refusal
+    /// fails the step and writes the turn's removal, while the staged model change written after
+    /// that removal fails. Returns the step's prompt id, the queued prompt's id and the trigger's
+    /// connection.
+    async fn refused_turn_whose_settlement_fails_after_its_removal(
+        fixture: &WorkflowFailureFixture,
+    ) -> (String, Option<String>, rusqlite::Connection) {
+        let owned = &fixture.runtime.owned;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, next_id, run_id) =
+            step_dispatched_onto_gone_codex_thread(fixture, true).await;
+        let connection = install_staged_profile_failure(fixture, &agent_id);
+        push_resume_refusal(fixture, &run_id, &prompt_id);
+        let first = owned.reap_structured_prompt_jobs();
+        assert_eq!(
+            workflow_step_status(fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Failed),
+            "the step's failure commits"
+        );
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert!(
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+                .is_none()
+                && session.active_prompt_for_agent(&agent_id).is_none(),
+            "the kernel does not hold a turn its stored state removed"
+        );
+        let stored = stored_prompt_state(fixture, &agent_id);
+        assert!(
+            stored["active_prompt"].is_null(),
+            "the turn's removal is durable"
+        );
+        assert_eq!(
+            stored["ended_turn"]["prompt"]["id"].as_str(),
+            Some(prompt_id.as_str()),
+            "the removal carries the turn's settlement"
+        );
+        assert!(
+            owned
+                .operational_history_store
+                .load_prompt_settlement_event(&fixture.session_id, &agent_id, &prompt_id)
+                .unwrap()
+                .is_none(),
+            "the turn's outcome waits for the rest of its settlement"
+        );
+        assert!(
+            first.project_queue_promotions.is_empty(),
+            "nothing is promoted before the turn is settled"
+        );
+        (prompt_id, next_id, connection)
+    }
+
+    // Review P1 on #1849 (r9x): the refused turn's removal commits, then the staged model change
+    // its end writes fails. The settlement's retry finishes from the removal's record: the turn
+    // ends failed with its completion, the change applies and the accepted prompt is promoted,
+    // once.
+    #[tokio::test]
+    async fn a_refused_turn_whose_settlement_fails_after_its_removal_is_settled_by_its_retry() {
+        let fixture = running_workflow_fixture("refusal-after-removal-retry").await;
+        let owned = &fixture.runtime.owned;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, next_id, connection) =
+            refused_turn_whose_settlement_fails_after_its_removal(&fixture).await;
+
+        connection
+            .execute_batch("DROP TRIGGER fail_staged_profile_append;")
+            .expect("staged profile failure trigger should clear");
+        let follow_ups = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut follow_ups = WorkflowPromptDispatches::default();
+            loop {
+                follow_ups.extend(owned.reap_structured_prompt_jobs());
+                if owned
+                    .operational_history_store
+                    .load_prompt_settlement_event(&fixture.session_id, &agent_id, &prompt_id)
+                    .unwrap()
+                    .is_some()
+                {
+                    follow_ups.extend(owned.reap_structured_prompt_jobs());
+                    break follow_ups;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the settlement's retry ends the turn");
+        assert_eq!(
+            recorded_settlement_status(&fixture, &agent_id, &prompt_id)
+                .await
+                .as_deref(),
+            Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str()),
+            "the turn ends with the refusal"
+        );
+        assert_eq!(settlement_event_count(&fixture, &agent_id, &prompt_id), 1);
+        let completion = format!("prompt-complete:{prompt_id}");
+        assert!(
+            owned
+                .terminal_stream
+                .drain_completion_records(&fixture.session_id, &fixture.attachment_id)
+                .iter()
+                .any(|record| record.message_id == completion),
+            "the turn's completion reaches the Room"
+        );
+        assert_eq!(
+            follow_ups.project_queue_promotions,
+            vec![(fixture.session_id.clone(), agent_id.clone())],
+            "the ended turn's queue is promoted once"
+        );
+        let agent = owned.agent_store.get_agent(&agent_id).unwrap();
+        assert!(agent.pending_profile().is_none());
+        assert_eq!(
+            agent.model(),
+            Some("staged-model"),
+            "the staged change applies once the turn ended"
+        );
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert_eq!(
+            owned
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, &agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            next_id,
+            "the accepted prompt waits for that promotion"
+        );
+    }
+
+    // Review P1 on #1849 (r9x): the kernel exits after the refused turn's removal commits and
+    // before its outcome is published. Startup settles the turn from the removal's record: it
+    // ends failed with its completion, once, before startup promotes the idle queue.
+    #[tokio::test]
+    async fn a_refused_turn_removed_before_a_restart_is_settled_once_by_startup() {
+        let fixture = running_workflow_fixture("refusal-removal-restart").await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, next_id, connection) =
+            refused_turn_whose_settlement_fails_after_its_removal(&fixture).await;
+        connection
+            .execute_batch("DROP TRIGGER fail_staged_profile_append;")
+            .expect("staged profile failure trigger should clear");
+        drop(connection);
+
+        let fixture = restarted(fixture).await;
+        let owned = &fixture.runtime.owned;
+        let attachment_id = {
+            let mut app = fixture.runtime.app.lock().await;
+            KernelSessionService::new(&mut app)
+                .attach(crate::attachment::AttachRequest::new(
+                    &fixture.session_id,
+                    "client-after-restart",
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ))
+                .expect("a client attaches again after the restart")
+                .id()
+                .to_string()
+        };
+        let _recovery = fixture.runtime.spawn_durable_restart_recovery();
+        assert_eq!(
+            recorded_settlement_status(&fixture, &agent_id, &prompt_id)
+                .await
+                .as_deref(),
+            Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str()),
+            "startup ends the turn with the refusal"
+        );
+        let completion = format!("prompt-complete:{prompt_id}");
+        assert!(
+            owned
+                .terminal_stream
+                .drain_completion_records(&fixture.session_id, &attachment_id)
+                .iter()
+                .any(|record| record.message_id == completion),
+            "the turn's completion reaches the Room"
+        );
+        // Startup's idle-queue promotion, which runs after this settlement, starts the head.
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert!(
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+                .is_none(),
+            "the settled turn leaves the agent idle"
+        );
+        assert_eq!(
+            owned
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, &agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            next_id,
+            "the accepted prompt heads the queue startup promotes"
+        );
+        assert_eq!(settlement_event_count(&fixture, &agent_id, &prompt_id), 1);
+        assert!(
+            stored_prompt_state(&fixture, &agent_id)
+                .get("ended_turn")
+                .is_none(),
+            "a later start does not settle the turn again"
+        );
     }
 
     // #1849 (lead, after r8x): the refused step's failure commits and releases its workspace

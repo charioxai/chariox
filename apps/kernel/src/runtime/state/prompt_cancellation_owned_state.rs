@@ -113,7 +113,9 @@ impl KernelRuntimeOwnedState {
     /// Takes the active prompt whatever its status, once a Cancelling workflow turn's step
     /// outcome is durable. With a `failure` the turn settles as failed and keeps that reason;
     /// without one it settles as cancelled. A removal that cannot be written leaves the turn
-    /// with its owner, so the caller's retry ends it.
+    /// with its owner, so the caller's retry ends it. Once the removal is written it carries the
+    /// turn's settlement: a later failure leaves that to `settle_ended_turn`, and a restart
+    /// replays it.
     pub(super) fn end_active_prompt_only_for_provider_run(
         &self,
         session_id: &str,
@@ -139,59 +141,168 @@ impl KernelRuntimeOwnedState {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
+        let ended_turn = crate::durable_prompt_state::EndedTurnSettlement {
+            prompt: cancelled.clone(),
+            provider_run_id: provider_run_id.map(str::to_string).or_else(|| {
+                self.provider_store
+                    .get_run_for_agent(session_id, agent_id)
+                    .map(|run| run.id().to_string())
+            }),
+            failure,
+        };
         let (active_prompt, queued_prompts) =
             self.prompt_state_owner.state_parts(&session, agent_id);
-        if let Err(error) = self.mirror_prompt_owner_agent_state(
+        let activity_mutation = self.begin_managed_activity_mutation();
+        let (committed, finished) = match self.commit_prompt_owner_agent_state(
             session_id,
             agent_id,
             active_prompt,
             queued_prompts.clone(),
+            Some(&ended_turn),
         ) {
-            // The removal is not durable: the turn goes back to its owner, so the caller's retry
-            // still finds it and settles it, and nothing has announced its end yet.
-            if let Some(held) = held.filter(|held| held.id() == cancelled.id()) {
-                self.prompt_state_owner
-                    .restore_reserved_prompt_if_unclaimed(
-                        &session,
-                        agent_id,
-                        held,
-                        &queued_prompts,
-                    );
+            Ok(committed) => committed,
+            Err(error) => {
+                drop(activity_mutation);
+                // The removal is not durable: the turn goes back to its owner, so the caller's
+                // retry still finds it and settles it, and nothing has announced its end yet.
+                if let Some(held) = held.filter(|held| held.id() == cancelled.id()) {
+                    self.prompt_state_owner
+                        .restore_reserved_prompt_if_unclaimed(
+                            &session,
+                            agent_id,
+                            held,
+                            &queued_prompts,
+                        );
+                }
+                let (active_prompt, queued_prompts) =
+                    self.prompt_state_owner.state_parts(&session, agent_id);
+                self.session_store.mirror_agent_prompt_state(
+                    session_id,
+                    agent_id,
+                    active_prompt,
+                    queued_prompts,
+                )?;
+                return Err(error);
             }
-            let (active_prompt, queued_prompts) =
-                self.prompt_state_owner.state_parts(&session, agent_id);
-            self.session_store.mirror_agent_prompt_state(
-                session_id,
-                agent_id,
-                active_prompt,
-                queued_prompts,
-            )?;
-            return Err(error);
+        };
+        self.prompt_state_owner
+            .hold_ended_turn(session_id, agent_id, Some(ended_turn));
+        self.finish_prompt_owner_agent_state_commit(
+            &committed,
+            agent_id,
+            finished,
+            activity_mutation,
+            true,
+        )?;
+        Ok(self
+            .publish_ended_turn(session_id, agent_id, cancelled.id())
+            .map_or(cancelled, |ended_turn| ended_turn.prompt))
+    }
+
+    /// Finishes a turn whose removal is durable and whose settlement is not published yet (a
+    /// failure after the removal's commit, or a restart): what that removal still had to do,
+    /// then its outcome and completion, once. `None` when no such turn of `prompt_id` is held.
+    pub(super) fn settle_ended_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<crate::durable_prompt_state::EndedTurnSettlement>, DaemonError> {
+        if self
+            .prompt_state_owner
+            .held_ended_turn(session_id, agent_id)
+            .is_none_or(|ended_turn| ended_turn.prompt.id() != prompt_id)
+        {
+            return Ok(None);
         }
-        let provider_run_id = provider_run_id.map(str::to_string).or_else(|| {
-            self.provider_store
-                .get_run_for_agent(session_id, agent_id)
-                .map(|run| run.id().to_string())
-        });
-        match failure {
+        let activity_mutation = self.begin_managed_activity_mutation();
+        let session = self.session_store.get_session(session_id)?;
+        let finished = session.active_prompt_for_agent(agent_id).is_none()
+            && session
+                .queued_prompts_for_agent(agent_id)
+                .is_none_or(|queued| queued.is_empty());
+        self.finish_prompt_owner_agent_state_commit(
+            &session,
+            agent_id,
+            finished,
+            activity_mutation,
+            true,
+        )?;
+        Ok(self.publish_ended_turn(session_id, agent_id, prompt_id))
+    }
+
+    /// A removal written before the last exit carries the settlement of the turn it ended: the
+    /// turn ends here as it would have, unless its outcome was published before the exit. Runs
+    /// before startup promotes idle queues, so the next turn starts after it.
+    pub(super) fn settle_ended_turns_after_restart(&self) {
+        for (session_id, agent_id, ended_turn) in self.prompt_state_owner.held_ended_turns() {
+            let prompt_id = ended_turn.prompt.id();
+            let settled = match self.operational_history_store.load_prompt_settlement_event(
+                &session_id,
+                &agent_id,
+                prompt_id,
+            ) {
+                // Published before the exit.
+                Ok(Some(_)) => {
+                    self.prompt_state_owner
+                        .release_ended_turn(&session_id, &agent_id, prompt_id);
+                    Ok(())
+                }
+                Ok(None) => self
+                    .settle_ended_turn(&session_id, &agent_id, prompt_id)
+                    .map(|_| ()),
+                Err(error) => Err(error),
+            }
+            // Stored without it, a later start does not see the turn again.
+            .and_then(|()| {
+                self.session_store
+                    .get_session(&session_id)
+                    .and_then(|session| self.persist_prompt_session_state(&session, &agent_id))
+            });
+            if let Err(error) = settled {
+                crate::logging::warn_with_fields(
+                    "durable_state.recovery",
+                    "could not settle a turn ended before the restart",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "prompt_id": prompt_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Records the held ended turn's outcome and completion, then lets it go. The outcome is
+    /// recorded only once the removal is durable; publish again so the idle state names the turn
+    /// it ended.
+    fn publish_ended_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Option<crate::durable_prompt_state::EndedTurnSettlement> {
+        let ended_turn = self
+            .prompt_state_owner
+            .release_ended_turn(session_id, agent_id, prompt_id)?;
+        match ended_turn.failure.clone() {
             Some(failure) => self.record_failed_prompt_settlement(
                 session_id,
                 agent_id,
-                &cancelled,
-                provider_run_id.as_deref(),
+                &ended_turn.prompt,
+                ended_turn.provider_run_id.as_deref(),
                 failure,
             ),
             None => self.record_cancelled_prompt_settlement(
                 session_id,
                 agent_id,
-                &cancelled,
-                provider_run_id.as_deref(),
+                &ended_turn.prompt,
+                ended_turn.provider_run_id.as_deref(),
             ),
         }
-        // The outcome is recorded only once the removal is durable; publish again so the idle
-        // state names the turn it ended.
         let _ = self.session_snapshot(session_id);
-        Ok(cancelled)
+        Some(ended_turn)
     }
 
     pub(super) fn finalize_local_prompt_cancellation_with_queued_advance(

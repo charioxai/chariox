@@ -233,6 +233,10 @@ pub(crate) const TARGET_BUSY_MESSAGE: &str =
 pub(crate) struct PromptStateOwner {
     state: Arc<StdMutex<PromptStateOwnerState>>,
     delivery_settlement_claims: Arc<StdMutex<BTreeSet<PromptStateKey>>>,
+    /// Turns whose removal is durable and whose settlement is not published yet. Its own lock:
+    /// every prompt-state append reads it, including appends made under the state lock.
+    ended_turns:
+        Arc<StdMutex<BTreeMap<PromptStateKey, crate::durable_prompt_state::EndedTurnSettlement>>>,
     provider_launch_admission: Arc<std::sync::RwLock<ProviderLaunchAdmission>>,
     has_provider_launch_waiters: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -3877,6 +3881,82 @@ mod tests {
 mod dispatch_intent_tests;
 
 impl PromptStateOwner {
+    /// Holds (or, with `None`, forgets) the agent's turn whose removal is durable and whose
+    /// settlement is not published yet; it stays held until `release_ended_turn`.
+    pub(crate) fn hold_ended_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        ended_turn: Option<crate::durable_prompt_state::EndedTurnSettlement>,
+    ) {
+        let key = PromptStateKey::new(session_id, agent_id);
+        let mut ended_turns = self
+            .ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match ended_turn {
+            Some(ended_turn) => {
+                ended_turns.insert(key, ended_turn);
+            }
+            None => {
+                ended_turns.remove(&key);
+            }
+        }
+    }
+
+    pub(crate) fn held_ended_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<crate::durable_prompt_state::EndedTurnSettlement> {
+        self.ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&PromptStateKey::new(session_id, agent_id))
+            .cloned()
+    }
+
+    /// Every held ended turn, as (session, agent, turn).
+    pub(crate) fn held_ended_turns(
+        &self,
+    ) -> Vec<(
+        String,
+        String,
+        crate::durable_prompt_state::EndedTurnSettlement,
+    )> {
+        self.ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(key, ended_turn)| {
+                (
+                    key.session_id.clone(),
+                    key.agent_id.clone(),
+                    ended_turn.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Takes the held ended turn of `prompt_id`; only one caller gets it, so its settlement is
+    /// published once.
+    pub(crate) fn release_ended_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Option<crate::durable_prompt_state::EndedTurnSettlement> {
+        let key = PromptStateKey::new(session_id, agent_id);
+        let mut ended_turns = self
+            .ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ended_turns.get(&key)?.prompt.id() != prompt_id {
+            return None;
+        }
+        ended_turns.remove(&key)
+    }
+
     pub(crate) fn set_room_setup(&self, store: crate::session::RoomSetupStore) {
         crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
             .unwrap_or_else(std::sync::PoisonError::into_inner)

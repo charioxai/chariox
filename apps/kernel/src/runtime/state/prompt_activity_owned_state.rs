@@ -289,7 +289,12 @@ impl KernelRuntimeOwnedState {
             .active_prompt_for_agent(&session, &finished.agent_id)
             .filter(|prompt| prompt.id() == finished.prompt_id)
         else {
-            return follow_ups;
+            return self.settle_ended_structured_prompt_submit(
+                crate::provider::FinishedProviderPromptSubmitJob {
+                    result: Err(error),
+                    ..finished
+                },
+            );
         };
         let provider_run = self.provider_store.get_run(&finished.provider_run_id).ok();
         let mut _settlement_claim = None;
@@ -460,6 +465,72 @@ impl KernelRuntimeOwnedState {
                 }
                 let _ = self.session_snapshot(&finished.session_id);
             }
+        }
+        let recipients = self
+            .attachment_store
+            .list_session_attachment_ids(&finished.session_id);
+        self.record_notice(
+            &finished.session_id,
+            Some(&finished.provider_run_id),
+            recipients,
+            format!("Prompt dispatch failed after acknowledgement: {error}"),
+        );
+        follow_ups
+    }
+
+    /// The retry of a refused delivery whose turn removal was written before its settlement
+    /// failed: the settlement finishes from the removal's record, and the queue is promoted as
+    /// the first pass would have.
+    fn settle_ended_structured_prompt_submit(
+        &self,
+        finished: crate::provider::FinishedProviderPromptSubmitJob,
+    ) -> WorkflowPromptDispatches {
+        let mut follow_ups = WorkflowPromptDispatches::default();
+        let Err(error) = &finished.result else {
+            return follow_ups;
+        };
+        let ended_turn = match self.settle_ended_turn(
+            &finished.session_id,
+            &finished.agent_id,
+            &finished.prompt_id,
+        ) {
+            Ok(Some(ended_turn)) => ended_turn,
+            Ok(None) => return follow_ups,
+            Err(settlement_error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.prompt_delivery",
+                    "failed to finish the settlement of an ended prompt",
+                    serde_json::json!({
+                        "session_id": &finished.session_id,
+                        "agent_id": &finished.agent_id,
+                        "prompt_id": &finished.prompt_id,
+                        "provider_run_id": &finished.provider_run_id,
+                        "error": settlement_error.to_string(),
+                    }),
+                );
+                if crate::durable_state::is_retryable_durable_write_error(&settlement_error) {
+                    self.provider_store
+                        .schedule_finished_structured_prompt_submit_retry(finished);
+                }
+                return follow_ups;
+            }
+        };
+        let _ = self
+            .agent_store
+            .set_agent_state(&finished.agent_id, crate::agent::AgentState::Error);
+        let released_claim = self.clear_prompt_activity(&finished.provider_run_id);
+        self.record_failed_request(
+            &finished.session_id,
+            &finished.provider_run_id,
+            &finished.agent_id,
+            &ended_turn.prompt,
+            ended_turn.failure.as_ref(),
+        );
+        follow_ups
+            .project_queue_promotions
+            .push((finished.session_id.clone(), finished.agent_id.clone()));
+        if released_claim {
+            follow_ups.extend(self.workflow_retry_blocked_claims());
         }
         let recipients = self
             .attachment_store
