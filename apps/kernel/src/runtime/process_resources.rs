@@ -1867,8 +1867,10 @@ pub(crate) fn adopt_pending(handed_over: Vec<PendingHandover>) {
     }
 }
 
-/// The exec of a hot reload, as a test makes it: this program's pending
-/// runs are gone with its memory, and none of their drops runs.
+/// The exec of a hot reload, as a test makes it in a test process of its own
+/// (`hot_reload::replace_program_for_test`): this program's pending runs are
+/// gone with its memory, and none of their drops runs; their descriptors
+/// close with that process.
 #[cfg(test)]
 pub(crate) fn exec_for_test() {
     for pending in std::mem::take(&mut *pending_ends()) {

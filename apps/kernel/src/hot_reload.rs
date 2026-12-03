@@ -902,13 +902,23 @@ fn end_child(pid: u32) {
     }
 }
 
+/// Set, with the test's name, in the test process of its own a reload case
+/// runs in (`replace_program_for_test`).
+#[cfg(test)]
+pub(crate) const OWN_PROCESS_FOR_TEST: &str = "CHARIOX_RELOAD_CASE_PROCESS";
+
 /// A replacement of the program as `replace_program` makes it, for
 /// `children` a test knows to be its own and unreaped: the pending ends go
 /// into the handover document, the children not kept end, the exec drops
 /// this program's memory, and the next program reads the document and
-/// adopts what it names.
+/// adopts what it names. Only in a test process of its own: the exec takes
+/// every pending run of the process, as a real one does.
 #[cfg(test)]
 pub(crate) fn replace_program_for_test(children: &[u32]) {
+    assert!(
+        std::env::var_os(OWN_PROCESS_FOR_TEST).is_some(),
+        "a simulated exec takes every pending run of its test process: run the case in a process of its own"
+    );
     let handover = Handover {
         format: HANDOVER_FORMAT,
         pending_ends: crate::runtime::process_resources::hand_over_pending(),

@@ -1054,6 +1054,40 @@ async fn maintenance_reaps(leader: u32) -> bool {
     unreaped_and_reaped(leader).1
 }
 
+/// Whether this is the test process of its own that the reload case `case`
+/// runs in: a hot reload's simulated exec (`replace_program_for_test`) takes
+/// every pending run of its process and forgets it, as the exec does, which
+/// no other test may share. In the calling process the case runs there,
+/// bounded, and has passed once this returns false.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn in_a_process_of_its_own(case: &str) -> bool {
+    use wait_timeout::ChildExt;
+    let env = crate::hot_reload::OWN_PROCESS_FOR_TEST;
+    if std::env::var_os(env).is_some_and(|running| running == case) {
+        return true;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            &format!("room_exec::tests::{case}"),
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(env, case)
+        .spawn()
+        .unwrap();
+    let status = child.wait_timeout(Duration::from_secs(180)).unwrap();
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "the reload case failed in its own test process (its output is above): {status:?}"
+    );
+    false
+}
+
 /// A hot reload after the command's result, while its run still cannot be
 /// read and no end gets past its job (on macOS the job leads a group of its
 /// own): the replacement keeps the leader unreaped and hands the run over.
@@ -1063,6 +1097,11 @@ async fn maintenance_reaps(leader: u32) -> bool {
 #[tokio::test]
 async fn a_reload_hands_a_pending_end_to_the_next_program_which_finishes_it_once_its_run_can_be_read(
 ) {
+    if !in_a_process_of_its_own(
+        "a_reload_hands_a_pending_end_to_the_next_program_which_finishes_it_once_its_run_can_be_read",
+    ) {
+        return;
+    }
     let directory = crate::test_support::TestWorktree::new("exec-end-pending-reload");
     let (go, go2) = (directory.path().join("go"), directory.path().join("go2"));
     let service = RoomExecService::default();
