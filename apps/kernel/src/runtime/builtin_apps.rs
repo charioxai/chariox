@@ -133,22 +133,32 @@ async fn install_one_builtin_app(
     let archive_sha256 = format!("sha256:{:x}", Sha256::digest(&bytes));
 
     // Skip if already installed and active for this owner (never duplicate a
-    // preinstalled built-in installation across kernel restarts).
+    // preinstalled built-in installation across kernel restarts). Paginate with
+    // `limit = 100` (the registry max page size) instead of passing >100.
     let check_store = store.clone();
     let check_owner = owner.to_owned();
     let check_app_id = app_id.clone();
-    let already_active = tokio::task::spawn_blocking(move || {
-        check_store
-            .list_app_installations(&check_owner, None, 200)
-            .ok()
-            .is_some_and(|list| {
-                list.installations
-                    .iter()
-                    .any(|inst| inst.app_id == check_app_id && inst.active.is_some())
-            })
+    let already_active = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = check_store
+                .list_app_installations(&check_owner, cursor.as_deref(), 100)
+                .map_err(|error| format!("list_app_installations failed: {error:?}"))?;
+            if page
+                .installations
+                .iter()
+                .any(|inst| inst.app_id == check_app_id && inst.active.is_some())
+            {
+                return Ok(true);
+            }
+            match page.next_cursor {
+                Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+                _ => return Ok(false),
+            }
+        }
     })
     .await
-    .unwrap_or(false);
+    .map_err(|_| "builtin check task panicked".to_owned())??;
     let _ = package_digest;
     if already_active {
         return Ok(());

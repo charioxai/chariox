@@ -1427,6 +1427,40 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     assert.equal(r2.skipped, undefined);
     assert.equal(syncConnects, 2);
 
+    // Regression: mailparser attachments without an explicit `id` bind cleanly into SQLite.
+    const attFolder = db.upsertFolder({ accountId: 'sync-race', path: 'INBOX', specialUse: 'inbox', uidValidity: 1 });
+    const rawWithAtt = await compileRawMime({
+      from: 'sender@example.test',
+      to: 'race@example.test',
+      subject: 'Parsed attachment persistence',
+      text: 'See attached',
+      attachments: [{ filename: 'note.txt', content: Buffer.from('hello world'), contentType: 'text/plain' }],
+    });
+    const parsedWithAtt = await parseMimeWithMailparser(rawWithAtt);
+    assert.equal(parsedWithAtt.attachments.length, 1);
+    db.upsertMessage(
+      {
+        id: 'msg-att-bind',
+        occurrenceId: 'evt1.1.attbind',
+        accountId: 'sync-race',
+        folderId: attFolder.id,
+        uid: 7,
+        threadId: 'thr-att-bind',
+        subject: parsedWithAtt.subject,
+        from: parsedWithAtt.from,
+        to: parsedWithAtt.to,
+        dateMs: parsedWithAtt.dateMs,
+        snippet: parsedWithAtt.snippet,
+        flags: [],
+        hasAttachments: true,
+      },
+      { textBody: parsedWithAtt.textBody, htmlBody: parsedWithAtt.htmlBody, rawHeaders: parsedWithAtt.rawHeaders },
+      parsedWithAtt.attachments,
+    );
+    const loadedAtt = db.getMessageAttachments('msg-att-bind');
+    assert.equal(loadedAtt.length, 1);
+    assert.equal(loadedAtt[0].filename, 'note.txt');
+
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });

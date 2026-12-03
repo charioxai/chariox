@@ -597,13 +597,14 @@ export class MailDatabase {
           `INSERT INTO attachments (id, message_id, part_id, filename, content_type, size_bytes, sha256, content_id, is_inline, local_blob_path)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
-        for (const att of attachments) {
+        for (let idx = 0; idx < attachments.length; idx += 1) {
+          const att = attachments[idx];
           insAtt.run(
-            att.id,
+            att.id ?? `${pk}-att-${idx + 1}`,
             pk,
-            att.partId ?? '1',
-            att.filename,
-            att.contentType,
+            att.partId ?? String(idx + 1),
+            att.filename ?? 'attachment',
+            att.contentType ?? 'application/octet-stream',
             att.sizeBytes ?? 0,
             att.sha256 ?? '',
             att.contentId ?? null,
