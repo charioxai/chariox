@@ -26,7 +26,7 @@ The scripts are a planning tool: they scan Rust text with regular expressions, n
 - paths that macros generate or hide (`include!`, `macro_rules!` bodies, derives);
 - every syntax shape. For example, a comparison inside a generic argument (`Holder<{ 2 > 1 }, T>`) can end a `#[cfg(test)]` field's scope early, so a test reference counts as production.
 
-Each counting fix in this PR moved the item counts by up to about 15% (bottom crate 168 → 144 → 151 production items, leaf services 82 → 64). The size of the large cycle moved by about 1.5% (1.34M → 1.32M lines). Read the item counts as ±15% and the cycle size as ±2%. The conclusions above hold within that margin. Exact counts would need a real Rust parser (`syn` or rust-analyzer); that is a dev follow-up.
+Each counting fix in this PR moved the item counts by up to about 15% (bottom crate 168 → 144 → 151 production items, leaf services 82 → 64) and the size of the large cycle by about 1.5% (1.34M → 1.32M lines). Those are differences between scanner versions, not a measured error bound: there is no exact count to compare against. The conclusions do not rest on the exact counts. Line counts come from the files themselves, not from references, so the 9% share that limits a bottom crate's gain is exact. The cycle holds 1117 of the 1320 modules and 90% of the lines, so it is not an artefact of a few misread references. Exact counts would need a real Rust parser (`syn` or rust-analyzer); that is a dev follow-up.
 
 ## Crates
 
