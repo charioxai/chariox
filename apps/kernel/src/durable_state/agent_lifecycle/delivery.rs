@@ -25,6 +25,21 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         } => (room.clone(), agent.clone(), *sequence),
         _ => return apply_row(tx, op),
     };
+    if let Operation::BindSubmission {
+        prompt,
+        before_send: true,
+        ..
+    } = &op
+    {
+        let lead = get_event(tx, &room, &agent, sequence)?;
+        match send_boundary(tx, &lead, prompt)? {
+            SendBoundary::Send => {}
+            SendBoundary::Withdrawn => {
+                return Ok(Outcome::Event(get_event(tx, &room, &agent, sequence)?));
+            }
+            SendBoundary::Cut => return Ok(Outcome::Cut),
+        }
+    }
     let members = siblings(tx, &room, &agent, sequence)?;
     let lead = apply_row(tx, op.clone())?;
     for member in members {
@@ -385,12 +400,9 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             run,
             submit_epoch,
             now,
-            before_send,
+            ..
         } => {
             let mut e = get_event(tx, &room, &agent, sequence)?;
-            if before_send && withdraw_retired_send(tx, &e, &prompt)? {
-                return Ok(Outcome::Event(get_event(tx, &room, &agent, sequence)?));
-            }
             if e.prompt_id.as_deref() != Some(&prompt)
                 || e.target_prompt_id != target
                 || !matches!(
@@ -437,8 +449,12 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             prompt,
         } => {
             let e = get_event(tx, &room, &agent, sequence)?;
-            withdraw_retired_send(tx, &e, &prompt)?;
-            Ok(Outcome::Event(get_event(tx, &room, &agent, sequence)?))
+            match send_boundary(tx, &e, &prompt)? {
+                SendBoundary::Cut => Ok(Outcome::Cut),
+                SendBoundary::Send | SendBoundary::Withdrawn => {
+                    Ok(Outcome::Event(get_event(tx, &room, &agent, sequence)?))
+                }
+            }
         }
         Operation::Receipt {
             room,
@@ -709,19 +725,36 @@ fn revert_refused_wake(
     Ok(())
 }
 
-/// The send boundary of a prompt that carries only fires their timers' cancels retired, none of
-/// them bound to a send yet: nothing reaches the provider. The fires expire in the transaction
-/// that would have bound the send, so no turn starts for them or reads them (row 619), also when
-/// the delivery sweep already counted the waiting prompt as taken. They keep the prompt, so the
-/// dispatch ends that prompt and a repeated dispatch finds it withdrawn again. A fire already
-/// sent is not touched: its receipt settles it.
-fn withdraw_retired_send(
+/// What the send boundary did with a prompt before any of it reached the provider (row 619).
+#[derive(Debug, PartialEq, Eq)]
+enum SendBoundary {
+    /// Nothing changed: the prompt is sent as rendered.
+    Send,
+    /// Every row was a fire its timer's cancel retired: nothing is sent.
+    Withdrawn,
+    /// Retired fires were cut out of a batch that also carries live rows: the prompt is sent
+    /// again, rendered from the rows it still carries.
+    Cut,
+}
+
+/// The send boundary of a prompt, the last point before provider I/O: fires their timers' cancels
+/// retired, none of them bound to a send yet, never reach the provider. They expire in the
+/// transaction that would have bound the send, so no turn starts for them or reads them, also
+/// when the delivery sweep already counted the waiting prompt as taken. A fire already sent is
+/// not touched: its receipt settles it.
+///
+/// A prompt that carries only such fires is withdrawn; the fires keep the prompt, so the dispatch
+/// ends that prompt and a repeated dispatch finds it withdrawn again. In a batch with live rows
+/// the fires leave the prompt and name it in `CUT_FROM_PROMPT`; the live rows keep their
+/// delivery and receipt, and every send of the prompt is rendered from them, after a restart too.
+/// A steer is not cut: its text is already in the running turn's history.
+fn send_boundary(
     tx: &Transaction<'_>,
     lead: &InboxEvent,
     prompt: &str,
-) -> Result<bool, DaemonError> {
+) -> Result<SendBoundary, DaemonError> {
     if lead.prompt_id.as_deref() != Some(prompt) {
-        return Ok(false);
+        return Ok(SendBoundary::Send);
     }
     let batch = prompt_events(tx, &lead.room_id, &lead.agent_id, prompt)?;
     let unsent_retired = |e: &InboxEvent| {
@@ -729,17 +762,30 @@ fn withdraw_retired_send(
             && e.submit_epoch.is_none()
             && !matches!(e.state.as_str(), "handled" | "failed")
     };
-    if !batch.iter().all(unsent_retired) {
-        return Ok(false);
+    if batch.iter().all(unsent_retired) {
+        for mut e in batch.into_iter().filter(|e| e.state != "expired") {
+            e.state = "expired".into();
+            save_event(tx, &e)?;
+            super::wakes::record_delivery(tx, &e)?;
+        }
+        revert_refused_wake(tx, lead, prompt)?;
+        return Ok(SendBoundary::Withdrawn);
     }
-    for mut e in batch.into_iter().filter(|e| e.state != "expired") {
+    if lead.target_prompt_id.is_some() || !batch.iter().any(unsent_retired) {
+        return Ok(SendBoundary::Send);
+    }
+    for mut e in batch.into_iter().filter(unsent_retired) {
         e.state = "expired".into();
+        e.prompt_id = None;
+        e.payload[CUT_FROM_PROMPT] = prompt.into();
         save_event(tx, &e)?;
         super::wakes::record_delivery(tx, &e)?;
     }
-    revert_refused_wake(tx, lead, prompt)?;
-    Ok(true)
+    Ok(SendBoundary::Cut)
 }
+
+/// Names the prompt a retired fire was cut out of at its send boundary.
+const CUT_FROM_PROMPT: &str = "cut_from_prompt";
 
 /// The rows a prompt carries, in order.
 fn prompt_events(

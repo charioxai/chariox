@@ -665,12 +665,14 @@ pub(crate) enum Operation {
         submit_epoch: u64,
         now: u64,
         /// The bind comes before any provider I/O (the local send boundary), so a prompt its
-        /// timers' cancels emptied is withdrawn here. A leased worker's receipt binds an attempt
+        /// timers' cancels emptied is withdrawn here, and their retired fires are cut out of a
+        /// batch that also carries live rows. A leased worker's receipt binds an attempt
         /// the worker already sent.
         before_send: bool,
     },
     /// The send boundary of a leased agent's prompt: the home is about to relay it to the
-    /// worker. A prompt its timers' cancels emptied is withdrawn, as at the local bind.
+    /// worker. A prompt its timers' cancels emptied is withdrawn, and retired fires are cut out of
+    /// a batch with live rows, as at the local bind.
     WithdrawRetiredSend {
         room: String,
         agent: String,
@@ -906,6 +908,9 @@ pub(crate) enum Outcome {
     LeasedProcess(Option<super::LeasedProcessReceipt>),
     Task(AgentTaskExecution),
     Event(InboxEvent),
+    /// The send boundary cut fires their timers' cancels retired out of a prompt's batch and
+    /// bound nothing: the prompt is sent again, rendered from the rows it still carries.
+    Cut,
     Settled {
         task: AgentTaskExecution,
         correction: bool,

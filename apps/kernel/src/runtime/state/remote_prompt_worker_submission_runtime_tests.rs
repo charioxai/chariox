@@ -1070,7 +1070,11 @@ fn classify_error(
     error: DaemonError,
     request_transport_started: bool,
 ) -> RemotePromptSubmissionOutcome {
-    classify_remote_prompt_submission_outcome(Err(error), request_transport_started)
+    classify_remote_prompt_submission_outcome(
+        Err(error),
+        super::super::agent_inbox_delivery::RelaySendBoundary::Send,
+        request_transport_started,
+    )
 }
 
 #[test]

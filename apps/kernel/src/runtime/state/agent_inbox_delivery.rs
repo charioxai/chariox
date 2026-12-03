@@ -395,17 +395,7 @@ impl KernelRuntimeState {
             .as_ref()
             .map(|(run, _)| crate::scheduler::runtime::workflow_prompt_source_attachment_id(run));
         let prompt_id = event.transport_prompt_id(leased);
-        let after = self
-            .owned
-            .durable_state_store
-            .agent_read_cursor(&event, work.as_deref())?;
-        let (text, shown) = match self.parent_brief(agent, &event, &batch) {
-            Some(brief) => (brief, vec![event.sequence]),
-            None => {
-                let wake = self.inline_wake(room, agent, &event, &batch, after)?;
-                (wake.text, wake.shown)
-            }
-        };
+        let (text, shown) = self.wake_prompt_text(room, agent, &event, &batch, work.as_deref())?;
         let attachments = std::iter::once(&event)
             .chain(&batch)
             .map(|row| {
@@ -1307,8 +1297,9 @@ impl KernelRuntimeOwnedState {
 
     /// Bind only after dispatch admission and immediately before provider I/O. Returns whether
     /// the dispatch may send: not when the bind withdrew a prompt that carries only fires their
-    /// timers' cancels retired (row 619); the caller then sends nothing and the dispatch ends the
-    /// prompt (`end_withdrawn_prompt`).
+    /// timers' cancels retired (row 619), then the dispatch ends the prompt
+    /// (`end_withdrawn_prompt`); nor when it cut such fires out of a batch with live rows, then
+    /// the dispatch sends the prompt again, rendered from those rows (`cut_wake_text`).
     pub(super) fn bind_agent_event_submission(
         &self,
         dispatch: &crate::app::KernelPromptDispatch,
@@ -1321,23 +1312,29 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(true);
         };
-        let Outcome::Event(bound) =
-            self.durable_state_store
-                .agent_lifecycle(Operation::BindSubmission {
-                    room: dispatch.session_id.clone(),
-                    agent: dispatch.agent_id.clone(),
-                    sequence: event.sequence,
-                    prompt: dispatch.prompt_id.clone(),
-                    target: dispatch.target_active_prompt_id.clone(),
-                    run: dispatch.provider_run_id.clone(),
-                    submit_epoch: self.provider_store.structured_submit_epoch(),
-                    before_send: true,
-                    now: crate::session::unix_epoch_ms(),
-                })?
-        else {
-            unreachable!()
+        let bound = self
+            .durable_state_store
+            .agent_lifecycle(Operation::BindSubmission {
+                room: dispatch.session_id.clone(),
+                agent: dispatch.agent_id.clone(),
+                sequence: event.sequence,
+                prompt: dispatch.prompt_id.clone(),
+                target: dispatch.target_active_prompt_id.clone(),
+                run: dispatch.provider_run_id.clone(),
+                submit_epoch: self.provider_store.structured_submit_epoch(),
+                before_send: true,
+                now: crate::session::unix_epoch_ms(),
+            })?;
+        let send = match bound {
+            Outcome::Event(bound) => bound.state != "expired",
+            Outcome::Cut => false,
+            _ => unreachable!(),
         };
-        Ok(bound.state != "expired")
+        #[cfg(test)]
+        if send {
+            record_sent_prompt_for_test(dispatch);
+        }
+        Ok(send)
     }
 
     /// Whether the send boundary withdrew this prompt: every row it carries is a fire its
@@ -1365,7 +1362,8 @@ impl KernelRuntimeOwnedState {
 
     /// The leased send boundary, the relay's last check before the request leaves for the worker
     /// (row 619): a prompt that carries only fires their timers' cancels retired is withdrawn,
-    /// and the caller ends it.
+    /// and the caller ends it; such fires in a batch with live rows are cut out, and the caller
+    /// relays the prompt again, rendered from those rows.
     pub(super) fn relay_send_boundary(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
@@ -1381,13 +1379,17 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(RelaySendBoundary::Send);
         };
-        self.durable_state_store
+        let outcome = self
+            .durable_state_store
             .agent_lifecycle(Operation::WithdrawRetiredSend {
                 room: room.clone(),
                 agent: agent.clone(),
                 sequence: event.sequence,
                 prompt: prompt.clone(),
             })?;
+        if matches!(outcome, Outcome::Cut) {
+            return Ok(RelaySendBoundary::Cut);
+        }
         Ok(if self.prompt_withdrawn(room, agent, prompt)? {
             RelaySendBoundary::Withdrawn
         } else {
@@ -1401,6 +1403,76 @@ impl KernelRuntimeOwnedState {
 pub(super) enum RelaySendBoundary {
     Send,
     Withdrawn,
+    Cut,
+}
+
+impl KernelRuntimeState {
+    /// The text of a prompt the send boundary cut retired fires out of, rendered from the rows it
+    /// still carries the way their delivery rendered it; `None` for a prompt nothing was cut out
+    /// of. Every send of the prompt uses it, so a restart never sends a cut fire either.
+    pub(super) fn cut_wake_text(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        let store = &self.owned.durable_state_store;
+        if !store.agent_prompt_was_cut(room, agent, prompt)? {
+            return Ok(None);
+        }
+        let rows = store.agent_events_for_prompt(room, agent, prompt)?;
+        let Some((lead, batch)) = rows.split_first() else {
+            return Ok(None);
+        };
+        let work = self.owned.sudo_work_task(room, agent);
+        let (text, _shown) = self.wake_prompt_text(room, agent, lead, batch, work.as_deref())?;
+        Ok(Some(text))
+    }
+
+    /// The prompt text of a wake for `lead` and its `batch`, and the rows whose text it shows.
+    fn wake_prompt_text(
+        &self,
+        room: &str,
+        agent: &str,
+        lead: &ledger::InboxEvent,
+        batch: &[ledger::InboxEvent],
+        work: Option<&str>,
+    ) -> Result<(String, Vec<u64>), DaemonError> {
+        if let Some(brief) = self.parent_brief(agent, lead, batch) {
+            return Ok((brief, vec![lead.sequence]));
+        }
+        let after = self
+            .owned
+            .durable_state_store
+            .agent_read_cursor(lead, work)?;
+        let wake = self.inline_wake(room, agent, lead, batch, after)?;
+        Ok((wake.text, wake.shown))
+    }
+}
+
+/// The texts the local send boundary let reach the provider, by prompt.
+#[cfg(test)]
+static SENT_PROMPTS_FOR_TEST: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_sent_prompt_for_test(dispatch: &crate::app::KernelPromptDispatch) {
+    SENT_PROMPTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((dispatch.prompt_id.clone(), dispatch.prompt.clone()));
+}
+
+/// Every text the local send boundary let reach the provider for `prompt`, in order.
+#[cfg(test)]
+pub(crate) fn sent_prompts_for_test(prompt: &str) -> Vec<String> {
+    SENT_PROMPTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(id, _)| id == prompt)
+        .map(|(_, text)| text.clone())
+        .collect()
 }
 
 #[cfg(test)]

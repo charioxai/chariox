@@ -891,6 +891,22 @@ impl DurableKernelStateStore {
         })
         .collect()
     }
+    /// Whether the send boundary cut retired fires out of this prompt's batch: its text is then
+    /// rendered again from the rows it still carries (row 619).
+    pub(crate) fn agent_prompt_was_cut(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+    ) -> Result<bool, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.prompt_cut")?;
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.payload.cut_from_prompt')=?3 ELSE 0 END)",
+            params![room, agent, prompt],
+            |r| r.get(0),
+        )
+        .map_err(sql)
+    }
     /// The row that leads the batch of a prompt: its receipt is the batch's.
     pub(crate) fn agent_event_for_prompt(
         &self,

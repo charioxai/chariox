@@ -14,14 +14,18 @@ enum RemotePromptSubmissionOutcome {
     Accepted(String),
     /// The send boundary withdrew the prompt: nothing was relayed.
     Withdrawn,
+    /// The send boundary cut retired fires out of the prompt's batch: nothing was relayed, and the
+    /// prompt is relayed again, rendered from the rows it still carries.
+    Cut,
     DefinitelyPreSend(DaemonError),
     RejectedBeforeAdmission(DaemonError),
     Indeterminate(DaemonError),
 }
 
 struct RemotePromptSubmissionAttempt {
-    /// `Ok(None)`: the send boundary withdrew the prompt before the relay request.
+    /// `Ok(None)`: the send boundary kept the prompt from the relay (`send_boundary`).
     result: Result<Option<String>, DaemonError>,
+    send_boundary: RelaySendBoundary,
     request_transport_started: bool,
 }
 
@@ -109,6 +113,8 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
                 state.end_withdrawn_remote_prompt(dispatch)?;
                 return Ok(None);
             }
+            // The next attempt relays the rows the prompt still carries.
+            RemotePromptSubmissionOutcome::Cut => continue,
             RemotePromptSubmissionOutcome::RejectedBeforeAdmission(error)
                 if super::provider_turn_admission::provider_memory_wait_reason(&error)
                     .is_some() =>
@@ -701,10 +707,12 @@ pub(super) fn remote_prompt_transport_retry_window_expired(elapsed: std::time::D
 
 fn classify_remote_prompt_submission_outcome(
     result: Result<Option<String>, DaemonError>,
+    send_boundary: RelaySendBoundary,
     request_transport_started: bool,
 ) -> RemotePromptSubmissionOutcome {
     match result {
         Ok(Some(provider_run_id)) => RemotePromptSubmissionOutcome::Accepted(provider_run_id),
+        Ok(None) if send_boundary == RelaySendBoundary::Cut => RemotePromptSubmissionOutcome::Cut,
         Ok(None) => RemotePromptSubmissionOutcome::Withdrawn,
         Err(error) if remote_prompt_error_is_known_pre_admission_rejection(&error) => {
             RemotePromptSubmissionOutcome::RejectedBeforeAdmission(error)
@@ -857,7 +865,11 @@ impl KernelRuntimeState {
                 unexpected_response_message,
             )
             .await;
-        classify_remote_prompt_submission_outcome(attempt.result, attempt.request_transport_started)
+        classify_remote_prompt_submission_outcome(
+            attempt.result,
+            attempt.send_boundary,
+            attempt.request_transport_started,
+        )
     }
 
     async fn submit_remote_prompt_attempt_raw(
@@ -867,6 +879,22 @@ impl KernelRuntimeState {
         attachments: Vec<crate::transport::relay_peer::RelayPromptAttachment>,
         unexpected_response_message: &'static str,
     ) -> RemotePromptSubmissionAttempt {
+        // The send boundary cut retired fires out of this prompt's batch (in an earlier attempt or
+        // before a restart): what is relayed is rendered from the rows it still carries.
+        let prompt = match self.cut_wake_text(
+            &dispatch.session_id,
+            &dispatch.agent_id,
+            &dispatch.prompt_id,
+        ) {
+            Ok(cut) => cut.unwrap_or(prompt),
+            Err(error) => {
+                return RemotePromptSubmissionAttempt {
+                    result: Err(error),
+                    send_boundary: RelaySendBoundary::Send,
+                    request_transport_started: false,
+                };
+            }
+        };
         let agent_id = dispatch.agent_id.clone();
         let prompt_id = dispatch.prompt_id.clone();
         let closure_prompt_id = prompt_id.clone();
@@ -892,6 +920,7 @@ impl KernelRuntimeState {
             Err(error) => {
                 return RemotePromptSubmissionAttempt {
                     result: Err(error),
+                    send_boundary: RelaySendBoundary::Send,
                     request_transport_started: false,
                 };
             }
@@ -900,6 +929,7 @@ impl KernelRuntimeState {
         if let Err(error) = self.fence_leased_turn(dispatch).await {
             return RemotePromptSubmissionAttempt {
                 result: Err(error),
+                send_boundary: RelaySendBoundary::Send,
                 request_transport_started: false,
             };
         }
@@ -911,8 +941,8 @@ impl KernelRuntimeState {
         let send_dispatch = dispatch.clone();
         let transport_started = std::sync::Arc::new(AtomicBool::new(false));
         let mark_transport_started = std::sync::Arc::clone(&transport_started);
-        let decided_send_boundary =
-            std::sync::Arc::new(std::sync::Mutex::new(RelaySendBoundary::Send));
+        let send_boundary = std::sync::Arc::new(std::sync::Mutex::new(RelaySendBoundary::Send));
+        let decided_send_boundary = std::sync::Arc::clone(&send_boundary);
         #[cfg(test)]
         super::remote_prompt_dispatch_execution_runtime::record_remote_prompt_dispatch_test_stage(
             &prompt_id,
@@ -1128,8 +1158,12 @@ impl KernelRuntimeState {
             }
             Err(error) => Err(error),
         };
+        let send_boundary = *send_boundary
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         RemotePromptSubmissionAttempt {
             result,
+            send_boundary,
             request_transport_started: transport_started.load(Ordering::Relaxed),
         }
     }

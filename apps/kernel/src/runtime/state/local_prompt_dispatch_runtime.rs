@@ -487,16 +487,42 @@ impl KernelRuntimeState {
         owned: &KernelRuntimeOwnedState,
         receipt_policy: SteerReceipt,
     ) -> Result<PromptDispatchAcceptance, DaemonError> {
-        let acceptance = self
-            .send_prompt_dispatch_after_liveness(dispatch, owned, receipt_policy)
-            .await?;
-        if acceptance == PromptDispatchAcceptance::Dropped
-            && !dispatch.steering
-            && owned.prompt_withdrawn_at_send(dispatch)?
-        {
-            self.end_withdrawn_prompt(dispatch).await?;
+        let mut dispatch = std::borrow::Cow::Borrowed(dispatch);
+        loop {
+            // The send boundary cut retired fires out of this prompt's batch (now or before a
+            // restart): what is sent is rendered from the rows it still carries.
+            if !dispatch.steering {
+                if let Some(text) = self.cut_wake_text(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &dispatch.prompt_id,
+                )? {
+                    if text != dispatch.prompt {
+                        dispatch.to_mut().prompt = text;
+                    }
+                }
+            }
+            let sent = dispatch.prompt.clone();
+            let acceptance = self
+                .send_prompt_dispatch_after_liveness(&dispatch, owned, receipt_policy)
+                .await?;
+            if acceptance == PromptDispatchAcceptance::Dropped && !dispatch.steering {
+                if owned.prompt_withdrawn_at_send(&dispatch)? {
+                    self.end_withdrawn_prompt(&dispatch).await?;
+                } else if self
+                    .cut_wake_text(
+                        &dispatch.session_id,
+                        &dispatch.agent_id,
+                        &dispatch.prompt_id,
+                    )?
+                    .is_some_and(|text| text != sent)
+                {
+                    // This send's boundary cut a fire out: send the rest again.
+                    continue;
+                }
+            }
+            return Ok(acceptance);
         }
-        Ok(acceptance)
     }
 
     /// The send boundary withdrew this prompt (`bind_agent_event_submission`): its timers'

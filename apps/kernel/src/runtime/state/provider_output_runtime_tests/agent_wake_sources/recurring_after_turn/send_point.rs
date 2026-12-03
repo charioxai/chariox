@@ -1,5 +1,6 @@
 //! Review of #1889 (round 9): a timer's cancel is decided at the last point before the send,
-//! after every wait, also the relay's wait for its state.
+//! after every wait: the relay's wait for its state, and a batch that also carries a live
+//! message, which is sent without the cancelled fire.
 use super::super::super::child_finished::Team;
 use super::*;
 
@@ -212,4 +213,216 @@ async fn a_leased_fire_cancelled_while_the_relay_waits_for_its_state_never_reach
         other_turns(&team)
     );
     assert_eq!(active_prompt(&team), None, "the agent is left idle");
+}
+
+/// Which row of the batch is the fire the person cancels.
+#[derive(Clone, Copy)]
+enum Cancelled {
+    Lead,
+    Follower,
+}
+
+/// A message and a timer fire wait together for the idle child and are delivered as one prompt.
+/// Returns the message's and the fire's sequence.
+async fn deliver_message_and_fire(
+    team: &Team,
+    wake: &AgentWake,
+    now: u64,
+    cancelled: Cancelled,
+) -> (u64, u64) {
+    let store = &team.runtime.owned.durable_state_store;
+    // Urgent, so it may lead a batch: a queued message only follows a wake.
+    let message = || {
+        let mut message = crate::durable_state::agent_lifecycle::occurrence(
+            &team.room,
+            &team.child,
+            "peer",
+            "short-message",
+            "message",
+            serde_json::json!({"message": "please also check the build"}),
+        );
+        message.urgent = true;
+        let Outcome::Event(message) = store.agent_lifecycle(Operation::Occur(message)).unwrap()
+        else {
+            panic!("the message was not recorded")
+        };
+        message.sequence
+    };
+    let fire = || {
+        store
+            .agent_lifecycle(Operation::FireWakes { now: now + 60_000 })
+            .unwrap();
+        store
+            .agent_inbox(&team.room, &team.child, 0)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.source_id == wake.id)
+            .expect("the timer fired")
+            .sequence
+    };
+    let (message, fire) = match cancelled {
+        Cancelled::Lead => {
+            let fire = fire();
+            (message(), fire)
+        }
+        Cancelled::Follower => {
+            let message = message();
+            (message, fire())
+        }
+    };
+    Box::pin(team.runtime.deliver_agent_inbox(&team.room, &team.child))
+        .await
+        .unwrap();
+    let rows = store.agent_inbox(&team.room, &team.child, 0).unwrap();
+    let prompt_of = |sequence| {
+        rows.iter()
+            .find(|e| e.sequence == sequence)
+            .and_then(|e| e.prompt_id.clone())
+    };
+    assert!(
+        prompt_of(message).is_some() && prompt_of(message) == prompt_of(fire),
+        "the message and the fire wake the child as one prompt: {:?}",
+        inbox_summary(team)
+    );
+    (message, fire)
+}
+
+/// After the send: the cancelled fire never reached the provider, and the live message is
+/// delivered once, in its own prompt, with its receipt.
+fn assert_sent_without_the_fire(
+    team: &Team,
+    message: u64,
+    fire: u64,
+    prompt: &str,
+    sent: &[String],
+) {
+    let store = &team.runtime.owned.durable_state_store;
+    let row = |sequence| store.agent_inbox_event(sequence).unwrap().unwrap().0;
+    let (message_row, fire_row) = (row(message), row(fire));
+    assert_eq!(
+        (
+            fire_row.state.as_str(),
+            fire_row.submit_epoch,
+            fire_row.prompt_id.as_deref()
+        ),
+        ("expired", None, None),
+        "the cancelled fire left the prompt unsent: {:?}",
+        inbox_summary(team)
+    );
+    assert_eq!(
+        message_row.prompt_id.as_deref(),
+        Some(prompt),
+        "the message keeps its delivery: {:?}",
+        inbox_summary(team)
+    );
+    assert!(
+        matches!(
+            message_row.state.as_str(),
+            "submitting" | "accepted" | "acknowledged" | "handled"
+        ),
+        "the message was sent and keeps its receipt: {message_row:?}"
+    );
+    assert_eq!(sent.len(), 1, "the message is sent once: {sent:?}");
+    assert!(
+        sent[0].contains("please also check the build"),
+        "the sent prompt carries the message: {sent:?}"
+    );
+    assert!(
+        !sent[0].contains(&format!("Event {fire} (")) && !sent[0].contains("heartbeat"),
+        "the sent prompt carries no cancelled fire: {sent:?}"
+    );
+    assert!(
+        other_turns(team).iter().all(|(id, _)| id == prompt),
+        "only the message's turn runs: {:?}",
+        other_turns(team)
+    );
+}
+
+/// Finding 2, local child: the batch's dispatch waits for the provider lane and the person
+/// cancels the schedule meanwhile. The send carries the message only.
+async fn local_batch_sends_no_cancelled_fire(label: &str, cancelled: Cancelled) {
+    let team = team_with(label, None, false).await;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_end_turn(&team, now, &[]).await;
+    let lanes = &team.runtime.provider_runtime_lanes;
+    let held = lanes.acquire(&team.child_run).await;
+    let waiting = lanes.notify_on_next_acquire_for_tests(&team.child_run);
+    let (message, fire) = deliver_message_and_fire(&team, &wake, now, cancelled).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+        .await
+        .expect("the batch's dispatch waits for the provider lane");
+    let prompt = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_inbox_event(message)
+        .unwrap()
+        .unwrap()
+        .0
+        .prompt_id
+        .unwrap();
+    cancel_schedule(&team, &wake);
+    drop(held);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while crate::runtime::state::agent_inbox_delivery::sent_prompts_for_test(&prompt).is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let sent = crate::runtime::state::agent_inbox_delivery::sent_prompts_for_test(&prompt);
+    assert_sent_without_the_fire(&team, message, fire, &prompt, &sent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_fire_leading_a_message_batch_is_cut_from_the_send() {
+    local_batch_sends_no_cancelled_fire("recurring-cut-lead", Cancelled::Lead).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_fire_following_a_message_is_cut_from_the_send() {
+    local_batch_sends_no_cancelled_fire("recurring-cut-follower", Cancelled::Follower).await;
+}
+
+/// Finding 2, leased child: the batch's relay waits for the leased agent's lane and the person
+/// cancels the schedule meanwhile. The worker gets the message only.
+async fn leased_batch_relays_no_cancelled_fire(label: &str, cancelled: Cancelled) {
+    let team = team_with(label, None, false).await;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_end_turn(&team, now, &[]).await;
+    let mut worker = lease_child(&team, label).await;
+    let lane = team
+        .runtime
+        .leased_agent_operations
+        .lock(&worker.leased)
+        .await;
+    let (message, fire) = deliver_message_and_fire(&team, &wake, now, cancelled).await;
+    let prompt = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_inbox_event(message)
+        .unwrap()
+        .unwrap()
+        .0
+        .prompt_id
+        .unwrap();
+    wait_for_stage(&team, &prompt, "leased_agent_lane_wait_started").await;
+    cancel_schedule(&team, &wake);
+    drop(lane);
+    let sent = worker
+        .relayed_prompts(std::time::Duration::from_secs(3))
+        .await;
+    assert_sent_without_the_fire(&team, message, fire, &prompt, &sent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_fire_leading_a_leased_message_batch_is_cut_from_the_relay() {
+    leased_batch_relays_no_cancelled_fire("recurring-cut-relay-lead", Cancelled::Lead).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_fire_following_a_leased_message_is_cut_from_the_relay() {
+    leased_batch_relays_no_cancelled_fire("recurring-cut-relay-follower", Cancelled::Follower)
+        .await;
 }
