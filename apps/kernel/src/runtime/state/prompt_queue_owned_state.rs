@@ -323,6 +323,10 @@ impl KernelRuntimeOwnedState {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The mirrored prompt state plus the agent state its commit leaves"
+    )]
     fn mirror_prompt_owner_agent_state_inner(
         &self,
         session_id: &str,
