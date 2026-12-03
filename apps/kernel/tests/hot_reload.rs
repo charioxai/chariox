@@ -2787,7 +2787,9 @@ fn codex_turn_across_a_hot_reload(
 
 /// The fake Codex app-servers started for anything but the kernel's usage
 /// timer (989de4d0cd) and model discovery, which only read rate limits, usage
-/// and the model list.
+/// and the model list. One that has not called yet is judged by its first
+/// calls: on a loaded machine the new program's usage reader is recorded as
+/// started a moment before it connects.
 fn app_servers_beyond_usage_reads(record: &Path) -> Vec<String> {
     let calls = lines(&record.join("calls"));
     lines(&record.join("starts"))
@@ -2812,7 +2814,7 @@ fn app_servers_beyond_usage_reads(record: &Path) -> Vec<String> {
                         | "model/list"
                 )
             };
-            !(!methods.is_empty() && methods.iter().all(read_only))
+            !methods.iter().all(read_only)
         })
         .collect()
 }
