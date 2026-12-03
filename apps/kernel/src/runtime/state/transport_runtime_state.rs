@@ -68,8 +68,9 @@ impl KernelRuntimeState {
         self.pump_kernel_access();
         progress.stage("finish pending process ends", MAINTENANCE_STALL_THRESHOLD);
         // A run whose end its owner could not wait out goes one step further
-        // on every pass, whether or not its watch or its owner is still there.
-        crate::runtime::process_resources::step_pending_ends();
+        // on every pass, whether or not its watch or its owner is still there:
+        // on the pending-end worker, which this pass never waits for.
+        crate::runtime::process_resources::nudge_pending_ends();
         progress.stage("schedule runtime services", MAINTENANCE_STALL_THRESHOLD);
         self.owned.announce_durable_writer_condition();
         self.refresh_user_domain_grants();

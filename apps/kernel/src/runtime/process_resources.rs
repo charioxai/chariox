@@ -1786,9 +1786,45 @@ fn end_pending_of(select: impl Fn(Option<&projection::Listing>) -> bool) {
     }
 }
 
-/// The kernel's maintenance pass (`pump_transport_runtime`): every pending
-/// run's end one bounded step further, whether or not its watch or its
-/// owner is still there, until the end is over and the leader reaped.
+/// The kernel's maintenance pass (`pump_transport_runtime`): asks the one
+/// pending-end worker for its next step (`step_pending_ends`) and never
+/// waits. A Stop holds a pending run while it waits for its end, and on
+/// macOS a step reads the host's process table: the pass goes on to its
+/// other work meanwhile. A step already asked for covers this one.
+pub(crate) fn nudge_pending_ends() {
+    static WORKER: Mutex<Option<mpsc::SyncSender<()>>> = Mutex::new(None);
+    let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(nudge) = worker.as_ref() {
+        match nudge.try_send(()) {
+            Ok(()) | Err(mpsc::TrySendError::Full(())) => return,
+            // Its worker panicked: a new one takes over.
+            Err(mpsc::TrySendError::Disconnected(())) => {}
+        }
+    }
+    let (nudge, nudged) = mpsc::sync_channel(1);
+    let started = std::thread::Builder::new()
+        .name("pending-ends".into())
+        .spawn(move || {
+            for () in nudged {
+                step_pending_ends();
+            }
+        });
+    match started {
+        Ok(_) => {
+            let _ = nudge.try_send(());
+            *worker = Some(nudge);
+        }
+        Err(error) => crate::logging::warn_with_fields(
+            "process_resources.pending_ends",
+            "the pending-end worker did not start; the next maintenance pass starts it again",
+            serde_json::json!({"error": error.to_string()}),
+        ),
+    }
+}
+
+/// Every pending run's end one bounded step further, whether or not its
+/// watch or its owner is still there, until the end is over and the leader
+/// reaped (`nudge_pending_ends`).
 pub(crate) fn step_pending_ends() {
     let pending: Vec<_> = pending_ends().clone();
     for pending in pending {
@@ -2179,6 +2215,40 @@ fn registry(
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn table_fails_for_test(root: u32, errno: Option<i32>) {
     sampling::table_failure::set(root, errno);
+}
+
+/// A pending run's end that another thread holds for `hold`, as a Stop
+/// holds one while it waits for its run; returns once it is held, with that
+/// thread and whether the run is still pending. Its run is empty, so it ends
+/// on the first step that gets it.
+#[cfg(test)]
+pub(crate) fn pending_end_held_for_test(hold: Duration) -> (JoinHandle<()>, impl Fn() -> bool) {
+    let pending = Arc::new(PendingEnd {
+        // No process: the reap below stands for one.
+        leader: 0,
+        listing: None,
+        end: Mutex::new(Leftover {
+            run: LeftRun::Run(Run::new("pending-end-held-for-test").expect("a run")),
+            reap: Box::new(|| true),
+        }),
+    });
+    pending_ends().push(pending.clone());
+    let (held, holding) = mpsc::channel();
+    let holder = {
+        let pending = pending.clone();
+        std::thread::spawn(move || {
+            let _end = pending.end.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = held.send(());
+            std::thread::sleep(hold);
+        })
+    };
+    holding.recv().expect("the end is held");
+    let registered = move || {
+        pending_ends()
+            .iter()
+            .any(|registered| Arc::ptr_eq(registered, &pending))
+    };
+    (holder, registered)
 }
 
 /// Runs `f` while this thread holds the registry lock, as worker cleanup does.
