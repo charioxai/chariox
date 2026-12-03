@@ -53,6 +53,7 @@ pub struct IncomingCatalog {
 struct IncomingEvent {
     version: u32,
     validator: jsonschema::JSONSchema,
+    schema: Value,
     options: Vec<EventOption>,
 }
 
@@ -76,6 +77,7 @@ impl IncomingCatalog {
                 IncomingEvent {
                     version: declaration.schema_version,
                     validator,
+                    schema: declaration.payload_schema.clone(),
                     options,
                 },
             );
@@ -86,6 +88,11 @@ impl IncomingCatalog {
     /// The declared version of an incoming event, if the release has one.
     pub fn version(&self, name: &str) -> Option<u32> {
         self.events.get(name).map(|event| event.version)
+    }
+
+    /// The signed JSON payload schema declared for an incoming event, if present.
+    pub fn schema(&self, name: &str) -> Option<&Value> {
+        self.events.get(name).map(|event| &event.schema)
     }
 
     /// The subscription options an incoming event declares.
@@ -240,6 +247,16 @@ pub fn initialize(connection: &Connection) -> Result<()> {
             ))?;
         }
     }
+    let has_schedule_watermark: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('app_inbox_routes') WHERE name='last_handed_off_slot_ms')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_schedule_watermark {
+        connection.execute_batch(
+            "ALTER TABLE app_inbox_routes ADD COLUMN last_handed_off_slot_ms INTEGER;",
+        )?;
+    }
     connection.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS app_inbox_routes_binding ON app_inbox_routes(binding_id);
          CREATE INDEX IF NOT EXISTS app_inbox_routes_generator ON app_inbox_routes(generator_id);",
@@ -327,9 +344,9 @@ pub fn create_route_in(tx: &Connection, route: &InboxRoute, now_ms: u64) -> Resu
     let source = route.source.as_ref();
     tx.execute(
         "INSERT INTO app_inbox_routes(route_id,owner_id,installation_id,event_name,
-            source_event_type,source_event_version,active,created_at_ms,
+            source_event_type,source_event_version,active,paused,created_at_ms,
             binding_id,generator_id,connection_id,connection_scope,filter_json,payload_schema_json,manifest_digest,app_managed)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         params![
             route.route_id,
             route.owner_id,
@@ -338,6 +355,7 @@ pub fn create_route_in(tx: &Connection, route: &InboxRoute, now_ms: u64) -> Resu
             route.source_event_type,
             route.source_event_version,
             route.active,
+            route.paused,
             now_ms as i64,
             route.binding_id(),
             source.map(|source| &source.generator_id),
@@ -579,6 +597,30 @@ pub fn accept_in(
             Err(InboxError::Conflict)
         };
     }
+    // Scheduled occurrences (`source_event_type == "chariox.schedule"`, `occurrence_id ==
+    // "<route_id>:<slot_ms>"`) are strictly monotonic per route. Persist the high-water
+    // `last_handed_off_slot_ms` on `app_inbox_routes` in the SAME transaction as the inbox
+    // insert so an unacked outbox replay remains idempotent even after settled rows age past
+    // `DEDUPE_WINDOW_MS` (14 days).
+    let scheduled_slot_ms = if route.source_event_type == "chariox.schedule" {
+        scheduled_occurrence_slot_ms(&route.route_id, occurrence_id)
+    } else {
+        None
+    };
+    if let Some(slot_ms) = scheduled_slot_ms {
+        let last_handed_off: Option<i64> = tx
+            .query_row(
+                "SELECT last_handed_off_slot_ms FROM app_inbox_routes
+                 WHERE owner_id=?1 AND installation_id=?2 AND route_id=?3",
+                params![route.owner_id, route.installation_id, route.route_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if last_handed_off.is_some_and(|max_slot| slot_ms <= max_slot) {
+            return Ok(Accepted::Duplicate(0));
+        }
+    }
     let pending: i64 = tx.query_row(
         "SELECT count(*) FROM app_inbox WHERE owner_id=?1 AND installation_id=?2
          AND state IN ('accepted','retryable')",
@@ -606,7 +648,30 @@ pub fn accept_in(
             now_ms.saturating_add(PENDING_LIFETIME_MS) as i64
         ],
     )?;
-    Ok(Accepted::New(tx.last_insert_rowid()))
+    let sequence = tx.last_insert_rowid();
+    if let Some(slot_ms) = scheduled_slot_ms {
+        tx.execute(
+            "UPDATE app_inbox_routes
+             SET last_handed_off_slot_ms = CASE
+                 WHEN last_handed_off_slot_ms IS NULL OR last_handed_off_slot_ms < ?4 THEN ?4
+                 ELSE last_handed_off_slot_ms
+             END
+             WHERE owner_id=?1 AND installation_id=?2 AND route_id=?3",
+            params![
+                route.owner_id,
+                route.installation_id,
+                route.route_id,
+                slot_ms
+            ],
+        )?;
+    }
+    Ok(Accepted::New(sequence))
+}
+
+fn scheduled_occurrence_slot_ms(route_id: &str, occurrence_id: &str) -> Option<i64> {
+    let rest = occurrence_id.strip_prefix(route_id)?;
+    let slot = rest.strip_prefix(':')?;
+    slot.parse::<i64>().ok()
 }
 
 /// Pending occurrences due for delivery, oldest first. Expired ones are

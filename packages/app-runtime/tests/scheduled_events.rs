@@ -1035,3 +1035,188 @@ fn explicit_route_association_preserves_ordinary_filter_prefixed_routes() {
         RouteFilterDecision::NotFiltered
     );
 }
+
+#[test]
+fn subscription_standing_and_lifecycle_standing_are_independent_and_route_cleanup_works() {
+    use chariox_app_runtime::scheduled_events::{
+        schema_pins_dynamic_schedule_fields, LifecycleStanding, RouteFilterDecision,
+    };
+
+    let store = ScheduledEventStore::open_in_memory(ScheduleLimits {
+        min_interval_ms: 1_000,
+        ..ScheduleLimits::default()
+    })
+    .unwrap();
+    let now: i64 = 1_760_000_000_000;
+
+    // Initialize Stage 1 lifecycle standing -> active = true, lifecycle = Allowed.
+    let s1 = store
+        .set_lifecycle_standing("owner-1", "inst-1", LifecycleStanding::Allowed, true, now)
+        .unwrap();
+    assert!(s1.active);
+    assert_eq!(s1.lifecycle_standing, LifecycleStanding::Allowed);
+    assert!(s1.is_eligible());
+
+    store
+        .upsert_schedule(
+            UpsertScheduleRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                schedule_id: "hb".to_string(),
+                event_name: "scheduled_tick".to_string(),
+                spec: ScheduleSpec::Interval {
+                    interval_ms: 10_000,
+                },
+                enabled: true,
+                attestation_ref: None,
+            },
+            now,
+        )
+        .unwrap();
+
+    // UserStopped suspends eligibility while preserving subscription `active = true`.
+    let stopped = store
+        .set_lifecycle_standing(
+            "owner-1",
+            "inst-1",
+            LifecycleStanding::UserStopped,
+            true,
+            now + 5_000,
+        )
+        .unwrap();
+    assert!(stopped.active);
+    assert_eq!(stopped.lifecycle_standing, LifecycleStanding::UserStopped);
+    assert!(!stopped.is_eligible());
+    assert!(store.poll_due_occurrences(now + 60_000).unwrap().is_empty());
+
+    // Lifting UserStopped -> Allowed restores eligibility and re-arms stale schedules with zero burst!
+    let resumed = store
+        .set_lifecycle_standing(
+            "owner-1",
+            "inst-1",
+            LifecycleStanding::Allowed,
+            true,
+            now + 60_000,
+        )
+        .unwrap();
+    assert!(resumed.active);
+    assert!(resumed.is_eligible());
+    assert!(
+        store.poll_due_occurrences(now + 60_000).unwrap().is_empty(),
+        "re-arming after UserStopped must not burst"
+    );
+    let fired = store.poll_due_occurrences(now + 70_000).unwrap();
+    assert_eq!(fired.len(), 1);
+
+    // Terminal failure settlement removes the occurrence from pending outbox and records reason.
+    assert!(store
+        .settle_occurrence_failed(
+            "owner-1",
+            "inst-1",
+            &fired[0].occurrence_id,
+            "incompatible_event_schema",
+            now + 70_000,
+        )
+        .unwrap());
+    assert!(store.list_pending_occurrences().unwrap().is_empty());
+    let failed = store
+        .list_terminal_failed_occurrences("owner-1", "inst-1")
+        .unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].reason, "incompatible_event_schema");
+
+    // Explicitly revoke subscription: subsequent lifecycle Allowed MUST NOT re-enable it!
+    let revoked = store
+        .set_subscription_active("owner-1", "inst-1", false, now + 75_000)
+        .unwrap();
+    assert!(!revoked.active);
+    assert!(!revoked.is_eligible());
+    let after_start = store
+        .set_lifecycle_standing(
+            "owner-1",
+            "inst-1",
+            LifecycleStanding::Allowed,
+            true,
+            now + 80_000,
+        )
+        .unwrap();
+    assert!(
+        !after_start.active,
+        "lifecycle Allowed must never undo subscription revocation"
+    );
+    assert!(!after_start.is_eligible());
+    assert!(store
+        .poll_due_occurrences(now + 120_000)
+        .unwrap()
+        .is_empty());
+
+    // Schema pinning check rejects const/enum on dynamic fields and accepts valid integer/boolean schemas.
+    assert!(schema_pins_dynamic_schedule_fields(&json!({
+        "type": "object",
+        "properties": { "slotMs": { "const": 1760000000000_i64 } }
+    })));
+    assert!(schema_pins_dynamic_schedule_fields(&json!({
+        "type": "object",
+        "properties": { "missedFires": { "enum": [0, 1] } }
+    })));
+    assert!(!schema_pins_dynamic_schedule_fields(&json!({
+        "type": "object",
+        "properties": {
+            "scheduleId": { "type": "string" },
+            "slotMs": { "type": "integer" },
+            "missedFires": { "type": "integer" },
+            "missedFiresTruncated": { "type": "boolean" }
+        }
+    })));
+
+    // Route deletion cleans up associated filter rule cleanly.
+    store
+        .set_subscription_active("owner-1", "inst-1", true, now + 130_000)
+        .unwrap();
+    store
+        .upsert_filter_rule_with_route(
+            UpsertFilterRuleRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                rule_id: "reuse".to_string(),
+                source_event: "github.push".to_string(),
+                target_event: "received".to_string(),
+                filter: EventFilterExpr::Eq {
+                    field: "priority".to_string(),
+                    value: json!("high"),
+                },
+                enabled: true,
+                attestation_ref: None,
+            },
+            Some("filter:reuse"),
+            now + 130_000,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .evaluate_rule_for_route(
+                "owner-1",
+                "inst-1",
+                "filter:reuse",
+                "github.push",
+                &json!({ "priority": "low" }),
+            )
+            .unwrap(),
+        RouteFilterDecision::Suppressed
+    );
+    assert!(store
+        .delete_filter_rule_by_route("owner-1", "inst-1", "filter:reuse")
+        .unwrap());
+    assert_eq!(
+        store
+            .evaluate_rule_for_route(
+                "owner-1",
+                "inst-1",
+                "filter:reuse",
+                "github.push",
+                &json!({ "priority": "low" }),
+            )
+            .unwrap(),
+        RouteFilterDecision::NotFiltered
+    );
+}

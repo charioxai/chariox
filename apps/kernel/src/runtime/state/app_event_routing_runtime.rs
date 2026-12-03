@@ -286,6 +286,17 @@ impl KernelRuntimeState {
         scope: &RoutingScope,
         spec: RouteSpec,
     ) -> Result<RouteView, RoutingError> {
+        self.app_routing_ensure_route_with_paused(client, scope, spec, false)
+            .await
+    }
+
+    pub(crate) async fn app_routing_ensure_route_with_paused(
+        &self,
+        client: &AegsManagementHttpClient,
+        scope: &RoutingScope,
+        spec: RouteSpec,
+        initial_paused: bool,
+    ) -> Result<RouteView, RoutingError> {
         spec.validate()?;
         if !scope.declared.incoming.contains(&spec.event) {
             return Err(RoutingError::EventNotDeclared);
@@ -340,7 +351,7 @@ impl KernelRuntimeState {
         )
         .await
         .map_err(|_| RoutingError::InvalidArgument)?;
-        self.create_app_inbox_route(
+        self.create_app_inbox_route_with_paused(
             &scope.owner,
             &scope.installation,
             CreateAppInboxRouteRequest {
@@ -358,6 +369,7 @@ impl KernelRuntimeState {
             },
             RouteContract::Catalog,
             RouteOrigin::App,
+            initial_paused,
         )
         .await?;
         let created = Self::routing_own(self.routing_routes(scope).await?);
@@ -448,6 +460,9 @@ impl KernelRuntimeState {
             route_id: route_id.to_owned(),
         })
         .await?;
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        self.remove_app_filter_rule_for_route(&scope.owner, &scope.installation, route_id)
+            .await;
         Ok(())
     }
 

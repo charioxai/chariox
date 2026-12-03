@@ -648,12 +648,15 @@ impl KernelRuntimeState {
             }
             _ => AppRequestErrorCode::Conflict,
         })?;
-        // Sync scheduled/filtered event standing directly with the worker lifecycle action:
-        // Stop disables standing; Start/Restart re-enables (re-arming stale schedules with no burst)
-        // strictly when the installation passes `app_worker_start_gate`.
+        // Sync lifecycle eligibility with the worker lifecycle action without ever overriding
+        // subscription/entitlement standing: Stop sets `UserStopped`; an accepted Start/Restart
+        // lifts `UserStopped` -> `Allowed` immediately (even before the spawned owner thread
+        // commits its start claim, re-arming stale schedules without burst when subscription is
+        // active, while leaving an explicitly revoked subscription revoked).
         let now_ms = crate::session::unix_epoch_ms() as i64;
+        let lift_user_stop = matches!(action, AppWorkerAction::Start | AppWorkerAction::Restart);
         let _ = self
-            .sync_app_event_standing_from_lifecycle(owner, installation, true, now_ms)
+            .sync_app_event_standing_from_lifecycle(owner, installation, lift_user_stop, now_ms)
             .await;
         Ok(outcome)
     }

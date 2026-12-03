@@ -28,7 +28,8 @@ pub use filter::{
     validate_filter, EventFilterExpr, DEFAULT_MAX_FILTER_CLAUSES, DEFAULT_MAX_FILTER_DEPTH,
 };
 pub use store::{
-    create_tables_sql, EventFilterRuleRecord, EventScheduleRecord, SubscriptionStanding,
+    create_tables_sql, EventFilterRuleRecord, EventScheduleRecord, LifecycleStanding,
+    OutboxTerminalFailure, SubscriptionStanding,
 };
 
 /// Production default minimum schedule interval (60 seconds).
@@ -189,20 +190,136 @@ pub enum RouteFilterDecision {
     Suppressed,
 }
 
-/// Builds a canonical sample schedule payload matching the exact JSON contract emitted by
-/// [`ScheduledEventStore::poll_due_occurrences`], for registration-time schema validation.
-pub fn sample_schedule_payload(schedule_id: &str, event_name: &str, slot_ms: i64) -> Value {
-    let occurrence_id = format!("sched:{schedule_id}:{slot_ms}");
-    store::build_schedule_payload(
-        schedule_id,
-        &occurrence_id,
-        event_name,
-        slot_ms,
-        slot_ms,
-        0,
-        0,
-        false,
-    )
+/// Builds canonical boundary sample schedule payloads matching the JSON contract emitted by
+/// [`ScheduledEventStore::poll_due_occurrences`], covering multiple distinct `slotMs`,
+/// `firedAtMs`, `occurrenceId`, `missedFires` (`0` and `> 0`), `totalMissedFires`, and
+/// `missedFiresTruncated` (`false` and `true`) values for registration-time schema validation.
+pub fn sample_schedule_payloads(schedule_id: &str, event_name: &str, now_ms: i64) -> Vec<Value> {
+    let slot_a = now_ms;
+    let slot_b = now_ms.saturating_add(60_000);
+    let slot_c = now_ms.saturating_add(3_600_000);
+    vec![
+        store::build_schedule_payload(
+            schedule_id,
+            &format!("sched:{schedule_id}:{slot_a}"),
+            event_name,
+            slot_a,
+            slot_a,
+            0,
+            0,
+            false,
+        ),
+        store::build_schedule_payload(
+            schedule_id,
+            &format!("sched:{schedule_id}:{slot_b}"),
+            event_name,
+            slot_b,
+            slot_b.saturating_add(500),
+            2,
+            5,
+            false,
+        ),
+        store::build_schedule_payload(
+            schedule_id,
+            &format!("sched:{schedule_id}:{slot_c}"),
+            event_name,
+            slot_c,
+            slot_c.saturating_add(3_600_000),
+            100,
+            100,
+            true,
+        ),
+    ]
+}
+
+/// Returns `true` if a declared incoming event JSON schema pins dynamic schedule fields
+/// (`slotMs`, `firedAtMs`, `occurrenceId`, `missedFires`, `totalMissedFires`, or
+/// `missedFiresTruncated`) to constants or finite enumerations that would break real future ticks.
+pub fn schema_pins_dynamic_schedule_fields(schema: &Value) -> bool {
+    schema_pins_dynamic_fields_inner(schema, 0)
+}
+
+fn schema_pins_dynamic_fields_inner(schema: &Value, depth: usize) -> bool {
+    const MAX_INSPECT_DEPTH: usize = 16;
+    const UNBOUNDED_DYNAMIC_FIELDS: &[&str] = &[
+        "slotMs",
+        "firedAtMs",
+        "occurrenceId",
+        "missedFires",
+        "totalMissedFires",
+    ];
+    if depth > MAX_INSPECT_DEPTH {
+        return false;
+    }
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        for field in UNBOUNDED_DYNAMIC_FIELDS {
+            if let Some(prop_schema) = props.get(*field) {
+                if field_schema_is_pinned(prop_schema, false, 0) {
+                    return true;
+                }
+            }
+        }
+        if let Some(prop_schema) = props.get("missedFiresTruncated") {
+            if field_schema_is_pinned(prop_schema, true, 0) {
+                return true;
+            }
+        }
+    }
+    for combiner in ["allOf", "anyOf", "oneOf"] {
+        if let Some(items) = obj.get(combiner).and_then(Value::as_array) {
+            if items
+                .iter()
+                .any(|sub| schema_pins_dynamic_fields_inner(sub, depth + 1))
+            {
+                return true;
+            }
+        }
+    }
+    for branch in ["if", "then", "else"] {
+        if let Some(sub) = obj.get(branch) {
+            if schema_pins_dynamic_fields_inner(sub, depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn field_schema_is_pinned(schema: &Value, allow_full_bool_enum: bool, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if obj.contains_key("const") {
+        return true;
+    }
+    if let Some(values) = obj.get("enum").and_then(Value::as_array) {
+        if allow_full_bool_enum {
+            let has_true = values.iter().any(|v| v == &Value::Bool(true));
+            let has_false = values.iter().any(|v| v == &Value::Bool(false));
+            if !(has_true && has_false) {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    for combiner in ["allOf", "anyOf", "oneOf"] {
+        if let Some(items) = obj.get(combiner).and_then(Value::as_array) {
+            if items
+                .iter()
+                .any(|sub| field_schema_is_pinned(sub, allow_full_bool_enum, depth + 1))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Durable SQLite-backed schedule & deterministic filter registry for App events.
@@ -243,11 +360,12 @@ impl ScheduledEventStore {
         self.limits
     }
 
-    /// Sets whether `(owner_id, installation_id)` holds an active subscription/standing.
+    /// Sets whether `(owner_id, installation_id)` holds an active subscription/entitlement.
+    /// Does not overwrite `lifecycle_standing`.
     ///
-    /// When transitioning from inactive to active, any stale `next_fire_at_ms <= now_ms`
-    /// on enabled schedules is cleanly advanced to the next future slot strictly after
-    /// `now_ms` so re-enabling NEVER causes a catch-up burst.
+    /// When effective eligibility (`active && lifecycle_standing.is_allowed()`) transitions
+    /// from false to true, any stale `next_fire_at_ms <= now_ms` on enabled schedules is
+    /// cleanly advanced strictly after `now_ms` so re-enabling NEVER causes a catch-up burst.
     pub fn set_subscription_active(
         &self,
         owner_id: &str,
@@ -261,10 +379,41 @@ impl ScheduledEventStore {
         store::set_subscription_active(&mut conn, owner_id, installation_id, active, now_ms)
     }
 
-    /// Reads the durable subscription standing for `(owner_id, installation_id)`.
+    /// Updates kernel installation lifecycle eligibility independently of subscription standing.
+    /// Existing rows preserve their `active` subscription standing (so starting/restarting a
+    /// worker NEVER re-enables a revoked subscription), while a newly created row initializes
+    /// `active = default_subscription_active`.
+    pub fn set_lifecycle_standing(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        lifecycle_standing: LifecycleStanding,
+        default_subscription_active: bool,
+        now_ms: i64,
+    ) -> Result<SubscriptionStanding> {
+        validate_identifier(owner_id, "owner_id")?;
+        validate_identifier(installation_id, "installation_id")?;
+        let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::set_lifecycle_standing(
+            &mut conn,
+            owner_id,
+            installation_id,
+            lifecycle_standing,
+            default_subscription_active,
+            now_ms,
+        )
+    }
+
+    /// Reads the durable subscription standing flag (`active`) for `(owner_id, installation_id)`.
     pub fn is_subscription_active(&self, owner_id: &str, installation_id: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
         store::is_subscription_active(&conn, owner_id, installation_id)
+    }
+
+    /// Reads effective delivery eligibility (`active && lifecycle_standing == Allowed`).
+    pub fn is_delivery_eligible(&self, owner_id: &str, installation_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::is_delivery_eligible(&conn, owner_id, installation_id)
     }
 
     /// Reads the full durable subscription standing row, if one has been recorded yet.
@@ -438,6 +587,38 @@ impl ScheduledEventStore {
         )
     }
 
+    /// Terminally settles an unacknowledged outbox occurrence that cannot be delivered due to
+    /// a permanent contract incompatibility (e.g. post-update schema break), recording `reason`
+    /// so it does not spin or grow the outbox indefinitely.
+    pub fn settle_occurrence_failed(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        occurrence_id: &str,
+        reason: &str,
+        settled_at_ms: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::settle_occurrence_failed(
+            &mut conn,
+            owner_id,
+            installation_id,
+            occurrence_id,
+            reason,
+            settled_at_ms,
+        )
+    }
+
+    /// Lists terminally failed outbox occurrences recorded for `(owner_id, installation_id)`.
+    pub fn list_terminal_failed_occurrences(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+    ) -> Result<Vec<OutboxTerminalFailure>> {
+        let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::list_terminal_failed_occurrences(&conn, owner_id, installation_id)
+    }
+
     /// Validates a filter rule registration request (IDs, filter depth/clauses,
     /// and per-installation cap) WITHOUT mutating SQLite.
     pub fn validate_filter_rule_request(&self, req: &UpsertFilterRuleRequest) -> Result<()> {
@@ -520,6 +701,30 @@ impl ScheduledEventStore {
         store::list_filter_rules(&conn, owner_id, installation_id)
     }
 
+    /// Deletes any filter rule explicitly associated with `(owner_id, installation_id, route_id)`.
+    /// Called when an inbox route is removed so reusing the route ID never inherits an old filter.
+    pub fn delete_filter_rule_by_route(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        route_id: &str,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::delete_filter_rule_by_route(&mut conn, owner_id, installation_id, route_id)
+    }
+
+    /// Returns whether `(owner_id, installation_id, route_id)` has an explicitly associated
+    /// filter rule.
+    pub fn has_filter_rule_for_route(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        route_id: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        Ok(store::find_filter_rule_by_route(&conn, owner_id, installation_id, route_id)?.is_some())
+    }
+
     /// Evaluates whether a delivery arriving on `(owner_id, installation_id, route_id)` is
     /// governed by an explicitly associated filter rule. Routes without an explicit association
     /// (including ordinary routes legitimately named `filter:...`) return `NotFiltered`.
@@ -531,20 +736,20 @@ impl ScheduledEventStore {
         source_event: &str,
         payload: &Value,
     ) -> Result<RouteFilterDecision> {
-        let (rule_opt, active) = {
+        let (rule_opt, eligible) = {
             let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
             let rule =
                 store::find_filter_rule_by_route(&conn, owner_id, installation_id, route_id)?;
             if rule.is_none() {
                 return Ok(RouteFilterDecision::NotFiltered);
             }
-            let active = store::is_subscription_active(&conn, owner_id, installation_id)?;
-            (rule, active)
+            let eligible = store::is_delivery_eligible(&conn, owner_id, installation_id)?;
+            (rule, eligible)
         };
         let Some(rule) = rule_opt else {
             return Ok(RouteFilterDecision::NotFiltered);
         };
-        if !rule.enabled || !active || rule.source_event != source_event {
+        if !rule.enabled || !eligible || rule.source_event != source_event {
             return Ok(RouteFilterDecision::Suppressed);
         }
         let expr: EventFilterExpr = serde_json::from_str(&rule.filter_json).map_err(|err| {

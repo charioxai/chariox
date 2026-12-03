@@ -40,13 +40,77 @@ pub struct EventFilterRuleRecord {
     pub created_at_ms: i64,
 }
 
-/// Durable subscription/standing state for `(owner_id, installation_id)`.
+/// Kernel installation lifecycle eligibility, tracked independently of subscription/entitlement standing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleStanding {
+    Allowed,
+    UserStopped,
+    Refused,
+    Quarantined,
+}
+
+impl LifecycleStanding {
+    pub fn is_allowed(self) -> bool {
+        matches!(self, Self::Allowed)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::UserStopped => "user_stopped",
+            Self::Refused => "refused",
+            Self::Quarantined => "quarantined",
+        }
+    }
+
+    pub fn parse(raw: &str) -> rusqlite::Result<Self> {
+        match raw {
+            "allowed" => Ok(Self::Allowed),
+            "user_stopped" => Ok(Self::UserStopped),
+            "refused" => Ok(Self::Refused),
+            "quarantined" => Ok(Self::Quarantined),
+            other => Err(rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid lifecycle_standing: {other}"),
+                )),
+            )),
+        }
+    }
+}
+
+/// Durable subscription standing and independent lifecycle eligibility for `(owner_id, installation_id)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionStanding {
     pub owner_id: String,
     pub installation_id: String,
+    /// Authoritative subscription/entitlement standing (`true` = active, `false` = revoked).
     pub active: bool,
+    /// Kernel installation lifecycle eligibility, independent of `active`.
+    pub lifecycle_standing: LifecycleStanding,
     pub updated_at_ms: i64,
+}
+
+impl SubscriptionStanding {
+    /// Effective delivery eligibility requires BOTH active subscription standing AND allowed lifecycle.
+    pub fn is_eligible(&self) -> bool {
+        self.active && self.lifecycle_standing.is_allowed()
+    }
+}
+
+/// Terminal failure record stored when an outbox occurrence cannot be delivered due to a
+/// non-retryable payload/schema incompatibility (e.g. after an App release schema change).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxTerminalFailure {
+    pub owner_id: String,
+    pub installation_id: String,
+    pub occurrence_id: String,
+    pub schedule_id: String,
+    pub reason: String,
+    pub settled_at_ms: i64,
 }
 
 pub(super) struct UpsertScheduleRow<'a> {
@@ -113,6 +177,7 @@ pub fn create_tables_sql() -> &'static str {
         attestation_ref TEXT,
         created_at_ms INTEGER NOT NULL,
         acked_at_ms INTEGER,
+        terminal_failure_reason TEXT,
         PRIMARY KEY (owner_id, installation_id, occurrence_id)
     );
     CREATE INDEX IF NOT EXISTS idx_app_event_schedule_outbox_pending
@@ -141,6 +206,8 @@ pub fn create_tables_sql() -> &'static str {
         owner_id TEXT NOT NULL,
         installation_id TEXT NOT NULL,
         active INTEGER NOT NULL CHECK (active IN (0, 1)),
+        lifecycle_standing TEXT NOT NULL DEFAULT 'allowed'
+            CHECK (lifecycle_standing IN ('allowed', 'user_stopped', 'refused', 'quarantined')),
         updated_at_ms INTEGER NOT NULL,
         PRIMARY KEY (owner_id, installation_id)
     );"
@@ -166,16 +233,18 @@ pub(super) fn get_subscription_standing(
     installation_id: &str,
 ) -> Result<Option<SubscriptionStanding>> {
     conn.query_row(
-        "SELECT owner_id, installation_id, active, updated_at_ms
+        "SELECT owner_id, installation_id, active, lifecycle_standing, updated_at_ms
          FROM app_event_subscriptions
          WHERE owner_id = ?1 AND installation_id = ?2",
         params![owner_id, installation_id],
         |row| {
+            let lifecycle_raw: String = row.get(3)?;
             Ok(SubscriptionStanding {
                 owner_id: row.get(0)?,
                 installation_id: row.get(1)?,
                 active: row.get::<_, i64>(2)? != 0,
-                updated_at_ms: row.get(3)?,
+                lifecycle_standing: LifecycleStanding::parse(&lifecycle_raw)?,
+                updated_at_ms: row.get(4)?,
             })
         },
     )
@@ -281,6 +350,15 @@ pub(super) fn is_subscription_active(
     Ok(active == Some(1))
 }
 
+pub(super) fn is_delivery_eligible(
+    conn: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+) -> Result<bool> {
+    Ok(get_subscription_standing(conn, owner_id, installation_id)?
+        .is_some_and(|standing| standing.is_eligible()))
+}
+
 pub(super) fn set_subscription_active(
     conn: &mut Connection,
     owner_id: &str,
@@ -289,37 +367,93 @@ pub(super) fn set_subscription_active(
     now_ms: i64,
 ) -> Result<SubscriptionStanding> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let was_active: bool = tx
-        .query_row(
-            "SELECT active FROM app_event_subscriptions WHERE owner_id = ?1 AND installation_id = ?2",
-            params![owner_id, installation_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-        == Some(1);
+    let existing = get_subscription_standing(&tx, owner_id, installation_id)?;
+    let was_eligible = existing
+        .as_ref()
+        .is_some_and(SubscriptionStanding::is_eligible);
+    let lifecycle_standing = existing
+        .as_ref()
+        .map_or(LifecycleStanding::Allowed, |s| s.lifecycle_standing);
 
     tx.execute(
-        "INSERT INTO app_event_subscriptions (owner_id, installation_id, active, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO app_event_subscriptions (owner_id, installation_id, active, lifecycle_standing, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(owner_id, installation_id) DO UPDATE SET
              active = excluded.active,
              updated_at_ms = excluded.updated_at_ms",
-        params![owner_id, installation_id, i64::from(active), now_ms],
+        params![
+            owner_id,
+            installation_id,
+            i64::from(active),
+            lifecycle_standing.as_str(),
+            now_ms,
+        ],
     )?;
 
-    // When transitioning from inactive -> active, advance any stale next_fire_at_ms <= now_ms
-    // to the next future slot without emitting a burst catch-up.
-    if active && !was_active {
+    let updated = SubscriptionStanding {
+        owner_id: owner_id.to_string(),
+        installation_id: installation_id.to_string(),
+        active,
+        lifecycle_standing,
+        updated_at_ms: now_ms,
+    };
+
+    // When effective eligibility transitions from false -> true, advance any stale
+    // next_fire_at_ms <= now_ms to the next future slot without emitting a catch-up burst.
+    if updated.is_eligible() && !was_eligible {
         rearm_stale_schedules_in_tx(&tx, owner_id, installation_id, now_ms)?;
     }
 
     tx.commit()?;
-    Ok(SubscriptionStanding {
+    Ok(updated)
+}
+
+pub(super) fn set_lifecycle_standing(
+    conn: &mut Connection,
+    owner_id: &str,
+    installation_id: &str,
+    lifecycle_standing: LifecycleStanding,
+    default_subscription_active: bool,
+    now_ms: i64,
+) -> Result<SubscriptionStanding> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = get_subscription_standing(&tx, owner_id, installation_id)?;
+    let was_eligible = existing
+        .as_ref()
+        .is_some_and(SubscriptionStanding::is_eligible);
+    let active = existing
+        .as_ref()
+        .map_or(default_subscription_active, |s| s.active);
+
+    tx.execute(
+        "INSERT INTO app_event_subscriptions (owner_id, installation_id, active, lifecycle_standing, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(owner_id, installation_id) DO UPDATE SET
+             lifecycle_standing = excluded.lifecycle_standing,
+             updated_at_ms = excluded.updated_at_ms",
+        params![
+            owner_id,
+            installation_id,
+            i64::from(active),
+            lifecycle_standing.as_str(),
+            now_ms,
+        ],
+    )?;
+
+    let updated = SubscriptionStanding {
         owner_id: owner_id.to_string(),
         installation_id: installation_id.to_string(),
         active,
+        lifecycle_standing,
         updated_at_ms: now_ms,
-    })
+    };
+
+    if updated.is_eligible() && !was_eligible {
+        rearm_stale_schedules_in_tx(&tx, owner_id, installation_id, now_ms)?;
+    }
+
+    tx.commit()?;
+    Ok(updated)
 }
 
 pub(super) fn upsert_schedule(
@@ -480,6 +614,7 @@ pub(super) fn poll_due_occurrences(
                ON sub.owner_id = s.owner_id AND sub.installation_id = s.installation_id
              WHERE s.enabled = 1
                AND sub.active = 1
+               AND sub.lifecycle_standing = 'allowed'
                AND s.next_fire_at_ms <= ?1
              ORDER BY s.next_fire_at_ms ASC, s.owner_id ASC, s.installation_id ASC, s.schedule_id ASC",
         )?;
@@ -586,6 +721,51 @@ pub(super) fn ack_occurrence(
     Ok(changed > 0)
 }
 
+pub(super) fn settle_occurrence_failed(
+    conn: &mut Connection,
+    owner_id: &str,
+    installation_id: &str,
+    occurrence_id: &str,
+    reason: &str,
+    settled_at_ms: i64,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE app_event_schedule_outbox
+         SET acked_at_ms = ?1, terminal_failure_reason = ?2
+         WHERE owner_id = ?3 AND installation_id = ?4 AND occurrence_id = ?5 AND acked_at_ms IS NULL",
+        params![settled_at_ms, reason, owner_id, installation_id, occurrence_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub(super) fn list_terminal_failed_occurrences(
+    conn: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+) -> Result<Vec<OutboxTerminalFailure>> {
+    let mut stmt = conn.prepare(
+        "SELECT owner_id, installation_id, occurrence_id, schedule_id, terminal_failure_reason, acked_at_ms
+         FROM app_event_schedule_outbox
+         WHERE owner_id = ?1 AND installation_id = ?2 AND terminal_failure_reason IS NOT NULL
+         ORDER BY acked_at_ms ASC, occurrence_id ASC",
+    )?;
+    let rows = stmt.query_map(params![owner_id, installation_id], |row| {
+        Ok(OutboxTerminalFailure {
+            owner_id: row.get(0)?,
+            installation_id: row.get(1)?,
+            occurrence_id: row.get(2)?,
+            schedule_id: row.get(3)?,
+            reason: row.get(4)?,
+            settled_at_ms: row.get(5)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 fn list_pending_outbox_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<Vec<DueOccurrence>> {
     list_pending_outbox_in_conn(tx)
 }
@@ -600,6 +780,7 @@ fn list_pending_outbox_in_conn(conn: &Connection) -> Result<Vec<DueOccurrence>> 
            ON sub.owner_id = o.owner_id AND sub.installation_id = o.installation_id
          WHERE o.acked_at_ms IS NULL
            AND sub.active = 1
+           AND sub.lifecycle_standing = 'allowed'
          ORDER BY o.slot_ms ASC, o.owner_id ASC, o.installation_id ASC, o.schedule_id ASC, o.occurrence_id ASC",
     )?;
     let rows = stmt.query_map([], parse_outbox_row)?;
@@ -741,6 +922,20 @@ pub(super) fn find_filter_rule_by_route(
     .map_err(Into::into)
 }
 
+pub(super) fn delete_filter_rule_by_route(
+    conn: &mut Connection,
+    owner_id: &str,
+    installation_id: &str,
+    route_id: &str,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "DELETE FROM app_event_filter_rules
+         WHERE owner_id = ?1 AND installation_id = ?2 AND route_id = ?3",
+        params![owner_id, installation_id, route_id],
+    )?;
+    Ok(changed > 0)
+}
+
 pub(super) fn list_eligible_filter_rules_for_event(
     conn: &Connection,
     owner_id: &str,
@@ -756,6 +951,7 @@ pub(super) fn list_eligible_filter_rules_for_event(
            AND r.source_event = ?2
            AND r.enabled = 1
            AND sub.active = 1
+           AND sub.lifecycle_standing = 'allowed'
          ORDER BY r.installation_id ASC, r.rule_id ASC",
     )?;
     let rows = stmt.query_map(params![owner_id, source_event], parse_filter_rule_row)?;
