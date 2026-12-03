@@ -440,13 +440,6 @@ impl Broker for MockBroker {
                 }
             }
             "log.write" => Ok(Value::Null),
-            // Matches apps/kernel/src/runtime/app_backend_broker.rs:218-227:
-            // host.notify is not wired on the kernel broker and returns METHOD_UNAVAILABLE.
-            "host.notify" => Err(RemoteError {
-                code: "METHOD_UNAVAILABLE".into(),
-                message: "App capability is unavailable".into(),
-                retryable: Some(false),
-            }),
             "host.open_link" | "host.clipboard_write" => {
                 Ok(json!({ "operationId": "op-1", "state": "offered" }))
             }
@@ -577,12 +570,7 @@ export default {
       const expOp = await files.export('note.txt');
       const resp = await fetch('https://api.example.com/ok', { method: 'POST', body: 'ping' });
       const fetchedJson = await resp.json();
-      let notifRefusal = null;
-      try {
-        await host.notify('Title', 'Body');
-      } catch (err) {
-        notifRefusal = { code: err?.code ?? null, retryable: err?.retryable ?? null };
-      }
+      const hostNotifyExposed = typeof host.notify !== 'undefined';
       const link = await host.openLink('https://example.com');
       const clip = await host.writeClipboard('copied');
       const grants = await host.pickFile({ multiple: false, accept: ['.txt'] });
@@ -618,7 +606,7 @@ export default {
         impName,
         expOp,
         fetchedJson,
-        notifRefusal,
+        hostNotifyExposed,
         link: link.offerId,
         clip: clip.offerId,
         grants,
@@ -709,10 +697,7 @@ export default {
     assert_eq!(val["stateValue"], json!({ "hi": "v8" }));
     assert_eq!(val["occPrefix"], json!(true));
     assert_eq!(val["fetchedJson"], json!({ "hello": "broker" }));
-    assert_eq!(
-        val["notifRefusal"],
-        json!({ "code": "METHOD_UNAVAILABLE", "retryable": false })
-    );
+    assert_eq!(val["hostNotifyExposed"], json!(false));
     assert_eq!(val["routeId"], json!("r-1"));
     assert_eq!(val["wsCommit"], json!({ "sha": "abc1234" }));
     assert_eq!(val["wsPush"], json!({ "pushed": true }));

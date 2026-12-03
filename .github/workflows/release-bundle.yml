@@ -101,15 +101,17 @@ jobs:
         env:
           CHARIOX_RELEASE_VERSION: ${{ env.VERSION }}
         run: |
-          # The kernel opens its WASM App worker only beside itself. One cargo invocation builds both, so
-          # they share the profile, the feature set and the dependency features (the worker's seccomp filter
-          # is tested against the tokio the kernel enables).
-          bins=(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker)
-          cargo build --release --locked ${{ matrix.kernel_features }} -p chariox-kernel -p chariox-relay -p chariox-app-package -p chariox-app-wasm-worker "${bins[@]/#/--bin=}"
+          # The kernel opens its App workers only beside itself. One cargo invocation builds them with the
+          # kernel, so they share the profile, the feature set and the dependency features (the workers'
+          # seccomp filters are tested against the tokio the kernel enables).
+          bins=(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker chariox-app-node-worker)
+          cargo build --release --locked ${{ matrix.kernel_features }} -p chariox-kernel -p chariox-relay -p chariox-app-package -p chariox-app-wasm-worker -p chariox-app-node-worker "${bins[@]/#/--bin=}"
           mkdir -p unsigned/bin
-          cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker} unsigned/bin/
+          cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker} unsigned/bin/
       - name: Check the WASM App worker starts
         run: unsigned/bin/chariox-app-wasm-worker identity | grep -q "\"workerBuild\""
+      - name: Check the Node App worker starts
+        run: unsigned/bin/chariox-app-node-worker identity --node "$(which node)" | grep -q "\"workerBuild\""
       - name: Check Linux kernel startup without display libraries
         if: matrix.platform == 'linux-x64'
         run: |
@@ -239,6 +241,8 @@ jobs:
           test "$("$RUNNER_TEMP/signed/bin/chariox-kernel" --version)" = "chariox-kernel $VERSION"
           # The kernel's WASM App worker must still start under the hardened runtime with only allow-jit.
           "$RUNNER_TEMP/signed/bin/chariox-app-wasm-worker" identity | grep -q "\"workerBuild\""
+          # The kernel's Node App worker must also start under the hardened runtime.
+          "$RUNNER_TEMP/signed/bin/chariox-app-node-worker" identity --node "$(which node)" | grep -q "\"workerBuild\""
           # MP-07 / MP-11: exercise Setup's JavaScriptCore after signing too.
           test "$("$RUNNER_TEMP/signed/bin/chariox-setup" --version)" = "Chariox Setup $VERSION"
       - name: Assemble, sign and verify the bundle

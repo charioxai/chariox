@@ -61,6 +61,7 @@ test("publication Rust build consumes the workspace lock and every kernel path d
     "COPY packages/app-runtime packages/app-runtime",
     "COPY packages/app-wit packages/app-wit",
     "COPY packages/app-wasm-worker packages/app-wasm-worker",
+    "COPY packages/app-node-worker packages/app-node-worker",
     "COPY packages/app-sdk-rust packages/app-sdk-rust",
     "COPY packages/app-sdk-tools packages/app-sdk-tools",
   ]) {

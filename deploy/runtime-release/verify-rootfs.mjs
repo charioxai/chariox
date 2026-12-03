@@ -174,7 +174,7 @@ async function verifyBuilderAttestation(
     ["artifacts", "schemaVersion", "sourceCommit", "sourceTree", "target"],
     "builder attestation",
   )
-  // A release with the App artifact set attests its two App binaries after the runtime binaries.
+  // A release with the App artifact set attests its three App binaries after the runtime binaries.
   const attestsAppBinaries = verifiedArtifactDigests.has("chariox-app-package")
   if (
     attestation.schemaVersion !== 1 ||
@@ -182,7 +182,7 @@ async function verifyBuilderAttestation(
     attestation.sourceTree !== manifest.sourceTree ||
     attestation.target !== BUILD_TARGET ||
     !Array.isArray(attestation.artifacts) ||
-    attestation.artifacts.length !== (attestsAppBinaries ? 5 : 3)
+    attestation.artifacts.length !== (attestsAppBinaries ? 6 : 3)
   ) {
     fail("builder attestation source identity or target does not match the signed release")
   }
@@ -196,6 +196,7 @@ async function verifyBuilderAttestation(
     ...(attestsAppBinaries ? [
       ["chariox-app-package", verifiedArtifactDigests.get("chariox-app-package")],
       ["chariox-app-wasm-worker", verifiedArtifactDigests.get("chariox-app-wasm-worker")],
+      ["chariox-app-node-worker", verifiedArtifactDigests.get("chariox-app-node-worker")],
     ] : []),
   ]
   for (const [index, artifact] of attestation.artifacts.entries()) {

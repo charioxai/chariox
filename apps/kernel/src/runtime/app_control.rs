@@ -202,6 +202,20 @@ impl AppControlService {
         &self.lifecycle
     }
 
+    #[cfg(all(
+        test,
+        any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
+    ))]
+    pub(crate) fn fixture_node_runtime(
+        &self,
+        worker: std::path::PathBuf,
+        node: std::path::PathBuf,
+    ) {
+        self.preparation
+            .fixture_node_runtime(worker.clone(), node.clone());
+        self.lifecycle.fixture_node_runtime(worker, node);
+    }
+
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     pub(crate) fn installs(&self) -> &super::app_install_control::AppInstallControl {
         &self.installs

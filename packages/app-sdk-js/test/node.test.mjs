@@ -68,7 +68,6 @@ function installMockBrokerModules() {
     },
     log: { write: () => {} },
     host: {
-      notify: async () => 'n1',
       openLink: async () => ({ offerId: 'o1', state: 'offered' }),
       writeClipboard: async () => ({ offerId: 'o2', state: 'offered' }),
       pickFile: async () => ['g1'],
@@ -134,6 +133,8 @@ test('native Node LTS SDK entrypoint wires defineApp, fetch, state, and 1.1.0 vi
   const sdk = await import('../src/node.js');
   const { eventRouting } = await import('../src/event-routing.js');
   const { workspace } = await import('../src/workspace.js');
+
+  assert.equal(sdk.host.notify, undefined, 'unbacked host.notify must not be advertised by Node SDK');
 
   const handlers = sdk.defineApp({
     tools: {
