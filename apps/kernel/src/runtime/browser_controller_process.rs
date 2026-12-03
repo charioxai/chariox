@@ -1401,6 +1401,23 @@ fn with_native_display_diagnostic(
     health
 }
 
+/// A Ready controller's cached state with the kernel's current codec verdict: the unchanged-viewport reconcile sends no
+/// health request, and the background probe may have found the codec missing since the last one. The codec still comes
+/// before the frame channel, and a diagnostic the controller itself raised is never replaced.
+fn with_current_native_codec_verdict(
+    mut process: BrowserControllerProcessSnapshot,
+) -> BrowserControllerProcessSnapshot {
+    if native_codec::native_codec_unavailable()
+        && matches!(
+            process.diagnostic_code.as_deref(),
+            None | Some(FRAME_CHANNEL_UNAVAILABLE)
+        )
+    {
+        process.diagnostic_code = Some(NATIVE_CODEC_UNAVAILABLE.to_string());
+    }
+    process
+}
+
 #[derive(Deserialize)]
 struct BrowserControllerCommandHealth {
     state: String,

@@ -905,3 +905,52 @@ fn controller_diagnostic(state: &KernelRuntimeState, room: &str) -> Option<Strin
         .find(|health| health.component == Component::BrowserController)
         .and_then(|health| health.diagnostic_code.clone())
 }
+
+// Row 497 review on 2aa976c6bb: a Ready Room's periodic health refresh with an unchanged viewport reuses the
+// controller's cached state and sends it no health request. The kernel's background probe can find the codec
+// missing after the Room's first reconcile; that refresh still carries the verdict to the Room.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unchanged_viewport_health_refresh_names_a_codec_found_missing_after_the_first_reconcile(
+) {
+    use crate::runtime::browser_controller_process::native_codec;
+    crate::test_support::isolated_env_test!();
+    let (state, room, tool, _) = fixture().await;
+    let generation = state
+        .room_environment_snapshot(&room)
+        .unwrap()
+        .runtime_generation;
+    state.refresh_room_browser_health(&room, generation).await;
+    assert_eq!(controller_diagnostic(&state, &room), None);
+    let health_requests = || {
+        std::fs::read_to_string(&tool.log)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "health")
+            .count()
+    };
+    let before = health_requests();
+    // The kernel's codec probe, with a load that refuses as an FFmpeg ABI mismatch does.
+    let mut load = std::process::Command::new("/bin/sh");
+    load.args([
+        "-c",
+        "echo 'MD-DISPLAY: native codec unavailable: requires libavcodec.so.59 and its matching libavutil ABI' >&2; exit 1",
+    ]);
+    native_codec::probe_in_background(move || {
+        native_codec::run_native_codec_probe(load, std::env::vars_os(), Duration::from_secs(10))
+    })
+    .expect("the probe thread starts")
+    .join()
+    .unwrap();
+    assert!(native_codec::native_codec_unavailable());
+    state.refresh_room_browser_health(&room, generation).await;
+    assert_eq!(
+        health_requests(),
+        before,
+        "the unchanged-viewport refresh sends no health request"
+    );
+    assert_eq!(
+        controller_diagnostic(&state, &room).as_deref(),
+        Some("native_codec_unavailable")
+    );
+}

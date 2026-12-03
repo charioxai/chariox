@@ -42,7 +42,7 @@ pub(crate) fn start_native_codec_probe() {
 
 /// Runs `probe` (exit status, stdout, stderr of the kernel's bounded probe) on its own thread and records its answer.
 #[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
-fn probe_in_background(
+pub(crate) fn probe_in_background(
     probe: impl FnOnce() -> (i32, Vec<u8>, Vec<u8>) + Send + 'static,
 ) -> Option<std::thread::JoinHandle<()>> {
     let spawned = std::thread::Builder::new()
