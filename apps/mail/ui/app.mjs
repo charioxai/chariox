@@ -5,6 +5,7 @@
  * global keyboard shortcuts, offline/account health banners, Undo toast, and view modules.
  */
 import { createComposerController } from './components/composer.mjs';
+import { createPhoneController } from './components/phone-controller.mjs';
 import { createMessageListView, groupMessagesByThread, sortMessageItems } from './components/message-list.mjs';
 import { createRailView } from './components/rail.mjs';
 import { createReaderView } from './components/reader.mjs';
@@ -1222,6 +1223,24 @@ async function startChangeFeedLoop() {
       await new Promise((r) => setTimeout(r, 3000));
     }
   }
+}
+
+const phoneController = createPhoneController({
+  viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 390,
+  getPreferences: () => state.preferences,
+  callBackend,
+  onOpenComposer: (opts) => composer.open(state, opts || { mode: 'new' }),
+  onSyncComplete: () => refreshAll(),
+  onToast: (msg, opts) => showToast(msg, opts),
+});
+phoneController.bindDom({
+  shellEl: el('mail-shell'),
+  fabEl: el('btn-mobile-fab'),
+  listScrollEl: el('message-list'),
+  offlineBannerEl: el('global-banner'),
+});
+if (typeof window !== 'undefined') {
+  window.__charioxMailPhone = phoneController;
 }
 
 applyDocumentTokens();
