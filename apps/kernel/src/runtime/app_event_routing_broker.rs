@@ -329,9 +329,10 @@ async fn call(
                     now_ms,
                 )
                 .await
-                .map_err(|_| RoutingError::InvalidArgument)?;
+                .map_err(map_scheduled_error)?;
             Ok(json!({
                 "ruleId": record.rule_id,
+                "routeId": record.route_id,
                 "sourceEvent": record.source_event,
                 "targetEvent": record.target_event,
                 "enabled": record.enabled,
@@ -354,7 +355,7 @@ async fn call(
                     now_ms,
                 )
                 .await
-                .map_err(|_| RoutingError::InvalidArgument)?;
+                .map_err(map_scheduled_error)?;
             Ok(json!({
                 "scheduleId": record.schedule_id,
                 "eventName": record.event_name,
@@ -363,6 +364,24 @@ async fn call(
             }))
         }
         _ => Err(RoutingError::InvalidArgument),
+    }
+}
+
+fn map_scheduled_error(
+    err: crate::runtime::app_scheduled_events_runtime::AppScheduledEventError,
+) -> RoutingError {
+    use crate::runtime::app_scheduled_events_runtime::AppScheduledEventError as E;
+    match err {
+        E::UndeclaredEvent(_) => RoutingError::EventNotDeclared,
+        E::RouteConflict(_) => RoutingError::RouteExists,
+        E::ConnectionNotGranted => RoutingError::ConnectionNotGranted,
+        E::Routing("ROUTE_LIMIT") => RoutingError::RouteLimit,
+        E::Routing("ROUTE_EXISTS") => RoutingError::RouteExists,
+        E::Routing("EVENT_NOT_DECLARED") => RoutingError::EventNotDeclared,
+        E::Routing("CONNECTION_NOT_GRANTED") => RoutingError::ConnectionNotGranted,
+        E::Routing("CONNECTION_UNAVAILABLE") => RoutingError::ConnectionUnavailable,
+        E::State(_) => RoutingError::StorageUnavailable,
+        _ => RoutingError::InvalidArgument,
     }
 }
 

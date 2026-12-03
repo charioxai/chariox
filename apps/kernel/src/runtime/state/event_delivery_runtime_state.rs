@@ -275,22 +275,29 @@ impl KernelRuntimeState {
             });
         }
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        match self.filter_matches_route_delivery(
+        let route_filter_decision = match self.evaluate_route_filter_delivery(
             &route.owner_id,
             &route.installation_id,
             &route.route_id,
             &delivery.event_type,
             &payload,
         ) {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
+            Ok(decision) => {
+                if matches!(
+                    decision,
+                    chariox_app_runtime::scheduled_events::RouteFilterDecision::Suppressed
+                ) {
+                    return Ok(());
+                }
+                decision
+            }
             Err(err) => {
                 return Err(format!(
                     "App event filter evaluation failed for route {}: {err}",
                     route.route_id
                 ));
             }
-        }
+        };
         let accepted =
             tokio::runtime::Handle::current().block_on(self.accept_app_inbox_occurrence(
                 &route.owner_id,
@@ -301,19 +308,25 @@ impl KernelRuntimeState {
             ));
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         if accepted.is_ok()
-            && !route
-                .route_id
-                .starts_with(crate::runtime::app_scheduled_events_runtime::FILTER_ROUTE_PREFIX)
+            && matches!(
+                route_filter_decision,
+                chariox_app_runtime::scheduled_events::RouteFilterDecision::NotFiltered
+            )
         {
-            let _ =
-                tokio::runtime::Handle::current().block_on(self.route_filtered_generator_event(
-                    &route.owner_id,
-                    &source.generator_id,
-                    &source.connection_id,
-                    &delivery.event_type,
-                    &delivery.occurrence_id,
-                    &payload,
-                ));
+            let event = crate::runtime::app_scheduled_events_runtime::IncomingGeneratorEvent {
+                owner_id: &route.owner_id,
+                generator_id: &source.generator_id,
+                connection_id: &source.connection_id,
+                connection_scope: &source.connection_scope,
+                source_event: &delivery.event_type,
+                source_event_version: delivery.event_type_version,
+                publisher_filter_json: &source.filter_json,
+                occurrence_id: &delivery.occurrence_id,
+                raw_data: delivery.data.as_ref(),
+                payload: &payload,
+            };
+            let _ = tokio::runtime::Handle::current()
+                .block_on(self.route_filtered_generator_event(&event));
         }
         use crate::local::AppRequestErrorCode::*;
         match accepted {

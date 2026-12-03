@@ -74,6 +74,7 @@ pub(crate) struct AppControlService {
     wake_scheduler: Arc<Semaphore>,
     scheduled_events:
         Arc<std::sync::OnceLock<chariox_app_runtime::scheduled_events::ScheduledEventStore>>,
+    scheduled_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
     views: super::app_views::AppViews,
     user_views: super::user_app_views::UserAppViews,
     client_views: super::client_app_views::ClientAppViews,
@@ -169,6 +170,7 @@ impl AppControlService {
             wake_pump: Default::default(),
             wake_scheduler: Arc::new(Semaphore::new(1)),
             scheduled_events: Arc::new(std::sync::OnceLock::new()),
+            scheduled_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             views: Default::default(),
             user_views: Default::default(),
             client_views: Default::default(),
@@ -239,6 +241,10 @@ impl AppControlService {
 
     pub(crate) fn wake_pump(&self) -> &super::app_wake_pump::AppWakePump {
         &self.wake_pump
+    }
+
+    pub(crate) fn scheduled_dispatch_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.scheduled_dispatch_lock
     }
 
     pub(crate) fn scheduled_events(

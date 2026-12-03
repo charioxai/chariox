@@ -885,3 +885,153 @@ fn production_minimum_interval_and_per_installation_caps_are_enforced() {
         )
         .unwrap();
 }
+
+#[test]
+fn schedule_id_length_boundary_bounds_derived_occurrence_id_within_128_bytes() {
+    use chariox_app_runtime::scheduled_events::MAX_SCHEDULE_ID_LEN;
+
+    let store = ScheduledEventStore::open_in_memory(ScheduleLimits::default()).unwrap();
+    let now: i64 = 1_700_000_000_000;
+    store
+        .set_subscription_active("owner-1", "inst-len", true, now)
+        .unwrap();
+
+    // Exact maximum (96 bytes) MUST succeed and produce an occurrence/wake ID <= 128 bytes.
+    let max_ok = "s".repeat(MAX_SCHEDULE_ID_LEN);
+    store
+        .upsert_schedule(
+            UpsertScheduleRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-len".to_string(),
+                schedule_id: max_ok.clone(),
+                event_name: "tick".to_string(),
+                spec: ScheduleSpec::Interval {
+                    interval_ms: DEFAULT_MIN_INTERVAL_MS,
+                },
+                enabled: true,
+                attestation_ref: None,
+            },
+            now,
+        )
+        .unwrap();
+    let due = store
+        .poll_due_occurrences(now + DEFAULT_MIN_INTERVAL_MS as i64)
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert!(
+        due[0].occurrence_id.len() <= 128,
+        "derived occurrence/wake ID {} bytes must stay <= 128 bytes",
+        due[0].occurrence_id.len()
+    );
+
+    // 97 bytes and 110 bytes MUST be rejected at registration time (and dry-run validation).
+    for bad_len in [MAX_SCHEDULE_ID_LEN + 1, 110] {
+        let req = UpsertScheduleRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-len".to_string(),
+            schedule_id: "s".repeat(bad_len),
+            event_name: "tick".to_string(),
+            spec: ScheduleSpec::Interval {
+                interval_ms: DEFAULT_MIN_INTERVAL_MS,
+            },
+            enabled: true,
+            attestation_ref: None,
+        };
+        assert_eq!(
+            store
+                .validate_schedule_request(&req, now)
+                .unwrap_err()
+                .code(),
+            "INVALID_SCHEDULE"
+        );
+        assert_eq!(
+            store.upsert_schedule(req, now).unwrap_err().code(),
+            "INVALID_SCHEDULE"
+        );
+    }
+}
+
+#[test]
+fn explicit_route_association_preserves_ordinary_filter_prefixed_routes() {
+    use chariox_app_runtime::scheduled_events::RouteFilterDecision;
+
+    let store = ScheduledEventStore::open_in_memory(ScheduleLimits::default()).unwrap();
+    let now: i64 = 1_700_000_000_000;
+    store
+        .set_subscription_active("owner-1", "inst-route", true, now)
+        .unwrap();
+
+    // Ordinary route legitimately named `filter:deploy` with NO associated rule MUST NOT be filtered.
+    assert_eq!(
+        store
+            .evaluate_rule_for_route(
+                "owner-1",
+                "inst-route",
+                "filter:deploy",
+                "github.push",
+                &json!({ "ref": "refs/heads/main" }),
+            )
+            .unwrap(),
+        RouteFilterDecision::NotFiltered
+    );
+
+    // Explicitly associate a filter rule with `filter:urgent-pr`.
+    let saved = store
+        .upsert_filter_rule_with_route(
+            UpsertFilterRuleRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-route".to_string(),
+                rule_id: "urgent-pr".to_string(),
+                source_event: "github.pull_request".to_string(),
+                target_event: "received".to_string(),
+                filter: EventFilterExpr::Eq {
+                    field: "priority".to_string(),
+                    value: json!("high"),
+                },
+                enabled: true,
+                attestation_ref: None,
+            },
+            Some("filter:urgent-pr"),
+            now,
+        )
+        .unwrap();
+    assert_eq!(saved.route_id.as_deref(), Some("filter:urgent-pr"));
+
+    // Matching payload -> Matched; non-matching -> Suppressed; ordinary `filter:deploy` -> still NotFiltered!
+    assert!(matches!(
+        store
+            .evaluate_rule_for_route(
+                "owner-1",
+                "inst-route",
+                "filter:urgent-pr",
+                "github.pull_request",
+                &json!({ "priority": "high" }),
+            )
+            .unwrap(),
+        RouteFilterDecision::Matched(_)
+    ));
+    assert_eq!(
+        store
+            .evaluate_rule_for_route(
+                "owner-1",
+                "inst-route",
+                "filter:urgent-pr",
+                "github.pull_request",
+                &json!({ "priority": "low" }),
+            )
+            .unwrap(),
+        RouteFilterDecision::Suppressed
+    );
+    assert_eq!(
+        store
+            .evaluate_rule_for_route(
+                "owner-1",
+                "inst-route",
+                "filter:deploy",
+                "github.pull_request",
+                &json!({ "priority": "low" }),
+            )
+            .unwrap(),
+        RouteFilterDecision::NotFiltered
+    );
+}

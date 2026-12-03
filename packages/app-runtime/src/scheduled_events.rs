@@ -37,6 +37,11 @@ pub const DEFAULT_MIN_INTERVAL_MS: u64 = 60_000;
 pub const DEFAULT_MAX_SCHEDULES_PER_INSTALLATION: usize = 32;
 /// Maximum durable filter rules permitted per App installation.
 pub const DEFAULT_MAX_FILTER_RULES_PER_INSTALLATION: usize = 64;
+/// Maximum `schedule_id` byte length so derived `sched:<schedule_id>:<slot_ms>` occurrence/wake
+/// identifiers never exceed the 128-byte kernel wake ID limit (`6 + 96 + 1 + 20 = 123 <= 128`).
+pub const MAX_SCHEDULE_ID_LEN: usize = 96;
+/// Maximum `rule_id` byte length so derived route identifiers stay within 128 bytes.
+pub const MAX_RULE_ID_LEN: usize = 120;
 /// Stage 2 reserved entitlement schema identifier documented for future enforcement.
 pub const STAGE2_ATTESTATION_SCHEMA: &str = "chariox.developer-entitlement.v1";
 
@@ -164,9 +169,40 @@ pub struct FilteredEventMatch {
     pub owner_id: String,
     pub installation_id: String,
     pub rule_id: String,
+    pub route_id: Option<String>,
     pub source_event: String,
     pub target_event: String,
     pub attestation_ref: Option<String>,
+}
+
+/// Evaluation outcome when checking whether a specific inbox route has an explicitly
+/// associated event filter rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteFilterDecision {
+    /// No filter rule is explicitly associated with `(owner_id, installation_id, route_id)`.
+    /// Ordinary routes (including ones named `filter:...`) proceed normally.
+    NotFiltered,
+    /// An explicitly associated filter rule matched with active subscription standing.
+    Matched(FilteredEventMatch),
+    /// An explicitly associated filter rule exists, but did not match, is disabled,
+    /// or its installation lacks active subscription standing.
+    Suppressed,
+}
+
+/// Builds a canonical sample schedule payload matching the exact JSON contract emitted by
+/// [`ScheduledEventStore::poll_due_occurrences`], for registration-time schema validation.
+pub fn sample_schedule_payload(schedule_id: &str, event_name: &str, slot_ms: i64) -> Value {
+    let occurrence_id = format!("sched:{schedule_id}:{slot_ms}");
+    store::build_schedule_payload(
+        schedule_id,
+        &occurrence_id,
+        event_name,
+        slot_ms,
+        slot_ms,
+        0,
+        0,
+        false,
+    )
 }
 
 /// Durable SQLite-backed schedule & deterministic filter registry for App events.
@@ -231,6 +267,41 @@ impl ScheduledEventStore {
         store::is_subscription_active(&conn, owner_id, installation_id)
     }
 
+    /// Reads the full durable subscription standing row, if one has been recorded yet.
+    pub fn subscription_standing(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+    ) -> Result<Option<SubscriptionStanding>> {
+        let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::get_subscription_standing(&conn, owner_id, installation_id)
+    }
+
+    /// Lists all `(owner_id, installation_id)` pairs that currently have schedules,
+    /// outbox rows, filter rules, or subscription standing recorded in this store.
+    pub fn list_tracked_installations(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::list_tracked_installations(&conn)
+    }
+
+    /// Validates a schedule registration request (including `schedule_id` <= 96 bytes,
+    /// cadence bounds, and per-installation cap) WITHOUT mutating SQLite.
+    pub fn validate_schedule_request(
+        &self,
+        req: &UpsertScheduleRequest,
+        now_ms: i64,
+    ) -> Result<()> {
+        let _ = self.validate_and_compute_schedule(req, now_ms)?;
+        let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::check_schedule_limit(
+            &conn,
+            &req.owner_id,
+            &req.installation_id,
+            &req.schedule_id,
+            self.limits.max_schedules_per_installation,
+        )
+    }
+
     /// Registers or updates a durable schedule after validating cadence, caps,
     /// and optional Stage 2 `attestation_ref`.
     pub fn upsert_schedule(
@@ -238,34 +309,8 @@ impl ScheduledEventStore {
         req: UpsertScheduleRequest,
         now_ms: i64,
     ) -> Result<EventScheduleRecord> {
-        validate_identifier(&req.owner_id, "owner_id")?;
-        validate_identifier(&req.installation_id, "installation_id")?;
-        validate_identifier(&req.schedule_id, "schedule_id")?;
-        validate_event_name(&req.event_name, "event_name")?;
-        validate_attestation_ref(req.attestation_ref.as_deref())?;
-
-        let (cron_expr, interval_ms, next_fire_at_ms) = match &req.spec {
-            ScheduleSpec::Interval { interval_ms } => {
-                if *interval_ms < self.limits.min_interval_ms {
-                    return Err(ScheduledEventError::IntervalTooShort {
-                        actual_ms: *interval_ms,
-                        min_ms: self.limits.min_interval_ms,
-                    });
-                }
-                let step = i64::try_from(*interval_ms).map_err(|_| {
-                    ScheduledEventError::InvalidSchedule("interval_ms exceeds i64".to_string())
-                })?;
-                let next = now_ms.checked_add(step).ok_or_else(|| {
-                    ScheduledEventError::InvalidSchedule("next_fire_at_ms overflow".to_string())
-                })?;
-                (None, Some(step), next)
-            }
-            ScheduleSpec::Cron { expr } => {
-                let parsed = CronSchedule::parse(expr)?;
-                let next = parsed.next_after_ms(now_ms)?;
-                (Some(expr.trim().to_string()), None, next)
-            }
-        };
+        let (cron_expr, interval_ms, next_fire_at_ms) =
+            self.validate_and_compute_schedule(&req, now_ms)?;
 
         let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
         store::upsert_schedule(
@@ -284,6 +329,41 @@ impl ScheduledEventStore {
                 max_per_installation: self.limits.max_schedules_per_installation,
             },
         )
+    }
+
+    fn validate_and_compute_schedule(
+        &self,
+        req: &UpsertScheduleRequest,
+        now_ms: i64,
+    ) -> Result<(Option<String>, Option<i64>, i64)> {
+        validate_identifier(&req.owner_id, "owner_id")?;
+        validate_identifier(&req.installation_id, "installation_id")?;
+        validate_identifier_max(&req.schedule_id, "schedule_id", MAX_SCHEDULE_ID_LEN)?;
+        validate_event_name(&req.event_name, "event_name")?;
+        validate_attestation_ref(req.attestation_ref.as_deref())?;
+
+        match &req.spec {
+            ScheduleSpec::Interval { interval_ms } => {
+                if *interval_ms < self.limits.min_interval_ms {
+                    return Err(ScheduledEventError::IntervalTooShort {
+                        actual_ms: *interval_ms,
+                        min_ms: self.limits.min_interval_ms,
+                    });
+                }
+                let step = i64::try_from(*interval_ms).map_err(|_| {
+                    ScheduledEventError::InvalidSchedule("interval_ms exceeds i64".to_string())
+                })?;
+                let next = now_ms.checked_add(step).ok_or_else(|| {
+                    ScheduledEventError::InvalidSchedule("next_fire_at_ms overflow".to_string())
+                })?;
+                Ok((None, Some(step), next))
+            }
+            ScheduleSpec::Cron { expr } => {
+                let parsed = CronSchedule::parse(expr)?;
+                let next = parsed.next_after_ms(now_ms)?;
+                Ok((Some(expr.trim().to_string()), None, next))
+            }
+        }
     }
 
     /// Enables or disables a single schedule. Re-enabling advances any stale `next_fire_at_ms`
@@ -358,27 +438,41 @@ impl ScheduledEventStore {
         )
     }
 
+    /// Validates a filter rule registration request (IDs, filter depth/clauses,
+    /// and per-installation cap) WITHOUT mutating SQLite.
+    pub fn validate_filter_rule_request(&self, req: &UpsertFilterRuleRequest) -> Result<()> {
+        let _ = self.validate_filter_rule_fields(req)?;
+        let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::check_filter_rule_limit(
+            &conn,
+            &req.owner_id,
+            &req.installation_id,
+            &req.rule_id,
+            self.limits.max_filter_rules_per_installation,
+        )
+    }
+
     /// Registers or updates a deterministic event filter rule (`capabilities.eventRouting`).
     pub fn upsert_filter_rule(
         &self,
         req: UpsertFilterRuleRequest,
         now_ms: i64,
     ) -> Result<EventFilterRuleRecord> {
-        validate_identifier(&req.owner_id, "owner_id")?;
-        validate_identifier(&req.installation_id, "installation_id")?;
-        validate_identifier(&req.rule_id, "rule_id")?;
-        validate_event_name(&req.source_event, "source_event")?;
-        validate_event_name(&req.target_event, "target_event")?;
-        validate_attestation_ref(req.attestation_ref.as_deref())?;
-        validate_filter(
-            &req.filter,
-            self.limits.max_filter_depth,
-            self.limits.max_filter_clauses,
-        )?;
+        self.upsert_filter_rule_with_route(req, None, now_ms)
+    }
 
-        let filter_json = serde_json::to_string(&req.filter).map_err(|err| {
-            ScheduledEventError::InvalidFilter(format!("cannot serialize filter: {err}"))
-        })?;
+    /// Registers or updates a deterministic event filter rule explicitly associated with
+    /// an inbox `route_id` (stored directly in SQLite; never inferred from route ID prefixes).
+    pub fn upsert_filter_rule_with_route(
+        &self,
+        req: UpsertFilterRuleRequest,
+        route_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<EventFilterRuleRecord> {
+        if let Some(rid) = route_id {
+            validate_identifier(rid, "route_id")?;
+        }
+        let filter_json = self.validate_filter_rule_fields(&req)?;
 
         let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
         store::upsert_filter_rule(
@@ -387,6 +481,7 @@ impl ScheduledEventStore {
                 owner_id: &req.owner_id,
                 installation_id: &req.installation_id,
                 rule_id: &req.rule_id,
+                route_id,
                 source_event: &req.source_event,
                 target_event: &req.target_event,
                 filter_json: &filter_json,
@@ -398,6 +493,23 @@ impl ScheduledEventStore {
         )
     }
 
+    fn validate_filter_rule_fields(&self, req: &UpsertFilterRuleRequest) -> Result<String> {
+        validate_identifier(&req.owner_id, "owner_id")?;
+        validate_identifier(&req.installation_id, "installation_id")?;
+        validate_identifier_max(&req.rule_id, "rule_id", MAX_RULE_ID_LEN)?;
+        validate_event_name(&req.source_event, "source_event")?;
+        validate_event_name(&req.target_event, "target_event")?;
+        validate_attestation_ref(req.attestation_ref.as_deref())?;
+        validate_filter(
+            &req.filter,
+            self.limits.max_filter_depth,
+            self.limits.max_filter_clauses,
+        )?;
+        serde_json::to_string(&req.filter).map_err(|err| {
+            ScheduledEventError::InvalidFilter(format!("cannot serialize filter: {err}"))
+        })
+    }
+
     /// Lists all filter rules for `(owner_id, installation_id)`.
     pub fn list_filter_rules(
         &self,
@@ -406,6 +518,56 @@ impl ScheduledEventStore {
     ) -> Result<Vec<EventFilterRuleRecord>> {
         let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
         store::list_filter_rules(&conn, owner_id, installation_id)
+    }
+
+    /// Evaluates whether a delivery arriving on `(owner_id, installation_id, route_id)` is
+    /// governed by an explicitly associated filter rule. Routes without an explicit association
+    /// (including ordinary routes legitimately named `filter:...`) return `NotFiltered`.
+    pub fn evaluate_rule_for_route(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        route_id: &str,
+        source_event: &str,
+        payload: &Value,
+    ) -> Result<RouteFilterDecision> {
+        let (rule_opt, active) = {
+            let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+            let rule =
+                store::find_filter_rule_by_route(&conn, owner_id, installation_id, route_id)?;
+            if rule.is_none() {
+                return Ok(RouteFilterDecision::NotFiltered);
+            }
+            let active = store::is_subscription_active(&conn, owner_id, installation_id)?;
+            (rule, active)
+        };
+        let Some(rule) = rule_opt else {
+            return Ok(RouteFilterDecision::NotFiltered);
+        };
+        if !rule.enabled || !active || rule.source_event != source_event {
+            return Ok(RouteFilterDecision::Suppressed);
+        }
+        let expr: EventFilterExpr = serde_json::from_str(&rule.filter_json).map_err(|err| {
+            ScheduledEventError::InvalidFilter(format!("corrupt stored filter: {err}"))
+        })?;
+        validate_filter(
+            &expr,
+            self.limits.max_filter_depth,
+            self.limits.max_filter_clauses,
+        )?;
+        if expr.matches(payload) {
+            Ok(RouteFilterDecision::Matched(FilteredEventMatch {
+                owner_id: rule.owner_id,
+                installation_id: rule.installation_id,
+                rule_id: rule.rule_id,
+                route_id: rule.route_id,
+                source_event: rule.source_event,
+                target_event: rule.target_event,
+                attestation_ref: rule.attestation_ref,
+            }))
+        } else {
+            Ok(RouteFilterDecision::Suppressed)
+        }
     }
 
     /// Evaluates an incoming event payload from a standalone Event Generator against all
@@ -435,6 +597,7 @@ impl ScheduledEventStore {
                     owner_id: rule.owner_id,
                     installation_id: rule.installation_id,
                     rule_id: rule.rule_id,
+                    route_id: rule.route_id,
                     source_event: rule.source_event,
                     target_event: rule.target_event,
                     attestation_ref: rule.attestation_ref,
@@ -446,14 +609,18 @@ impl ScheduledEventStore {
 }
 
 fn validate_identifier(value: &str, field: &str) -> Result<()> {
+    validate_identifier_max(value, field, 128)
+}
+
+fn validate_identifier_max(value: &str, field: &str, max_len: usize) -> Result<()> {
     if value.is_empty()
-        || value.len() > 128
+        || value.len() > max_len
         || !value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
     {
         return Err(ScheduledEventError::InvalidSchedule(format!(
-            "{field} must be 1..=128 safe identifier characters"
+            "{field} must be 1..={max_len} safe identifier characters"
         )));
     }
     Ok(())

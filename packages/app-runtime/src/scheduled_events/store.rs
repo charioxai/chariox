@@ -29,6 +29,8 @@ pub struct EventFilterRuleRecord {
     pub owner_id: String,
     pub installation_id: String,
     pub rule_id: String,
+    /// Explicit inbox route associated with this filter rule (never inferred from route ID prefixes).
+    pub route_id: Option<String>,
     pub source_event: String,
     pub target_event: String,
     pub filter_json: String,
@@ -65,6 +67,7 @@ pub(super) struct UpsertFilterRuleRow<'a> {
     pub owner_id: &'a str,
     pub installation_id: &'a str,
     pub rule_id: &'a str,
+    pub route_id: Option<&'a str>,
     pub source_event: &'a str,
     pub target_event: &'a str,
     pub filter_json: &'a str,
@@ -119,6 +122,7 @@ pub fn create_tables_sql() -> &'static str {
         owner_id TEXT NOT NULL,
         installation_id TEXT NOT NULL,
         rule_id TEXT NOT NULL,
+        route_id TEXT,
         source_event TEXT NOT NULL,
         target_event TEXT NOT NULL,
         filter_json TEXT NOT NULL,
@@ -129,6 +133,9 @@ pub fn create_tables_sql() -> &'static str {
     );
     CREATE INDEX IF NOT EXISTS idx_app_event_filter_rules_source
         ON app_event_filter_rules (owner_id, source_event, enabled);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_app_event_filter_rules_route
+        ON app_event_filter_rules (owner_id, installation_id, route_id)
+        WHERE route_id IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS app_event_subscriptions (
         owner_id TEXT NOT NULL,
@@ -150,6 +157,112 @@ pub(super) fn configure_connection(conn: &Connection) -> Result<()> {
 
 pub(super) fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(create_tables_sql())?;
+    Ok(())
+}
+
+pub(super) fn get_subscription_standing(
+    conn: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+) -> Result<Option<SubscriptionStanding>> {
+    conn.query_row(
+        "SELECT owner_id, installation_id, active, updated_at_ms
+         FROM app_event_subscriptions
+         WHERE owner_id = ?1 AND installation_id = ?2",
+        params![owner_id, installation_id],
+        |row| {
+            Ok(SubscriptionStanding {
+                owner_id: row.get(0)?,
+                installation_id: row.get(1)?,
+                active: row.get::<_, i64>(2)? != 0,
+                updated_at_ms: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub(super) fn list_tracked_installations(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT owner_id, installation_id FROM app_event_schedules
+         UNION
+         SELECT owner_id, installation_id FROM app_event_schedule_outbox
+         UNION
+         SELECT owner_id, installation_id FROM app_event_filter_rules
+         UNION
+         SELECT owner_id, installation_id FROM app_event_subscriptions
+         ORDER BY owner_id ASC, installation_id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub(super) fn check_schedule_limit(
+    conn: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+    schedule_id: &str,
+    max_per_installation: usize,
+) -> Result<()> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM app_event_schedules
+             WHERE owner_id = ?1 AND installation_id = ?2 AND schedule_id = ?3",
+            params![owner_id, installation_id, schedule_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !exists {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM app_event_schedules
+             WHERE owner_id = ?1 AND installation_id = ?2",
+            params![owner_id, installation_id],
+            |r| r.get(0),
+        )?;
+        if (count as usize) >= max_per_installation {
+            return Err(ScheduledEventError::ScheduleLimitExceeded {
+                max: max_per_installation,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_filter_rule_limit(
+    conn: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+    rule_id: &str,
+    max_per_installation: usize,
+) -> Result<()> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM app_event_filter_rules
+             WHERE owner_id = ?1 AND installation_id = ?2 AND rule_id = ?3",
+            params![owner_id, installation_id, rule_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !exists {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM app_event_filter_rules
+             WHERE owner_id = ?1 AND installation_id = ?2",
+            params![owner_id, installation_id],
+            |r| r.get(0),
+        )?;
+        if (count as usize) >= max_per_installation {
+            return Err(ScheduledEventError::FilterRuleLimitExceeded {
+                max: max_per_installation,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -394,16 +507,16 @@ pub(super) fn poll_due_occurrences(
             .missed_fires
             .saturating_add(advanced.missed_fires_in_gap);
         let occurrence_id = format!("sched:{}:{}", rec.schedule_id, advanced.slot_ms);
-        let payload = json!({
-            "scheduleId": rec.schedule_id,
-            "occurrenceId": occurrence_id,
-            "eventName": rec.event_name,
-            "slotMs": advanced.slot_ms,
-            "firedAtMs": now_ms,
-            "missedFires": advanced.missed_fires_in_gap,
-            "totalMissedFires": total_missed,
-            "missedFiresTruncated": advanced.missed_fires_truncated,
-        });
+        let payload = build_schedule_payload(
+            &rec.schedule_id,
+            &occurrence_id,
+            &rec.event_name,
+            advanced.slot_ms,
+            now_ms,
+            advanced.missed_fires_in_gap,
+            total_missed,
+            advanced.missed_fires_truncated,
+        );
         let payload_json = payload.to_string();
 
         // Persist the due occurrence in the durable outbox BEFORE advancing the schedule
@@ -497,6 +610,29 @@ fn list_pending_outbox_in_conn(conn: &Connection) -> Result<Vec<DueOccurrence>> 
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_schedule_payload(
+    schedule_id: &str,
+    occurrence_id: &str,
+    event_name: &str,
+    slot_ms: i64,
+    fired_at_ms: i64,
+    missed_fires_in_gap: u64,
+    total_missed_fires: u64,
+    missed_fires_truncated: bool,
+) -> Value {
+    json!({
+        "scheduleId": schedule_id,
+        "occurrenceId": occurrence_id,
+        "eventName": event_name,
+        "slotMs": slot_ms,
+        "firedAtMs": fired_at_ms,
+        "missedFires": missed_fires_in_gap,
+        "totalMissedFires": total_missed_fires,
+        "missedFiresTruncated": missed_fires_truncated,
+    })
+}
+
 pub(super) fn upsert_filter_rule(
     conn: &mut Connection,
     row: UpsertFilterRuleRow<'_>,
@@ -528,10 +664,11 @@ pub(super) fn upsert_filter_rule(
 
     tx.execute(
         "INSERT INTO app_event_filter_rules (
-            owner_id, installation_id, rule_id, source_event, target_event,
+            owner_id, installation_id, rule_id, route_id, source_event, target_event,
             filter_json, enabled, attestation_ref, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(owner_id, installation_id, rule_id) DO UPDATE SET
+            route_id = COALESCE(excluded.route_id, app_event_filter_rules.route_id),
             source_event = excluded.source_event,
             target_event = excluded.target_event,
             filter_json = excluded.filter_json,
@@ -541,6 +678,7 @@ pub(super) fn upsert_filter_rule(
             row.owner_id,
             row.installation_id,
             row.rule_id,
+            row.route_id,
             row.source_event,
             row.target_event,
             row.filter_json,
@@ -552,7 +690,7 @@ pub(super) fn upsert_filter_rule(
 
     let saved = tx
         .query_row(
-            "SELECT owner_id, installation_id, rule_id, source_event, target_event,
+            "SELECT owner_id, installation_id, rule_id, route_id, source_event, target_event,
                     filter_json, enabled, attestation_ref, created_at_ms
              FROM app_event_filter_rules
              WHERE owner_id = ?1 AND installation_id = ?2 AND rule_id = ?3",
@@ -571,7 +709,7 @@ pub(super) fn list_filter_rules(
     installation_id: &str,
 ) -> Result<Vec<EventFilterRuleRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT owner_id, installation_id, rule_id, source_event, target_event,
+        "SELECT owner_id, installation_id, rule_id, route_id, source_event, target_event,
                 filter_json, enabled, attestation_ref, created_at_ms
          FROM app_event_filter_rules
          WHERE owner_id = ?1 AND installation_id = ?2
@@ -585,13 +723,31 @@ pub(super) fn list_filter_rules(
     Ok(out)
 }
 
+pub(super) fn find_filter_rule_by_route(
+    conn: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+    route_id: &str,
+) -> Result<Option<EventFilterRuleRecord>> {
+    conn.query_row(
+        "SELECT owner_id, installation_id, rule_id, route_id, source_event, target_event,
+                filter_json, enabled, attestation_ref, created_at_ms
+         FROM app_event_filter_rules
+         WHERE owner_id = ?1 AND installation_id = ?2 AND route_id = ?3",
+        params![owner_id, installation_id, route_id],
+        parse_filter_rule_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 pub(super) fn list_eligible_filter_rules_for_event(
     conn: &Connection,
     owner_id: &str,
     source_event: &str,
 ) -> Result<Vec<EventFilterRuleRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT r.owner_id, r.installation_id, r.rule_id, r.source_event, r.target_event,
+        "SELECT r.owner_id, r.installation_id, r.rule_id, r.route_id, r.source_event, r.target_event,
                 r.filter_json, r.enabled, r.attestation_ref, r.created_at_ms
          FROM app_event_filter_rules r
          INNER JOIN app_event_subscriptions sub
@@ -726,11 +882,12 @@ fn parse_filter_rule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventFilte
         owner_id: row.get(0)?,
         installation_id: row.get(1)?,
         rule_id: row.get(2)?,
-        source_event: row.get(3)?,
-        target_event: row.get(4)?,
-        filter_json: row.get(5)?,
-        enabled: row.get::<_, i64>(6)? != 0,
-        attestation_ref: row.get(7)?,
-        created_at_ms: row.get(8)?,
+        route_id: row.get(3)?,
+        source_event: row.get(4)?,
+        target_event: row.get(5)?,
+        filter_json: row.get(6)?,
+        enabled: row.get::<_, i64>(7)? != 0,
+        attestation_ref: row.get(8)?,
+        created_at_ms: row.get(9)?,
     })
 }
