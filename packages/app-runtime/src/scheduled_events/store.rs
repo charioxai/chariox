@@ -1,0 +1,636 @@
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+
+use super::cron::{advance_interval_coalesced, rearm_interval_future, CronSchedule};
+use super::{DueOccurrence, Result, ScheduledEventError};
+
+/// Persisted schedule record in `app_event_schedules`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventScheduleRecord {
+    pub owner_id: String,
+    pub installation_id: String,
+    pub schedule_id: String,
+    pub event_name: String,
+    pub cron_expr: Option<String>,
+    pub interval_ms: Option<i64>,
+    pub filter_json: Option<String>,
+    pub enabled: bool,
+    pub subscription_gated: bool,
+    /// Reserved Stage 2 developer entitlement attestation metadata slot.
+    pub attestation_ref: Option<String>,
+    pub next_fire_at_ms: i64,
+    pub last_fired_at_ms: Option<i64>,
+    pub missed_fires: u64,
+    pub created_at_ms: i64,
+}
+
+/// Persisted deterministic event filter rule in `app_event_filter_rules`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventFilterRuleRecord {
+    pub owner_id: String,
+    pub installation_id: String,
+    pub rule_id: String,
+    pub source_event: String,
+    pub target_event: String,
+    pub filter_json: String,
+    pub enabled: bool,
+    pub subscription_gated: bool,
+    /// Reserved Stage 2 developer entitlement attestation metadata slot.
+    pub attestation_ref: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Durable subscription/standing state for `(owner_id, installation_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionStanding {
+    pub owner_id: String,
+    pub installation_id: String,
+    pub active: bool,
+    pub updated_at_ms: i64,
+}
+
+pub(super) struct UpsertScheduleRow<'a> {
+    pub owner_id: &'a str,
+    pub installation_id: &'a str,
+    pub schedule_id: &'a str,
+    pub event_name: &'a str,
+    pub cron_expr: Option<&'a str>,
+    pub interval_ms: Option<i64>,
+    pub filter_json: Option<&'a str>,
+    pub enabled: bool,
+    pub subscription_gated: bool,
+    pub attestation_ref: Option<&'a str>,
+    pub next_fire_at_ms: i64,
+    pub now_ms: i64,
+    pub max_per_installation: usize,
+}
+
+pub(super) struct UpsertFilterRuleRow<'a> {
+    pub owner_id: &'a str,
+    pub installation_id: &'a str,
+    pub rule_id: &'a str,
+    pub source_event: &'a str,
+    pub target_event: &'a str,
+    pub filter_json: &'a str,
+    pub enabled: bool,
+    pub subscription_gated: bool,
+    pub attestation_ref: Option<&'a str>,
+    pub now_ms: i64,
+    pub max_per_installation: usize,
+}
+
+pub fn create_tables_sql() -> &'static str {
+    "CREATE TABLE IF NOT EXISTS app_event_schedules (
+        owner_id TEXT NOT NULL,
+        installation_id TEXT NOT NULL,
+        schedule_id TEXT NOT NULL,
+        event_name TEXT NOT NULL,
+        cron_expr TEXT,
+        interval_ms INTEGER,
+        filter_json TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        subscription_gated INTEGER NOT NULL DEFAULT 1 CHECK (subscription_gated IN (0, 1)),
+        attestation_ref TEXT,
+        next_fire_at_ms INTEGER NOT NULL,
+        last_fired_at_ms INTEGER,
+        missed_fires INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (owner_id, installation_id, schedule_id),
+        CHECK ((cron_expr IS NOT NULL AND interval_ms IS NULL)
+            OR (cron_expr IS NULL AND interval_ms IS NOT NULL))
+    );
+    CREATE INDEX IF NOT EXISTS idx_app_event_schedules_due
+        ON app_event_schedules (enabled, next_fire_at_ms);
+
+    CREATE TABLE IF NOT EXISTS app_event_filter_rules (
+        owner_id TEXT NOT NULL,
+        installation_id TEXT NOT NULL,
+        rule_id TEXT NOT NULL,
+        source_event TEXT NOT NULL,
+        target_event TEXT NOT NULL,
+        filter_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        subscription_gated INTEGER NOT NULL DEFAULT 1 CHECK (subscription_gated IN (0, 1)),
+        attestation_ref TEXT,
+        created_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (owner_id, installation_id, rule_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_app_event_filter_rules_source
+        ON app_event_filter_rules (owner_id, source_event, enabled);
+
+    CREATE TABLE IF NOT EXISTS app_event_subscriptions (
+        owner_id TEXT NOT NULL,
+        installation_id TEXT NOT NULL,
+        active INTEGER NOT NULL CHECK (active IN (0, 1)),
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (owner_id, installation_id)
+    );"
+}
+
+pub(super) fn configure_connection(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    Ok(())
+}
+
+pub(super) fn init_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(create_tables_sql())?;
+    Ok(())
+}
+
+pub(super) fn is_subscription_active(
+    conn: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+) -> Result<bool> {
+    let active: Option<i64> = conn
+        .query_row(
+            "SELECT active FROM app_event_subscriptions WHERE owner_id = ?1 AND installation_id = ?2",
+            params![owner_id, installation_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(active == Some(1))
+}
+
+pub(super) fn set_subscription_active(
+    conn: &mut Connection,
+    owner_id: &str,
+    installation_id: &str,
+    active: bool,
+    now_ms: i64,
+) -> Result<SubscriptionStanding> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let was_active: bool = tx
+        .query_row(
+            "SELECT active FROM app_event_subscriptions WHERE owner_id = ?1 AND installation_id = ?2",
+            params![owner_id, installation_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        == Some(1);
+
+    tx.execute(
+        "INSERT INTO app_event_subscriptions (owner_id, installation_id, active, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(owner_id, installation_id) DO UPDATE SET
+             active = excluded.active,
+             updated_at_ms = excluded.updated_at_ms",
+        params![owner_id, installation_id, i64::from(active), now_ms],
+    )?;
+
+    // When transitioning from inactive -> active, advance any stale next_fire_at_ms <= now_ms
+    // to the next future slot without emitting a burst catch-up.
+    if active && !was_active {
+        rearm_stale_schedules_in_tx(&tx, owner_id, installation_id, now_ms)?;
+    }
+
+    tx.commit()?;
+    Ok(SubscriptionStanding {
+        owner_id: owner_id.to_string(),
+        installation_id: installation_id.to_string(),
+        active,
+        updated_at_ms: now_ms,
+    })
+}
+
+pub(super) fn upsert_schedule(
+    conn: &mut Connection,
+    row: UpsertScheduleRow<'_>,
+) -> Result<EventScheduleRecord> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT 1 FROM app_event_schedules
+             WHERE owner_id = ?1 AND installation_id = ?2 AND schedule_id = ?3",
+            params![row.owner_id, row.installation_id, row.schedule_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+
+    if !exists {
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM app_event_schedules
+             WHERE owner_id = ?1 AND installation_id = ?2",
+            params![row.owner_id, row.installation_id],
+            |r| r.get(0),
+        )?;
+        if (count as usize) >= row.max_per_installation {
+            return Err(ScheduledEventError::ScheduleLimitExceeded {
+                max: row.max_per_installation,
+            });
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO app_event_schedules (
+            owner_id, installation_id, schedule_id, event_name,
+            cron_expr, interval_ms, filter_json, enabled, subscription_gated,
+            attestation_ref, next_fire_at_ms, last_fired_at_ms, missed_fires, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, 0, ?12)
+         ON CONFLICT(owner_id, installation_id, schedule_id) DO UPDATE SET
+            event_name = excluded.event_name,
+            cron_expr = excluded.cron_expr,
+            interval_ms = excluded.interval_ms,
+            filter_json = excluded.filter_json,
+            enabled = excluded.enabled,
+            subscription_gated = excluded.subscription_gated,
+            attestation_ref = excluded.attestation_ref,
+            next_fire_at_ms = excluded.next_fire_at_ms",
+        params![
+            row.owner_id,
+            row.installation_id,
+            row.schedule_id,
+            row.event_name,
+            row.cron_expr,
+            row.interval_ms,
+            row.filter_json,
+            i64::from(row.enabled),
+            i64::from(row.subscription_gated),
+            row.attestation_ref,
+            row.next_fire_at_ms,
+            row.now_ms,
+        ],
+    )?;
+
+    let saved = get_schedule_in_tx(&tx, row.owner_id, row.installation_id, row.schedule_id)?;
+    tx.commit()?;
+    Ok(saved)
+}
+
+pub(super) fn set_schedule_enabled(
+    conn: &mut Connection,
+    owner_id: &str,
+    installation_id: &str,
+    schedule_id: &str,
+    enabled: bool,
+    now_ms: i64,
+) -> Result<EventScheduleRecord> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = get_schedule_in_tx(&tx, owner_id, installation_id, schedule_id)?;
+    let next_fire = if enabled && !existing.enabled && existing.next_fire_at_ms <= now_ms {
+        rearm_one_schedule_future(&existing, now_ms)?
+    } else {
+        existing.next_fire_at_ms
+    };
+    tx.execute(
+        "UPDATE app_event_schedules
+         SET enabled = ?1, next_fire_at_ms = ?2
+         WHERE owner_id = ?3 AND installation_id = ?4 AND schedule_id = ?5",
+        params![
+            i64::from(enabled),
+            next_fire,
+            owner_id,
+            installation_id,
+            schedule_id,
+        ],
+    )?;
+    let updated = get_schedule_in_tx(&tx, owner_id, installation_id, schedule_id)?;
+    tx.commit()?;
+    Ok(updated)
+}
+
+pub(super) fn list_schedules(
+    conn: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+) -> Result<Vec<EventScheduleRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT owner_id, installation_id, schedule_id, event_name,
+                cron_expr, interval_ms, filter_json, enabled, subscription_gated,
+                attestation_ref, next_fire_at_ms, last_fired_at_ms, missed_fires, created_at_ms
+         FROM app_event_schedules
+         WHERE owner_id = ?1 AND installation_id = ?2
+         ORDER BY created_at_ms ASC, schedule_id ASC",
+    )?;
+    let rows = stmt.query_map(params![owner_id, installation_id], parse_schedule_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub(super) fn remove_installation(
+    conn: &mut Connection,
+    owner_id: &str,
+    installation_id: &str,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "DELETE FROM app_event_schedules WHERE owner_id = ?1 AND installation_id = ?2",
+        params![owner_id, installation_id],
+    )?;
+    tx.execute(
+        "DELETE FROM app_event_filter_rules WHERE owner_id = ?1 AND installation_id = ?2",
+        params![owner_id, installation_id],
+    )?;
+    tx.execute(
+        "DELETE FROM app_event_subscriptions WHERE owner_id = ?1 AND installation_id = ?2",
+        params![owner_id, installation_id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn poll_due_occurrences(
+    conn: &mut Connection,
+    now_ms: i64,
+) -> Result<Vec<DueOccurrence>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let due_records = {
+        let mut stmt = tx.prepare(
+            "SELECT s.owner_id, s.installation_id, s.schedule_id, s.event_name,
+                    s.cron_expr, s.interval_ms, s.filter_json, s.enabled, s.subscription_gated,
+                    s.attestation_ref, s.next_fire_at_ms, s.last_fired_at_ms, s.missed_fires, s.created_at_ms
+             FROM app_event_schedules s
+             LEFT JOIN app_event_subscriptions sub
+               ON sub.owner_id = s.owner_id AND sub.installation_id = s.installation_id
+             WHERE s.enabled = 1
+               AND s.next_fire_at_ms <= ?1
+               AND (s.subscription_gated = 0 OR COALESCE(sub.active, 0) = 1)
+             ORDER BY s.next_fire_at_ms ASC, s.owner_id ASC, s.installation_id ASC, s.schedule_id ASC",
+        )?;
+        let rows = stmt.query_map(params![now_ms], parse_schedule_row)?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row?);
+        }
+        list
+    };
+
+    let mut occurrences = Vec::with_capacity(due_records.len());
+    for rec in due_records {
+        let advanced = if let Some(interval_ms) = rec.interval_ms {
+            advance_interval_coalesced(rec.next_fire_at_ms, interval_ms, now_ms)?
+        } else if let Some(cron_expr) = &rec.cron_expr {
+            let parsed = CronSchedule::parse(cron_expr)?;
+            parsed.advance_coalesced(rec.next_fire_at_ms, now_ms)?
+        } else {
+            return Err(ScheduledEventError::InvalidSchedule(
+                "schedule missing both cron_expr and interval_ms".to_string(),
+            ));
+        };
+
+        let total_missed = rec
+            .missed_fires
+            .saturating_add(advanced.missed_fires_in_gap);
+        tx.execute(
+            "UPDATE app_event_schedules
+             SET next_fire_at_ms = ?1,
+                 last_fired_at_ms = ?2,
+                 missed_fires = ?3
+             WHERE owner_id = ?4 AND installation_id = ?5 AND schedule_id = ?6",
+            params![
+                advanced.next_fire_at_ms,
+                advanced.slot_ms,
+                total_missed as i64,
+                rec.owner_id,
+                rec.installation_id,
+                rec.schedule_id,
+            ],
+        )?;
+
+        occurrences.push(DueOccurrence {
+            occurrence_id: format!("sched:{}:{}", rec.schedule_id, advanced.slot_ms),
+            owner_id: rec.owner_id,
+            installation_id: rec.installation_id,
+            schedule_id: rec.schedule_id,
+            event_name: rec.event_name,
+            slot_ms: advanced.slot_ms,
+            missed_fires_in_gap: advanced.missed_fires_in_gap,
+            total_missed_fires: total_missed,
+            next_fire_at_ms: advanced.next_fire_at_ms,
+            attestation_ref: rec.attestation_ref,
+        });
+    }
+
+    tx.commit()?;
+    Ok(occurrences)
+}
+
+pub(super) fn upsert_filter_rule(
+    conn: &mut Connection,
+    row: UpsertFilterRuleRow<'_>,
+) -> Result<EventFilterRuleRecord> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT 1 FROM app_event_filter_rules
+             WHERE owner_id = ?1 AND installation_id = ?2 AND rule_id = ?3",
+            params![row.owner_id, row.installation_id, row.rule_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+
+    if !exists {
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM app_event_filter_rules
+             WHERE owner_id = ?1 AND installation_id = ?2",
+            params![row.owner_id, row.installation_id],
+            |r| r.get(0),
+        )?;
+        if (count as usize) >= row.max_per_installation {
+            return Err(ScheduledEventError::FilterRuleLimitExceeded {
+                max: row.max_per_installation,
+            });
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO app_event_filter_rules (
+            owner_id, installation_id, rule_id, source_event, target_event,
+            filter_json, enabled, subscription_gated, attestation_ref, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(owner_id, installation_id, rule_id) DO UPDATE SET
+            source_event = excluded.source_event,
+            target_event = excluded.target_event,
+            filter_json = excluded.filter_json,
+            enabled = excluded.enabled,
+            subscription_gated = excluded.subscription_gated,
+            attestation_ref = excluded.attestation_ref",
+        params![
+            row.owner_id,
+            row.installation_id,
+            row.rule_id,
+            row.source_event,
+            row.target_event,
+            row.filter_json,
+            i64::from(row.enabled),
+            i64::from(row.subscription_gated),
+            row.attestation_ref,
+            row.now_ms,
+        ],
+    )?;
+
+    let saved = tx
+        .query_row(
+            "SELECT owner_id, installation_id, rule_id, source_event, target_event,
+                    filter_json, enabled, subscription_gated, attestation_ref, created_at_ms
+             FROM app_event_filter_rules
+             WHERE owner_id = ?1 AND installation_id = ?2 AND rule_id = ?3",
+            params![row.owner_id, row.installation_id, row.rule_id],
+            parse_filter_rule_row,
+        )
+        .optional()?
+        .ok_or(ScheduledEventError::FilterRuleNotFound)?;
+    tx.commit()?;
+    Ok(saved)
+}
+
+pub(super) fn list_filter_rules(
+    conn: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+) -> Result<Vec<EventFilterRuleRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT owner_id, installation_id, rule_id, source_event, target_event,
+                filter_json, enabled, subscription_gated, attestation_ref, created_at_ms
+         FROM app_event_filter_rules
+         WHERE owner_id = ?1 AND installation_id = ?2
+         ORDER BY created_at_ms ASC, rule_id ASC",
+    )?;
+    let rows = stmt.query_map(params![owner_id, installation_id], parse_filter_rule_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub(super) fn list_eligible_filter_rules_for_event(
+    conn: &Connection,
+    owner_id: &str,
+    source_event: &str,
+) -> Result<Vec<EventFilterRuleRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.owner_id, r.installation_id, r.rule_id, r.source_event, r.target_event,
+                r.filter_json, r.enabled, r.subscription_gated, r.attestation_ref, r.created_at_ms
+         FROM app_event_filter_rules r
+         LEFT JOIN app_event_subscriptions sub
+           ON sub.owner_id = r.owner_id AND sub.installation_id = r.installation_id
+         WHERE r.owner_id = ?1
+           AND r.source_event = ?2
+           AND r.enabled = 1
+           AND (r.subscription_gated = 0 OR COALESCE(sub.active, 0) = 1)
+         ORDER BY r.installation_id ASC, r.rule_id ASC",
+    )?;
+    let rows = stmt.query_map(params![owner_id, source_event], parse_filter_rule_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn rearm_stale_schedules_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    owner_id: &str,
+    installation_id: &str,
+    now_ms: i64,
+) -> Result<()> {
+    let stale = {
+        let mut stmt = tx.prepare(
+            "SELECT owner_id, installation_id, schedule_id, event_name,
+                    cron_expr, interval_ms, filter_json, enabled, subscription_gated,
+                    attestation_ref, next_fire_at_ms, last_fired_at_ms, missed_fires, created_at_ms
+             FROM app_event_schedules
+             WHERE owner_id = ?1 AND installation_id = ?2 AND next_fire_at_ms <= ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![owner_id, installation_id, now_ms],
+            parse_schedule_row,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    for rec in stale {
+        let next_future = rearm_one_schedule_future(&rec, now_ms)?;
+        tx.execute(
+            "UPDATE app_event_schedules
+             SET next_fire_at_ms = ?1
+             WHERE owner_id = ?2 AND installation_id = ?3 AND schedule_id = ?4",
+            params![
+                next_future,
+                rec.owner_id,
+                rec.installation_id,
+                rec.schedule_id
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn rearm_one_schedule_future(rec: &EventScheduleRecord, now_ms: i64) -> Result<i64> {
+    if let Some(interval_ms) = rec.interval_ms {
+        rearm_interval_future(rec.next_fire_at_ms, interval_ms, now_ms)
+    } else if let Some(cron_expr) = &rec.cron_expr {
+        let parsed = CronSchedule::parse(cron_expr)?;
+        parsed.next_after_ms(now_ms)
+    } else {
+        Err(ScheduledEventError::InvalidSchedule(
+            "schedule missing cadence".to_string(),
+        ))
+    }
+}
+
+fn get_schedule_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    owner_id: &str,
+    installation_id: &str,
+    schedule_id: &str,
+) -> Result<EventScheduleRecord> {
+    tx.query_row(
+        "SELECT owner_id, installation_id, schedule_id, event_name,
+                cron_expr, interval_ms, filter_json, enabled, subscription_gated,
+                attestation_ref, next_fire_at_ms, last_fired_at_ms, missed_fires, created_at_ms
+         FROM app_event_schedules
+         WHERE owner_id = ?1 AND installation_id = ?2 AND schedule_id = ?3",
+        params![owner_id, installation_id, schedule_id],
+        parse_schedule_row,
+    )
+    .optional()?
+    .ok_or(ScheduledEventError::ScheduleNotFound)
+}
+
+fn parse_schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventScheduleRecord> {
+    Ok(EventScheduleRecord {
+        owner_id: row.get(0)?,
+        installation_id: row.get(1)?,
+        schedule_id: row.get(2)?,
+        event_name: row.get(3)?,
+        cron_expr: row.get(4)?,
+        interval_ms: row.get(5)?,
+        filter_json: row.get(6)?,
+        enabled: row.get::<_, i64>(7)? != 0,
+        subscription_gated: row.get::<_, i64>(8)? != 0,
+        attestation_ref: row.get(9)?,
+        next_fire_at_ms: row.get(10)?,
+        last_fired_at_ms: row.get(11)?,
+        missed_fires: row.get::<_, i64>(12)?.max(0) as u64,
+        created_at_ms: row.get(13)?,
+    })
+}
+
+fn parse_filter_rule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventFilterRuleRecord> {
+    Ok(EventFilterRuleRecord {
+        owner_id: row.get(0)?,
+        installation_id: row.get(1)?,
+        rule_id: row.get(2)?,
+        source_event: row.get(3)?,
+        target_event: row.get(4)?,
+        filter_json: row.get(5)?,
+        enabled: row.get::<_, i64>(6)? != 0,
+        subscription_gated: row.get::<_, i64>(7)? != 0,
+        attestation_ref: row.get(8)?,
+        created_at_ms: row.get(9)?,
+    })
+}
