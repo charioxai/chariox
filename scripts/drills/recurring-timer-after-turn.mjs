@@ -15,8 +15,9 @@
 // turn to the end of the drill's settle, and on fires that share a prompt.
 // Run: node scripts/drills/recurring-timer-after-turn.mjs --kernel-binary <path> --state-root <dir under ~/.chariox/dev>
 //      --evidence-dir <dir> [--provider opencode|codex] [--codex-profile-path <CODEX_HOME>] [--model <model>] [--observe-ms 270000]
+//      [--opencode-auth <auth.json of a signed-in OpenCode account, e.g. with --model opencode-go/glm-5.3-flash>]
 import { execFileSync } from "node:child_process"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, mkdirSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { submitPromptRequest } from "../../packages/kernel-client/dist/ipc-requests.js"
@@ -32,6 +33,13 @@ const variant = provider === "codex" ? "low" : null
 const LABEL = "R619-EVERY"
 const TOLERANCE_MS = 15000
 const k = await startDrillKernel({ label: "r619", binary: need("--kernel-binary"), stateRoot: need("--state-root"), evidence, extraEnv: { CHARIOX_ROOM_AGENT_TOOLS: "1", CHARIOX_OPENCODE_BIN: process.env.CHARIOX_DRILL_OPENCODE ?? "/usr/local/bin/opencode" } })
+// An OpenCode account the person signed in (`opencode auth login`), placed in the drill kernel's home before the agent starts.
+if (flags.get("--opencode-auth")) {
+  const data = join(k.dir, "home", ".local", "share", "opencode")
+  mkdirSync(data, { recursive: true, mode: 0o700 })
+  copyFileSync(need("--opencode-auth"), join(data, "auth.json"))
+  chmodSync(join(data, "auth.json"), 0o600)
+}
 const results = []
 let exitCode = 0
 const cell = (id, pass, detail = {}) => {
