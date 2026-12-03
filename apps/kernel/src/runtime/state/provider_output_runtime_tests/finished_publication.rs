@@ -392,3 +392,145 @@ async fn a_blocking_worker_result_the_publisher_and_its_turn_end_both_reach_is_d
         "the call returned the result; the parent's inbox gets no second end: {inbox:?}"
     );
 }
+
+/// Row 816 review: more blocking calls than places of the work each hold their worker's end
+/// while they wait for a slow sibling. The publisher leaves those claims to their calls without
+/// taking a place (a place it took and gave back would ask it for another read at once), and
+/// every end is told once the calls let go of them.
+#[tokio::test]
+async fn ends_their_blocking_calls_hold_take_no_place_and_are_told_when_the_calls_end() {
+    use super::super::task_work_flight::WORK_AT_ONCE;
+    let worktree = crate::test_support::TestWorktree::new("publish-held-ends");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (room, parent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, room.id(), parent.id());
+    let mut workers = Vec::new();
+    for n in 0..=WORK_AT_ONCE {
+        let worker = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(room.id(), "dev-stub")
+                    .with_alias(format!("worker-{n}"))
+                    .with_parent_agent_id(parent.id())
+                    .with_spawn_key(format!("spawn-held-end-{n}")),
+            )
+            .unwrap();
+        crate::test_support::admit_room_test_turn(&mut app, room.id(), worker.id());
+        let prompt = app
+            .sessions()
+            .get_session(room.id())
+            .unwrap()
+            .active_prompt_for_agent(worker.id())
+            .unwrap()
+            .id()
+            .to_owned();
+        let run = app
+            .providers()
+            .get_run_for_agent(room.id(), worker.id())
+            .unwrap()
+            .id()
+            .to_owned();
+        workers.push((worker.id().to_owned(), prompt, run));
+    }
+    let parent_run = app
+        .providers()
+        .get_run_for_agent(room.id(), parent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let store = runtime.owned.durable_state_store.clone();
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(room.id(), parent.id(), Some(&parent_run))
+        .unwrap();
+    let session = runtime.owned.session_store.get_session(room.id()).unwrap();
+    let mut ends = Vec::new();
+    for (worker, prompt, run) in &workers {
+        let call = runtime.wait_for_worker(worker);
+        let task = end_turn_unpublished(&runtime, room.id(), worker, prompt, run);
+        assert!(runtime
+            .publish_finished_task(&task, &session)
+            .await
+            .unwrap());
+        // The call took its worker's end and waits for a slow sibling.
+        ends.push(
+            tokio::time::timeout(std::time::Duration::from_secs(5), call)
+                .await
+                .expect("the call takes its worker's end")
+                .unwrap(),
+        );
+    }
+    let settled = std::time::Duration::from_secs(30);
+    tokio::time::timeout(settled, runtime.task_work_settled())
+        .await
+        .expect("the task work settles");
+    assert_eq!(
+        store.agent_undelivered_publications().unwrap().len(),
+        ends.len(),
+        "every end is pending until its call returns it"
+    );
+
+    // One read of the publisher, before any work it started could run.
+    runtime.publish_due_finished_tasks();
+    assert!(
+        runtime.task_work.is_idle(),
+        "the publisher takes no place for an end its call holds"
+    );
+
+    // Half the calls return their aggregate; the others end without returning it.
+    let publisher = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let announced = ends.split_off(ends.len() / 2);
+    runtime
+        .settle_returned_workers(room.id(), parent.id(), &ends)
+        .unwrap();
+    let returned = ends
+        .iter()
+        .map(|end| end.task.task_id.clone())
+        .collect::<Vec<_>>();
+    drop(ends);
+    let announced_tasks = announced
+        .iter()
+        .map(|end| end.task.task_id.clone())
+        .collect::<Vec<_>>();
+    for end in announced {
+        runtime.announce_undelivered_worker(end);
+    }
+    let told = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !store.agent_undelivered_publications().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    tokio::time::timeout(settled, runtime.task_work_settled())
+        .await
+        .expect("the task work settles");
+    assert!(told.is_ok(), "every end is told once its call let go of it");
+    let inbox = store.agent_inbox(room.id(), parent.id(), 0).unwrap();
+    let told_of = |task: &str| {
+        inbox
+            .iter()
+            .filter(|event| {
+                event.kind == "child_finished" && event.payload["child_task_id"] == task
+            })
+            .count()
+    };
+    for task in &announced_tasks {
+        assert_eq!(told_of(task), 1, "an end no call returned is told once");
+    }
+    for task in &returned {
+        assert_eq!(
+            told_of(task),
+            0,
+            "an end its call returned is not told again"
+        );
+    }
+}

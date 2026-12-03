@@ -38,7 +38,10 @@ impl KernelRuntimeState {
             Err(error) => return finished_task_retained(None, &error),
         };
         // A claimed publication that has not reached the parent is told again, whatever its
-        // task's state: a deadline's telling of the task it cancelled can be cut short.
+        // task's state: a deadline's telling of the task it cancelled can be cut short. One that
+        // another path tells right now (a blocking call keeps its worker's end until it returns)
+        // takes no place: that path tells it, and a later pass finds it free if it did not (a
+        // telling cut short wakes this publisher).
         let undelivered = match self
             .owned
             .durable_state_store
@@ -50,7 +53,11 @@ impl KernelRuntimeState {
         let mut ready = Vec::new();
         let mut resumed = Vec::new();
         for task in undelivered {
-            if self.owned.session_store.get_session(&task.room_id).is_ok() {
+            if self.owned.session_store.get_session(&task.room_id).is_ok()
+                && !self
+                    .task_work
+                    .is_held(&format!("{TELL_PARENT}{}", task.task_id))
+            {
                 resumed.push((format!("{PUBLISH_WORK}{}", task.task_id), task));
             }
         }
@@ -270,7 +277,8 @@ impl KernelRuntimeState {
         self.tell_claimed(task, telling).await.map(drop)
     }
 
-    /// Whether a path asked to tell the parent of `task` while another path told it.
+    /// Whether a path asked to tell the parent of `task`, or found it told, while another path
+    /// told it.
     #[cfg(test)]
     pub(super) fn telling_refused_for_test(&self, task: &AgentTaskExecution) -> bool {
         self.task_work

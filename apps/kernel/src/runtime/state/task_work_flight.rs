@@ -50,7 +50,7 @@ struct Admission {
     children_waiting: VecDeque<(String, Instant)>,
     /// Work its caller does on its own path (`hold`): it takes no place of the pools.
     held: BTreeSet<String>,
-    /// Holds asked for while another holder had them.
+    /// Holds asked for, or found held (`is_held`), while another holder had them.
     #[cfg(test)]
     refused_holds: BTreeSet<String>,
 }
@@ -187,6 +187,25 @@ impl TaskWorkFlight {
         })
     }
 
+    /// Whether another holder does the work named `key` on its own path right now.
+    pub(super) fn is_held(&self, key: &str) -> bool {
+        let held = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .held
+            .contains(key);
+        #[cfg(test)]
+        if held {
+            self.admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refused_holds
+                .insert(key.to_owned());
+        }
+        held
+    }
+
     /// Forgets the turns of the children turned away whose key starts with `kind` and that are
     /// not in `asked`: work of that kind that was done another way (a turn's end published the
     /// task) must not hold back a place from the work still asked for.
@@ -205,7 +224,7 @@ impl TaskWorkFlight {
         self.child_place_freed.notified().await;
     }
 
-    /// Whether the hold on `key` was asked for while another holder had it.
+    /// Whether the hold on `key` was asked for, or found held, while another holder had it.
     #[cfg(test)]
     pub(super) fn hold_refused(&self, key: &str) -> bool {
         self.admission
