@@ -940,28 +940,22 @@ function encodeColdIdbValue(val) {
     };
   }
   if (Array.isArray(val)) {
-    let hasHole = false;
-    for (let i = 0; i < val.length; i += 1) {
-      if (!Object.prototype.hasOwnProperty.call(val, i)) {
-        hasHole = true;
-        break;
+    const ownKeys = Object.keys(val);
+    const elements = [];
+    const properties = [];
+    for (const k of ownKeys) {
+      const idx = Number(k);
+      if (Number.isInteger(idx) && idx >= 0 && idx < val.length && String(idx) === k) {
+        elements.push([idx, encodeColdIdbValue(val[idx])]);
+      } else {
+        properties.push([k, encodeColdIdbValue(val[k])]);
       }
     }
-    const extraKeys = Object.keys(val).filter((k) => {
-      const idx = Number(k);
-      return !(Number.isInteger(idx) && idx >= 0 && idx < val.length && String(idx) === k);
-    });
-    if (hasHole || extraKeys.length > 0) {
-      const elements = [];
-      for (let i = 0; i < val.length; i += 1) {
-        if (Object.prototype.hasOwnProperty.call(val, i)) {
-          elements.push([i, encodeColdIdbValue(val[i])]);
-        }
-      }
-      const properties = extraKeys.map((k) => [k, encodeColdIdbValue(val[k])]);
+    const hasHole = elements.length !== val.length;
+    if (hasHole || properties.length > 0) {
       return { __type: "Array", length: val.length, elements, properties };
     }
-    return val.map(encodeColdIdbValue);
+    return elements.map(([, v]) => v);
   }
   if (typeof val === "object") {
     // Injective tagged JSON encoding: any plain object carrying own `__type` or `__proto__`
@@ -1098,7 +1092,7 @@ export async function readProfileDraftsFromDisk(profileDir) {
       if (!storageKey || !storageVal || storageVal === "{}" || storageVal === "null") continue;
       let bucket = byOrigin.get(origin);
       if (!bucket) {
-        bucket = { origin, label, entries: {} };
+        bucket = { origin, label, entries: Object.create(null) };
         byOrigin.set(origin, bucket);
       }
       bucket.entries[storageKey] = storageVal;
@@ -1149,13 +1143,20 @@ export async function readProfileDraftsFromDisk(profileDir) {
         })
         .sort();
       for (const storageKey of keys) {
+        const payloadObj = {};
+        Object.defineProperty(payloadObj, storageKey, {
+          value: bucket.entries[storageKey],
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
         const normalized = normalizeDraftRecord({
           dirty: true,
           entityId: `localstorage:${bucket.label}:${storageKey}`,
           origin: bucket.origin,
           installation: bucket.label,
           storageKey,
-          payload: { [storageKey]: bucket.entries[storageKey] },
+          payload: payloadObj,
         }, { entityId: `localstorage:${bucket.label}`, origin: bucket.origin, installation: bucket.label });
         if (normalized?.dirty) drafts.push(normalized);
       }

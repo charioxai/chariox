@@ -399,10 +399,17 @@ const BRIDGE_SOURCE = `(() => {
       }
       for (const [k, v] of afterLs.entries()) {
         if (k === DRAFT_INDEX_KEY || k === PREF_INDEX_KEY || !v || v === "{}" || v === "null") continue;
-        if (draftKeyRe.test(k) || indexedDraftKeys.has(k)) {
-          localDrafts[k] = v;
-        } else if (!authoritativePrefKeys.has(k) && !isOrdinaryPref(k, v)) {
-          localDrafts[k] = v;
+        if (
+          draftKeyRe.test(k)
+          || indexedDraftKeys.has(k)
+          || (!authoritativePrefKeys.has(k) && !isOrdinaryPref(k, v))
+        ) {
+          Object.defineProperty(localDrafts, k, {
+            value: v,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
       }
     } catch (error) {
@@ -526,31 +533,22 @@ const BRIDGE_SOURCE = `(() => {
                 return { __type: "ArrayBuffer", bytesBase64: bytesToBase64(bytes) };
               }
               if (Array.isArray(val)) {
-                let hasHole = false;
-                for (let i = 0; i < val.length; i += 1) {
-                  if (!Object.prototype.hasOwnProperty.call(val, i)) {
-                    hasHole = true;
-                    break;
+                const ownKeys = Object.keys(val);
+                const elements = [];
+                const properties = [];
+                for (const k of ownKeys) {
+                  const idx = Number(k);
+                  if (Number.isInteger(idx) && idx >= 0 && idx < val.length && String(idx) === k) {
+                    elements.push([idx, await encodeIdbValue(val[idx], seen)]);
+                  } else {
+                    properties.push([k, await encodeIdbValue(val[k], seen)]);
                   }
                 }
-                const extraKeys = Object.keys(val).filter((k) => {
-                  const idx = Number(k);
-                  return !(Number.isInteger(idx) && idx >= 0 && idx < val.length && String(idx) === k);
-                });
-                if (hasHole || extraKeys.length > 0) {
-                  const elements = [];
-                  for (let i = 0; i < val.length; i += 1) {
-                    if (Object.prototype.hasOwnProperty.call(val, i)) {
-                      elements.push([i, await encodeIdbValue(val[i], seen)]);
-                    }
-                  }
-                  const properties = [];
-                  for (const k of extraKeys) properties.push([k, await encodeIdbValue(val[k], seen)]);
+                const hasHole = elements.length !== val.length;
+                if (hasHole || properties.length > 0) {
                   return { __type: "Array", length: val.length, elements, properties };
                 }
-                const items = [];
-                for (const item of val) items.push(await encodeIdbValue(item, seen));
-                return items;
+                return elements.map(([, v]) => v);
               }
               const proto = Object.getPrototypeOf(val);
               if (proto === Object.prototype || proto === null) {

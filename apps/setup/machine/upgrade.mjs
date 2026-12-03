@@ -155,7 +155,28 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
       // may leave the predecessor stopped. Clear stopDispatched ONLY on a definitive
       // refusal reply from a still-running kernel.
       stopDispatched = true
-      const committed = await barrier.commitStop({ operationId, handoffToken })
+      let commitLastCompleted = -1
+      let commitLastProgressAt = now()
+      let committed = await barrier.commitStop({ operationId, handoffToken })
+      while (committed?.state?.inProgress === true) {
+        const committedOpId = committed?.state?.operationId ?? null
+        if (committedOpId && committedOpId !== operationId) {
+          stopDispatched = false
+          fail(`App Tab cutover barrier refused shutdown commit (${phase}): operation mismatch`)
+        }
+        const completed = typeof committed?.state?.completedHosts === "number"
+          ? committed.state.completedHosts
+          : -1
+        const currentAt = now()
+        if (completed > commitLastCompleted) {
+          commitLastCompleted = completed
+          commitLastProgressAt = currentAt
+        } else if (currentAt - commitLastProgressAt > MAX_CUTOVER_CAPTURE_STALL_MS) {
+          stopDispatched = false
+          fail(`App Tab cutover barrier timed out waiting for shutdown verification progress (${phase})`)
+        }
+        committed = await barrier.commitStop({ operationId, handoffToken })
+      }
       const committedOpId = committed?.state?.operationId ?? null
       if (!committed?.ready
         || committed?.state?.committed !== true

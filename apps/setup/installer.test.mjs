@@ -1205,6 +1205,7 @@ test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchro
   const nextDir6c = join(h6c.dir, "cand-6c"); await mkdir(nextDir6c)
   const next6c = await setupFixture(nextDir6c, { version: "0.6.5", keys: h6c.f.keys }); await h6c.serve(next6c)
   let verifyPolls6c = 0
+  let commitPolls6c = 0
   const upgraded6c = await installLocal({
     ...h6c.options,
     version: next6c.version,
@@ -1226,7 +1227,7 @@ test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchro
         if (verifyPolls6c === 1) {
           return {
             ready: false,
-            blockers: [{ kind: "cutover_capture_in_progress", message: "Cutover capture in progress (9/10 hosts completed)" }],
+            blockers: [{ kind: "cutover_verify_in_progress", message: "Cutover verification in progress (9/10 hosts completed)" }],
             state: { action: "verify", operationId: op, admissionClosed: true, inProgress: true, completedHosts: 9, totalHosts: 10 },
           }
         }
@@ -1237,13 +1238,22 @@ test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchro
         }
       }
       if (args[0] === "--owner-managed-cutover-commit-stop") {
+        commitPolls6c += 1
+        if (commitPolls6c === 1) {
+          return {
+            ready: false,
+            blockers: [{ kind: "cutover_commit_stop_in_progress", message: "Cutover shutdown verification in progress (9/10 hosts completed)" }],
+            state: { action: "commit_stop", operationId: op, committed: false, admissionClosed: true, inProgress: true, completedHosts: 9, totalHosts: 10 },
+          }
+        }
         return { ready: true, blockers: [], state: { action: "commit_stop", operationId: op, committed: true, admissionClosed: true } }
       }
       throw new Error(`unexpected command: ${args.join(" ")}`)
     },
   })
   assert.equal(upgraded6c.releaseDigest, next6c.digest)
-  assert.equal(verifyPolls6c, 2, "Setup must poll Verify across multi-batch inProgress responses until capture finishes")
+  assert.equal(verifyPolls6c, 2, "Setup must poll Verify across multi-batch inProgress responses until verification finishes")
+  assert.equal(commitPolls6c, 2, "Setup must poll CommitStop across multi-batch inProgress responses until shutdown commits")
 
   // 7. Lost CommitStop reply / CLI timeout after kernel accepted CommitStop and exited 0:
   //    Under macOS launchd (KeepAlive SuccessfulExit=false), the job stays LOADED with NO running

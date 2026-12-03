@@ -2583,11 +2583,17 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
             sparseArr[1] = undefined;
             sparseArr[3] = "tail";
             store.put(sparseArr, "sparse-hole-arr");
+            const hugeSparse = [];
+            hugeSparse[0] = null;
+            hugeSparse[1] = undefined;
+            hugeSparse[1000000000] = "far-edge";
+            store.put(hugeSparse, "huge-sparse-arr");
             store.put(Object.defineProperty({}, "__proto__", { value: "own-proto-draft", enumerable: true }), "proto-only");
             // Finding 2: numeric 1 vs string "num:1" with TWO distinct Blobs in the same store!
             store.put(new Blob(["alpha-num-1-blob"], { type: "text/plain" }), 1);
             store.put(new Blob(["beta-str-num1-blob"], { type: "application/octet-stream" }), "num:1");
           });
+          localStorage.setItem("__proto__", JSON.stringify({ unsavedTitle: "proto-ls-title" }));
           // Finding 4: DB and store named "__proto__", plus valid empty-string DB name ""!
           await writeDb("__proto__", "__proto__", (store) => {
             store.put({ note: "proto-db-draft" }, "p1");
@@ -2690,6 +2696,20 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   assert.equal(decodedLiveSparse[1], undefined);
   assert.equal(Object.prototype.hasOwnProperty.call(decodedLiveSparse, 2), false, "live capture MUST preserve array hole distinct from null/undefined");
   assert.equal(decodedLiveSparse[3], "tail");
+  // Review 6161356052 Finding 4: huge logical length, few own entries sparse array (live)
+  const decodedLiveHuge = decodeStructuredRecoveryValue(liveDrafts?.['str:"huge-sparse-arr"']);
+  assert.ok(Array.isArray(decodedLiveHuge));
+  assert.equal(decodedLiveHuge.length, 1_000_000_001);
+  assert.equal(decodedLiveHuge[0], null);
+  assert.equal(decodedLiveHuge[1], undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(decodedLiveHuge, 500_000_000), false);
+  assert.equal(decodedLiveHuge[1_000_000_000], "far-edge");
+  // Review 6161356052 Finding 1: LocalStorage key "__proto__" MUST survive live capture & outgoing reload JSON
+  assert.equal(
+    Object.getOwnPropertyDescriptor(capturedLive.payload?.localStorage ?? {}, "__proto__")?.value,
+    JSON.stringify({ unsavedTitle: "proto-ls-title" }),
+    "live capture MUST preserve LocalStorage draft keyed by '__proto__'",
+  );
   // Finding 4: DB and store named "__proto__" plus empty DB name "" MUST survive live capture!
   const protoDb = Object.getOwnPropertyDescriptor(capturedLive.payload?.indexedDB ?? {}, "__proto__")?.value;
   const protoStore = Object.getOwnPropertyDescriptor(protoDb ?? {}, "__proto__")?.value;
@@ -2713,6 +2733,11 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     Object.getOwnPropertyDescriptor(rtDecodedProto, "__proto__")?.value,
     "own-proto-draft",
     "outgoing recovery copy JSON MUST preserve own '__proto__' property",
+  );
+  assert.equal(
+    Object.getOwnPropertyDescriptor(rtPayload.localStorage ?? {}, "__proto__")?.value,
+    JSON.stringify({ unsavedTitle: "proto-ls-title" }),
+    "outgoing recovery copy JSON MUST preserve LocalStorage draft keyed by '__proto__'",
   );
   assert.deepEqual(
     Object.getOwnPropertyDescriptor(
@@ -2844,6 +2869,27 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   assert.equal(decodedColdSparse[1], undefined);
   assert.equal(Object.prototype.hasOwnProperty.call(decodedColdSparse, 2), false, "cold recovery MUST preserve array hole distinct from null and undefined");
   assert.equal(decodedColdSparse[3], "tail");
+  // Review 6161356052 Finding 4: huge logical length, few own entries sparse array (closed profile)
+  const coldHugeSparse = coldPayload.indexedDB.find((rec) => rec.key === 'str:"huge-sparse-arr"');
+  assert.ok(coldHugeSparse, `cold custom IndexedDB MUST preserve huge-sparse-arr in O(ownKeys) time: ${JSON.stringify(coldPayload)}`);
+  const decodedColdHuge = decodeStructuredRecoveryValue(coldHugeSparse.value);
+  assert.ok(Array.isArray(decodedColdHuge));
+  assert.equal(decodedColdHuge.length, 1_000_000_001);
+  assert.equal(decodedColdHuge[0], null);
+  assert.equal(decodedColdHuge[1], undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(decodedColdHuge, 500_000_000), false);
+  assert.equal(decodedColdHuge[1_000_000_000], "far-edge");
+  // Review 6161356052 Finding 1: closed-profile LocalStorage key "__proto__" MUST be inventoried!
+  const coldProtoLs = coldDrafts.find(
+    (d) => d.origin === "https://app.custom-idb.invalid" && d.storageKey === "__proto__",
+  );
+  assert.ok(coldProtoLs, `cold profile scan MUST inventory LocalStorage draft keyed by '__proto__'; found: ${JSON.stringify(coldDrafts.map((d) => [d.origin, d.storageKey]))}`);
+  const coldProtoLsPayload = JSON.parse(coldProtoLs.payloadBytes.toString("utf8"));
+  assert.equal(
+    Object.getOwnPropertyDescriptor(coldProtoLsPayload, "__proto__")?.value,
+    JSON.stringify({ unsavedTitle: "proto-ls-title" }),
+    "cold LocalStorage recovery JSON MUST preserve value keyed by '__proto__'",
+  );
 
   // Review 6160609906 Finding 2: Browser save receipt takes operation-level `params.id`
   // BEFORE nested JSON content (`{"documentId":"copy-B"}`), matching Rust watermark precedence!
