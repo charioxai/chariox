@@ -116,10 +116,15 @@ try {
     return lockDir;
   };
 
+  const PUBLISH_LOCK_BUCKETS = 64;
+
   const acquirePublishLock = async () => {
     const lockDir = await ensurePrivateLockDir();
-    const lockName = `${createHash('sha256').update(canonicalOutputPath).digest('hex')}.lock`;
-    const lockPath = join(lockDir, lockName);
+    // Map canonical output paths onto a fixed bounded pool of lock buckets so
+    // ephemeral dev-push scratch paths never accumulate unbounded lock files
+    // while identical output paths always serialize across any caller TMPDIR.
+    const bucket = createHash('sha256').update(canonicalOutputPath).digest().readUInt32BE(0) % PUBLISH_LOCK_BUCKETS;
+    const lockPath = join(lockDir, `bucket-${bucket}.lock`);
     const flockScript = [
       'import fcntl, os, sys',
       'flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)',

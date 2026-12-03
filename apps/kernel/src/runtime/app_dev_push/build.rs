@@ -77,7 +77,7 @@ pub(super) fn build(
                             )
                         }
                     };
-                    let deadline = Instant::now() + Duration::from_secs(300);
+                    let deadline = Instant::now() + BUILD_TIMEOUT;
                     let node_bin = resolve_node_for_build(&scratch.0, stopped, deadline)?;
                     let mut command = Command::new(&node_bin);
                     command
@@ -218,7 +218,15 @@ impl Drop for Scratch {
     }
 }
 
+const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
+const NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 const NODE_UNAVAILABLE_ERR: &str = "Could not locate a trusted Node.js >= 22 executable to build this Node App; install Node.js 22+ LTS or set CHARIOX_NODE_BIN, then retry.";
+
+enum ProbeOutcome {
+    Version(String),
+    Failed,
+    CandidateTimedOut,
+}
 
 fn resolve_node_for_build(
     scratch: &Path,
@@ -230,28 +238,72 @@ fn resolve_node_for_build(
             "App build cancelled because the kernel is shutting down; retry after restart.".into(),
         );
     }
-    let candidates =
+    let source =
         chariox_app_runtime::worker_process::node::NodeRuntime::trusted_node_candidates_for_kernel(
         )
         .map_err(|_| NODE_UNAVAILABLE_ERR.to_owned())?;
-    for candidate in candidates {
-        if let Some(version) = probe_node_version(&candidate, scratch, stopped, deadline)? {
-            if chariox_app_runtime::worker_process::node::NodeRuntime::is_supported_node_version(
-                &version,
-            ) {
-                return Ok(candidate);
+    resolve_node_from_source(source, scratch, stopped, deadline, NODE_PROBE_TIMEOUT)
+}
+
+fn resolve_node_from_source(
+    source: chariox_app_runtime::worker_process::node::NodeCandidateSource,
+    scratch: &Path,
+    stopped: &AtomicBool,
+    build_deadline: Instant,
+    per_candidate_timeout: Duration,
+) -> Result<PathBuf, String> {
+    use chariox_app_runtime::worker_process::node::{NodeCandidateSource, NodeRuntime};
+
+    match source {
+        NodeCandidateSource::Explicit(candidate) => match probe_node_version(
+            &candidate,
+            scratch,
+            stopped,
+            build_deadline,
+            per_candidate_timeout,
+        )? {
+            ProbeOutcome::Version(version) if NodeRuntime::is_supported_node_version(&version) => {
+                Ok(candidate)
             }
+            ProbeOutcome::CandidateTimedOut => Err(
+                "Configured CHARIOX_NODE_BIN timed out while probing Node.js version; verify CHARIOX_NODE_BIN and retry."
+                    .into(),
+            ),
+            ProbeOutcome::Version(_) | ProbeOutcome::Failed => Err(NODE_UNAVAILABLE_ERR.to_owned()),
+        },
+        NodeCandidateSource::Discovered(candidates) => {
+            for candidate in candidates {
+                match probe_node_version(
+                    &candidate,
+                    scratch,
+                    stopped,
+                    build_deadline,
+                    per_candidate_timeout,
+                )? {
+                    ProbeOutcome::Version(version)
+                        if NodeRuntime::is_supported_node_version(&version) =>
+                    {
+                        return Ok(candidate);
+                    }
+                    // Automatic candidate stalled or incompatible: BuildChild already killed and
+                    // reaped its process group; continue probing subsequent candidates within budget.
+                    ProbeOutcome::CandidateTimedOut
+                    | ProbeOutcome::Version(_)
+                    | ProbeOutcome::Failed => continue,
+                }
+            }
+            Err(NODE_UNAVAILABLE_ERR.to_owned())
         }
     }
-    Err(NODE_UNAVAILABLE_ERR.to_owned())
 }
 
 fn probe_node_version(
     candidate: &Path,
     scratch: &Path,
     stopped: &AtomicBool,
-    deadline: Instant,
-) -> Result<Option<String>, String> {
+    build_deadline: Instant,
+    per_candidate_timeout: Duration,
+) -> Result<ProbeOutcome, String> {
     let out_path = scratch.join("node-version.out");
     let out_file =
         File::create(&out_path).map_err(|_| "Could not create Node probe diagnostics.")?;
@@ -263,12 +315,13 @@ fn probe_node_version(
         .stderr(Stdio::null())
         .process_group(0);
     let Ok(child) = command.spawn() else {
-        return Ok(None);
+        return Ok(ProbeOutcome::Failed);
     };
     let mut child = BuildChild {
         child,
         wait_authority: true,
     };
+    let candidate_deadline = (Instant::now() + per_candidate_timeout).min(build_deadline);
     loop {
         if stopped.load(Ordering::Acquire) {
             return Err(
@@ -276,42 +329,44 @@ fn probe_node_version(
                     .into(),
             );
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= build_deadline {
             return Err(
                 "App build exceeded five minutes; inspect the source and pinned toolchain, then retry."
                     .into(),
             );
         }
+        if now >= candidate_deadline {
+            return Ok(ProbeOutcome::CandidateTimedOut);
+        }
         if fs::metadata(&out_path).is_ok_and(|metadata| metadata.len() > 1024) {
-            return Ok(None);
+            return Ok(ProbeOutcome::Failed);
         }
         if let Some(success) = child
             .exited()
             .map_err(|_| "Could not collect Node probe status.")?
         {
             if !success {
-                return Ok(None);
+                return Ok(ProbeOutcome::Failed);
             }
             let Ok(file) = File::open(&out_path) else {
-                return Ok(None);
+                return Ok(ProbeOutcome::Failed);
             };
             let mut bytes = Vec::new();
             if file.take(1024).read_to_end(&mut bytes).is_err() {
-                return Ok(None);
+                return Ok(ProbeOutcome::Failed);
             }
-            return Ok(String::from_utf8(bytes).ok());
+            return Ok(match String::from_utf8(bytes) {
+                Ok(version) => ProbeOutcome::Version(version),
+                Err(_) => ProbeOutcome::Failed,
+            });
         }
         std::thread::sleep(Duration::from_millis(25));
     }
 }
 
 fn run(command: &mut Command, scratch: &Path, stopped: &AtomicBool) -> Result<(), String> {
-    run_with_deadline(
-        command,
-        scratch,
-        stopped,
-        Instant::now() + Duration::from_secs(300),
-    )
+    run_with_deadline(command, scratch, stopped, Instant::now() + BUILD_TIMEOUT)
 }
 
 fn run_with_deadline(
@@ -686,6 +741,69 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(5),
             "stalled Node probe must cancel promptly instead of waiting 120s (took {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn dev_push_node_probe_falls_back_past_stalled_automatic_candidate_and_fails_stalled_override()
+    {
+        use chariox_app_runtime::worker_process::node::NodeCandidateSource;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::TestWorktree::new("app-dev-push-node-probe-fallback");
+        let scratch = dir.path().join("scratch");
+        let bin_dir = dir.path().join("bins");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let stalled = bin_dir.join("node-stalled");
+        fs::write(&stalled, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        fs::set_permissions(&stalled, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let working = bin_dir.join("node-working");
+        fs::write(&working, "#!/bin/sh\necho v24.11.0\n").unwrap();
+        fs::set_permissions(&working, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stopped = AtomicBool::new(false);
+
+        // Automatic discovery: stalled first candidate times out at per-candidate bound,
+        // is killed cleanly, and falls back to the second working candidate promptly.
+        let started = Instant::now();
+        let resolved = resolve_node_from_source(
+            NodeCandidateSource::Discovered(vec![stalled.clone(), working.clone()]),
+            &scratch,
+            &stopped,
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_millis(200),
+        )
+        .expect("automatic discovery must fall back past stalled first candidate");
+        assert_eq!(resolved, working);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "automatic fallback must finish promptly (took {:?})",
+            started.elapsed()
+        );
+
+        // Explicit override: stalled CHARIOX_NODE_BIN must fail strictly on per-candidate timeout.
+        let started_explicit = Instant::now();
+        let err = resolve_node_from_source(
+            NodeCandidateSource::Explicit(stalled),
+            &scratch,
+            &stopped,
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_millis(200),
+        )
+        .expect_err("stalled explicit CHARIOX_NODE_BIN must fail strictly");
+        assert!(
+            err.contains("CHARIOX_NODE_BIN") && err.contains("timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started_explicit.elapsed() < Duration::from_secs(5),
+            "explicit override timeout must return promptly (took {:?})",
+            started_explicit.elapsed()
         );
     }
 }

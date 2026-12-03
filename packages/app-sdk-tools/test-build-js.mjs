@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -157,7 +157,8 @@ test('build-node uses un-revocable OS flock across stale lockfiles and active lo
     const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
     const lockDir = join('/tmp', `chariox-build-locks-${uid}`);
     await mkdir(lockDir, { recursive: true, mode: 0o700 });
-    const lockPath = join(lockDir, `${createHash('sha256').update(canonicalOut).digest('hex')}.lock`);
+    const bucket = createHash('sha256').update(canonicalOut).digest().readUInt32BE(0) % 64;
+    const lockPath = join(lockDir, `bucket-${bucket}.lock`);
     // Use two distinct per-invocation TMPDIRs to prove concurrent builds targeting
     // the same output still contend on the exact same host-global lockfile.
     const tmpDirA = join(directory, 'tmp-a');
@@ -232,6 +233,11 @@ test('build-node uses un-revocable OS flock across stale lockfiles and active lo
       await readFile(join(`${sharedOut}.notices`, `npm/${finalPkg}-1.0.0/LICENSE`), 'utf8'),
       new RegExp(finalPkg),
     );
+    // Verify lock pool stays bounded to the fixed 64 buckets (no unbounded per-path <sha256>.lock files created).
+    const canonicalHashLock = `${createHash('sha256').update(canonicalOut).digest('hex')}.lock`;
+    const lockEntries = await readdir(lockDir);
+    assert.equal(lockEntries.includes(canonicalHashLock), false, 'must not create unbounded per-path lock files');
+    assert.ok(lockEntries.includes(`bucket-${bucket}.lock`), 'must use bounded bucket lock file');
   } finally {
     if (holder && holder.exitCode === null) {
       holder.stdin.end();

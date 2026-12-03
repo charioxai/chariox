@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -184,4 +184,82 @@ test("the user install configures CHARIOX_NODE_BIN in node-runtime.env, preserve
   assert.equal(existsSync(nodeEnvFile), false)
   assert.equal((await lstat(userKernelEnv)).isSymbolicLink(), true)
   assert.equal(await readFile(userKernelEnv, "utf8"), userEnvContent)
+})
+
+test("a failure during final node-runtime.env publish rolls back upgraded binaries and preserves prior configuration", async t => {
+  const { stubs, home, bundle, run } = await harness(t)
+  const kernel = join(bundle, "chariox-kernel")
+  const configDir = join(home, ".config/chariox")
+  const nodeEnvFile = join(configDir, "node-runtime.env")
+  const binDir = join(home, ".local/bin")
+  const lockDir = join(home, ".local/share/chariox")
+  const installedNames = ["chariox", "chariox-kernel", "chariox-app-wasm-worker", "chariox-app-node-worker"]
+
+  // 1. Initial v1 install succeeds cleanly.
+  const v1 = run("install", "--kernel", kernel)
+  assert.equal(v1.status, 0, v1.stderr)
+  const priorBytes = {}
+  const priorModes = {}
+  for (const name of installedNames) {
+    const p = join(binDir, name)
+    priorBytes[name] = await readFile(p, "utf8")
+    priorModes[name] = await mode(p)
+  }
+  const priorStart = await readFile(join(home, ".local/lib/chariox/start-kernel.sh"), "utf8")
+  const priorNodeEnv = await readFile(nodeEnvFile, "utf8")
+  assert.match(priorNodeEnv, /^CHARIOX_NODE_BIN=.*\/stubs\/node$/m)
+
+  // 2. Stage v2 binaries and a second trusted Node binary so commit_node_env must publish,
+  //    then inject a fault on `mv` ONLY for the final publish of node-runtime.env (AFTER all binaries were replaced).
+  for (const name of installedNames) {
+    await writeFile(join(bundle, name), `#!/bin/sh\necho upgraded-v2-${name}\n`)
+    await chmod(join(bundle, name), 0o755)
+  }
+  const nodeV2 = join(stubs, "node-v2")
+  await writeFile(nodeV2, '#!/bin/sh\ncase "$1" in --version|-v) echo v24.12.0 ;; esac\n')
+  await chmod(nodeV2, 0o755)
+
+  const mvStub = join(stubs, "mv")
+  await writeFile(
+    mvStub,
+    `#!/bin/sh
+for last; do :; done
+if [ "$last" = "${nodeEnvFile}" ]; then
+  echo "simulated final publish failure for $last" >&2
+  exit 1
+fi
+exec /usr/bin/env PATH="${process.env.PATH}" mv "$@"
+`,
+  )
+  await chmod(mvStub, 0o755)
+
+  const failed = run("install", "--kernel", kernel, "--node", nodeV2)
+  assert.notEqual(failed.status, 0)
+  assert.match(failed.stderr, /failed to publish .*node-runtime\.env/)
+  assert.doesNotMatch(failed.stdout, /done: the kernel runs/)
+
+  // 3. Every previously installed binary, mode, start script, and node-runtime.env MUST be restored intact.
+  for (const name of installedNames) {
+    const p = join(binDir, name)
+    assert.equal(await readFile(p, "utf8"), priorBytes[name], `failed final publish must roll back ${name}`)
+    assert.equal(await mode(p), priorModes[name], `failed final publish must preserve mode of ${name}`)
+  }
+  assert.equal(await readFile(join(home, ".local/lib/chariox/start-kernel.sh"), "utf8"), priorStart)
+  assert.equal(await readFile(nodeEnvFile, "utf8"), priorNodeEnv)
+  assert.equal(await mode(nodeEnvFile), 0o600)
+
+  // 4. No leftover temp staging or backup directories remain after rollback.
+  const configEntries = await readdir(configDir)
+  assert.equal(configEntries.some(name => name.includes(".chariox-new")), false)
+  const lockEntries = await readdir(lockDir)
+  assert.equal(lockEntries.some(name => name.startsWith(".install-backup.")), false)
+
+  // 5. Removing the fault lets the v2 upgrade succeed cleanly.
+  await rm(mvStub)
+  const recovered = run("install", "--kernel", kernel, "--node", nodeV2)
+  assert.equal(recovered.status, 0, recovered.stderr)
+  assert.match(await readFile(nodeEnvFile, "utf8"), /^CHARIOX_NODE_BIN=.*\/stubs\/node-v2$/m)
+  for (const name of installedNames) {
+    assert.equal(await readFile(join(binDir, name), "utf8"), `#!/bin/sh\necho upgraded-v2-${name}\n`)
+  }
 })

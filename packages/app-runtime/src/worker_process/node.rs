@@ -123,6 +123,15 @@ fn kernel_node_search_path() -> Option<std::ffi::OsString> {
     std::env::join_paths(&search_dirs).ok()
 }
 
+/// Verified Node.js executable candidates produced by `NodeRuntime::trusted_node_candidates_for_kernel`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeCandidateSource {
+    /// Caller explicitly configured `CHARIOX_NODE_BIN`; do not silently fall back on timeout or failure.
+    Explicit(PathBuf),
+    /// Automatically discovered trusted candidates in precedence order (`<kernel_dir>/node`, trusted `PATH`, standard paths).
+    Discovered(Vec<PathBuf>),
+}
+
 pub struct NodeRuntime {
     executable: File,
     #[cfg(target_os = "macos")]
@@ -223,22 +232,25 @@ impl NodeRuntime {
 
     /// Return verified, canonical Node.js executable candidates for the kernel process in the
     /// exact same precedence as `NodeRuntime::beside_kernel` (`CHARIOX_NODE_BIN` -> sibling
-    /// `<kernel_dir>/node` -> trusted absolute `PATH` + standard system paths).
+    /// `<kernel_dir>/node` -> trusted absolute `PATH` + standard system paths), preserving
+    /// whether the candidate came from an explicit override or automatic discovery.
     ///
     /// Every returned path has already passed owner/mode/directory-chain verification before
     /// any process is spawned; callers can probe `--version` under their own cancellation and
     /// deadline budget and validate with `NodeRuntime::is_supported_node_version`.
-    pub fn trusted_node_candidates_for_kernel() -> Result<Vec<PathBuf>, AotError> {
+    pub fn trusted_node_candidates_for_kernel() -> Result<NodeCandidateSource, AotError> {
         let kernel = std::env::current_exe()?;
         let parent = kernel.parent().ok_or(AotError::Incompatible)?;
         let explicit = std::env::var_os("CHARIOX_NODE_BIN");
         if let Some(explicit) = explicit.as_deref().filter(|value| !value.is_empty()) {
             let canonical =
                 verify_trusted_node_binary(Path::new(explicit)).ok_or(AotError::Runtime)?;
-            return Ok(vec![canonical]);
+            return Ok(NodeCandidateSource::Explicit(canonical));
         }
         let joined = kernel_node_search_path();
-        Ok(collect_trusted_node_candidates(parent, joined.as_deref()))
+        Ok(NodeCandidateSource::Discovered(
+            collect_trusted_node_candidates(parent, joined.as_deref()),
+        ))
     }
 
     /// Open `chariox-app-node-worker` beside the kernel executable, using

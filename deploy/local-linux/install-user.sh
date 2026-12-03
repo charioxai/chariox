@@ -23,11 +23,94 @@ NODE_WORKER=$HOME/.local/bin/chariox-app-node-worker
 START=$HOME/.local/lib/chariox/start-kernel.sh
 UNIT=$HOME/.config/systemd/user/chariox-kernel.service
 NODE_ENV_FILE=$HOME/.config/chariox/node-runtime.env
+LOCK_DIR=$HOME/.local/share/chariox
+INSTALL_LOCK=$LOCK_DIR/.install.lock
 SERVICE=chariox-kernel.service
 
 say() { printf '[chariox-install] %s\n' "$*"; }
 die() { printf '[chariox-install] error: %s\n' "$*" >&2; exit 1; }
 usage() { echo "usage: install-user.sh install --kernel PATH [--node PATH] | install-user.sh uninstall"; }
+
+TX_ACTIVE=0
+TX_COUNT=0
+TX_TARGETS=()
+TX_EXISTED=()
+TX_MODES=()
+BACKUP_DIR=
+STAGED_TEMP_FILE=
+STAGED_NODE_ENV=
+STAGED_NODE_ENV_LINE=
+
+backup_target() {
+  local dest=$1
+  if (( TX_ACTIVE == 0 )); then
+    return 0
+  fi
+  local idx=$TX_COUNT
+  TX_TARGETS+=("$dest")
+  if [[ -f "$dest" && ! -L "$dest" ]]; then
+    local orig_mode
+    orig_mode=$(stat -c %a -- "$dest" 2>/dev/null || true)
+    [[ -n "$orig_mode" ]] || die "failed to stat $dest for backup"
+    cp -p -- "$dest" "$BACKUP_DIR/$idx.bin" || die "failed to back up $dest"
+    TX_EXISTED+=(1)
+    TX_MODES+=("$orig_mode")
+  else
+    TX_EXISTED+=(0)
+    TX_MODES+=("")
+  fi
+  TX_COUNT=$((TX_COUNT + 1))
+}
+
+rollback_install() {
+  local i=$TX_COUNT
+  while (( i > 0 )); do
+    i=$((i - 1))
+    local dest=${TX_TARGETS[$i]}
+    if [[ "${TX_EXISTED[$i]}" == "1" ]]; then
+      local orig_mode=${TX_MODES[$i]}
+      local dest_dir restore_tmp
+      dest_dir=$(dirname -- "$dest")
+      restore_tmp=$(mktemp "$dest_dir/.$(basename -- "$dest").chariox-restore.XXXXXX" 2>/dev/null || true)
+      if [[ -n "$restore_tmp" ]]; then
+        if install -m "$orig_mode" -- "$BACKUP_DIR/$i.bin" "$restore_tmp" 2>/dev/null && mv -f -- "$restore_tmp" "$dest" 2>/dev/null; then
+          :
+        else
+          rm -f -- "$restore_tmp" 2>/dev/null || true
+        fi
+      fi
+    else
+      rm -f -- "$dest" 2>/dev/null || true
+    fi
+  done
+}
+
+cleanup_on_exit() {
+  if (( TX_ACTIVE == 1 )); then
+    rollback_install
+  fi
+  if [[ -n "$STAGED_TEMP_FILE" ]]; then
+    rm -f -- "$STAGED_TEMP_FILE" 2>/dev/null || true
+  fi
+  if [[ -n "$STAGED_NODE_ENV" ]]; then
+    rm -f -- "$STAGED_NODE_ENV" 2>/dev/null || true
+  fi
+  if [[ -n "$BACKUP_DIR" ]]; then
+    rm -rf -- "$BACKUP_DIR" 2>/dev/null || true
+  fi
+}
+trap cleanup_on_exit EXIT
+
+acquire_install_lock() {
+  [[ ! -L "$LOCK_DIR" ]] || die "$LOCK_DIR must not be a symlink"
+  install -d -m 0700 "$LOCK_DIR" || die "failed to create $LOCK_DIR"
+  [[ ! -L "$INSTALL_LOCK" ]] || die "$INSTALL_LOCK must not be a symlink"
+  [[ ! -e "$INSTALL_LOCK" || -f "$INSTALL_LOCK" ]] || die "$INSTALL_LOCK must be a regular file"
+  exec 9>>"$INSTALL_LOCK" || die "failed to open install lock $INSTALL_LOCK"
+  flock -x 9 || die "failed to acquire install lock $INSTALL_LOCK"
+  [[ ! -L "$INSTALL_LOCK" ]] || die "$INSTALL_LOCK must not be a symlink"
+}
+
 # put SOURCE DEST MODE: copy unless DEST already has the same bytes and mode.
 # Returns 1 when unchanged.
 put() {
@@ -35,8 +118,15 @@ put() {
     say "unchanged $2"
     return 1
   fi
+  backup_target "$2"
   say "install $2"
-  install -D -m "$3" -- "$1" "$2.chariox-new" && mv -f -- "$2.chariox-new" "$2" || die "failed to install $2"
+  local dest_dir tmp
+  dest_dir=$(dirname -- "$2")
+  mkdir -p -- "$dest_dir" || die "failed to create directory $dest_dir"
+  tmp=$(mktemp "$dest_dir/.$(basename -- "$2").chariox-new.XXXXXX") || die "failed to stage $2"
+  STAGED_TEMP_FILE=$tmp
+  install -m "$3" -- "$1" "$tmp" && mv -f -- "$tmp" "$2" || die "failed to install $2"
+  STAGED_TEMP_FILE=
 }
 
 verify_trusted_dir_chain() {
@@ -105,30 +195,21 @@ resolve_node_bin() {
   printf '%s\n' "$candidate"
 }
 
-# Validate and stage $NODE_ENV_FILE BEFORE any installed binary is modified so
-# a refused install never leaves partially upgraded binaries on disk.
-STAGED_NODE_ENV=
-STAGED_NODE_ENV_LINE=
-cleanup_staged_node_env() {
-  if [[ -n "$STAGED_NODE_ENV" ]]; then
-    rm -f -- "$STAGED_NODE_ENV"
-  fi
-}
-trap cleanup_staged_node_env EXIT
-
+# Validate and stage $NODE_ENV_FILE using a per-run unique mktemp path BEFORE
+# any installed binary is modified so a refused install never leaves partially
+# upgraded binaries on disk.
 # Sets STAGED_NODE_ENV (non-empty when an update must be committed) or exits via die.
 stage_node_env() {
   local node_bin=$1
   local line="CHARIOX_NODE_BIN=$node_bin"
   local env_dir
   env_dir=$(dirname -- "$NODE_ENV_FILE")
-  local tmp="$NODE_ENV_FILE.chariox-new"
   [[ ! -L "$env_dir" ]] || die "$env_dir must not be a symlink"
   [[ -d "$env_dir" && -w "$env_dir" ]] || die "$env_dir is not a writable directory"
   [[ ! -L "$NODE_ENV_FILE" ]] || die "$NODE_ENV_FILE must not be a symlink"
   [[ ! -e "$NODE_ENV_FILE" || -f "$NODE_ENV_FILE" ]] || die "$NODE_ENV_FILE must be a regular file"
-  [[ ! -L "$tmp" ]] || die "$tmp must not be a symlink"
-  rm -f -- "$tmp" || die "failed to clear staging file $tmp"
+  local tmp
+  tmp=$(mktemp "$env_dir/.node-runtime.env.chariox-new.XXXXXX") || die "failed to create staging file in $env_dir"
   STAGED_NODE_ENV="$tmp"
   STAGED_NODE_ENV_LINE="$line"
   printf '%s\n' "$line" > "$tmp" || die "failed to write $tmp"
@@ -153,6 +234,7 @@ commit_node_env() {
     return 10
   fi
   [[ ! -L "$NODE_ENV_FILE" ]] || die "$NODE_ENV_FILE must not be a symlink"
+  backup_target "$NODE_ENV_FILE"
   mv -f -- "$STAGED_NODE_ENV" "$NODE_ENV_FILE" || die "failed to publish $NODE_ENV_FILE"
   STAGED_NODE_ENV=
   say "configure $NODE_ENV_FILE ($STAGED_NODE_ENV_LINE)"
@@ -183,9 +265,12 @@ case "$command" in
     cli=$(dirname -- "$kernel")/chariox
     [[ -f "$cli" && -x "$cli" ]] || die "$cli is missing; use the chariox CLI bundled with this kernel"
     node_bin=$(resolve_node_bin "$node_arg" "$(dirname -- "$kernel")")
+    acquire_install_lock
     restart=0
     install -d -m 0700 "$HOME/.chariox" "$HOME/.chariox/logs" "$HOME/.config/chariox"
     stage_node_env "$node_bin"
+    BACKUP_DIR=$(mktemp -d "$LOCK_DIR/.install-backup.XXXXXX") || die "failed to create backup directory"
+    TX_ACTIVE=1
     put "$cli" "$CLI" 0755 || :
     put "$worker" "$WORKER" 0555 && restart=1
     put "$node_worker" "$NODE_WORKER" 0555 && restart=1
@@ -198,8 +283,13 @@ case "$command" in
     elif (( node_env_rc != 10 )); then
       die "failed to configure $NODE_ENV_FILE (exit $node_env_rc)"
     fi
+    unit_changed=0
     if put "$here/chariox-kernel.service" "$UNIT" 0644; then
+      unit_changed=1
       restart=1
+    fi
+    TX_ACTIVE=0
+    if (( unit_changed )); then
       say "reload systemd --user units"
       systemctl --user daemon-reload
     fi
@@ -218,6 +308,7 @@ case "$command" in
     ;;
   uninstall)
     [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    acquire_install_lock
     if systemctl --user is-active --quiet "$SERVICE" || systemctl --user is-enabled --quiet "$SERVICE" 2>/dev/null; then
       say "stop and disable $SERVICE"
       systemctl --user disable --now --quiet "$SERVICE"
