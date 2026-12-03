@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -31,6 +33,10 @@ pub struct EventFilterRuleRecord {
     pub rule_id: String,
     /// Explicit inbox route associated with this filter rule (never inferred from route ID prefixes).
     pub route_id: Option<String>,
+    /// Durable route instance ID bound to this rule so a reused `route_id` never inherits a stale rule.
+    pub route_instance_id: Option<String>,
+    /// True while initial filter-route activation (unpause) has not yet committed, allowing safe resume.
+    pub pending_activation: bool,
     pub source_event: String,
     pub target_event: String,
     pub filter_json: String,
@@ -132,6 +138,8 @@ pub(super) struct UpsertFilterRuleRow<'a> {
     pub installation_id: &'a str,
     pub rule_id: &'a str,
     pub route_id: Option<&'a str>,
+    pub route_instance_id: Option<&'a str>,
+    pub pending_activation: bool,
     pub source_event: &'a str,
     pub target_event: &'a str,
     pub filter_json: &'a str,
@@ -188,6 +196,8 @@ pub fn create_tables_sql() -> &'static str {
         installation_id TEXT NOT NULL,
         rule_id TEXT NOT NULL,
         route_id TEXT,
+        route_instance_id TEXT,
+        pending_activation INTEGER NOT NULL DEFAULT 0 CHECK (pending_activation IN (0, 1)),
         source_event TEXT NOT NULL,
         target_event TEXT NOT NULL,
         filter_json TEXT NOT NULL,
@@ -596,12 +606,15 @@ pub(super) fn remove_installation(
     Ok(())
 }
 
-/// Atomically advances due schedules (strictly gated by authoritative `app_event_subscriptions.active = 1`),
-/// persists every due occurrence into `app_event_schedule_outbox` in the SAME transaction, and returns
-/// all unacknowledged outbox occurrences for currently active subscriptions.
+/// Atomically advances due schedules (strictly gated by authoritative `app_event_subscriptions.active = 1`
+/// and `lifecycle_standing = 'allowed'`), skipping any installations in `excluded` (e.g. those with
+/// transient installation lookup failures), persists every due occurrence into
+/// `app_event_schedule_outbox` in the SAME transaction, and returns all unacknowledged outbox
+/// occurrences for non-excluded active installations.
 pub(super) fn poll_due_occurrences(
     conn: &mut Connection,
     now_ms: i64,
+    excluded: &HashSet<(String, String)>,
 ) -> Result<Vec<DueOccurrence>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let due_records = {
@@ -621,7 +634,10 @@ pub(super) fn poll_due_occurrences(
         let rows = stmt.query_map(params![now_ms], parse_schedule_row)?;
         let mut list = Vec::new();
         for row in rows {
-            list.push(row?);
+            let rec = row?;
+            if !excluded.contains(&(rec.owner_id.clone(), rec.installation_id.clone())) {
+                list.push(rec);
+            }
         }
         list
     };
@@ -696,7 +712,10 @@ pub(super) fn poll_due_occurrences(
         )?;
     }
 
-    let occurrences = list_pending_outbox_in_tx(&tx)?;
+    let occurrences: Vec<DueOccurrence> = list_pending_outbox_in_tx(&tx)?
+        .into_iter()
+        .filter(|occ| !excluded.contains(&(occ.owner_id.clone(), occ.installation_id.clone())))
+        .collect();
     tx.commit()?;
     Ok(occurrences)
 }
@@ -845,11 +864,13 @@ pub(super) fn upsert_filter_rule(
 
     tx.execute(
         "INSERT INTO app_event_filter_rules (
-            owner_id, installation_id, rule_id, route_id, source_event, target_event,
-            filter_json, enabled, attestation_ref, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            owner_id, installation_id, rule_id, route_id, route_instance_id, pending_activation,
+            source_event, target_event, filter_json, enabled, attestation_ref, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(owner_id, installation_id, rule_id) DO UPDATE SET
             route_id = COALESCE(excluded.route_id, app_event_filter_rules.route_id),
+            route_instance_id = COALESCE(excluded.route_instance_id, app_event_filter_rules.route_instance_id),
+            pending_activation = excluded.pending_activation,
             source_event = excluded.source_event,
             target_event = excluded.target_event,
             filter_json = excluded.filter_json,
@@ -860,6 +881,8 @@ pub(super) fn upsert_filter_rule(
             row.installation_id,
             row.rule_id,
             row.route_id,
+            row.route_instance_id,
+            i64::from(row.pending_activation),
             row.source_event,
             row.target_event,
             row.filter_json,
@@ -871,7 +894,8 @@ pub(super) fn upsert_filter_rule(
 
     let saved = tx
         .query_row(
-            "SELECT owner_id, installation_id, rule_id, route_id, source_event, target_event,
+            "SELECT owner_id, installation_id, rule_id, route_id, route_instance_id,
+                    pending_activation, source_event, target_event,
                     filter_json, enabled, attestation_ref, created_at_ms
              FROM app_event_filter_rules
              WHERE owner_id = ?1 AND installation_id = ?2 AND rule_id = ?3",
@@ -884,13 +908,29 @@ pub(super) fn upsert_filter_rule(
     Ok(saved)
 }
 
+pub(super) fn mark_filter_rule_activated(
+    conn: &mut Connection,
+    owner_id: &str,
+    installation_id: &str,
+    rule_id: &str,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE app_event_filter_rules
+         SET pending_activation = 0
+         WHERE owner_id = ?1 AND installation_id = ?2 AND rule_id = ?3 AND pending_activation = 1",
+        params![owner_id, installation_id, rule_id],
+    )?;
+    Ok(changed > 0)
+}
+
 pub(super) fn list_filter_rules(
     conn: &Connection,
     owner_id: &str,
     installation_id: &str,
 ) -> Result<Vec<EventFilterRuleRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT owner_id, installation_id, rule_id, route_id, source_event, target_event,
+        "SELECT owner_id, installation_id, rule_id, route_id, route_instance_id,
+                pending_activation, source_event, target_event,
                 filter_json, enabled, attestation_ref, created_at_ms
          FROM app_event_filter_rules
          WHERE owner_id = ?1 AND installation_id = ?2
@@ -911,7 +951,8 @@ pub(super) fn find_filter_rule_by_route(
     route_id: &str,
 ) -> Result<Option<EventFilterRuleRecord>> {
     conn.query_row(
-        "SELECT owner_id, installation_id, rule_id, route_id, source_event, target_event,
+        "SELECT owner_id, installation_id, rule_id, route_id, route_instance_id,
+                pending_activation, source_event, target_event,
                 filter_json, enabled, attestation_ref, created_at_ms
          FROM app_event_filter_rules
          WHERE owner_id = ?1 AND installation_id = ?2 AND route_id = ?3",
@@ -936,13 +977,30 @@ pub(super) fn delete_filter_rule_by_route(
     Ok(changed > 0)
 }
 
+pub(super) fn delete_filter_rule_if_instance_mismatch(
+    conn: &mut Connection,
+    owner_id: &str,
+    installation_id: &str,
+    route_id: &str,
+    current_instance_id: &str,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "DELETE FROM app_event_filter_rules
+         WHERE owner_id = ?1 AND installation_id = ?2 AND route_id = ?3
+           AND route_instance_id IS NOT NULL AND route_instance_id != ?4",
+        params![owner_id, installation_id, route_id, current_instance_id],
+    )?;
+    Ok(changed > 0)
+}
+
 pub(super) fn list_eligible_filter_rules_for_event(
     conn: &Connection,
     owner_id: &str,
     source_event: &str,
 ) -> Result<Vec<EventFilterRuleRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT r.owner_id, r.installation_id, r.rule_id, r.route_id, r.source_event, r.target_event,
+        "SELECT r.owner_id, r.installation_id, r.rule_id, r.route_id, r.route_instance_id,
+                r.pending_activation, r.source_event, r.target_event,
                 r.filter_json, r.enabled, r.attestation_ref, r.created_at_ms
          FROM app_event_filter_rules r
          INNER JOIN app_event_subscriptions sub
@@ -1079,11 +1137,13 @@ fn parse_filter_rule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventFilte
         installation_id: row.get(1)?,
         rule_id: row.get(2)?,
         route_id: row.get(3)?,
-        source_event: row.get(4)?,
-        target_event: row.get(5)?,
-        filter_json: row.get(6)?,
-        enabled: row.get::<_, i64>(7)? != 0,
-        attestation_ref: row.get(8)?,
-        created_at_ms: row.get(9)?,
+        route_instance_id: row.get(4)?,
+        pending_activation: row.get::<_, i64>(5)? != 0,
+        source_event: row.get(6)?,
+        target_event: row.get(7)?,
+        filter_json: row.get(8)?,
+        enabled: row.get::<_, i64>(9)? != 0,
+        attestation_ref: row.get(10)?,
+        created_at_ms: row.get(11)?,
     })
 }

@@ -17,11 +17,13 @@
 //!   (generator, connection, repository/resource, pinned source version, publisher filter, and
 //!   pinned schema), and use ONE stable occurrence ID across all delivery paths.
 
+use std::collections::HashSet;
+
 use chariox_app_package::EventRouting;
 use chariox_app_runtime::app_inbox::{InboxError, InboxRoute};
 use chariox_app_runtime::installation::InstallationError;
 use chariox_app_runtime::scheduled_events::{
-    sample_schedule_payloads, schema_pins_dynamic_schedule_fields, EventFilterRuleRecord,
+    sample_schedule_payloads, validate_schedule_event_schema, EventFilterRuleRecord,
     EventScheduleRecord, LifecycleStanding, RouteFilterDecision, ScheduledEventError,
     SubscriptionStanding, UpsertFilterRuleRequest, UpsertScheduleRequest,
 };
@@ -76,6 +78,7 @@ pub struct ScheduledDispatchReport {
     pub acked: usize,
     pub deferred: usize,
     pub terminal_failed: usize,
+    pub skipped_installations: usize,
 }
 
 /// Validated generator event context passed when evaluating filtered rules on an incoming
@@ -159,22 +162,59 @@ impl KernelRuntimeState {
 
     /// Removes any filter rule explicitly associated with `(owner_id, installation_id, route_id)`
     /// when that inbox route is removed so reusing the route ID never inherits an old filter.
+    /// Logs a warning on cleanup error; stale rules are also fenced by durable `route_instance_id`.
     pub(crate) async fn remove_app_filter_rule_for_route(
         &self,
         owner_id: &str,
         installation_id: &str,
         route_id: &str,
     ) {
-        let Ok(store) = self.app_control().scheduled_events().cloned() else {
-            return;
+        let store = match self.app_control().scheduled_events() {
+            Ok(store) => store.clone(),
+            Err(err) => {
+                crate::logging::warn_with_fields(
+                    "daemon.app_scheduled_events",
+                    "failed to open scheduled events store while removing filter rule for route",
+                    serde_json::json!({
+                        "owner_id": owner_id,
+                        "installation_id": installation_id,
+                        "route_id": route_id,
+                        "error": err.to_string(),
+                    }),
+                );
+                return;
+            }
         };
         let owner = owner_id.to_owned();
         let installation = installation_id.to_owned();
         let route = route_id.to_owned();
-        let _ = tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             store.delete_filter_rule_by_route(&owner, &installation, &route)
         })
         .await;
+        match res {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => crate::logging::warn_with_fields(
+                "daemon.app_scheduled_events",
+                "failed to delete associated filter rule after route removal",
+                serde_json::json!({
+                    "owner_id": owner_id,
+                    "installation_id": installation_id,
+                    "route_id": route_id,
+                    "error": err.to_string(),
+                }),
+            ),
+            Err(err) => crate::logging::warn_with_fields(
+                "daemon.app_scheduled_events",
+                "filter rule cleanup task failed after route removal",
+                serde_json::json!({
+                    "owner_id": owner_id,
+                    "installation_id": installation_id,
+                    "route_id": route_id,
+                    "error": err.to_string(),
+                }),
+            ),
+        }
     }
 
     /// Synchronizes an installation's durable lifecycle eligibility (`lifecycle_standing`) with
@@ -212,25 +252,40 @@ impl KernelRuntimeState {
         .map_err(|err| AppScheduledEventError::State(err.to_string()))?
     }
 
+    /// Syncs tracked installation standings, isolating any transient installation lookup failure
+    /// so unreadable installations are skipped (preserving their durable records untouched) while
+    /// all healthy installations continue syncing and firing normally.
     async fn sync_all_tracked_event_standings(
         &self,
         now_ms: i64,
-    ) -> Result<(), AppScheduledEventError> {
+    ) -> Result<HashSet<(String, String)>, AppScheduledEventError> {
         let durable = self.durable_state_store().clone();
         let sched_store = self.app_control().scheduled_events()?.clone();
         tokio::task::spawn_blocking(move || {
             let tracked = sched_store.list_tracked_installations()?;
+            let mut skipped = HashSet::new();
             for (owner, installation) in tracked {
-                let _ = sync_installation_standing_blocking(
+                if let Err(err) = sync_installation_standing_blocking(
                     &durable,
                     &sched_store,
                     &owner,
                     &installation,
                     false,
                     now_ms,
-                )?;
+                ) {
+                    crate::logging::warn_with_fields(
+                        "daemon.app_scheduled_events",
+                        "skipping installation scheduled event sync due to transient state read failure",
+                        serde_json::json!({
+                            "owner_id": owner,
+                            "installation_id": installation,
+                            "error": err.to_string(),
+                        }),
+                    );
+                    skipped.insert((owner, installation));
+                }
             }
-            Ok::<(), AppScheduledEventError>(())
+            Ok::<HashSet<(String, String)>, AppScheduledEventError>(skipped)
         })
         .await
         .map_err(|err| AppScheduledEventError::State(err.to_string()))?
@@ -277,11 +332,10 @@ impl KernelRuntimeState {
                 if catalog.version(&event_name).is_none() {
                     return Err(AppScheduledEventError::UndeclaredEvent(event_name));
                 }
-                if catalog
-                    .schema(&event_name)
-                    .is_some_and(schema_pins_dynamic_schedule_fields)
-                {
-                    return Err(AppScheduledEventError::IncompatibleEventSchema(event_name));
+                if let Some(schema) = catalog.schema(&event_name) {
+                    if validate_schedule_event_schema(schema).is_err() {
+                        return Err(AppScheduledEventError::IncompatibleEventSchema(event_name));
+                    }
                 }
                 for sample in sample_schedule_payloads(&schedule_id, &event_name, now_ms) {
                     if catalog.validate(&event_name, &sample).is_err() {
@@ -426,23 +480,70 @@ impl KernelRuntimeState {
         .map_err(|err| AppScheduledEventError::State(err.to_string()))??;
 
         let route_id = filter_route_id(&req.rule_id);
-        let existed_before = {
+        let existing_route_info = {
             let durable = self.durable_state_store().clone();
             let owner = req.owner_id.clone();
             let installation = req.installation_id.clone();
             let rid = route_id.clone();
             tokio::task::spawn_blocking(move || {
-                matches!(
-                    durable.app_inbox(AppInboxOperation::Route {
-                        owner,
-                        installation,
-                        route_id: rid,
-                    }),
-                    Ok(AppInboxOutcome::Route(Some(_)))
-                )
+                match durable.app_inbox(AppInboxOperation::RouteInstance {
+                    owner,
+                    installation,
+                    route_id: rid,
+                }) {
+                    Ok(AppInboxOutcome::RouteInstance(pair)) => Ok(pair),
+                    Ok(_) => Err(AppScheduledEventError::State(
+                        "unexpected app_inbox route instance outcome".to_string(),
+                    )),
+                    Err(err) => Err(AppScheduledEventError::State(format!(
+                        "app_inbox route instance: {err:?}"
+                    ))),
+                }
             })
             .await
-            .unwrap_or(false)
+            .map_err(|err| AppScheduledEventError::State(err.to_string()))??
+        };
+        let existed_before = existing_route_info.is_some();
+        let existing_paused = existing_route_info
+            .as_ref()
+            .is_some_and(|(route, _)| route.paused);
+        let existing_instance_id = existing_route_info
+            .as_ref()
+            .map(|(_, inst_id)| inst_id.clone());
+
+        // Inspect any existing filter rule bound to `route_id`. If its `route_instance_id`
+        // belongs to an earlier removed route instance, treat it as stale and remove it cleanly.
+        let existing_rule_for_instance = {
+            let sched_store = sched_store.clone();
+            let owner = req.owner_id.clone();
+            let installation = req.installation_id.clone();
+            let rid = route_id.clone();
+            let live_inst = existing_instance_id.clone();
+            tokio::task::spawn_blocking(move || {
+                let rule = sched_store.find_filter_rule_by_route(&owner, &installation, &rid)?;
+                match (rule, live_inst.as_deref()) {
+                    (Some(r), Some(inst))
+                        if r.route_instance_id.as_deref().is_some_and(|b| b != inst) =>
+                    {
+                        let _ = sched_store.delete_stale_filter_rule_for_route(
+                            &owner,
+                            &installation,
+                            &rid,
+                            inst,
+                        )?;
+                        Ok::<Option<EventFilterRuleRecord>, ScheduledEventError>(None)
+                    }
+                    (Some(_), None) => {
+                        // Route does not exist; clear any stale rule left behind by an interrupted removal.
+                        let _ =
+                            sched_store.delete_filter_rule_by_route(&owner, &installation, &rid)?;
+                        Ok(None)
+                    }
+                    (r, _) => Ok(r),
+                }
+            })
+            .await
+            .map_err(|err| AppScheduledEventError::State(err.to_string()))??
         };
 
         let scope = RoutingScope {
@@ -467,17 +568,66 @@ impl KernelRuntimeState {
         )
         .await?;
 
+        // Resolve the authoritative durable route instance ID for the created or existing route.
+        let route_instance_id = match existing_instance_id {
+            Some(inst) => inst,
+            None => {
+                let durable = self.durable_state_store().clone();
+                let owner = req.owner_id.clone();
+                let installation = req.installation_id.clone();
+                let rid = route_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    match durable.app_inbox(AppInboxOperation::RouteInstance {
+                        owner,
+                        installation,
+                        route_id: rid,
+                    }) {
+                        Ok(AppInboxOutcome::RouteInstance(Some((_, inst)))) => Ok(inst),
+                        Ok(_) => Err(AppScheduledEventError::State(
+                            "newly created filter route instance missing".to_string(),
+                        )),
+                        Err(err) => Err(AppScheduledEventError::State(format!(
+                            "app_inbox route instance: {err:?}"
+                        ))),
+                    }
+                })
+                .await
+                .map_err(|err| AppScheduledEventError::State(err.to_string()))??
+            }
+        };
+
+        // Determine whether this registration must activate (unpause) the route:
+        // - Brand-new route (`!existed_before`) -> activate after rule commit.
+        // - Interrupted after paused route creation before rule write (`existing_paused && no rule`) -> resume & activate.
+        // - Interrupted after rule write before unpause (`existing_paused && rule.pending_activation`) -> resume & activate.
+        // - Already-activated route intentionally paused (`existing_paused && !rule.pending_activation`) -> keep paused!
+        let should_activate = !existed_before
+            || (existing_paused
+                && existing_rule_for_instance
+                    .as_ref()
+                    .is_none_or(|r| r.pending_activation));
+
         let owner_for_sync = req.owner_id.clone();
         let inst_for_sync = req.installation_id.clone();
+        let rule_id_for_act = req.rule_id.clone();
         let rid_for_store = route_id.clone();
+        let inst_id_for_store = route_instance_id.clone();
         let persist_res = tokio::task::spawn_blocking({
             let sched_store = sched_store.clone();
-            move || sched_store.upsert_filter_rule_with_route(req, Some(&rid_for_store), now_ms)
+            move || {
+                sched_store.upsert_filter_rule_with_route_instance(
+                    req,
+                    Some(&rid_for_store),
+                    Some(&inst_id_for_store),
+                    should_activate,
+                    now_ms,
+                )
+            }
         })
         .await
         .map_err(|err| AppScheduledEventError::State(err.to_string()))?;
 
-        let saved = match persist_res {
+        let mut saved = match persist_res {
             Ok(saved) => saved,
             Err(err) => {
                 if !existed_before {
@@ -498,8 +648,11 @@ impl KernelRuntimeState {
             }
         };
 
-        // Activate the newly created route strictly AFTER the filter rule is durably persisted.
-        if !existed_before {
+        // Activate the route strictly AFTER the filter rule is durably persisted with
+        // `pending_activation = true`, then clear `pending_activation`. If activation fails
+        // transiently (or crashes beforehand), `pending_activation = true` remains persisted so
+        // retrying `register_app_filter_rule` resumes and activates cleanly.
+        if should_activate {
             let durable = self.durable_state_store().clone();
             let unpause_owner = owner_for_sync.clone();
             let unpause_inst = inst_for_sync.clone();
@@ -516,30 +669,21 @@ impl KernelRuntimeState {
             .map_err(|err| AppScheduledEventError::State(err.to_string()))?;
 
             if let Err(err) = unpause_res {
-                let _ = tokio::task::spawn_blocking({
-                    let sched_store = sched_store.clone();
-                    let rm_owner = owner_for_sync.clone();
-                    let rm_inst = inst_for_sync.clone();
-                    let rm_route = route_id.clone();
-                    move || sched_store.delete_filter_rule_by_route(&rm_owner, &rm_inst, &rm_route)
-                })
-                .await;
-                let durable = self.durable_state_store().clone();
-                let rm_owner = owner_for_sync.clone();
-                let rm_inst = inst_for_sync.clone();
-                let rm_route = route_id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    durable.app_inbox(AppInboxOperation::RemoveRoute {
-                        owner: rm_owner,
-                        installation: rm_inst,
-                        route_id: rm_route,
-                    })
-                })
-                .await;
                 return Err(AppScheduledEventError::State(format!(
                     "app_inbox activate filter route: {err:?}"
                 )));
             }
+
+            tokio::task::spawn_blocking({
+                let sched_store = sched_store.clone();
+                let owner = owner_for_sync.clone();
+                let inst = inst_for_sync.clone();
+                let rule_id = rule_id_for_act.clone();
+                move || sched_store.mark_filter_rule_activated(&owner, &inst, &rule_id)
+            })
+            .await
+            .map_err(|err| AppScheduledEventError::State(err.to_string()))??;
+            saved.pending_activation = false;
         }
 
         let _ = self
@@ -564,26 +708,41 @@ impl KernelRuntimeState {
         now_ms: i64,
     ) -> Result<ScheduledDispatchReport, AppScheduledEventError> {
         let _dispatch_guard = self.app_control().scheduled_dispatch_lock().lock().await;
-        self.sync_all_tracked_event_standings(now_ms).await?;
+        let skipped_installations = self.sync_all_tracked_event_standings(now_ms).await?;
 
         let sched_store = self.app_control().scheduled_events()?.clone();
+        let skipped_for_poll = skipped_installations.clone();
         let due = tokio::task::spawn_blocking({
             let sched_store = sched_store.clone();
-            move || sched_store.poll_due_occurrences(now_ms)
+            move || sched_store.poll_due_occurrences_excluding(now_ms, &skipped_for_poll)
         })
         .await
         .map_err(|err| AppScheduledEventError::State(err.to_string()))??;
 
         let mut report = ScheduledDispatchReport {
             polled: due.len(),
+            skipped_installations: skipped_installations.len(),
             ..ScheduledDispatchReport::default()
         };
 
+        // Enforce strict per-route head-of-line ordering on transient errors so a later slot B
+        // can NEVER overtake a deferred slot A on the same route.
+        let mut blocked_routes: HashSet<(String, String, String)> = HashSet::new();
+
         for occ in due {
             // Deliver the declared named incoming event + payload durably and idempotently
-            // through `app_inbox` (which deduplicates across both pending and settled rows for
-            // `DEDUPE_WINDOW_MS` and triggers `app_inbox_pass` via `request_app_wake_pump`).
+            // through `app_inbox` (which deduplicates across both pending/settled rows and exact
+            // per-slot receipts in `app_inbox_scheduled_receipts`).
             let route_id = schedule_route_id(&occ.schedule_id);
+            let route_key = (
+                occ.owner_id.clone(),
+                occ.installation_id.clone(),
+                route_id.clone(),
+            );
+            if blocked_routes.contains(&route_key) {
+                report.deferred += 1;
+                continue;
+            }
             match self
                 .accept_app_inbox_occurrence(
                     &occ.owner_id,
@@ -639,7 +798,8 @@ impl KernelRuntimeState {
                 }
                 Err(_) => {
                     // Transient inbox storage error or backpressure (`LimitExceeded`):
-                    // NEVER acknowledge; keep the outbox row pending for retry.
+                    // NEVER acknowledge; block later slots on this route and keep pending for retry.
+                    blocked_routes.insert(route_key);
                     report.deferred += 1;
                     continue;
                 }
@@ -657,6 +817,22 @@ impl KernelRuntimeState {
 
             if acked {
                 report.acked += 1;
+                // Strictly AFTER the outbox row is durably acknowledged, prune the exact
+                // per-slot receipt so `app_inbox_scheduled_receipts` stays bounded.
+                let durable = self.durable_state_store().clone();
+                let prune_owner = occ.owner_id.clone();
+                let prune_inst = occ.installation_id.clone();
+                let prune_route = route_id.clone();
+                let prune_slot = occ.slot_ms;
+                let _ = tokio::task::spawn_blocking(move || {
+                    durable.app_inbox(AppInboxOperation::PruneScheduledReceipt {
+                        owner: prune_owner,
+                        installation: prune_inst,
+                        route_id: prune_route,
+                        slot_ms: prune_slot,
+                    })
+                })
+                .await;
             }
         }
 
@@ -664,12 +840,13 @@ impl KernelRuntimeState {
     }
 
     /// Evaluates whether an AEDS delivery bound to `route_id` is governed by an explicitly
-    /// associated filter rule in `app_event_filter_rules`.
+    /// associated filter rule in `app_event_filter_rules` for the live route instance.
     ///
     /// Routes without an explicit filter rule association (including ordinary routes legitimately
-    /// named `filter:deploy`) return `RouteFilterDecision::NotFiltered` immediately without extra
-    /// side effects. For filtered routes, also enforces active lifecycle/subscription eligibility
-    /// and current connection grant authorization at delivery time.
+    /// named `filter:deploy`, or routes reusing a previously removed `route_id` whose stale rule
+    /// is automatically purged by `route_instance_id` mismatch) return `NotFiltered` immediately.
+    /// For filtered routes, also enforces active lifecycle/subscription eligibility and current
+    /// connection grant authorization at delivery time.
     pub(crate) fn evaluate_route_filter_delivery(
         &self,
         owner_id: &str,
@@ -680,7 +857,23 @@ impl KernelRuntimeState {
         payload: &Value,
     ) -> Result<RouteFilterDecision, AppScheduledEventError> {
         let store = self.app_control().scheduled_events()?;
-        if !store.has_filter_rule_for_route(owner_id, installation_id, route_id)? {
+        let current_route_instance =
+            match self
+                .durable_state_store()
+                .app_inbox(AppInboxOperation::RouteInstance {
+                    owner: owner_id.to_owned(),
+                    installation: installation_id.to_owned(),
+                    route_id: route_id.to_owned(),
+                }) {
+                Ok(AppInboxOutcome::RouteInstance(Some((_, inst_id)))) => Some(inst_id),
+                _ => None,
+            };
+        if !store.has_filter_rule_for_route_instance(
+            owner_id,
+            installation_id,
+            route_id,
+            current_route_instance.as_deref(),
+        )? {
             return Ok(RouteFilterDecision::NotFiltered);
         }
         let now_ms = crate::session::unix_epoch_ms() as i64;
@@ -704,10 +897,11 @@ impl KernelRuntimeState {
                 return Ok(RouteFilterDecision::Suppressed);
             }
         }
-        Ok(store.evaluate_rule_for_route(
+        Ok(store.evaluate_rule_for_route_instance(
             owner_id,
             installation_id,
             route_id,
+            current_route_instance.as_deref(),
             source_event,
             payload,
         )?)
@@ -1125,7 +1319,7 @@ mod tests {
                     token: staged.token.clone(),
                     decision: chariox_app_runtime::installation::CapabilityDecision::Approved {
                         approval: CapabilityApproval {
-                            decision_id: format!("approve-{version}"),
+                            decision_id: format!("approve-{installation_id}-{version}"),
                             authority_ref: "kernel-test".into(),
                         },
                     },
@@ -1933,7 +2127,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn transient_installation_read_failure_preserves_schedules_outbox_rules_and_standing() {
+    async fn deferred_slot_is_never_acked_as_duplicate_when_later_slot_exists_on_same_route() {
         let config = DaemonConfig::for_tests();
         let _scratch = Scratch(config.durable_state_path().parent().unwrap().to_owned());
         let app = DaemonApp::bootstrap(config).unwrap();
@@ -1956,7 +2150,7 @@ mod tests {
                 UpsertScheduleRequest {
                     owner_id: "alice".to_string(),
                     installation_id: "installed".to_string(),
-                    schedule_id: "survive-fault".to_string(),
+                    schedule_id: "ordered-job".to_string(),
                     event_name: "scheduled_tick".to_string(),
                     spec: ScheduleSpec::Interval {
                         interval_ms: 60_000,
@@ -1968,11 +2162,150 @@ mod tests {
             )
             .await
             .unwrap();
+
         let sched = state.app_control().scheduled_events().unwrap().clone();
-        // Also persist a pending outbox row AND a filter rule so all 4 tables are populated.
+        // Seed TWO pending outbox slots A < B on the exact same route.
+        let slot_a = t0 + 60_000;
+        let slot_b = t0 + 120_000;
+        assert_eq!(sched.poll_due_occurrences(slot_a).unwrap().len(), 1);
+        assert_eq!(sched.poll_due_occurrences(slot_b).unwrap().len(), 2);
+        let occ_a_id = format!("sched:ordered-job:{slot_a}");
+        let occ_b_id = format!("sched:ordered-job:{slot_b}");
+
+        // Inject a transient storage error ONLY for slot A's `app_inbox` INSERT (slot B would
+        // succeed if head-of-line deferral didn't hold it back!).
+        {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER fail_slot_a_only_test
+                 BEFORE INSERT ON app_inbox
+                 WHEN NEW.occurrence_id = '{occ_a_id}'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated transient failure for slot A');
+                 END;"
+            ))
+            .unwrap();
+        }
+
+        // Pass 1: slot A fails transiently -> MUST NOT be acked, AND slot B MUST be held back
+        // (head-of-line deferral on the same route)!
+        let pass1 = state
+            .poll_and_dispatch_scheduled_events(slot_b + 1_000)
+            .await
+            .unwrap();
+        assert_eq!(pass1.polled, 2);
+        assert_eq!(pass1.inbox_enqueued, 0);
+        assert_eq!(pass1.duplicates, 0);
+        assert_eq!(pass1.acked, 0);
+        assert_eq!(pass1.deferred, 2);
+        assert_eq!(sched.list_pending_occurrences().unwrap().len(), 2);
+
+        // Even if slot B had somehow reached `app_inbox` first, exact per-slot receipts in
+        // `app_inbox_scheduled_receipts` MUST NEVER cause slot A to be treated as a duplicate!
+        {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            conn.execute_batch("DROP TRIGGER fail_slot_a_only_test;")
+                .unwrap();
+        }
+        let pending_b = sched
+            .list_pending_occurrences()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.occurrence_id == occ_b_id)
+            .unwrap();
+        let (generation, _) = store
+            .active_app_incoming_catalog("alice", "installed")
+            .unwrap();
+        let AppInboxOutcome::Accepted(chariox_app_runtime::app_inbox::Accepted::New(_)) = store
+            .app_inbox(AppInboxOperation::Accept {
+                owner: "alice".into(),
+                installation: "installed".into(),
+                route_id: schedule_route_id("ordered-job"),
+                occurrence_id: occ_b_id.clone(),
+                payload: pending_b.payload.clone(),
+                generation,
+                now_ms: crate::session::unix_epoch_ms(),
+            })
+            .unwrap()
+        else {
+            panic!("expected slot B accepted first into app_inbox");
+        };
+
+        // Pass 2 (retry): slot A MUST still be enqueued as NEW (not masked as duplicate by slot B!),
+        // slot B recognized as duplicate, and BOTH outbox rows acked!
+        let pass2 = state
+            .poll_and_dispatch_scheduled_events(slot_b + 2_000)
+            .await
+            .unwrap();
+        assert_eq!(pass2.polled, 2);
+        assert_eq!(
+            pass2.inbox_enqueued, 1,
+            "deferred slot A must be delivered as a fresh inbox item (never silently acked as duplicate)"
+        );
+        assert_eq!(pass2.duplicates, 1);
+        assert_eq!(pass2.acked, 2);
+        assert_eq!(pass2.deferred, 0);
+        assert!(sched.list_pending_occurrences().unwrap().is_empty());
+
+        // Confirm BOTH slot A and slot B exist in `app_inbox`!
+        let occ_ids: Vec<String> = {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT occurrence_id FROM app_inbox ORDER BY occurrence_id ASC")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert!(occ_ids.contains(&occ_a_id), "slot A must be in app_inbox");
+        assert!(occ_ids.contains(&occ_b_id), "slot B must be in app_inbox");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_installation_read_failure_preserves_schedules_outbox_rules_and_standing() {
+        let config = DaemonConfig::for_tests();
+        let _scratch = Scratch(config.durable_state_path().parent().unwrap().to_owned());
+        let app = DaemonApp::bootstrap(config).unwrap();
+        let store = app.durable_state_store();
+        install_scheduled_test_app(&store, "alice", "installed");
+        install_scheduled_test_app(&store, "alice", "healthy");
+        let router =
+            CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 4);
+        let state = router.runtime_state();
+        state
+            .app_control()
+            .init_scheduled_events_with_limits(ScheduleLimits {
+                min_interval_ms: 1_000,
+                ..ScheduleLimits::default()
+            })
+            .unwrap();
+
+        let t0: i64 = crate::session::unix_epoch_ms() as i64;
+        for (inst, sched_id) in [("installed", "survive-fault"), ("healthy", "healthy-job")] {
+            state
+                .register_app_schedule(
+                    UpsertScheduleRequest {
+                        owner_id: "alice".to_string(),
+                        installation_id: inst.to_string(),
+                        schedule_id: sched_id.to_string(),
+                        event_name: "scheduled_tick".to_string(),
+                        spec: ScheduleSpec::Interval {
+                            interval_ms: 60_000,
+                        },
+                        enabled: true,
+                        attestation_ref: None,
+                    },
+                    t0,
+                )
+                .await
+                .unwrap();
+        }
+        let sched = state.app_control().scheduled_events().unwrap().clone();
+        // Seed a pending outbox row AND a filter rule on `"installed"` so all 4 tables are populated.
         let fire_at = t0 + 60_000;
         let seeded = sched.poll_due_occurrences(fire_at).unwrap();
-        assert_eq!(seeded.len(), 1);
+        assert_eq!(seeded.len(), 2);
         sched
             .upsert_filter_rule_with_route(
                 UpsertFilterRuleRequest {
@@ -1992,7 +2325,8 @@ mod tests {
             )
             .unwrap();
 
-        // Inject a non-NotFound installation lookup failure (`InstallationError::Encoding`).
+        // Inject a non-NotFound installation lookup failure (`InstallationError::Encoding`) ONLY
+        // on `"installed"` while `"healthy"` remains completely healthy!
         let saved_active_json: String = {
             let conn = rusqlite::Connection::open(store.path()).unwrap();
             let orig: String = conn
@@ -2012,15 +2346,24 @@ mod tests {
             orig
         };
 
-        let err = state
+        // Pass 1 MUST NOT abort: `"healthy"` fires and lands in `app_inbox` while `"installed"`
+        // is skipped (`skipped_installations == 1`) with ALL its durable records preserved!
+        let partial = state
             .poll_and_dispatch_scheduled_events(fire_at + 1_000)
             .await
-            .unwrap_err();
-        assert!(matches!(err, AppScheduledEventError::State(_)));
+            .unwrap();
+        assert_eq!(partial.skipped_installations, 1);
+        assert_eq!(
+            partial.inbox_enqueued, 1,
+            "healthy installation must still fire despite another installation's read failure"
+        );
+        assert_eq!(partial.acked, 1);
 
-        // Every durable record MUST survive the transient read failure!
+        // Every durable record for `"installed"` MUST survive the transient read failure!
         assert_eq!(sched.list_schedules("alice", "installed").unwrap().len(), 1);
-        assert_eq!(sched.list_pending_occurrences().unwrap().len(), 1);
+        let still_pending = sched.list_pending_occurrences().unwrap();
+        assert_eq!(still_pending.len(), 1);
+        assert_eq!(still_pending[0].installation_id, "installed");
         assert_eq!(
             sched.list_filter_rules("alice", "installed").unwrap().len(),
             1
@@ -2030,7 +2373,7 @@ mod tests {
             .unwrap()
             .is_some());
 
-        // Restore the installation row -> dispatch recovers and delivers the preserved outbox row!
+        // Restore `"installed"`'s row -> next pass recovers and delivers its preserved outbox row!
         {
             let conn = rusqlite::Connection::open(store.path()).unwrap();
             conn.execute(
@@ -2044,6 +2387,7 @@ mod tests {
             .poll_and_dispatch_scheduled_events(fire_at + 2_000)
             .await
             .unwrap();
+        assert_eq!(recovered.skipped_installations, 0);
         assert_eq!(recovered.polled, 1);
         assert_eq!(recovered.inbox_enqueued, 1);
         assert_eq!(recovered.acked, 1);
@@ -2108,6 +2452,30 @@ mod tests {
                 }
             }
         });
+        let capped_total_missed_event = json!({
+            "name": "capped_total_missed_tick",
+            "direction": "incoming",
+            "schemaVersion": 1,
+            "payloadSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "scheduleId", "occurrenceId", "eventName",
+                    "slotMs", "firedAtMs", "missedFires",
+                    "totalMissedFires", "missedFiresTruncated"
+                ],
+                "properties": {
+                    "scheduleId": { "type": "string" },
+                    "occurrenceId": { "type": "string" },
+                    "eventName": { "type": "string" },
+                    "slotMs": { "type": "integer" },
+                    "firedAtMs": { "type": "integer" },
+                    "missedFires": { "type": "integer" },
+                    "totalMissedFires": { "type": "integer", "maximum": 100 },
+                    "missedFiresTruncated": { "type": "boolean" }
+                }
+            }
+        });
         install_or_upgrade_scheduled_test_app(
             &store,
             "alice",
@@ -2115,7 +2483,11 @@ mod tests {
             "1.0.0",
             None,
             None,
-            vec![pinned_slot_event, pinned_missed_event],
+            vec![
+                pinned_slot_event,
+                pinned_missed_event,
+                capped_total_missed_event,
+            ],
         );
 
         let router =
@@ -2129,10 +2501,12 @@ mod tests {
             })
             .unwrap();
 
-        // (a) Registration MUST reject schemas that pin `slotMs` or `missedFires` to constants!
+        // (a) Registration MUST reject schemas that pin `slotMs`/`missedFires` to constants OR
+        //     cap `totalMissedFires` (`maximum: 100`) so future valid ticks can never be discarded!
         for (sched_id, ev_name) in [
             ("pin-slot", "pinned_slot_tick"),
             ("pin-missed", "pinned_missed_tick"),
+            ("cap-missed", "capped_total_missed_tick"),
         ] {
             let err = state
                 .register_app_schedule(
@@ -2669,8 +3043,70 @@ mod tests {
         assert_eq!(receipts_b[0].rule_id, "rule-b");
         assert!(receipts_b[0].duplicate);
 
-        // Revoking the connection grant AFTER registration MUST suppress subsequent delivery-time
-        // evaluation (zero receipts and `Suppressed` decision)!
+        // 1. Test subscription revocation FIRST while the connection grant (`conn-gh-1`) is LIVE
+        //    so the grant check cannot mask the subscription check!
+        state
+            .set_app_event_subscription_standing("alice", "installed", false, now + 100)
+            .unwrap();
+        let ev_while_unsubscribed = IncomingGeneratorEvent {
+            occurrence_id: "occ-while-unsubscribed",
+            ..ev_repo_a.clone()
+        };
+        assert!(
+            state
+                .route_filtered_generator_event(&ev_while_unsubscribed)
+                .await
+                .unwrap()
+                .is_empty(),
+            "revoked subscription must suppress delivery even when connection grant is live"
+        );
+        assert_eq!(
+            state
+                .evaluate_route_filter_delivery(
+                    "alice",
+                    "installed",
+                    &filter_route_id("rule-a"),
+                    "github.pull_request",
+                    Some(("github", "conn-gh-1")),
+                    &payload_repo_a,
+                )
+                .unwrap(),
+            RouteFilterDecision::Suppressed
+        );
+        assert_eq!(
+            state
+                .evaluate_route_filter_delivery(
+                    "alice",
+                    "installed",
+                    "filter:deploy",
+                    "github.pull_request",
+                    Some(("github", "conn-gh-1")),
+                    &payload_repo_a,
+                )
+                .unwrap(),
+            RouteFilterDecision::NotFiltered
+        );
+
+        // Re-enable subscription standing and confirm delivery matches again while grant is live.
+        state
+            .set_app_event_subscription_standing("alice", "installed", true, now + 200)
+            .unwrap();
+        assert!(matches!(
+            state
+                .evaluate_route_filter_delivery(
+                    "alice",
+                    "installed",
+                    &filter_route_id("rule-a"),
+                    "github.pull_request",
+                    Some(("github", "conn-gh-1")),
+                    &payload_repo_a,
+                )
+                .unwrap(),
+            RouteFilterDecision::Matched(_)
+        ));
+
+        // 2. Independently test revoking the connection grant AFTER registration while
+        //    subscription standing is ACTIVE -> MUST suppress delivery (0 receipts & Suppressed)!
         store
             .app_connection_grant(ConnectionGrantCommand::Revoke {
                 owner: "alice".to_string(),
@@ -2699,38 +3135,6 @@ mod tests {
                 )
                 .unwrap(),
             RouteFilterDecision::Suppressed
-        );
-
-        // And revoking subscription suppresses filtered route evaluation while ordinary
-        // `filter:deploy` STILL returns `NotFiltered`!
-        state
-            .set_app_event_subscription_standing("alice", "installed", false, now + 100)
-            .unwrap();
-        assert_eq!(
-            state
-                .evaluate_route_filter_delivery(
-                    "alice",
-                    "installed",
-                    &filter_route_id("rule-a"),
-                    "github.pull_request",
-                    Some(("github", "conn-gh-1")),
-                    &payload_repo_a,
-                )
-                .unwrap(),
-            RouteFilterDecision::Suppressed
-        );
-        assert_eq!(
-            state
-                .evaluate_route_filter_delivery(
-                    "alice",
-                    "installed",
-                    "filter:deploy",
-                    "github.pull_request",
-                    Some(("github", "conn-gh-1")),
-                    &payload_repo_a,
-                )
-                .unwrap(),
-            RouteFilterDecision::NotFiltered
         );
     }
 
@@ -3139,11 +3543,390 @@ mod tests {
                 "installed",
                 reuse_route_id,
                 "occ-reused-ordinary",
-                low_payload,
+                low_payload.clone(),
             )
             .await
             .unwrap();
         assert!(!dup);
+
+        // (c) Simulate failed filter-rule cleanup (or crash) after route removal: remove the route
+        //     directly in `app_inbox` WITHOUT deleting its rule row, then recreate an ordinary
+        //     route with the EXACT SAME `route_id` -> new `route_instance_id` MUST NOT inherit the
+        //     stale filter rule and MUST auto-purge it!
+        let stale_route_id = "filter:stale-cleanup";
+        store
+            .app_inbox(AppInboxOperation::CreateRoute {
+                route: InboxRoute {
+                    route_id: stale_route_id.to_string(),
+                    owner_id: "alice".to_string(),
+                    installation_id: "installed".to_string(),
+                    event_name: "received".to_string(),
+                    source_event_type: "github.pull_request".to_string(),
+                    source_event_version: 1,
+                    active: true,
+                    paused: false,
+                    app_managed: true,
+                    source: Some(InboxSource {
+                        generator_id: "github".to_string(),
+                        connection_id: "conn-gh-1".to_string(),
+                        connection_scope: "org/repo-a".to_string(),
+                        filter_json: "null".to_string(),
+                        payload_schema_json: None,
+                        manifest_digest: None,
+                    }),
+                },
+                now_ms: (now + 2_000) as u64,
+            })
+            .unwrap();
+        let AppInboxOutcome::RouteInstance(Some((_, inst_v1))) = store
+            .app_inbox(AppInboxOperation::RouteInstance {
+                owner: "alice".into(),
+                installation: "installed".into(),
+                route_id: stale_route_id.into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected route instance v1");
+        };
+        sched_store
+            .upsert_filter_rule_with_route_instance(
+                UpsertFilterRuleRequest {
+                    owner_id: "alice".to_string(),
+                    installation_id: "installed".to_string(),
+                    rule_id: "stale-cleanup".to_string(),
+                    source_event: "github.pull_request".to_string(),
+                    target_event: "received".to_string(),
+                    filter: EventFilterExpr::Eq {
+                        field: "metadata.priority".to_string(),
+                        value: json!("high"),
+                    },
+                    enabled: true,
+                    attestation_ref: None,
+                },
+                Some(stale_route_id),
+                Some(&inst_v1),
+                false,
+                now + 2_000,
+            )
+            .unwrap();
+        assert_eq!(
+            state
+                .evaluate_route_filter_delivery(
+                    "alice",
+                    "installed",
+                    stale_route_id,
+                    "github.pull_request",
+                    Some(("github", "conn-gh-1")),
+                    &low_payload,
+                )
+                .unwrap(),
+            RouteFilterDecision::Suppressed
+        );
+        // Simulate route removal committing while rule cleanup fails/crashes!
+        store
+            .app_inbox(AppInboxOperation::RemoveRoute {
+                owner: "alice".into(),
+                installation: "installed".into(),
+                route_id: stale_route_id.into(),
+            })
+            .unwrap();
+        assert_eq!(
+            sched_store
+                .list_filter_rules("alice", "installed")
+                .unwrap()
+                .len(),
+            1,
+            "stale rule deliberately left behind to simulate failed cleanup"
+        );
+        // Recreate an ordinary unfiltered route with the EXACT SAME `route_id` (gets new instance_id).
+        store
+            .app_inbox(AppInboxOperation::CreateRoute {
+                route: InboxRoute {
+                    route_id: stale_route_id.to_string(),
+                    owner_id: "alice".to_string(),
+                    installation_id: "installed".to_string(),
+                    event_name: "received".to_string(),
+                    source_event_type: "github.pull_request".to_string(),
+                    source_event_version: 1,
+                    active: true,
+                    paused: false,
+                    app_managed: false,
+                    source: Some(InboxSource {
+                        generator_id: "github".to_string(),
+                        connection_id: "conn-gh-1".to_string(),
+                        connection_scope: "org/repo-a".to_string(),
+                        filter_json: "null".to_string(),
+                        payload_schema_json: None,
+                        manifest_digest: None,
+                    }),
+                },
+                now_ms: (now + 3_000) as u64,
+            })
+            .unwrap();
+        assert_eq!(
+            state
+                .evaluate_route_filter_delivery(
+                    "alice",
+                    "installed",
+                    stale_route_id,
+                    "github.pull_request",
+                    Some(("github", "conn-gh-1")),
+                    &low_payload,
+                )
+                .unwrap(),
+            RouteFilterDecision::NotFiltered,
+            "new ordinary route reusing route_id must never inherit stale filter rule from dead instance"
+        );
+        assert!(
+            sched_store
+                .list_filter_rules("alice", "installed")
+                .unwrap()
+                .is_empty(),
+            "stale rule from dead route instance must be automatically purged"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_filter_registration_resumes_at_both_boundaries_while_intentional_pause_stays_paused(
+    ) {
+        let config = DaemonConfig::for_tests();
+        let _scratch = Scratch(config.durable_state_path().parent().unwrap().to_owned());
+        let app = DaemonApp::bootstrap(config).unwrap();
+        let store = app.durable_state_store();
+        fixture_staged_inbox_installation(&store, "alice");
+        let router =
+            CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 4);
+        let state = router.runtime_state();
+        let sched_store = state.app_control().scheduled_events().unwrap().clone();
+        let now: i64 = crate::session::unix_epoch_ms() as i64;
+
+        store
+            .app_connection_grant(ConnectionGrantCommand::Grant {
+                owner: "alice".to_string(),
+                installation: "installed".to_string(),
+                generator_id: "github".to_string(),
+                connection_id: "conn-gh-1".to_string(),
+                event_owner_id: "alice".to_string(),
+                now_ms: now as u64,
+            })
+            .unwrap();
+
+        let declared = EventRouting {
+            generator: "github".to_string(),
+            incoming: vec!["received".to_string()],
+            max_routes: 8,
+        };
+        let scope = RoutingScope {
+            owner: "alice".to_string(),
+            installation: "installed".to_string(),
+            declared: declared.clone(),
+        };
+
+        // Boundary 1: interrupted AFTER creating paused route (`paused = true`), BEFORE writing
+        // filter rule -> retrying `register_app_filter_rule` MUST persist rule and activate route!
+        store
+            .app_inbox(AppInboxOperation::CreateRoute {
+                route: InboxRoute {
+                    route_id: "filter:resume-b1".to_string(),
+                    owner_id: "alice".to_string(),
+                    installation_id: "installed".to_string(),
+                    event_name: "received".to_string(),
+                    source_event_type: "github.pull_request".to_string(),
+                    source_event_version: 1,
+                    active: true,
+                    paused: true,
+                    app_managed: true,
+                    source: Some(InboxSource {
+                        generator_id: "github".to_string(),
+                        connection_id: "conn-gh-1".to_string(),
+                        connection_scope: "org/repo-a".to_string(),
+                        filter_json: "null".to_string(),
+                        payload_schema_json: None,
+                        manifest_digest: None,
+                    }),
+                },
+                now_ms: now as u64,
+            })
+            .unwrap();
+
+        let resumed_b1 = state
+            .register_app_filter_rule(
+                declared.clone(),
+                "org/repo-a",
+                1,
+                UpsertFilterRuleRequest {
+                    owner_id: "alice".into(),
+                    installation_id: "installed".into(),
+                    rule_id: "resume-b1".into(),
+                    source_event: "github.pull_request".into(),
+                    target_event: "received".into(),
+                    filter: EventFilterExpr::Eq {
+                        field: "metadata.priority".into(),
+                        value: json!("high"),
+                    },
+                    enabled: true,
+                    attestation_ref: None,
+                },
+                now + 100,
+            )
+            .await
+            .unwrap();
+        assert!(!resumed_b1.pending_activation);
+        assert!(resumed_b1.route_instance_id.is_some());
+        let AppInboxOutcome::Route(Some(route_b1)) = store
+            .app_inbox(AppInboxOperation::Route {
+                owner: "alice".into(),
+                installation: "installed".into(),
+                route_id: "filter:resume-b1".into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected route b1");
+        };
+        assert!(
+            !route_b1.paused && route_b1.admits(),
+            "retrying after Boundary 1 interruption must activate the route"
+        );
+
+        // Boundary 2: interrupted AFTER writing rule with `pending_activation = true`, BEFORE
+        // unpausing route -> retrying `register_app_filter_rule` MUST activate route and clear flag!
+        store
+            .app_inbox(AppInboxOperation::CreateRoute {
+                route: InboxRoute {
+                    route_id: "filter:resume-b2".to_string(),
+                    owner_id: "alice".to_string(),
+                    installation_id: "installed".to_string(),
+                    event_name: "received".to_string(),
+                    source_event_type: "github.pull_request".to_string(),
+                    source_event_version: 1,
+                    active: true,
+                    paused: true,
+                    app_managed: true,
+                    source: Some(InboxSource {
+                        generator_id: "github".to_string(),
+                        connection_id: "conn-gh-1".to_string(),
+                        connection_scope: "org/repo-a".to_string(),
+                        filter_json: "null".to_string(),
+                        payload_schema_json: None,
+                        manifest_digest: None,
+                    }),
+                },
+                now_ms: (now + 200) as u64,
+            })
+            .unwrap();
+        let AppInboxOutcome::RouteInstance(Some((_, inst_b2))) = store
+            .app_inbox(AppInboxOperation::RouteInstance {
+                owner: "alice".into(),
+                installation: "installed".into(),
+                route_id: "filter:resume-b2".into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected route instance b2");
+        };
+        sched_store
+            .upsert_filter_rule_with_route_instance(
+                UpsertFilterRuleRequest {
+                    owner_id: "alice".into(),
+                    installation_id: "installed".into(),
+                    rule_id: "resume-b2".into(),
+                    source_event: "github.pull_request".into(),
+                    target_event: "received".into(),
+                    filter: EventFilterExpr::Eq {
+                        field: "metadata.priority".into(),
+                        value: json!("high"),
+                    },
+                    enabled: true,
+                    attestation_ref: None,
+                },
+                Some("filter:resume-b2"),
+                Some(&inst_b2),
+                true,
+                now + 200,
+            )
+            .unwrap();
+
+        let resumed_b2 = state
+            .register_app_filter_rule(
+                declared.clone(),
+                "org/repo-a",
+                1,
+                UpsertFilterRuleRequest {
+                    owner_id: "alice".into(),
+                    installation_id: "installed".into(),
+                    rule_id: "resume-b2".into(),
+                    source_event: "github.pull_request".into(),
+                    target_event: "received".into(),
+                    filter: EventFilterExpr::Eq {
+                        field: "metadata.priority".into(),
+                        value: json!("high"),
+                    },
+                    enabled: true,
+                    attestation_ref: None,
+                },
+                now + 300,
+            )
+            .await
+            .unwrap();
+        assert!(!resumed_b2.pending_activation);
+        let AppInboxOutcome::Route(Some(route_b2)) = store
+            .app_inbox(AppInboxOperation::Route {
+                owner: "alice".into(),
+                installation: "installed".into(),
+                route_id: "filter:resume-b2".into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected route b2");
+        };
+        assert!(
+            !route_b2.paused && route_b2.admits(),
+            "retrying after Boundary 2 interruption must activate the route"
+        );
+
+        // Intentional pause: now pause the ALREADY-ACTIVATED route via `app_routing_set_route_active(false)`
+        // and update its filter via `register_app_filter_rule` -> MUST STAY PAUSED!
+        state
+            .app_routing_set_route_active(&scope, "filter:resume-b2", false)
+            .await
+            .unwrap();
+        let updated_paused = state
+            .register_app_filter_rule(
+                declared,
+                "org/repo-a",
+                1,
+                UpsertFilterRuleRequest {
+                    owner_id: "alice".into(),
+                    installation_id: "installed".into(),
+                    rule_id: "resume-b2".into(),
+                    source_event: "github.pull_request".into(),
+                    target_event: "received".into(),
+                    filter: EventFilterExpr::Eq {
+                        field: "metadata.priority".into(),
+                        value: json!("critical"),
+                    },
+                    enabled: true,
+                    attestation_ref: None,
+                },
+                now + 400,
+            )
+            .await
+            .unwrap();
+        assert!(!updated_paused.pending_activation);
+        let AppInboxOutcome::Route(Some(route_b2_after)) = store
+            .app_inbox(AppInboxOperation::Route {
+                owner: "alice".into(),
+                installation: "installed".into(),
+                route_id: "filter:resume-b2".into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected route b2 after update");
+        };
+        assert!(
+            route_b2_after.paused && !route_b2_after.admits(),
+            "updating an intentionally paused already-activated filter route MUST NOT unpause it"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

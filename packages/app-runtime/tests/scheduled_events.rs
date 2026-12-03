@@ -1039,7 +1039,7 @@ fn explicit_route_association_preserves_ordinary_filter_prefixed_routes() {
 #[test]
 fn subscription_standing_and_lifecycle_standing_are_independent_and_route_cleanup_works() {
     use chariox_app_runtime::scheduled_events::{
-        schema_pins_dynamic_schedule_fields, LifecycleStanding, RouteFilterDecision,
+        validate_schedule_event_schema, LifecycleStanding, RouteFilterDecision,
     };
 
     let store = ScheduledEventStore::open_in_memory(ScheduleLimits {
@@ -1150,31 +1150,54 @@ fn subscription_standing_and_lifecycle_standing_are_independent_and_route_cleanu
         .unwrap()
         .is_empty());
 
-    // Schema pinning check rejects const/enum on dynamic fields and accepts valid integer/boolean schemas.
-    assert!(schema_pins_dynamic_schedule_fields(&json!({
+    // Structural AST schema validation rejects const/enum/maximum/minimum>0/pattern/combinators
+    // narrowing dynamic schedule fields, and accepts valid unrestricted integer/boolean schemas.
+    assert!(validate_schedule_event_schema(&json!({
         "type": "object",
         "properties": { "slotMs": { "const": 1760000000000_i64 } }
-    })));
-    assert!(schema_pins_dynamic_schedule_fields(&json!({
+    }))
+    .is_err());
+    assert!(validate_schedule_event_schema(&json!({
+        "type": "object",
+        "properties": { "totalMissedFires": { "type": "integer", "maximum": 100 } }
+    }))
+    .is_err());
+    assert!(validate_schedule_event_schema(&json!({
         "type": "object",
         "properties": { "missedFires": { "enum": [0, 1] } }
-    })));
-    assert!(!schema_pins_dynamic_schedule_fields(&json!({
+    }))
+    .is_err());
+    assert!(validate_schedule_event_schema(&json!({
+        "type": "object",
+        "properties": { "missedFires": { "type": "integer", "minimum": 1 } }
+    }))
+    .is_err());
+    assert!(validate_schedule_event_schema(&json!({
+        "type": "object",
+        "properties": { "occurrenceId": { "type": "string", "pattern": "^fixed$" } }
+    }))
+    .is_err());
+    assert!(validate_schedule_event_schema(&json!({
         "type": "object",
         "properties": {
             "scheduleId": { "type": "string" },
+            "occurrenceId": { "type": "string" },
+            "eventName": { "type": "string" },
             "slotMs": { "type": "integer" },
-            "missedFires": { "type": "integer" },
+            "firedAtMs": { "type": "integer" },
+            "missedFires": { "type": "integer", "minimum": 0 },
+            "totalMissedFires": { "type": "integer", "minimum": 0 },
             "missedFiresTruncated": { "type": "boolean" }
         }
-    })));
+    }))
+    .is_ok());
 
-    // Route deletion cleans up associated filter rule cleanly.
+    // Route deletion and route_instance_id mismatch both clean up stale filter rules cleanly.
     store
         .set_subscription_active("owner-1", "inst-1", true, now + 130_000)
         .unwrap();
     store
-        .upsert_filter_rule_with_route(
+        .upsert_filter_rule_with_route_instance(
             UpsertFilterRuleRequest {
                 owner_id: "owner-1".to_string(),
                 installation_id: "inst-1".to_string(),
@@ -1189,34 +1212,41 @@ fn subscription_standing_and_lifecycle_standing_are_independent_and_route_cleanu
                 attestation_ref: None,
             },
             Some("filter:reuse"),
+            Some("inst-v1"),
+            false,
             now + 130_000,
         )
         .unwrap();
     assert_eq!(
         store
-            .evaluate_rule_for_route(
+            .evaluate_rule_for_route_instance(
                 "owner-1",
                 "inst-1",
                 "filter:reuse",
+                Some("inst-v1"),
                 "github.push",
                 &json!({ "priority": "low" }),
             )
             .unwrap(),
         RouteFilterDecision::Suppressed
     );
-    assert!(store
-        .delete_filter_rule_by_route("owner-1", "inst-1", "filter:reuse")
-        .unwrap());
+    // Mismatched route instance ID (e.g. route removed & recreated after failed cleanup) MUST
+    // return NotFiltered and purge the stale rule automatically!
     assert_eq!(
         store
-            .evaluate_rule_for_route(
+            .evaluate_rule_for_route_instance(
                 "owner-1",
                 "inst-1",
                 "filter:reuse",
+                Some("inst-v2"),
                 "github.push",
                 &json!({ "priority": "low" }),
             )
             .unwrap(),
         RouteFilterDecision::NotFiltered
     );
+    assert!(store
+        .list_filter_rules("owner-1", "inst-1")
+        .unwrap()
+        .is_empty());
 }

@@ -16,6 +16,7 @@ mod cron;
 mod filter;
 mod store;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -192,8 +193,9 @@ pub enum RouteFilterDecision {
 
 /// Builds canonical boundary sample schedule payloads matching the JSON contract emitted by
 /// [`ScheduledEventStore::poll_due_occurrences`], covering multiple distinct `slotMs`,
-/// `firedAtMs`, `occurrenceId`, `missedFires` (`0` and `> 0`), `totalMissedFires`, and
-/// `missedFiresTruncated` (`false` and `true`) values for registration-time schema validation.
+/// `firedAtMs`, `occurrenceId`, `missedFires` (`0` and `> 0`), `totalMissedFires` (including
+/// large lifetime counts), and `missedFiresTruncated` (`false` and `true`) values for
+/// registration-time schema validation.
 pub fn sample_schedule_payloads(schedule_id: &str, event_name: &str, now_ms: i64) -> Vec<Value> {
     let slot_a = now_ms;
     let slot_b = now_ms.saturating_add(60_000);
@@ -226,100 +228,262 @@ pub fn sample_schedule_payloads(schedule_id: &str, event_name: &str, now_ms: i64
             slot_c,
             slot_c.saturating_add(3_600_000),
             100,
-            100,
+            10_000,
             true,
         ),
     ]
 }
 
-/// Returns `true` if a declared incoming event JSON schema pins dynamic schedule fields
-/// (`slotMs`, `firedAtMs`, `occurrenceId`, `missedFires`, `totalMissedFires`, or
-/// `missedFiresTruncated`) to constants or finite enumerations that would break real future ticks.
-pub fn schema_pins_dynamic_schedule_fields(schema: &Value) -> bool {
-    schema_pins_dynamic_fields_inner(schema, 0)
+const ALL_EMITTED_SCHEDULE_FIELDS: &[&str] = &[
+    "scheduleId",
+    "occurrenceId",
+    "eventName",
+    "slotMs",
+    "firedAtMs",
+    "missedFires",
+    "totalMissedFires",
+    "missedFiresTruncated",
+];
+
+/// Structurally validates a declared incoming event JSON Schema AST against the full emitted
+/// schedule payload contract so no schema accepted at registration can discard future valid
+/// schedule occurrences (e.g. via `maximum`, `exclusiveMaximum`, `minimum > 0`,
+/// `exclusiveMinimum >= 0`, `multipleOf`, `minLength`, `maxLength`, `pattern`, `const`, `enum`,
+/// `not`, conditional branches, or combinators narrowing dynamic fields).
+pub fn validate_schedule_event_schema(schema: &Value) -> std::result::Result<(), String> {
+    validate_schedule_object_schema(schema, 0)
 }
 
-fn schema_pins_dynamic_fields_inner(schema: &Value, depth: usize) -> bool {
+fn validate_schedule_object_schema(
+    schema: &Value,
+    depth: usize,
+) -> std::result::Result<(), String> {
     const MAX_INSPECT_DEPTH: usize = 16;
-    const UNBOUNDED_DYNAMIC_FIELDS: &[&str] = &[
-        "slotMs",
-        "firedAtMs",
-        "occurrenceId",
-        "missedFires",
-        "totalMissedFires",
-    ];
+    const DYNAMIC_INT_FIELDS: &[&str] = &["slotMs", "firedAtMs", "missedFires", "totalMissedFires"];
     if depth > MAX_INSPECT_DEPTH {
-        return false;
+        return Err("schedule payload schema nesting depth exceeds limit".to_string());
+    }
+    if schema == &Value::Bool(false) {
+        return Err("schedule payload schema cannot be boolean false".to_string());
     }
     let Some(obj) = schema.as_object() else {
-        return false;
+        return Ok(());
     };
-    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
-        for field in UNBOUNDED_DYNAMIC_FIELDS {
-            if let Some(prop_schema) = props.get(*field) {
-                if field_schema_is_pinned(prop_schema, false, 0) {
-                    return true;
-                }
+    if obj.contains_key("not") {
+        return Err("schedule payload schema must not use top-level 'not'".to_string());
+    }
+    for conditional in [
+        "if",
+        "then",
+        "else",
+        "dependentSchemas",
+        "dependentRequired",
+        "patternProperties",
+        "propertyNames",
+    ] {
+        if obj.contains_key(conditional) {
+            return Err(format!(
+                "schedule payload schema must not constrain emitted ticks with '{conditional}'"
+            ));
+        }
+    }
+    if let Some(max_props) = obj.get("maxProperties").and_then(Value::as_u64) {
+        if (max_props as usize) < ALL_EMITTED_SCHEDULE_FIELDS.len() {
+            return Err(format!(
+                "schedule payload schema maxProperties ({max_props}) is below emitted field count"
+            ));
+        }
+    }
+    if let Some(min_props) = obj.get("minProperties").and_then(Value::as_u64) {
+        if (min_props as usize) > ALL_EMITTED_SCHEDULE_FIELDS.len() {
+            return Err(format!(
+                "schedule payload schema minProperties ({min_props}) exceeds emitted field count"
+            ));
+        }
+    }
+    let props = obj.get("properties").and_then(Value::as_object);
+    if obj.get("additionalProperties") == Some(&Value::Bool(false)) {
+        let Some(props_map) = props else {
+            return Err(
+                "schedule payload schema with additionalProperties:false must declare all emitted properties"
+                    .to_string(),
+            );
+        };
+        for field in ALL_EMITTED_SCHEDULE_FIELDS {
+            if !props_map.contains_key(*field) {
+                return Err(format!(
+                    "schedule payload schema with additionalProperties:false omits emitted field '{field}'"
+                ));
             }
         }
-        if let Some(prop_schema) = props.get("missedFiresTruncated") {
-            if field_schema_is_pinned(prop_schema, true, 0) {
-                return true;
+    }
+    if let Some(props_map) = props {
+        for field in DYNAMIC_INT_FIELDS {
+            if let Some(prop_schema) = props_map.get(*field) {
+                validate_dynamic_int_field_schema(field, prop_schema, 0)?;
             }
+        }
+        if let Some(prop_schema) = props_map.get("occurrenceId") {
+            validate_dynamic_string_field_schema("occurrenceId", prop_schema, 0)?;
+        }
+        if let Some(prop_schema) = props_map.get("missedFiresTruncated") {
+            validate_dynamic_bool_field_schema("missedFiresTruncated", prop_schema, 0)?;
         }
     }
     for combiner in ["allOf", "anyOf", "oneOf"] {
         if let Some(items) = obj.get(combiner).and_then(Value::as_array) {
-            if items
-                .iter()
-                .any(|sub| schema_pins_dynamic_fields_inner(sub, depth + 1))
-            {
-                return true;
+            for sub in items {
+                validate_schedule_object_schema(sub, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_dynamic_int_field_schema(
+    field: &str,
+    schema: &Value,
+    depth: usize,
+) -> std::result::Result<(), String> {
+    if depth > 8 {
+        return Err(format!("schema for '{field}' exceeds nesting limit"));
+    }
+    if schema == &Value::Bool(false) {
+        return Err(format!("schema for '{field}' cannot be false"));
+    }
+    let Some(obj) = schema.as_object() else {
+        return Ok(());
+    };
+    for forbidden in ["const", "enum", "maximum", "exclusiveMaximum", "not"] {
+        if obj.contains_key(forbidden) {
+            return Err(format!(
+                "dynamic schedule field '{field}' must not use constraining keyword '{forbidden}'"
+            ));
+        }
+    }
+    if let Some(min) = obj.get("minimum").and_then(Value::as_f64) {
+        if min > 0.0 {
+            return Err(format!(
+                "dynamic schedule field '{field}' must not set minimum > 0 ({min})"
+            ));
+        }
+    }
+    if let Some(ex_min) = obj.get("exclusiveMinimum").and_then(Value::as_f64) {
+        if ex_min >= 0.0 {
+            return Err(format!(
+                "dynamic schedule field '{field}' must not set exclusiveMinimum >= 0 ({ex_min})"
+            ));
+        }
+    }
+    if let Some(mult) = obj.get("multipleOf").and_then(Value::as_f64) {
+        if (mult - 1.0).abs() > f64::EPSILON {
+            return Err(format!(
+                "dynamic schedule field '{field}' must not set multipleOf ({mult})"
+            ));
+        }
+    }
+    for combiner in ["allOf", "anyOf", "oneOf"] {
+        if let Some(items) = obj.get(combiner).and_then(Value::as_array) {
+            for sub in items {
+                validate_dynamic_int_field_schema(field, sub, depth + 1)?;
             }
         }
     }
     for branch in ["if", "then", "else"] {
         if let Some(sub) = obj.get(branch) {
-            if schema_pins_dynamic_fields_inner(sub, depth + 1) {
-                return true;
-            }
+            validate_dynamic_int_field_schema(field, sub, depth + 1)?;
         }
     }
-    false
+    Ok(())
 }
 
-fn field_schema_is_pinned(schema: &Value, allow_full_bool_enum: bool, depth: usize) -> bool {
+fn validate_dynamic_string_field_schema(
+    field: &str,
+    schema: &Value,
+    depth: usize,
+) -> std::result::Result<(), String> {
     if depth > 8 {
-        return false;
+        return Err(format!("schema for '{field}' exceeds nesting limit"));
+    }
+    if schema == &Value::Bool(false) {
+        return Err(format!("schema for '{field}' cannot be false"));
     }
     let Some(obj) = schema.as_object() else {
-        return false;
+        return Ok(());
     };
-    if obj.contains_key("const") {
-        return true;
-    }
-    if let Some(values) = obj.get("enum").and_then(Value::as_array) {
-        if allow_full_bool_enum {
-            let has_true = values.iter().any(|v| v == &Value::Bool(true));
-            let has_false = values.iter().any(|v| v == &Value::Bool(false));
-            if !(has_true && has_false) {
-                return true;
-            }
-        } else {
-            return true;
+    for forbidden in [
+        "const",
+        "enum",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+        "not",
+    ] {
+        if obj.contains_key(forbidden) {
+            return Err(format!(
+                "dynamic schedule field '{field}' must not use constraining keyword '{forbidden}'"
+            ));
         }
     }
     for combiner in ["allOf", "anyOf", "oneOf"] {
         if let Some(items) = obj.get(combiner).and_then(Value::as_array) {
-            if items
-                .iter()
-                .any(|sub| field_schema_is_pinned(sub, allow_full_bool_enum, depth + 1))
-            {
-                return true;
+            for sub in items {
+                validate_dynamic_string_field_schema(field, sub, depth + 1)?;
             }
         }
     }
-    false
+    for branch in ["if", "then", "else"] {
+        if let Some(sub) = obj.get(branch) {
+            validate_dynamic_string_field_schema(field, sub, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_dynamic_bool_field_schema(
+    field: &str,
+    schema: &Value,
+    depth: usize,
+) -> std::result::Result<(), String> {
+    if depth > 8 {
+        return Err(format!("schema for '{field}' exceeds nesting limit"));
+    }
+    if schema == &Value::Bool(false) {
+        return Err(format!("schema for '{field}' cannot be false"));
+    }
+    let Some(obj) = schema.as_object() else {
+        return Ok(());
+    };
+    for forbidden in ["const", "not"] {
+        if obj.contains_key(forbidden) {
+            return Err(format!(
+                "dynamic schedule field '{field}' must not use constraining keyword '{forbidden}'"
+            ));
+        }
+    }
+    if let Some(values) = obj.get("enum").and_then(Value::as_array) {
+        let has_true = values.iter().any(|v| v == &Value::Bool(true));
+        let has_false = values.iter().any(|v| v == &Value::Bool(false));
+        if !(has_true && has_false) {
+            return Err(format!(
+                "dynamic schedule field '{field}' enum must allow both true and false"
+            ));
+        }
+    }
+    for combiner in ["allOf", "anyOf", "oneOf"] {
+        if let Some(items) = obj.get(combiner).and_then(Value::as_array) {
+            for sub in items {
+                validate_dynamic_bool_field_schema(field, sub, depth + 1)?;
+            }
+        }
+    }
+    for branch in ["if", "then", "else"] {
+        if let Some(sub) = obj.get(branch) {
+            validate_dynamic_bool_field_schema(field, sub, depth + 1)?;
+        }
+    }
+    Ok(())
 }
 
 /// Durable SQLite-backed schedule & deterministic filter registry for App events.
@@ -553,14 +717,25 @@ impl ScheduledEventStore {
     }
 
     /// Polls all due schedules at `now_ms` in one atomic SQLite transaction:
-    /// - Enforces authoritative `app_event_subscriptions.active = 1` for every schedule.
+    /// - Enforces authoritative `app_event_subscriptions.active = 1` and `lifecycle_standing = 'allowed'`.
     /// - Coalesces any missed downtime ticks into at most ONE real matching slot per schedule,
     ///   persisting the occurrence into `app_event_schedule_outbox` in the SAME transaction
     ///   that advances `next_fire_at_ms` and `last_fired_at_ms`.
     /// - Returns ALL unacknowledged outbox occurrences until [`Self::ack_occurrence`] is called.
     pub fn poll_due_occurrences(&self, now_ms: i64) -> Result<Vec<DueOccurrence>> {
+        self.poll_due_occurrences_excluding(now_ms, &HashSet::new())
+    }
+
+    /// Same as [`Self::poll_due_occurrences`], skipping any `(owner_id, installation_id)` pairs
+    /// in `excluded` (e.g. installations whose durable state could not be read transiently) so
+    /// healthy installations continue firing without interruption.
+    pub fn poll_due_occurrences_excluding(
+        &self,
+        now_ms: i64,
+        excluded: &HashSet<(String, String)>,
+    ) -> Result<Vec<DueOccurrence>> {
         let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
-        store::poll_due_occurrences(&mut conn, now_ms)
+        store::poll_due_occurrences(&mut conn, now_ms, excluded)
     }
 
     /// Lists all unacknowledged due occurrences currently persisted in the outbox for active subscriptions.
@@ -650,6 +825,20 @@ impl ScheduledEventStore {
         route_id: Option<&str>,
         now_ms: i64,
     ) -> Result<EventFilterRuleRecord> {
+        self.upsert_filter_rule_with_route_instance(req, route_id, None, false, now_ms)
+    }
+
+    /// Registers or updates a deterministic event filter rule explicitly bound to a specific
+    /// inbox `route_id` and durable `route_instance_id`, tracking whether initial route
+    /// activation (unpause) is still pending.
+    pub fn upsert_filter_rule_with_route_instance(
+        &self,
+        req: UpsertFilterRuleRequest,
+        route_id: Option<&str>,
+        route_instance_id: Option<&str>,
+        pending_activation: bool,
+        now_ms: i64,
+    ) -> Result<EventFilterRuleRecord> {
         if let Some(rid) = route_id {
             validate_identifier(rid, "route_id")?;
         }
@@ -663,6 +852,8 @@ impl ScheduledEventStore {
                 installation_id: &req.installation_id,
                 rule_id: &req.rule_id,
                 route_id,
+                route_instance_id,
+                pending_activation,
                 source_event: &req.source_event,
                 target_event: &req.target_event,
                 filter_json: &filter_json,
@@ -672,6 +863,28 @@ impl ScheduledEventStore {
                 max_per_installation: self.limits.max_filter_rules_per_installation,
             },
         )
+    }
+
+    /// Clears `pending_activation` once the newly created filter route has been activated.
+    pub fn mark_filter_rule_activated(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        rule_id: &str,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::mark_filter_rule_activated(&mut conn, owner_id, installation_id, rule_id)
+    }
+
+    /// Looks up the filter rule explicitly bound to `(owner_id, installation_id, route_id)`.
+    pub fn find_filter_rule_by_route(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        route_id: &str,
+    ) -> Result<Option<EventFilterRuleRecord>> {
+        let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::find_filter_rule_by_route(&conn, owner_id, installation_id, route_id)
     }
 
     fn validate_filter_rule_fields(&self, req: &UpsertFilterRuleRequest) -> Result<String> {
@@ -713,16 +926,56 @@ impl ScheduledEventStore {
         store::delete_filter_rule_by_route(&mut conn, owner_id, installation_id, route_id)
     }
 
-    /// Returns whether `(owner_id, installation_id, route_id)` has an explicitly associated
-    /// filter rule.
-    pub fn has_filter_rule_for_route(
+    /// Deletes any stale filter rule whose stored `route_instance_id` does not match
+    /// `current_instance_id`, returning `true` if a stale rule was removed.
+    pub fn delete_stale_filter_rule_for_route(
         &self,
         owner_id: &str,
         installation_id: &str,
         route_id: &str,
+        current_instance_id: &str,
     ) -> Result<bool> {
-        let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
-        Ok(store::find_filter_rule_by_route(&conn, owner_id, installation_id, route_id)?.is_some())
+        let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::delete_filter_rule_if_instance_mismatch(
+            &mut conn,
+            owner_id,
+            installation_id,
+            route_id,
+            current_instance_id,
+        )
+    }
+
+    /// Returns whether `(owner_id, installation_id, route_id)` has an active filter rule matching
+    /// `current_route_instance_id` (when provided). Automatically deletes any stale rule left
+    /// behind by a previously removed route instance so reused route IDs never inherit old filters.
+    pub fn has_filter_rule_for_route_instance(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        route_id: &str,
+        current_route_instance_id: Option<&str>,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        let Some(rule) =
+            store::find_filter_rule_by_route(&conn, owner_id, installation_id, route_id)?
+        else {
+            return Ok(false);
+        };
+        if let (Some(bound_inst), Some(live_inst)) =
+            (rule.route_instance_id.as_deref(), current_route_instance_id)
+        {
+            if bound_inst != live_inst {
+                let _ = store::delete_filter_rule_if_instance_mismatch(
+                    &mut conn,
+                    owner_id,
+                    installation_id,
+                    route_id,
+                    live_inst,
+                )?;
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Evaluates whether a delivery arriving on `(owner_id, installation_id, route_id)` is
@@ -736,15 +989,50 @@ impl ScheduledEventStore {
         source_event: &str,
         payload: &Value,
     ) -> Result<RouteFilterDecision> {
+        self.evaluate_rule_for_route_instance(
+            owner_id,
+            installation_id,
+            route_id,
+            None,
+            source_event,
+            payload,
+        )
+    }
+
+    /// Same as [`Self::evaluate_rule_for_route`], verifying `route_instance_id` when supplied and
+    /// cleaning up any stale filter rule left behind by an earlier removed route instance.
+    pub fn evaluate_rule_for_route_instance(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        route_id: &str,
+        current_route_instance_id: Option<&str>,
+        source_event: &str,
+        payload: &Value,
+    ) -> Result<RouteFilterDecision> {
         let (rule_opt, eligible) = {
-            let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+            let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
             let rule =
                 store::find_filter_rule_by_route(&conn, owner_id, installation_id, route_id)?;
-            if rule.is_none() {
+            let Some(rule) = rule else {
                 return Ok(RouteFilterDecision::NotFiltered);
+            };
+            if let (Some(bound_inst), Some(live_inst)) =
+                (rule.route_instance_id.as_deref(), current_route_instance_id)
+            {
+                if bound_inst != live_inst {
+                    let _ = store::delete_filter_rule_if_instance_mismatch(
+                        &mut conn,
+                        owner_id,
+                        installation_id,
+                        route_id,
+                        live_inst,
+                    )?;
+                    return Ok(RouteFilterDecision::NotFiltered);
+                }
             }
             let eligible = store::is_delivery_eligible(&conn, owner_id, installation_id)?;
-            (rule, eligible)
+            (Some(rule), eligible)
         };
         let Some(rule) = rule_opt else {
             return Ok(RouteFilterDecision::NotFiltered);
