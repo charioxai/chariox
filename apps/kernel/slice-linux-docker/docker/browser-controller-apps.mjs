@@ -286,7 +286,7 @@ const BRIDGE_SOURCE = `(() => {
       if (!ls) return snap;
       for (let i = 0; i < (ls.length ?? 0); i++) {
         const k = ls.key(i);
-        if (k) snap.set(k, ls.getItem(k));
+        if (typeof k === "string") snap.set(k, ls.getItem(k));
       }
       return snap;
     };
@@ -304,7 +304,7 @@ const BRIDGE_SOURCE = `(() => {
       try {
         ls.setItem = function (k, v) {
           const keyStr = String(k);
-          if (keyStr && keyStr !== DRAFT_INDEX_KEY) touchedDuringBeforeUpdate.add(keyStr);
+          if (keyStr !== DRAFT_INDEX_KEY && keyStr !== PREF_INDEX_KEY) touchedDuringBeforeUpdate.add(keyStr);
           return origSetItem.call(this, k, v);
         };
         wrappedSetItem = true;
@@ -354,7 +354,7 @@ const BRIDGE_SOURCE = `(() => {
         } catch (error) {
           return { ok: false, hookInstalled: true, code: "corrupt_draft_key_index", message: String(error?.message ?? error) };
         }
-        if (!Array.isArray(parsedIndex) || parsedIndex.some((entry) => typeof entry !== "string" || !entry)) {
+        if (!Array.isArray(parsedIndex) || parsedIndex.some((entry) => typeof entry !== "string")) {
           return { ok: false, hookInstalled: true, code: "corrupt_draft_key_index", message: "Invalid cutover draft key index" };
         }
         for (const k of parsedIndex) {
@@ -371,7 +371,7 @@ const BRIDGE_SOURCE = `(() => {
         } catch (error) {
           return { ok: false, hookInstalled: true, code: "corrupt_preference_key_index", message: String(error?.message ?? error) };
         }
-        if (!Array.isArray(parsedPrefs) || parsedPrefs.some((entry) => typeof entry !== "string" || !entry)) {
+        if (!Array.isArray(parsedPrefs) || parsedPrefs.some((entry) => typeof entry !== "string")) {
           return { ok: false, hookInstalled: true, code: "corrupt_preference_key_index", message: "Invalid cutover preference key index" };
         }
         for (const k of parsedPrefs) {
@@ -653,7 +653,7 @@ const BRIDGE_SOURCE = `(() => {
         ok: true,
         hookInstalled: true,
         dirty: true,
-        entityId: storageKey,
+        entityId: storageKey === "" ? "localstorage:empty-key" : storageKey,
         storageKey,
         payload,
       };

@@ -2549,6 +2549,9 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   const pending = new Map();
   let navDone;
   const navPromise = new Promise((r) => { navDone = r; });
+  let emptyNavDone;
+  const emptyNavPromise = new Promise((r) => { emptyNavDone = r; });
+  let emptySessionId = null;
   ws.addEventListener("message", (ev) => {
     const msg = JSON.parse(ev.data.toString());
     if (msg.id && pending.has(msg.id)) {
@@ -2556,7 +2559,14 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
       pending.delete(msg.id);
       p.resolve(msg.result);
     } else if (msg.method === "Fetch.requestPaused") {
-      const html = `<!doctype html><p>Custom IDB App</p><script>
+      const reqUrl = String(msg.params?.request?.url ?? "");
+      const html = reqUrl.startsWith("https://app.empty-ls.invalid/")
+        ? `<!doctype html><p>Empty-Key LocalStorage App</p><script>
+            window.chariox.view.beforeUpdate(() => {
+              localStorage.setItem("", JSON.stringify({ unsavedTitle: "empty-key-only-title" }));
+            });
+          </script>`
+        : `<!doctype html><p>Custom IDB App</p><script>
         const writeDb = (name, storeName, fn) => new Promise((resolve, reject) => {
           const req = indexedDB.open(name, 1);
           req.onupgradeneeded = () => { req.result.createObjectStore(storeName); };
@@ -2615,7 +2625,8 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
         },
       }));
     } else if (msg.method === "Page.loadEventFired") {
-      navDone();
+      if (emptySessionId && msg.sessionId === emptySessionId) emptyNavDone();
+      else navDone();
     }
   });
   const send = (method, params = {}, sessionId = undefined) => new Promise((resolve) => {
@@ -2766,6 +2777,54 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     "beta-str-num1-blob",
   );
 
+  // Review 6161954265 Finding 3: Dedicated real Chromium origin whose ONLY draft lives under
+  // the empty LocalStorage key "" (and is indexed in chariox.cutover.draft-keys.v1 as [""]).
+  const { targetId: emptyTargetId } = await send("Target.createTarget", { url: "about:blank" });
+  const attachedEmpty = await send("Target.attachToTarget", { targetId: emptyTargetId, flatten: true });
+  emptySessionId = attachedEmpty.sessionId;
+  await send("Page.enable", {}, emptySessionId);
+  await send("Runtime.enable", {}, emptySessionId);
+  await send("Runtime.addBinding", { name: "__charioxAppCall" }, emptySessionId);
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: bridgeSrc }, emptySessionId);
+  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.empty-ls.invalid/*" }] }, emptySessionId);
+  await send("Page.navigate", { url: "https://app.empty-ls.invalid/" }, emptySessionId);
+  await emptyNavPromise;
+  const emptyEval = await send("Runtime.evaluate", {
+    expression: `globalThis.__charioxCutoverProtectOutgoing("cutover", 5000, "op-real-empty-ls")`,
+    awaitPromise: true,
+    returnByValue: true,
+  }, emptySessionId);
+  const capturedEmptyLive = emptyEval?.result?.value;
+  assert.equal(capturedEmptyLive?.ok, true, `real Chrome empty-key capture failed: ${JSON.stringify(emptyEval)}`);
+  assert.equal(capturedEmptyLive?.dirty, true, "App whose sole draft is stored under LocalStorage key '' MUST be captured as dirty");
+  assert.equal(
+    capturedEmptyLive?.payload?.localStorage?.[""],
+    JSON.stringify({ unsavedTitle: "empty-key-only-title" }),
+    "live capture MUST preserve draft stored under empty LocalStorage key ''",
+  );
+  // Also run a second live capture pass to prove validating chariox.cutover.draft-keys.v1 = '[""]' succeeds!
+  const emptyEval2 = await send("Runtime.evaluate", {
+    expression: `globalThis.__charioxCutoverProtectOutgoing("cutover", 5000, "op-real-empty-ls-2")`,
+    awaitPromise: true,
+    returnByValue: true,
+  }, emptySessionId);
+  assert.equal(emptyEval2?.result?.value?.ok, true, `second pass validating '[""]' draft index MUST succeed: ${JSON.stringify(emptyEval2)}`);
+  assert.equal(emptyEval2?.result?.value?.dirty, true);
+  // Persist through real outgoing reload recovery copy JSON and verify "" survives!
+  const emptyRtOpen = await rtTabs.open({ origin_label: "empty-ls", installation_id: "inst-empty-ls", assets: [asset("index.html", "<p>v1</p>")] });
+  const emptyRtSession = [...rtTabs.apps.entries()].find(([, a]) => a.targetId === emptyRtOpen.target_id)[0];
+  rtPs.set(emptyRtSession, { fenced: false, draft: capturedEmptyLive });
+  await rtTabs.reload({ target_id: emptyRtOpen.target_id, assets: [asset("index.html", "<p>v2</p>")] });
+  const persistedEmpty = [...rtTabs.cutover.outgoingCopies.values()].find((c) => c.installation === "inst-empty-ls");
+  assert.ok(persistedEmpty?.copyPath, "outgoing reload MUST persist recovery copy for sole empty-key LocalStorage draft");
+  const emptyRtEnvelope = JSON.parse(await readFile(persistedEmpty.copyPath, "utf8"));
+  const emptyRtPayload = JSON.parse(Buffer.from(emptyRtEnvelope.payloadBase64, "base64").toString("utf8"));
+  assert.equal(
+    emptyRtPayload.localStorage?.[""],
+    JSON.stringify({ unsavedTitle: "empty-key-only-title" }),
+    "outgoing recovery copy JSON MUST preserve draft stored under empty LocalStorage key ''",
+  );
+
   // 2. Closed Tab (cold on-disk profile after Chrome exits): readProfileDraftsFromDisk MUST
   //    preserve nested undefined/NaN and Map contents, keep own "__proto__" non-empty, AND
   //    join BlobEntry metadata strictly by raw encoded key bytes so numeric 1 vs string "num:1"
@@ -2889,6 +2948,21 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     Object.getOwnPropertyDescriptor(coldProtoLsPayload, "__proto__")?.value,
     JSON.stringify({ unsavedTitle: "proto-ls-title" }),
     "cold LocalStorage recovery JSON MUST preserve value keyed by '__proto__'",
+  );
+  // Review 6161954265 Finding 3: closed-profile sole empty LocalStorage key "" MUST be inventoried
+  // AND its '[""]' chariox.cutover.draft-keys.v1 index MUST validate cleanly!
+  const coldEmptyLs = coldDrafts.find(
+    (d) => d.origin === "https://app.empty-ls.invalid" && d.storageKey === "",
+  );
+  assert.ok(
+    coldEmptyLs,
+    `cold profile scan MUST inventory sole LocalStorage draft keyed by ''; found: ${JSON.stringify(coldDrafts.map((d) => [d.origin, d.storageKey]))}`,
+  );
+  const coldEmptyLsPayload = JSON.parse(coldEmptyLs.payloadBytes.toString("utf8"));
+  assert.equal(
+    coldEmptyLsPayload[""],
+    JSON.stringify({ unsavedTitle: "empty-key-only-title" }),
+    "cold LocalStorage recovery JSON MUST preserve value keyed by ''",
   );
 
   // Review 6160609906 Finding 2: Browser save receipt takes operation-level `params.id`

@@ -23,6 +23,7 @@ const APP_TAB_CUTOVER_COMMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Per-RPC wait slice before Begin/Verify/CommitStop returns a resumable `inProgress` status
 /// so multi-batch Room fan-outs never hit CLI or Setup subprocess timeouts.
 const APP_TAB_CUTOVER_BEGIN_SYNC_WAIT: Duration = Duration::from_secs(25);
+const MAX_ROOM_CUTOVER_CONCURRENCY: usize = 8;
 const MAX_SAVED_CUTOVER_RECEIPTS: usize = 128;
 static NEXT_CUTOVER_SAVE_RECEIPT_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_CUTOVER_BACKEND_COMMIT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -57,16 +58,18 @@ pub(crate) enum CutoverFanoutPhase {
 pub(crate) type CutoverCaptureOutcome = (Vec<Value>, Vec<Value>);
 pub(crate) type CutoverCaptureResultSlot = Arc<std::sync::Mutex<Option<CutoverCaptureOutcome>>>;
 pub(crate) type CommitStopHoldSlot = Arc<std::sync::Mutex<Option<CommitStopHold>>>;
+pub(crate) type HostDeadlineMap = Arc<std::sync::Mutex<BTreeMap<String, Instant>>>;
 
 #[derive(Debug)]
 pub(crate) struct AppTabCutoverCaptureTask {
     pub operation_id: String,
     pub phase: CutoverFanoutPhase,
-    pub started_at: Instant,
     pub total_hosts: usize,
     pub completed_hosts: Arc<AtomicUsize>,
     pub done: Arc<AtomicBool>,
     pub result: CutoverCaptureResultSlot,
+    pub host_deadlines: HostDeadlineMap,
+    pub keepalive_unfenced: Arc<AtomicBool>,
     pub notify: Arc<tokio::sync::Notify>,
     pub abort_handle: tokio::task::AbortHandle,
     pub commit_stop_hold: CommitStopHoldSlot,
@@ -77,10 +80,51 @@ pub(crate) struct AppTabCutoverLeaseState {
     pub active: Option<AppTabCutoverLease>,
     pub used_operation_ids: BTreeSet<String>,
     pub active_capture: Option<Arc<AppTabCutoverCaptureTask>>,
+    pub handoff_keepalive: Option<tokio::task::AbortHandle>,
     #[cfg(test)]
     pub begin_sync_wait_override_ms: Option<u64>,
     #[cfg(test)]
     pub lease_keepalive_override_ms: Option<u64>,
+    #[cfg(test)]
+    pub lease_ttl_override_ms: Option<u64>,
+    #[cfg(test)]
+    pub max_room_concurrency_override: Option<usize>,
+}
+
+fn release_capture_task(task: Arc<AppTabCutoverCaptureTask>) {
+    task.abort_handle.abort();
+    if let Ok(mut hold) = task.commit_stop_hold.lock() {
+        let _ = hold.take();
+    }
+    task.notify.notify_waiters();
+}
+
+fn record_controller_lease_ack(
+    scope: &str,
+    result: &Value,
+    rpc_started: Instant,
+    host_deadlines: &std::sync::Mutex<BTreeMap<String, Instant>>,
+    keepalive_unfenced: &AtomicBool,
+) {
+    if result.get("admissionClosed") == Some(&Value::Bool(false)) {
+        keepalive_unfenced.store(true, Ordering::Release);
+        if let Ok(mut map) = host_deadlines.lock() {
+            map.insert(scope.to_string(), Instant::now());
+        }
+        return;
+    }
+    if let Some(remaining_ms) = result.get("leaseRemainingMs").and_then(Value::as_u64) {
+        let ack_deadline = rpc_started + Duration::from_millis(remaining_ms);
+        if let Ok(mut map) = host_deadlines.lock() {
+            map.entry(scope.to_string())
+                .and_modify(|existing| {
+                    if ack_deadline > *existing {
+                        *existing = ack_deadline;
+                    }
+                })
+                .or_insert(ack_deadline);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -122,7 +166,17 @@ impl KernelRuntimeState {
             .app_tab_cutover_commit_stopping
             .load(Ordering::Acquire)
         {
-            return None;
+            // If Setup stopped polling an uncommitted CommitStop and its operation lease
+            // expired, reap the abandoned task and release the shutdown write fence here
+            // on normal App entry without requiring another cutover command.
+            let _ = self.active_app_tab_cutover_lease();
+            if self
+                .owned
+                .app_tab_cutover_commit_stopping
+                .load(Ordering::Acquire)
+            {
+                return None;
+            }
         }
         let guard = self
             .owned
@@ -291,17 +345,38 @@ impl KernelRuntimeState {
     }
 
     fn active_app_tab_cutover_lease(&self) -> Option<AppTabCutoverLease> {
-        let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() else {
-            return None;
-        };
-        match guard.active.as_ref() {
-            Some(lease) if Instant::now() < lease.expires_at => Some(lease.clone()),
-            Some(_) => {
-                guard.active = None;
-                None
+        let (result, expired_capture, expired_handoff) = {
+            let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() else {
+                return None;
+            };
+            match guard.active.as_ref() {
+                Some(lease)
+                    if lease.committed_for_shutdown || Instant::now() < lease.expires_at =>
+                {
+                    (Some(lease.clone()), None, None)
+                }
+                Some(_) => {
+                    guard.active = None;
+                    (
+                        None,
+                        guard.active_capture.take(),
+                        guard.handoff_keepalive.take(),
+                    )
+                }
+                None => (
+                    None,
+                    guard.active_capture.take(),
+                    guard.handoff_keepalive.take(),
+                ),
             }
-            None => None,
+        };
+        if let Some(handle) = expired_handoff {
+            handle.abort();
         }
+        if let Some(task) = expired_capture {
+            release_capture_task(task);
+        }
+        result
     }
 
     fn active_app_tab_cutover_operation_id(&self) -> Option<String> {
@@ -321,15 +396,30 @@ impl KernelRuntimeState {
     }
 
     fn set_app_tab_cutover_lease(&self, lease: Option<AppTabCutoverLease>) {
-        if let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() {
+        let stop_handoff = {
+            let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() else {
+                return;
+            };
+            let clear_handoff = lease.as_ref().is_none_or(|entry| {
+                entry.verified_handoff_token.is_none() || entry.committed_for_shutdown
+            });
             if let Some(ref entry) = lease {
                 guard.used_operation_ids.insert(entry.operation_id.clone());
             }
             guard.active = lease;
+            if clear_handoff {
+                guard.handoff_keepalive.take()
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = stop_handoff {
+            handle.abort();
         }
     }
 
     fn refresh_app_tab_cutover_lease_if_same(&self, operation_id: &str) {
+        let ttl = self.cutover_lease_ttl();
         let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() else {
             return;
         };
@@ -338,8 +428,36 @@ impl KernelRuntimeState {
             .as_mut()
             .filter(|l| l.operation_id == operation_id && !l.committed_for_shutdown)
         {
-            lease.expires_at = Instant::now() + APP_TAB_CUTOVER_LEASE_TTL;
+            lease.expires_at = Instant::now() + ttl;
         }
+    }
+
+    fn cutover_lease_ttl(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(ms) = self
+            .owned
+            .app_tab_cutover_lease
+            .lock()
+            .ok()
+            .and_then(|guard| guard.lease_ttl_override_ms)
+        {
+            return Duration::from_millis(ms);
+        }
+        APP_TAB_CUTOVER_LEASE_TTL
+    }
+
+    fn max_room_cutover_concurrency(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self
+            .owned
+            .app_tab_cutover_lease
+            .lock()
+            .ok()
+            .and_then(|guard| guard.max_room_concurrency_override)
+        {
+            return limit.max(1);
+        }
+        MAX_ROOM_CUTOVER_CONCURRENCY
     }
 
     fn begin_sync_wait(&self) -> Duration {
@@ -384,19 +502,113 @@ impl KernelRuntimeState {
         }
     }
 
-    fn cancel_active_app_tab_cutover_capture(&self) {
-        let task = self
+    #[cfg(test)]
+    pub(crate) fn set_lease_ttl_override_ms(&self, ms: Option<u64>) {
+        if let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() {
+            guard.lease_ttl_override_ms = ms;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_room_concurrency_override(&self, limit: Option<usize>) {
+        if let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() {
+            guard.max_room_concurrency_override = limit;
+        }
+    }
+
+    fn stop_handoff_keepalive(&self) {
+        let handle = self
             .owned
             .app_tab_cutover_lease
             .lock()
             .ok()
-            .and_then(|mut guard| guard.active_capture.take());
-        if let Some(task) = task {
-            task.abort_handle.abort();
-            if let Ok(mut hold) = task.commit_stop_hold.lock() {
-                let _ = hold.take();
+            .and_then(|mut guard| guard.handoff_keepalive.take());
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+    }
+
+    fn start_handoff_keepalive(
+        &self,
+        operation_id: String,
+        dispatch_kernel_host: bool,
+        room_sessions: Vec<String>,
+    ) {
+        self.stop_handoff_keepalive();
+        let rt = self.clone();
+        let keepalive_interval = self.lease_keepalive_interval();
+        let lease_ttl_ms = self.cutover_lease_ttl().as_millis().max(1) as u64;
+        let handle = tokio::spawn(async move {
+            use futures_util::stream::{self, StreamExt};
+            let mut tick = tokio::time::interval(keepalive_interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let still_handing_off = rt.active_app_tab_cutover_lease().is_some_and(|l| {
+                    l.operation_id == operation_id
+                        && l.verified_handoff_token.is_some()
+                        && !l.committed_for_shutdown
+                });
+                if !still_handing_off {
+                    break;
+                }
+                let renew_req = BrowserAppViewRequest::CutoverVerify {
+                    operation_id: operation_id.clone(),
+                    lease_ttl_ms,
+                };
+                if dispatch_kernel_host {
+                    let browser_host = rt.owned.kernel_browser_host.clone();
+                    let m = renew_req.method();
+                    let p = renew_req.params();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        browser_host.cutover_barrier(m, p, None)
+                    })
+                    .await;
+                }
+                if !room_sessions.is_empty() {
+                    let rt_ref = &rt;
+                    let req_ref = &renew_req;
+                    stream::iter(room_sessions.iter().cloned().map(|session_id| async move {
+                        let _ = Box::pin(rt_ref.room_browser_controller_command(
+                            &session_id,
+                            RoomBrowserControllerCommand::AppView {
+                                request: req_ref.clone(),
+                            },
+                        ))
+                        .await;
+                    }))
+                    .buffer_unordered(MAX_ROOM_CUTOVER_CONCURRENCY)
+                    .collect::<Vec<_>>()
+                    .await;
+                }
             }
-            task.notify.notify_waiters();
+        });
+        let abort_handle = handle.abort_handle();
+        let prev = self
+            .owned
+            .app_tab_cutover_lease
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.handoff_keepalive.replace(abort_handle));
+        if let Some(prev) = prev {
+            prev.abort();
+        }
+    }
+
+    fn cancel_active_app_tab_cutover_capture(&self) {
+        let (task, handoff) = self
+            .owned
+            .app_tab_cutover_lease
+            .lock()
+            .ok()
+            .map(|mut guard| (guard.active_capture.take(), guard.handoff_keepalive.take()))
+            .unwrap_or((None, None));
+        if let Some(handle) = handoff {
+            handle.abort();
+        }
+        if let Some(task) = task {
+            release_capture_task(task);
         }
     }
 
@@ -446,7 +658,9 @@ impl KernelRuntimeState {
         let requested_token = requested_handoff_token
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
-        let lease_ttl_ms = APP_TAB_CUTOVER_LEASE_TTL.as_millis() as u64;
+        let lease_ttl = self.cutover_lease_ttl();
+        let lease_ttl_ms = lease_ttl.as_millis().max(1) as u64;
+        let max_room_concurrency = self.max_room_cutover_concurrency();
         // Anchor lease renewal BEFORE fan-out so controller fan-out latency is subtracted
         // from rather than added to the remaining live-fence window.
         let mut op_started = Instant::now();
@@ -481,7 +695,7 @@ impl KernelRuntimeState {
                     .unwrap_or_else(|| format!("cutover-op-{:016x}", rand::random::<u64>()));
                 let new_lease = AppTabCutoverLease {
                     operation_id: op_id.clone(),
-                    expires_at: op_started + APP_TAB_CUTOVER_LEASE_TTL,
+                    expires_at: op_started + lease_ttl,
                     verified_handoff_token: None,
                     committed_for_shutdown: false,
                 };
@@ -553,6 +767,7 @@ impl KernelRuntimeState {
                         });
                     }
                 }
+                self.stop_handoff_keepalive();
                 if let Some(capture) = self.active_app_tab_cutover_capture(&active.operation_id) {
                     match capture.phase {
                         CutoverFanoutPhase::Begin => {
@@ -588,13 +803,13 @@ impl KernelRuntimeState {
                             resumed_fanout_task = Some(capture);
                         }
                         CutoverFanoutPhase::CommitStop => {
-                            self.clear_active_app_tab_cutover_capture(&active.operation_id);
+                            self.cancel_active_app_tab_cutover_capture();
                         }
                     }
                 }
                 self.set_app_tab_cutover_lease(Some(AppTabCutoverLease {
                     operation_id: active.operation_id.clone(),
-                    expires_at: op_started + APP_TAB_CUTOVER_LEASE_TTL,
+                    expires_at: op_started + lease_ttl,
                     verified_handoff_token: active.verified_handoff_token.clone(),
                     committed_for_shutdown: active.committed_for_shutdown,
                 }));
@@ -662,6 +877,8 @@ impl KernelRuntimeState {
                         }),
                     });
                 }
+                self.stop_handoff_keepalive();
+                self.refresh_app_tab_cutover_lease_if_same(&active.operation_id);
                 if let Some(existing) = self
                     .active_app_tab_cutover_capture(&active.operation_id)
                     .filter(|task| task.phase == CutoverFanoutPhase::CommitStop)
@@ -899,7 +1116,6 @@ impl KernelRuntimeState {
         // 2. Active Room browser controllers (running environment slices + locally leased
         // Room browser controllers) fan out concurrently with bounded concurrency so
         // multiple slow-but-healthy hosts/Tabs never serialize past Setup's RPC deadline.
-        const MAX_ROOM_CUTOVER_CONCURRENCY: usize = 8;
         let dispatch_kernel_host = match resolve_target_scope.as_deref() {
             None => true,
             Some(scope) => scope.starts_with("user:") || scope.starts_with("profile:"),
@@ -946,6 +1162,10 @@ impl KernelRuntimeState {
             Vec::new()
         };
 
+        let mut fanout_host_deadlines: Option<BTreeMap<String, Instant>> = None;
+        let mut fanout_keepalive_unfenced = false;
+        let handoff_room_sessions = target_room_sessions.clone();
+
         if matches!(
             action,
             AppTabCutoverBarrierAction::Begin
@@ -966,6 +1186,9 @@ impl KernelRuntimeState {
                 let completed_hosts = Arc::new(AtomicUsize::new(0));
                 let done = Arc::new(AtomicBool::new(false));
                 let result_slot: CutoverCaptureResultSlot = Arc::new(std::sync::Mutex::new(None));
+                let host_deadlines: HostDeadlineMap =
+                    Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+                let keepalive_unfenced = Arc::new(AtomicBool::new(false));
                 let notify = Arc::new(tokio::sync::Notify::new());
                 let hold_slot: CommitStopHoldSlot =
                     Arc::new(std::sync::Mutex::new(commit_stop_hold_guard.take()));
@@ -976,23 +1199,174 @@ impl KernelRuntimeState {
                 let bg_completed = completed_hosts.clone();
                 let bg_done = done.clone();
                 let bg_result = result_slot.clone();
+                let bg_deadlines = host_deadlines.clone();
+                let bg_unfenced = keepalive_unfenced.clone();
                 let bg_notify = notify.clone();
                 let keepalive_interval = self.lease_keepalive_interval();
 
                 let join_handle = tokio::spawn(async move {
                     use futures_util::stream::{self, StreamExt};
-                    // Renew each already-completed controller independently on its own
-                    // keepalive timer so one slow controller never stalls renewals for
-                    // other completed controllers while later batches finish capturing
-                    // or verifying. Dropping JoinSet aborts every keepalive subtask.
+                    // Renew each controller independently on its own keepalive timer bounded
+                    // by max_room_concurrency so one slow controller never stalls renewals
+                    // for other controllers during multi-batch fan-out. Dropping JoinSet
+                    // aborts every keepalive subtask when the fan-out finishes or cancels.
                     let keepalive_tasks: std::sync::Mutex<tokio::task::JoinSet<()>> =
                         std::sync::Mutex::new(tokio::task::JoinSet::new());
                     let keepalive_ref = &keepalive_tasks;
+                    let keepalive_sem =
+                        Arc::new(tokio::sync::Semaphore::new(MAX_ROOM_CUTOVER_CONCURRENCY));
+                    let in_flight_rooms: Arc<std::sync::Mutex<BTreeSet<String>>> =
+                        Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+                    let kernel_in_flight = Arc::new(AtomicBool::new(false));
+
+                    let spawn_kernel_keepalive = || {
+                        let rt_k = rt.clone();
+                        let op_k = bg_op_id.clone();
+                        let deadlines_k = bg_deadlines.clone();
+                        let unfenced_k = bg_unfenced.clone();
+                        let in_flight_k = kernel_in_flight.clone();
+                        if let Ok(mut set) = keepalive_ref.lock() {
+                            set.spawn(async move {
+                                let min_pause =
+                                    (keepalive_interval / 4).max(Duration::from_millis(10));
+                                tokio::time::sleep(keepalive_interval).await;
+                                loop {
+                                    if !rt_k
+                                        .active_app_tab_cutover_lease()
+                                        .is_some_and(|l| l.operation_id == op_k)
+                                    {
+                                        break;
+                                    }
+                                    if in_flight_k.load(Ordering::Acquire) {
+                                        tokio::time::sleep(min_pause).await;
+                                        continue;
+                                    }
+                                    let renew_started = Instant::now();
+                                    let renew_req = BrowserAppViewRequest::CutoverVerify {
+                                        operation_id: op_k.clone(),
+                                        lease_ttl_ms,
+                                    };
+                                    let browser_host = rt_k.owned.kernel_browser_host.clone();
+                                    let m = renew_req.method();
+                                    let p = renew_req.params();
+                                    if let Ok(Ok(results)) =
+                                        tokio::task::spawn_blocking(move || {
+                                            browser_host.cutover_barrier(m, p, None)
+                                        })
+                                        .await
+                                    {
+                                        for (scope, value) in results {
+                                            record_controller_lease_ack(
+                                                &scope,
+                                                &value,
+                                                renew_started,
+                                                &deadlines_k,
+                                                &unfenced_k,
+                                            );
+                                        }
+                                    }
+                                    let next_wait = keepalive_interval
+                                        .saturating_sub(renew_started.elapsed())
+                                        .max(min_pause);
+                                    tokio::time::sleep(next_wait).await;
+                                }
+                            });
+                        }
+                    };
+
+                    let spawn_room_keepalive = |sid_k: String| {
+                        let rt_k = rt.clone();
+                        let op_k = bg_op_id.clone();
+                        let deadlines_k = bg_deadlines.clone();
+                        let unfenced_k = bg_unfenced.clone();
+                        let sem_k = keepalive_sem.clone();
+                        let in_flight_k = in_flight_rooms.clone();
+                        if let Ok(mut set) = keepalive_ref.lock() {
+                            set.spawn(async move {
+                                let min_pause =
+                                    (keepalive_interval / 4).max(Duration::from_millis(10));
+                                tokio::time::sleep(keepalive_interval).await;
+                                loop {
+                                    if !rt_k
+                                        .active_app_tab_cutover_lease()
+                                        .is_some_and(|l| l.operation_id == op_k)
+                                    {
+                                        break;
+                                    }
+                                    if in_flight_k
+                                        .lock()
+                                        .is_ok_and(|active| active.contains(&sid_k))
+                                    {
+                                        tokio::time::sleep(min_pause).await;
+                                        continue;
+                                    }
+                                    let Ok(_permit) = sem_k.acquire().await else {
+                                        break;
+                                    };
+                                    if in_flight_k
+                                        .lock()
+                                        .is_ok_and(|active| active.contains(&sid_k))
+                                    {
+                                        drop(_permit);
+                                        tokio::time::sleep(min_pause).await;
+                                        continue;
+                                    }
+                                    let renew_started = Instant::now();
+                                    let renew_req = BrowserAppViewRequest::CutoverVerify {
+                                        operation_id: op_k.clone(),
+                                        lease_ttl_ms,
+                                    };
+                                    if let Ok(RoomBrowserControllerResult::AppView {
+                                        result: Some(value),
+                                    }) = Box::pin(rt_k.room_browser_controller_command(
+                                        &sid_k,
+                                        RoomBrowserControllerCommand::AppView {
+                                            request: renew_req,
+                                        },
+                                    ))
+                                    .await
+                                    {
+                                        let scope = format!("room:{sid_k}");
+                                        record_controller_lease_ack(
+                                            &scope,
+                                            &value,
+                                            renew_started,
+                                            &deadlines_k,
+                                            &unfenced_k,
+                                        );
+                                    }
+                                    drop(_permit);
+                                    let next_wait = keepalive_interval
+                                        .saturating_sub(renew_started.elapsed())
+                                        .max(min_pause);
+                                    tokio::time::sleep(next_wait).await;
+                                }
+                            });
+                        }
+                    };
+
+                    // During Verify and CommitStop, every controller already holds an active
+                    // cutover lease from Begin: schedule keepalives up front so queued later
+                    // batches stay renewed alongside already-completed batches.
+                    let pre_schedule_keepalives = matches!(
+                        phase,
+                        CutoverFanoutPhase::Verify | CutoverFanoutPhase::CommitStop
+                    );
+                    if pre_schedule_keepalives {
+                        if dispatch_kernel_host {
+                            spawn_kernel_keepalive();
+                        }
+                        for session_id in &target_room_sessions {
+                            spawn_room_keepalive(session_id.clone());
+                        }
+                    }
 
                     let kernel_fut = async {
                         if !dispatch_kernel_host {
                             return None;
                         }
+                        kernel_in_flight.store(true, Ordering::Release);
+                        let rpc_started = Instant::now();
                         let browser_host = rt.owned.kernel_browser_host.clone();
                         let method = bg_request.method();
                         let params = bg_request.params();
@@ -1000,48 +1374,41 @@ impl KernelRuntimeState {
                             browser_host.cutover_barrier(method, params, None)
                         })
                         .await;
-                        if matches!(outcome, Ok(Ok(_))) {
-                            let rt_k = rt.clone();
-                            let op_k = bg_op_id.clone();
-                            if let Ok(mut set) = keepalive_ref.lock() {
-                                set.spawn(async move {
-                                    let mut tick = tokio::time::interval(keepalive_interval);
-                                    tick.set_missed_tick_behavior(
-                                        tokio::time::MissedTickBehavior::Skip,
-                                    );
-                                    tick.tick().await;
-                                    loop {
-                                        tick.tick().await;
-                                        let renew_req = BrowserAppViewRequest::CutoverVerify {
-                                            operation_id: op_k.clone(),
-                                            lease_ttl_ms,
-                                        };
-                                        let browser_host = rt_k.owned.kernel_browser_host.clone();
-                                        let m = renew_req.method();
-                                        let p = renew_req.params();
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            browser_host.cutover_barrier(m, p, None)
-                                        })
-                                        .await;
-                                        rt_k.refresh_app_tab_cutover_lease_if_same(&op_k);
-                                    }
-                                });
+                        kernel_in_flight.store(false, Ordering::Release);
+                        if let Ok(Ok(ref results)) = outcome {
+                            for (scope, value) in results {
+                                record_controller_lease_ack(
+                                    scope,
+                                    value,
+                                    rpc_started,
+                                    &bg_deadlines,
+                                    &bg_unfenced,
+                                );
+                            }
+                            if !pre_schedule_keepalives {
+                                spawn_kernel_keepalive();
                             }
                         }
                         bg_completed.fetch_add(1, Ordering::Release);
-                        rt.refresh_app_tab_cutover_lease_if_same(&bg_op_id);
                         bg_notify.notify_waiters();
                         Some(outcome)
                     };
                     let rooms_fut = async {
                         let rt_ref = &rt;
                         let req_ref = &bg_request;
-                        let op_ref = &bg_op_id;
                         let completed_ref = &bg_completed;
                         let notify_ref = &bg_notify;
+                        let deadlines_ref = &bg_deadlines;
+                        let unfenced_ref = &bg_unfenced;
+                        let in_flight_ref = &in_flight_rooms;
+                        let spawn_room_keepalive_ref = &spawn_room_keepalive;
                         stream::iter(target_room_sessions.into_iter().map(
                             |session_id| async move {
                                 let scope = format!("room:{session_id}");
+                                if let Ok(mut active) = in_flight_ref.lock() {
+                                    active.insert(session_id.clone());
+                                }
+                                let rpc_started = Instant::now();
                                 let outcome = Box::pin(rt_ref.room_browser_controller_command(
                                     &session_id,
                                     RoomBrowserControllerCommand::AppView {
@@ -1049,45 +1416,30 @@ impl KernelRuntimeState {
                                     },
                                 ))
                                 .await;
-                                if outcome.is_ok() {
-                                    let rt_k = rt_ref.clone();
-                                    let op_k = op_ref.clone();
-                                    let sid_k = session_id;
-                                    if let Ok(mut set) = keepalive_ref.lock() {
-                                        set.spawn(async move {
-                                            let mut tick =
-                                                tokio::time::interval(keepalive_interval);
-                                            tick.set_missed_tick_behavior(
-                                                tokio::time::MissedTickBehavior::Skip,
-                                            );
-                                            tick.tick().await;
-                                            loop {
-                                                tick.tick().await;
-                                                let renew_req =
-                                                    BrowserAppViewRequest::CutoverVerify {
-                                                        operation_id: op_k.clone(),
-                                                        lease_ttl_ms,
-                                                    };
-                                                let _ =
-                                                    Box::pin(rt_k.room_browser_controller_command(
-                                                        &sid_k,
-                                                        RoomBrowserControllerCommand::AppView {
-                                                            request: renew_req,
-                                                        },
-                                                    ))
-                                                    .await;
-                                                rt_k.refresh_app_tab_cutover_lease_if_same(&op_k);
-                                            }
-                                        });
+                                if let Ok(mut active) = in_flight_ref.lock() {
+                                    active.remove(&session_id);
+                                }
+                                if let Ok(RoomBrowserControllerResult::AppView {
+                                    result: Some(ref value),
+                                }) = outcome
+                                {
+                                    record_controller_lease_ack(
+                                        &scope,
+                                        value,
+                                        rpc_started,
+                                        deadlines_ref,
+                                        unfenced_ref,
+                                    );
+                                    if !pre_schedule_keepalives {
+                                        spawn_room_keepalive_ref(session_id);
                                     }
                                 }
                                 completed_ref.fetch_add(1, Ordering::Release);
-                                rt_ref.refresh_app_tab_cutover_lease_if_same(op_ref);
                                 notify_ref.notify_waiters();
                                 (scope, outcome)
                             },
                         ))
-                        .buffer_unordered(MAX_ROOM_CUTOVER_CONCURRENCY)
+                        .buffer_unordered(max_room_concurrency)
                         .collect::<Vec<_>>()
                         .await
                     };
@@ -1167,11 +1519,12 @@ impl KernelRuntimeState {
                 let capture_task = Arc::new(AppTabCutoverCaptureTask {
                     operation_id: op_id.clone(),
                     phase,
-                    started_at: op_started,
                     total_hosts,
                     completed_hosts,
                     done,
                     result: result_slot,
+                    host_deadlines,
+                    keepalive_unfenced,
                     notify,
                     abort_handle: join_handle.abort_handle(),
                     commit_stop_hold: hold_slot,
@@ -1234,7 +1587,6 @@ impl KernelRuntimeState {
                 });
             }
 
-            op_started = fanout_task.started_at;
             self.clear_active_app_tab_cutover_capture(&op_id);
             if let Some(hold) = fanout_task
                 .commit_stop_hold
@@ -1244,6 +1596,10 @@ impl KernelRuntimeState {
             {
                 commit_stop_hold_guard = Some(hold);
             }
+            if let Ok(deadlines) = fanout_task.host_deadlines.lock() {
+                fanout_host_deadlines = Some(deadlines.clone());
+            }
+            fanout_keepalive_unfenced = fanout_task.keepalive_unfenced.load(Ordering::Acquire);
             if let Some((captured_blockers, captured_hosts)) = fanout_task
                 .result
                 .lock()
@@ -1288,7 +1644,7 @@ impl KernelRuntimeState {
                             (scope, result)
                         }),
                 )
-                .buffer_unordered(MAX_ROOM_CUTOVER_CONCURRENCY)
+                .buffer_unordered(max_room_concurrency)
                 .collect::<Vec<_>>()
                 .await
             };
@@ -1437,17 +1793,27 @@ impl KernelRuntimeState {
             let still_same_operation = operation_id.as_deref().is_some_and(|op| {
                 active_lease.as_ref().map(|l| l.operation_id.as_str()) == Some(op)
             });
-            let any_host_unfenced = hosts
-                .iter()
-                .any(|h| h["result"].get("admissionClosed") == Some(&Value::Bool(false)));
-            let min_host_remaining_ms = hosts
-                .iter()
-                .filter_map(|h| h["result"].get("leaseRemainingMs").and_then(Value::as_u64))
-                .min();
+            let any_host_unfenced = fanout_keepalive_unfenced
+                || hosts
+                    .iter()
+                    .any(|h| h["result"].get("admissionClosed") == Some(&Value::Bool(false)));
+            let min_host_deadline = fanout_host_deadlines
+                .as_ref()
+                .and_then(|deadlines| deadlines.values().copied().min())
+                .or_else(|| {
+                    hosts
+                        .iter()
+                        .filter_map(|h| h["result"].get("leaseRemainingMs").and_then(Value::as_u64))
+                        .min()
+                        .map(|ms| op_started + Duration::from_millis(ms))
+                });
             let clamped_expires_at = {
-                let kernel_deadline = op_started + APP_TAB_CUTOVER_LEASE_TTL;
-                match min_host_remaining_ms {
-                    Some(ms) => kernel_deadline.min(op_started + Duration::from_millis(ms)),
+                let kernel_deadline = active_lease
+                    .as_ref()
+                    .map(|l| l.expires_at)
+                    .unwrap_or_else(|| op_started + lease_ttl);
+                match min_host_deadline {
+                    Some(host_deadline) => kernel_deadline.min(host_deadline),
                     None => kernel_deadline,
                 }
             };
@@ -1476,7 +1842,7 @@ impl KernelRuntimeState {
                         format!("cutover-handoff-{:016x}", rand::random::<u64>())
                     });
                     lease.verified_handoff_token = Some(token.clone());
-                    // Never extend the kernel lease past the pre-fan-out or controller-clamped deadline.
+                    // Never extend the kernel lease past the current acknowledged per-controller deadline.
                     lease.expires_at = clamped_expires_at;
                     if action == AppTabCutoverBarrierAction::CommitStop {
                         lease.committed_for_shutdown = true;
@@ -1485,7 +1851,15 @@ impl KernelRuntimeState {
                             hold.fence.keep_fenced = true;
                         }
                     }
+                    let op_id_for_handoff = lease.operation_id.clone();
                     self.set_app_tab_cutover_lease(Some(lease));
+                    if action == AppTabCutoverBarrierAction::Verify {
+                        self.start_handoff_keepalive(
+                            op_id_for_handoff,
+                            dispatch_kernel_host,
+                            handoff_room_sessions,
+                        );
+                    }
                     handoff_token = Some(token);
                     lease_remaining_ms = Some(remaining.as_millis() as u64);
                     if shutdown_committed {
@@ -2700,34 +3074,37 @@ mod tests {
                                                 request,
                                                 BrowserAppViewRequest::CutoverBegin { .. }
                                             );
+                                            let ttl = lease_ttl_c.load(Ordering::SeqCst);
+                                            let mut reported_remaining_ms = 290_000u64;
                                             if is_begin {
                                                 let delay = delay_c.load(Ordering::SeqCst);
                                                 if delay > 0 {
                                                     tokio::time::sleep(Duration::from_millis(delay)).await;
                                                 }
-                                                let ttl = lease_ttl_c.load(Ordering::SeqCst);
                                                 if ttl > 0 {
                                                     *lease_exp_c.lock().unwrap() =
                                                         Some(Instant::now() + Duration::from_millis(ttl));
+                                                    reported_remaining_ms = ttl;
                                                 }
                                             } else {
                                                 verify_calls_c.fetch_add(1, Ordering::SeqCst);
-                                                let ttl = lease_ttl_c.load(Ordering::SeqCst);
+                                                let vdelay = verify_delay_c.load(Ordering::SeqCst);
+                                                if vdelay > 0 {
+                                                    tokio::time::sleep(Duration::from_millis(vdelay)).await;
+                                                }
                                                 if ttl > 0 {
                                                     let mut exp = lease_exp_c.lock().unwrap();
                                                     let expired = exp
                                                         .is_none_or(|deadline| Instant::now() >= deadline);
                                                     if expired {
                                                         admission_c.store(false, Ordering::SeqCst);
+                                                        reported_remaining_ms = 0;
                                                     } else {
                                                         *exp = Some(
                                                             Instant::now() + Duration::from_millis(ttl),
                                                         );
+                                                        reported_remaining_ms = ttl;
                                                     }
-                                                }
-                                                let vdelay = verify_delay_c.load(Ordering::SeqCst);
-                                                if vdelay > 0 {
-                                                    tokio::time::sleep(Duration::from_millis(vdelay)).await;
                                                 }
                                             }
                                             let fenced = admission_c.load(Ordering::SeqCst);
@@ -2743,7 +3120,7 @@ mod tests {
                                                 json!({
                                                     "ready": true,
                                                     "admissionClosed": true,
-                                                    "leaseRemainingMs": 290_000,
+                                                    "leaseRemainingMs": reported_remaining_ms,
                                                     "blockers": [],
                                                     "saveReceipts": save_recs,
                                                     "savedResolutions": saved_res,
@@ -2753,7 +3130,7 @@ mod tests {
                                                 json!({
                                                     "ready": false,
                                                     "admissionClosed": true,
-                                                    "leaseRemainingMs": 290_000,
+                                                    "leaseRemainingMs": reported_remaining_ms,
                                                     "saveReceipts": save_recs,
                                                     "savedResolutions": [],
                                                     "blockers": [{
@@ -3797,7 +4174,7 @@ mod tests {
         let hold_release_w = hold_doc_a_release.clone();
         let md_worker_loop = tokio::spawn(async move {
             use chariox_app_runtime::wire::{Message, Outcome, Success, WIRE_VERSION};
-            while let Ok(msg) = worker_channel.receive(Duration::from_secs(5)).await {
+            while let Ok(msg) = worker_channel.receive(Duration::from_secs(30)).await {
                 if let Message::Request {
                     generation,
                     id,
@@ -3813,6 +4190,8 @@ mod tests {
                         .unwrap_or("");
                     let result = if doc_id == "doc-B" {
                         json!({ "id": "save-8", "documentId": "copy-A-irrelevant", "savedRevision": "8" })
+                    } else if doc_id == "doc-abandoned" {
+                        json!({ "id": "save-9", "documentId": "doc-abandoned", "savedRevision": "9" })
                     } else {
                         hold_entered_w.notify_one();
                         hold_release_w.notified().await;
@@ -4058,14 +4437,9 @@ mod tests {
             }
             other => panic!("unexpected in-flight doc-A CallUserAppView response: {other:?}"),
         }
-        md_worker_loop.abort();
 
-        // 11. Multi-batch (> 8 Rooms) resumable Begin capture through the owner path:
-        //     Add 7 more active Room workers (total = 9 live Rooms > MAX_ROOM_CUTOVER_CONCURRENCY=8),
-        //     configure a 250ms per-RPC sync slice with 400ms capture delay per Room, and prove:
-        //     (a) Begin returns promptly with `inProgress: true` instead of timing out,
-        //     (b) Verify polls forward progress across Batch 1 (Rooms 1..8) and Batch 2 (Room 9),
-        //     (c) Final Verify returns `ready: true` with a valid handoffToken and all 9 Rooms!
+        // 11. Multi-batch (> 8 Rooms) resumable Begin, abandoned CommitStop lease expiry,
+        //     and shortened-TTL Verify + handoff + CommitStop completing strictly past initial TTL!
         let (cmd, req) = dispatch_host(
             "scope-abort-before-9-rooms",
             LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
@@ -4083,6 +4457,144 @@ mod tests {
         worker_a.resolved.store(true, Ordering::SeqCst);
         worker_b.resolved.store(true, Ordering::SeqCst);
 
+        // 11a. Review 6161954265 Finding 1: Abandoned CommitStop that returns `inProgress`
+        //      MUST expire its task and release the shutdown write fence with the operation lease
+        //      so a normal CallUserAppView save succeeds without issuing any other cutover command!
+        worker_a.verify_delay_ms.store(220, Ordering::SeqCst);
+        worker_b.verify_delay_ms.store(220, Ordering::SeqCst);
+        router
+            .runtime_state_for_tests()
+            .set_lease_ttl_override_ms(Some(400));
+        router
+            .runtime_state_for_tests()
+            .set_begin_sync_wait_override_ms(Some(100));
+        router
+            .runtime_state_for_tests()
+            .set_lease_keepalive_override_ms(Some(120));
+        let (cmd, req) = dispatch_host(
+            "scope-begin-abandoned-commit",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Begin,
+                operation_id: Some("op-abandoned-commit".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        let _ = router.dispatch(cmd, req).await.unwrap();
+        let mut abandoned_handoff = None;
+        for poll in 0..10 {
+            let (cmd, req) = dispatch_host(
+                &format!("scope-verify-abandoned-commit-{poll}"),
+                LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                    action: AppTabCutoverBarrierAction::Verify,
+                    operation_id: Some("op-abandoned-commit".into()),
+                    handoff_token: None,
+                    resolution: None,
+                }),
+            );
+            match router.dispatch(cmd, req).await.unwrap() {
+                LocalDaemonResponse::AppTabCutoverBarrier { ready, state, .. } => {
+                    if state["inProgress"] == json!(true) {
+                        continue;
+                    }
+                    assert!(ready, "abandoned-commit Verify must mint handoffToken");
+                    abandoned_handoff = Some(state["handoffToken"].as_str().unwrap().to_string());
+                    break;
+                }
+                other => panic!("unexpected abandoned-commit Verify response: {other:?}"),
+            }
+        }
+        let abandoned_handoff = abandoned_handoff.expect("expected handoffToken before CommitStop");
+        let (cmd, req) = dispatch_host(
+            "scope-commit-stop-abandoned-once",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::CommitStop,
+                operation_id: Some("op-abandoned-commit".into()),
+                handoff_token: Some(abandoned_handoff),
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready,
+                blockers,
+                state,
+            } => {
+                assert!(!ready);
+                assert_eq!(state["inProgress"], json!(true));
+                assert_eq!(state["committed"], json!(false));
+                assert_eq!(
+                    blockers[0]["kind"],
+                    json!("cutover_commit_stop_in_progress")
+                );
+            }
+            other => panic!("unexpected abandoned CommitStop response: {other:?}"),
+        }
+        // While lease is live, normal CallUserAppView MUST be rejected with APP_CUTOVER_COMMITTING_STOP.
+        let (cmd, req) = dispatch_user(
+            "call-user-view-during-abandoned-commit",
+            LocalDaemonRequest::CallUserAppView(crate::local::CallUserAppViewRequest {
+                view_id: md_view_id.clone(),
+                method: "save_document".into(),
+                input: json!({ "documentId": "doc-abandoned", "content": "blocked" }),
+            }),
+        );
+        match router.dispatch(cmd, req).await {
+            Err(err) => {
+                assert!(
+                    err.to_string().contains("APP_CUTOVER_COMMITTING_STOP"),
+                    "expected APP_CUTOVER_COMMITTING_STOP while abandoned CommitStop lease is active, got: {err}"
+                );
+            }
+            Ok(LocalDaemonResponse::UserAppViewCallResult {
+                error: Some(err), ..
+            }) => {
+                assert!(
+                    err.code.contains("APP_CUTOVER_COMMITTING_STOP")
+                        || err.message.contains("APP_CUTOVER_COMMITTING_STOP"),
+                    "expected APP_CUTOVER_COMMITTING_STOP error, got: {err:?}"
+                );
+            }
+            other => {
+                panic!("CallUserAppView must be fenced while CommitStop lease is active: {other:?}")
+            }
+        }
+        // Setup stops polling (NO further cutover command issued!): wait past the 400ms lease expiry.
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        // Normal App entry point MUST succeed without issuing any cutover command!
+        let (cmd, req) = dispatch_user(
+            "call-user-view-after-abandoned-commit-expiry",
+            LocalDaemonRequest::CallUserAppView(crate::local::CallUserAppViewRequest {
+                view_id: md_view_id.clone(),
+                method: "save_document".into(),
+                input: json!({ "documentId": "doc-abandoned", "content": "saved-after-expiry" }),
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::UserAppViewCallResult {
+                result: Some(val),
+                error: None,
+            } => {
+                assert_eq!(val["savedRevision"], json!("9"));
+            }
+            other => panic!(
+                "normal CallUserAppView save MUST succeed after abandoned CommitStop lease expiry without another cutover command: {other:?}"
+            ),
+        }
+        assert!(
+            !router.runtime_state_for_tests().is_app_tab_cutover_active(),
+            "expired abandoned CommitStop must clear active cutover state"
+        );
+        md_worker_loop.abort();
+        worker_a.verify_delay_ms.store(0, Ordering::SeqCst);
+        worker_b.verify_delay_ms.store(0, Ordering::SeqCst);
+        router
+            .runtime_state_for_tests()
+            .set_lease_ttl_override_ms(None);
+
+        // 11b. Multi-batch (> 8 Rooms) Begin keepalive + shortened-TTL Verify & CommitStop
+        //      completing strictly PAST the initial lease TTL via current acknowledged controller
+        //      deadlines and handoff keepalives (Review 6161954265 Finding 2).
         let mut extra_workers = Vec::new();
         for idx in 0..7usize {
             let w = spawn_room_worker(
@@ -4096,7 +4608,8 @@ mod tests {
             .await;
             w.resolved.store(true, Ordering::SeqCst);
             w.admission_closed.store(true, Ordering::SeqCst);
-            w.begin_delay_ms.store(400, Ordering::SeqCst);
+            w.begin_delay_ms.store(250, Ordering::SeqCst);
+            w.lease_ttl_ms.store(1200, Ordering::SeqCst);
             let (extra_room, extra_slice) = {
                 let mut app_guard = app_arc.lock().await;
                 let extra_room = crate::app::KernelSessionService::new(&mut app_guard)
@@ -4133,24 +4646,23 @@ mod tests {
                 .unwrap();
             extra_workers.push(w);
         }
-        // Exercise BOTH Finding 2 (early controller's actual 550ms lease stays alive via
-        // per-host keepalive renewals while Batch 2's Room takes 1100ms — 2x TTL — AND
-        // slow 300ms Verify responses on other Rooms never stall worker_a's renewals) AND
-        // Finding 3 (multi-batch delayed Verify AND CommitStop return resumable inProgress
-        // while holding fences!).
         worker_a.begin_delay_ms.store(50, Ordering::SeqCst);
-        worker_a.lease_ttl_ms.store(550, Ordering::SeqCst);
+        worker_a.lease_ttl_ms.store(1200, Ordering::SeqCst);
         worker_a.verify_calls.store(0, Ordering::SeqCst);
-        worker_b.begin_delay_ms.store(200, Ordering::SeqCst);
+        worker_b.begin_delay_ms.store(150, Ordering::SeqCst);
+        worker_b.lease_ttl_ms.store(1200, Ordering::SeqCst);
         extra_workers[6]
             .begin_delay_ms
-            .store(1100, Ordering::SeqCst);
+            .store(1600, Ordering::SeqCst);
         router
             .runtime_state_for_tests()
-            .set_begin_sync_wait_override_ms(Some(250));
+            .set_lease_ttl_override_ms(Some(1200));
         router
             .runtime_state_for_tests()
-            .set_lease_keepalive_override_ms(Some(120));
+            .set_begin_sync_wait_override_ms(Some(200));
+        router
+            .runtime_state_for_tests()
+            .set_lease_keepalive_override_ms(Some(250));
 
         let (cmd, req) = dispatch_host(
             "scope-begin-9-rooms",
@@ -4178,18 +4690,24 @@ mod tests {
             other => panic!("unexpected 9-room Begin response: {other:?}"),
         }
 
-        // Delay Verify on all 9 Rooms (300ms each across 2 batches > 250ms sync slice) so
-        // final Verify and CommitStop ALSO exercise multi-batch resumable progress!
-        worker_a.verify_delay_ms.store(50, Ordering::SeqCst);
-        worker_b.verify_delay_ms.store(300, Ordering::SeqCst);
+        // Poll Verify until Begin capture finishes, then run Verify across 9 sequential batches
+        // (concurrency=1 across 9 Rooms x 150ms = ~1.6s+ > 1.2s shortened lease TTL!) so Verify
+        // itself completes strictly past the initial 1.2s TTL using current acknowledged renewals!
+        worker_a.verify_delay_ms.store(150, Ordering::SeqCst);
+        worker_b.verify_delay_ms.store(150, Ordering::SeqCst);
         for w in &extra_workers {
-            w.verify_delay_ms.store(300, Ordering::SeqCst);
+            w.verify_delay_ms.store(150, Ordering::SeqCst);
         }
+        router
+            .runtime_state_for_tests()
+            .set_max_room_concurrency_override(Some(1));
 
         let mut saw_capture_in_progress = false;
         let mut saw_verify_in_progress = false;
+        let mut verify_phase_started: Option<Instant> = None;
+        let mut verify_remaining_ms = 0u64;
         let mut batch_handoff = None;
-        for poll in 0..20 {
+        for poll in 0..40 {
             let (cmd, req) = dispatch_host(
                 &format!("scope-verify-9-rooms-{poll}"),
                 LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
@@ -4211,17 +4729,23 @@ mod tests {
                         if blockers[0]["kind"] == json!("cutover_capture_in_progress") {
                             saw_capture_in_progress = true;
                         } else if blockers[0]["kind"] == json!("cutover_verify_in_progress") {
+                            verify_phase_started.get_or_insert_with(Instant::now);
                             saw_verify_in_progress = true;
                         }
                         continue;
                     }
                     assert!(
                         ready,
-                        "9-room Verify MUST succeed once all batches complete and early controller lease stays alive: blockers={blockers:?}"
+                        "9-room Verify MUST succeed past the initial 1200ms TTL once all batches complete with live controller renewals: blockers={blockers:?} state={state:?}"
                     );
                     assert!(
                         state["hosts"].as_array().unwrap().len() >= 9,
                         "all 9 Room hosts must be verified"
+                    );
+                    verify_remaining_ms = state["leaseRemainingMs"].as_u64().unwrap_or(0);
+                    assert!(
+                        verify_remaining_ms > 0,
+                        "Verify past initial TTL must report positive remaining acknowledged lease: state={state:?}"
                     );
                     batch_handoff = Some(state["handoffToken"].as_str().unwrap().to_string());
                     break;
@@ -4238,18 +4762,28 @@ mod tests {
             "multi-batch 9-room Verify MUST exercise resumable verify inProgress poll"
         );
         assert!(
+            verify_phase_started
+                .expect("Verify phase must start")
+                .elapsed()
+                >= Duration::from_millis(1050),
+            "Verify phase must span multiple batches strictly past the 1200ms shortened lease TTL"
+        );
+        assert!(
             worker_a.verify_calls.load(Ordering::SeqCst) >= 2,
-            "keepalive MUST renew early controller worker_a's 550ms lease during 1100ms Batch 2 capture (verify_calls={})",
+            "keepalive MUST renew early controller worker_a's 1200ms lease during Begin and Verify (verify_calls={})",
             worker_a.verify_calls.load(Ordering::SeqCst)
         );
         let batch_handoff = batch_handoff.expect("9-room Verify must mint handoffToken");
 
-        // Disable short 550ms TTL before multi-batch CommitStop check, and prove CommitStop
-        // returns resumable inProgress WHILE holding the shutdown write fence across polls!
-        worker_a.lease_ttl_ms.store(0, Ordering::SeqCst);
+        // Wait inside the acknowledged handoff window so handoff_keepalive keeps verified
+        // controllers current before CommitStop, then run CommitStop strictly past the
+        // shortened 1200ms TTL across 9 batches!
+        let handoff_pause_ms = (verify_remaining_ms / 2).clamp(100, 350);
+        tokio::time::sleep(Duration::from_millis(handoff_pause_ms)).await;
+        let commit_started = Instant::now();
         let mut saw_commit_stop_in_progress = false;
         let mut commit_stop_done = false;
-        for poll in 0..20 {
+        for poll in 0..40 {
             let (cmd, req) = dispatch_host(
                 &format!("scope-commit-stop-9-rooms-{poll}"),
                 LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
@@ -4284,7 +4818,7 @@ mod tests {
                     }
                     assert!(
                         ready,
-                        "multi-batch CommitStop MUST succeed cleanly once all batches finish: blockers={blockers:?}"
+                        "multi-batch CommitStop past initial 1200ms TTL MUST succeed cleanly once all batches finish: blockers={blockers:?} state={state:?}"
                     );
                     assert_eq!(state["committed"], json!(true));
                     commit_stop_done = true;
@@ -4298,6 +4832,11 @@ mod tests {
             "multi-batch 9-room CommitStop MUST exercise resumable commit_stop inProgress poll"
         );
         assert!(
+            commit_started.elapsed() >= Duration::from_millis(1250),
+            "CommitStop must complete strictly past the initial 1200ms TTL (elapsed={:?})",
+            commit_started.elapsed()
+        );
+        assert!(
             commit_stop_done,
             "multi-batch CommitStop MUST finish committed=true"
         );
@@ -4307,6 +4846,12 @@ mod tests {
         router
             .runtime_state_for_tests()
             .set_lease_keepalive_override_ms(None);
+        router
+            .runtime_state_for_tests()
+            .set_lease_ttl_override_ms(None);
+        router
+            .runtime_state_for_tests()
+            .set_max_room_concurrency_override(None);
         for w in extra_workers {
             let _ = w.stop.send(());
             let _ = w.task.await;

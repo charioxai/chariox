@@ -1083,13 +1083,13 @@ export async function readProfileDraftsFromDisk(profileDir) {
       // Chromium LocalStorage keys: `_<origin>\x00<encoding><storageKey>`
       if (key.length < 10 || key[0] !== 0x5f) continue; // '_'
       const sep = key.indexOf(0x00, 1);
-      if (sep < 0) continue;
+      if (sep < 0 || sep + 1 >= key.length) continue;
       const origin = key.subarray(1, sep).toString("utf8");
       const label = parseAppOriginLabel(origin);
       if (!label) continue;
       const storageKey = decodeChromiumString(key.subarray(sep + 1));
       const storageVal = decodeChromiumString(value);
-      if (!storageKey || !storageVal || storageVal === "{}" || storageVal === "null") continue;
+      if (typeof storageKey !== "string" || !storageVal || storageVal === "{}" || storageVal === "null") continue;
       let bucket = byOrigin.get(origin);
       if (!bucket) {
         bucket = { origin, label, entries: Object.create(null) };
@@ -1107,7 +1107,7 @@ export async function readProfileDraftsFromDisk(profileDir) {
         } catch (error) {
           throw new Error(`corrupt predecessor draft key index for ${bucket.origin}: ${error?.message ?? error}`);
         }
-        if (!Array.isArray(parsedIndex) || parsedIndex.some((entry) => typeof entry !== "string" || !entry)) {
+        if (!Array.isArray(parsedIndex) || parsedIndex.some((entry) => typeof entry !== "string")) {
           throw new Error(`corrupt predecessor draft key index for ${bucket.origin}: expected string array`);
         }
         for (const k of parsedIndex) {
@@ -1122,7 +1122,7 @@ export async function readProfileDraftsFromDisk(profileDir) {
         } catch (error) {
           throw new Error(`corrupt predecessor preference key index for ${bucket.origin}: ${error?.message ?? error}`);
         }
-        if (!Array.isArray(parsedPrefs) || parsedPrefs.some((entry) => typeof entry !== "string" || !entry)) {
+        if (!Array.isArray(parsedPrefs) || parsedPrefs.some((entry) => typeof entry !== "string")) {
           throw new Error(`corrupt predecessor preference key index for ${bucket.origin}: expected string array`);
         }
         for (const k of parsedPrefs) {
