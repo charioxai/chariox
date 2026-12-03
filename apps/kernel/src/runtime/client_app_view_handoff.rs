@@ -220,6 +220,7 @@ pub struct PrepareReadyResult {
 #[derive(Debug)]
 struct PreparingState {
     handoff_id: String,
+    owner_request_id: Option<String>,
     from_generation: u64,
     next_generation: u64,
     deadline_ms: u64,
@@ -371,6 +372,32 @@ impl ClientAppViewHandoffCoordinator {
         now_ms: u64,
         deadline_duration_ms: Option<u64>,
     ) -> Result<PrepareUpdateNotice, HandoffError> {
+        self.begin_prepare_update_for_request(
+            owner_id,
+            installation_id,
+            next_generation,
+            None,
+            now_ms,
+            deadline_duration_ms,
+        )
+        .map(|(notice, _)| notice)
+    }
+
+    /// Arms a `PreparingUpdate` barrier associated with an install/update `owner_request_id`.
+    ///
+    /// If the installation already has an active barrier owned by the *same* `owner_request_id`
+    /// targeting the same `next_generation` (for example when recovery or status polling
+    /// requeues an already-starting request), returns that existing notice with
+    /// `joined_existing = true` instead of failing with conflict.
+    pub fn begin_prepare_update_for_request(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        next_generation: u64,
+        owner_request_id: Option<&str>,
+        now_ms: u64,
+        deadline_duration_ms: Option<u64>,
+    ) -> Result<(PrepareUpdateNotice, bool), HandoffError> {
         let mut map = self
             .installations
             .lock()
@@ -378,7 +405,22 @@ impl ClientAppViewHandoffCoordinator {
         let Some(state) = map.get_mut(&(owner_id.to_owned(), installation_id.to_owned())) else {
             return Err(HandoffError::NotFound("installation not registered".into()));
         };
-        if state.preparing.is_some() {
+        if let Some(existing) = &state.preparing {
+            if owner_request_id.is_some()
+                && existing.owner_request_id.as_deref() == owner_request_id
+                && existing.next_generation == next_generation
+            {
+                return Ok((
+                    PrepareUpdateNotice {
+                        handoff_id: existing.handoff_id.clone(),
+                        from_generation: existing.from_generation,
+                        next_generation: existing.next_generation,
+                        deadline_ms: existing.deadline_ms,
+                        participants: existing.participants.iter().cloned().collect(),
+                    },
+                    true,
+                ));
+            }
             return Err(HandoffError::Conflict(
                 "an update preparation barrier is already active".into(),
             ));
@@ -401,6 +443,7 @@ impl ClientAppViewHandoffCoordinator {
         let (progress_tx, _) = watch::channel(0u64);
         state.preparing = Some(PreparingState {
             handoff_id: handoff_id.clone(),
+            owner_request_id: owner_request_id.map(str::to_owned),
             from_generation,
             next_generation,
             deadline_ms,
@@ -411,13 +454,16 @@ impl ClientAppViewHandoffCoordinator {
             open_done_rx,
             progress_tx,
         });
-        Ok(PrepareUpdateNotice {
-            handoff_id,
-            from_generation,
-            next_generation,
-            deadline_ms,
-            participants: participants.into_iter().collect(),
-        })
+        Ok((
+            PrepareUpdateNotice {
+                handoff_id,
+                from_generation,
+                next_generation,
+                deadline_ms,
+                participants: participants.into_iter().collect(),
+            },
+            false,
+        ))
     }
 
     /// Dedupe-lookup-first mutation admission transaction serialized against barrier transitions.
@@ -448,9 +494,10 @@ impl ClientAppViewHandoffCoordinator {
         {
             Some(REASON_APP_VIEW_STALE)
         } else if let Some(prep) = &state.preparing {
-            if !request.prepare_save {
-                Some(REASON_APP_UPDATE_PREPARING)
-            } else if !prep.prepare_saves_open || !prep.participants.contains(&request.view_id) {
+            if !request.prepare_save
+                || !prep.prepare_saves_open
+                || !prep.participants.contains(&request.view_id)
+            {
                 Some(REASON_APP_UPDATE_PREPARING)
             } else {
                 active_prepare_handoff = Some(prep.handoff_id.as_str());
@@ -815,6 +862,18 @@ impl ClientAppViewHandoffCoordinator {
         installation_id: &str,
         committed_generation: u64,
     ) -> Result<Option<CommitOutcome>, HandoffError> {
+        self.commit_handoff_for_request(owner_id, installation_id, committed_generation, None)
+    }
+
+    /// Finalizes the active handoff once the durable writer confirms `committed_generation`,
+    /// optionally matching the owning install `request_id`.
+    pub fn commit_handoff_for_request(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        committed_generation: u64,
+        request_id: Option<&str>,
+    ) -> Result<Option<CommitOutcome>, HandoffError> {
         let handoff_id = {
             let map = self
                 .installations
@@ -829,14 +888,48 @@ impl ClientAppViewHandoffCoordinator {
             if prep.next_generation != committed_generation {
                 return Ok(None);
             }
+            if let (Some(expected), Some(actual)) = (request_id, prep.owner_request_id.as_deref()) {
+                if expected != actual {
+                    return Ok(None);
+                }
+            }
             prep.handoff_id.clone()
         };
         self.commit_update(owner_id, installation_id, &handoff_id)
             .map(Some)
     }
 
-    /// Aborts any active handoff on `(owner_id, installation_id)` (e.g. when a lifecycle
-    /// start fails or cancels before the durable writer commits a new generation).
+    /// Aborts the active handoff on `(owner_id, installation_id)` ONLY if it is owned by
+    /// `request_id`. A stale cancellation or pre-commit exit from an older request never
+    /// disturbs a newer request's handoff.
+    pub fn abort_handoff_for_request(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        request_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<Option<AbortOutcome>, HandoffError> {
+        let handoff_id = {
+            let map = self
+                .installations
+                .lock()
+                .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+            let Some(state) = map.get(&(owner_id.to_owned(), installation_id.to_owned())) else {
+                return Ok(None);
+            };
+            let Some(prep) = &state.preparing else {
+                return Ok(None);
+            };
+            if prep.owner_request_id.as_deref() != Some(request_id) {
+                return Ok(None);
+            }
+            prep.handoff_id.clone()
+        };
+        self.abort_update(owner_id, installation_id, &handoff_id, reason)
+            .map(Some)
+    }
+
+    /// Aborts any active handoff on `(owner_id, installation_id)` (e.g. for direct coordinator tests).
     pub fn abort_active_handoff(
         &self,
         owner_id: &str,

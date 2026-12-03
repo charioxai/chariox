@@ -87,10 +87,15 @@ pub(super) fn activate(
         context
             .store
             .commit_first_app_install(admission, report, commit.fork(|| false))?;
+    let request_id = match &context.kind {
+        StartKind::First { request_id, .. } => Some(request_id.as_str()),
+        StartKind::Active { .. } => None,
+    };
     context.publisher.finalize_handoff_commit(
         &context.owner,
         &context.installation,
         committed.active.binding().token().generation,
+        request_id,
     );
     #[cfg(test)]
     if context

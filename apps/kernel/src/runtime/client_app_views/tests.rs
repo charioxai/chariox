@@ -578,3 +578,138 @@ async fn open_durable_surfaces_storage_failure_and_open_or_held_resumes_after_ab
         .expect("matching generation commits active handoff");
     assert_eq!(committed.active_generation, 2);
 }
+
+#[tokio::test]
+async fn staged_generation_skip_recovery_join_request_scoped_abort_and_store_reopen() {
+    let (scratch, store) = setup();
+
+    // 1. Durable handoff store recovers on retry when the blocking path condition clears.
+    let db_path = scratch.0.join("recoverable-handoff.db");
+    std::fs::create_dir(&db_path).unwrap();
+    let recoverable = ClientAppViews::open_durable(&db_path);
+    assert!(matches!(
+        recoverable.handle(
+            &store,
+            "alice",
+            Request::Open {
+                installation_id: "installed".into()
+            }
+        ),
+        Err(Error::StorageUnavailable)
+    ));
+    std::fs::remove_dir(&db_path).unwrap();
+    let opened = recoverable
+        .handle(
+            &store,
+            "alice",
+            Request::Open {
+                installation_id: "installed".into(),
+            },
+        )
+        .expect("durable handoff store should reopen once path is writable");
+    let Response::Opened(first) = opened else {
+        panic!("expected Opened after durable reopen");
+    };
+
+    // 2. Request-scoped prepare/join/abort: an old Cancelled request cannot abort a newer request's
+    // handoff, and recovery/status polling requeuing the same request joins its existing handoff.
+    let handoff = recoverable.handoff();
+    let (cand2, joined2) = handoff
+        .begin_prepare_update_for_request("alice", "installed", 2, Some("req-cand-2"), 1_000, None)
+        .unwrap();
+    assert!(!joined2);
+    // Recovery poll for the same request joins the active barrier cleanly instead of conflicting.
+    let (cand2_rejoin, joined_same) = handoff
+        .begin_prepare_update_for_request("alice", "installed", 2, Some("req-cand-2"), 1_010, None)
+        .unwrap();
+    assert!(joined_same);
+    assert_eq!(cand2_rejoin.handoff_id, cand2.handoff_id);
+    // A different request is still rejected with Conflict while req-cand-2 owns the barrier.
+    assert!(handoff
+        .begin_prepare_update_for_request("alice", "installed", 3, Some("req-other"), 1_020, None)
+        .is_err());
+    // Stale cancellation for an older request does NOT disturb req-cand-2's active handoff.
+    assert!(handoff
+        .abort_handoff_for_request("alice", "installed", "req-stale-1", "install_cancelled")
+        .unwrap()
+        .is_none());
+    // Cancelling/aborting req-cand-2 releases its barrier.
+    let aborted2 = handoff
+        .abort_handoff_for_request("alice", "installed", "req-cand-2", "precommit_failed")
+        .unwrap()
+        .expect("matching request_id aborts its handoff");
+    assert_eq!(aborted2.handoff_id, cand2.handoff_id);
+
+    // 3. Staged generation after aborted candidate (gen 1 active -> candidate 2 aborted -> candidate 3):
+    // arming with the writer's staged generation 3 lets commit_handoff_for_request finalize gen 3.
+    let (cand3, joined3) = handoff
+        .begin_prepare_update_for_request("alice", "installed", 3, Some("req-cand-3"), 2_000, None)
+        .unwrap();
+    assert!(!joined3);
+    assert_eq!(cand3.next_generation, 3);
+    handoff
+        .mark_prepare_ready(
+            "alice",
+            "installed",
+            &cand3.handoff_id,
+            &first.view_id,
+            None,
+            2_010,
+        )
+        .unwrap();
+    // Stale cancellation of req-cand-2 still cannot disturb req-cand-3.
+    assert!(handoff
+        .abort_handoff_for_request("alice", "installed", "req-cand-2", "install_cancelled")
+        .unwrap()
+        .is_none());
+    let committed3 = handoff
+        .commit_handoff_for_request("alice", "installed", 3, Some("req-cand-3"))
+        .unwrap()
+        .expect("staged generation 3 commits cleanly after aborted generation 2");
+    assert_eq!(committed3.active_generation, 3);
+    assert!(handoff
+        .is_generation_fenced("alice", "installed", 1)
+        .unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_open_through_app_control_survives_slow_update_past_ten_seconds() {
+    let (_scratch, store) = setup();
+    let control = crate::runtime::app_control::AppControlService::new(store.clone());
+    let handoff = control.client_views().handoff();
+    handoff
+        .register_installation("alice", "installed", 1)
+        .unwrap();
+    let (_notice, _) = handoff
+        .begin_prepare_update_for_request("alice", "installed", 2, Some("req-slow"), 1_000, None)
+        .unwrap();
+
+    let control_for_open = control.clone();
+    let open_task = tokio::spawn(async move {
+        control_for_open
+            .client_view_request(
+                "alice",
+                Request::Open {
+                    installation_id: "installed".into(),
+                },
+            )
+            .await
+    });
+
+    // Advance virtual time 15s (past the former 10s premature Conflict timeout, well within the
+    // 35s supervisor+prepare budget), then release the barrier as the update completes.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert!(
+        !open_task.is_finished(),
+        "held Open must stay alive while a legitimate slow update runs past 10s"
+    );
+    handoff
+        .abort_handoff_for_request("alice", "installed", "req-slow", "slow_update_finished")
+        .unwrap();
+
+    let result = open_task.await.unwrap();
+    assert!(
+        matches!(result, Ok(Response::Opened(_))),
+        "held Open should succeed after slow update releases barrier: {result:?}"
+    );
+}

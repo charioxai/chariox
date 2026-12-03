@@ -184,7 +184,7 @@ impl ActiveWorkers {
 pub(crate) struct AppWorkerPublisher {
     workers: ActiveWorkers,
     event_pump: crate::runtime::app_event_pump::AppEventPump,
-    handoff: Option<crate::runtime::client_app_view_handoff::ClientAppViewHandoffCoordinator>,
+    handoff: Option<crate::runtime::client_app_views::HandoffSlotHandle>,
 }
 impl AppWorkerPublisher {
     pub(super) fn new(
@@ -199,9 +199,9 @@ impl AppWorkerPublisher {
     }
     pub(super) fn with_handoff(
         mut self,
-        handoff: Option<crate::runtime::client_app_view_handoff::ClientAppViewHandoffCoordinator>,
+        handoff: crate::runtime::client_app_views::HandoffSlotHandle,
     ) -> Self {
-        self.handoff = handoff;
+        self.handoff = Some(handoff);
         self
     }
     pub(crate) fn finalize_handoff_commit(
@@ -209,18 +209,26 @@ impl AppWorkerPublisher {
         owner: &str,
         installation: &str,
         committed_generation: u64,
+        request_id: Option<&str>,
     ) {
-        if let Some(handoff) = &self.handoff {
-            let _ = handoff.commit_active_handoff_for_generation(
+        if let Some(handoff) = self.handoff.as_ref().and_then(|slot| slot.get_existing()) {
+            let _ = handoff.commit_handoff_for_request(
                 owner,
                 installation,
                 committed_generation,
+                request_id,
             );
         }
     }
-    pub(crate) fn abort_handoff_precommit(&self, owner: &str, installation: &str, reason: &str) {
-        if let Some(handoff) = &self.handoff {
-            let _ = handoff.abort_active_handoff(owner, installation, reason);
+    pub(crate) fn abort_handoff_precommit(
+        &self,
+        owner: &str,
+        installation: &str,
+        request_id: &str,
+        reason: &str,
+    ) {
+        if let Some(handoff) = self.handoff.as_ref().and_then(|slot| slot.get_existing()) {
+            let _ = handoff.abort_handoff_for_request(owner, installation, request_id, reason);
         }
     }
     pub(crate) fn publish(&self, owner: &str, worker: ActivatedApp) -> Result<(), AppWorkerError> {

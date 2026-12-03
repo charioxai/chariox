@@ -134,7 +134,7 @@ impl AppControlService {
             store.clone(),
             admission.clone(),
             AppWorkerPublisher::new(workers.clone(), event_pump.clone())
-                .with_handoff(client_views.handoff_slot().ok()),
+                .with_handoff(client_views.handoff_handle()),
         );
         let preparation = super::app_package_preparation::AppPackagePreparation::new(
             store.clone(),
@@ -148,7 +148,7 @@ impl AppControlService {
             preparation.clone(),
             admission.clone(),
             lifecycle.clone(),
-            client_views.handoff_slot(),
+            client_views.handoff_handle(),
         );
         let request_receipts = request_receipts::AppRequestReceipts::new(
             store.path().with_extension("app-command-results.jsonl"),
@@ -249,7 +249,15 @@ impl AppControlService {
         request: crate::local::ClientAppViewRequest,
     ) -> Result<crate::local::ClientAppViewResponse, crate::local::AppRequestErrorCode> {
         if let crate::local::ClientAppViewRequest::Open { installation_id } = request {
-            for _ in 0..8 {
+            // Align held-Open wait budget with the supervisor update budget plus
+            // the 5 s client prepare window so slow successful updates do not fail
+            // with premature Conflict while legitimately preparing or starting.
+            let wait_budget = super::app_operation_budget::SUPERVISOR_LIMIT
+                + std::time::Duration::from_millis(
+                    super::client_app_view_handoff::PREPARE_DEADLINE_MS,
+                );
+            let deadline = tokio::time::Instant::now() + wait_budget;
+            loop {
                 let permit = self.try_admit()?;
                 let (views, store, owner_owned, inst_owned) = (
                     self.client_views.clone(),
@@ -267,7 +275,7 @@ impl AppControlService {
                     Ok(response) => return Ok(response),
                     Err(waiter) => {
                         // Blocking permit is already released before awaiting the handoff barrier.
-                        if tokio::time::timeout(std::time::Duration::from_secs(10), waiter.wait())
+                        if tokio::time::timeout_at(deadline, waiter.wait())
                             .await
                             .is_err()
                         {
@@ -276,7 +284,6 @@ impl AppControlService {
                     }
                 }
             }
-            return Err(crate::local::AppRequestErrorCode::Conflict);
         }
         let permit = self.try_admit()?;
         let (views, store, owner) = (
@@ -290,6 +297,11 @@ impl AppControlService {
         })
         .await
         .map_err(|_| crate::local::AppRequestErrorCode::StorageUnavailable)?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn client_views(&self) -> &super::client_app_views::ClientAppViews {
+        &self.client_views
     }
 
     pub(crate) fn user_views(&self) -> &super::user_app_views::UserAppViews {

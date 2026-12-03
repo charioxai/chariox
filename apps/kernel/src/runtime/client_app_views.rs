@@ -14,7 +14,7 @@ use chariox_app_package::{VerifiedApp, VerifiedAppPackage};
 use chariox_app_runtime::release_store::{ReleaseStore, VerifiedReleaseLease};
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -38,10 +38,62 @@ impl Drop for Delivery {
         self.expiration.abort();
     }
 }
+struct HandoffSlot {
+    db_path: Option<PathBuf>,
+    state: Result<ClientAppViewHandoffCoordinator, String>,
+}
+
+/// Shared handle to the migration-exempt handoff coordinator. If durable SQLite
+/// open failed at startup (e.g. transient filesystem error), callers can retry
+/// opening the durable store on demand without silently falling back to memory.
+#[derive(Clone)]
+pub(crate) struct HandoffSlotHandle(Arc<Mutex<HandoffSlot>>);
+
+impl HandoffSlotHandle {
+    pub(crate) fn from_result(
+        db_path: Option<PathBuf>,
+        state: Result<ClientAppViewHandoffCoordinator, String>,
+    ) -> Self {
+        Self(Arc::new(Mutex::new(HandoffSlot { db_path, state })))
+    }
+
+    pub(crate) fn get_or_reopen(&self) -> Result<ClientAppViewHandoffCoordinator, String> {
+        let mut slot = self
+            .0
+            .lock()
+            .map_err(|_| "handoff slot lock poisoned".to_owned())?;
+        if let Ok(coordinator) = &slot.state {
+            return Ok(coordinator.clone());
+        }
+        if let Some(path) = slot.db_path.clone() {
+            match HandoffStore::open(&path) {
+                Ok(store) => {
+                    let coordinator = ClientAppViewHandoffCoordinator::new(store);
+                    slot.state = Ok(coordinator.clone());
+                    return Ok(coordinator);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    slot.state = Err(msg.clone());
+                    return Err(msg);
+                }
+            }
+        }
+        slot.state.clone()
+    }
+
+    pub(crate) fn get_existing(&self) -> Option<ClientAppViewHandoffCoordinator> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|slot| slot.state.as_ref().ok().cloned())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ClientAppViews {
     views: Arc<Mutex<BTreeMap<String, Arc<Delivery>>>>,
-    handoff: Result<ClientAppViewHandoffCoordinator, String>,
+    handoff: HandoffSlotHandle,
 }
 
 impl Default for ClientAppViews {
@@ -51,7 +103,7 @@ impl Default for ClientAppViews {
             .map_err(|err| err.to_string());
         Self {
             views: Arc::new(Mutex::new(BTreeMap::new())),
-            handoff,
+            handoff: HandoffSlotHandle::from_result(None, handoff),
         }
     }
 }
@@ -65,18 +117,18 @@ impl ClientAppViews {
             .map_err(|err| err.to_string());
         Self {
             views: Arc::new(Mutex::new(BTreeMap::new())),
-            handoff,
+            handoff: HandoffSlotHandle::from_result(Some(db_path.to_path_buf()), handoff),
         }
     }
 
-    pub(crate) fn handoff_slot(&self) -> Result<ClientAppViewHandoffCoordinator, String> {
+    pub(crate) fn handoff_handle(&self) -> HandoffSlotHandle {
         self.handoff.clone()
     }
 
     #[cfg(test)]
-    pub(crate) fn handoff(&self) -> &ClientAppViewHandoffCoordinator {
+    pub(crate) fn handoff(&self) -> ClientAppViewHandoffCoordinator {
         self.handoff
-            .as_ref()
+            .get_or_reopen()
             .expect("test handoff coordinator available")
     }
 
@@ -91,7 +143,7 @@ impl ClientAppViews {
         }
         let handoff = self
             .handoff
-            .as_ref()
+            .get_or_reopen()
             .map_err(|_| Error::StorageUnavailable)?;
         let release = store
             .active_app_release(owner, installation)
@@ -105,7 +157,7 @@ impl ClientAppViews {
         {
             return Ok(Err(waiter));
         }
-        self.open_verified(store, handoff, owner, installation, release)
+        self.open_verified(store, &handoff, owner, installation, release)
     }
 
     pub(crate) fn handle(
@@ -202,7 +254,7 @@ impl ClientAppViews {
             .ok()
             .and_then(|mut views| views.remove(id));
         if let Some(view) = removed {
-            if let Ok(handoff) = &self.handoff {
+            if let Some(handoff) = self.handoff.get_existing() {
                 let _ =
                     handoff.unregister_open_view(&view.owner, &view.descriptor.installation_id, id);
             }
