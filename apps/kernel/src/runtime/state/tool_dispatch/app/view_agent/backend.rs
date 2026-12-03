@@ -4,6 +4,7 @@
 //! same name. The signed declarations still decide what may run.
 
 use super::*;
+use crate::runtime::client_app_view_vault::VaultMaskScopeKey;
 use crate::runtime::state::app_view_runtime::ViewCaller;
 
 /// The backend lists the actions it registers, in the shape of the signed declarations.
@@ -29,6 +30,55 @@ fn serves_view(catalog: &chariox_app_runtime::app_catalog::AppCatalog) -> bool {
 }
 
 impl KernelRuntimeState {
+    /// Applies provenance-scoped Desktop App Vault masking to a model-bound observation or error.
+    pub(super) fn mask_desktop_vault_answer(
+        &self,
+        context: &ViewContext,
+        answer: Result<Value, ViewError>,
+    ) -> Result<Value, ViewError> {
+        let vault = self.app_control().client_view_vault();
+        match answer {
+            Ok(mut value) => {
+                match &context.host {
+                    ViewHost::User { owner, view_id, .. } => {
+                        let scope = VaultMaskScopeKey {
+                            owner_id: owner.clone(),
+                            installation_id: context.binding.installation.clone(),
+                            view_id: view_id.clone(),
+                        };
+                        vault.mask_json_for_model(&scope, &mut value);
+                    }
+                    ViewHost::Backend { .. } | ViewHost::Room => {
+                        vault.mask_json_for_installation(
+                            &context.binding.owner,
+                            &context.binding.installation,
+                            &mut value,
+                        );
+                    }
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                let message = match &context.host {
+                    ViewHost::User { owner, view_id, .. } => {
+                        let scope = VaultMaskScopeKey {
+                            owner_id: owner.clone(),
+                            installation_id: context.binding.installation.clone(),
+                            view_id: view_id.clone(),
+                        };
+                        vault.mask_vault_values_for_model(&scope, &error.message)
+                    }
+                    ViewHost::Backend { .. } | ViewHost::Room => vault.mask_text_for_installation(
+                        &context.binding.owner,
+                        &context.binding.installation,
+                        &error.message,
+                    ),
+                };
+                Err(ViewError { message, ..error })
+            }
+        }
+    }
+
     /// The backend-served view of an App the agent holds, named by its installation id. `None`
     /// when the App is not installed or its backend serves no view: the page path answers then.
     pub(super) async fn backend_view(
@@ -95,6 +145,10 @@ impl KernelRuntimeState {
             .map_err(|_| app_view_authority::not_granted())?;
         let (state, agent) = (self, &agent);
         let run = |tool: String, input: Value, approved: bool| async move {
+            #[cfg(test)]
+            if let Some(answer) = test_backend::answer(&context.session, &tool, &input, approved) {
+                return Ok(answer);
+            }
             let mut call = state.app_control().views().detached_call();
             let caller = if approved {
                 ViewCaller::ApprovedAgent(agent)
@@ -106,18 +160,12 @@ impl KernelRuntimeState {
                 () = context.authority.cancelled() => Err(app_view_authority::not_granted()),
             }
         };
-        match (kind, invoke) {
+        let result = match (kind, invoke) {
             (ViewAgentCallKind::Registrations, _) => {
                 run(ACTIONS_TOOL.to_owned(), json!({}), false).await
             }
             (ViewAgentCallKind::State, _) => run(STATE_TOOL.to_owned(), json!({}), false).await,
             (ViewAgentCallKind::Invoke, Some((action, input))) => {
-                #[cfg(test)]
-                if let Some(answer) =
-                    test_backend::answer(&context.session, action, &input, context.approved)
-                {
-                    return Ok(answer);
-                }
                 run(action.to_owned(), input, context.approved).await
             }
             (ViewAgentCallKind::Invoke, None) => Err(failure(
@@ -159,7 +207,8 @@ impl KernelRuntimeState {
                 })
                 .await
             }
-        }
+        };
+        self.mask_desktop_vault_answer(context, result)
     }
 }
 

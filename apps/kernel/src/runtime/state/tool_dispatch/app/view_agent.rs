@@ -1010,7 +1010,7 @@ impl KernelRuntimeState {
                 ),
             ),
         };
-        match answer {
+        let scrubbed = match answer {
             Ok(value) => protection.scrub(&scope, value).map_err(|_| {
                 failure(
                     "withheld",
@@ -1021,7 +1021,8 @@ impl KernelRuntimeState {
                 message: protection.scrub_text_or_withhold(&scope, &error.message),
                 ..error
             }),
-        }
+        };
+        self.mask_desktop_vault_answer(context, scrubbed)
     }
 
     async fn ensure_context_current(&self, context: &ViewContext) -> Result<(), ViewError> {

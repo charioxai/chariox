@@ -23,7 +23,6 @@ use serde_json::Value;
 
 use crate::local::{AppConfirmationFrame, AppConfirmationPreviewRow};
 use crate::runtime::client_app_view_vault::{ClientAppViewVaultRegistry, VaultMaskScopeKey};
-use crate::secret_redaction::redact_secrets;
 use crate::session::{
     RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle,
     RuntimeInteractionKind, RuntimeInteractionLevel,
@@ -188,6 +187,53 @@ pub fn evaluate_protected_action_gate(
     }
 }
 
+#[derive(Clone, Copy)]
+enum VaultMaskTarget<'a> {
+    None,
+    View(&'a ClientAppViewVaultRegistry, &'a VaultMaskScopeKey),
+    Installation {
+        registry: &'a ClientAppViewVaultRegistry,
+        owner_id: &'a str,
+        installation_id: &'a str,
+    },
+}
+
+impl<'a> VaultMaskTarget<'a> {
+    fn from_option(
+        vault_registry: Option<&'a ClientAppViewVaultRegistry>,
+        mask_scope: Option<&'a VaultMaskScopeKey>,
+    ) -> Self {
+        match (vault_registry, mask_scope) {
+            (Some(registry), Some(scope)) => Self::View(registry, scope),
+            _ => Self::None,
+        }
+    }
+
+    fn mask_text(self, text: &str) -> String {
+        match self {
+            Self::None => text.to_owned(),
+            Self::View(registry, scope) => registry.mask_vault_values_for_model(scope, text),
+            Self::Installation {
+                registry,
+                owner_id,
+                installation_id,
+            } => registry.mask_text_for_installation(owner_id, installation_id, text),
+        }
+    }
+
+    fn mask_json(self, value: &mut Value) {
+        match self {
+            Self::None => {}
+            Self::View(registry, scope) => registry.mask_json_for_model(scope, value),
+            Self::Installation {
+                registry,
+                owner_id,
+                installation_id,
+            } => registry.mask_json_for_installation(owner_id, installation_id, value),
+        }
+    }
+}
+
 /// Validate and sanitize a backend `confirmationView` tool's raw JSON output into bounded,
 /// Vault-redacted `AppConfirmationPreviewRow` entries.
 ///
@@ -196,11 +242,39 @@ pub fn evaluate_protected_action_gate(
 /// - `1..=12` row objects, each with ONLY `"label"` and `"value"` strings.
 /// - Non-empty trimmed plain text with no Unicode control characters.
 /// - `label <= 48` chars and `value <= 400` chars (enforced before and after scrubbing).
-/// - Scrubbed with both `redact_secrets` and any active AV6 Vault values for the view scope.
+/// - Scrubbed of active AV6 Vault values for the view scope without mutating ordinary text.
 pub fn validate_confirmation_preview(
     raw_preview: &Value,
     vault_registry: Option<&ClientAppViewVaultRegistry>,
     mask_scope: Option<&VaultMaskScopeKey>,
+) -> Result<Vec<AppConfirmationPreviewRow>, DesktopConfirmationError> {
+    validate_confirmation_preview_with_target(
+        raw_preview,
+        VaultMaskTarget::from_option(vault_registry, mask_scope),
+    )
+}
+
+/// Installation-scoped variant of [`validate_confirmation_preview`] used by the runtime
+/// confirmation handler (`view_agent/confirmation.rs`) for Desktop/backend-served views.
+pub fn validate_confirmation_preview_for_installation(
+    raw_preview: &Value,
+    vault_registry: &ClientAppViewVaultRegistry,
+    owner_id: &str,
+    installation_id: &str,
+) -> Result<Vec<AppConfirmationPreviewRow>, DesktopConfirmationError> {
+    validate_confirmation_preview_with_target(
+        raw_preview,
+        VaultMaskTarget::Installation {
+            registry: vault_registry,
+            owner_id,
+            installation_id,
+        },
+    )
+}
+
+fn validate_confirmation_preview_with_target(
+    raw_preview: &Value,
+    mask_target: VaultMaskTarget<'_>,
 ) -> Result<Vec<AppConfirmationPreviewRow>, DesktopConfirmationError> {
     let Some(object) = raw_preview.as_object() else {
         return Err(DesktopConfirmationError::InvalidPreview(
@@ -241,16 +315,14 @@ pub fn validate_confirmation_preview(
             "label",
             idx,
             PREVIEW_MAX_LABEL_CHARS,
-            vault_registry,
-            mask_scope,
+            mask_target,
         )?;
         let value = sanitize_preview_cell(
             row_obj.get("value"),
             "value",
             idx,
             PREVIEW_MAX_VALUE_CHARS,
-            vault_registry,
-            mask_scope,
+            mask_target,
         )?;
         rows.push(AppConfirmationPreviewRow { label, value });
     }
@@ -258,21 +330,90 @@ pub fn validate_confirmation_preview(
 }
 
 /// Format the exact action input shown alongside the App's preview rows on a Desktop confirmation
-/// card: deterministic key-sorted pretty JSON, scrubbed of secrets and active AV6 Vault values,
-/// and truncated on a UTF-8 char boundary when exceeding `INPUT_MAX_BYTES`.
+/// card: deterministic key-sorted pretty JSON, scrubbed ONLY of active AV6 Vault-filled values
+/// (preserving ordinary agent-supplied input verbatim), and truncated on a UTF-8 char boundary
+/// when exceeding `INPUT_MAX_BYTES`.
 pub fn format_confirmation_input(
     input: &Value,
     vault_registry: Option<&ClientAppViewVaultRegistry>,
     mask_scope: Option<&VaultMaskScopeKey>,
 ) -> String {
+    format_confirmation_input_with_target(
+        input,
+        VaultMaskTarget::from_option(vault_registry, mask_scope),
+    )
+}
+
+/// Installation-scoped variant of [`format_confirmation_input`] used by `view_agent/confirmation.rs`.
+pub fn format_confirmation_input_for_installation(
+    input: &Value,
+    vault_registry: &ClientAppViewVaultRegistry,
+    owner_id: &str,
+    installation_id: &str,
+) -> String {
+    format_confirmation_input_with_target(
+        input,
+        VaultMaskTarget::Installation {
+            registry: vault_registry,
+            owner_id,
+            installation_id,
+        },
+    )
+}
+
+fn format_confirmation_input_with_target(
+    input: &Value,
+    mask_target: VaultMaskTarget<'_>,
+) -> String {
     let mut scrubbed_value = input.clone();
-    if let (Some(registry), Some(scope)) = (vault_registry, mask_scope) {
-        registry.mask_json_for_model(scope, &mut scrubbed_value);
-    }
+    mask_target.mask_json(&mut scrubbed_value);
     let canonical = sort_json_keys(&scrubbed_value);
     let pretty = serde_json::to_string_pretty(&canonical).unwrap_or_else(|_| canonical.to_string());
-    let redacted = redact_text(&pretty, vault_registry, mask_scope);
+    let redacted = mask_target.mask_text(&pretty);
     truncate_utf8_with_note(&redacted, INPUT_MAX_BYTES)
+}
+
+/// Build the kernel-owned `app-confirm-*` `RuntimeInteraction` card carrying `frame`.
+/// Shared by both `view_agent/confirmation.rs` and `build_desktop_confirmation_card` so there
+/// is a single canonical card construction path.
+pub fn build_confirmation_interaction(
+    interaction_id: String,
+    agent_id: &str,
+    frame: AppConfirmationFrame,
+    timeout_sec: u64,
+) -> RuntimeInteraction {
+    let action_name = frame.action_name.clone();
+    let app_name = frame.app_name.clone();
+    let publisher_name = frame.publisher_name.clone();
+    let shown = frame.input.clone();
+    RuntimeInteraction::new(
+        interaction_id,
+        agent_id,
+        RuntimeInteractionKind::Choice,
+        RuntimeInteractionLevel::Warning,
+        Some(format!("Confirm {action_name}")),
+        format!(
+            "{app_name} by {publisher_name} asks you to confirm {action_name}.\nInput:\n{shown}"
+        ),
+        vec![
+            RuntimeInteractionChoice::new(
+                CONFIRM_CHOICE_ID,
+                "Confirm",
+                CONFIRM_CHOICE_ID,
+                Some(RuntimeInteractionChoiceStyle::Primary),
+            ),
+            RuntimeInteractionChoice::new(
+                CANCEL_CHOICE_ID,
+                "Cancel",
+                CANCEL_CHOICE_ID,
+                Some(RuntimeInteractionChoiceStyle::Danger),
+            ),
+        ],
+        None,
+        Some(timeout_sec),
+        Some(CANCEL_CHOICE_ID.into()),
+    )
+    .with_app_confirmation(frame)
 }
 
 /// Kernel-verified metadata required to build a Desktop `app-confirm-*` interaction card.
@@ -342,35 +483,12 @@ pub fn build_desktop_confirmation_card(
         preview: Some(preview_rows),
     };
 
-    let interaction = RuntimeInteraction::new(
+    let interaction = build_confirmation_interaction(
         interaction_id.clone(),
-        request.agent_id.clone(),
-        RuntimeInteractionKind::Choice,
-        RuntimeInteractionLevel::Warning,
-        Some(format!("Confirm {}", request.action_name)),
-        format!(
-            "{} by {} asks you to confirm {}.\nInput:\n{formatted_input}",
-            request.app_name, request.publisher_name, request.action_name
-        ),
-        vec![
-            RuntimeInteractionChoice::new(
-                CONFIRM_CHOICE_ID,
-                "Confirm",
-                CONFIRM_CHOICE_ID,
-                Some(RuntimeInteractionChoiceStyle::Primary),
-            ),
-            RuntimeInteractionChoice::new(
-                CANCEL_CHOICE_ID,
-                "Cancel",
-                CANCEL_CHOICE_ID,
-                Some(RuntimeInteractionChoiceStyle::Danger),
-            ),
-        ],
-        None,
-        Some(request.timeout_sec.unwrap_or(CONFIRMATION_TIMEOUT_SEC)),
-        Some(CANCEL_CHOICE_ID.into()),
-    )
-    .with_app_confirmation(frame);
+        &request.agent_id,
+        frame,
+        request.timeout_sec.unwrap_or(CONFIRMATION_TIMEOUT_SEC),
+    );
 
     Ok(DesktopConfirmationCard {
         interaction_id,
@@ -413,8 +531,7 @@ fn sanitize_preview_cell(
     field_name: &str,
     row_index: usize,
     max_chars: usize,
-    vault_registry: Option<&ClientAppViewVaultRegistry>,
-    mask_scope: Option<&VaultMaskScopeKey>,
+    mask_target: VaultMaskTarget<'_>,
 ) -> Result<String, DesktopConfirmationError> {
     let Some(text) = raw.and_then(Value::as_str) else {
         return Err(DesktopConfirmationError::InvalidPreview(format!(
@@ -437,20 +554,8 @@ fn sanitize_preview_cell(
             "confirmationView row {row_index} '{field_name}' exceeds {max_chars} characters"
         )));
     }
-    let redacted = redact_text(trimmed, vault_registry, mask_scope);
+    let redacted = mask_target.mask_text(trimmed);
     Ok(truncate_chars(&redacted, max_chars))
-}
-
-fn redact_text(
-    text: &str,
-    vault_registry: Option<&ClientAppViewVaultRegistry>,
-    mask_scope: Option<&VaultMaskScopeKey>,
-) -> String {
-    let vault_masked = match (vault_registry, mask_scope) {
-        (Some(registry), Some(scope)) => registry.mask_vault_values_for_model(scope, text),
-        _ => text.to_owned(),
-    };
-    redact_secrets(&vault_masked).into_owned()
 }
 
 fn sort_json_keys(value: &Value) -> Value {
@@ -490,7 +595,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-fn generate_confirmation_id() -> String {
+pub fn generate_confirmation_id() -> String {
     let bytes: [u8; 16] = rand::random();
     let mut hex = String::with_capacity(32);
     for byte in bytes {
@@ -774,16 +879,16 @@ mod tests {
             })
             .unwrap();
 
-        let vendor_token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234";
+        let agent_note = "invoice-2026-Q4";
         let request = sample_request(
             json!({
                 "rows": [
                     { "label": "Recipient", "value": "Alice" },
-                    { "label": "Auth", "value": format!("pin={secret_pin} token={vendor_token}") }
+                    { "label": "Auth", "value": format!("pin={secret_pin} note={agent_note}") }
                 ]
             }),
             json!({
-                "z_note": format!("uses {secret_pin}"),
+                "z_note": format!("uses {secret_pin} for {agent_note}"),
                 "a_amount": 250
             }),
         );
@@ -806,6 +911,7 @@ mod tests {
         assert_eq!(frame.action_name, "send_wire");
         assert!(!frame.input.contains(secret_pin));
         assert!(frame.input.contains(VAULT_MASK_PLACEHOLDER));
+        assert!(frame.input.contains(agent_note));
         // Deterministic sorted keys: a_amount precedes z_note.
         assert!(
             frame.input.find("\"a_amount\"").unwrap() < frame.input.find("\"z_note\"").unwrap()
@@ -816,7 +922,7 @@ mod tests {
         assert_eq!(rows[0].label, "Recipient");
         assert_eq!(rows[0].value, "Alice");
         assert!(!rows[1].value.contains(secret_pin));
-        assert!(!rows[1].value.contains(vendor_token));
+        assert!(rows[1].value.contains(agent_note));
         assert!(rows[1].value.contains(VAULT_MASK_PLACEHOLDER));
 
         // Large input truncates cleanly on a UTF-8 boundary with omitted byte count.

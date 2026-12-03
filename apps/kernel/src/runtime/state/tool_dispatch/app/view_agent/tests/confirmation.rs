@@ -603,3 +603,429 @@ async fn an_oversize_input_is_cut_with_the_count_of_what_is_left_out() {
     );
     assert_eq!(note, format!("{} more bytes", whole.len() - kept.len()));
 }
+
+/// Installs a signed v2 WASM App whose backend serves `view_actions`, `view_state`,
+/// `preview_pay`, and a `person_confirmed` `pay` action with `confirmationView: "preview_pay"`.
+fn install_signed_desktop_confirm_app(rig: &Rig, installation_id: &str) {
+    use crate::durable_state::{
+        app_installation_staging::AppVerifiedInstallationMutation as Install,
+        app_publishers::AppPublisherMutation,
+        apps::{AppRegistryMutation, AppRegistryOutcome},
+    };
+    use chariox_app_package::{v2::APP_WORLD, Limits, TrustedPublisher, VerificationPolicy};
+    use chariox_app_runtime::{
+        installation::{CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate},
+        publisher_trust::TrustDecision,
+        release_store::{ReleaseStore, StageBudget},
+    };
+    use ed25519_dalek::SigningKey;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use wit_component::{dummy_module, embed_component_metadata, ComponentEncoder, StringEncoding};
+    use wit_parser::{LiftLowerAbi, ManglingAndAbi, Resolve};
+
+    static COMPONENT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let component = COMPONENT.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/app-wit");
+        let mut resolve = Resolve::default();
+        resolve.push_dir(root.join("wit")).unwrap();
+        let source = std::fs::read_to_string(root.join("tests/fixtures/v1.wit")).unwrap();
+        let package = resolve.push_str("probe.wit", &source).unwrap();
+        let world = resolve.select_world(&[package], Some("probe")).unwrap();
+        let mut module = dummy_module(
+            &resolve,
+            world,
+            ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback),
+        );
+        embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8, false)
+            .unwrap();
+        ComponentEncoder::default()
+            .module(&module)
+            .unwrap()
+            .validate(true)
+            .encode()
+            .unwrap()
+    });
+
+    let signing_key = SigningKey::from_bytes(&[83; 32]);
+    let publisher = TrustedPublisher {
+        publisher_id: "com.desktop.confirm".into(),
+        key_id: "confirm-key".into(),
+        public_key: signing_key.verifying_key(),
+    };
+    let manifest = serde_json::from_value(json!({
+        "schema": "chariox.app.v2",
+        "appId": "com.desktop.confirm.billing",
+        "version": "1.0.0",
+        "publisher": {"id": "com.desktop.confirm", "keyId": "confirm-key", "name": "Desktop Billing"},
+        "appContractVersion": 2,
+        "resourcePolicy": "chariox.app.resources.v1",
+        "world": APP_WORLD,
+        "requiredFeatures": ["wasm-component", "ui-actions"],
+        "runtime": {"engine": "wasm", "component": "runtime/app.wasm"},
+        "build": {"language": "fixture", "toolchain": "wit-component 0.262.0", "sdkVersion": "1.0.0"},
+        "ui": {"entry": "ui/index.html"},
+        "tools": "schemas/tools.json",
+        "uiActions": "schemas/ui-actions.json",
+        "capabilities": {}
+    }))
+    .unwrap();
+    let open_obj = json!({"type": "object", "additionalProperties": false});
+    let pay_input = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["amount", "memo"],
+        "properties": {
+            "amount": {"type": "integer"},
+            "memo": {"type": "string"}
+        }
+    });
+    let files = BTreeMap::from([
+        ("runtime/app.wasm".into(), component.clone()),
+        (
+            "ui/index.html".into(),
+            b"<!doctype html><title>Desktop Billing</title>".to_vec(),
+        ),
+        (
+            "schemas/tools.json".into(),
+            serde_json::to_vec(&json!({
+                "tools": [
+                    {
+                        "name": "view_actions",
+                        "description": "List view actions",
+                        "inputSchema": open_obj,
+                        "outputSchema": {"type": "array"}
+                    },
+                    {
+                        "name": "view_state",
+                        "description": "Read view state",
+                        "inputSchema": open_obj,
+                        "outputSchema": {"type": "object"}
+                    },
+                    {
+                        "name": "preview_pay",
+                        "description": "Preview payment confirmation rows",
+                        "inputSchema": pay_input,
+                        "outputSchema": {"type": "object"}
+                    },
+                    {
+                        "name": "pay",
+                        "description": "Submit confirmed payment",
+                        "inputSchema": pay_input,
+                        "outputSchema": {"type": "object"}
+                    }
+                ]
+            }))
+            .unwrap(),
+        ),
+        (
+            "schemas/ui-actions.json".into(),
+            serde_json::to_vec(&json!({
+                "uiActions": [
+                    {
+                        "name": "pay",
+                        "description": "Send wire transfer",
+                        "inputSchema": pay_input,
+                        "effect": "person_confirmed",
+                        "confirmationView": "preview_pay"
+                    }
+                ]
+            }))
+            .unwrap(),
+        ),
+    ]);
+    let bytes =
+        chariox_app_package::v2::pack(&manifest, &files, &signing_key, &[], &Limits::default())
+            .unwrap();
+    let store = &rig.runtime.owned.durable_state_store;
+    store
+        .mutate_app_publisher(
+            "alice",
+            AppPublisherMutation::Enroll {
+                publisher: publisher.clone(),
+                expected_revision: 0,
+                decision: TrustDecision {
+                    decision_id: "enroll-desktop-confirm".into(),
+                    authority_ref: "kernel-test".into(),
+                },
+                now_ms: 1,
+            },
+        )
+        .unwrap();
+    let trust = store
+        .trusted_app_publisher("alice", "com.desktop.confirm", "confirm-key")
+        .unwrap();
+    let verified = chariox_app_package::verify_app(
+        &bytes,
+        &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
+    )
+    .unwrap();
+    ReleaseStore::open_or_create(store.path())
+        .unwrap()
+        .stage(
+            &verified,
+            &bytes,
+            StageBudget {
+                max_stage_bytes: 1024 * 1024,
+                reserved_bytes: 1024 * 1024,
+                host_reserve_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap();
+    let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).unwrap();
+    let AppRegistryOutcome::Update(update) = store
+        .mutate_verified_app_installation(
+            "alice",
+            Install::CreateAndStage {
+                installation_id: installation_id.into(),
+                candidate,
+                now_ms: 2,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected staged installation");
+    };
+    for mutation in [
+        AppRegistryMutation::Decide {
+            token: update.token.clone(),
+            decision: CapabilityDecision::Approved {
+                approval: CapabilityApproval {
+                    decision_id: "approve-desktop-confirm".into(),
+                    authority_ref: "kernel-test".into(),
+                },
+            },
+            now_ms: 3,
+        },
+        AppRegistryMutation::Quiesce {
+            token: update.token.clone(),
+            now_ms: 4,
+        },
+        AppRegistryMutation::MarkPrepared {
+            token: update.token.clone(),
+            now_ms: 5,
+        },
+    ] {
+        store.mutate_app_installation("alice", mutation).unwrap();
+    }
+    store
+        .mutate_verified_app_installation(
+            "alice",
+            Install::Commit {
+                token: update.token,
+                now_ms: 6,
+            },
+        )
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_vault_fill_delivers_to_trusted_chrome_masks_backend_view_state_and_preserves_unrelated_fields(
+) {
+    use crate::runtime::client_app_view_vault::{
+        AppViewVaultScope, OwnerVaultFillRequest, VaultFieldKind, VAULT_MASK_PLACEHOLDER,
+    };
+
+    let mut rig = rig();
+    rig.grant().await;
+    let context = backend_context(&rig);
+
+    let scope = AppViewVaultScope {
+        owner_id: "alice".into(),
+        installation_id: APP.into(),
+        view_id: "desktop-view-1".into(),
+        generation: context.binding.generation,
+    };
+    let vault = rig.runtime.app_control().client_view_vault();
+    let pin_handle = vault
+        .register_field_handle(&scope, "pin", VaultFieldKind::PaymentSecret)
+        .unwrap();
+    let token_handle = vault
+        .register_field_handle(&scope, "api_token", VaultFieldKind::ApiToken)
+        .unwrap();
+
+    let pin_delivery = vault
+        .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+            owner_id: "alice",
+            field_handle: &pin_handle.field_handle,
+            vault_credential_id: "vault://bank/pin",
+            resolved_secret_value: "7",
+            filling_agent_id: Some(rig.agent.id()),
+        })
+        .unwrap();
+    let token_secret = "tok-desktop-vault-secret-99";
+    let token_delivery = vault
+        .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+            owner_id: "alice",
+            field_handle: &token_handle.field_handle,
+            vault_credential_id: "vault://bank/token",
+            resolved_secret_value: token_secret,
+            filling_agent_id: Some(rig.agent.id()),
+        })
+        .unwrap();
+
+    // Trusted Desktop chrome receives the exact secrets; model receipts stay masked with attribution.
+    assert_eq!(pin_delivery.owner_chrome_payload.secret_value(), "7");
+    assert_eq!(
+        token_delivery.owner_chrome_payload.secret_value(),
+        token_secret
+    );
+    assert!(!format!("{:?}", token_delivery.owner_chrome_payload).contains(token_secret));
+    assert_eq!(
+        pin_delivery.model_tool_result.masked_placeholder,
+        VAULT_MASK_PLACEHOLDER
+    );
+    assert!(pin_delivery.model_tool_result.claimed_agent_input);
+    assert_eq!(
+        pin_delivery.model_tool_result.filling_agent_id.as_deref(),
+        Some(rig.agent.id())
+    );
+
+    let recorded = vault
+        .attribution_for_handle(&pin_handle.field_handle)
+        .expect("filling-agent attribution recorded");
+    assert!(recorded.claimed_agent_input);
+    assert_eq!(recorded.filling_agent_id.as_deref(), Some(rig.agent.id()));
+
+    // Model-bound backend view_state passes through provenance-scoped masking.
+    backend::test_backend::serve(
+        &rig.session,
+        "view_state",
+        json!({
+            "pin": "7",
+            "api_token": token_secret,
+            "count": "7",
+            "field_7": "ok",
+            "note": format!("Order 7 uses {token_secret}"),
+            "inputs": [
+                {"name": "pin", "value": "7"},
+                {"name": "quantity", "value": "7"}
+            ]
+        }),
+    );
+
+    let observed = rig
+        .runtime
+        .backend_view_call(&context, ViewAgentCallKind::State, None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(observed["pin"], VAULT_MASK_PLACEHOLDER);
+    assert_eq!(observed["api_token"], VAULT_MASK_PLACEHOLDER);
+    assert_eq!(observed["inputs"][0]["value"], VAULT_MASK_PLACEHOLDER);
+    assert_eq!(
+        observed["note"],
+        format!("Order 7 uses {VAULT_MASK_PLACEHOLDER}")
+    );
+    // Unrelated fields and JSON object keys matching the 1-character secret stay untouched.
+    assert_eq!(observed["count"], "7");
+    assert_eq!(observed["field_7"], "ok");
+    assert_eq!(observed["inputs"][1]["value"], "7");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_person_confirmed_action_routes_confirmation_view_through_real_card_without_browser_tab(
+) {
+    use crate::runtime::client_app_view_vault::{
+        AppViewVaultScope, OwnerVaultFillRequest, VaultFieldKind, VAULT_MASK_PLACEHOLDER,
+    };
+
+    const DESKTOP_APP: &str = "desktop-billing";
+    let mut rig = rig_with_installation(false);
+    install_signed_desktop_confirm_app(&rig, DESKTOP_APP);
+    rig.agent = rig
+        .runtime
+        .grant_agent_extension(rig.agent.id(), ExtensionGrant::app(DESKTOP_APP), "alice")
+        .await
+        .unwrap();
+
+    let context = rig
+        .runtime
+        .backend_view(&rig.agent, DESKTOP_APP)
+        .await
+        .unwrap()
+        .expect("signed backend-served view resolved without browser Tab");
+    assert!(matches!(context.host, ViewHost::Backend { .. }));
+
+    // Fill a Desktop Vault secret so preview validation also proves Vault masking on the card.
+    let scope = AppViewVaultScope {
+        owner_id: "alice".into(),
+        installation_id: DESKTOP_APP.into(),
+        view_id: "desktop-billing-view".into(),
+        generation: context.binding.generation,
+    };
+    let secret = "vault-wire-auth-7731";
+    let vault = rig.runtime.app_control().client_view_vault();
+    let handle = vault
+        .register_field_handle(&scope, "auth_code", VaultFieldKind::PaymentSecret)
+        .unwrap();
+    vault
+        .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+            owner_id: "alice",
+            field_handle: &handle.field_handle,
+            vault_credential_id: "vault://billing/auth",
+            resolved_secret_value: secret,
+            filling_agent_id: Some(rig.agent.id()),
+        })
+        .unwrap();
+
+    backend::test_backend::serve(
+        &rig.session,
+        "view_actions",
+        serde_json::to_value(&context.declared).unwrap(),
+    );
+    backend::test_backend::serve(
+        &rig.session,
+        "preview_pay",
+        json!({
+            "rows": [
+                {"label": "Amount", "value": "$250"},
+                {"label": "Auth", "value": format!("code={secret}")}
+            ]
+        }),
+    );
+    backend::test_backend::serve(&rig.session, "pay", json!({"settled": true}));
+
+    let input = json!({"amount": 250, "memo": "Q4 hosting"});
+    let invoke =
+        rig.runtime
+            .invoke_declared(rig.run.id(), &rig.agent, &context, "pay", input.clone());
+    let (outcome, ()) = tokio::join!(invoke, async {
+        let card = pending_confirmation(&rig).await;
+        assert!(card.id().starts_with("app-confirm-"));
+        assert!(
+            card.view().is_none(),
+            "Desktop confirmationView card must not require a browser Tab"
+        );
+        let frame = card
+            .app_confirmation()
+            .expect("registered card carries AppConfirmationFrame");
+        assert_eq!(frame.installation_id, DESKTOP_APP);
+        assert_eq!(frame.action_name, "pay");
+        assert_eq!(serde_json::from_str::<Value>(&frame.input).unwrap(), input);
+        let rows = frame
+            .preview
+            .as_ref()
+            .expect("confirmationView rows attached to registered card");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "Amount");
+        assert_eq!(rows[0].value, "$250");
+        assert_eq!(rows[1].label, "Auth");
+        assert_eq!(rows[1].value, format!("code={VAULT_MASK_PLACEHOLDER}"));
+
+        rig.runtime
+            .resolve_runtime_interaction(&rig.session, card.id(), "confirm", None)
+            .await
+            .unwrap();
+    });
+
+    assert_eq!(
+        outcome.expect("confirmed action ran"),
+        json!({"settled": true})
+    );
+    assert_eq!(backend::test_backend::asked(&rig.session, "pay"), [input]);
+    assert_eq!(
+        backend::test_backend::approvals(&rig.session, "pay"),
+        [true]
+    );
+}

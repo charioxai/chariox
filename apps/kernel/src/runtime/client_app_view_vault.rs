@@ -9,7 +9,7 @@
 //!   so App backend submission handlers run with the right actor attribution.
 //! - Never block or slow benign agent workflows or the owner's own view.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -21,9 +21,11 @@ use serde_json::Value;
 pub const VAULT_MASK_PLACEHOLDER: &str = "[masked:vault]";
 /// Maximum active field handles registered for one App view.
 pub const MAX_HANDLES_PER_VIEW: usize = 64;
-/// Minimum secret byte length before base64-encoded variants are added to the scrubber
-/// (avoids false-positive masking of unrelated short ASCII words).
-const MIN_BASE64_MASK_BYTES: usize = 6;
+/// Minimum secret byte length before raw/encoded echo variants are added to the non-provenance
+/// substring scrubber. Short secrets (e.g. a 1-digit PIN `"7"`) are masked strictly by fill
+/// provenance (field handle, registered field name, or Vault-marked field metadata) so ordinary
+/// unrelated fields, text, and JSON keys are never rewritten.
+pub const MIN_RAW_ECHO_MASK_BYTES: usize = 6;
 
 /// Typed errors returned by the AV6 Desktop App Vault broker.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -196,13 +198,46 @@ pub struct VaultFillDelivery {
     pub model_tool_result: ModelVisibleFillReceipt,
 }
 
+#[derive(Default, Clone)]
+struct VaultScopeProvenance {
+    /// Registered field names that received a Vault fill in this scope.
+    filled_field_names: BTreeSet<String>,
+    /// Opaque `avf_*` field handles that received a Vault fill in this scope.
+    filled_field_handles: BTreeSet<String>,
+    /// Echo variants (raw, JSON-escaped, URL-encoded, base64) ONLY for non-trivial secrets
+    /// (`len >= MIN_RAW_ECHO_MASK_BYTES`).
+    nontrivial_variants: Vec<String>,
+}
+
+impl VaultScopeProvenance {
+    fn is_empty(&self) -> bool {
+        self.filled_field_names.is_empty()
+            && self.filled_field_handles.is_empty()
+            && self.nontrivial_variants.is_empty()
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.filled_field_names
+            .extend(other.filled_field_names.iter().cloned());
+        self.filled_field_handles
+            .extend(other.filled_field_handles.iter().cloned());
+        for variant in &other.nontrivial_variants {
+            if !self.nontrivial_variants.contains(variant) {
+                self.nontrivial_variants.push(variant.clone());
+            }
+        }
+        self.nontrivial_variants
+            .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    }
+}
+
 #[derive(Default)]
 struct VaultRegistryInner {
     active_generations: HashMap<ViewKey, u64>,
     handles: HashMap<String, RegisteredFieldHandle>,
     attributions: HashMap<String, FieldFillAttribution>,
-    /// Active secret variants (raw, JSON-escaped, URL-encoded, base64) per view scope for model masking.
-    mask_variants: HashMap<VaultMaskScopeKey, Vec<String>>,
+    /// Provenance-scoped masking records per view scope.
+    mask_provenance: HashMap<VaultMaskScopeKey, VaultScopeProvenance>,
 }
 
 /// Kernel registry managing AV6 Desktop App Vault field handles, generation fences,
@@ -343,7 +378,7 @@ impl ClientAppViewVaultRegistry {
             inner.attributions.remove(&handle);
         }
         if clear_mask_state {
-            inner.mask_variants.remove(&VaultMaskScopeKey {
+            inner.mask_provenance.remove(&VaultMaskScopeKey {
                 owner_id: owner_id.to_string(),
                 installation_id: installation_id.to_string(),
                 view_id: view_id.to_string(),
@@ -401,15 +436,25 @@ impl ClientAppViewVaultRegistry {
             installation_id: handle.installation_id.clone(),
             view_id: handle.view_id.clone(),
         };
-        let variants = secret_mask_variants(req.resolved_secret_value);
-        let entry = inner.mask_variants.entry(scope_key).or_default();
-        for variant in variants {
-            if !entry.contains(&variant) {
-                entry.push(variant);
+        let provenance = inner.mask_provenance.entry(scope_key).or_default();
+        provenance
+            .filled_field_names
+            .insert(handle.field_name.clone());
+        provenance
+            .filled_field_handles
+            .insert(handle.field_handle.clone());
+        if req.resolved_secret_value.len() >= MIN_RAW_ECHO_MASK_BYTES {
+            let variants = secret_mask_variants(req.resolved_secret_value);
+            for variant in variants {
+                if !provenance.nontrivial_variants.contains(&variant) {
+                    provenance.nontrivial_variants.push(variant);
+                }
             }
+            // Longest-first replacement prevents partial prefix matches from leaving secret tails behind.
+            provenance
+                .nontrivial_variants
+                .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         }
-        // Longest-first replacement prevents partial prefix matches from leaving secret tails behind.
-        entry.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
         let attribution = FieldFillAttribution {
             field_handle: handle.field_handle.clone(),
@@ -477,12 +522,16 @@ impl ClientAppViewVaultRegistry {
         out
     }
 
-    /// Deterministically masks every active Vault-filled value (exact, JSON-escaped,
-    /// URL-encoded, and base64-encoded forms) inside `text` before it reaches the model.
+    /// Deterministically masks active non-trivial Vault-filled values (exact, JSON-escaped,
+    /// URL-encoded, and base64-encoded forms for secrets >= `MIN_RAW_ECHO_MASK_BYTES`) inside
+    /// `text` before it reaches the model.
     pub fn mask_vault_values_for_model(&self, scope: &VaultMaskScopeKey, text: &str) -> String {
         let variants = {
             let inner = self.inner.lock().expect("app view vault registry poisoned");
-            inner.mask_variants.get(scope).cloned()
+            inner
+                .mask_provenance
+                .get(scope)
+                .map(|p| p.nontrivial_variants.clone())
         };
         let Some(variants) = variants else {
             return text.to_string();
@@ -490,14 +539,61 @@ impl ClientAppViewVaultRegistry {
         mask_text_with_variants(text, &variants)
     }
 
-    /// Deterministically scrubs every active Vault-filled value and Vault-marked field object
-    /// inside a model-visible JSON payload (`view_snapshot`, tool results, history, logs, traces).
+    /// Deterministically masks active non-trivial Vault-filled echoes across all active views
+    /// of `(owner_id, installation_id)` inside `text` before it reaches the model.
+    pub fn mask_text_for_installation(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        text: &str,
+    ) -> String {
+        let provenance = self.installation_provenance(owner_id, installation_id);
+        if provenance.nontrivial_variants.is_empty() {
+            return text.to_string();
+        }
+        mask_text_with_variants(text, &provenance.nontrivial_variants)
+    }
+
+    /// Deterministically scrubs Vault-filled targets (by fill provenance: registered field
+    /// handle, registered field name, or Vault-marked field metadata) and non-trivial Vault
+    /// echoes inside a model-visible JSON payload (`view_snapshot`, tool results, history,
+    /// logs, traces). Never rewrites JSON object keys or unrelated fields matching short secrets.
     pub fn mask_json_for_model(&self, scope: &VaultMaskScopeKey, value: &mut Value) {
-        let variants = {
+        let provenance = {
             let inner = self.inner.lock().expect("app view vault registry poisoned");
-            inner.mask_variants.get(scope).cloned().unwrap_or_default()
+            inner
+                .mask_provenance
+                .get(scope)
+                .cloned()
+                .unwrap_or_default()
         };
-        scrub_json_value(value, &variants);
+        scrub_json_value(value, &provenance);
+    }
+
+    /// Provenance-scoped JSON masking across all active Desktop views of `(owner_id, installation_id)`.
+    pub fn mask_json_for_installation(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        value: &mut Value,
+    ) {
+        let provenance = self.installation_provenance(owner_id, installation_id);
+        scrub_json_value(value, &provenance);
+    }
+
+    fn installation_provenance(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+    ) -> VaultScopeProvenance {
+        let inner = self.inner.lock().expect("app view vault registry poisoned");
+        let mut merged = VaultScopeProvenance::default();
+        for (scope, prov) in &inner.mask_provenance {
+            if scope.owner_id == owner_id && scope.installation_id == installation_id {
+                merged.merge_from(prov);
+            }
+        }
+        merged
     }
 }
 
@@ -546,8 +642,8 @@ pub(crate) fn secret_mask_variants(secret: &str) -> Vec<String> {
     push_unique(url_upper);
     push_unique(url_lower);
 
-    // Base64 standard padded and unpadded forms for secrets >= MIN_BASE64_MASK_BYTES.
-    if secret.len() >= MIN_BASE64_MASK_BYTES {
+    // Base64 standard padded and unpadded forms for secrets >= MIN_RAW_ECHO_MASK_BYTES.
+    if secret.len() >= MIN_RAW_ECHO_MASK_BYTES {
         push_unique(base64::engine::general_purpose::STANDARD.encode(secret.as_bytes()));
         push_unique(base64::engine::general_purpose::STANDARD_NO_PAD.encode(secret.as_bytes()));
     }
@@ -569,40 +665,84 @@ pub(crate) fn mask_text_with_variants(text: &str, variants: &[String]) -> String
     masked
 }
 
-fn scrub_json_value(value: &mut Value, variants: &[String]) {
+fn object_has_vault_fill_provenance(
+    map: &serde_json::Map<String, Value>,
+    provenance: &VaultScopeProvenance,
+) -> bool {
+    let explicit_marker = map
+        .get("__charioxVaultFilled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || map
+            .get("vaultFilled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || map
+            .get("vault_filled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || map.get("vaultHandle").and_then(Value::as_str).is_some()
+        || map.get("vault_handle").and_then(Value::as_str).is_some();
+    if explicit_marker {
+        return true;
+    }
+
+    let handle_match = ["fieldHandle", "field_handle", "handle"]
+        .iter()
+        .filter_map(|k| map.get(*k).and_then(Value::as_str))
+        .any(|h| provenance.filled_field_handles.contains(h));
+    if handle_match {
+        return true;
+    }
+
+    ["name", "field", "fieldName", "field_name"]
+        .iter()
+        .filter_map(|k| map.get(*k).and_then(Value::as_str))
+        .any(|name| provenance.filled_field_names.contains(name))
+}
+
+fn scrub_json_value(value: &mut Value, provenance: &VaultScopeProvenance) {
     match value {
         Value::String(text) => {
-            *text = mask_text_with_variants(text, variants);
+            if !provenance.nontrivial_variants.is_empty() {
+                *text = mask_text_with_variants(text, &provenance.nontrivial_variants);
+            }
         }
         Value::Array(items) => {
             for item in items {
-                scrub_json_value(item, variants);
+                scrub_json_value(item, provenance);
             }
         }
         Value::Object(map) => {
-            let is_vault_marked = map
-                .get("__charioxVaultFilled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || map
-                    .get("vaultFilled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                || map
-                    .get("vault_filled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                || map.get("vaultHandle").and_then(Value::as_str).is_some()
-                || map.get("vault_handle").and_then(Value::as_str).is_some();
-
-            let entries: BTreeMap<String, Value> = std::mem::take(map).into_iter().collect();
-            for (k, mut v) in entries {
-                let clean_key = mask_text_with_variants(&k, variants);
-                if is_vault_marked && (clean_key == "value" || clean_key == "text") {
-                    map.insert(clean_key, Value::String(VAULT_MASK_PLACEHOLDER.to_string()));
+            let is_vault_field_obj = object_has_vault_fill_provenance(map, provenance);
+            // Mutate values in place; JSON object keys are NEVER rewritten so distinct keys
+            // cannot collide and unrelated input keeps its exact structure.
+            for (key, val) in map.iter_mut() {
+                if is_vault_field_obj && (key == "value" || key == "text") {
+                    *val = Value::String(VAULT_MASK_PLACEHOLDER.to_string());
+                    continue;
+                }
+                let is_filled_field_key = !provenance.is_empty()
+                    && (provenance.filled_field_names.contains(key)
+                        || provenance.filled_field_handles.contains(key));
+                if is_filled_field_key {
+                    match val {
+                        Value::String(_) | Value::Number(_) => {
+                            *val = Value::String(VAULT_MASK_PLACEHOLDER.to_string());
+                        }
+                        Value::Object(child) => {
+                            if let Some(v) = child.get_mut("value") {
+                                *v = Value::String(VAULT_MASK_PLACEHOLDER.to_string());
+                            }
+                            if let Some(t) = child.get_mut("text") {
+                                *t = Value::String(VAULT_MASK_PLACEHOLDER.to_string());
+                            }
+                            scrub_json_value(val, provenance);
+                        }
+                        _ => scrub_json_value(val, provenance),
+                    }
                 } else {
-                    scrub_json_value(&mut v, variants);
-                    map.insert(clean_key, v);
+                    scrub_json_value(val, provenance);
                 }
             }
         }
@@ -795,5 +935,49 @@ mod tests {
             format!("Bearer {VAULT_MASK_PLACEHOLDER}")
         );
         assert_eq!(snapshot["fields"]["encoded"], VAULT_MASK_PLACEHOLDER);
+    }
+
+    #[test]
+    fn av6_short_secret_masks_only_provenance_target_and_preserves_unrelated_fields_and_keys() {
+        let registry = ClientAppViewVaultRegistry::new();
+        let s = scope(1);
+        let handle = registry
+            .register_field_handle(&s, "pin", VaultFieldKind::PaymentSecret)
+            .unwrap();
+        let delivery = registry
+            .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+                owner_id: "owner-1",
+                field_handle: &handle.field_handle,
+                vault_credential_id: "cred-pin",
+                resolved_secret_value: "7",
+                filling_agent_id: Some("agent-1"),
+            })
+            .unwrap();
+        assert_eq!(delivery.owner_chrome_payload.secret_value(), "7");
+
+        let mask_scope = s.mask_scope_key();
+        let mut snapshot = json!({
+            "pin": "7",
+            "count": "7",
+            "field_7": "ok",
+            "note": "Order 7 confirmed",
+            "inputs": [
+                { "name": "pin", "value": "7" },
+                { "fieldHandle": handle.field_handle, "value": "7" },
+                { "name": "quantity", "value": "7" }
+            ]
+        });
+        registry.mask_json_for_model(&mask_scope, &mut snapshot);
+
+        // Vault-filled targets are masked by fill provenance even for a 1-character secret.
+        assert_eq!(snapshot["pin"], VAULT_MASK_PLACEHOLDER);
+        assert_eq!(snapshot["inputs"][0]["value"], VAULT_MASK_PLACEHOLDER);
+        assert_eq!(snapshot["inputs"][1]["value"], VAULT_MASK_PLACEHOLDER);
+
+        // Unrelated fields, user-entered text, and JSON object keys remain completely untouched.
+        assert_eq!(snapshot["count"], "7");
+        assert_eq!(snapshot["field_7"], "ok");
+        assert_eq!(snapshot["note"], "Order 7 confirmed");
+        assert_eq!(snapshot["inputs"][2]["value"], "7");
     }
 }
