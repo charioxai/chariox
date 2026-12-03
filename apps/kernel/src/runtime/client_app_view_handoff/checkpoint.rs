@@ -30,7 +30,7 @@ impl CheckpointDraft {
     }
 }
 
-/// Write-ahead record durably written before handing step `k` to transport.
+/// Write-ahead record durably persisted before handing step `k` to transport.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PossiblySent {
     pub generation: u64,
@@ -137,24 +137,32 @@ impl HandoffCheckpoint {
             .unwrap_or(&self.base_draft)
     }
 
-    /// Records the write-ahead `possibly_sent` marker before handing step `k` to transport.
-    pub fn record_possibly_sent(
+    /// Durably writes and commits the write-ahead `possibly_sent` marker into SQLite
+    /// BEFORE returning the deterministic `operation_id` for transport handoff.
+    /// If the process crashes before receiving a reply, reopening SQLite recovers the
+    /// exact `possibly_sent` record so `classify_in_flight_head` can reconcile it.
+    pub fn record_possibly_sent_durable(
         &mut self,
+        store: &HandoffStore,
         generation: u64,
         step: u32,
         method: impl Into<String>,
         input_digest: impl Into<String>,
-    ) -> String {
+        now_ms: u64,
+    ) -> Result<String, HandoffError> {
         let next_seq = (self.checkpoint_seq + 1).max(0) as u64;
         let operation_id =
             deterministic_handoff_operation_id(&self.handoff_id, next_seq, step, self.attempt);
-        self.possibly_sent = Some(PossiblySent {
+        let mut candidate = self.clone();
+        candidate.possibly_sent = Some(PossiblySent {
             generation,
             operation_id: operation_id.clone(),
             method: method.into(),
             input_digest: input_digest.into(),
         });
-        operation_id
+        store.save_checkpoint(&candidate, now_ms)?;
+        *self = candidate;
+        Ok(operation_id)
     }
 
     /// Classifies the single possible in-flight head call `(checkpoint_seq + 1, step)` against
@@ -247,43 +255,50 @@ impl HandoffCheckpoint {
         }
     }
 
-    /// Applies a `HeadClassification` update to the checkpoint state.
-    pub fn apply_classification(
+    /// Applies a `HeadClassification` update and durably persists the updated checkpoint.
+    pub fn apply_classification_durable(
         &mut self,
+        store: &HandoffStore,
         classification: &HeadClassification,
         step: u32,
         method: &str,
         input: Value,
-    ) {
+        now_ms: u64,
+    ) -> Result<(), HandoffError> {
+        let mut candidate = self.clone();
         match classification {
             HeadClassification::RecordCommittedAndContinue { result, .. } => {
-                if !self.settled_steps.iter().any(|s| s.step == step) {
-                    self.settled_steps.push(SettledStep {
+                if !candidate.settled_steps.iter().any(|s| s.step == step) {
+                    candidate.settled_steps.push(SettledStep {
                         step,
                         method: method.to_owned(),
                         input,
                         result: result.clone(),
                     });
                 }
-                self.possibly_sent = None;
+                candidate.possibly_sent = None;
             }
             HeadClassification::PersistTerminalOutcomeAndSkip { outcome } => {
-                self.terminal_outcome = Some(outcome.clone());
-                self.possibly_sent = None;
+                candidate.terminal_outcome = Some(outcome.clone());
+                candidate.possibly_sent = None;
             }
             HeadClassification::RetryWithNextAttempt { next_attempt, .. } => {
-                self.attempt = *next_attempt;
-                self.possibly_sent = None;
+                candidate.attempt = *next_attempt;
+                candidate.possibly_sent = None;
             }
             HeadClassification::ResumeWithoutSending
             | HeadClassification::WaitForDrain
-            | HeadClassification::ManualRecovery { .. } => {}
+            | HeadClassification::ManualRecovery { .. } => return Ok(()),
         }
+        store.save_checkpoint(&candidate, now_ms)?;
+        *self = candidate;
+        Ok(())
     }
 
     /// Atomically verifies the new draft (confirming any pinned `draft_ref` is readable
-    /// across generation/migration boundaries), commits `(base_draft, checkpoint_seq)`,
-    /// clears in-flight state, and unpins any superseded `draft_ref` ONLY AFTER commit.
+    /// across generation/migration boundaries), durably persists the replacement checkpoint
+    /// `(base_draft, checkpoint_seq)` to SQLite FIRST, updates in-memory state, and unpins
+    /// any superseded `draft_ref` ONLY AFTER the durable checkpoint commit succeeds.
     pub fn advance_checkpoint(
         &mut self,
         store: &HandoffStore,
@@ -297,7 +312,6 @@ impl HandoffCheckpoint {
                 self.checkpoint_seq + 1
             )));
         }
-        // Verify readability of any pinned ref before replacing base_draft.
         if let CheckpointDraft::PinnedRef(ref draft_ref) = verified_draft {
             let stored = store.read_pinned_draft(
                 &self.owner_id,
@@ -321,17 +335,21 @@ impl HandoffCheckpoint {
             .and_then(CheckpointDraft::pinned_ref_id)
             .map(str::to_owned);
 
-        // Commit the checkpoint transition first.
-        self.base_draft = verified_draft;
-        self.checkpoint_seq = next_seq;
-        self.in_flight_draft_snapshot = None;
-        self.draft_local_step = None;
-        self.attempt = 0;
-        self.possibly_sent = None;
-        self.settled_steps.clear();
-        self.terminal_outcome = None;
+        // Build replacement checkpoint and persist durably BEFORE releasing any old pin.
+        let mut next = self.clone();
+        next.base_draft = verified_draft;
+        next.checkpoint_seq = next_seq;
+        next.in_flight_draft_snapshot = None;
+        next.draft_local_step = None;
+        next.attempt = 0;
+        next.possibly_sent = None;
+        next.settled_steps.clear();
+        next.terminal_outcome = None;
 
-        // Only after commit, unpin any superseded draft refs (never unpin the newly active ref).
+        store.save_checkpoint(&next, now_ms)?;
+        *self = next;
+
+        // Only after durable checkpoint commit, unpin any superseded draft refs.
         for old_ref in [old_base_ref, old_in_flight_ref].into_iter().flatten() {
             if new_ref_id.as_deref() != Some(old_ref.as_str()) {
                 let _ =

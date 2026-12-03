@@ -118,6 +118,12 @@ impl AuthoritySet {
         if let Some(workspace) = &capabilities.workspace {
             atoms.insert(format!("workspace:{}", workspace.credential));
         }
+        if let Some(harnesses) = &capabilities.harnesses {
+            atoms.insert(format!("harnesses-scope:{}", word(&harnesses.scope)));
+            for provider in &harnesses.providers {
+                atoms.insert(format!("harnesses-provider:{provider}"));
+            }
+        }
         for action in actions {
             for route in &action.effect_routes {
                 let key = format!(
@@ -204,5 +210,61 @@ pub fn commit_gate(
         Ok(())
     } else {
         Err(CommitRefusal::AuthorityChanged { added })
+    }
+}
+
+#[cfg(test)]
+mod harness_authority_tests {
+    use super::*;
+    use chariox_app_package::{Capabilities, ExternalFileAccess, HarnessAccess, HarnessScope};
+
+    #[test]
+    fn harness_scope_and_provider_expansion_require_new_update_consent() {
+        let base_caps = Capabilities {
+            external_files: vec![ExternalFileAccess::UserFolder],
+            harnesses: Some(HarnessAccess {
+                scope: HarnessScope::AppData,
+                providers: vec!["claude".into()],
+            }),
+            ..Capabilities::default()
+        };
+        let base_auth = AuthoritySet::of(&base_caps, &[]);
+
+        // Adding a second provider expands authority and changes digest.
+        let added_provider_caps = Capabilities {
+            external_files: vec![ExternalFileAccess::UserFolder],
+            harnesses: Some(HarnessAccess {
+                scope: HarnessScope::AppData,
+                providers: vec!["claude".into(), "codex".into()],
+            }),
+            ..Capabilities::default()
+        };
+        let added_provider_auth = AuthoritySet::of(&added_provider_caps, &[]);
+        assert_ne!(base_auth.digest(), added_provider_auth.digest());
+        assert_eq!(
+            approval_requirement(Some(&base_auth), &added_provider_auth),
+            ApprovalRequirement::Prompt {
+                added: vec!["harnesses-provider:codex".into()],
+            }
+        );
+
+        // Widening scope from app_data -> approved_folders (with user_folder already approved)
+        // also expands authority and triggers update consent.
+        let widened_scope_caps = Capabilities {
+            external_files: vec![ExternalFileAccess::UserFolder],
+            harnesses: Some(HarnessAccess {
+                scope: HarnessScope::ApprovedFolders,
+                providers: vec!["claude".into()],
+            }),
+            ..Capabilities::default()
+        };
+        let widened_scope_auth = AuthoritySet::of(&widened_scope_caps, &[]);
+        assert_ne!(base_auth.digest(), widened_scope_auth.digest());
+        assert_eq!(
+            approval_requirement(Some(&base_auth), &widened_scope_auth),
+            ApprovalRequirement::Prompt {
+                added: vec!["harnesses-scope:approved_folders".into()],
+            }
+        );
     }
 }

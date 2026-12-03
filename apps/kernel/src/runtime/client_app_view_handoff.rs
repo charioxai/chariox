@@ -3,15 +3,18 @@
 //! Coordinates the strict three-phase barrier before installer quiescence and migration
 //! snapshot:
 //! 1. Enter `PreparingUpdate`: immediately close both new old-generation `ClientAppView::Open`
-//!    admission (holding callers on a `tokio::sync::Notify`) and unseen ordinary mutations
-//!    (dedupe-lookup-first transaction returning existing receipts verbatim, and persisting
-//!    durable `NotAdmitted { reason: "APP_UPDATE_PREPARING" }` receipts retained >= 24h across
+//!    admission (holding callers on a completion-retaining `OpenWaiter`) and unseen ordinary
+//!    mutations (dedupe-lookup-first transaction serialized against barrier transitions,
+//!    returning existing receipts verbatim and persisting durable
+//!    `NotAdmitted { reason: "APP_UPDATE_PREPARING" }` receipts retained >= 24h across
 //!    both commit and abort).
 //! 2. Collect bounded `beforeUpdate` `prepareReady` acknowledgements from snapshotted open
-//!    views (up to 5 s deadline), allowing tracked prepare-save writes with revision
-//!    preconditions or pinned migration-exempt draft refs, then close prepare-save admission.
-//! 3. Drain all already-admitted operations to zero before quiescence/snapshot, or restore
-//!    both `Open` and ordinary mutation admission immediately on abort/hold/timeout.
+//!    views (enforcing the 5 s deadline on acceptance), allowing tracked prepare-save writes
+//!    with revision preconditions or validated pinned migration-exempt draft refs, then close
+//!    prepare-save admission.
+//! 3. Drain all already-admitted operations to zero before quiescence/snapshot (validating
+//!    `handoff_id` and drain readiness inside the commit critical section), or restore both
+//!    `Open` and ordinary mutation admission immediately on abort/hold/timeout.
 
 pub mod checkpoint;
 pub mod store;
@@ -22,13 +25,13 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 pub use checkpoint::{
     deterministic_handoff_operation_id, CheckpointDraft, HandoffCheckpoint, HeadClassification,
     PossiblySent, SettledStep, TerminalOutcome,
 };
-pub use store::{sha256_hex, HandoffStore, ReceiptAdmission, StoredDraft};
+pub use store::{sha256_hex, HandoffStore, ReceiptAdmission, StoredDraft, UPLOAD_TTL_MS};
 
 /// Typed refusal reason persisted in durable operation receipts when an unseen ordinary
 /// mutation arrives after `PreparingUpdate` has closed ordinary admission.
@@ -131,11 +134,11 @@ pub struct MutationAdmissionRequest {
     pub prepare_save: bool,
     /// Required for `prepare_save` calls targeting shared state (prevents blind overwrite).
     pub expected_state_revision: Option<String>,
-    /// Alternative to `expected_state_revision`: persisting into a pinned draft slot.
+    /// Alternative to `expected_state_revision`: persisting into a validated pinned draft slot.
     pub draft_ref: Option<DraftRef>,
 }
 
-/// Outcome of `admit_mutation` under the dedupe-lookup-first transaction.
+/// Outcome of `admit_mutation` under the serialized dedupe-lookup-first transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmissionDecision {
     /// New operation admitted as `Pending` for execution.
@@ -149,16 +152,31 @@ pub enum AdmissionDecision {
     },
 }
 
+/// Completion-retaining wait handle for held `ClientAppView::Open` callers.
+/// Unlike bare `Notify::notified()`, calling `.wait().await` after commit/abort has already
+/// occurred returns immediately without stranding the caller.
+#[derive(Clone, Debug)]
+pub struct OpenWaiter(watch::Receiver<bool>);
+
+impl OpenWaiter {
+    pub async fn wait(mut self) {
+        if *self.0.borrow() {
+            return;
+        }
+        let _ = self.0.wait_for(|done| *done).await;
+    }
+}
+
 /// Result of checking `ClientAppView::Open` admission against the coordinator.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum OpenGate {
     /// Admission is open for the current active generation.
     Allowed { generation: u64 },
-    /// Admission is held while `PreparingUpdate` is active; await `waiter.notified()`
-    /// to wake immediately when the update commits or aborts.
+    /// Admission is held while `PreparingUpdate` is active; await `waiter.wait()`
+    /// to wake reliably even if commit/abort completed before the wait started.
     Held {
         handoff_id: String,
-        waiter: Arc<Notify>,
+        waiter: OpenWaiter,
     },
 }
 
@@ -199,7 +217,7 @@ pub struct PrepareReadyResult {
     pub prepare_saves_closed: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PreparingState {
     handoff_id: String,
     from_generation: u64,
@@ -208,10 +226,12 @@ struct PreparingState {
     participants: BTreeSet<String>,
     ready_views: BTreeMap<String, Option<DraftRef>>,
     prepare_saves_open: bool,
-    open_waiters: Arc<Notify>,
+    open_done_tx: watch::Sender<bool>,
+    open_done_rx: watch::Receiver<bool>,
+    progress_tx: watch::Sender<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct InstallationBarrier {
     active_generation: u64,
     fenced_generations: BTreeSet<u64>,
@@ -239,7 +259,8 @@ impl ClientAppViewHandoffCoordinator {
         &self.store
     }
 
-    /// Registers an installation's active generation (idempotent if already tracked).
+    /// Registers an installation's active generation (advancing `active_generation` if
+    /// no update barrier is active and a newer generation is observed from durable state).
     pub fn register_installation(
         &self,
         owner_id: &str,
@@ -250,13 +271,17 @@ impl ClientAppViewHandoffCoordinator {
             .installations
             .lock()
             .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
-        map.entry((owner_id.to_owned(), installation_id.to_owned()))
+        let entry = map
+            .entry((owner_id.to_owned(), installation_id.to_owned()))
             .or_insert_with(|| InstallationBarrier {
                 active_generation,
                 fenced_generations: BTreeSet::new(),
                 open_views: BTreeSet::new(),
                 preparing: None,
             });
+        if entry.preparing.is_none() && active_generation > entry.active_generation {
+            entry.active_generation = active_generation;
+        }
         Ok(())
     }
 
@@ -277,7 +302,7 @@ impl ClientAppViewHandoffCoordinator {
         if let Some(prep) = &state.preparing {
             return Ok(OpenGate::Held {
                 handoff_id: prep.handoff_id.clone(),
-                waiter: prep.open_waiters.clone(),
+                waiter: OpenWaiter(prep.open_done_rx.clone()),
             });
         }
         Ok(OpenGate::Allowed {
@@ -360,6 +385,8 @@ impl ClientAppViewHandoffCoordinator {
         let participants = state.open_views.clone();
         let prepare_saves_open = !participants.is_empty();
         let from_generation = state.active_generation;
+        let (open_done_tx, open_done_rx) = watch::channel(false);
+        let (progress_tx, _) = watch::channel(0u64);
         state.preparing = Some(PreparingState {
             handoff_id: handoff_id.clone(),
             from_generation,
@@ -368,7 +395,9 @@ impl ClientAppViewHandoffCoordinator {
             participants: participants.clone(),
             ready_views: BTreeMap::new(),
             prepare_saves_open,
-            open_waiters: Arc::new(Notify::new()),
+            open_done_tx,
+            open_done_rx,
+            progress_tx,
         });
         Ok(PrepareUpdateNotice {
             handoff_id,
@@ -379,81 +408,109 @@ impl ClientAppViewHandoffCoordinator {
         })
     }
 
-    /// Dedupe-lookup-first mutation admission transaction.
+    /// Dedupe-lookup-first mutation admission transaction serialized against barrier transitions.
     ///
-    /// Always checks the generation-scoped receipt table BEFORE applying any `PreparingUpdate`
-    /// or `APP_VIEW_STALE` fence so an already-admitted/committed call whose reply was lost
-    /// returns its true receipt verbatim instead of being overwritten by a refusal.
+    /// Holds the coordinator lock across gate evaluation AND SQLite receipt admission so no
+    /// mutation can observe an open gate and insert `Pending` after `PreparingUpdate` observes
+    /// zero pending writes. Existing receipts are ALWAYS returned verbatim before applying
+    /// `PreparingUpdate`, `APP_VIEW_STALE`, or unseen `prepare_save` draft validation.
     pub fn admit_mutation(
         &self,
         request: &MutationAdmissionRequest,
         now_ms: u64,
     ) -> Result<AdmissionDecision, HandoffError> {
-        let refuse_reason = {
-            let map = self
-                .installations
-                .lock()
-                .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
-            let Some(state) = map.get(&(
-                request.key.owner_id.clone(),
-                request.key.installation_id.clone(),
-            )) else {
-                return Err(HandoffError::NotFound("installation not registered".into()));
-            };
-
-            if state.fenced_generations.contains(&request.key.generation)
-                || request.key.generation != state.active_generation
-            {
-                Some(REASON_APP_VIEW_STALE)
-            } else if let Some(prep) = &state.preparing {
-                if !request.prepare_save {
-                    Some(REASON_APP_UPDATE_PREPARING)
-                } else if !prep.prepare_saves_open || !prep.participants.contains(&request.view_id)
-                {
-                    Some(REASON_APP_UPDATE_PREPARING)
-                } else {
-                    if request.expected_state_revision.is_none() && request.draft_ref.is_none() {
-                        return Err(HandoffError::InvalidRequest(
-                            "prepare_save must carry expected_state_revision or a pinned draft_ref"
-                                .into(),
-                        ));
-                    }
-                    None
-                }
-            } else {
-                None
-            }
+        let map = self
+            .installations
+            .lock()
+            .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+        let Some(state) = map.get(&(
+            request.key.owner_id.clone(),
+            request.key.installation_id.clone(),
+        )) else {
+            return Err(HandoffError::NotFound("installation not registered".into()));
         };
 
-        match self.store.admit_or_dedupe_operation(
+        let mut active_prepare_handoff: Option<&str> = None;
+        let refuse_reason = if state.fenced_generations.contains(&request.key.generation)
+            || request.key.generation != state.active_generation
+        {
+            Some(REASON_APP_VIEW_STALE)
+        } else if let Some(prep) = &state.preparing {
+            if !request.prepare_save {
+                Some(REASON_APP_UPDATE_PREPARING)
+            } else if !prep.prepare_saves_open || !prep.participants.contains(&request.view_id) {
+                Some(REASON_APP_UPDATE_PREPARING)
+            } else {
+                active_prepare_handoff = Some(prep.handoff_id.as_str());
+                None
+            }
+        } else {
+            None
+        };
+
+        let owner_id = &request.key.owner_id;
+        let installation_id = &request.key.installation_id;
+        let expected_rev = request.expected_state_revision.as_ref();
+        let draft_ref = request.draft_ref.as_ref();
+
+        match self.store.admit_or_dedupe_operation_checked(
             &request.key,
             &request.method,
             &request.input_digest,
             request.prepare_save,
             refuse_reason,
             now_ms,
+            |tx| {
+                if let Some(handoff_id) = active_prepare_handoff {
+                    if let Some(pinned) = draft_ref {
+                        HandoffStore::verify_pinned_draft_in_tx(
+                            tx,
+                            owner_id,
+                            installation_id,
+                            handoff_id,
+                            pinned,
+                        )?;
+                    } else if expected_rev.is_none() {
+                        return Err(HandoffError::InvalidRequest(
+                            "prepare_save must carry expected_state_revision or a verified pinned draft_ref"
+                                .into(),
+                        ));
+                    }
+                }
+                Ok(())
+            },
         )? {
             ReceiptAdmission::Existing(receipt) => Ok(AdmissionDecision::Deduplicated(receipt)),
             ReceiptAdmission::Admitted(receipt) => match &receipt.state {
-                OperationState::NotAdmitted { reason } => {
-                    Ok(AdmissionDecision::RefusedNotAdmitted {
-                        reason: reason.clone(),
-                        receipt,
-                    })
-                }
+                OperationState::NotAdmitted { reason } => Ok(AdmissionDecision::RefusedNotAdmitted {
+                    reason: reason.clone(),
+                    receipt,
+                }),
                 _ => Ok(AdmissionDecision::Admitted(receipt)),
             },
         }
     }
 
-    /// Settles a previously admitted `Pending` operation to a terminal outcome.
+    /// Settles a previously admitted `Pending` operation to a terminal outcome and notifies
+    /// any quiescence waiter on the installation.
     pub fn settle_mutation(
         &self,
         key: &OperationKey,
         state: OperationState,
         now_ms: u64,
     ) -> Result<OperationReceipt, HandoffError> {
-        self.store.settle_operation(key, state, now_ms)
+        let map = self
+            .installations
+            .lock()
+            .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+        let receipt = self.store.settle_operation(key, state, now_ms)?;
+        if let Some(inst) = map.get(&(key.owner_id.clone(), key.installation_id.clone())) {
+            if let Some(prep) = &inst.preparing {
+                let next = prep.progress_tx.borrow().wrapping_add(1);
+                let _ = prep.progress_tx.send(next);
+            }
+        }
+        Ok(receipt)
     }
 
     /// Queries an operation receipt (`GetAppViewOperation`), returning retained receipts
@@ -465,8 +522,9 @@ impl ClientAppViewHandoffCoordinator {
         self.store.get_operation(key)
     }
 
-    /// Phase 2: records a participant view's `prepareReady` completion. Once every
-    /// snapshotted participant has acknowledged, closes prepare-save admission too.
+    /// Phase 2: records a participant view's `prepareReady` completion, enforcing
+    /// `now_ms < deadline_ms`. Once every snapshotted participant has acknowledged,
+    /// closes prepare-save admission too.
     pub fn mark_prepare_ready(
         &self,
         owner_id: &str,
@@ -474,6 +532,7 @@ impl ClientAppViewHandoffCoordinator {
         handoff_id: &str,
         view_id: &str,
         draft_ref: Option<DraftRef>,
+        now_ms: u64,
     ) -> Result<PrepareReadyResult, HandoffError> {
         if let Some(ref pinned) = draft_ref {
             let stored = self
@@ -502,6 +561,11 @@ impl ClientAppViewHandoffCoordinator {
         if prep.handoff_id != handoff_id {
             return Err(HandoffError::Conflict("handoff_id mismatch".into()));
         }
+        if now_ms >= prep.deadline_ms {
+            return Err(HandoffError::Conflict(
+                "prepareReady arrived after the prepare deadline expired".into(),
+            ));
+        }
         if !prep.participants.contains(view_id) {
             return Err(HandoffError::NotFound(
                 "view_id is not a snapshotted prepare participant".into(),
@@ -515,6 +579,8 @@ impl ClientAppViewHandoffCoordinator {
         if remaining_views == 0 {
             prep.prepare_saves_open = false;
         }
+        let next = prep.progress_tx.borrow().wrapping_add(1);
+        let _ = prep.progress_tx.send(next);
         Ok(PrepareReadyResult {
             handoff_id: prep.handoff_id.clone(),
             remaining_views,
@@ -522,56 +588,74 @@ impl ClientAppViewHandoffCoordinator {
         })
     }
 
-    /// Phase 3: verifies both ordinary and prepare-save admission are closed AND zero
-    /// unsettled (`Pending`) operations remain for `from_generation`.
+    /// Phase 3: atomically verifies both ordinary and prepare-save admission are closed AND
+    /// zero unsettled (`Pending`) operations remain for `from_generation`.
     pub fn check_quiescence_ready(
         &self,
         owner_id: &str,
         installation_id: &str,
         handoff_id: &str,
     ) -> Result<bool, HandoffError> {
-        let from_generation = {
-            let map = self
-                .installations
-                .lock()
-                .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
-            let Some(state) = map.get(&(owner_id.to_owned(), installation_id.to_owned())) else {
-                return Err(HandoffError::NotFound("installation not registered".into()));
-            };
-            let Some(prep) = &state.preparing else {
-                return Err(HandoffError::Conflict(
-                    "no update preparation is active".into(),
-                ));
-            };
-            if prep.handoff_id != handoff_id {
-                return Err(HandoffError::Conflict("handoff_id mismatch".into()));
-            }
-            if prep.prepare_saves_open {
-                return Ok(false);
-            }
-            prep.from_generation
+        let map = self
+            .installations
+            .lock()
+            .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+        let Some(state) = map.get(&(owner_id.to_owned(), installation_id.to_owned())) else {
+            return Err(HandoffError::NotFound("installation not registered".into()));
         };
+        let Some(prep) = &state.preparing else {
+            return Err(HandoffError::Conflict(
+                "no update preparation is active".into(),
+            ));
+        };
+        if prep.handoff_id != handoff_id {
+            return Err(HandoffError::Conflict("handoff_id mismatch".into()));
+        }
+        if prep.prepare_saves_open {
+            return Ok(false);
+        }
         Ok(self
             .store
-            .pending_count(owner_id, installation_id, from_generation)?
+            .pending_count(owner_id, installation_id, prep.from_generation)?
             == 0)
     }
 
-    /// Commits the generation swap after quiescence/migration succeeds, permanently fencing
-    /// `from_generation` and waking all held `ClientAppView::Open` waiters.
+    /// Subscribes to barrier progress updates (`mark_prepare_ready` / `settle_mutation`)
+    /// so installer jobs can await quiescence reactively without polling.
+    pub fn subscribe_prepare_progress(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        handoff_id: &str,
+    ) -> Result<watch::Receiver<u64>, HandoffError> {
+        let map = self
+            .installations
+            .lock()
+            .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+        let Some(state) = map.get(&(owner_id.to_owned(), installation_id.to_owned())) else {
+            return Err(HandoffError::NotFound("installation not registered".into()));
+        };
+        let Some(prep) = &state.preparing else {
+            return Err(HandoffError::Conflict(
+                "no update preparation is active".into(),
+            ));
+        };
+        if prep.handoff_id != handoff_id {
+            return Err(HandoffError::Conflict("handoff_id mismatch".into()));
+        }
+        Ok(prep.progress_tx.subscribe())
+    }
+
+    /// Commits the generation swap inside one atomic critical section validating `handoff_id`,
+    /// `!prepare_saves_open`, and zero `Pending` receipts, permanently fencing `from_generation`,
+    /// releasing abandoned draft upload slots, and waking all held `ClientAppView::Open` waiters.
     pub fn commit_update(
         &self,
         owner_id: &str,
         installation_id: &str,
         handoff_id: &str,
     ) -> Result<CommitOutcome, HandoffError> {
-        if !self.check_quiescence_ready(owner_id, installation_id, handoff_id)? {
-            return Err(HandoffError::Conflict(
-                "cannot commit update before all participants are ready and pending writes drain"
-                    .into(),
-            ));
-        }
-        let (outcome, waiters) = {
+        let (outcome, open_done_tx) = {
             let mut map = self
                 .installations
                 .lock()
@@ -580,10 +664,26 @@ impl ClientAppViewHandoffCoordinator {
             else {
                 return Err(HandoffError::NotFound("installation not registered".into()));
             };
-            let prep = state
-                .preparing
-                .take()
-                .ok_or_else(|| HandoffError::Conflict("no update preparation is active".into()))?;
+            let Some(prep) = state.preparing.as_ref() else {
+                return Err(HandoffError::Conflict(
+                    "no update preparation is active".into(),
+                ));
+            };
+            if prep.handoff_id != handoff_id {
+                return Err(HandoffError::Conflict("handoff_id mismatch".into()));
+            }
+            if prep.prepare_saves_open
+                || self
+                    .store
+                    .pending_count(owner_id, installation_id, prep.from_generation)?
+                    != 0
+            {
+                return Err(HandoffError::Conflict(
+                    "cannot commit update before all participants are ready and pending writes drain"
+                        .into(),
+                ));
+            }
+            let prep = state.preparing.take().expect("checked present");
             state.fenced_generations.insert(prep.from_generation);
             state.active_generation = prep.next_generation;
             state.open_views.clear();
@@ -593,16 +693,20 @@ impl ClientAppViewHandoffCoordinator {
                     from_generation: prep.from_generation,
                     active_generation: prep.next_generation,
                 },
-                prep.open_waiters,
+                prep.open_done_tx,
             )
         };
-        waiters.notify_waiters();
+        let _ = self
+            .store
+            .cleanup_handoff_uploads(owner_id, installation_id, &outcome.handoff_id);
+        let _ = open_done_tx.send(true);
         Ok(outcome)
     }
 
-    /// Aborts or holds an update, immediately exiting `PreparingUpdate` and restoring
+    /// Aborts or holds an update, immediately exiting `PreparingUpdate`, restoring
     /// BOTH `ClientAppView::Open` admission AND ordinary mutation admission on the still-active
-    /// generation while keeping persisted `NotAdmitted` receipts intact (>= 24h).
+    /// generation, releasing abandoned uploads, and keeping persisted `NotAdmitted` receipts
+    /// intact (>= 24h).
     pub fn abort_update(
         &self,
         owner_id: &str,
@@ -610,7 +714,7 @@ impl ClientAppViewHandoffCoordinator {
         handoff_id: &str,
         reason: impl Into<String>,
     ) -> Result<AbortOutcome, HandoffError> {
-        let (outcome, waiters) = {
+        let (outcome, open_done_tx) = {
             let mut map = self
                 .installations
                 .lock()
@@ -634,16 +738,19 @@ impl ClientAppViewHandoffCoordinator {
                     restored_generation: state.active_generation,
                     reason: reason.into(),
                 },
-                prep.open_waiters,
+                prep.open_done_tx,
             )
         };
-        waiters.notify_waiters();
+        let _ = self
+            .store
+            .cleanup_handoff_uploads(owner_id, installation_id, &outcome.handoff_id);
+        let _ = open_done_tx.send(true);
         Ok(outcome)
     }
 
     /// Enforces the 5 s `beforeUpdate` deadline: if any snapshotted participant has not
-    /// completed `prepareReady` by `deadline_ms`, aborts preparation and immediately restores
-    /// both `Open` and ordinary mutation admission (same rule for release updates & dev pushes).
+    /// completed `prepareReady` by `deadline_ms`, aborts preparation, cleans up abandoned
+    /// uploads, and immediately restores both `Open` and ordinary mutation admission.
     pub fn handle_prepare_timeout(
         &self,
         owner_id: &str,
@@ -678,10 +785,13 @@ impl ClientAppViewHandoffCoordinator {
                     restored_generation: state.active_generation,
                     timed_out_views: missing,
                 },
-                prep.open_waiters,
+                prep.open_done_tx,
             )
         };
-        timed_out.1.notify_waiters();
+        let _ =
+            self.store
+                .cleanup_handoff_uploads(owner_id, installation_id, &timed_out.0.handoff_id);
+        let _ = timed_out.1.send(true);
         Ok(Some(timed_out.0))
     }
 

@@ -218,7 +218,7 @@ async fn client_app_view_delivery_uses_signed_controls_and_bounded_generation_le
         )
         .unwrap();
     let expiration = views
-        .0
+        .views
         .lock()
         .unwrap()
         .get(&view.view_id)
@@ -239,7 +239,7 @@ async fn client_app_view_delivery_uses_signed_controls_and_bounded_generation_le
         expiration.is_finished(),
         "Close cancels the lease timer instead of accumulating tasks"
     );
-    assert!(views.0.lock().unwrap().is_empty());
+    assert!(views.views.lock().unwrap().is_empty());
     assert!(matches!(
         views.handle(&store, "alice", read(&view.view_id, 0, 1)),
         Err(Error::NotFound)
@@ -280,7 +280,7 @@ async fn client_app_view_delivery_revocation_uninstall_and_expiry_reject_cached_
                     .unwrap();
             }
             _ => {
-                let mut registry = views.0.lock().unwrap();
+                let mut registry = views.views.lock().unwrap();
                 Arc::get_mut(registry.get_mut(&view.view_id).unwrap())
                     .unwrap()
                     .expires = Instant::now();
@@ -294,7 +294,7 @@ async fn client_app_view_delivery_revocation_uninstall_and_expiry_reject_cached_
             "{cause}"
         );
         assert!(
-            views.0.lock().unwrap().is_empty(),
+            views.views.lock().unwrap().is_empty(),
             "{cause} drops its release lease"
         );
     }
@@ -400,4 +400,65 @@ async fn a_dev_install_of_a_room_opens_in_the_window_like_an_installed_app() {
         ),
         Err(Error::NotFound | Error::Conflict)
     ));
+}
+
+#[tokio::test]
+async fn client_app_views_open_closes_during_preparing_update_and_reopens_after_abort() {
+    let (_scratch, store) = setup();
+    let views = ClientAppViews::default();
+    let opened = open(&views, &store);
+
+    // Entering PreparingUpdate snapshots the opened view and closes new Open admission.
+    let notice = views
+        .handoff()
+        .begin_prepare_update("alice", "installed", 2, 1_000, None)
+        .unwrap();
+    assert_eq!(notice.participants, vec![opened.view_id.clone()]);
+    assert!(matches!(
+        views.handle(
+            &store,
+            "alice",
+            Request::Open {
+                installation_id: "installed".into()
+            }
+        ),
+        Err(Error::Conflict)
+    ));
+
+    // Aborting PreparingUpdate restores Open admission on generation 1 immediately.
+    views
+        .handoff()
+        .abort_update("alice", "installed", &notice.handoff_id, "test_abort")
+        .unwrap();
+    let reopened = open(&views, &store);
+    assert_eq!(reopened.generation, "1");
+
+    // Closing both views removes them from the next PreparingUpdate participant snapshot.
+    views
+        .handle(
+            &store,
+            "alice",
+            Request::Close {
+                view_id: opened.view_id,
+            },
+        )
+        .unwrap();
+    views
+        .handle(
+            &store,
+            "alice",
+            Request::Close {
+                view_id: reopened.view_id,
+            },
+        )
+        .unwrap();
+    let next_notice = views
+        .handoff()
+        .begin_prepare_update("alice", "installed", 2, 2_000, None)
+        .unwrap();
+    assert!(next_notice.participants.is_empty());
+    assert!(views
+        .handoff()
+        .check_quiescence_ready("alice", "installed", &next_notice.handoff_id)
+        .unwrap());
 }

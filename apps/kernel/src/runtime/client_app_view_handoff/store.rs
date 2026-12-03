@@ -1,8 +1,10 @@
-//! Migration-exempt durable SQLite store for ClientAppView operation receipts
-//! and content-addressed immutable handoff drafts (Stage 1 Plan Section 4.3.2).
+//! Migration-exempt durable SQLite store for ClientAppView operation receipts,
+//! content-addressed immutable handoff drafts, and durable handoff checkpoints
+//! (Stage 1 Plan Section 4.3.2).
 //!
 //! Kept outside App-managed SQLite state so schema-changing migrations can never
-//! mutate or drop retained operation receipts (>= 24h) or pinned handoff drafts.
+//! mutate or drop retained operation receipts (>= 24h), pinned handoff drafts,
+//! or write-ahead checkpoints.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,9 +15,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    DraftRef, HandoffError, OperationKey, OperationReceipt, OperationState, MAX_DRAFT_CHUNK_BYTES,
-    MAX_HOST_DRAFT_BYTES, RECEIPT_RETENTION_MS,
+    DraftRef, HandoffCheckpoint, HandoffError, OperationKey, OperationReceipt, OperationState,
+    MAX_DRAFT_CHUNK_BYTES, MAX_HOST_DRAFT_BYTES, RECEIPT_RETENTION_MS,
 };
+
+/// TTL for abandoned in-progress chunked draft uploads before automatic reclamation.
+pub const UPLOAD_TTL_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceiptAdmission {
@@ -34,11 +39,12 @@ struct PendingUpload {
     base_revision: String,
     expected_total_bytes: usize,
     expected_sha256: String,
+    created_ms: u64,
     buffer: Vec<u8>,
 }
 
-/// Durable, migration-exempt SQLite store for view operation receipts and
-/// pinned immutable handoff draft payloads.
+/// Durable, migration-exempt SQLite store for view operation receipts, pinned
+/// immutable handoff draft payloads, and durable write-ahead checkpoints.
 #[derive(Clone)]
 pub struct HandoffStore {
     conn: Arc<Mutex<Connection>>,
@@ -95,7 +101,15 @@ impl HandoffStore {
                  unpinned_ms INTEGER
              );
              CREATE INDEX IF NOT EXISTS app_view_handoff_drafts_owner_idx
-                 ON app_view_handoff_drafts (owner_id, installation_id, pinned);",
+                 ON app_view_handoff_drafts (owner_id, installation_id, pinned);
+             CREATE TABLE IF NOT EXISTS app_view_handoff_checkpoints (
+                 owner_id TEXT NOT NULL,
+                 installation_id TEXT NOT NULL,
+                 handoff_id TEXT NOT NULL,
+                 checkpoint_json TEXT NOT NULL,
+                 updated_ms INTEGER NOT NULL,
+                 PRIMARY KEY (owner_id, installation_id, handoff_id)
+             );",
         )
         .map_err(|err| HandoffError::Storage(err.to_string()))?;
         Ok(Self {
@@ -109,9 +123,10 @@ impl HandoffStore {
     /// 1. Looks up `(owner, scope, installation, generation, operation_id)` first.
     /// 2. If found: verifies `(method, input_digest)` match (`HandoffError::Conflict` on mismatch)
     ///    and returns `ReceiptAdmission::Existing` without overwriting it.
-    /// 3. If unseen: inserts either `Pending` (when `refuse_reason` is `None`) or a durable
-    ///    `NotAdmitted { reason }` receipt retained for >= 24h (when `refuse_reason` is `Some`).
-    pub fn admit_or_dedupe_operation(
+    /// 3. If unseen: runs optional `validate_unseen` check (e.g. verifying a pinned `draft_ref`
+    ///    for a `prepare_save`), then inserts either `Pending` (when `refuse_reason` is `None`)
+    ///    or a durable `NotAdmitted { reason }` receipt retained for >= 24h.
+    pub fn admit_or_dedupe_operation_checked<F>(
         &self,
         key: &OperationKey,
         method: &str,
@@ -119,7 +134,11 @@ impl HandoffStore {
         prepare_save: bool,
         refuse_reason: Option<&str>,
         now_ms: u64,
-    ) -> Result<ReceiptAdmission, HandoffError> {
+        validate_unseen: F,
+    ) -> Result<ReceiptAdmission, HandoffError>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>) -> Result<(), HandoffError>,
+    {
         let mut conn = self
             .conn
             .lock()
@@ -137,6 +156,10 @@ impl HandoffStore {
             tx.commit()
                 .map_err(|err| HandoffError::Storage(err.to_string()))?;
             return Ok(ReceiptAdmission::Existing(existing));
+        }
+
+        if refuse_reason.is_none() {
+            validate_unseen(&tx)?;
         }
 
         let state = match refuse_reason {
@@ -183,6 +206,89 @@ impl HandoffStore {
         tx.commit()
             .map_err(|err| HandoffError::Storage(err.to_string()))?;
         Ok(ReceiptAdmission::Admitted(receipt))
+    }
+
+    /// Convenience wrapper without an extra unseen-operation validation hook.
+    pub fn admit_or_dedupe_operation(
+        &self,
+        key: &OperationKey,
+        method: &str,
+        input_digest: &str,
+        prepare_save: bool,
+        refuse_reason: Option<&str>,
+        now_ms: u64,
+    ) -> Result<ReceiptAdmission, HandoffError> {
+        self.admit_or_dedupe_operation_checked(
+            key,
+            method,
+            input_digest,
+            prepare_save,
+            refuse_reason,
+            now_ms,
+            |_| Ok(()),
+        )
+    }
+
+    /// Verifies inside an active SQLite transaction that `draft_ref` is currently pinned,
+    /// matches `(owner_id, installation_id, handoff_id)`, and passes `(total_bytes, sha256)`.
+    pub(crate) fn verify_pinned_draft_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        owner_id: &str,
+        installation_id: &str,
+        handoff_id: &str,
+        draft_ref: &DraftRef,
+    ) -> Result<(), HandoffError> {
+        let row = tx
+            .query_row(
+                "SELECT handoff_id, entity_id, base_revision, total_bytes, sha256, payload, pinned
+                 FROM app_view_handoff_drafts
+                 WHERE ref_id = ?1 AND owner_id = ?2 AND installation_id = ?3",
+                params![draft_ref.ref_id, owner_id, installation_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)? as usize,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Vec<u8>>(5)?,
+                        row.get::<_, i64>(6)? != 0,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|err| HandoffError::Storage(err.to_string()))?;
+
+        let Some((
+            stored_handoff_id,
+            entity_id,
+            base_revision,
+            total_bytes,
+            sha256,
+            payload,
+            pinned,
+        )) = row
+        else {
+            return Err(HandoffError::NotFound("handoff draft ref not found".into()));
+        };
+        if !pinned {
+            return Err(HandoffError::Conflict(
+                "handoff draft ref is not pinned".into(),
+            ));
+        }
+        if stored_handoff_id != handoff_id
+            || entity_id != draft_ref.entity_id
+            || base_revision != draft_ref.base_revision
+            || total_bytes != draft_ref.total_bytes
+            || sha256 != draft_ref.sha256
+            || payload.len() != total_bytes
+            || sha256_hex(&payload) != sha256
+        {
+            return Err(HandoffError::IntegrityMismatch(
+                "handoff draft_ref failed handoff or integrity validation".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Transitions a `Pending` receipt to a terminal state (`Committed`, `TerminalOutcome`,
@@ -307,8 +413,70 @@ impl HandoffStore {
         Ok(deleted)
     }
 
+    /// Durably persists a `HandoffCheckpoint` (including write-ahead `possibly_sent` or
+    /// committed replacement `base_draft` + `checkpoint_seq`) to SQLite (`synchronous = FULL`).
+    pub fn save_checkpoint(
+        &self,
+        checkpoint: &HandoffCheckpoint,
+        now_ms: u64,
+    ) -> Result<(), HandoffError> {
+        let json = serde_json::to_string(checkpoint)
+            .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HandoffError::Storage("handoff store lock poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO app_view_handoff_checkpoints (
+                 owner_id, installation_id, handoff_id, checkpoint_json, updated_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(owner_id, installation_id, handoff_id)
+             DO UPDATE SET checkpoint_json = excluded.checkpoint_json,
+                           updated_ms = excluded.updated_ms",
+            params![
+                checkpoint.owner_id,
+                checkpoint.installation_id,
+                checkpoint.handoff_id,
+                json,
+                now_ms as i64,
+            ],
+        )
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        Ok(())
+    }
+
+    /// Loads a persisted `HandoffCheckpoint` across restarts/crashes.
+    pub fn load_checkpoint(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        handoff_id: &str,
+    ) -> Result<Option<HandoffCheckpoint>, HandoffError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HandoffError::Storage("handoff store lock poisoned".into()))?;
+        let raw = conn
+            .query_row(
+                "SELECT checkpoint_json FROM app_view_handoff_checkpoints
+                 WHERE owner_id = ?1 AND installation_id = ?2 AND handoff_id = ?3",
+                params![owner_id, installation_id, handoff_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let cp: HandoffCheckpoint =
+            serde_json::from_str(&raw).map_err(|err| HandoffError::Storage(err.to_string()))?;
+        Ok(Some(cp))
+    }
+
     /// Begins a chunked upload (`<= 192 KiB` per chunk, up to `2 MiB` total) for a
-    /// content-addressed, migration-exempt immutable handoff draft.
+    /// content-addressed, migration-exempt immutable handoff draft, reclaiming any
+    /// abandoned uploads older than `UPLOAD_TTL_MS`.
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_draft_upload(
         &self,
         owner_id: &str,
@@ -318,6 +486,7 @@ impl HandoffStore {
         base_revision: &str,
         total_bytes: usize,
         expected_sha256: &str,
+        now_ms: u64,
     ) -> Result<String, HandoffError> {
         if owner_id.is_empty()
             || installation_id.is_empty()
@@ -348,6 +517,8 @@ impl HandoffStore {
             .uploads
             .lock()
             .map_err(|_| HandoffError::Storage("draft upload lock poisoned".into()))?;
+        // Reclaim abandoned uploads past TTL so interrupted clients cannot exhaust slots.
+        uploads.retain(|_, pending| now_ms.saturating_sub(pending.created_ms) < UPLOAD_TTL_MS);
         if uploads.len() >= 128 {
             return Err(HandoffError::LimitExceeded(
                 "too many concurrent handoff draft uploads".into(),
@@ -363,10 +534,40 @@ impl HandoffStore {
                 base_revision: base_revision.to_owned(),
                 expected_total_bytes: total_bytes,
                 expected_sha256: expected_sha256.to_owned(),
+                created_ms: now_ms,
                 buffer: Vec::with_capacity(total_bytes.min(MAX_DRAFT_CHUNK_BYTES)),
             },
         );
         Ok(upload_id)
+    }
+
+    /// Releases all abandoned in-progress uploads associated with a completed/aborted handoff.
+    pub fn cleanup_handoff_uploads(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        handoff_id: &str,
+    ) -> Result<usize, HandoffError> {
+        let mut uploads = self
+            .uploads
+            .lock()
+            .map_err(|_| HandoffError::Storage("draft upload lock poisoned".into()))?;
+        let before = uploads.len();
+        uploads.retain(|_, pending| {
+            !(pending.owner_id == owner_id
+                && pending.installation_id == installation_id
+                && pending.handoff_id == handoff_id)
+        });
+        Ok(before.saturating_sub(uploads.len()))
+    }
+
+    /// Returns the number of currently active in-progress upload slots.
+    pub fn active_upload_count(&self) -> Result<usize, HandoffError> {
+        let uploads = self
+            .uploads
+            .lock()
+            .map_err(|_| HandoffError::Storage("draft upload lock poisoned".into()))?;
+        Ok(uploads.len())
     }
 
     /// Appends one bounded chunk (`<= 192 KiB`) to a staged draft upload.

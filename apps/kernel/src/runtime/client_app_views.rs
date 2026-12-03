@@ -5,12 +5,14 @@ use crate::{
         AppRequestErrorCode as Error, ClientAppViewDescriptor as Descriptor,
         ClientAppViewRequest as Request, ClientAppViewResponse as Response, ClientAppViewTrust,
     },
+    runtime::client_app_view_handoff::{ClientAppViewHandoffCoordinator, HandoffStore, OpenGate},
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chariox_app_package::{VerifiedApp, VerifiedAppPackage};
 use chariox_app_runtime::release_store::{ReleaseStore, VerifiedReleaseLease};
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -34,10 +36,37 @@ impl Drop for Delivery {
         self.expiration.abort();
     }
 }
-#[derive(Clone, Default)]
-pub(crate) struct ClientAppViews(Arc<Mutex<BTreeMap<String, Arc<Delivery>>>>);
+#[derive(Clone)]
+pub(crate) struct ClientAppViews {
+    views: Arc<Mutex<BTreeMap<String, Arc<Delivery>>>>,
+    handoff: ClientAppViewHandoffCoordinator,
+}
+
+impl Default for ClientAppViews {
+    fn default() -> Self {
+        let store = HandoffStore::open_in_memory().expect("in-memory handoff store initializes");
+        Self {
+            views: Arc::new(Mutex::new(BTreeMap::new())),
+            handoff: ClientAppViewHandoffCoordinator::new(store),
+        }
+    }
+}
 
 impl ClientAppViews {
+    pub(crate) fn open_durable(db_path: &Path) -> Self {
+        let store = HandoffStore::open(db_path).unwrap_or_else(|_| {
+            HandoffStore::open_in_memory().expect("fallback in-memory handoff store initializes")
+        });
+        Self {
+            views: Arc::new(Mutex::new(BTreeMap::new())),
+            handoff: ClientAppViewHandoffCoordinator::new(store),
+        }
+    }
+
+    pub(crate) fn handoff(&self) -> &ClientAppViewHandoffCoordinator {
+        &self.handoff
+    }
+
     pub(crate) fn handle(
         &self,
         store: &DurableKernelStateStore,
@@ -54,7 +83,7 @@ impl ClientAppViews {
             Request::Open { .. } => unreachable!(),
         };
         let view = self
-            .0
+            .views
             .lock()
             .map_err(|_| Error::StorageUnavailable)?
             .get(id)
@@ -108,7 +137,7 @@ impl ClientAppViews {
     ) -> Result<(), Error> {
         let current = store.check_owned_app_binding(owner, &view.descriptor.installation_id);
         let present = self
-            .0
+            .views
             .lock()
             .map_err(|_| Error::StorageUnavailable)?
             .contains_key(id);
@@ -126,8 +155,17 @@ impl ClientAppViews {
     }
 
     fn remove(&self, id: &str) {
-        if let Ok(mut views) = self.0.lock() {
-            views.remove(id);
+        let removed = self
+            .views
+            .lock()
+            .ok()
+            .and_then(|mut views| views.remove(id));
+        if let Some(view) = removed {
+            let _ = self.handoff.unregister_open_view(
+                &view.owner,
+                &view.descriptor.installation_id,
+                id,
+            );
         }
     }
 
@@ -143,6 +181,17 @@ impl ClientAppViews {
         let release = store
             .active_app_release(owner, installation)
             .map_err(Error::from)?;
+        self.handoff
+            .register_installation(owner, installation, release.generation())
+            .map_err(|_| Error::StorageUnavailable)?;
+        if matches!(
+            self.handoff
+                .check_open_admission(owner, installation)
+                .map_err(|_| Error::StorageUnavailable)?,
+            OpenGate::Held { .. }
+        ) {
+            return Err(Error::Conflict);
+        }
         let verified = release.verify().map_err(Error::from)?;
         let VerifiedAppPackage::Wasm(package) = &verified else {
             return Err(Error::InvalidRequest);
@@ -179,12 +228,23 @@ impl ClientAppViews {
             },
         };
         let expired_id = id.clone();
-        let weak = Arc::downgrade(&self.0);
+        let expired_owner = owner.to_owned();
+        let expired_installation = installation.to_owned();
+        let weak = Arc::downgrade(&self.views);
+        let handoff_for_expiry = self.handoff.clone();
         let expiration = tokio::spawn(async move {
             tokio::time::sleep(LEASE_DURATION).await;
             if let Some(views) = weak.upgrade() {
-                if let Ok(mut views) = views.lock() {
-                    views.remove(&expired_id);
+                let removed = views
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&expired_id));
+                if removed.is_some() {
+                    let _ = handoff_for_expiry.unregister_open_view(
+                        &expired_owner,
+                        &expired_installation,
+                        &expired_id,
+                    );
                 }
             }
         });
@@ -199,11 +259,18 @@ impl ClientAppViews {
             expiration: expiration.abort_handle(),
         });
         {
-            let mut views = self.0.lock().map_err(|_| Error::StorageUnavailable)?;
+            let mut views = self.views.lock().map_err(|_| Error::StorageUnavailable)?;
             views.retain(|_, view| view.expires > Instant::now());
             if views.len() >= 128 || views.values().filter(|view| view.owner == owner).count() >= 32
             {
                 return Err(Error::LimitExceeded);
+            }
+            if self
+                .handoff
+                .register_open_view(owner, installation, &id)
+                .is_err()
+            {
+                return Err(Error::Conflict);
             }
             views.insert(id.clone(), view.clone());
         }

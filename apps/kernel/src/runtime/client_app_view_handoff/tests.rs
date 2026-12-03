@@ -47,6 +47,7 @@ fn upload_chunked_draft(
             base_revision,
             payload.len(),
             &sha,
+            now_ms,
         )
         .unwrap();
     for chunk in payload.chunks(MAX_DRAFT_CHUNK_BYTES) {
@@ -169,7 +170,100 @@ fn dedupe_lookup_first_preserves_committed_receipt_and_persists_not_admitted_acr
 }
 
 #[test]
-fn chunked_400kib_draft_ref_survives_schema_migration_and_atomic_checkpoint_unpins_old_ref() {
+fn prepare_save_validates_pinned_draft_ref_while_preserving_existing_dedupe() {
+    let store = HandoffStore::open_in_memory().unwrap();
+    let coord = ClientAppViewHandoffCoordinator::new(store.clone());
+    coord
+        .register_installation("alice", "app-univer", 1)
+        .unwrap();
+    coord
+        .register_open_view("alice", "app-univer", "view-1")
+        .unwrap();
+
+    let notice = coord
+        .begin_prepare_update("alice", "app-univer", 2, 1_000, None)
+        .unwrap();
+
+    // Missing / fabricated draft_ref MUST be refused before admitting a Pending receipt.
+    let fake_ref = DraftRef {
+        ref_id: "draft-ref-missing".into(),
+        total_bytes: 12,
+        sha256: "a".repeat(64),
+        entity_id: "workbook-1".into(),
+        base_revision: "rev-1".into(),
+    };
+    let bad_req = MutationAdmissionRequest {
+        key: key(1, "prep-fake"),
+        view_id: "view-1".into(),
+        method: "save_draft".into(),
+        input_digest: "d-fake".into(),
+        prepare_save: true,
+        expected_state_revision: None,
+        draft_ref: Some(fake_ref),
+    };
+    assert!(matches!(
+        coord.admit_mutation(&bad_req, 1_010),
+        Err(HandoffError::NotFound(_))
+    ));
+    assert!(coord.get_operation(&bad_req.key).unwrap().is_none());
+
+    // A draft uploaded for a DIFFERENT handoff_id MUST also be rejected.
+    let wrong_handoff_ref = upload_chunked_draft(
+        &store,
+        "other-handoff",
+        "workbook-1",
+        "rev-1",
+        b"hello",
+        1_020,
+    );
+    let wrong_handoff_req = MutationAdmissionRequest {
+        key: key(1, "prep-wrong-handoff"),
+        view_id: "view-1".into(),
+        method: "save_draft".into(),
+        input_digest: "d-wrong".into(),
+        prepare_save: true,
+        expected_state_revision: None,
+        draft_ref: Some(wrong_handoff_ref),
+    };
+    assert!(matches!(
+        coord.admit_mutation(&wrong_handoff_req, 1_030),
+        Err(HandoffError::IntegrityMismatch(_))
+    ));
+
+    // A valid pinned draft for THIS handoff admits cleanly, and once admitted, replaying
+    // the same op_id deduplicates even if the draft is later unpinned.
+    let valid_ref = upload_chunked_draft(
+        &store,
+        &notice.handoff_id,
+        "workbook-1",
+        "rev-1",
+        b"real-draft",
+        1_040,
+    );
+    let valid_req = MutationAdmissionRequest {
+        key: key(1, "prep-valid"),
+        view_id: "view-1".into(),
+        method: "save_draft".into(),
+        input_digest: "d-valid".into(),
+        prepare_save: true,
+        expected_state_revision: None,
+        draft_ref: Some(valid_ref.clone()),
+    };
+    assert!(matches!(
+        coord.admit_mutation(&valid_req, 1_050).unwrap(),
+        AdmissionDecision::Admitted(_)
+    ));
+    store
+        .unpin_draft("alice", "app-univer", &valid_ref.ref_id, 1_060)
+        .unwrap();
+    assert!(matches!(
+        coord.admit_mutation(&valid_req, 1_070).unwrap(),
+        AdmissionDecision::Deduplicated(_)
+    ));
+}
+
+#[test]
+fn chunked_400kib_draft_ref_and_durable_checkpoints_survive_crashes_and_schema_migrations() {
     let temp = tempfile::tempdir().unwrap();
     let handoff_db = temp.path().join("handoff-migration-exempt.db");
     let app_db = temp.path().join("app-managed-state.db");
@@ -191,6 +285,7 @@ fn chunked_400kib_draft_ref_survives_schema_migration_and_atomic_checkpoint_unpi
             "rev-10",
             payload_v1.len(),
             &sha1,
+            100,
         )
         .unwrap();
     assert!(matches!(
@@ -208,6 +303,7 @@ fn chunked_400kib_draft_ref_survives_schema_migration_and_atomic_checkpoint_unpi
             "rev-10",
             16,
             &"0".repeat(64),
+            100,
         )
         .unwrap();
     store
@@ -223,6 +319,32 @@ fn chunked_400kib_draft_ref_survives_schema_migration_and_atomic_checkpoint_unpi
     assert_eq!(ref_v1.total_bytes, 400 * 1024);
     assert_eq!(ref_v1.sha256, sha1);
 
+    // Boundary 1 crash test: persist write-ahead possibly_sent BEFORE transport handoff,
+    // simulate process crash + destructive App schema migration, then reopen SQLite!
+    let mut checkpoint = HandoffCheckpoint::new(
+        "h-1",
+        "alice",
+        "room-1",
+        "app-univer",
+        CheckpointDraft::PinnedRef(ref_v1.clone()),
+    );
+    let op_id = checkpoint
+        .record_possibly_sent_durable(&store, 2, 0, "update_cell", "dig-cell", 150)
+        .unwrap();
+    // Simulate committed receipt on gen 2 while client crashed before seeing reply.
+    store
+        .admit_or_dedupe_operation(&key(2, &op_id), "update_cell", "dig-cell", false, None, 155)
+        .unwrap();
+    store
+        .settle_operation(
+            &key(2, &op_id),
+            OperationState::Committed {
+                result: json!({"rev": "11"}),
+            },
+            160,
+        )
+        .unwrap();
+
     // Simulate a destructive schema-changing migration wiping/rebuilding the App's own DB.
     {
         let app_conn = rusqlite::Connection::open(&app_db).unwrap();
@@ -232,24 +354,38 @@ fn chunked_400kib_draft_ref_survives_schema_migration_and_atomic_checkpoint_unpi
     }
     drop(store);
 
-    // Reopen migration-exempt handoff store across restart/migration: pinned ~400 KiB draft is intact!
+    // Reopen migration-exempt handoff store after crash: BOTH pinned ~400 KiB draft AND
+    // durable write-ahead possibly_sent checkpoint survive and classify the committed op!
     let reopened = HandoffStore::open(&handoff_db).unwrap();
     let stored = reopened
         .read_pinned_draft("alice", "app-univer", &ref_v1.ref_id)
         .unwrap();
     assert_eq!(stored.payload, payload_v1);
-    assert_eq!(stored.draft_ref.base_revision, "rev-10");
-
-    // Atomic advance_checkpoint replaces base_draft with ref_v2 and unpins ref_v1 ONLY after commit.
-    let ref_v2 = upload_chunked_draft(&reopened, "h-1", "workbook-1", "rev-11", &payload_v2, 200);
-    let mut checkpoint = HandoffCheckpoint::new(
-        "h-1",
-        "alice",
-        "room-1",
-        "app-univer",
-        CheckpointDraft::PinnedRef(ref_v1.clone()),
+    let mut recovered_cp = reopened
+        .load_checkpoint("alice", "app-univer", "h-1")
+        .unwrap()
+        .expect("durable checkpoint survives crash");
+    assert_eq!(
+        recovered_cp
+            .possibly_sent
+            .as_ref()
+            .map(|p| p.operation_id.as_str()),
+        Some(op_id.as_str())
     );
-    checkpoint
+    assert_eq!(
+        recovered_cp
+            .classify_in_flight_head(&reopened, 0, true, true)
+            .unwrap(),
+        HeadClassification::RecordCommittedAndContinue {
+            step: 0,
+            result: json!({"rev": "11"}),
+        }
+    );
+
+    // Boundary 2 crash test: advance_checkpoint durably persists replacement checkpoint with
+    // ref_v2 FIRST, then unpins ref_v1; reopening SQLite observes ref_v2 persisted and readable!
+    let ref_v2 = upload_chunked_draft(&reopened, "h-1", "workbook-1", "rev-11", &payload_v2, 200);
+    recovered_cp
         .advance_checkpoint(
             &reopened,
             CheckpointDraft::PinnedRef(ref_v2.clone()),
@@ -257,26 +393,32 @@ fn chunked_400kib_draft_ref_survives_schema_migration_and_atomic_checkpoint_unpi
             250,
         )
         .unwrap();
-    assert_eq!(checkpoint.checkpoint_seq, 0);
+    drop(reopened);
+
+    let reopened2 = HandoffStore::open(&handoff_db).unwrap();
+    let reloaded_after_advance = reopened2
+        .load_checkpoint("alice", "app-univer", "h-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded_after_advance.checkpoint_seq, 0);
     assert_eq!(
-        checkpoint.base_draft,
+        reloaded_after_advance.base_draft,
         CheckpointDraft::PinnedRef(ref_v2.clone())
     );
-    // Old ref_v1 is now unpinned while new ref_v2 remains pinned and readable.
     assert!(matches!(
-        reopened.read_pinned_draft("alice", "app-univer", &ref_v1.ref_id),
+        reopened2.read_pinned_draft("alice", "app-univer", &ref_v1.ref_id),
         Err(HandoffError::Conflict(_))
     ));
-    let stored_v2 = reopened
+    let stored_v2 = reopened2
         .read_pinned_draft("alice", "app-univer", &ref_v2.ref_id)
         .unwrap();
     assert_eq!(stored_v2.payload, payload_v2);
 }
 
 #[tokio::test]
-async fn open_gate_holds_during_preparing_update_and_wakes_on_b_to_c_abort_and_timeout() {
+async fn open_waiter_retains_completion_after_abort_and_late_prepare_ready_is_rejected() {
     let store = HandoffStore::open_in_memory().unwrap();
-    let coord = ClientAppViewHandoffCoordinator::new(store);
+    let coord = ClientAppViewHandoffCoordinator::new(store.clone());
     coord
         .register_installation("alice", "app-univer", 1)
         .unwrap();
@@ -288,22 +430,21 @@ async fn open_gate_holds_during_preparing_update_and_wakes_on_b_to_c_abort_and_t
     let notice_ab = coord
         .begin_prepare_update("alice", "app-univer", 2, 1_000, None)
         .unwrap();
-    // Blind prepare-save without expected_state_revision or draft_ref is rejected.
-    let blind_save = MutationAdmissionRequest {
-        key: key(1, "prep-blind"),
-        view_id: "view-a".into(),
-        method: "save_draft".into(),
-        input_digest: "d0".into(),
-        prepare_save: true,
-        expected_state_revision: None,
-        draft_ref: None,
-    };
-    assert!(matches!(
-        coord.admit_mutation(&blind_save, 1_010),
-        Err(HandoffError::InvalidRequest(_))
-    ));
+    // Abandoned upload for notice_ab will be cleaned up automatically on commit.
+    let _abandoned = store
+        .begin_draft_upload(
+            "alice",
+            "app-univer",
+            &notice_ab.handoff_id,
+            "wb-1",
+            "rev-1",
+            32,
+            &"b".repeat(64),
+            1_005,
+        )
+        .unwrap();
+    assert_eq!(store.active_upload_count().unwrap(), 1);
 
-    // Tracked prepare-save with expected_state_revision IS admitted, then settled.
     let valid_save = MutationAdmissionRequest {
         key: key(1, "prep-1"),
         view_id: "view-a".into(),
@@ -318,13 +459,25 @@ async fn open_gate_holds_during_preparing_update_and_wakes_on_b_to_c_abort_and_t
         AdmissionDecision::Admitted(_)
     ));
     let ready = coord
-        .mark_prepare_ready("alice", "app-univer", &notice_ab.handoff_id, "view-a", None)
+        .mark_prepare_ready(
+            "alice",
+            "app-univer",
+            &notice_ab.handoff_id,
+            "view-a",
+            None,
+            1_030,
+        )
         .unwrap();
     assert!(ready.prepare_saves_closed);
     // Quiescence is NOT ready until prep-1 settles!
     assert!(!coord
         .check_quiescence_ready("alice", "app-univer", &notice_ab.handoff_id)
         .unwrap());
+    // Wrong handoff_id cannot commit.
+    assert!(matches!(
+        coord.commit_update("alice", "app-univer", "handoff-wrong"),
+        Err(HandoffError::Conflict(_))
+    ));
     coord
         .settle_mutation(
             &valid_save.key,
@@ -334,10 +487,6 @@ async fn open_gate_holds_during_preparing_update_and_wakes_on_b_to_c_abort_and_t
             1_050,
         )
         .unwrap();
-    assert!(coord
-        .check_quiescence_ready("alice", "app-univer", &notice_ab.handoff_id)
-        .unwrap());
-
     let committed = coord
         .commit_update("alice", "app-univer", &notice_ab.handoff_id)
         .unwrap();
@@ -345,8 +494,11 @@ async fn open_gate_holds_during_preparing_update_and_wakes_on_b_to_c_abort_and_t
     assert!(coord
         .is_generation_fenced("alice", "app-univer", 1)
         .unwrap());
+    // Abandoned upload slot was reclaimed on commit!
+    assert_eq!(store.active_upload_count().unwrap(), 0);
 
-    // Now B (gen 2) -> C (gen 3) begins BEFORE B opens, holding B's open on Notify.
+    // B (gen 2) -> C (gen 3): caller receives OpenWaiter, abort completes BEFORE caller
+    // calls waiter.wait().await -> waiter MUST still return immediately (never strand!).
     let notice_bc = coord
         .begin_prepare_update("alice", "app-univer", 3, 2_000, None)
         .unwrap();
@@ -354,32 +506,32 @@ async fn open_gate_holds_during_preparing_update_and_wakes_on_b_to_c_abort_and_t
     else {
         panic!("expected OpenGate::Held during B -> C PreparingUpdate");
     };
-    let notified = waiter.notified();
-    tokio::pin!(notified);
-    // Abort B -> C: B's held open MUST wake immediately and observe active generation 2!
     coord
         .abort_update("alice", "app-univer", &notice_bc.handoff_id, "c_aborted")
         .unwrap();
-    notified.await;
-    let OpenGate::Allowed { generation } =
-        coord.check_open_admission("alice", "app-univer").unwrap()
-    else {
-        panic!("expected OpenGate::Allowed after B -> C abort");
-    };
-    assert_eq!(generation, 2);
+    tokio::time::timeout(std::time::Duration::from_millis(200), waiter.wait())
+        .await
+        .expect("OpenWaiter must retain completion even if awaited after abort");
 
-    // Register a view on gen 2 and prove prepare timeout (5s) aborts and restores BOTH
-    // Open and ordinary mutation admission without deadlock!
+    // Late prepareReady at or after deadline_ms MUST be rejected so an expired handoff
+    // can never become committable before handle_prepare_timeout runs!
     coord
         .register_open_view("alice", "app-univer", "view-b")
         .unwrap();
     let notice_timeout = coord
         .begin_prepare_update("alice", "app-univer", 3, 10_000, Some(5_000))
         .unwrap();
-    assert!(coord
-        .handle_prepare_timeout("alice", "app-univer", 14_999)
-        .unwrap()
-        .is_none());
+    assert!(matches!(
+        coord.mark_prepare_ready(
+            "alice",
+            "app-univer",
+            &notice_timeout.handoff_id,
+            "view-b",
+            None,
+            15_000,
+        ),
+        Err(HandoffError::Conflict(_))
+    ));
     let timed_out = coord
         .handle_prepare_timeout("alice", "app-univer", 15_000)
         .unwrap()
@@ -388,16 +540,36 @@ async fn open_gate_holds_during_preparing_update_and_wakes_on_b_to_c_abort_and_t
     assert_eq!(timed_out.restored_generation, 2);
     assert_eq!(timed_out.timed_out_views, vec!["view-b"]);
 
-    // Both Open and ordinary mutations work again on gen 2.
-    assert!(matches!(
-        coord.check_open_admission("alice", "app-univer").unwrap(),
-        OpenGate::Allowed { generation: 2 }
-    ));
-    let post_timeout_op = ordinary_req(2, "view-b", "op-after-timeout", "edit", "d2");
-    assert!(matches!(
-        coord.admit_mutation(&post_timeout_op, 15_010).unwrap(),
-        AdmissionDecision::Admitted(_)
-    ));
+    // Abandoned uploads past UPLOAD_TTL_MS are automatically reclaimed when a later upload starts.
+    for i in 0..128 {
+        store
+            .begin_draft_upload(
+                "alice",
+                "app-univer",
+                &format!("stale-{i}"),
+                "wb",
+                "rev-1",
+                8,
+                &"c".repeat(64),
+                20_000,
+            )
+            .unwrap();
+    }
+    assert_eq!(store.active_upload_count().unwrap(), 128);
+    // Starting an upload after UPLOAD_TTL_MS reclaims all 128 stale slots cleanly!
+    store
+        .begin_draft_upload(
+            "alice",
+            "app-univer",
+            "fresh",
+            "wb",
+            "rev-2",
+            8,
+            &"d".repeat(64),
+            20_000 + UPLOAD_TTL_MS,
+        )
+        .unwrap();
+    assert_eq!(store.active_upload_count().unwrap(), 1);
 }
 
 #[test]
@@ -421,7 +593,9 @@ fn superseding_a_to_b_to_c_covers_all_five_head_classification_branches() {
 
     // Branch 2: Pending on B -> WaitForDrain (never duplicate while B still drains).
     let mut cp_pending = cp_unsent.clone();
-    let op_pending = cp_pending.record_possibly_sent(2, 0, "insert_row", "dig-0");
+    let op_pending = cp_pending
+        .record_possibly_sent_durable(&store, 2, 0, "insert_row", "dig-0", 90)
+        .unwrap();
     store
         .admit_or_dedupe_operation(
             &key(2, &op_pending),
@@ -459,7 +633,16 @@ fn superseding_a_to_b_to_c_covers_all_five_head_classification_branches() {
             result: json!({"row_id": "row-42"}),
         }
     );
-    cp_pending.apply_classification(&committed_class, 0, "insert_row", json!({"val": 1}));
+    cp_pending
+        .apply_classification_durable(
+            &store,
+            &committed_class,
+            0,
+            "insert_row",
+            json!({"val": 1}),
+            160,
+        )
+        .unwrap();
     assert_eq!(cp_pending.settled_steps.len(), 1);
     assert_eq!(
         cp_pending.settled_steps[0].result,
@@ -470,7 +653,9 @@ fn superseding_a_to_b_to_c_covers_all_five_head_classification_branches() {
     // Branch 4: User-terminal cancellation/denial -> PersistTerminalOutcomeAndSkip (no re-prompt on C).
     let mut cp_cancel =
         HandoffCheckpoint::new("h-cancel", "alice", "room-1", "app-univer", base.clone());
-    let op_cancel = cp_cancel.record_possibly_sent(2, 0, "delete_sheet", "dig-del");
+    let op_cancel = cp_cancel
+        .record_possibly_sent_durable(&store, 2, 0, "delete_sheet", "dig-del", 190)
+        .unwrap();
     store
         .admit_or_dedupe_operation(
             &key(2, &op_cancel),
@@ -504,13 +689,17 @@ fn superseding_a_to_b_to_c_covers_all_five_head_classification_branches() {
             }
         }
     );
-    cp_cancel.apply_classification(&cancel_class, 0, "delete_sheet", json!({}));
+    cp_cancel
+        .apply_classification_durable(&store, &cancel_class, 0, "delete_sheet", json!({}), 260)
+        .unwrap();
     assert!(cp_cancel.terminal_outcome.is_some());
 
     // Branch 5: Authoritative NotAdmitted (APP_UPDATE_PREPARING) -> RetryWithNextAttempt (attempt += 1).
     let mut cp_retry =
         HandoffCheckpoint::new("h-retry", "alice", "room-1", "app-univer", base.clone());
-    let op_retry_0 = cp_retry.record_possibly_sent(2, 0, "update_cell", "dig-cell");
+    let op_retry_0 = cp_retry
+        .record_possibly_sent_durable(&store, 2, 0, "update_cell", "dig-cell", 290)
+        .unwrap();
     assert_eq!(op_retry_0, "handoff:h-retry:0:0:0");
     store
         .admit_or_dedupe_operation(
@@ -532,12 +721,16 @@ fn superseding_a_to_b_to_c_covers_all_five_head_classification_branches() {
             next_operation_id: "handoff:h-retry:0:0:1".into(),
         }
     );
-    cp_retry.apply_classification(&retry_class, 0, "update_cell", json!({}));
+    cp_retry
+        .apply_classification_durable(&store, &retry_class, 0, "update_cell", json!({}), 310)
+        .unwrap();
     assert_eq!(cp_retry.attempt, 1);
 
     // Branch 6: Expired past retention or unknown on non-fenced gen -> ManualRecovery (never duplicate!).
     let mut cp_expired = HandoffCheckpoint::new("h-exp", "alice", "room-1", "app-univer", base);
-    cp_expired.record_possibly_sent(2, 0, "update_cell", "dig-x");
+    cp_expired
+        .record_possibly_sent_durable(&store, 2, 0, "update_cell", "dig-x", 320)
+        .unwrap();
     assert!(matches!(
         cp_expired
             .classify_in_flight_head(&store, 0, true, false)

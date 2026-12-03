@@ -138,12 +138,16 @@ impl AppControlService {
             vault_config,
             kernel_id,
         );
+        let client_views = super::client_app_views::ClientAppViews::open_durable(
+            &store.path().with_extension("client-app-view-handoff.db"),
+        );
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let installs = super::app_install_control::AppInstallControl::new(
             store.clone(),
             preparation.clone(),
             admission.clone(),
             lifecycle.clone(),
+            client_views.handoff().clone(),
         );
         let request_receipts = request_receipts::AppRequestReceipts::new(
             store.path().with_extension("app-command-results.jsonl"),
@@ -168,7 +172,7 @@ impl AppControlService {
             wake_scheduler: Arc::new(Semaphore::new(1)),
             views: Default::default(),
             user_views: Default::default(),
-            client_views: Default::default(),
+            client_views,
             validation_pump: Default::default(),
             validation_prompts: Default::default(),
             publishers,

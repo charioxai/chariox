@@ -21,6 +21,7 @@ use crate::{
         app_lifecycle::AppLifecycleService,
         app_operation_budget::AppOperationBudget,
         app_package_preparation::AppPackagePreparation,
+        client_app_view_handoff::ClientAppViewHandoffCoordinator,
         state::{KernelRuntimeState, PendingInteractionResolution},
     },
 };
@@ -57,6 +58,7 @@ struct Shared {
     preparation: AppPackagePreparation,
     admission: Arc<Semaphore>,
     lifecycle: AppLifecycleService,
+    handoff: ClientAppViewHandoffCoordinator,
 }
 struct State {
     entries: BTreeMap<Key, Entry>,
@@ -130,6 +132,7 @@ impl AppInstallControl {
         preparation: AppPackagePreparation,
         admission: Arc<Semaphore>,
         lifecycle: AppLifecycleService,
+        handoff: ClientAppViewHandoffCoordinator,
     ) -> Self {
         Self(Arc::new(Inner {
             shared: Arc::new(Shared {
@@ -137,6 +140,7 @@ impl AppInstallControl {
                 preparation,
                 admission,
                 lifecycle,
+                handoff,
             }),
             state: Mutex::new(State::default()),
             pumping: AtomicBool::new(false),
