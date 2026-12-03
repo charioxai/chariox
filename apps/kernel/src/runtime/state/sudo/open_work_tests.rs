@@ -375,3 +375,82 @@ async fn end_turn_with_an_answer(
         .unwrap();
     (settled, correction)
 }
+
+/// Row 816: the owner's Stop answers, and ends the turn within seconds, while the provider is
+/// blocked inside a tool call that holds its run and never answers the interrupt. Stop again
+/// answers too.
+#[tokio::test]
+async fn stop_ends_a_turn_whose_provider_is_blocked_in_a_tool_call() {
+    let f = fixture_with_run_profile(None, true, "claude", "claude");
+    let room = f.request.session_id.clone();
+    let agent = f.request.target_agent_id.clone().unwrap();
+    let turn = {
+        let mut app = f.app.lock().await;
+        crate::test_support::admit_room_test_turn(&mut app, &room, &agent);
+        app.sessions()
+            .get_session(&room)
+            .unwrap()
+            .active_prompt_for_agent(&agent)
+            .unwrap()
+            .id()
+            .to_owned()
+    };
+    f.state.owned.note_prompt_started(f.run.id());
+    let tool = serde_json::json!({
+        "id": "send-message", "tool": "chariox.send_agent_message", "status": "running"
+    })
+    .to_string();
+    f.state
+        .owned
+        .note_prompt_tool_output(f.run.id(), Some("send-message"), tool.as_bytes());
+    let _blocked_tool_call = f.state.provider_runtime_lanes.acquire(f.run.id()).await;
+    for attempt in 1..=2 {
+        let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+            session_id: room.clone(),
+            attachment_id: f.request.attachment_id.clone(),
+            target_agent_id: Some(agent.clone()),
+            expected_prompt_id: None,
+        });
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "stop-blocked-tool-call",
+            None,
+            None,
+            &request,
+        );
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), f.router.dispatch(command, request))
+                .await
+                .expect("Stop must answer while the provider is blocked in a tool call");
+        assert!(
+            matches!(response, Ok(LocalDaemonResponse::PromptCancelled { .. })),
+            "Stop {attempt}: {response:?}"
+        );
+    }
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while f
+            .state
+            .owned
+            .session_snapshot(&room)
+            .unwrap()
+            .active_prompt_for_agent(&agent)
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "Stop must end the turn although the provider never answers"
+    );
+    let task = f
+        .state
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&room), Some(&agent))
+        .unwrap()
+        .into_iter()
+        .find(|t| t.prompt_id == turn)
+        .expect("the turn has its task");
+    assert_eq!(task.state, ExecutionState::Cancelled);
+}

@@ -51,6 +51,63 @@ fn close_outlived(
     save(tx, t)
 }
 
+/// Ends the open delegate obligations of `t` that `release` picks, and the registrations that
+/// follow them: the delegate is gone or no longer this task's. A task parked on one of them wakes
+/// to see it ended.
+fn release_delegates(
+    tx: &Transaction<'_>,
+    room: &str,
+    mut t: AgentTaskExecution,
+    source: &str,
+    occurrence_kind: &str,
+    release: impl Fn(&AgentObligation) -> bool,
+) -> Result<(), DaemonError> {
+    let mut released = Vec::new();
+    for o in &mut t.obligations {
+        if o.kind == "delegate" && o.status == "open" && release(o) {
+            o.status = "cancelled".into();
+            o.dispatch_state = "cancelled".into();
+            released.push(o.id.clone());
+        }
+    }
+    if released.is_empty() {
+        return Ok(());
+    }
+    for mut reg in registrations(tx, &t.task_id)? {
+        if reg.live
+            && reg
+                .obligation_id
+                .as_ref()
+                .is_some_and(|id| released.contains(id))
+        {
+            reg.live = false;
+            tx.execute(
+                "UPDATE agent_registrations SET payload=?2 WHERE id=?1",
+                params![reg.id, encode(&reg)?],
+            )
+            .map_err(sql)?;
+            if t.wait
+                .as_ref()
+                .is_some_and(|w| w.registration_ids.contains(&reg.id))
+            {
+                event(
+                    tx,
+                    occurrence(
+                        room,
+                        &t.agent_id,
+                        source,
+                        &format!("{occurrence_kind}-{}-{}", reg.id, t.revision),
+                        "source_lost",
+                        serde_json::json!({"task_id":t.task_id,"registration_id":reg.id}),
+                    ),
+                )?;
+            }
+        }
+    }
+    t.revision += 1;
+    save(tx, &t)
+}
+
 pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
     match op {
         Operation::Progress {
@@ -92,56 +149,55 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     }
                 }
             }
-            for mut t in source_tasks(tx, &room, &source)? {
-                let mut released = Vec::new();
-                for o in &mut t.obligations {
-                    if o.kind == "delegate"
-                        && o.status == "open"
-                        && o.completion_task_id.is_none()
+            for t in source_tasks(tx, &room, &source)? {
+                release_delegates(tx, &room, t, &source, "spawn-released", |o| {
+                    o.completion_task_id.is_none()
                         && o.resource_id.as_deref() == Some(source.as_str())
-                    {
-                        o.status = "cancelled".into();
-                        o.dispatch_state = "cancelled".into();
-                        released.push(o.id.clone());
-                    }
+                })?;
+            }
+            Ok(Outcome::Saved)
+        }
+        Operation::ReleaseMovedDelegate { parent, delegate } => {
+            tx.execute(
+                "INSERT INTO agent_moved_delegates(delegate_id) VALUES(?1) ON CONFLICT DO NOTHING",
+                params![delegate],
+            )
+            .map_err(sql)?;
+            for t in obligated_agent_tasks(tx, &parent)? {
+                let room = t.room_id.clone();
+                release_delegates(tx, &room, t, &delegate, "delegate-moved", |o| {
+                    o.resource_id.as_deref() == Some(delegate.as_str())
+                })?;
+            }
+            Ok(Outcome::Saved)
+        }
+        Operation::SpawnReceipt {
+            parent,
+            delegate,
+            obligation,
+        } => {
+            super::transitions::apply(
+                tx,
+                Operation::DispatchReceipt {
+                    id: obligation.clone(),
+                    accepted: true,
+                    resource: Some(delegate.clone()),
+                },
+            )?;
+            let moved: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_moved_delegates WHERE delegate_id=?1)",
+                    params![delegate],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            if moved {
+                for t in obligated_agent_tasks(tx, &parent)? {
+                    let room = t.room_id.clone();
+                    release_delegates(tx, &room, t, &delegate, "delegate-moved", |o| {
+                        o.id == obligation
+                    })?;
                 }
-                if released.is_empty() {
-                    continue;
-                }
-                for mut reg in registrations(tx, &t.task_id)? {
-                    if reg.live
-                        && reg
-                            .obligation_id
-                            .as_ref()
-                            .is_some_and(|id| released.contains(id))
-                    {
-                        reg.live = false;
-                        tx.execute(
-                            "UPDATE agent_registrations SET payload=?2 WHERE id=?1",
-                            params![reg.id, encode(&reg)?],
-                        )
-                        .map_err(sql)?;
-                        // A task parked on the registration wakes to see it ended.
-                        if t.wait
-                            .as_ref()
-                            .is_some_and(|w| w.registration_ids.contains(&reg.id))
-                        {
-                            event(
-                                tx,
-                                occurrence(
-                                    &room,
-                                    &t.agent_id,
-                                    &source,
-                                    &format!("spawn-released-{}-{}", reg.id, t.revision),
-                                    "source_lost",
-                                    serde_json::json!({"task_id":t.task_id,"registration_id":reg.id}),
-                                ),
-                            )?;
-                        }
-                    }
-                }
-                t.revision += 1;
-                save(tx, &t)?;
             }
             Ok(Outcome::Saved)
         }

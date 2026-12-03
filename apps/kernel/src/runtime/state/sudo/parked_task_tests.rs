@@ -1417,3 +1417,506 @@ async fn stop_of_an_idle_agent_cancels_independent_parked_tasks_the_fold_leaves_
         "cancelled"
     );
 }
+
+/// An orchestrator that delegated work to a lane and ended its turn, retaining that work; with
+/// `waiting`, it waits on the lane instead. The lane's task runs, and a successor stands ready.
+/// With `other_room`, the lane was spawned into another Room (`agent spawn --room`) and keeps
+/// the orchestrator as its parent there; it moves to that Room's root instead.
+struct DelegatedLane {
+    f: Fixture,
+    _other_worktree: Option<crate::test_support::TestWorktree>,
+    orchestrator: String,
+    lane: String,
+    lane_room: String,
+    successor: Option<String>,
+    orchestrator_task: AgentTaskExecution,
+    lane_task: AgentTaskExecution,
+}
+
+async fn delegated_lane(waiting: bool, other_room: bool) -> DelegatedLane {
+    let f = super::tests::fixture_with_run_profile(None, true, "claude", "claude");
+    let room = f.request.session_id.clone();
+    let orchestrator = f.request.target_agent_id.clone().unwrap();
+    let owner = f
+        .state
+        .owned
+        .session_store
+        .get_session(&room)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    let other_worktree =
+        other_room.then(|| crate::test_support::TestWorktree::new("delegated-lane-room"));
+    let (lane, lane_room, successor, turn) = {
+        let mut app = f.app.lock().await;
+        let successor = (!other_room).then(|| {
+            crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(crate::agent::CreateAgentRequest::new(&room, "dev-stub"))
+                .unwrap()
+                .id()
+                .to_owned()
+        });
+        let lane_room = match &other_worktree {
+            Some(worktree) => crate::app::KernelSessionService::new(&mut app)
+                .create_session(worktree.session_request())
+                .unwrap()
+                .0
+                .id()
+                .to_owned(),
+            None => room.clone(),
+        };
+        crate::test_support::admit_room_test_turn(&mut app, &room, &orchestrator);
+        let turn = app
+            .sessions()
+            .get_session(&room)
+            .unwrap()
+            .active_prompt_for_agent(&orchestrator)
+            .unwrap()
+            .id()
+            .to_owned();
+        let request = crate::agent::CreateAgentRequest::new(&lane_room, "dev-stub")
+            .with_parent_agent_id(&orchestrator);
+        let lane = if other_room {
+            drop(app);
+            f.state.owned.spawn_agent(request).unwrap()
+        } else {
+            crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(request)
+                .unwrap()
+        };
+        (lane.id().to_owned(), lane_room, successor, turn)
+    };
+    let store = &f.state.owned.durable_state_store;
+    let delegated = store
+        .agent_tasks(Some(&room), Some(&orchestrator))
+        .unwrap()
+        .into_iter()
+        .find(|t| t.prompt_id == turn)
+        .expect("spawning registered the delegate on the orchestrator's turn");
+    let Outcome::Task(lane_task) = store
+        .agent_lifecycle(Operation::Begin {
+            owner,
+            room: lane_room.clone(),
+            agent: lane.clone(),
+            prompt: "lane-work".into(),
+            run: Some(f.run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("lane task missing")
+    };
+    let (parent_task, child_task) = (delegated.task_id.clone(), lane_task.task_id.clone());
+    store
+        .agent_lifecycle(if other_room {
+            Operation::BindCrossRoomDelegate {
+                parent_task,
+                child_task,
+            }
+        } else {
+            Operation::BindDelegate {
+                parent_task,
+                child_task,
+            }
+        })
+        .unwrap();
+    if waiting {
+        let now = crate::session::unix_epoch_ms();
+        let obligation = delegated
+            .obligations
+            .iter()
+            .find(|o| o.kind == "delegate" && o.resource_id.as_deref() == Some(lane.as_str()))
+            .unwrap()
+            .id
+            .clone();
+        store
+            .agent_lifecycle(Operation::Subscribe {
+                task: delegated.task_id.clone(),
+                prompt: turn.clone(),
+                registration: crate::durable_state::agent_lifecycle::Registration {
+                    id: "reg-lane".into(),
+                    task_id: delegated.task_id.clone(),
+                    source_id: lane_task.task_id.clone(),
+                    obligation_id: Some(obligation),
+                    source_cursor: 0,
+                    live: true,
+                    peer: false,
+                },
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::Yield {
+                task: delegated.task_id.clone(),
+                prompt: turn.clone(),
+                registrations: vec!["reg-lane".into()],
+                cursor: 0,
+                deadline: Some(now + 3_600_000),
+                reason: "Waiting for the lane".into(),
+                now,
+            })
+            .unwrap();
+    }
+    f.state
+        .owned
+        .complete_local_prompt_without_advance(&room, &orchestrator, Some(f.run.id()))
+        .unwrap();
+    let Outcome::Settled {
+        task: orchestrator_task,
+        ..
+    } = store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: orchestrator.clone(),
+            prompt: turn,
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("orchestrator settle missing")
+    };
+    assert_eq!(
+        orchestrator_task.state,
+        if waiting {
+            ExecutionState::Waiting
+        } else {
+            ExecutionState::Done
+        }
+    );
+    assert!(
+        orchestrator_task
+            .obligations
+            .iter()
+            .any(|o| o.kind == "delegate" && o.status == "open"),
+        "the orchestrator holds its lane's work: {:?}",
+        orchestrator_task.obligations
+    );
+    DelegatedLane {
+        f,
+        _other_worktree: other_worktree,
+        orchestrator,
+        lane,
+        lane_room,
+        successor,
+        orchestrator_task,
+        lane_task,
+    }
+}
+
+impl DelegatedLane {
+    /// The owner moves the lane under the successor, as when an orchestrator retires, or to the
+    /// root of the lane's Room when it was spawned into another Room.
+    async fn move_lane(&self) {
+        self.f
+            .state
+            .set_agent_parent(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                crate::local::SetAgentParentRequest {
+                    session_id: self.lane_room.clone(),
+                    agent_id: self.lane.clone(),
+                    parent_agent_id: self.successor.clone(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    fn assert_lane_untouched(&self) {
+        let store = &self.f.state.owned.durable_state_store;
+        let lane_after = store.agent_task(&self.lane_task.task_id).unwrap().unwrap();
+        assert_eq!(
+            lane_after.state, self.lane_task.state,
+            "the moved lane's work belongs to its new parent and keeps running"
+        );
+        assert_eq!(
+            self.f
+                .state
+                .owned
+                .agent_store
+                .get_agent(&self.lane)
+                .unwrap()
+                .parent_agent_id(),
+            self.successor.as_deref()
+        );
+    }
+}
+
+/// Row 816: the owner moves an orchestrator's lane under its successor. The old orchestrator's
+/// claim on the lane ends with the move, so it keeps nothing open for an agent it no longer
+/// controls, and a wait on the lane ends then too.
+#[tokio::test]
+async fn moving_a_delegate_ends_its_old_parents_claim_on_it() {
+    for (waiting, other_room) in [(false, false), (true, false), (false, true)] {
+        let t = delegated_lane(waiting, other_room).await;
+        t.move_lane().await;
+        let store = &t.f.state.owned.durable_state_store;
+        let after = store
+            .agent_task(&t.orchestrator_task.task_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.obligations.iter().all(|o| o.status != "open"),
+            "waiting={waiting} other_room={other_room}: the old parent keeps no claim on the moved lane: {:?}",
+            after.obligations
+        );
+        assert!(
+            !t.f.state
+                .owned
+                .agent_task_resources_unsettled(&after)
+                .unwrap(),
+            "waiting={waiting} other_room={other_room}: nothing keeps the old parent from being idle"
+        );
+        if waiting {
+            assert!(!store.agent_registration("reg-lane").unwrap().unwrap().live);
+            assert!(
+                store
+                    .agent_inbox(&after.room_id, &t.orchestrator, 0)
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.kind == "source_lost"),
+                "the wait on the moved lane ends with the move"
+            );
+        }
+        t.assert_lane_untouched();
+    }
+}
+
+/// Row 816: the owner moved an orchestrator's lane under its successor and then stopped the
+/// retired orchestrator. Stop ends the orchestrator's task, and the lane keeps its work under its
+/// new parent.
+#[tokio::test]
+async fn stop_ends_the_task_of_an_agent_whose_delegate_moved_to_another_parent() {
+    let t = delegated_lane(false, false).await;
+    t.move_lane().await;
+    let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+        session_id: t.f.request.session_id.clone(),
+        attachment_id: t.f.request.attachment_id.clone(),
+        target_agent_id: Some(t.orchestrator.clone()),
+        expected_prompt_id: None,
+    });
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "stop-retired-orchestrator",
+        None,
+        None,
+        &request,
+    );
+    let response = t.f.router.dispatch(command, request).await;
+    assert!(
+        matches!(
+            response,
+            Ok(LocalDaemonResponse::AgentTaskUpdated { .. })
+                | Ok(LocalDaemonResponse::NothingToStop { .. })
+        ),
+        "the owner's Stop of the retired orchestrator must succeed: {response:?}"
+    );
+    let stopped =
+        t.f.state
+            .owned
+            .durable_state_store
+            .agent_task(&t.orchestrator_task.task_id)
+            .unwrap()
+            .unwrap();
+    assert!(
+        stopped.obligations.iter().all(|o| o.status != "open"),
+        "no claim on the moved lane remains: {:?}",
+        stopped.obligations
+    );
+    t.assert_lane_untouched();
+}
+
+/// Row 816: the owner moves a lane after the kernel published it and before the spawn receipt
+/// named it, in the order a spawn and a concurrent move can interleave. The move found no claim
+/// to end yet; the receipt finds the move's record and ends the old parent's claim itself. With
+/// `back`, the owner moves the lane away and back to its parent first: that ended the spawn's
+/// delegation too. With `failed_write`, the receipt's write fails: Stop on the old parent then
+/// finds no accepted claim on the moved lane and succeeds.
+async fn spawn_receipt_after_moves(back: bool, failed_write: bool) {
+    let f = super::tests::fixture_with_run_profile(None, true, "claude", "claude");
+    let room = f.request.session_id.clone();
+    let orchestrator = f.request.target_agent_id.clone().unwrap();
+    let successor = {
+        let mut app = f.app.lock().await;
+        let successor = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(crate::agent::CreateAgentRequest::new(&room, "dev-stub"))
+            .unwrap();
+        crate::test_support::admit_room_test_turn(&mut app, &room, &orchestrator);
+        successor.id().to_owned()
+    };
+    // The spawn's steps up to publication: its intent names no agent yet.
+    let obligation = f
+        .state
+        .owned
+        .register_room_dispatch_obligation(&orchestrator, "delegate", None)
+        .unwrap();
+    assert!(obligation.is_some());
+    let lane = {
+        let mut sessions = f.state.owned.session_store.write();
+        f.state
+            .owned
+            .agent_store
+            .create_agent(
+                crate::agent::CreateAgentRequest::new(&room, "dev-stub")
+                    .with_parent_agent_id(&orchestrator),
+                &mut sessions,
+            )
+            .unwrap()
+    };
+    // The owner moves the published lane before its receipt.
+    let mut parents = vec![successor.clone()];
+    if back {
+        parents.push(orchestrator.clone());
+    }
+    for parent in parents {
+        f.state
+            .set_agent_parent(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                crate::local::SetAgentParentRequest {
+                    session_id: room.clone(),
+                    agent_id: lane.id().to_owned(),
+                    parent_agent_id: Some(parent),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // The spawn's receipt.
+    let store = &f.state.owned.durable_state_store;
+    if failed_write {
+        store.agent_ledger_sql_for_test(
+            "CREATE TRIGGER fail_spawn_release BEFORE UPDATE ON agent_registrations
+             BEGIN SELECT RAISE(FAIL, 'injected receipt failure'); END;",
+        );
+    }
+    let received = crate::runtime::room_dispatch_registration::spawn_receipt(
+        store,
+        obligation.as_deref(),
+        &lane,
+    );
+    if failed_write {
+        assert!(received.is_err(), "the injected failure reaches the spawn");
+        store.agent_ledger_sql_for_test("DROP TRIGGER fail_spawn_release;");
+        let task = store
+            .agent_tasks(Some(&room), Some(&orchestrator))
+            .unwrap()
+            .into_iter()
+            .find(|t| {
+                t.obligations
+                    .iter()
+                    .any(|o| Some(&o.id) == obligation.as_ref())
+            })
+            .unwrap();
+        let accepted: Vec<_> = task
+            .obligations
+            .iter()
+            .filter(|o| o.status == "open" && o.dispatch_state == "accepted")
+            .collect();
+        assert!(
+            accepted.is_empty(),
+            "back={back}: no accepted claim on the moved lane outlives the failed receipt: {accepted:?}"
+        );
+        // Stop on the old parent: its task ends with the resources it claims.
+        let Outcome::Task(cancelled) = store
+            .agent_lifecycle(Operation::CancelTask {
+                task: task.task_id.clone(),
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                revision: task.revision,
+            })
+            .unwrap()
+        else {
+            panic!("cancelled")
+        };
+        let stopped = f.state.cancel_agent_task_resources(&cancelled).await;
+        assert!(
+            stopped.is_ok(),
+            "back={back}: Stop on the old parent succeeds after the failed receipt: {stopped:?}"
+        );
+    } else {
+        received.unwrap();
+    }
+    let open: Vec<_> = f
+        .state
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&room), Some(&orchestrator))
+        .unwrap()
+        .into_iter()
+        .flat_map(|t| t.obligations)
+        .filter(|o| {
+            o.kind == "delegate"
+                && o.status == "open"
+                && o.resource_id.as_deref() == Some(lane.id())
+        })
+        .collect();
+    assert!(
+        open.is_empty(),
+        "back={back}: the old parent keeps no claim on the lane moved before its receipt: {open:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_spawn_receipt_after_the_lane_moved_ends_the_old_parents_claim() {
+    spawn_receipt_after_moves(false, false).await;
+}
+
+// Review P2 on #1870: a lane moved away and back before its spawn receipt.
+#[tokio::test]
+async fn a_spawn_receipt_after_the_lane_moved_away_and_back_ends_the_spawn_claim() {
+    spawn_receipt_after_moves(true, false).await;
+}
+
+// Review P1 on #1870: the receipt accepts and ends the moved lane's claim in one write, so a
+// failed write leaves no accepted claim behind for Stop on the old parent to trip over.
+#[tokio::test]
+async fn a_failed_spawn_receipt_after_the_lane_moved_leaves_stop_no_accepted_claim() {
+    spawn_receipt_after_moves(false, true).await;
+}
+
+// Review P1 on #1870: the old parent's claim survives a move whose release write failed; the
+// owner's retry of the same move ends it and the wait on the lane.
+#[tokio::test]
+async fn a_move_retried_after_its_release_failed_ends_the_old_parents_claim() {
+    let t = delegated_lane(true, false).await;
+    let store = &t.f.state.owned.durable_state_store;
+    store.agent_ledger_sql_for_test(
+        "CREATE TRIGGER fail_move_release BEFORE UPDATE ON agent_registrations
+         BEGIN SELECT RAISE(FAIL, 'injected release failure'); END;",
+    );
+    let failed =
+        t.f.state
+            .set_agent_parent(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                crate::local::SetAgentParentRequest {
+                    session_id: t.lane_room.clone(),
+                    agent_id: t.lane.clone(),
+                    parent_agent_id: t.successor.clone(),
+                },
+            )
+            .await;
+    assert!(failed.is_err(), "the release write fails once");
+    store.agent_ledger_sql_for_test("DROP TRIGGER fail_move_release;");
+    t.move_lane().await;
+    let after = store
+        .agent_task(&t.orchestrator_task.task_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        after.obligations.iter().all(|o| o.status != "open"),
+        "the retried move ends the old parent's claim: {:?}",
+        after.obligations
+    );
+    assert!(!store.agent_registration("reg-lane").unwrap().unwrap().live);
+    assert!(
+        store
+            .agent_inbox(&after.room_id, &t.orchestrator, 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "source_lost"),
+        "the wait on the moved lane ends with the retried move"
+    );
+    t.assert_lane_untouched();
+}

@@ -48,6 +48,29 @@ pub(crate) fn receipt(
     Ok(())
 }
 
+/// Records that `spawned` took up its parent's delegate obligation `id`. The owner may move the
+/// published agent before this receipt names it; that move's release then found no claim to end,
+/// and the receipt ends the claim itself, in its own transaction.
+pub(crate) fn spawn_receipt(
+    store: &DurableKernelStateStore,
+    id: Option<&str>,
+    spawned: &AgentInstance,
+) -> Result<(), DaemonError> {
+    let (Some(obligation), Some(parent)) = (id, spawned.parent_agent_id()) else {
+        return receipt(store, id, true, Some(spawned.id()));
+    };
+    store
+        .agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::SpawnReceipt {
+                parent: parent.into(),
+                delegate: spawned.id().into(),
+                obligation: obligation.into(),
+            },
+        )
+        .map_err(|error| dispatch_error(id, Some(true), Some(spawned.id()), error))?;
+    Ok(())
+}
+
 /// After effects, preserve their identity even if persistence/projection fails.
 /// Unknown acceptance must never be classified as a proven rejection.
 pub(crate) fn dispatch_error(
