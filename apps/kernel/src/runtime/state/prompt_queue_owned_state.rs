@@ -2096,6 +2096,9 @@ impl KernelRuntimeOwnedState {
         let session = self.session_store.get_session(session_id)?;
         let prompt = self.queued_prompt(&session, agent_id, prompt_id, "cancel queued prompt")?;
         Self::ensure_no_remote_steer_in_flight(&prompt, "cancel queued prompt")?;
+        // As an active turn's cancellation does, the workflow node it runs for stops and
+        // releases its workspace claim while the prompt is still there to match.
+        self.workflow_cancel_prompt(session_id, &prompt)?;
         self.end_cancelled_queued_prompt(&session, agent_id, attachment_id, prompt_id)
     }
 

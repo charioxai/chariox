@@ -751,6 +751,7 @@ const NODE_INSTRUCTIONS: &str = "Row664 node instructions: report the page title
 async fn workflow_loader_turn_before_a_restart(
     name: &str,
     config: &crate::config::DaemonConfig,
+    stopped_at: StoppedAt,
 ) -> LoaderTurn {
     let worktree = crate::test_support::TestWorktree::new(name);
     let mut app = crate::test_support::bootstrap_authenticated_app(config.clone()).unwrap();
@@ -882,7 +883,7 @@ async fn workflow_loader_turn_before_a_restart(
     assert_eq!(prompt.workflow_run_id(), Some(workflow_run.id()));
     assert!(prompt.hidden_system_context().contains(NODE_INSTRUCTIONS));
     drop(runtime);
-    stop_after_the_loader_call(router, &run, &prompt, StoppedAt::TurnEnded).await;
+    stop_after_the_loader_call(router, &run, &prompt, stopped_at).await;
     LoaderTurn {
         session_id: session.id().into(),
         agent_id: agent.id().into(),
@@ -900,7 +901,9 @@ async fn row664_a_restarted_workflow_continuation_keeps_its_node_instructions_an
     crate::test_support::isolated_env_test!();
     let _environment = crate::env_lock::lock();
     let config = room_agent_tools();
-    let turn = workflow_loader_turn_before_a_restart("row664-workflow", &config).await;
+    let turn =
+        workflow_loader_turn_before_a_restart("row664-workflow", &config, StoppedAt::TurnEnded)
+            .await;
     let (router, _token) = restarted_kernel(&config, &turn).await;
     let runtime = router.runtime_state();
     let (continuation, _) = recover_and_await_the_continuation(&runtime, &turn).await;
@@ -1689,12 +1692,19 @@ async fn row664_a_workflow_turn_behind_a_cancelled_continuation_starts_on_a_work
 /// waits in the queue while the restarted kernel's provider starts, and the owner's Stop ends the
 /// parked task. The Stop removes that task's own queue entry although it is a workflow prompt, so
 /// the provider's readiness never starts, echoes or fails it in the Room, and the Stop succeeds.
+/// Review r9d P1: the Stop also stops the workflow node, once, and releases its workspace claim,
+/// as the cancellation of an active turn does.
 #[tokio::test]
 async fn row664_a_stop_of_a_queued_workflow_continuation_removes_it_before_the_provider_is_ready() {
     crate::test_support::isolated_env_test!();
     let _environment = crate::env_lock::lock();
     let config = room_agent_tools();
-    let turn = workflow_loader_turn_before_a_restart("row664-workflow-stop", &config).await;
+    let turn = workflow_loader_turn_before_a_restart(
+        "row664-workflow-stop",
+        &config,
+        StoppedAt::TaskBound,
+    )
+    .await;
     let continuation_id = format!("task-catalog:{}", turn.prompt_id);
     let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
     let runtime = router.runtime_state();
@@ -1711,6 +1721,12 @@ async fn row664_a_stop_of_a_queued_workflow_continuation_removes_it_before_the_p
         .expect("the workflow continuation waits for the starting provider")
         .clone();
     assert!(queued.workflow_run_id().is_some(), "{queued:?}");
+    assert_the_workflow_run_goes_on(&runtime, &turn, &queued);
+    // On a kernel that stayed up the node holds its workspace claim while its turn waits.
+    runtime
+        .owned
+        .ensure_workflow_prompt_workspace_claim(&turn.session_id, &queued)
+        .unwrap();
     let request = crate::local::CancelActivePromptRequest {
         session_id: turn.session_id.clone(),
         attachment_id: runtime
@@ -1781,7 +1797,85 @@ async fn row664_a_stop_of_a_queued_workflow_continuation_removes_it_before_the_p
         crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
         "{task:?}"
     );
+    assert_the_workflow_node_was_stopped_once(&runtime, &turn, &queued);
     runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// The workflow run `continuation` continues is still Running: the loader turn was active
+/// when the kernel stopped, so the restart kept its run.
+fn assert_the_workflow_run_goes_on(
+    runtime: &KernelRuntimeState,
+    turn: &LoaderTurn,
+    continuation: &crate::session::PromptQueueItem,
+) {
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let run = session
+        .workflow_run(continuation.workflow_run_id().expect("a workflow turn"))
+        .expect("the workflow run");
+    assert_eq!(
+        run.status(),
+        crate::session::WorkflowRunStatus::Running,
+        "{run:?}"
+    );
+}
+
+/// The node `continuation` ran for is Stopped, as an active turn's cancellation leaves it, with
+/// its run, once, and its workspace claim is released.
+fn assert_the_workflow_node_was_stopped_once(
+    runtime: &KernelRuntimeState,
+    turn: &LoaderTurn,
+    continuation: &crate::session::PromptQueueItem,
+) {
+    let run_id = continuation.workflow_run_id().expect("a workflow turn");
+    let node_run_id = continuation
+        .workflow_node_run_id()
+        .expect("a workflow node turn");
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let run = session.workflow_run(run_id).expect("the workflow run");
+    let node = run
+        .node_runs()
+        .iter()
+        .find(|node| node.id() == node_run_id)
+        .expect("the node run");
+    assert_eq!(
+        (run.status(), node.status()),
+        (
+            crate::session::WorkflowRunStatus::Stopped,
+            crate::session::WorkflowNodeRunStatus::Stopped
+        ),
+        "{run:?}"
+    );
+    let owner = format!("{run_id}:{node_run_id}");
+    assert!(
+        !runtime.owned.prompt_workspace_claims.any_matching(|claim| {
+            claim.session_id == turn.session_id
+                && claim.attachment_id.as_deref() == Some(owner.as_str())
+                && claim.operation == "workflow_node_dispatch"
+        }),
+        "the stopped node released its workspace claim"
+    );
+    let stopped_notices = runtime
+        .owned
+        .operational_history_store
+        .load_session_events(&turn.session_id, None)
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            event
+                .content
+                .as_deref()
+                .is_some_and(|content| content == format!("Workflow run `{run_id}` was stopped."))
+        })
+        .count();
+    assert_eq!(stopped_notices, 1, "the node is stopped once");
 }
 
 /// The loader turn's task is Working under its continuation prompt.
