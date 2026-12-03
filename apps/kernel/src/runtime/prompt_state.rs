@@ -855,6 +855,7 @@ impl PromptStateOwner {
             // Its backlog reserves admission until the oldest turn is activated.
             !force_queue
                 && !profile_transition_pending
+                && !self.holds_ended_turn(session.id(), &agent_id)
                 && state.active_prompt.is_none()
                 && (state.queued_prompts.is_empty()
                     || backlog_parked
@@ -1600,6 +1601,7 @@ impl PromptStateOwner {
                 .expect("prompt state owner lock should not be poisoned");
         if owner.execution_transition_pending(&PromptStateKey::new(session.id(), agent_id))
             || owner.agent_profile_waiting_for_settlement(agent_id)
+            || self.holds_ended_turn(session.id(), agent_id)
         {
             return Ok(None);
         }
@@ -1624,6 +1626,7 @@ impl PromptStateOwner {
                 .expect("prompt state owner lock should not be poisoned");
         if owner.execution_transition_pending(&PromptStateKey::new(session.id(), agent_id))
             || owner.agent_profile_waiting_for_settlement(agent_id)
+            || self.holds_ended_turn(session.id(), agent_id)
         {
             return Ok(None);
         }
@@ -2322,6 +2325,10 @@ impl PromptStateOwner {
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .expect("prompt state owner lock should not be poisoned");
         owner.states.retain(|key, _| key.session_id != session_id);
+        self.ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|key, _| key.session_id != session_id);
     }
 
     pub(crate) fn remove_agent(&self, session_id: &str, agent_id: &str) {
@@ -2330,6 +2337,10 @@ impl PromptStateOwner {
                 .expect("prompt state owner lock should not be poisoned");
         let key = PromptStateKey::new(session_id, agent_id);
         owner.states.remove(&key);
+        self.ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
     }
 
     fn remove_queued_prompts_matching(
@@ -3914,6 +3925,15 @@ impl PromptStateOwner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&PromptStateKey::new(session_id, agent_id))
             .cloned()
+    }
+
+    /// The agent's next turn waits while the turn before it is held: it starts after that turn's
+    /// outcome is published, never before.
+    fn holds_ended_turn(&self, session_id: &str, agent_id: &str) -> bool {
+        self.ended_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&PromptStateKey::new(session_id, agent_id))
     }
 
     /// Every held ended turn, as (session, agent, turn).

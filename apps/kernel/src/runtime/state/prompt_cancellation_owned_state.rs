@@ -197,7 +197,7 @@ impl KernelRuntimeOwnedState {
             true,
         )?;
         Ok(self
-            .publish_ended_turn(session_id, agent_id, cancelled.id())
+            .publish_ended_turn(session_id, agent_id, cancelled.id())?
             .map_or(cancelled, |ended_turn| ended_turn.prompt))
     }
 
@@ -230,81 +230,115 @@ impl KernelRuntimeOwnedState {
             activity_mutation,
             true,
         )?;
-        Ok(self.publish_ended_turn(session_id, agent_id, prompt_id))
+        let settled = self.publish_ended_turn(session_id, agent_id, prompt_id)?;
+        if settled.is_some() {
+            self.store_settled_prompt_state(session_id, agent_id, prompt_id);
+        }
+        Ok(settled)
     }
 
-    /// A removal written before the last exit carries the settlement of the turn it ended: the
-    /// turn ends here as it would have, unless its outcome was published before the exit. Runs
-    /// before startup promotes idle queues, so the next turn starts after it.
+    /// A stored state written before the last exit carries the settlement of the turn it ended:
+    /// one whose outcome history already holds is let go; any other goes to the settlement's retry
+    /// (the reaper), which ends it as it would have, however long storage takes to recover. The
+    /// agent's queue waits for it (`PromptStateOwner::holds_ended_turn`).
     pub(super) fn settle_ended_turns_after_restart(&self) {
         for (session_id, agent_id, ended_turn) in self.prompt_state_owner.held_ended_turns() {
-            let prompt_id = ended_turn.prompt.id();
-            let settled = match self.operational_history_store.load_prompt_settlement_event(
+            let prompt_id = ended_turn.prompt.id().to_string();
+            if matches!(
+                self.operational_history_store.load_prompt_settlement_event(
+                    &session_id,
+                    &agent_id,
+                    &prompt_id,
+                ),
+                Ok(Some(_))
+            ) {
+                if self
+                    .prompt_state_owner
+                    .release_ended_turn(&session_id, &agent_id, &prompt_id)
+                    .is_some()
+                {
+                    self.store_settled_prompt_state(&session_id, &agent_id, &prompt_id);
+                }
+                continue;
+            }
+            self.retry_held_turn_settlement(
                 &session_id,
                 &agent_id,
-                prompt_id,
-            ) {
-                // Published before the exit.
-                Ok(Some(_)) => {
-                    self.prompt_state_owner
-                        .release_ended_turn(&session_id, &agent_id, prompt_id);
-                    Ok(())
-                }
-                Ok(None) => self
-                    .settle_ended_turn(&session_id, &agent_id, prompt_id)
-                    .map(|_| ()),
-                Err(error) => Err(error),
-            }
-            // Stored without it, a later start does not see the turn again.
-            .and_then(|()| {
-                self.session_store
-                    .get_session(&session_id)
-                    .and_then(|session| self.persist_prompt_session_state(&session, &agent_id))
-            });
-            if let Err(error) = settled {
-                crate::logging::warn_with_fields(
-                    "durable_state.recovery",
-                    "could not settle a turn ended before the restart",
-                    serde_json::json!({
-                        "session_id": session_id,
-                        "agent_id": agent_id,
-                        "prompt_id": prompt_id,
-                        "error": error.to_string(),
-                    }),
-                );
-            }
+                &prompt_id,
+                ended_turn.provider_run_id.as_deref().unwrap_or_default(),
+                0,
+            );
         }
     }
 
-    /// Records the held ended turn's outcome and completion, then lets it go. The outcome is
-    /// recorded only once the removal is durable; publish again so the idle state names the turn
-    /// it ended.
+    /// Records the held ended turn's outcome and completion, unless history already holds it
+    /// from an earlier attempt, then lets it go. The outcome is recorded only once the removal is
+    /// durable; publish again so the idle state names the turn it ended.
     fn publish_ended_turn(
         &self,
         session_id: &str,
         agent_id: &str,
         prompt_id: &str,
-    ) -> Option<crate::durable_prompt_state::EndedTurnSettlement> {
-        let ended_turn = self
+    ) -> Result<Option<crate::durable_prompt_state::EndedTurnSettlement>, DaemonError> {
+        let Some(ended_turn) = self
             .prompt_state_owner
-            .release_ended_turn(session_id, agent_id, prompt_id)?;
-        match ended_turn.failure.clone() {
-            Some(failure) => self.record_failed_prompt_settlement(
-                session_id,
-                agent_id,
-                &ended_turn.prompt,
-                ended_turn.provider_run_id.as_deref(),
-                failure,
-            ),
-            None => self.record_cancelled_prompt_settlement(
-                session_id,
-                agent_id,
-                &ended_turn.prompt,
-                ended_turn.provider_run_id.as_deref(),
-            ),
+            .held_ended_turn(session_id, agent_id)
+            .filter(|ended_turn| ended_turn.prompt.id() == prompt_id)
+        else {
+            return Ok(None);
+        };
+        if self
+            .operational_history_store
+            .load_prompt_settlement_event(session_id, agent_id, prompt_id)?
+            .is_none()
+        {
+            match ended_turn.failure.clone() {
+                Some(failure) => self.record_failed_prompt_settlement(
+                    session_id,
+                    agent_id,
+                    &ended_turn.prompt,
+                    ended_turn.provider_run_id.as_deref(),
+                    failure,
+                ),
+                None => self.record_cancelled_prompt_settlement(
+                    session_id,
+                    agent_id,
+                    &ended_turn.prompt,
+                    ended_turn.provider_run_id.as_deref(),
+                ),
+            }
         }
+        // Only one caller gets it, so its queue is promoted once.
+        let Some(ended_turn) = self
+            .prompt_state_owner
+            .release_ended_turn(session_id, agent_id, prompt_id)
+        else {
+            return Ok(None);
+        };
         let _ = self.session_snapshot(session_id);
-        Some(ended_turn)
+        Ok(Some(ended_turn))
+    }
+
+    /// The record that ends a settled turn for replay: the agent's state stored without it.
+    /// Should this write fail, the next state written ends it, or the next start, which finds its
+    /// outcome in history.
+    fn store_settled_prompt_state(&self, session_id: &str, agent_id: &str, prompt_id: &str) {
+        if let Err(error) = self
+            .session_store
+            .get_session(session_id)
+            .and_then(|session| self.persist_prompt_session_state(&session, agent_id))
+        {
+            crate::logging::warn_with_fields(
+                "durable_state.recovery",
+                "could not store a settled turn's prompt state",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": prompt_id,
+                    "error": error.to_string(),
+                }),
+            );
+        }
     }
 
     pub(super) fn finalize_local_prompt_cancellation_with_queued_advance(

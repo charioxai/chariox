@@ -2223,6 +2223,145 @@ mod tests {
         );
     }
 
+    // Review P1 on #1849 (r10a): the staged model change that ends the refused turn still cannot
+    // be written when the kernel starts again. Startup hands the turn to its settlement's retry
+    // and the queue waits; once storage recovers, without another restart, the retry ends the
+    // turn failed, once, applies the change and only then promotes the queue.
+    #[tokio::test]
+    async fn a_refused_turn_whose_settlement_still_fails_at_startup_is_settled_by_its_retry() {
+        let fixture = running_workflow_fixture("refusal-restart-profile-fault").await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, next_id, connection) =
+            refused_turn_whose_settlement_fails_after_its_removal(&fixture).await;
+        connection
+            .execute_batch("DROP TRIGGER fail_staged_profile_append;")
+            .expect("staged profile failure trigger should clear");
+        drop(connection);
+
+        let fixture = restarted(fixture).await;
+        // The change is staged again, and its write still fails through startup.
+        let connection = install_staged_profile_failure(&fixture, &agent_id);
+        let _recovery = fixture.runtime.spawn_durable_restart_recovery();
+        assert_turn_waits_for_its_settlement(&fixture, &agent_id, &prompt_id, &next_id).await;
+
+        connection
+            .execute_batch("DROP TRIGGER fail_staged_profile_append;")
+            .expect("staged profile failure trigger should clear");
+        let follow_ups = settled_by_retry(&fixture, &agent_id, &prompt_id).await;
+        assert_eq!(
+            fixture
+                .runtime
+                .owned
+                .agent_store
+                .get_agent(&agent_id)
+                .unwrap()
+                .model(),
+            Some("staged-model"),
+            "the staged change applies once the turn ended"
+        );
+        assert_settled_once_then_promoted(&fixture, &agent_id, &prompt_id, &next_id, follow_ups)
+            .await;
+    }
+
+    /// Startup handed the held turn to its settlement's retry, which cannot finish yet: through
+    /// startup and the retry's first attempts the turn stays held and stored, history has no
+    /// outcome for it and the agent's queue does not move.
+    async fn assert_turn_waits_for_its_settlement(
+        fixture: &WorkflowFailureFixture,
+        agent_id: &str,
+        prompt_id: &str,
+        next_id: &Option<String>,
+    ) {
+        let owned = &fixture.runtime.owned;
+        let mut follow_ups = WorkflowPromptDispatches::default();
+        let attempts = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < attempts {
+            follow_ups.extend(owned.reap_structured_prompt_jobs());
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            owned
+                .operational_history_store
+                .load_prompt_settlement_event(&fixture.session_id, agent_id, prompt_id)
+                .unwrap()
+                .is_none(),
+            "the turn's outcome waits for storage"
+        );
+        assert_eq!(
+            stored_prompt_state(fixture, agent_id)["ended_turn"]["prompt"]["id"].as_str(),
+            Some(prompt_id),
+            "the stored state still carries the turn's settlement"
+        );
+        assert!(
+            follow_ups.project_queue_promotions.is_empty(),
+            "nothing is promoted before the turn is settled"
+        );
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert_eq!(
+            owned
+                .prompt_state_owner
+                .activate_next_queued_prompt_for_dispatch(&session, agent_id, None)
+                .unwrap()
+                .map(|prompt| prompt.id().to_string()),
+            None,
+            "the agent's queue waits for the turn's outcome"
+        );
+        assert_eq!(
+            owned
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            *next_id,
+            "the accepted prompt is still queued"
+        );
+    }
+
+    /// The retry recorded the refusal once, promoted the queue once, and the head may start now.
+    async fn assert_settled_once_then_promoted(
+        fixture: &WorkflowFailureFixture,
+        agent_id: &str,
+        prompt_id: &str,
+        next_id: &Option<String>,
+        follow_ups: WorkflowPromptDispatches,
+    ) {
+        assert_eq!(
+            recorded_settlement_status(fixture, agent_id, prompt_id)
+                .await
+                .as_deref(),
+            Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str()),
+            "the turn ends with the refusal"
+        );
+        assert_eq!(settlement_event_count(fixture, agent_id, prompt_id), 1);
+        assert_eq!(
+            follow_ups.project_queue_promotions,
+            vec![(fixture.session_id.clone(), agent_id.to_string())],
+            "the ended turn's queue is promoted once, after its outcome"
+        );
+        let owned = &fixture.runtime.owned;
+        assert!(
+            stored_prompt_state(fixture, agent_id)
+                .get("ended_turn")
+                .is_none(),
+            "a later start does not settle the turn again"
+        );
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert_eq!(
+            owned
+                .prompt_state_owner
+                .activate_next_queued_prompt_for_dispatch(&session, agent_id, None)
+                .unwrap()
+                .map(|prompt| prompt.id().to_string()),
+            *next_id,
+            "the queue head starts once the turn is settled"
+        );
+    }
+
     // #1849 (lead, after r8x): the refused step's failure commits and releases its workspace
     // claim in the first pass, whose turn removal then fails. A second workflow refused for that
     // claim starts through the kernel's contended-claim wake, and the retried settlement still

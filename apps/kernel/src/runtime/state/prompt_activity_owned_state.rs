@@ -111,6 +111,15 @@ impl KernelRuntimeOwnedState {
             .provider_store
             .drain_finished_structured_prompt_submit_jobs()
         {
+            // The retry of a held turn's settlement: its delivery was handled before the removal.
+            if self
+                .prompt_state_owner
+                .held_ended_turn(&finished.session_id, &finished.agent_id)
+                .is_some_and(|ended_turn| ended_turn.prompt.id() == finished.prompt_id)
+            {
+                follow_ups.extend(self.settle_ended_structured_prompt_submit(finished));
+                continue;
+            }
             if matches!(
                 &finished.result,
                 Err(DaemonError::IdleProviderProcessExited { .. })
@@ -445,10 +454,26 @@ impl KernelRuntimeOwnedState {
                         "error": settlement_error.to_string(),
                     }),
                 );
-                // The turn keeps its prompt, claim and activity, and the kernel's durable mark
-                // for restart recovery; this same settlement runs again once its writes land,
-                // and its success arm promotes the queue.
-                if crate::durable_state::is_retryable_durable_write_error(&settlement_error) {
+                // A turn whose removal is durable failed, and its settlement's retry ends it and
+                // promotes the queue. Otherwise the turn keeps its prompt, claim and activity,
+                // and the kernel's durable mark for restart recovery; this same settlement runs
+                // again once its writes land, and its success arm promotes the queue.
+                if self.retry_held_turn_settlement(
+                    &finished.session_id,
+                    &finished.agent_id,
+                    &finished.prompt_id,
+                    &finished.provider_run_id,
+                    settlement_retry_attempt,
+                ) {
+                    self.record_failed_request(
+                        &finished.session_id,
+                        &finished.provider_run_id,
+                        &finished.agent_id,
+                        &failed_prompt,
+                        failure.as_ref(),
+                    );
+                } else if crate::durable_state::is_retryable_durable_write_error(&settlement_error)
+                {
                     self.provider_store
                         .schedule_finished_structured_prompt_submit_retry(
                             crate::provider::FinishedProviderPromptSubmitJob {
@@ -478,17 +503,50 @@ impl KernelRuntimeOwnedState {
         follow_ups
     }
 
-    /// The retry of a refused delivery whose turn removal was written before its settlement
-    /// failed: the settlement finishes from the removal's record, and the queue is promoted as
-    /// the first pass would have.
+    /// Hands a held turn's settlement to its retry, which ends the turn and promotes the agent's
+    /// queue however long storage takes; that queue waits until then. False when `prompt_id` is
+    /// not held.
+    pub(super) fn retry_held_turn_settlement(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        provider_run_id: &str,
+        settlement_retry_attempt: u32,
+    ) -> bool {
+        if self
+            .prompt_state_owner
+            .held_ended_turn(session_id, agent_id)
+            .is_none_or(|ended_turn| ended_turn.prompt.id() != prompt_id)
+        {
+            return false;
+        }
+        self.provider_store
+            .schedule_finished_structured_prompt_submit_retry(
+                crate::provider::FinishedProviderPromptSubmitJob {
+                    session_id: session_id.to_string(),
+                    provider_run_id: provider_run_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                    prompt_id: prompt_id.to_string(),
+                    result: Err(DaemonError::LocalTransport {
+                        operation: "durable_state.settle_ended_turn",
+                        message: "the ended turn's settlement is not published yet".to_string(),
+                    }),
+                    settlement_retry_attempt,
+                    failure_reported: true,
+                },
+            );
+        true
+    }
+
+    /// The retry of a turn whose removal was written before its settlement finished (a failure
+    /// after that commit, or a restart): the settlement finishes from the removal's record, and the
+    /// queue is promoted as the first pass would have. It runs again while the turn is held.
     fn settle_ended_structured_prompt_submit(
         &self,
         finished: crate::provider::FinishedProviderPromptSubmitJob,
     ) -> WorkflowPromptDispatches {
         let mut follow_ups = WorkflowPromptDispatches::default();
-        let Err(error) = &finished.result else {
-            return follow_ups;
-        };
         let ended_turn = match self.settle_ended_turn(
             &finished.session_id,
             &finished.agent_id,
@@ -508,39 +566,24 @@ impl KernelRuntimeOwnedState {
                         "error": settlement_error.to_string(),
                     }),
                 );
-                if crate::durable_state::is_retryable_durable_write_error(&settlement_error) {
-                    self.provider_store
-                        .schedule_finished_structured_prompt_submit_retry(finished);
-                }
+                self.provider_store
+                    .schedule_finished_structured_prompt_submit_retry(finished);
                 return follow_ups;
             }
         };
-        let _ = self
-            .agent_store
-            .set_agent_state(&finished.agent_id, crate::agent::AgentState::Error);
+        // The first pass reported the failure when it handed the turn over.
+        if ended_turn.failure.is_some() {
+            let _ = self
+                .agent_store
+                .set_agent_state(&finished.agent_id, crate::agent::AgentState::Error);
+        }
         let released_claim = self.clear_prompt_activity(&finished.provider_run_id);
-        self.record_failed_request(
-            &finished.session_id,
-            &finished.provider_run_id,
-            &finished.agent_id,
-            &ended_turn.prompt,
-            ended_turn.failure.as_ref(),
-        );
         follow_ups
             .project_queue_promotions
             .push((finished.session_id.clone(), finished.agent_id.clone()));
         if released_claim {
             follow_ups.extend(self.workflow_retry_blocked_claims());
         }
-        let recipients = self
-            .attachment_store
-            .list_session_attachment_ids(&finished.session_id);
-        self.record_notice(
-            &finished.session_id,
-            Some(&finished.provider_run_id),
-            recipients,
-            format!("Prompt dispatch failed after acknowledgement: {error}"),
-        );
         follow_ups
     }
 
