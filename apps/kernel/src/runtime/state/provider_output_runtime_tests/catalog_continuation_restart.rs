@@ -1300,9 +1300,9 @@ enum AheadTurnEnds {
 
 /// Review 1882 r8 P2 (prompt_queue_owned_state.rs:794): the owner cancels the queued
 /// continuation while an ordinary turn of theirs runs ahead of it, and the kernel stops between
-/// the cancellation's task write and its queue write. After the restart the ordinary turn goes on
-/// with the cancelled entry still behind it. When that turn ends, the entry leaves without a
-/// start, an echo or a failed dispatch in the Room, and the request queued after it runs.
+/// the cancellation's task write and its queue write. Restart recovery drops the entry before the
+/// ordinary turn goes on; when that turn ends, the entry never starts, echoes or fails a dispatch
+/// in the Room, and the request queued after it runs.
 async fn a_cancelled_continuation_behind_an_active_turn_never_starts(
     name: &str,
     ends: AheadTurnEnds,
@@ -1335,10 +1335,10 @@ async fn a_cancelled_continuation_behind_an_active_turn_never_starts(
         .get_session(&turn.session_id)
         .unwrap();
     assert!(
-        session
+        !session
             .queued_prompts_for_agent(&turn.agent_id)
             .is_some_and(|queued| queued.iter().any(|prompt| prompt.id() == continuation_id)),
-        "the cancelled continuation is still queued after the restart"
+        "restart recovery drops the cancelled continuation"
     );
     let requester = runtime
         .owned
@@ -1531,6 +1531,158 @@ async fn row664_a_cancelled_continuation_behind_a_cancelled_turn_never_starts() 
         AheadTurnEnds::Cancelled,
     )
     .await;
+}
+
+/// Review 1882 r9 P1 (prompt.rs:446): as above, with a workflow node's turn queued behind the
+/// cancelled continuation. When the owner's ordinary turn ends, the node's turn starts on a
+/// workflow-scoped provider run, not on the ordinary run that never listed the workflow tools.
+#[tokio::test]
+async fn row664_a_workflow_turn_behind_a_cancelled_continuation_starts_on_a_workflow_run() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = loader_turn_before_a_restart(
+        "row664-workflow-behind-cancelled",
+        &config,
+        StoppedAt::TaskBound,
+    )
+    .await;
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    {
+        let (router, _started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+        let runtime = router.runtime_state();
+        runtime.recover_durable_runtime_after_restart().await;
+        await_the_continuation_in_the_room(&runtime, &turn).await;
+        // The cancellation's task write, and the kernel stops before its queue write.
+        runtime
+            .owned
+            .withdraw_queued_catalog_continuation(
+                &turn.session_id,
+                &turn.agent_id,
+                &continuation_id,
+            )
+            .unwrap();
+        runtime.shutdown_cleanup().await.unwrap();
+    }
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    runtime.recover_durable_runtime_after_restart().await;
+    // The node's turn launches an inert provider.
+    runtime
+        .with_app_side_effect(|app| {
+            app.agents_mut()
+                .set_agent_runtime_profile_with_account_profile(
+                    &turn.agent_id,
+                    "dev-stub",
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                )
+        })
+        .await
+        .unwrap();
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let requester = runtime
+        .owned
+        .attach(crate::attachment::AttachRequest::new(
+            &turn.session_id,
+            "row664-owner",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap()
+        .id()
+        .to_string();
+    runtime
+        .owned
+        .prompt_state_owner
+        .activate_prompt(
+            &session,
+            crate::session::PromptQueueItem::new(
+                "row664-ahead",
+                &requester,
+                &turn.agent_id,
+                "an ordinary request",
+                crate::session::PromptStatus::Running,
+            ),
+        )
+        .unwrap();
+    let workflow_run = runtime
+        .with_app_side_effect(|app| {
+            let mut sessions = app.sessions_mut();
+            let workflow =
+                sessions.create_workflow(&turn.session_id, Some("row664-behind".into()))?;
+            let node =
+                sessions.add_workflow_node(&turn.session_id, workflow.id(), &turn.agent_id)?;
+            let endpoint = sessions.create_workflow_endpoint(
+                &turn.session_id,
+                workflow.id(),
+                node.id(),
+                Some("entry".into()),
+            )?;
+            sessions.invoke_workflow_endpoint(
+                &turn.session_id,
+                workflow.id(),
+                endpoint.id(),
+                Some("the node's request".into()),
+            )
+        })
+        .await
+        .unwrap();
+    runtime
+        .owned
+        .workflow_schedule_entry_node(&turn.session_id, &workflow_run)
+        .unwrap();
+    runtime.finish_provider_launch(&started, None).await;
+    let settlement = runtime
+        .settle_owned_provider_prompt(&turn.session_id, started.run.id(), true, false, true)
+        .await
+        .expect("the ordinary turn settles");
+    assert!(settlement.had_active_prompt);
+    let node_turn = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let sequence = runtime
+                .owned
+                .session_projection
+                .session_change_sequence(&turn.session_id);
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(&turn.session_id)
+                .unwrap();
+            if let Some(active) = session
+                .active_prompt_for_agent(&turn.agent_id)
+                .filter(|prompt| prompt.workflow_run_id() == Some(workflow_run.id()))
+            {
+                break active.clone();
+            }
+            runtime
+                .owned
+                .session_projection
+                .wait_for_session_change_after(&turn.session_id, sequence)
+                .await;
+        }
+    })
+    .await
+    .expect("the node's turn starts");
+    let run = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&turn.session_id, &turn.agent_id)
+        .expect("the node's turn has a provider run");
+    assert!(
+        run.id() != started.run.id() && run.workflow_tools_enabled(),
+        "the node's turn {} starts on a workflow-scoped run, not the ordinary run {}: got {} (workflow tools {})",
+        node_turn.id(),
+        started.run.id(),
+        run.id(),
+        run.workflow_tools_enabled(),
+    );
+    runtime.shutdown_cleanup().await.unwrap();
 }
 
 /// The loader turn's task is Working under its continuation prompt.

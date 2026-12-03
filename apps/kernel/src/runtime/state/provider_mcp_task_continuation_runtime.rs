@@ -341,57 +341,59 @@ impl KernelRuntimeOwnedState {
         })
     }
 
-    /// The head of `agent`'s queue that a promotion may start. A catalog continuation at the head
-    /// whose task was cancelled leaves first, without starting, as the owner asked: the kernel
-    /// stopped after the owner's cancellation of the entry ended its task and before the entry
-    /// left the queue. Every queue promotion takes its head from here.
-    pub(super) fn promotable_queue_head(
-        &self,
-        room: &str,
-        agent: &str,
-    ) -> Result<Option<crate::session::PromptQueueItem>, DaemonError> {
-        loop {
-            let session = self.session_store.get_session(room)?;
-            let Some(head) = self
-                .prompt_state_owner
-                .peek_next_queued_prompt(&session, agent)
-            else {
-                return Ok(None);
-            };
-            if !self.catalog_continuation_was_cancelled(room, agent, &head)? {
-                return Ok(Some(head));
+    /// Restart recovery, before any queue head is read: drops every queued catalog continuation
+    /// whose task is Cancelled. The owner's cancellation of the entry ends its task and then
+    /// removes the entry; a kernel stop between those writes left the entry queued. It leaves
+    /// without starting, as the owner asked, and without a history row or an echo.
+    pub(super) fn drop_cancelled_catalog_continuations(&self) -> Result<(), DaemonError> {
+        let queued: Vec<(String, String, String)> = self
+            .session_store
+            .read()
+            .all_session_refs()
+            .flat_map(|session| {
+                session
+                    .prompt_states()
+                    .iter()
+                    .flat_map(|(agent, prompt_state)| {
+                        prompt_state
+                            .queued_prompts()
+                            .iter()
+                            .filter(|prompt| prompt.id().starts_with("task-catalog:"))
+                            .map(|prompt| {
+                                (
+                                    session.id().to_owned(),
+                                    agent.clone(),
+                                    prompt.id().to_owned(),
+                                )
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (room, agent, id) in queued {
+            let cancelled = self
+                .durable_state_store
+                .agent_tasks(Some(&room), Some(&agent))?
+                .iter()
+                .any(|task| {
+                    task.state == crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+                        && (task.prompt_id == id || task.pending_prompt_id.as_deref() == Some(&id))
+                });
+            if !cancelled {
+                continue;
             }
+            let session = self.session_store.get_session(&room)?;
             if self
                 .prompt_state_owner
-                .remove_queued_prompt(&session, agent, head.id())
+                .remove_queued_prompt(&session, &agent, &id)
                 .is_some()
             {
                 let (active_prompt, queued_prompts) =
-                    self.prompt_state_owner.state_parts(&session, agent);
-                self.mirror_prompt_owner_agent_state(room, agent, active_prompt, queued_prompts)?;
+                    self.prompt_state_owner.state_parts(&session, &agent);
+                self.mirror_prompt_owner_agent_state(&room, &agent, active_prompt, queued_prompts)?;
             }
         }
-    }
-
-    /// The queued entry `prompt` is a catalog continuation whose task was cancelled.
-    pub(super) fn catalog_continuation_was_cancelled(
-        &self,
-        room: &str,
-        agent: &str,
-        prompt: &crate::session::PromptQueueItem,
-    ) -> Result<bool, DaemonError> {
-        let id = prompt.id();
-        if !id.starts_with("task-catalog:") {
-            return Ok(false);
-        }
-        Ok(self
-            .durable_state_store
-            .agent_tasks(Some(room), Some(agent))?
-            .iter()
-            .any(|task| {
-                task.state == crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
-                    && (task.prompt_id == id || task.pending_prompt_id.as_deref() == Some(id))
-            }))
+        Ok(())
     }
 
     /// Cancels the task of `room`'s `agent` whose owed continuation `owes` matches, as a

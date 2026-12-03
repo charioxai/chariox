@@ -440,22 +440,6 @@ impl KernelRuntimeOwnedState {
         if provider_run.state() != crate::provider::ProviderRunState::Running {
             return Ok(None);
         }
-        let promotable_head;
-        let next_queued_prompt =
-            if self.catalog_continuation_was_cancelled(session_id, agent_id, next_queued_prompt)? {
-                promotable_head = self.promotable_queue_head(session_id, agent_id)?;
-                let Some(head) = promotable_head.as_ref() else {
-                    return self.complete_local_prompt_without_advance_if_matches(
-                        session_id,
-                        agent_id,
-                        Some(&provider_run_id),
-                        expected_prompt_id,
-                    );
-                };
-                head
-            } else {
-                next_queued_prompt
-            };
         let completed = self.prompt_state_owner.complete_active_prompt_if_matches(
             &session,
             agent_id,

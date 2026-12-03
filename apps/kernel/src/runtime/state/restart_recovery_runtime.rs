@@ -142,6 +142,7 @@ impl KernelRuntimeState {
         // A steer that was being handed to the provider when the kernel stopped
         // may already be in its turn: drop it before recovery can promote it.
         self.owned.reconcile_inactive_local_steers();
+        self.drop_cancelled_catalog_continuations();
         // Recovery belongs only to work that survived this kernel restart.
         // Keep that identity set fixed across the retry window so prompts
         // accepted after startup can never be mistaken for orphaned work.
@@ -599,6 +600,7 @@ impl KernelRuntimeState {
     pub(crate) async fn recover_durable_runtime_after_restart(
         &self,
     ) -> DurableRestartRecoverySummary {
+        self.drop_cancelled_catalog_continuations();
         self.recover_child_completions()
             .await
             .expect("worker answer recovery");
@@ -610,6 +612,18 @@ impl KernelRuntimeState {
             &queued_recovery_targets,
         )
         .await
+    }
+
+    /// An owner's cancellation of a queued catalog continuation that the kernel stopped inside
+    /// is finished before any queue head is read, so no promotion meets the entry.
+    fn drop_cancelled_catalog_continuations(&self) {
+        if let Err(error) = self.owned.drop_cancelled_catalog_continuations() {
+            crate::logging::error_with_fields(
+                "durable_state.recovery",
+                "could not drop cancelled queued catalog continuations",
+                serde_json::json!({"error": error.to_string()}),
+            );
+        }
     }
 
     fn durable_restart_recovery_targets(&self) -> BTreeSet<DurableRestartRecoveryTarget> {

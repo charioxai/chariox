@@ -760,10 +760,13 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         }
         let (session, next_prompt) = loop {
-            let Some(next_prompt) = self.promotable_queue_head(session_id, agent_id)? else {
+            let session = self.session_store.get_session(session_id)?;
+            let Some(next_prompt) = self
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, agent_id)
+            else {
                 return Ok(None);
             };
-            let session = self.session_store.get_session(session_id)?;
             if next_prompt.remote_steer_reserved()
                 || expected_queue_id.is_some_and(|id| id != next_prompt.id())
             {
