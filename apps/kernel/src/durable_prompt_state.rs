@@ -53,7 +53,7 @@ impl DurablePromptStateEventPayload {
     }
 
     /// The agent's stored prompt state: the Room's turns and the ended turn `prompts` holds until
-    /// its settlement is published. Every prompt-state append is built here, so no writer drops a
+    /// its settlement is published, or whose removal is being written. Every prompt-state append is built here, so no writer drops a
     /// held settlement and replay clears one only from a state written after its publication.
     pub(crate) fn capture(
         session: &RuntimeSession,
@@ -82,7 +82,7 @@ impl DurablePromptStateEventPayload {
                 .iter()
                 .find(|agent| agent.id() == agent_id)
                 .and_then(|agent| agent.last_prompt_sent_at_ms()),
-            ended_turn: prompts.held_ended_turn(session.id(), agent_id),
+            ended_turn: prompts.stored_ended_turn(session.id(), agent_id),
         }
     }
 

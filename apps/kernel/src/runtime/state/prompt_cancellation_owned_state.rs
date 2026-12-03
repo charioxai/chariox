@@ -153,20 +153,23 @@ impl KernelRuntimeOwnedState {
         let (active_prompt, queued_prompts) =
             self.prompt_state_owner.state_parts(&session, agent_id);
         let activity_mutation = self.begin_managed_activity_mutation();
-        // Held before the removal is written, so that append (and every later one) carries it.
-        self.prompt_state_owner
-            .hold_ended_turn(session_id, agent_id, Some(ended_turn));
+        // The removal's append (and any other written meanwhile) carries the turn; it is held for
+        // its settlement only once that append commits.
+        let removal = self
+            .prompt_state_owner
+            .begin_turn_removal(session_id, agent_id, ended_turn);
         let (committed, finished) = match self.commit_prompt_owner_agent_state(
             session_id,
             agent_id,
             active_prompt,
             queued_prompts.clone(),
         ) {
-            Ok(committed) => committed,
+            Ok(committed) => {
+                removal.commit();
+                committed
+            }
             Err(error) => {
                 drop(activity_mutation);
-                self.prompt_state_owner
-                    .release_ended_turn(session_id, agent_id, cancelled.id());
                 // The removal is not durable: the turn goes back to its owner, so the caller's
                 // retry still finds it and settles it, and nothing has announced its end yet.
                 if let Some(held) = held.filter(|held| held.id() == cancelled.id()) {
@@ -180,12 +183,14 @@ impl KernelRuntimeOwnedState {
                 }
                 let (active_prompt, queued_prompts) =
                     self.prompt_state_owner.state_parts(&session, agent_id);
+                // Back on the Room before a checkpoint can read it.
                 self.session_store.mirror_agent_prompt_state(
                     session_id,
                     agent_id,
                     active_prompt,
                     queued_prompts,
                 )?;
+                drop(removal);
                 return Err(error);
             }
         };

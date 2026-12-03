@@ -1878,6 +1878,110 @@ mod tests {
         );
     }
 
+    // Review P1 on #1849 (r10c): a checkpoint taken while a turn's removal waits on its append,
+    // which is then rejected, stores the Room as that append left it: the turn still active and
+    // no held settlement, so a restart from it neither drops the turn nor ends it.
+    #[tokio::test]
+    async fn a_checkpoint_during_a_rejected_turn_removal_keeps_the_turn_on_the_room() {
+        let fixture = running_workflow_fixture("removal-checkpoint").await;
+        let owned = fixture.runtime.owned.clone();
+        let session_id = fixture.session_id.clone();
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, _, run_id) = step_dispatched_onto_gone_codex_thread(&fixture, false).await;
+        let _rejection = install_turn_removal_failure(&fixture, &agent_id);
+        let scheduler = crate::durable_snapshot::DurableSnapshotScheduler::new(
+            fixture.config.daemon_id.clone(),
+            crate::durable_snapshot::DurableSnapshotSources {
+                durable_state: owned.durable_state_store.clone(),
+                sessions: owned.session_store.clone(),
+                agents: owned.agent_store.clone(),
+                slices: owned.slice_store.clone(),
+                metaagent_events: owned.metaagent_events.clone(),
+                prompts: owned.prompt_state_owner.clone(),
+            },
+            1,
+        );
+        // Another writer holds the database, so the removal's append waits.
+        let pause = rusqlite::Connection::open(owned.durable_state_store.path())
+            .expect("durable database should open to pause the removal");
+        pause
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("the pause takes the write lock");
+        let removal = {
+            let owned = owned.clone();
+            let (session_id, agent_id) = (session_id.clone(), agent_id.clone());
+            std::thread::spawn(move || {
+                owned.end_active_prompt_only_for_provider_run(
+                    &session_id,
+                    &agent_id,
+                    Some(&run_id),
+                    Some(crate::provider::TurnOutcome::settled(
+                        crate::git_observer::CompletedTurnSettlementStatus::Failed,
+                        None,
+                    )),
+                )
+            })
+        };
+        let waiting = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .is_some()
+        {
+            assert!(
+                std::time::Instant::now() < waiting,
+                "the removal reaches its append"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let checkpoint = std::thread::spawn(move || scheduler.tick_once());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        pause
+            .execute_batch("ROLLBACK;")
+            .expect("the pause lets the append go");
+        assert!(
+            removal.join().unwrap().is_err(),
+            "the removal's append is rejected"
+        );
+        assert!(
+            checkpoint
+                .join()
+                .unwrap()
+                .expect("the checkpoint is written")
+                .wrote_snapshot,
+            "a checkpoint replaces the events before it"
+        );
+        drop((pause, owned));
+
+        let fixture = restarted(fixture).await;
+        let owned = &fixture.runtime.owned;
+        let session = owned.session_store.get_session(&session_id).unwrap();
+        assert!(
+            owned
+                .prompt_state_owner
+                .held_ended_turn(&session_id, &agent_id)
+                .is_none(),
+            "the checkpoint holds no settlement of a removal that never committed"
+        );
+        assert_eq!(
+            session
+                .active_prompt_for_agent(&agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            Some(prompt_id.clone()),
+            "the Room still shows the turn"
+        );
+        assert!(
+            owned
+                .operational_history_store
+                .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+                .unwrap()
+                .is_none(),
+            "nothing announced the turn's end"
+        );
+    }
+
     /// Runs the reaper until the settlement's retry has recorded `prompt_id`'s outcome; returns
     /// what those passes asked the dispatcher to do.
     async fn settled_by_retry(

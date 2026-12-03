@@ -57,8 +57,13 @@ impl DurableKernelSnapshotPayload {
         metaagent_events: &MetaagentEventStore,
         prompts: &crate::runtime::prompt_state::PromptStateOwner,
     ) -> Self {
+        // The Room's prompt state and the held turns are read together, between turn removals,
+        // so a checkpoint never stores a removal whose append has not committed.
+        let turn_removals = prompts.lock_turn_removals();
         let projects = sessions.read().durable_projects();
         let durable_sessions = sessions.read().durable_sessions();
+        let held_ended_turns = prompts.held_ended_turns();
+        drop(turn_removals);
         let durable_session_ids = durable_sessions
             .iter()
             .map(|session| session.id().to_string())
@@ -79,8 +84,7 @@ impl DurableKernelSnapshotPayload {
         let pending_slice_backup_restore_acknowledgements =
             slices.list_pending_restore_acknowledgements();
         let metaagent_snapshot = metaagent_events.snapshot();
-        let ended_turns = prompts
-            .held_ended_turns()
+        let ended_turns = held_ended_turns
             .into_iter()
             .filter(|(session_id, _, _)| durable_session_ids.contains(session_id))
             .map(
