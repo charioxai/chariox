@@ -1294,7 +1294,9 @@ impl KernelRuntimeOwnedState {
     /// timers' cancels retired (row 619), then the dispatch ends the prompt
     /// (`end_withdrawn_prompt`); nor when it cut such fires out of a batch with live rows, then
     /// the dispatch sends the prompt again, derived again from those rows (`cut_wake_batch`).
-    /// Either way the row of a wait the prompt gave back runs again.
+    /// Either way the row of a wait the prompt gave back runs again: every bind of a cut prompt
+    /// runs it again from the durable cut, so a stop before that transcript write is repaired at
+    /// the prompt's next send.
     pub(super) fn bind_agent_event_submission(
         &self,
         dispatch: &crate::app::KernelPromptDispatch,
@@ -1328,12 +1330,14 @@ impl KernelRuntimeOwnedState {
                 }
                 !withdrawn
             }
-            Outcome::Cut(cut) => {
-                self.record_waits_released(&cut);
-                false
-            }
+            Outcome::Cut => false,
             _ => unreachable!(),
         };
+        self.record_waits_released(
+            &dispatch.session_id,
+            &dispatch.agent_id,
+            &dispatch.prompt_id,
+        );
         #[cfg(test)]
         if send {
             record_sent_prompt_for_test(dispatch);
@@ -1367,7 +1371,8 @@ impl KernelRuntimeOwnedState {
     /// The leased send boundary, the relay's last check before the request leaves for the worker
     /// (row 619): a prompt that carries only fires their timers' cancels retired is withdrawn,
     /// and the caller ends it; such fires in a batch with live rows are cut out, and the caller
-    /// relays the prompt again, rendered from those rows.
+    /// relays the prompt again, rendered from those rows. Every relay of a cut prompt runs the
+    /// rows of the waits its cut gave back again, as the local bind does.
     pub(super) fn relay_send_boundary(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
@@ -1391,16 +1396,16 @@ impl KernelRuntimeOwnedState {
                 sequence: event.sequence,
                 prompt: prompt.clone(),
             })?;
-        if let Outcome::Cut(cut) = outcome {
-            self.record_waits_released(&cut);
-            return Ok(RelaySendBoundary::Cut);
-        }
-        Ok(if self.prompt_withdrawn(room, agent, prompt)? {
+        let decided = if matches!(outcome, Outcome::Cut) {
+            RelaySendBoundary::Cut
+        } else if self.prompt_withdrawn(room, agent, prompt)? {
             self.record_wake_refused(&event);
             RelaySendBoundary::Withdrawn
         } else {
             RelaySendBoundary::Send
-        })
+        };
+        self.record_waits_released(room, agent, prompt);
+        Ok(decided)
     }
 }
 
@@ -1434,7 +1439,7 @@ impl KernelRuntimeState {
         prompt: &str,
     ) -> Result<Option<WakeBatch>, DaemonError> {
         let store = &self.owned.durable_state_store;
-        if !store.agent_prompt_was_cut(room, agent, prompt)? {
+        if store.agent_prompt_cut(room, agent, prompt)?.is_none() {
             return Ok(None);
         }
         let rows = store.agent_events_for_prompt(room, agent, prompt)?;

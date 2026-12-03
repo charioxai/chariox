@@ -37,7 +37,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             SendBoundary::Withdrawn => {
                 return Ok(Outcome::Event(get_event(tx, &room, &agent, sequence)?));
             }
-            SendBoundary::Cut(cut) => return Ok(Outcome::Cut(cut)),
+            SendBoundary::Cut => return Ok(Outcome::Cut),
         }
     }
     let members = siblings(tx, &room, &agent, sequence)?;
@@ -454,7 +454,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         } => {
             let e = get_event(tx, &room, &agent, sequence)?;
             match send_boundary(tx, &e, &prompt)? {
-                SendBoundary::Cut(cut) => Ok(Outcome::Cut(cut)),
+                SendBoundary::Cut => Ok(Outcome::Cut),
                 SendBoundary::Send | SendBoundary::Withdrawn => {
                     Ok(Outcome::Event(get_event(tx, &room, &agent, sequence)?))
                 }
@@ -738,7 +738,7 @@ enum SendBoundary {
     Withdrawn,
     /// Retired fires were cut out of a batch that also carries live rows: the prompt is sent
     /// again, rendered from the rows it still carries.
-    Cut(CutBatch),
+    Cut,
 }
 
 /// The send boundary of a prompt, the last point before provider I/O: fires their timers' cancels
@@ -749,8 +749,9 @@ enum SendBoundary {
 ///
 /// A prompt that carries only such fires is withdrawn; the fires keep the prompt, so the dispatch
 /// ends that prompt and a repeated dispatch finds it withdrawn again. In a batch with live rows
-/// the fires leave the prompt and name it in `CUT_FROM_PROMPT`; the live rows keep their
-/// delivery and receipt, and every send of the prompt is rendered from them, after a restart too.
+/// the fires leave the prompt and name it in `CUT_FROM_PROMPT`, and the tasks it gave their waits
+/// back in `CUT_RELEASED_TASKS`; the live rows keep their delivery and receipt. Every send of the
+/// prompt is rendered from them and runs those waits' rows again, after a restart too.
 /// A steer is not cut: its text is already in the running turn's history.
 fn send_boundary(
     tx: &Transaction<'_>,
@@ -778,31 +779,31 @@ fn send_boundary(
     if lead.target_prompt_id.is_some() || !batch.iter().any(unsent_retired) {
         return Ok(SendBoundary::Send);
     }
-    let admitted = batch.clone();
     let (cut, surviving): (Vec<_>, Vec<_>) = batch.into_iter().partition(unsent_retired);
+    let released = release_unwoken_tasks(tx, &lead.room_id, &lead.agent_id, prompt, &surviving)?;
     for mut e in cut {
         e.state = "expired".into();
         e.prompt_id = None;
         e.payload[CUT_FROM_PROMPT] = prompt.into();
+        e.payload[CUT_RELEASED_TASKS] = released.clone().into();
         save_event(tx, &e)?;
         super::wakes::record_delivery(tx, &e)?;
     }
-    let released = release_unwoken_tasks(tx, &lead.room_id, &lead.agent_id, prompt, &surviving)?;
-    Ok(SendBoundary::Cut(CutBatch { released, admitted }))
+    Ok(SendBoundary::Cut)
 }
 
 /// The cut took rows out of a prompt's batch: the task the prompt resumed is derived again from
 /// the rows it still carries (`batch_woken_task`). A task none of them wakes waits again, with
 /// the wait it kept for the send, and the prompt is a turn of its own, the one its rows would
 /// have started alone: the task gives the prompt up and the prompt gets its own task. Returns the
-/// tasks that wait again.
+/// ids of the tasks that wait again.
 fn release_unwoken_tasks(
     tx: &Transaction<'_>,
     room: &str,
     agent: &str,
     prompt: &str,
     surviving: &[InboxEvent],
-) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+) -> Result<Vec<String>, DaemonError> {
     let tasks = live_tasks(tx, room, agent)?;
     let woken = batch_woken_task(&tasks, surviving, Some(prompt)).map(|t| t.task_id.clone());
     let mut released = Vec::new();
@@ -830,13 +831,15 @@ fn release_unwoken_tasks(
             own.owner_user_id = t.owner_user_id.clone();
             save(tx, &own)?;
         }
-        released.push(t);
+        released.push(t.task_id);
     }
     Ok(released)
 }
 
 /// Names the prompt a retired fire was cut out of at its send boundary.
-const CUT_FROM_PROMPT: &str = "cut_from_prompt";
+pub(super) const CUT_FROM_PROMPT: &str = "cut_from_prompt";
+/// Names the tasks that cut gave their waits back (`release_unwoken_tasks`).
+pub(super) const CUT_RELEASED_TASKS: &str = "cut_released_tasks";
 
 /// The rows a prompt carries, in order.
 fn prompt_events(

@@ -646,6 +646,112 @@ async fn a_cut_leased_fire_reopens_the_wait_row_it_closed() {
     assert_wait_row_runs_again_until_its_end(&team).await;
 }
 
+/// The kernel committed the send boundary's cut and stopped before it wrote the transcript: the
+/// wait row stays as admission completed it.
+fn assert_cut_committed_without_its_row(team: &Team, cut: Outcome) {
+    assert!(
+        matches!(cut, Outcome::Cut),
+        "the send boundary cut the fire out: {cut:?}"
+    );
+    assert_eq!(
+        wait_row(team)["status"],
+        "completed",
+        "the stop lost the row's reopen"
+    );
+}
+
+/// Finding 1 (r9 review of 2ac8b3987f), local child: the cut is committed and the kernel stops
+/// before the transcript write. The dispatch waiting for the provider lane stands in for the
+/// restarted kernel's redispatch: both reach the send boundary of the same prompt with the cut
+/// already committed, and the row of the wait the cut gave back runs again.
+async fn local_cut_stopped_before_its_row(label: &str, cancelled: Cancelled) {
+    let team = team_with(label, None, false).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_wait(&team, now).await;
+    let lanes = &team.runtime.provider_runtime_lanes;
+    let held = lanes.acquire(&team.child_run).await;
+    let waiting = lanes.notify_on_next_acquire_for_tests(&team.child_run);
+    let (message, _) = deliver_message_and_fire(&team, &wake, now, cancelled).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+        .await
+        .expect("the batch's dispatch waits for the provider lane");
+    let prompt = message_prompt(&team, message);
+    cancel_schedule(&team, &wake);
+    let lead = store
+        .agent_event_for_prompt(&team.room, &team.child, &prompt)
+        .unwrap()
+        .unwrap();
+    let cut = store
+        .agent_lifecycle(Operation::BindSubmission {
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            sequence: lead.sequence,
+            prompt: prompt.clone(),
+            target: None,
+            run: team.child_run.clone(),
+            submit_epoch: 0,
+            now: crate::session::unix_epoch_ms(),
+            before_send: true,
+        })
+        .unwrap();
+    assert_cut_committed_without_its_row(&team, cut);
+    drop(held);
+    wait_for_local_send(&prompt).await;
+    assert_task_kept_waiting(&team, &prompt);
+    assert_wait_row_runs_again_until_its_end(&team).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_whose_row_a_stop_lost_reopens_the_row_at_the_next_send() {
+    local_cut_stopped_before_its_row("recurring-cut-stop-lead", Cancelled::Lead).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_behind_a_message_whose_row_a_stop_lost_reopens_the_row_at_the_next_send() {
+    local_cut_stopped_before_its_row("recurring-cut-stop-follower", Cancelled::Follower).await;
+}
+
+/// Finding 1, leased child: the relay's send boundary committed the cut and the kernel stopped
+/// before the transcript write; the next relay of the prompt runs the row again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leased_cut_whose_row_a_stop_lost_reopens_the_row_at_the_next_relay() {
+    let label = "recurring-cut-stop-relay";
+    let team = team_with(label, None, false).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_wait(&team, now).await;
+    let mut worker = lease_child(&team, label).await;
+    let lane = team
+        .runtime
+        .leased_agent_operations
+        .lock(&worker.leased)
+        .await;
+    let (message, _) = deliver_message_and_fire(&team, &wake, now, Cancelled::Lead).await;
+    let prompt = message_prompt(&team, message);
+    wait_for_stage(&team, &prompt, "leased_agent_lane_wait_started").await;
+    cancel_schedule(&team, &wake);
+    let lead = store
+        .agent_event_for_prompt(&team.room, &team.child, &prompt)
+        .unwrap()
+        .unwrap();
+    let cut = store
+        .agent_lifecycle(Operation::WithdrawRetiredSend {
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            sequence: lead.sequence,
+            prompt: prompt.clone(),
+        })
+        .unwrap();
+    assert_cut_committed_without_its_row(&team, cut);
+    drop(lane);
+    worker
+        .relayed_prompts(std::time::Duration::from_secs(3))
+        .await;
+    assert_task_kept_waiting(&team, &prompt);
+    assert_wait_row_runs_again_until_its_end(&team).await;
+}
+
 fn child_task(team: &Team) -> AgentTaskExecution {
     team.runtime
         .owned

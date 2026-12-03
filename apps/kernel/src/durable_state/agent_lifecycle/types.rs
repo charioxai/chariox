@@ -902,10 +902,12 @@ pub(crate) enum Operation {
         now: u64,
     },
 }
-/// What the send boundary's cut undid of a batch's admission (row 619).
+/// What the send boundary's cut undid of a batch's admission (row 619), rebuilt from the rows
+/// the cut wrote (`agent_prompt_cut`).
 #[derive(Debug)]
 pub(crate) struct CutBatch {
-    /// The tasks the batch had resumed that no row it keeps wakes: they wait again.
+    /// The tasks the batch had resumed that no row it keeps wakes, as they are now: they waited
+    /// again at the cut.
     pub released: Vec<AgentTaskExecution>,
     /// The rows the batch carried when it was admitted, cut ones included: one of them ended
     /// the wait of each released task.
@@ -920,7 +922,7 @@ pub(crate) enum Outcome {
     Event(InboxEvent),
     /// The send boundary cut fires their timers' cancels retired out of a prompt's batch and
     /// bound nothing: the prompt is sent again, rendered from the rows it still carries.
-    Cut(CutBatch),
+    Cut,
     Settled {
         task: AgentTaskExecution,
         correction: bool,
