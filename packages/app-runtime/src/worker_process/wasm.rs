@@ -19,11 +19,11 @@ use std::{
     process::{Command, Stdio},
 };
 
-mod compile;
+pub(super) mod compile;
 pub(super) mod domain;
 #[cfg(any(target_os = "macos", test))]
-mod pinned;
-mod snapshot;
+pub(super) mod pinned;
+pub(super) mod snapshot;
 pub mod storage;
 
 pub struct WasmRuntime {
@@ -316,7 +316,7 @@ impl PreparedWorker {
 /// The worker is part of the kernel's runtime, not user data. A system install
 /// belongs to root; one owned by the kernel's user must be read-only to it, so
 /// nothing running as that user can rewrite the code it executes.
-fn trusted_runtime(owner: u32, mode: u32, kernel_user: u32) -> bool {
+pub(super) fn trusted_runtime(owner: u32, mode: u32, kernel_user: u32) -> bool {
     mode & 0o111 != 0
         && mode & 0o022 == 0
         && (owner == kernel_user && mode & 0o200 == 0 || owner == 0 && kernel_user != 0)
