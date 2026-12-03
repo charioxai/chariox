@@ -229,27 +229,45 @@ impl KernelRuntimeOwnedState {
         operation: &'static str,
         action: &str,
     ) -> Result<(), DaemonError> {
-        let (_, queued_prompts) = self.prompt_state_owner.state_parts(session, agent_id);
-        let prompt = queued_prompts
-            .iter()
-            .find(|prompt| prompt.id() == prompt_id)
-            .ok_or_else(|| DaemonError::LocalTransport {
-                operation,
-                message: format!(
-                    "queued prompt `{prompt_id}` was not found for agent `{agent_id}`"
-                ),
-            })?;
+        let prompt = self.queued_prompt(session, agent_id, prompt_id, operation)?;
         if prompt.workflow_run_id().is_some() {
             return Err(DaemonError::LocalTransport {
                 operation,
                 message: format!("workflow queued prompts cannot be {action} manually"),
             });
         }
+        Self::ensure_no_remote_steer_in_flight(&prompt, operation)
+    }
+
+    fn queued_prompt(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        prompt_id: &str,
+        operation: &'static str,
+    ) -> Result<crate::session::PromptQueueItem, DaemonError> {
+        let (_, queued_prompts) = self.prompt_state_owner.state_parts(session, agent_id);
+        queued_prompts
+            .into_iter()
+            .find(|prompt| prompt.id() == prompt_id)
+            .ok_or_else(|| DaemonError::LocalTransport {
+                operation,
+                message: format!(
+                    "queued prompt `{prompt_id}` was not found for agent `{agent_id}`"
+                ),
+            })
+    }
+
+    fn ensure_no_remote_steer_in_flight(
+        prompt: &crate::session::PromptQueueItem,
+        operation: &'static str,
+    ) -> Result<(), DaemonError> {
         if prompt.remote_steer_reserved() {
             return Err(DaemonError::LocalTransport {
                 operation,
                 message: format!(
-                    "queued prompt `{prompt_id}` already has an in-flight remote steer"
+                    "queued prompt `{}` already has an in-flight remote steer",
+                    prompt.id()
                 ),
             });
         }
@@ -2061,9 +2079,37 @@ impl KernelRuntimeOwnedState {
             "cancelled",
         )?;
         self.withdraw_queued_catalog_continuation(session_id, agent_id, prompt_id)?;
+        self.end_cancelled_queued_prompt(&session, agent_id, attachment_id, prompt_id)
+    }
+
+    /// The owner cancelled the task that `prompt_id` continues: its exact queue entry leaves with
+    /// it, a workflow node's included, since the task's owner is the one cancelling. Other workflow
+    /// prompts stay out of reach of a manual cancellation. The entry's source attachment may be a
+    /// workflow run's or a client that left; the task's cancellation already checked the caller.
+    pub(super) fn cancel_task_queued_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        attachment_id: &str,
+        prompt_id: &str,
+    ) -> Result<crate::app::KernelQueuedPromptCancellation, DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        let prompt = self.queued_prompt(&session, agent_id, prompt_id, "cancel queued prompt")?;
+        Self::ensure_no_remote_steer_in_flight(&prompt, "cancel queued prompt")?;
+        self.end_cancelled_queued_prompt(&session, agent_id, attachment_id, prompt_id)
+    }
+
+    fn end_cancelled_queued_prompt(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        attachment_id: &str,
+        prompt_id: &str,
+    ) -> Result<crate::app::KernelQueuedPromptCancellation, DaemonError> {
+        let session_id = session.id();
         let mut prompt = self
             .prompt_state_owner
-            .remove_queued_prompt(&session, agent_id, prompt_id)
+            .remove_queued_prompt(session, agent_id, prompt_id)
             .ok_or_else(|| DaemonError::LocalTransport {
                 operation: "cancel queued prompt",
                 message: format!(
@@ -2072,7 +2118,7 @@ impl KernelRuntimeOwnedState {
             })?;
         prompt.set_status(crate::session::PromptStatus::Cancelled);
         let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
+            self.prompt_state_owner.state_parts(session, agent_id);
         self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
         self.record_notice(
             session_id,

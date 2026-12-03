@@ -297,7 +297,7 @@ impl KernelRuntimeState {
                 for prompt in queued.iter().filter(|p| {
                     p.id() == task.prompt_id || task.pending_prompt_id.as_deref() == Some(p.id())
                 }) {
-                    if let Err(error) = self.owned.cancel_queued_prompt(
+                    if let Err(error) = self.owned.cancel_task_queued_prompt(
                         &task.room_id,
                         &task.agent_id,
                         prompt.source_attachment_id(),

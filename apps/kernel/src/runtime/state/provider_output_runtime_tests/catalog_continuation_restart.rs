@@ -1685,6 +1685,105 @@ async fn row664_a_workflow_turn_behind_a_cancelled_continuation_starts_on_a_work
     runtime.shutdown_cleanup().await.unwrap();
 }
 
+/// Review 1882 r9 P2 (prompt_queue_owned_state.rs:763): a workflow node's catalog continuation
+/// waits in the queue while the restarted kernel's provider starts, and the owner's Stop ends the
+/// parked task. The Stop removes that task's own queue entry although it is a workflow prompt, so
+/// the provider's readiness never starts, echoes or fails it in the Room, and the Stop succeeds.
+#[tokio::test]
+async fn row664_a_stop_of_a_queued_workflow_continuation_removes_it_before_the_provider_is_ready() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = workflow_loader_turn_before_a_restart("row664-workflow-stop", &config).await;
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    runtime.recover_durable_runtime_after_restart().await;
+    await_the_continuation_in_the_room(&runtime, &turn).await;
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let queued = session
+        .queued_prompts_for_agent(&turn.agent_id)
+        .and_then(|queued| queued.iter().find(|prompt| prompt.id() == continuation_id))
+        .expect("the workflow continuation waits for the starting provider")
+        .clone();
+    assert!(queued.workflow_run_id().is_some(), "{queued:?}");
+    let request = crate::local::CancelActivePromptRequest {
+        session_id: turn.session_id.clone(),
+        attachment_id: runtime
+            .owned
+            .attachment_store
+            .list_session_attachment_ids(&turn.session_id)
+            .remove(0),
+        target_agent_id: Some(turn.agent_id.clone()),
+        expected_prompt_id: None,
+    };
+    let stopped = runtime
+        .cancel_parked_agent_task(&request, &turn.agent_id)
+        .await;
+    runtime.finish_provider_launch(&started, None).await;
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let copies = session
+        .active_prompt_for_agent(&turn.agent_id)
+        .into_iter()
+        .chain(
+            session
+                .queued_prompts_for_agent(&turn.agent_id)
+                .into_iter()
+                .flatten(),
+        )
+        .filter(|prompt| prompt.id() == continuation_id)
+        .count();
+    let history = runtime
+        .owned
+        .operational_history_store
+        .load_session_events(&turn.session_id, None)
+        .unwrap();
+    let of_the_continuation = history
+        .iter()
+        .filter(|event| {
+            event.prompt_id.as_deref() == Some(continuation_id.as_str())
+                || event
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.contains("dispatch failed"))
+        })
+        .map(|event| format!("{:?}: {:?}", event.kind, event.content))
+        .collect::<Vec<_>>();
+    assert!(
+        of_the_continuation.is_empty(),
+        "the stopped continuation never starts or fails in the Room: {of_the_continuation:?}"
+    );
+    assert_eq!(
+        copies, 0,
+        "the Stop removed the continuation from the queue"
+    );
+    stopped
+        .expect("the Stop succeeds")
+        .expect("the Stop ends the parked task");
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&turn.session_id), Some(&turn.agent_id))
+        .unwrap()
+        .into_iter()
+        .find(|task| task.task_id == turn.prompt_id)
+        .expect("the loader turn's task");
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+        "{task:?}"
+    );
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
 /// The loader turn's task is Working under its continuation prompt.
 fn assert_the_task_goes_on_under_the_continuation(runtime: &KernelRuntimeState, turn: &LoaderTurn) {
     let continuation_id = format!("task-catalog:{}", turn.prompt_id);
