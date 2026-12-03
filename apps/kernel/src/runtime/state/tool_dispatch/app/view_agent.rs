@@ -415,22 +415,15 @@ impl KernelRuntimeState {
         };
         // Not `view_call`: the run itself checks the release, and a label that is not a bound
         // account covers nothing, so only the secret scrub applies here.
-        let account_input = json!({ "repo": repo });
-        let invocation = self.invocation_vault_provenance(context, Some(&account_input));
         let answer = self
             .backend_view_call(
                 context,
                 ViewAgentCallKind::Invoke,
-                Some((backend::ACCOUNT_TOOL, account_input)),
+                Some((backend::ACCOUNT_TOOL, json!({ "repo": repo }))),
                 None,
             )
             .await;
-        let answer = self.scrub_answer_with_provenance(
-            context,
-            ViewAgentCallKind::Invoke,
-            &invocation,
-            answer,
-        );
+        let answer = self.scrub_answer(context, answer);
         match answer {
             Ok(answer) => match answer["account"].as_str().filter(|label| !label.is_empty()) {
                 Some(label) => input[&declared.account] = json!(label),
@@ -1052,32 +1045,14 @@ impl KernelRuntimeState {
         invoke: Option<(&str, Value)>,
         changes: Option<(u64, u64)>,
     ) -> Result<Value, ViewError> {
-        let invocation =
-            self.invocation_vault_provenance(context, invoke.as_ref().map(|(_, input)| input));
         let answer = self.controller_call(context, kind, invoke, changes).await;
         self.ensure_context_current(context).await?;
-        self.scrub_answer_with_provenance(context, kind, &invocation, answer)
+        self.scrub_answer(context, answer)
     }
 
-    #[cfg(test)]
     fn scrub_answer(
         &self,
         context: &ViewContext,
-        answer: Result<Value, ViewError>,
-    ) -> Result<Value, ViewError> {
-        self.scrub_answer_with_provenance(
-            context,
-            ViewAgentCallKind::Invoke,
-            &crate::runtime::client_app_view_vault::InvocationVaultProvenance::default(),
-            answer,
-        )
-    }
-
-    fn scrub_answer_with_provenance(
-        &self,
-        context: &ViewContext,
-        kind: ViewAgentCallKind,
-        invocation: &crate::runtime::client_app_view_vault::InvocationVaultProvenance,
         answer: Result<Value, ViewError>,
     ) -> Result<Value, ViewError> {
         let (protection, scope) = match &context.host {
@@ -1104,7 +1079,7 @@ impl KernelRuntimeState {
                 ..error
             }),
         };
-        self.mask_desktop_vault_answer(context, kind, invocation, scrubbed)
+        self.mask_desktop_vault_answer(context, scrubbed)
     }
 
     async fn ensure_context_current(&self, context: &ViewContext) -> Result<(), ViewError> {

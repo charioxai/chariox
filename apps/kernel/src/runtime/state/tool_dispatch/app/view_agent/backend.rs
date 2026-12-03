@@ -4,7 +4,7 @@
 //! same name. The signed declarations still decide what may run.
 
 use super::*;
-use crate::runtime::client_app_view_vault::{InvocationVaultProvenance, VaultMaskScopeKey};
+use crate::runtime::client_app_view_vault::VaultMaskScopeKey;
 use crate::runtime::state::app_view_runtime::ViewCaller;
 
 /// The backend lists the actions it registers, in the shape of the signed declarations.
@@ -30,40 +30,10 @@ pub(super) fn serves_view(catalog: &chariox_app_runtime::app_catalog::AppCatalog
 }
 
 impl KernelRuntimeState {
-    /// Extracts explicit Vault field provenance for an invocation's input within `context`'s scope.
-    pub(super) fn invocation_vault_provenance(
-        &self,
-        context: &ViewContext,
-        input: Option<&Value>,
-    ) -> InvocationVaultProvenance {
-        let Some(input) = input else {
-            return InvocationVaultProvenance::default();
-        };
-        let vault = self.app_control().client_view_vault();
-        match &context.host {
-            ViewHost::User { owner, view_id, .. } => {
-                let scope = VaultMaskScopeKey {
-                    owner_id: owner.clone(),
-                    installation_id: context.binding.installation.clone(),
-                    view_id: view_id.clone(),
-                };
-                vault.invocation_provenance_for_input(&scope, input)
-            }
-            ViewHost::Backend { .. } | ViewHost::Room => vault
-                .installation_invocation_provenance_for_input(
-                    &context.binding.owner,
-                    &context.binding.installation,
-                    input,
-                ),
-        }
-    }
-
-    /// Applies provenance-scoped Desktop App Vault masking to a model-bound observation or error.
+    /// Applies Desktop App Vault model-observation masking to a model-bound observation or error.
     pub(super) fn mask_desktop_vault_answer(
         &self,
         context: &ViewContext,
-        kind: ViewAgentCallKind,
-        invocation: &InvocationVaultProvenance,
         answer: Result<Value, ViewError>,
     ) -> Result<Value, ViewError> {
         let vault = self.app_control().client_view_vault();
@@ -76,13 +46,12 @@ impl KernelRuntimeState {
                             installation_id: context.binding.installation.clone(),
                             view_id: view_id.clone(),
                         };
-                        vault.mask_invocation_json(&scope, invocation, &mut value);
+                        vault.mask_json_for_model(&scope, &mut value);
                     }
                     ViewHost::Backend { .. } | ViewHost::Room => {
-                        vault.mask_invocation_json_for_installation(
+                        vault.mask_json_for_installation(
                             &context.binding.owner,
                             &context.binding.installation,
-                            invocation,
                             &mut value,
                         );
                     }
@@ -90,23 +59,6 @@ impl KernelRuntimeState {
                 Ok(value)
             }
             Err(error) => {
-                let state_error_provenance =
-                    matches!(kind, ViewAgentCallKind::State).then(|| match &context.host {
-                        ViewHost::User { owner, view_id, .. } => {
-                            let scope = VaultMaskScopeKey {
-                                owner_id: owner.clone(),
-                                installation_id: context.binding.installation.clone(),
-                                view_id: view_id.clone(),
-                            };
-                            vault.view_error_provenance(&scope)
-                        }
-                        ViewHost::Backend { .. } | ViewHost::Room => vault
-                            .installation_error_provenance(
-                                &context.binding.owner,
-                                &context.binding.installation,
-                            ),
-                    });
-                let err_provenance = state_error_provenance.as_ref().unwrap_or(invocation);
                 let message = match &context.host {
                     ViewHost::User { owner, view_id, .. } => {
                         let scope = VaultMaskScopeKey {
@@ -114,15 +66,13 @@ impl KernelRuntimeState {
                             installation_id: context.binding.installation.clone(),
                             view_id: view_id.clone(),
                         };
-                        vault.mask_invocation_text(&scope, err_provenance, &error.message)
+                        vault.mask_vault_values_for_model(&scope, &error.message)
                     }
-                    ViewHost::Backend { .. } | ViewHost::Room => vault
-                        .mask_invocation_text_for_installation(
-                            &context.binding.owner,
-                            &context.binding.installation,
-                            err_provenance,
-                            &error.message,
-                        ),
+                    ViewHost::Backend { .. } | ViewHost::Room => vault.mask_text_for_installation(
+                        &context.binding.owner,
+                        &context.binding.installation,
+                        &error.message,
+                    ),
                 };
                 Err(ViewError { message, ..error })
             }
@@ -188,8 +138,6 @@ impl KernelRuntimeState {
         invoke: Option<(&str, Value)>,
         changes: Option<(u64, u64)>,
     ) -> Result<Value, ViewError> {
-        let invocation =
-            self.invocation_vault_provenance(context, invoke.as_ref().map(|(_, input)| input));
         let agent = self
             .owned
             .agent_store
@@ -282,7 +230,7 @@ impl KernelRuntimeState {
                 .await
             }
         };
-        self.mask_desktop_vault_answer(context, kind, &invocation, result)
+        self.mask_desktop_vault_answer(context, result)
     }
 }
 
