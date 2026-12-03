@@ -3,6 +3,11 @@ use super::*;
 use crate::durable_state::agent_lifecycle::{
     AgentTaskExecution, ExecutionState, Operation, Outcome,
 };
+#[cfg(test)]
+thread_local! {
+    /// Runs once on a Stop's thread after it found the agent's work parked, before it cancels it.
+    pub(super) static AFTER_PARKED_STOP_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
 impl KernelRuntimeOwnedState {
     /// A01-S01: removed queued prompts never reached a provider. A wake or
     /// message one carried goes back to the inbox as a refused attempt: a
@@ -190,6 +195,12 @@ impl KernelRuntimeState {
         if parked.is_empty() {
             return Ok(None);
         }
+        #[cfg(test)]
+        AFTER_PARKED_STOP_CHECK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         // An agent that wakes on events leaves one parked task per wait; Stop ends them all.
         let owner: String = session.owner_user_id().into();
         let mut last = None;
@@ -210,8 +221,15 @@ impl KernelRuntimeState {
                 .owned
                 .cancel_initiator(&request.attachment_id)
                 .cancel_task(task.task_id, owner.clone(), task.revision);
+            // Queued activation decides under the prompt owner whether the task's turn may start;
+            // committing there too, either the turn already started, and is cancelled below as
+            // an active turn, or it reads the task Cancelled and stays queued for this Stop.
             let Outcome::Task(cancelled) =
-                self.owned.durable_state_store.agent_lifecycle(cancel)?
+                self.owned
+                    .prompt_state_owner
+                    .with_active_prompt(&session, agent, |_| {
+                        self.owned.durable_state_store.agent_lifecycle(cancel)
+                    })?
             else {
                 unreachable!()
             };

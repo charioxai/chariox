@@ -5,6 +5,13 @@
 
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once on a queued activation's thread after it read whether the head's task was
+    /// cancelled, before it activates the head.
+    pub(super) static AFTER_QUEUED_TURN_TASK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
 #[derive(Clone)]
 pub(super) struct RemoteQueuedPromptSteerPreparation {
     pub(super) remote_execution: crate::agent::RemoteAgentBinding,
@@ -857,9 +864,17 @@ impl KernelRuntimeOwnedState {
                 agent_id,
                 next_prompt.id(),
                 |prompt| {
-                    // Stop cancels the task before it removes the task's queued turn; a
-                    // promotion in between leaves the turn for the Stop to end.
-                    if self.queued_turn_task_is_cancelled(session_id, agent_id, prompt.id())? {
+                    // Stop cancels the task, under this lock, before it removes the task's
+                    // queued turn; a promotion in between leaves the turn for the Stop to end.
+                    let cancelled =
+                        self.queued_turn_task_is_cancelled(session_id, agent_id, prompt.id())?;
+                    #[cfg(test)]
+                    AFTER_QUEUED_TURN_TASK_READ.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().take() {
+                            hook();
+                        }
+                    });
+                    if cancelled {
                         return Ok(false);
                     }
                     acquired_workflow_claim =
