@@ -548,8 +548,8 @@ struct KernelRuntimeOwnedState {
         Arc<std::sync::Mutex<BTreeSet<(String, String, String)>>>,
     /// The committed leased endings (session, prompt) one finisher is writing right now.
     remote_prompt_settlement_finishers: Arc<std::sync::Mutex<BTreeSet<(String, String)>>>,
-    /// Committed leased endings whose end this kernel run already showed (Error, git turn,
-    /// completion message); each leaves when its record is finished.
+    /// Committed leased endings whose end this kernel run already showed (git turn, completion
+    /// message); each leaves when its record is finished.
     remote_prompt_endings_shown: Arc<std::sync::Mutex<BTreeSet<(String, String)>>>,
     agent_trigger_gateways: agent_trigger_gateway::AgentTriggerGatewayStore,
     workflow_publication_runtimes:

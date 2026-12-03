@@ -96,7 +96,7 @@ impl KernelRuntimeOwnedState {
                     let record = rejection.map(|error| {
                         let mut ended = previous.clone();
                         ended.set_status(crate::session::PromptStatus::Cancelled);
-                        let mut record = crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::dispatch_rejected(
+                        crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::dispatch_rejected(
                             &dispatch.session_id,
                             &dispatch.agent_id,
                             ended,
@@ -106,12 +106,7 @@ impl KernelRuntimeOwnedState {
                                 &dispatch.worker_kernel_id,
                             ),
                             error.to_string(),
-                        );
-                        // Finishing the refusal clears the run the agent still holds.
-                        record.bound_worker_run = agent
-                            .remote_execution()
-                            .and_then(|binding| binding.active_worker_provider_run_id.clone());
-                        record
+                        )
                     });
                     // Persist under the ownership locks so a successor cannot
                     // race the durable commit. This briefly blocks readers.
@@ -132,9 +127,12 @@ impl KernelRuntimeOwnedState {
                         )?;
                         return Err(error);
                     }
-                    // A refusal's record is committed: nothing after it may fail, so its
-                    // finisher clears the worker run.
-                    if record.is_none() {
+                    if record.is_some() {
+                        // Under the lock a successor's acknowledgement takes: the refused turn's
+                        // worker run leaves the binding in memory, and its ending event
+                        // records that.
+                        agents.clear_ended_remote_worker_run(&dispatch.agent_id);
+                    } else {
                         agents.set_remote_execution_active_worker_provider_run_id(
                             &dispatch.agent_id,
                             delivered_run_id.map(str::to_string),
@@ -620,7 +618,7 @@ impl KernelRuntimeOwnedState {
                 receipt.map(|(prompt, _)| prompt),
                 |previous, queued| {
                     // Lock order: activity -> session -> prompt owner -> agent.
-                    let agents = self.agent_store.write();
+                    let mut agents = self.agent_store.write();
                     let agent = agents.get_agent(agent_id)?;
                     if agent.session_id() != session_id {
                         return Err(DaemonError::AgentNotInSession {
@@ -642,7 +640,7 @@ impl KernelRuntimeOwnedState {
                     }
                     let mut ended = previous.clone();
                     ended.set_status(crate::session::PromptStatus::Completed);
-                    let mut record = crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::new(
+                    let record = crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::new(
                         session_id,
                         agent_id,
                         ended,
@@ -655,9 +653,6 @@ impl KernelRuntimeOwnedState {
                         failure.clone(),
                         diagnostic.map(str::to_string),
                     );
-                    record.bound_worker_run = agent
-                        .remote_execution()
-                        .and_then(|binding| binding.active_worker_provider_run_id.clone());
                     let mirrored = sessions.mirror_agent_prompt_state(
                         session_id,
                         agent_id,
@@ -679,8 +674,13 @@ impl KernelRuntimeOwnedState {
                         )?;
                         return Err(error);
                     }
-                    // Nothing after the commit may fail here: the ended worker run, the agent's
-                    // Error and the rest are the record's finisher steps.
+                    // Under the lock a successor's acknowledgement takes, so none is admitted
+                    // in between: the ended worker run leaves the binding (the ending event
+                    // records that) and a failed turn puts its agent in Error, in memory.
+                    agents.clear_ended_remote_worker_run(agent_id);
+                    if record.failed() {
+                        agents.set_agent_state(agent_id, crate::agent::AgentState::Error)?;
+                    }
                     settlement = Some(record);
                     Ok(())
                 },

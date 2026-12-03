@@ -1,8 +1,9 @@
 //! What follows the durable ending of a leased turn at its home. The commit that removes the
-//! exact prompt also records its settlement, and does nothing else. Every effect below is a step
-//! of the record's one finisher with its own check whether it already happened, so finishing the
-//! record runs each once whether it follows the commit, a retry of the turn's receipt, or a
-//! restart of the home. A finisher claims the record before it reads it.
+//! exact prompt also records its settlement and, under the same locks, clears the turn's worker
+//! run (its event records that) and puts a failed turn's agent in Error. Every effect below is a
+//! step of the record's one finisher with its own check whether it already happened, so
+//! finishing the record runs each once whether it follows the commit, a retry of the turn's
+//! receipt, or a restart of the home. A finisher claims the record before it reads it.
 
 use super::*;
 use crate::durable_state::remote_prompt_settlements::{
@@ -34,8 +35,8 @@ impl KernelRuntimeOwnedState {
         self.record_remote_prompt_ending_steps(&settlement, true)
     }
 
-    /// The ending's steps at home, each with its own check: its history, its end shown in this
-    /// kernel run, and its worker run unbound. Each runs even if one before it failed.
+    /// The ending's steps at home, each with its own check: its history and its end shown in
+    /// this kernel run. The end shows even if the history failed.
     fn record_remote_prompt_ending_steps(
         &self,
         settlement: &RemotePromptSettlement,
@@ -53,13 +54,11 @@ impl KernelRuntimeOwnedState {
         if settlement.kind == RemotePromptEndingKind::TurnEnded {
             self.show_remote_prompt_ending(settlement);
         }
-        let unbound = self.unbind_remote_prompt_ending_worker_run(settlement);
-        history.and(unbound)
+        history
     }
 
-    /// Once per kernel run: a failed turn puts its agent in Error unless a newer turn started,
-    /// and the turn's git turn and completion message show. All in memory, so a restarted home
-    /// shows them again.
+    /// Once per kernel run: the turn's git turn and completion message show. Both in memory, so
+    /// a restarted home shows them again.
     fn show_remote_prompt_ending(&self, settlement: &RemotePromptSettlement) {
         let RemotePromptSettlement {
             session_id,
@@ -76,12 +75,6 @@ impl KernelRuntimeOwnedState {
             .insert((session_id.clone(), prompt.id().to_string()))
         {
             return;
-        }
-        if settlement.failed() && !self.turn_started_since_ending(settlement) {
-            // The agent is gone: nothing to show it on.
-            let _ = self
-                .agent_store
-                .set_agent_state(agent_id, crate::agent::AgentState::Error);
         }
         let status = if settlement.failed() {
             crate::git_observer::CompletedTurnSettlementStatus::Failed
@@ -110,45 +103,6 @@ impl KernelRuntimeOwnedState {
             &format!("prompt-complete:{}", prompt.id()),
             *settled_at_ms,
         );
-    }
-
-    /// Whether the agent has a turn that started after this ending committed.
-    fn turn_started_since_ending(&self, settlement: &RemotePromptSettlement) -> bool {
-        let active = self
-            .session_store
-            .get_session(&settlement.session_id)
-            .ok()
-            .and_then(|session| {
-                self.prompt_state_owner
-                    .active_prompt_for_agent_snapshot(&session, &settlement.agent_id)
-            });
-        active.is_some_and(|active| active.id() != settlement.prompt.id())
-            || self
-                .agent_store
-                .get_agent(&settlement.agent_id)
-                .ok()
-                .and_then(|agent| agent.last_prompt_sent_at_ms())
-                .is_some_and(|sent_at_ms| sent_at_ms > settlement.settled_at_ms)
-    }
-
-    /// The worker run the agent held at the commit leaves its binding, unless a later turn
-    /// bound its own run since (or the agent is gone).
-    fn unbind_remote_prompt_ending_worker_run(
-        &self,
-        settlement: &RemotePromptSettlement,
-    ) -> Result<(), DaemonError> {
-        let Some(worker_run) = settlement.bound_worker_run.as_deref() else {
-            return Ok(());
-        };
-        match self
-            .agent_store
-            .clear_remote_execution_active_worker_provider_run_id_if(
-                &settlement.agent_id,
-                worker_run,
-            ) {
-            Ok(_) | Err(DaemonError::AgentNotFound { .. }) => Ok(()),
-            Err(error) => Err(error),
-        }
     }
 
     /// The turn's terminal history event, unless the history already holds it.
@@ -495,8 +449,8 @@ impl KernelRuntimeState {
         });
     }
 
-    /// Every step of the ended turn under its claim (history, shown end, worker run, task,
-    /// workflow node), then the record goes.
+    /// Every step of the ended turn under its claim (history, shown end, task, workflow node),
+    /// then the record goes.
     async fn finish_remote_prompt_settlement_once(
         &self,
         settlement: &RemotePromptSettlement,
