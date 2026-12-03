@@ -276,9 +276,22 @@ impl DaemonApp {
             queued_prompts,
         );
         let ended_turn = removal.commit();
-        mirrored?;
-        self.provider_process_projection.invalidate();
-        self.refresh_prompt_owner_session_projection(session_id)?;
+        // The removal is durable, so the turn's end is announced and let go whatever the Room's
+        // copies say: their next mirror catches them up.
+        if let Err(error) = mirrored.and_then(|_| {
+            self.provider_process_projection.invalidate();
+            self.refresh_prompt_owner_session_projection(session_id)
+        }) {
+            crate::logging::warn_with_fields(
+                "prompt_state",
+                "the Room does not show a stopped turn's end yet",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "error": error.to_string(),
+                }),
+            );
+        }
         self.record_cancelled_prompt_settlement(session_id, agent_id, &ended_turn.prompt);
         self.prompt_state_owner
             .release_ended_turn(session_id, agent_id, ended_turn.prompt.id());

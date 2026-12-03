@@ -286,7 +286,21 @@ impl KernelRuntimeOwnedState {
             queued_prompts,
         );
         let ended_turn = removal.commit();
-        Ok((mirrored?, finished, ended_turn))
+        match mirrored {
+            Ok(room) => Ok((room, finished, ended_turn)),
+            Err(error) => {
+                // The removal is durable: the settlement's retry mirrors the Room again and
+                // finishes the turn from its record.
+                self.retry_held_turn_settlement(
+                    session_id,
+                    agent_id,
+                    ended_turn.prompt.id(),
+                    ended_turn.provider_run_id.as_deref().unwrap_or_default(),
+                    0,
+                );
+                Err(error)
+            }
+        }
     }
 
     /// Finishes a turn whose removal is durable and whose settlement is not published yet (a
@@ -306,7 +320,19 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         }
         let activity_mutation = self.begin_managed_activity_mutation();
-        let session = self.session_store.get_session(session_id)?;
+        // The Room takes the owner's state again, in case its mirror failed after the commit.
+        let session = {
+            let _writes = self.prompt_state_owner.lock_prompt_state_writes();
+            let session = self.session_store.get_session(session_id)?;
+            let (active_prompt, queued_prompts) =
+                self.prompt_state_owner.state_parts(&session, agent_id);
+            self.session_store.mirror_agent_prompt_state(
+                session_id,
+                agent_id,
+                active_prompt,
+                queued_prompts,
+            )?
+        };
         let finished = session.active_prompt_for_agent(agent_id).is_none()
             && session
                 .queued_prompts_for_agent(agent_id)
@@ -555,8 +581,14 @@ impl KernelRuntimeOwnedState {
         let ended_step = ended_turn.workflow_step.is_some();
         let prompt = ended_turn.prompt;
         if matches!(ending, PromptEnding::InterruptedByRestart(_)) {
-            self.agent_store
-                .set_agent_state(agent_id, crate::agent::AgentState::Error)?;
+            // After the removal's commit the turn's end goes on; the agent's shown state is not
+            // part of it.
+            if let Err(error) = self
+                .agent_store
+                .set_agent_state(agent_id, crate::agent::AgentState::Error)
+            {
+                tracing::warn!(%error, "an agent whose turn the restart ended is not shown as failed");
+            }
         }
         if let Some(substitute_run) = cancellation_provider_run_id
             .as_deref()
