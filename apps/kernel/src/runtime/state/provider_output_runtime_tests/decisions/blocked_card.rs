@@ -1545,7 +1545,7 @@ async fn resume_refusal_offers_no_answer_route_the_card_authorization_refuses() 
     let early = run(t.p.clone(), format!("agent resume {}", t.c)).await;
     let early = early.payload.to_string();
     assert!(
-        early.contains("not open yet") && !early.contains("agent answer"),
+        early.contains("not open yet") && !early.contains("agent answer") && !early.contains(&id),
         "{early}"
     );
 
@@ -1568,6 +1568,98 @@ async fn resume_refusal_offers_no_answer_route_the_card_authorization_refuses() 
         format!("agent answer {id} main --room {}", t.room),
     )
     .await;
+    assert_ne!(
+        denied.payload["response"]["status"], "answered",
+        "{denied:?}"
+    );
+    assert_eq!(
+        store.agent_task(&task.task_id).unwrap().unwrap().state,
+        ExecutionState::Blocked
+    );
+}
+
+// Review of #1903 (round 3): the answer rechecks the holder's current authority, so the short route
+// needs it too. p holds c's question; lowering g above it to Required leaves p the recorded holder
+// but no longer eligible: p gets no `agent answer` command, and the one it would have run is refused.
+#[tokio::test]
+async fn resume_refusal_offers_no_short_route_to_a_holder_that_lost_its_authority() {
+    use crate::durable_state::agent_lifecycle::{Operation, Outcome};
+    let t = tree(
+        "blocked-question-lowered-holder",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity(t.app.clone(), 4);
+    let runtime = router.runtime_state();
+    let store = &runtime.owned.durable_state_store;
+    let run = |who: String, command: String| {
+        let (router, app) = (&router, t.app.clone());
+        let room = t.room.clone();
+        async move {
+            let token = app
+                .lock()
+                .await
+                .providers()
+                .get_run_for_agent(&room, &who)
+                .unwrap()
+                .runtime_mcp_auth_token()
+                .unwrap()
+                .to_owned();
+            router
+                .dispatch_authenticated_runtime_tool_call(
+                    &token,
+                    "chariox.room.run_command",
+                    serde_json::json!({ "command": command }),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let task = t.working_task_of(&t.c);
+    let Outcome::Task(task) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: task.task_id,
+            prompt: task.prompt_id,
+            reason: "Which branch should I use?".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a blocked task");
+    };
+    runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+    let id = Tree::blocked_card_id(&task);
+    let before = run(t.p.clone(), format!("agent resume {}", t.c)).await;
+    let before = before.payload.to_string();
+    assert!(
+        before.contains(&format!("agent answer {id} <text>")),
+        "{before}"
+    );
+
+    t.app
+        .lock()
+        .await
+        .agents()
+        .update_agent_config(
+            &t.g,
+            None,
+            Some(Some(AgentPermissionLevel::Required)),
+            None,
+            None,
+        )
+        .unwrap();
+    let after = run(t.p.clone(), format!("agent resume {}", t.c)).await;
+    assert!(!after.ok, "{after:?}");
+    let after = after.payload.to_string();
+    assert!(
+        !after.contains("You hold the card") && !after.contains("agent answer"),
+        "{after}"
+    );
+    let denied = run(t.p.clone(), format!("agent answer {id} main")).await;
     assert_ne!(
         denied.payload["response"]["status"], "answered",
         "{denied:?}"

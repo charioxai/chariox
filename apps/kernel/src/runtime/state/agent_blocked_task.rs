@@ -109,6 +109,23 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(QuestionAnswerer::NotOpenYet);
         };
+        // A card restored without its reply channel is not answerable until it is raised again.
+        let answerable = self
+            .pending_interactions
+            .write()
+            .get(&card)
+            .is_some_and(|pending| {
+                pending.belongs_to(&self.session_store)
+                    && pending
+                        .responder
+                        .lock()
+                        .expect("interaction responder")
+                        .as_ref()
+                        .is_some_and(|sender| !sender.is_closed())
+            });
+        if !answerable {
+            return Ok(QuestionAnswerer::NotOpenYet);
+        }
         let Some(caller_id) = caller_agent_id else {
             return Ok(QuestionAnswerer::Person);
         };
@@ -119,7 +136,10 @@ impl KernelRuntimeOwnedState {
         let Some(pending) = pending.get(&card) else {
             return Ok(QuestionAnswerer::NotOpenYet);
         };
-        if pending.holder == super::DecisionHolder::Agent(caller_id.to_owned()) {
+        // The answer rechecks the holder's current authority, so the short route needs both.
+        if pending.holder == super::DecisionHolder::Agent(caller_id.to_owned())
+            && self.holder_may_answer(&rooms, pending, &interaction, caller_id)
+        {
             return Ok(QuestionAnswerer::Holder);
         }
         Ok(
@@ -139,6 +159,7 @@ impl KernelRuntimeOwnedState {
 }
 
 /// Who asks `agent resume` of an agent waiting on its question, and so which route answers it.
+#[derive(Clone, Copy)]
 enum QuestionAnswerer {
     Person,
     /// The agent that holds the card answers it in its own Room.
@@ -189,9 +210,14 @@ fn question_refusal(
              answer it."
         ),
     };
+    // A card that is not answerable yet is not named: no command can reach it.
+    let card = match answerer {
+        QuestionAnswerer::NotOpenYet => String::new(),
+        _ => format!(" (card {card})"),
+    };
     format!(
-        "{name} is not blocked: it waits for the answer to its question \"{question}\" \
-         (card {card}). {routes}"
+        "{name} is not blocked: it waits for the answer to its question \"{question}\"{card}. \
+         {routes}"
     )
 }
 
