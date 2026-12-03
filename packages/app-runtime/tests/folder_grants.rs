@@ -381,3 +381,363 @@ fn revocation_fences_pre_publication_writes_and_subsequent_calls_and_enforces_qu
         "GRANT_REVOKED"
     );
 }
+
+#[test]
+fn reopened_grant_without_stable_identity_fails_closed() {
+    let tmp = TempDir::new("empty-stable-id");
+    let db_path = tmp.path().join("grants.sqlite");
+    let workspace = tmp.path().join("notes");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("hello.md"), b"secret").unwrap();
+
+    let grant_id = {
+        let store = FolderGrantStore::open(&db_path).unwrap();
+        let rec = store
+            .create_grant(CreateFolderGrant {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                label: "No Btime".to_string(),
+                root_path: workspace.clone(),
+                access_mode: FolderAccessMode::ReadWrite,
+            })
+            .unwrap();
+        assert!(
+            !rec.stable_identity.is_empty(),
+            "created grant must record a non-empty stable identity"
+        );
+        rec.grant_id
+    };
+
+    // Simulate a persisted row whose filesystem lacked stable creation/generation identity.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE app_folder_grants SET stable_identity = '' WHERE grant_id = ?1",
+            [&grant_id],
+        )
+        .unwrap();
+    }
+
+    // Across restart/reopen, matching (st_dev, st_ino) alone MUST fail closed.
+    let reopened = FolderGrantStore::open(&db_path).unwrap();
+    assert_eq!(
+        reopened
+            .open_pinned_root("owner-1", "inst-1", &grant_id)
+            .err()
+            .expect("empty stable_identity must fail closed")
+            .code(),
+        "GRANT_IDENTITY_MISMATCH"
+    );
+    assert_eq!(
+        reopened
+            .list_dir("owner-1", "inst-1", &grant_id, "")
+            .unwrap_err()
+            .code(),
+        "GRANT_IDENTITY_MISMATCH"
+    );
+    assert_eq!(
+        reopened
+            .read_file("owner-1", "inst-1", &grant_id, "hello.md")
+            .unwrap_err()
+            .code(),
+        "GRANT_IDENTITY_MISMATCH"
+    );
+    assert_eq!(
+        reopened
+            .write_file("owner-1", "inst-1", &grant_id, "new.md", b"nope")
+            .unwrap_err()
+            .code(),
+        "GRANT_IDENTITY_MISMATCH"
+    );
+    assert_eq!(
+        reopened
+            .remove_file("owner-1", "inst-1", &grant_id, "hello.md")
+            .unwrap_err()
+            .code(),
+        "GRANT_IDENTITY_MISMATCH"
+    );
+}
+
+#[test]
+fn nested_write_cancelled_before_publication_creates_no_parent_directories() {
+    let tmp = TempDir::new("nested-cancel");
+    let granted = tmp.path().join("workspace");
+    fs::create_dir_all(&granted).unwrap();
+
+    let store = FolderGrantStore::open_in_memory().unwrap();
+    let grant = store
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-1".to_string(),
+            label: "Nested".to_string(),
+            root_path: granted.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let store_clone = store.clone();
+    let gid = grant.grant_id.clone();
+    let err = store
+        .write_file_with_hook(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "deep/nested/must-not-exist.txt",
+            b"secret",
+            move || {
+                store_clone.revoke("owner-1", &gid)?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, FolderGrantError::GrantRevoked));
+    assert!(
+        !granted.join("deep").exists(),
+        "pre-publication cancellation must not create parent directories"
+    );
+    let leftover_stage = fs::read_dir(&granted)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".chariox-stage-")
+        });
+    assert!(!leftover_stage, "temp staging file must be unlinked");
+}
+
+#[test]
+fn publication_boundary_serializes_rename_and_unlink_with_revocation() {
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    let tmp = TempDir::new("boundary-serialize");
+    let granted = tmp.path().join("workspace");
+    fs::create_dir_all(&granted).unwrap();
+
+    // Part 1: serialize `renameat` publication with `revoke`.
+    let store = FolderGrantStore::open_in_memory().unwrap();
+    let grant = store
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-1".to_string(),
+            label: "Serialize Write".to_string(),
+            root_path: granted.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_hook = Arc::clone(&gate);
+    let writer_store = store.clone();
+    let writer_gid = grant.grant_id.clone();
+    let writer = std::thread::spawn(move || {
+        writer_store.write_file_with_boundary_hook(
+            "owner-1",
+            "inst-1",
+            &writer_gid,
+            "nested/published.txt",
+            b"atomic",
+            move || {
+                let (lock, cv) = &*gate_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cv.notify_all();
+                while !state.1 {
+                    state = cv.wait(state).unwrap();
+                }
+                Ok(())
+            },
+        )
+    });
+
+    // Wait until writer is INSIDE the publication lock (past require_active, before renameat).
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock.lock().unwrap();
+        while !state.0 {
+            state = cv.wait(state).unwrap();
+        }
+    }
+
+    // Start revoke on another thread: it MUST block until renameat completes and never ack early.
+    let revoke_done = Arc::new(Mutex::new(false));
+    let revoke_done_t = Arc::clone(&revoke_done);
+    let revoker_store = store.clone();
+    let revoker_gid = grant.grant_id.clone();
+    let revoker = std::thread::spawn(move || {
+        revoker_store.revoke("owner-1", &revoker_gid).unwrap();
+        *revoke_done_t.lock().unwrap() = true;
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !*revoke_done.lock().unwrap(),
+        "revoke must block while a writer holds the publication boundary lock"
+    );
+
+    // Release writer -> renameat finishes, then revoke completes and acknowledges.
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cv.notify_all();
+    }
+    writer.join().unwrap().unwrap();
+    revoker.join().unwrap();
+    assert!(*revoke_done.lock().unwrap());
+    assert_eq!(
+        fs::read(granted.join("nested/published.txt")).unwrap(),
+        b"atomic"
+    );
+    // After revoke acknowledges, no further write or remove can succeed.
+    assert_eq!(
+        store
+            .remove_file("owner-1", "inst-1", &grant.grant_id, "nested/published.txt")
+            .unwrap_err()
+            .code(),
+        "GRANT_REVOKED"
+    );
+
+    // Part 2: serialize `unlinkat` with `revoke`.
+    let grant2 = store
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-1".to_string(),
+            label: "Serialize Remove".to_string(),
+            root_path: granted.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let gate2 = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate2_hook = Arc::clone(&gate2);
+    let rm_store = store.clone();
+    let rm_gid = grant2.grant_id.clone();
+    let remover = std::thread::spawn(move || {
+        rm_store.remove_file_with_boundary_hook(
+            "owner-1",
+            "inst-1",
+            &rm_gid,
+            "nested/published.txt",
+            move || {
+                let (lock, cv) = &*gate2_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cv.notify_all();
+                while !state.1 {
+                    state = cv.wait(state).unwrap();
+                }
+                Ok(())
+            },
+        )
+    });
+
+    {
+        let (lock, cv) = &*gate2;
+        let mut state = lock.lock().unwrap();
+        while !state.0 {
+            state = cv.wait(state).unwrap();
+        }
+    }
+
+    let revoke2_done = Arc::new(Mutex::new(false));
+    let revoke2_done_t = Arc::clone(&revoke2_done);
+    let revoker2_store = store.clone();
+    let revoker2_gid = grant2.grant_id.clone();
+    let revoker2 = std::thread::spawn(move || {
+        revoker2_store.revoke("owner-1", &revoker2_gid).unwrap();
+        *revoke2_done_t.lock().unwrap() = true;
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !*revoke2_done.lock().unwrap(),
+        "revoke must block while a remove holds the publication boundary lock"
+    );
+
+    {
+        let (lock, cv) = &*gate2;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cv.notify_all();
+    }
+    remover.join().unwrap().unwrap();
+    revoker2.join().unwrap();
+    assert!(!granted.join("nested/published.txt").exists());
+}
+
+#[test]
+fn broker_cas_write_and_remove_detect_concurrent_host_edits() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new("cas-broker");
+    let granted = tmp.path().join("workspace");
+    fs::create_dir_all(&granted).unwrap();
+    fs::write(granted.join("doc.md"), b"v1").unwrap();
+    let v1_hash: [u8; 32] = Sha256::digest(b"v1").into();
+
+    let store = FolderGrantStore::open_in_memory().unwrap();
+    let grant = store
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-1".to_string(),
+            label: "CAS".to_string(),
+            root_path: granted.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    // Simulate concurrent host modification to v2.
+    fs::write(granted.join("doc.md"), b"v2-host").unwrap();
+
+    // CAS write with stale v1 hash fails with CONFLICT and preserves host bytes.
+    let err = store
+        .write_file_if_base_matches(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "doc.md",
+            b"v2-harness",
+            Some(v1_hash),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "CONFLICT");
+    assert_eq!(fs::read(granted.join("doc.md")).unwrap(), b"v2-host");
+
+    // CAS remove with stale v1 hash also fails with CONFLICT and preserves host bytes.
+    let err = store
+        .remove_file_if_base_matches("owner-1", "inst-1", &grant.grant_id, "doc.md", v1_hash)
+        .unwrap_err();
+    assert_eq!(err.code(), "CONFLICT");
+    assert_eq!(fs::read(granted.join("doc.md")).unwrap(), b"v2-host");
+
+    // CAS create (`expected = None`) fails with CONFLICT when host concurrently created file.
+    fs::write(granted.join("new.md"), b"host-created").unwrap();
+    let err = store
+        .write_file_if_base_matches(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "new.md",
+            b"harness-created",
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "CONFLICT");
+    assert_eq!(fs::read(granted.join("new.md")).unwrap(), b"host-created");
+
+    // CAS write with current v2 hash succeeds.
+    let v2_hash: [u8; 32] = Sha256::digest(b"v2-host").into();
+    store
+        .write_file_if_base_matches(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "doc.md",
+            b"v3-merged",
+            Some(v2_hash),
+        )
+        .unwrap();
+    assert_eq!(fs::read(granted.join("doc.md")).unwrap(), b"v3-merged");
+}

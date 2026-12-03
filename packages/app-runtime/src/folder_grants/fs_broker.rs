@@ -7,6 +7,7 @@ use std::path::{Component, Path};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::store::FolderGrantRecord;
 use super::{FolderGrantError, Result};
@@ -51,6 +52,40 @@ pub(super) struct RootIdentity {
     pub stable_identity: String,
 }
 
+/// A staged temporary file written and fsynced inside the deepest existing ancestor
+/// directory of the granted root, before any missing subdirectories are created or
+/// `renameat` publishes it. Automatically unlinked on drop unless published.
+pub(super) struct StagedFileWrite {
+    rel_path: String,
+    stage_dir: OwnedFd,
+    tmp_name: CString,
+    missing_dirs: Vec<String>,
+    leaf: String,
+    published: bool,
+}
+
+impl Drop for StagedFileWrite {
+    fn drop(&mut self) {
+        if !self.published {
+            unsafe {
+                libc::unlinkat(self.stage_dir.as_raw_fd(), self.tmp_name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+/// Optional compare-and-swap precondition verified inside the publication boundary
+/// right before `renameat` or `unlinkat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExpectedBase {
+    /// Unconditional broker mutation (no CAS check).
+    Any,
+    /// Target file must not currently exist on host.
+    Absent,
+    /// Target file must currently exist with this exact SHA-256 digest.
+    PresentHash([u8; 32]),
+}
+
 /// A verified, pinned directory descriptor bound to a grant's `(st_dev, st_ino, stable_identity)`.
 /// All brokered operations anchor exclusively at `fd` via `openat`/`fstatat`/`renameat`/`unlinkat`.
 pub struct PinnedRootDir {
@@ -87,6 +122,119 @@ impl PinnedRootDir {
         read_file_at(parent_fd.as_raw_fd(), &leaf, max_bytes)
     }
 
+    /// Stages and `sync_all`s file bytes into a hidden temp file in the deepest existing
+    /// ancestor directory WITHOUT creating any missing subdirectories yet.
+    pub(super) fn stage_file_write(&self, rel_path: &str, bytes: &[u8]) -> Result<StagedFileWrite> {
+        let (parent_parts, leaf) = parse_file_components(rel_path)?;
+        let (stage_dir, missing_dirs) = self.open_deepest_existing_subdir(&parent_parts)?;
+        if missing_dirs.is_empty() {
+            let leaf_c = cstring_name(&leaf)?;
+            validate_writable_target_at(stage_dir.as_raw_fd(), &leaf_c)?;
+        }
+
+        let tmp_name = temp_stage_name();
+        let tmp_c = cstring_name(&tmp_name)?;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let raw = unsafe {
+            libc::openat(
+                stage_dir.as_raw_fd(),
+                tmp_c.as_ptr(),
+                flags,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw < 0 {
+            return Err(map_open_nofollow_errno(std::io::Error::last_os_error()));
+        }
+        let tmp_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let staged = StagedFileWrite {
+            rel_path: rel_path.to_string(),
+            stage_dir,
+            tmp_name: tmp_c,
+            missing_dirs,
+            leaf,
+            published: false,
+        };
+        let mut file = File::from(tmp_fd);
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        Ok(staged)
+    }
+
+    /// Publishes a previously staged write strictly inside the caller's serialized
+    /// revocation/publication boundary. Creates any missing parent directories only
+    /// after the caller has fenced active grant status and root identity, checks any
+    /// CAS precondition, executes `renameat`, and distinguishes post-publication
+    /// durability sync failures from pre-publication failures.
+    pub(super) fn publish_staged_write<F>(
+        &self,
+        staged: &mut StagedFileWrite,
+        expected_base: ExpectedBase,
+        max_file_bytes: u64,
+        before_rename_inside_lock: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let leaf_c = cstring_name(&staged.leaf)?;
+        let (parent_fd, created_dirs) = if staged.missing_dirs.is_empty() {
+            (dup_cloexec(staged.stage_dir.as_raw_fd())?, Vec::new())
+        } else {
+            // If CAS expects an existing file, verify whether the parent even exists
+            // before creating any directories so a conflict leaves zero side effects.
+            if matches!(expected_base, ExpectedBase::PresentHash(_)) {
+                match self.open_subdir_from(staged.stage_dir.as_raw_fd(), &staged.missing_dirs) {
+                    Ok(existing_parent) => (existing_parent, Vec::new()),
+                    Err(FolderGrantError::FileNotFound) => {
+                        return Err(FolderGrantError::Conflict {
+                            path: staged.rel_path.clone(),
+                            reason: "file was deleted concurrently on host".to_string(),
+                        });
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                open_or_create_subdir_from(staged.stage_dir.as_raw_fd(), &staged.missing_dirs)?
+            }
+        };
+
+        validate_writable_target_at(parent_fd.as_raw_fd(), &leaf_c)?;
+        verify_expected_base_at(
+            parent_fd.as_raw_fd(),
+            &staged.leaf,
+            &staged.rel_path,
+            expected_base,
+            max_file_bytes,
+        )?;
+
+        before_rename_inside_lock()?;
+
+        if unsafe {
+            libc::renameat(
+                staged.stage_dir.as_raw_fd(),
+                staged.tmp_name.as_ptr(),
+                parent_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(map_errno(std::io::Error::last_os_error()));
+        }
+        // Publication crossed: the temp file is now live at the destination path.
+        staged.published = true;
+
+        sync_post_publish_fd(parent_fd.as_raw_fd(), "parent directory")?;
+        if !staged.missing_dirs.is_empty() {
+            sync_post_publish_fd(staged.stage_dir.as_raw_fd(), "staging ancestor directory")?;
+        }
+        for dir_fd in &created_dirs {
+            sync_post_publish_fd(dir_fd.as_raw_fd(), "created ancestor directory")?;
+        }
+        Ok(())
+    }
+
     /// Atomically stages, fsyncs, invokes `before_publish` (grant + identity fence),
     /// and renames into place through the held parent directory descriptor.
     pub fn write_file_atomic<F>(
@@ -98,13 +246,23 @@ impl PinnedRootDir {
     where
         F: FnOnce() -> Result<()>,
     {
-        let (parent_parts, leaf) = parse_file_components(rel_path)?;
-        let parent_fd = self.open_or_create_subdir(&parent_parts)?;
-        write_file_at(parent_fd.as_raw_fd(), &leaf, bytes, before_publish)
+        let mut staged = self.stage_file_write(rel_path, bytes)?;
+        before_publish()?;
+        self.publish_staged_write(&mut staged, ExpectedBase::Any, u64::MAX, || Ok(()))
     }
 
-    /// Unlinks a regular file at `rel_path` strictly through the held parent descriptor.
-    pub fn remove_file(&self, rel_path: &str) -> Result<()> {
+    /// Unlinks a regular file at `rel_path` strictly through the held parent descriptor,
+    /// optionally checking a CAS base hash and running an in-boundary hook right before `unlinkat`.
+    pub(super) fn remove_file_checked<F>(
+        &self,
+        rel_path: &str,
+        expected_base: ExpectedBase,
+        max_file_bytes: u64,
+        before_unlink_inside_lock: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
         let (parent_parts, leaf) = parse_file_components(rel_path)?;
         let parent_fd = self.open_subdir(&parent_parts)?;
         let leaf_c = cstring_name(&leaf)?;
@@ -114,15 +272,32 @@ impl PinnedRootDir {
                 "only regular files may be removed through folder broker".to_string(),
             ));
         }
+        verify_expected_base_at(
+            parent_fd.as_raw_fd(),
+            &leaf,
+            rel_path,
+            expected_base,
+            max_file_bytes,
+        )?;
+        before_unlink_inside_lock()?;
         if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), leaf_c.as_ptr(), 0) } != 0 {
             return Err(map_errno(std::io::Error::last_os_error()));
         }
-        fsync_fd(parent_fd.as_raw_fd())?;
+        sync_post_publish_fd(parent_fd.as_raw_fd(), "parent directory")?;
         Ok(())
     }
 
+    /// Unlinks a regular file at `rel_path` strictly through the held parent descriptor.
+    pub fn remove_file(&self, rel_path: &str) -> Result<()> {
+        self.remove_file_checked(rel_path, ExpectedBase::Any, u64::MAX, || Ok(()))
+    }
+
     fn open_subdir(&self, parts: &[String]) -> Result<OwnedFd> {
-        let mut current = dup_cloexec(self.fd.as_raw_fd())?;
+        self.open_subdir_from(self.fd.as_raw_fd(), parts)
+    }
+
+    fn open_subdir_from(&self, start_fd: RawFd, parts: &[String]) -> Result<OwnedFd> {
+        let mut current = dup_cloexec(start_fd)?;
         for part in parts {
             let name = cstring_name(part)?;
             current = open_dir_at(current.as_raw_fd(), &name)?;
@@ -130,27 +305,117 @@ impl PinnedRootDir {
         Ok(current)
     }
 
-    fn open_or_create_subdir(&self, parts: &[String]) -> Result<OwnedFd> {
+    fn open_deepest_existing_subdir(&self, parts: &[String]) -> Result<(OwnedFd, Vec<String>)> {
         let mut current = dup_cloexec(self.fd.as_raw_fd())?;
-        for part in parts {
+        for (idx, part) in parts.iter().enumerate() {
             let name = cstring_name(part)?;
             match open_dir_at(current.as_raw_fd(), &name) {
                 Ok(next) => current = next,
                 Err(FolderGrantError::FileNotFound) => {
-                    if unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() != std::io::ErrorKind::AlreadyExists {
-                            return Err(map_errno(err));
-                        }
-                    }
-                    fsync_fd(current.as_raw_fd())?;
-                    current = open_dir_at(current.as_raw_fd(), &name)?;
+                    return Ok((current, parts[idx..].to_vec()));
                 }
                 Err(err) => return Err(err),
             }
         }
-        Ok(current)
+        Ok((current, Vec::new()))
     }
+}
+
+fn open_or_create_subdir_from(
+    start_fd: RawFd,
+    parts: &[String],
+) -> Result<(OwnedFd, Vec<OwnedFd>)> {
+    let mut current = dup_cloexec(start_fd)?;
+    let mut created_parents = Vec::new();
+    for part in parts {
+        let name = cstring_name(part)?;
+        match open_dir_at(current.as_raw_fd(), &name) {
+            Ok(next) => current = next,
+            Err(FolderGrantError::FileNotFound) => {
+                if unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(map_errno(err));
+                    }
+                } else {
+                    created_parents.push(dup_cloexec(current.as_raw_fd())?);
+                }
+                current = open_dir_at(current.as_raw_fd(), &name)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((current, created_parents))
+}
+
+fn validate_writable_target_at(parent_fd: RawFd, leaf_c: &CStr) -> Result<()> {
+    match fstatat_nofollow(parent_fd, leaf_c) {
+        Ok(stat) => {
+            if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(FolderGrantError::UnsafeEntry(
+                    "refusing to overwrite non-regular entry (symlink/dir/special)".to_string(),
+                ));
+            }
+            if stat.st_nlink > 1 {
+                return Err(FolderGrantError::UnsafeEntry(
+                    "refusing to write through hard-link alias (nlink > 1)".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        Err(FolderGrantError::FileNotFound) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn verify_expected_base_at(
+    parent_fd: RawFd,
+    leaf: &str,
+    rel_path: &str,
+    expected_base: ExpectedBase,
+    max_file_bytes: u64,
+) -> Result<()> {
+    match expected_base {
+        ExpectedBase::Any => Ok(()),
+        ExpectedBase::Absent => {
+            let leaf_c = cstring_name(leaf)?;
+            match fstatat_nofollow(parent_fd, &leaf_c) {
+                Err(FolderGrantError::FileNotFound) => Ok(()),
+                Ok(_) => Err(FolderGrantError::Conflict {
+                    path: rel_path.to_string(),
+                    reason: "file was created concurrently on host".to_string(),
+                }),
+                Err(err) => Err(err),
+            }
+        }
+        ExpectedBase::PresentHash(expected_hash) => {
+            match read_file_at(parent_fd, leaf, max_file_bytes) {
+                Ok(live_bytes) => {
+                    let actual_hash: [u8; 32] = Sha256::digest(&live_bytes).into();
+                    if actual_hash != expected_hash {
+                        return Err(FolderGrantError::Conflict {
+                            path: rel_path.to_string(),
+                            reason: "file was modified concurrently on host".to_string(),
+                        });
+                    }
+                    Ok(())
+                }
+                Err(FolderGrantError::FileNotFound) => Err(FolderGrantError::Conflict {
+                    path: rel_path.to_string(),
+                    reason: "file was deleted concurrently on host".to_string(),
+                }),
+                Err(err) => Err(err),
+            }
+        }
+    }
+}
+
+pub(super) fn sync_post_publish_fd(fd: RawFd, label: &str) -> Result<()> {
+    fsync_fd(fd).map_err(|err| {
+        FolderGrantError::PublishedSyncUncertain(format!(
+            "mutation published before {label} fsync failed: {err}"
+        ))
+    })
 }
 
 /// Probes the `(st_dev, st_ino, stable_identity)` of an absolute canonical directory path.
@@ -192,7 +457,12 @@ fn check_identity(record: &FolderGrantRecord, actual: &RootIdentity) -> Result<(
     if actual.device_id != record.device_id || actual.inode != record.inode {
         return Err(FolderGrantError::GrantIdentityMismatch);
     }
-    if !record.stable_identity.is_empty() && actual.stable_identity != record.stable_identity {
+    // Fail closed across restarts when stable creation/generation identity cannot be proved
+    // (docs/APP_EXTERNAL_FILES.md: never trust device+inode alone against inode recycling).
+    if record.stable_identity.is_empty()
+        || actual.stable_identity.is_empty()
+        || actual.stable_identity != record.stable_identity
+    {
         return Err(FolderGrantError::GrantIdentityMismatch);
     }
     Ok(())
@@ -387,61 +657,6 @@ fn read_file_at(parent_fd: RawFd, leaf: &str, max_bytes: u64) -> Result<Vec<u8>>
         )));
     }
     Ok(buf)
-}
-
-fn write_file_at<F>(parent_fd: RawFd, leaf: &str, bytes: &[u8], before_publish: F) -> Result<()>
-where
-    F: FnOnce() -> Result<()>,
-{
-    let leaf_c = cstring_name(leaf)?;
-    match fstatat_nofollow(parent_fd, &leaf_c) {
-        Ok(stat) => {
-            if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                return Err(FolderGrantError::UnsafeEntry(
-                    "refusing to overwrite non-regular entry (symlink/dir/special)".to_string(),
-                ));
-            }
-            if stat.st_nlink > 1 {
-                return Err(FolderGrantError::UnsafeEntry(
-                    "refusing to write through hard-link alias (nlink > 1)".to_string(),
-                ));
-            }
-        }
-        Err(FolderGrantError::FileNotFound) => {}
-        Err(err) => return Err(err),
-    }
-
-    let tmp_name = temp_stage_name();
-    let tmp_c = cstring_name(&tmp_name)?;
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let raw = unsafe { libc::openat(parent_fd, tmp_c.as_ptr(), flags, 0o600 as libc::c_uint) };
-    if raw < 0 {
-        return Err(map_open_nofollow_errno(std::io::Error::last_os_error()));
-    }
-    let tmp_fd = unsafe { OwnedFd::from_raw_fd(raw) };
-
-    let mut cleanup_needed = true;
-    let stage_result = (|| -> Result<()> {
-        let mut file = File::from(tmp_fd);
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        // Fence grant status & root identity strictly before renameat publication.
-        before_publish()?;
-        if unsafe { libc::renameat(parent_fd, tmp_c.as_ptr(), parent_fd, leaf_c.as_ptr()) } != 0 {
-            return Err(map_errno(std::io::Error::last_os_error()));
-        }
-        cleanup_needed = false;
-        fsync_fd(parent_fd)?;
-        Ok(())
-    })();
-
-    if cleanup_needed {
-        unsafe {
-            libc::unlinkat(parent_fd, tmp_c.as_ptr(), 0);
-        }
-    }
-    stage_result
 }
 
 fn temp_stage_name() -> String {

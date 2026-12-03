@@ -8,8 +8,9 @@
 mod fs_broker;
 mod store;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,8 @@ pub use fs_broker::{
 pub use store::{
     create_table_sql, FolderAccessMode, FolderGrantRecord, FolderGrantStatus, FolderGrantSummary,
 };
+
+use fs_broker::ExpectedBase;
 
 /// Typed errors returned by the folder grants store and broker.
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +43,10 @@ pub enum FolderGrantError {
     UnsafeEntry(String),
     #[error("FILE_NOT_FOUND: requested entry does not exist")]
     FileNotFound,
+    #[error("CONFLICT: target '{path}' changed concurrently on host ({reason})")]
+    Conflict { path: String, reason: String },
+    #[error("PUBLISHED_SYNC_UNCERTAIN: {0}")]
+    PublishedSyncUncertain(String),
     #[error("INVALID_GRANT: {0}")]
     InvalidGrant(String),
     #[error("DATABASE_ERROR: {0}")]
@@ -60,10 +67,18 @@ impl FolderGrantError {
             Self::QuotaExceeded(_) => "QUOTA_EXCEEDED",
             Self::UnsafeEntry(_) => "UNSAFE_ENTRY",
             Self::FileNotFound => "FILE_NOT_FOUND",
+            Self::Conflict { .. } => "CONFLICT",
+            Self::PublishedSyncUncertain(_) => "PUBLISHED_SYNC_UNCERTAIN",
             Self::InvalidGrant(_) => "INVALID_GRANT",
             Self::Database(_) => "DATABASE_ERROR",
             Self::Io(_) => "IO_ERROR",
         }
+    }
+
+    /// Returns true if the filesystem mutation already crossed publication (`renameat`/`unlinkat`)
+    /// and only the subsequent durability sync failed.
+    pub fn is_post_publish_uncertain(&self) -> bool {
+        matches!(self, Self::PublishedSyncUncertain(_))
     }
 }
 
@@ -84,7 +99,12 @@ pub struct CreateFolderGrant {
 pub struct FolderGrantStore {
     conn: Arc<Mutex<Connection>>,
     quotas: FolderQuotas,
-    written_bytes: Arc<Mutex<std::collections::HashMap<String, u64>>>,
+    written_bytes: Arc<Mutex<HashMap<String, u64>>>,
+    /// Per-grant lock serializing final filesystem mutations (`mkdirat` + `renameat` / `unlinkat`)
+    /// with `revoke` so no mutation can cross publication after revocation commits.
+    grant_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Store-wide fence serializing `revoke_for_installation` against in-flight publication boundaries.
+    installation_revoke_lock: Arc<RwLock<()>>,
 }
 
 impl FolderGrantStore {
@@ -101,7 +121,9 @@ impl FolderGrantStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             quotas,
-            written_bytes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            written_bytes: Arc::new(Mutex::new(HashMap::new())),
+            grant_locks: Arc::new(Mutex::new(HashMap::new())),
+            installation_revoke_lock: Arc::new(RwLock::new(())),
         })
     }
 
@@ -112,8 +134,18 @@ impl FolderGrantStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             quotas: FolderQuotas::default(),
-            written_bytes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            written_bytes: Arc::new(Mutex::new(HashMap::new())),
+            grant_locks: Arc::new(Mutex::new(HashMap::new())),
+            installation_revoke_lock: Arc::new(RwLock::new(())),
         })
+    }
+
+    fn grant_lock(&self, grant_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.grant_locks.lock().expect("grant locks mutex poisoned");
+        locks
+            .entry(grant_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub fn quotas(&self) -> FolderQuotas {
@@ -146,6 +178,12 @@ impl FolderGrantStore {
             }
         })?;
         let identity = fs_broker::probe_root_identity(&canonical_root)?;
+        if identity.stable_identity.is_empty() {
+            return Err(FolderGrantError::InvalidGrant(
+                "granted directory filesystem does not expose a stable creation/generation identity"
+                    .to_string(),
+            ));
+        }
         let conn = self.conn.lock().expect("folder grant mutex poisoned");
         store::insert_grant(
             &conn,
@@ -196,14 +234,22 @@ impl FolderGrantStore {
         store::require_active_for(&conn, owner_id, installation_id, grant_id)
     }
 
-    /// Marks a grant revoked in SQLite (idempotent if already revoked).
+    /// Marks a grant revoked in SQLite (idempotent if already revoked), serialized
+    /// against the grant's publication boundary so no mutation can publish after ack.
     pub fn revoke(&self, owner_id: &str, grant_id: &str) -> Result<FolderGrantRecord> {
+        let grant_lock = self.grant_lock(grant_id);
+        let _grant_guard = grant_lock.lock().expect("grant lock poisoned");
         let conn = self.conn.lock().expect("folder grant mutex poisoned");
         store::revoke(&conn, owner_id, grant_id)
     }
 
-    /// Revokes all grants belonging to an installation (e.g. on uninstall or capability removal).
+    /// Revokes all grants belonging to an installation (e.g. on uninstall or capability removal),
+    /// serialized against all active publication boundaries.
     pub fn revoke_for_installation(&self, owner_id: &str, installation_id: &str) -> Result<usize> {
+        let _inst_guard = self
+            .installation_revoke_lock
+            .write()
+            .expect("installation revoke lock poisoned");
         let conn = self.conn.lock().expect("folder grant mutex poisoned");
         store::revoke_for_installation(&conn, owner_id, installation_id)
     }
@@ -245,7 +291,7 @@ impl FolderGrantStore {
     }
 
     /// Atomically writes a file inside a `read_write` granted folder via held parent `dirfd`,
-    /// re-checking grant status and root `(st_dev, st_ino)` at the publication boundary before `renameat`.
+    /// serializing grant verification, parent directory creation, and `renameat` with revocation.
     pub fn write_file(
         &self,
         owner_id: &str,
@@ -254,13 +300,48 @@ impl FolderGrantStore {
         rel_path: &str,
         bytes: &[u8],
     ) -> Result<()> {
-        self.write_file_with_hook(owner_id, installation_id, grant_id, rel_path, bytes, || {
-            Ok(())
-        })
+        self.write_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            bytes,
+            ExpectedBase::Any,
+            || Ok(()),
+            || Ok(()),
+        )
     }
 
-    /// Internal/testable variant exposing a pre-publication hook to prove revocation fences
-    /// before `renameat` cancel the write with zero side effects.
+    /// Atomically writes a file only if the live host target matches `expected_base_sha256`
+    /// (`None` = must not exist; `Some(hash)` = must exist with matching SHA-256) at the
+    /// serialized publication boundary. Returns `FolderGrantError::Conflict` otherwise.
+    pub fn write_file_if_base_matches(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        bytes: &[u8],
+        expected_base_sha256: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let expected = match expected_base_sha256 {
+            None => ExpectedBase::Absent,
+            Some(hash) => ExpectedBase::PresentHash(hash),
+        };
+        self.write_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            bytes,
+            expected,
+            || Ok(()),
+            || Ok(()),
+        )
+    }
+
+    /// Internal/testable variant exposing a pre-publication hook (before acquiring the
+    /// serialized publication boundary) to prove revocation cancels writes with zero side effects.
     pub fn write_file_with_hook<F>(
         &self,
         owner_id: &str,
@@ -272,6 +353,61 @@ impl FolderGrantStore {
     ) -> Result<()>
     where
         F: FnOnce() -> Result<()>,
+    {
+        self.write_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            bytes,
+            ExpectedBase::Any,
+            before_publish,
+            || Ok(()),
+        )
+    }
+
+    /// Testable variant exposing a hook strictly INSIDE the serialized publication boundary
+    /// (after `require_active` + identity check and right before `renameat`) to prove revocation
+    /// cannot commit or acknowledge while publication is in flight.
+    pub fn write_file_with_boundary_hook<F>(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        bytes: &[u8],
+        inside_boundary_before_rename: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        self.write_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            bytes,
+            ExpectedBase::Any,
+            || Ok(()),
+            inside_boundary_before_rename,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_file_internal<FPre, FBoundary>(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        bytes: &[u8],
+        expected_base: ExpectedBase,
+        before_publish: FPre,
+        inside_boundary_before_rename: FBoundary,
+    ) -> Result<()>
+    where
+        FPre: FnOnce() -> Result<()>,
+        FBoundary: FnOnce() -> Result<()>,
     {
         let record = self.require_active(owner_id, installation_id, grant_id)?;
         if record.access_mode != FolderAccessMode::ReadWrite {
@@ -298,31 +434,56 @@ impl FolderGrantStore {
             }
             *entry = entry.saturating_add(len);
         }
-        let root = fs_broker::open_verified_root(&record)?;
-        let res = root.write_file_atomic(rel_path, bytes, || {
+
+        let res = (|| -> Result<()> {
+            let root = fs_broker::open_verified_root(&record)?;
+            // Stage & fsync bytes into deepest existing directory OUTSIDE the publication lock.
+            // Missing parent directories are NOT created until inside the publication boundary.
+            let mut staged = root.stage_file_write(rel_path, bytes)?;
             before_publish()?;
-            // Single ordered publication boundary: re-check grant is still Active and
-            // root directory identity still matches right before renameat.
+
+            // Single ordered publication boundary: hold per-grant + installation fence across
+            // active check, root identity re-verification, mkdirat, CAS check, and renameat.
+            let _inst_guard = self
+                .installation_revoke_lock
+                .read()
+                .expect("installation revoke lock poisoned");
+            let grant_lock = self.grant_lock(grant_id);
+            let _grant_guard = grant_lock.lock().expect("grant lock poisoned");
+
             let fresh = self.require_active(owner_id, installation_id, grant_id)?;
             if fresh.access_mode != FolderAccessMode::ReadWrite {
                 return Err(FolderGrantError::ReadOnlyGrant);
             }
-            fs_broker::verify_root_path_identity(&fresh)
-        });
-        if res.is_err() {
-            let mut totals = self
-                .written_bytes
-                .lock()
-                .expect("written_bytes mutex poisoned");
-            if let Some(entry) = totals.get_mut(grant_id) {
-                *entry = entry.saturating_sub(len);
+            fs_broker::verify_root_path_identity(&fresh)?;
+            root.verify_fd_identity()?;
+
+            root.publish_staged_write(
+                &mut staged,
+                expected_base,
+                self.quotas.max_file_bytes,
+                inside_boundary_before_rename,
+            )
+        })();
+
+        // Roll back reserved quota ONLY on definite pre-publication failures.
+        // An already-published write whose post-publication fsync failed consumed the quota.
+        if let Err(err) = &res {
+            if !err.is_post_publish_uncertain() {
+                let mut totals = self
+                    .written_bytes
+                    .lock()
+                    .expect("written_bytes mutex poisoned");
+                if let Some(entry) = totals.get_mut(grant_id) {
+                    *entry = entry.saturating_sub(len);
+                }
             }
         }
         res
     }
 
     /// Removes a regular file inside a `read_write` granted folder via `unlinkat`,
-    /// fencing grant status and root identity before unlinking.
+    /// serializing grant status verification, root identity check, and `unlinkat` with revocation.
     pub fn remove_file(
         &self,
         owner_id: &str,
@@ -330,13 +491,91 @@ impl FolderGrantStore {
         grant_id: &str,
         rel_path: &str,
     ) -> Result<()> {
+        self.remove_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            ExpectedBase::Any,
+            || Ok(()),
+        )
+    }
+
+    /// Removes a regular file only if the live host file's SHA-256 matches `expected_base_sha256`
+    /// at the serialized publication boundary. Returns `FolderGrantError::Conflict` if modified.
+    pub fn remove_file_if_base_matches(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        expected_base_sha256: [u8; 32],
+    ) -> Result<()> {
+        self.remove_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            ExpectedBase::PresentHash(expected_base_sha256),
+            || Ok(()),
+        )
+    }
+
+    /// Testable variant exposing a hook strictly INSIDE the serialized removal boundary
+    /// right before `unlinkat` to prove revocation cannot commit/acknowledge concurrently.
+    pub fn remove_file_with_boundary_hook<F>(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        inside_boundary_before_unlink: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        self.remove_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            ExpectedBase::Any,
+            inside_boundary_before_unlink,
+        )
+    }
+
+    fn remove_file_internal<F>(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        expected_base: ExpectedBase,
+        inside_boundary_before_unlink: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let _inst_guard = self
+            .installation_revoke_lock
+            .read()
+            .expect("installation revoke lock poisoned");
+        let grant_lock = self.grant_lock(grant_id);
+        let _grant_guard = grant_lock.lock().expect("grant lock poisoned");
+
         let record = self.require_active(owner_id, installation_id, grant_id)?;
         if record.access_mode != FolderAccessMode::ReadWrite {
             return Err(FolderGrantError::ReadOnlyGrant);
         }
         let root = fs_broker::open_verified_root(&record)?;
         fs_broker::verify_root_path_identity(&record)?;
-        root.remove_file(rel_path)
+        root.verify_fd_identity()?;
+        root.remove_file_checked(
+            rel_path,
+            expected_base,
+            self.quotas.max_file_bytes,
+            inside_boundary_before_unlink,
+        )
     }
 }
 
@@ -352,4 +591,17 @@ fn validate_id(value: &str, field: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_publish_sync_failure_returns_distinct_uncertain_error() {
+        let err = fs_broker::sync_post_publish_fd(-1, "test dir").unwrap_err();
+        assert_eq!(err.code(), "PUBLISHED_SYNC_UNCERTAIN");
+        assert!(err.is_post_publish_uncertain());
+        assert!(!FolderGrantError::GrantRevoked.is_post_publish_uncertain());
+    }
 }

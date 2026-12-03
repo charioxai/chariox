@@ -51,6 +51,72 @@ fn process_exists(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+fn live_descendant_pids_in_group(root_pid: u32) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == root_pid || pid <= 1 {
+                continue;
+            }
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some((_, tail)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let fields: Vec<&str> = tail.split_whitespace().collect();
+            let state = fields.first().copied().unwrap_or("");
+            if state.starts_with(['Z', 'X', 'x']) {
+                continue;
+            }
+            let pgid = fields.get(2).and_then(|s| s.parse::<u32>().ok());
+            if pgid == Some(root_pid) {
+                out.push(pid);
+            }
+        }
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Ok(output) = std::process::Command::new("/bin/ps")
+            .args(["-axo", "pid=,pgid=,state="])
+            .output()
+        else {
+            return Vec::new();
+        };
+        let Ok(text) = String::from_utf8(output.stdout) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let mut cols = line.split_whitespace();
+            let (Some(p), Some(g), Some(st)) = (cols.next(), cols.next(), cols.next()) else {
+                continue;
+            };
+            if st.starts_with('Z') {
+                continue;
+            }
+            if let (Ok(pid), Ok(pgid)) = (p.parse::<u32>(), g.parse::<u32>()) {
+                if pgid == root_pid && pid != root_pid && pid > 1 {
+                    out.push(pid);
+                }
+            }
+        }
+        out
+    }
+}
+
 #[test]
 fn mode_a_app_data_refuses_folder_grants_and_isolates_from_host_filesystem() {
     let tmp = TempDir::new("mode-a");
@@ -552,4 +618,391 @@ fn terminate_installation_cleans_up_active_harnesses() {
         .unwrap();
     assert_eq!(terminated, 1);
     assert!(!process_exists(handle.pid));
+}
+
+#[test]
+fn live_revocation_terminates_child_and_grandchild_and_does_not_hang_on_inherited_pipes() {
+    let tmp = TempDir::new("grandchild-revoke");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("repo");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Repo Tree".to_string(),
+            root_path: workspace,
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, tmp.path().join("staging")).unwrap();
+
+    // Spawn a shell that forks a nested long-lived grandchild (`sh -> sh -> sleep 30`)
+    // retaining stdout/stderr pipes.
+    let handle = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id.clone()),
+            requires_write: true,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec![
+                "-c".to_string(),
+                "/bin/sh -c 'sleep 30 & wait' & wait".to_string(),
+            ],
+            env: vec![],
+        })
+        .unwrap();
+
+    // Wait briefly until the nested descendant processes have spawned inside the harness domain.
+    let mut descendants = Vec::new();
+    for _ in 0..50 {
+        descendants = live_descendant_pids_in_group(handle.pid);
+        if descendants.len() >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !descendants.is_empty(),
+        "expected child/grandchild subprocesses in process group {}, found none",
+        handle.pid
+    );
+    assert!(process_exists(handle.pid));
+
+    // Concurrently run `wait_run` to prove inherited stdout/stderr pipes cannot hang teardown.
+    let sup_waiter = supervisor.clone();
+    let run_id_waiter = handle.run_id.clone();
+    let waiter = std::thread::spawn(move || sup_waiter.wait_run(&run_id_waiter));
+    std::thread::sleep(Duration::from_millis(60));
+
+    let receipt = supervisor.revoke_grant("owner-1", &grant.grant_id).unwrap();
+    assert_eq!(receipt.terminated_runs, 1);
+
+    // BOTH direct child AND every grandchild MUST be dead BEFORE revoke_grant returns.
+    assert!(
+        !process_exists(handle.pid),
+        "direct child PID {} still alive after revoke ack",
+        handle.pid
+    );
+    for desc_pid in &descendants {
+        assert!(
+            !process_exists(*desc_pid),
+            "descendant PID {desc_pid} outlived revoke_grant acknowledgement"
+        );
+    }
+    assert!(
+        live_descendant_pids_in_group(handle.pid).is_empty(),
+        "no process in group {} may survive revocation",
+        handle.pid
+    );
+
+    let wait_out = waiter.join().unwrap().unwrap();
+    assert!(wait_out.terminated_by_revocation);
+
+    // Also verify a direct child that exits immediately while leaving a background grandchild
+    // holding stdout open does NOT hang `wait_run` and terminates the orphan grandchild.
+    let app_data = tmp.path().join("app-data-pipe");
+    fs::create_dir_all(&app_data).unwrap();
+    let start = std::time::Instant::now();
+    let pipe_handle = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-pipe".to_string(),
+            scope: HarnessScope::AppData,
+            grant_id: None,
+            requires_write: false,
+            app_data_dir: Some(app_data),
+            program: sh_path(),
+            args: vec!["-c".to_string(), "sleep 30 & echo done".to_string()],
+            env: vec![],
+        })
+        .unwrap();
+    let pipe_out = supervisor.wait_run(&pipe_handle.run_id).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "wait_run hung on background grandchild retaining stdout pipe ({:?})",
+        start.elapsed()
+    );
+    assert_eq!(String::from_utf8_lossy(&pipe_out.stdout).trim(), "done");
+    assert!(
+        live_descendant_pids_in_group(pipe_handle.pid).is_empty(),
+        "orphan background grandchild must be terminated before wait_run returns"
+    );
+}
+
+#[test]
+fn post_registration_pre_barrier_revocation_aborts_parked_child_before_exec() {
+    let tmp = TempDir::new("post-register-race");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("repo");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Post Register Race".to_string(),
+            root_path: workspace.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, tmp.path().join("staging")).unwrap();
+
+    // Pause launcher AFTER active_run_ids registration & grant-lock release,
+    // right BEFORE releasing the pre-`exec` barrier.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_hook = Arc::clone(&gate);
+    let sup_launch = supervisor.clone();
+    let gid_launch = grant.grant_id.clone();
+
+    let launcher = std::thread::spawn(move || {
+        sup_launch.launch_with_hooks(
+            HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-code".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(gid_launch),
+                requires_write: true,
+                app_data_dir: None,
+                program: sh_path(),
+                args: vec![
+                    "-c".to_string(),
+                    "echo LATE_EXEC > ./sentinel-post-register.txt".to_string(),
+                ],
+                env: vec![],
+            },
+            || {},
+            move || {
+                let (lock, cv) = &*gate_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cv.notify_all();
+                while !state.1 {
+                    state = cv.wait(state).unwrap();
+                }
+            },
+        )
+    });
+
+    // Wait until launcher has registered the run and dropped the grant lock, but NOT released barrier.
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock.lock().unwrap();
+        while !state.0 {
+            state = cv.wait(state).unwrap();
+        }
+    }
+
+    // Revoke while launcher is stalled post-registration / pre-barrier.
+    // Revocation MUST take ownership of the parked child, abort it before execve, and acknowledge.
+    let receipt = supervisor.revoke_grant("owner-1", &grant.grant_id).unwrap();
+    assert_eq!(receipt.aborted_launches, 1);
+    assert_eq!(receipt.terminated_runs, 0);
+
+    // Now let the stalled launcher resume — it MUST see GrantRevoked and never exec.
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cv.notify_all();
+    }
+
+    let err = launcher.join().unwrap().unwrap_err();
+    assert!(
+        matches!(err, HarnessError::GrantRevoked),
+        "expected GrantRevoked after post-register revocation, got {err:?}"
+    );
+    assert!(
+        !workspace.join("sentinel-post-register.txt").exists(),
+        "post-registration stalled launch must NEVER execute after revocation"
+    );
+}
+
+#[test]
+fn wrong_owner_revocation_leaves_active_grant_intact_and_concurrent_revokers_wait() {
+    let tmp = TempDir::new("auth-and-concurrent-revoke");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("repo");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Auth Test".to_string(),
+            root_path: workspace.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, tmp.path().join("staging")).unwrap();
+
+    // Wrong-owner revocation MUST fail with GRANT_NOT_FOUND and leave the grant Active!
+    let err = supervisor
+        .revoke_grant("attacker-owner", &grant.grant_id)
+        .unwrap_err();
+    assert_eq!(err.code(), "GRANT_NOT_FOUND");
+
+    // Launching against the grant immediately after the unauthorized attempt MUST succeed.
+    let ok_handle = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id.clone()),
+            requires_write: true,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec!["-c".to_string(), "echo still-active".to_string()],
+            env: vec![],
+        })
+        .unwrap();
+    let ok_out = supervisor.wait_run(&ok_handle.run_id).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ok_out.stdout).trim(),
+        "still-active"
+    );
+
+    // Now test two concurrent authorized revokers while a SIGTERM-ignoring harness runs
+    // (taking the full grace period before SIGKILL). Revoker 2 MUST wait until teardown finishes!
+    let stubborn = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id.clone()),
+            requires_write: false,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec!["-c".to_string(), "trap '' TERM; sleep 30".to_string()],
+            env: vec![],
+        })
+        .unwrap();
+    // Give shell time to install its SIGTERM trap.
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(process_exists(stubborn.pid));
+
+    let sup1 = supervisor.clone();
+    let gid1 = grant.grant_id.clone();
+    let revoker1 = std::thread::spawn(move || sup1.revoke_grant("owner-1", &gid1).unwrap());
+
+    // Wait briefly so revoker1 enters Revoking and starts the SIGTERM grace period.
+    std::thread::sleep(Duration::from_millis(80));
+
+    let sup2 = supervisor.clone();
+    let gid2 = grant.grant_id.clone();
+    let stubborn_pid = stubborn.pid;
+    let revoker2 = std::thread::spawn(move || {
+        let receipt = sup2.revoke_grant("owner-1", &gid2).unwrap();
+        let still_alive_at_ack = process_exists(stubborn_pid);
+        (receipt, still_alive_at_ack)
+    });
+
+    let receipt1 = revoker1.join().unwrap();
+    let (_receipt2, alive_at_revoker2_ack) = revoker2.join().unwrap();
+    assert_eq!(receipt1.terminated_runs, 1);
+    assert!(
+        !alive_at_revoker2_ack,
+        "concurrent revoker 2 acknowledged while harness PID {stubborn_pid} was still alive"
+    );
+    assert!(!process_exists(stubborn.pid));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_sync_back_detects_concurrent_host_edit_and_preserves_staging_for_recovery() {
+    let tmp = TempDir::new("macos-conflict");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("notes");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("doc.md"), b"v1-original").unwrap();
+    fs::write(workspace.join("delete-me.md"), b"v1-delete-target").unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Conflict Notes".to_string(),
+            root_path: workspace.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, tmp.path().join("staging")).unwrap();
+
+    // Part 1: harness modifies doc.md while host concurrently edits doc.md.
+    let handle = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id.clone()),
+            requires_write: true,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec![
+                "-c".to_string(),
+                "sleep 0.25 && printf 'v2-harness-edit' > ./doc.md".to_string(),
+            ],
+            env: vec![],
+        })
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(60));
+    fs::write(workspace.join("doc.md"), b"v2-host-user-edit").unwrap();
+
+    let err = supervisor.wait_run(&handle.run_id).unwrap_err();
+    assert_eq!(err.code(), "SYNC_BACK_CONFLICT");
+    let HarnessError::SyncBackConflict {
+        conflicted_paths,
+        preserved_staging_dir,
+    } = err
+    else {
+        panic!("expected SyncBackConflict, got {err:?}");
+    };
+    assert_eq!(conflicted_paths, vec!["doc.md".to_string()]);
+    // Host user's concurrent edit MUST NOT be overwritten!
+    assert_eq!(
+        fs::read(workspace.join("doc.md")).unwrap(),
+        b"v2-host-user-edit"
+    );
+    // Harness staging result MUST be preserved for recovery!
+    assert_eq!(
+        fs::read(preserved_staging_dir.join("doc.md")).unwrap(),
+        b"v2-harness-edit"
+    );
+
+    // Part 2: harness deletes delete-me.md while host concurrently modifies delete-me.md.
+    let handle2 = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id),
+            requires_write: true,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec![
+                "-c".to_string(),
+                "sleep 0.25 && rm ./delete-me.md".to_string(),
+            ],
+            env: vec![],
+        })
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(60));
+    fs::write(workspace.join("delete-me.md"), b"v2-host-kept-this").unwrap();
+
+    let err2 = supervisor.wait_run(&handle2.run_id).unwrap_err();
+    assert_eq!(err2.code(), "SYNC_BACK_CONFLICT");
+    assert_eq!(
+        fs::read(workspace.join("delete-me.md")).unwrap(),
+        b"v2-host-kept-this"
+    );
 }

@@ -230,28 +230,106 @@ fn sync_back_staging_via_broker(
     let mut current_files = HashMap::<String, Vec<u8>>::new();
     collect_staging_files(staging_root, "", &mut current_files)?;
 
-    // Publish created or modified files strictly through the verified broker boundary.
-    let mut paths: Vec<&String> = current_files.keys().collect();
-    paths.sort();
-    for rel in paths {
-        let bytes = &current_files[rel];
-        let hash: [u8; 32] = Sha256::digest(bytes).into();
-        if initial_hashes.get(rel) != Some(&hash) {
-            grants
-                .write_file(owner_id, installation_id, grant_id, rel, bytes)
-                .map_err(map_sync_error)?;
-        }
-    }
+    let mut writes: Vec<&String> = current_files
+        .iter()
+        .filter_map(|(rel, bytes)| {
+            let hash: [u8; 32] = Sha256::digest(bytes).into();
+            (initial_hashes.get(rel) != Some(&hash)).then_some(rel)
+        })
+        .collect();
+    writes.sort();
 
-    // Remove files that existed in the initial snapshot and were deleted inside staging.
     let mut removed: Vec<&String> = initial_hashes
         .keys()
         .filter(|k| !current_files.contains_key(*k))
         .collect();
     removed.sort();
+
+    // Preflight base-snapshot check across all candidate mutations so multi-file conflicts
+    // are reported together before publishing anything. The broker also re-verifies each
+    // file's base hash atomically inside the serialized publication boundary below.
+    let mut conflicted_paths = Vec::new();
+    for rel in &writes {
+        let expected = initial_hashes.get(*rel).copied();
+        match (
+            expected,
+            grants.read_file(owner_id, installation_id, grant_id, rel),
+        ) {
+            (None, Err(FolderGrantError::FileNotFound)) => {}
+            (None, Ok(_)) => conflicted_paths.push((*rel).clone()),
+            (Some(base), Ok(live_bytes)) => {
+                let live_hash: [u8; 32] = Sha256::digest(&live_bytes).into();
+                if live_hash != base {
+                    conflicted_paths.push((*rel).clone());
+                }
+            }
+            (Some(_), Err(FolderGrantError::FileNotFound)) => conflicted_paths.push((*rel).clone()),
+            (_, Err(err)) => return Err(map_sync_error(err)),
+        }
+    }
+    for rel in &removed {
+        let base = initial_hashes[*rel];
+        match grants.read_file(owner_id, installation_id, grant_id, rel) {
+            Err(FolderGrantError::FileNotFound) => {}
+            Ok(live_bytes) => {
+                let live_hash: [u8; 32] = Sha256::digest(&live_bytes).into();
+                if live_hash != base {
+                    conflicted_paths.push((*rel).clone());
+                }
+            }
+            Err(err) => return Err(map_sync_error(err)),
+        }
+    }
+    if !conflicted_paths.is_empty() {
+        conflicted_paths.sort();
+        conflicted_paths.dedup();
+        return Err(HarnessError::SyncBackConflict {
+            conflicted_paths,
+            preserved_staging_dir: staging_root.to_path_buf(),
+        });
+    }
+
+    // Publish created or modified files through the verified CAS broker boundary.
+    for rel in writes {
+        let bytes = &current_files[rel];
+        let expected_base = initial_hashes.get(rel).copied();
+        match grants.write_file_if_base_matches(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel,
+            bytes,
+            expected_base,
+        ) {
+            Ok(()) => {}
+            Err(FolderGrantError::Conflict { path, .. }) => {
+                return Err(HarnessError::SyncBackConflict {
+                    conflicted_paths: vec![path],
+                    preserved_staging_dir: staging_root.to_path_buf(),
+                });
+            }
+            Err(err) => return Err(map_sync_error(err)),
+        }
+    }
+
+    // Remove files that existed in the initial snapshot and were deleted inside staging,
+    // verifying at the CAS broker boundary that the host did not concurrently edit them.
     for rel in removed {
-        match grants.remove_file(owner_id, installation_id, grant_id, rel) {
+        let expected_base = initial_hashes[rel];
+        match grants.remove_file_if_base_matches(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel,
+            expected_base,
+        ) {
             Ok(()) | Err(FolderGrantError::FileNotFound) => {}
+            Err(FolderGrantError::Conflict { path, .. }) => {
+                return Err(HarnessError::SyncBackConflict {
+                    conflicted_paths: vec![path],
+                    preserved_staging_dir: staging_root.to_path_buf(),
+                });
+            }
             Err(err) => return Err(map_sync_error(err)),
         }
     }
