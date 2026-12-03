@@ -4,8 +4,10 @@
 
 usage: edges.py <modgraph.json> <out.json>
 out: list of {"file", "from" (module path of the file), "test" (bool), "path" (referenced module path, e.g. runtime::state::X)}
-A reference is test code when its file is, or when it sits inside a `#[cfg(test)]` item of that file (an inline test module,
-a test function, a test `use`). `super::` and `self::` resolve from the inline module that contains the reference.
+A reference is test code when its file is, or when it sits inside a `#[cfg(test)]` part of that file: an item (inline
+test module, test function, test `use`) up to its block or semicolon, or a field, initializer or argument up to its own
+comma. `super::` and `self::` resolve from the inline module that contains the reference. A path that goes through a
+`pub use` of a workspace crate (`pub use chariox_kernel_display::display_native;`) resolves to the crate that owns it.
 """
 import json, re, sys
 
@@ -64,6 +66,9 @@ USE_RE = re.compile(rf'\buse\s+(?:::)?({ROOT})\s*::')
 REL_USE_RE = re.compile(r'\buse\s+([A-Za-z_][A-Za-z0-9_]*)\s*::')
 INLINE_RE = re.compile(rf'(?<![A-Za-z0-9_:])({ROOT})\s*::\s*((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*[A-Za-z_][A-Za-z0-9_]*)')
 TEST_ATTR_RE = re.compile(r'#\[\s*cfg\s*\(\s*(?:test\s*\)|all\s*\(\s*test\b)[^\]]*\]')
+ATTR_RE = re.compile(r'\s*#\[[^\]]*\]')
+ITEM_RE = re.compile(r'\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:fn|impl|mod|struct|enum|trait|union|const|static|use|type|extern|unsafe|async|macro_rules)\b')
+PUB_USE_RE = re.compile(r'\bpub(?:\s*\([^)]*\))?\s+use\s*$')
 INLINE_MOD_RE = re.compile(r'\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{')
 
 
@@ -80,11 +85,36 @@ def block_end(text, brace):
     return len(text)
 
 
+def part_end(text, j):
+    """End of a field, initializer or argument starting at j: its own comma or semicolon at depth 0, or the bracket that
+    closes the list it is in. Generic arguments count as depth (`HashMap<K, V>`, `Weak<()>>`); `->`, `=>`, `<=` and `>=` do not."""
+    depth = 0
+    k = j
+    while k < len(text):
+        c = text[k]
+        if c in '([{' or (c == '<' and text[k + 1:k + 2] != '='):
+            depth += 1
+        elif c in ')]}' or (c == '>' and text[k - 1:k] not in ('-', '=') and text[k + 1:k + 2] != '='):
+            depth -= 1
+            if depth < 0:
+                return k
+        elif c in ',;' and depth == 0:
+            return k + 1
+        k += 1
+    return len(text)
+
+
 def scopes(text):
-    """([(start, end)] of #[cfg(test)] items, [(start, end, name)] of inline modules)."""
+    """([(start, end)] of #[cfg(test)] parts, [(start, end, name)] of inline modules)."""
     tests = []
     for m in TEST_ATTR_RE.finditer(text):
-        semi, brace = text.find(';', m.end()), text.find('{', m.end())
+        j = m.end()
+        while (more := ATTR_RE.match(text, j)):
+            j = more.end()
+        if not ITEM_RE.match(text, j):
+            tests.append((m.start(), part_end(text, j)))
+            continue
+        semi, brace = text.find(';', j), text.find('{', j)
         if brace == -1 or (semi != -1 and semi < brace):
             tests.append((m.start(), semi + 1 if semi != -1 else len(text)))
         else:
@@ -92,6 +122,8 @@ def scopes(text):
     mods = [(m.start(), block_end(text, m.end() - 1), m.group(1)) for m in INLINE_MOD_RE.finditer(text)]
     return tests, mods
 
+
+ALIASES = {}  # module path re-exported from a workspace crate -> the path in the crate that owns it
 
 for f, info in mg['files'].items():
     file_mod = [p for p in info['mod'].split('::') if p]
@@ -128,6 +160,8 @@ for f, info in mg['files'].items():
         except IndexError:
             continue
         found.update(('::'.join(p), test) for p in paths)
+        if m.group(1) in CRATES and PUB_USE_RE.search(text, max(0, m.start() - 40), m.start() + len('use')):
+            ALIASES.update(('::'.join(here + [p[-1]]), '::'.join(p)) for p in paths if p and p[-1] != '*')
     for m in REL_USE_RE.finditer(text):
         here, test = at(m.start())
         ident = m.group(1)
@@ -149,6 +183,20 @@ for f, info in mg['files'].items():
         found.add(('::'.join(base + rest), test))
     for path, test in found:
         out.append({"file": f, "from": info['mod'], "test": test, "path": path})
+
+
+def through_aliases(path):
+    """The path a caller of a re-exported module really reaches (longest re-exported prefix wins)."""
+    segs = path.split('::')
+    for n in range(len(segs), 0, -1):
+        target = ALIASES.get('::'.join(segs[:n]))
+        if target is not None and target != '::'.join(segs[:n]):
+            return '::'.join([target] + segs[n:])
+    return path
+
+
+for record in out:
+    record['path'] = through_aliases(record['path'])
 
 json.dump(out, open(sys.argv[2], 'w'))
 print(len(out), 'refs')

@@ -20,17 +20,18 @@ def write(root, rel, text):
 
 def graph(kernel):
     """Run modgraph.py + edges.py on a fixture kernel dir; return the edge records."""
-    out = tempfile.mkdtemp()
-    subprocess.run([sys.executable, os.path.join(HERE, 'modgraph.py'), os.path.join(kernel, 'src'), os.path.join(out, 'm.json')], check=True, capture_output=True)
-    subprocess.run([sys.executable, os.path.join(HERE, 'edges.py'), os.path.join(out, 'm.json'), os.path.join(out, 'e.json')], check=True, capture_output=True, cwd=kernel)
-    with open(os.path.join(out, 'e.json'), encoding='utf-8') as f:
-        return [(e['from'], e['path'], e['test']) for e in json.load(f)]
+    with tempfile.TemporaryDirectory() as out:
+        subprocess.run([sys.executable, os.path.join(HERE, 'modgraph.py'), os.path.join(kernel, 'src'), os.path.join(out, 'm.json')], check=True, capture_output=True)
+        subprocess.run([sys.executable, os.path.join(HERE, 'edges.py'), os.path.join(out, 'm.json'), os.path.join(out, 'e.json')], check=True, capture_output=True, cwd=kernel)
+        with open(os.path.join(out, 'e.json'), encoding='utf-8') as f:
+            return [(e['from'], e['path'], e['test']) for e in json.load(f)]
 
 
 class Fixture(unittest.TestCase):
     def kernel(self, files):
-        root = tempfile.mkdtemp()
-        self.addCleanup(lambda: subprocess.run(['rm', '-rf', root]))
+        tree = tempfile.TemporaryDirectory()
+        self.addCleanup(tree.cleanup)
+        root = tree.name
         write(root, 'Cargo.toml', '''
             [package]
             name = "chariox-kernel"
@@ -75,6 +76,40 @@ class MixedFile(Fixture):
         self.assertIn(('app', 'app::run', True), edges)
 
 
+    def test_a_test_only_field_ends_at_its_own_comma(self):
+        k = self.kernel({
+            'src/lib.rs': '''
+                pub mod app;
+                pub mod slice;
+                #[cfg(test)]
+                pub(crate) mod test_support;
+                ''',
+            'src/app.rs': '''
+                pub struct App {
+                    #[cfg(test)]
+                    pub(crate) probe: Option<crate::test_support::Probe>,
+                    #[cfg(test)]
+                    pauses: BTreeMap<String, std::sync::Weak<()>>,
+                    pub(crate) slices: crate::slice::SliceStore,
+                }
+
+                pub fn new() -> App {
+                    App {
+                        #[cfg(test)]
+                        probe: None,
+                        slices: crate::slice::SliceStore::open(),
+                    }
+                }
+                ''',
+            'src/slice.rs': 'pub struct SliceStore;\n',
+            'src/test_support.rs': 'pub struct Probe;\n',
+        })
+        edges = graph(k)
+        self.assertIn(('app', 'test_support::Probe', True), edges)
+        self.assertIn(('app', 'slice::SliceStore', False), edges)
+        self.assertIn(('app', 'slice::SliceStore::open', False), edges)
+
+
 class TwoCrates(Fixture):
     def test_a_workspace_crate_import_survives_a_module_move(self):
         k = self.kernel({
@@ -106,6 +141,32 @@ class TwoCrates(Fixture):
         # Inside the display crate, `crate::` is that crate's root, not the kernel's.
         self.assertIn(('@chariox_kernel_display::display_native', '@chariox_kernel_display::RASTER_SLOT_NAMES', False), edges)
         self.assertIn(('', '@chariox_kernel_display::display_native', False), edges)
+
+    def test_callers_of_a_re_exported_module_reach_the_crate_that_owns_it(self):
+        k = self.kernel({
+            'src/lib.rs': '''
+                pub mod runtime;
+                pub use chariox_kernel_display::display_native;
+                ''',
+            'src/runtime.rs': '''
+                pub fn start() { crate::display_native::run(); }
+                ''',
+            'src/main.rs': '''
+                fn main() { chariox_kernel::display_native::probe_codec(); }
+                ''',
+            'src/kernel_display.rs': 'pub mod display_native;\n',
+            'src/display_native.rs': 'pub fn run() {}\npub fn probe_codec() {}\n',
+            'display/Cargo.toml': '''
+                [package]
+                name = "chariox-kernel-display"
+                [lib]
+                name = "chariox_kernel_display"
+                path = "../src/kernel_display.rs"
+                ''',
+        })
+        edges = graph(k)
+        self.assertIn(('<bin:chariox-kernel>', '@chariox_kernel_display::display_native::probe_codec', False), edges)
+        self.assertIn(('runtime', '@chariox_kernel_display::display_native::run', False), edges)
 
 
 if __name__ == '__main__':
