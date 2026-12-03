@@ -1241,6 +1241,9 @@ async fn an_owners_agent_covers_its_background_process_past_the_shell_that_start
         .trim()
         .parse()
         .unwrap();
+    // The shell publishes $! before its child execs: read identities only once both run `sleep`.
+    wait_for_sleep_exec(covered).await;
+    wait_for_sleep_exec(uncovered).await;
     let identity = |pid: u32| inspect(pid).unwrap().0;
     let reach = f
         .state
@@ -1375,7 +1378,8 @@ async fn an_owners_agent_covers_end_with_its_run() {
         .trim()
         .parse()
         .unwrap();
-    let identity = inspect(covered).unwrap().0;
+    // The shell publishes $! before its child execs: capture the `sleep`, not the shell.
+    let identity = wait_for_sleep_exec(covered).await;
     let _cleanup = SiblingCleanup::new(vec![covered]);
     let run_id = f.state.reach_for_peer(&identity).unwrap().run_id;
     f.state
@@ -1443,7 +1447,7 @@ async fn a_cover_stored_after_its_runs_teardown_leaves_no_entry() {
     let _cleanup = SiblingCleanup::new(vec![covered]);
     let run_id = f
         .state
-        .reach_for_peer(&inspect(covered).unwrap().0)
+        .reach_for_peer(&wait_for_sleep_exec(covered).await)
         .unwrap()
         .run_id;
     // The teardown has ended the run and dropped its covers; its process tree is still tracked,
@@ -1534,7 +1538,7 @@ async fn a_stopping_kernel_refuses_an_owners_agent_cover_for_a_retry() {
     let _cleanup = SiblingCleanup::new(vec![covered]);
     let run_id = f
         .state
-        .reach_for_peer(&inspect(covered).unwrap().0)
+        .reach_for_peer(&wait_for_sleep_exec(covered).await)
         .unwrap()
         .run_id;
     let stopping = |value: bool| {
