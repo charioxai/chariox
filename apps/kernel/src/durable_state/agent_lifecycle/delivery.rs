@@ -37,7 +37,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             SendBoundary::Withdrawn => {
                 return Ok(Outcome::Event(get_event(tx, &room, &agent, sequence)?));
             }
-            SendBoundary::Cut => return Ok(Outcome::Cut),
+            SendBoundary::Cut(cut) => return Ok(Outcome::Cut(cut)),
         }
     }
     let members = siblings(tx, &room, &agent, sequence)?;
@@ -454,7 +454,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         } => {
             let e = get_event(tx, &room, &agent, sequence)?;
             match send_boundary(tx, &e, &prompt)? {
-                SendBoundary::Cut => Ok(Outcome::Cut),
+                SendBoundary::Cut(cut) => Ok(Outcome::Cut(cut)),
                 SendBoundary::Send | SendBoundary::Withdrawn => {
                     Ok(Outcome::Event(get_event(tx, &room, &agent, sequence)?))
                 }
@@ -730,7 +730,7 @@ fn revert_refused_wake(
 }
 
 /// What the send boundary did with a prompt before any of it reached the provider (row 619).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum SendBoundary {
     /// Nothing changed: the prompt is sent as rendered.
     Send,
@@ -738,7 +738,7 @@ enum SendBoundary {
     Withdrawn,
     /// Retired fires were cut out of a batch that also carries live rows: the prompt is sent
     /// again, rendered from the rows it still carries.
-    Cut,
+    Cut(CutBatch),
 }
 
 /// The send boundary of a prompt, the last point before provider I/O: fires their timers' cancels
@@ -778,6 +778,7 @@ fn send_boundary(
     if lead.target_prompt_id.is_some() || !batch.iter().any(unsent_retired) {
         return Ok(SendBoundary::Send);
     }
+    let admitted = batch.clone();
     let (cut, surviving): (Vec<_>, Vec<_>) = batch.into_iter().partition(unsent_retired);
     for mut e in cut {
         e.state = "expired".into();
@@ -786,23 +787,25 @@ fn send_boundary(
         save_event(tx, &e)?;
         super::wakes::record_delivery(tx, &e)?;
     }
-    release_unwoken_tasks(tx, &lead.room_id, &lead.agent_id, prompt, &surviving)?;
-    Ok(SendBoundary::Cut)
+    let released = release_unwoken_tasks(tx, &lead.room_id, &lead.agent_id, prompt, &surviving)?;
+    Ok(SendBoundary::Cut(CutBatch { released, admitted }))
 }
 
 /// The cut took rows out of a prompt's batch: the task the prompt resumed is derived again from
 /// the rows it still carries (`batch_woken_task`). A task none of them wakes waits again, with
 /// the wait it kept for the send, and the prompt is a turn of its own, the one its rows would
-/// have started alone: the task gives the prompt up and the prompt gets its own task.
+/// have started alone: the task gives the prompt up and the prompt gets its own task. Returns the
+/// tasks that wait again.
 fn release_unwoken_tasks(
     tx: &Transaction<'_>,
     room: &str,
     agent: &str,
     prompt: &str,
     surviving: &[InboxEvent],
-) -> Result<(), DaemonError> {
+) -> Result<Vec<AgentTaskExecution>, DaemonError> {
     let tasks = live_tasks(tx, room, agent)?;
     let woken = batch_woken_task(&tasks, surviving, Some(prompt)).map(|t| t.task_id.clone());
+    let mut released = Vec::new();
     for mut t in tasks {
         if !resumed_unsent(&t, prompt) || woken.as_deref() == Some(t.task_id.as_str()) {
             continue;
@@ -827,8 +830,9 @@ fn release_unwoken_tasks(
             own.owner_user_id = t.owner_user_id.clone();
             save(tx, &own)?;
         }
+        released.push(t);
     }
-    Ok(())
+    Ok(released)
 }
 
 /// Names the prompt a retired fire was cut out of at its send boundary.

@@ -456,12 +456,194 @@ async fn arm_and_wait(team: &Team, now: u64) -> AgentWake {
         })
         .unwrap();
     end_child_turn(team).await;
+    // The settlement's finish writes the wait's row; the rest of it is not needed here.
+    team.runtime.owned.record_wait_started(&child_task(team));
     assert_eq!(
         child_task(team).state,
         ExecutionState::Waiting,
         "the child's task waits"
     );
+    assert_eq!(
+        wait_row(team)["status"],
+        "running",
+        "the task's wait shows as running"
+    );
     wake
+}
+
+/// The row of the child task's wait in its transcript.
+fn wait_row(team: &Team) -> serde_json::Value {
+    let key = format!("wait:{}:", team.task.task_id);
+    team.runtime
+        .owned
+        .latest_kernel_tool_row(&team.room, &team.child, &key)
+        .expect("the task's wait has a row")
+        .2
+}
+
+/// The cut gave the task its wait back: the row its batch's admission completed runs again,
+/// and the wait's real end, here the person stopping the task, completes it with its own cause.
+async fn assert_wait_row_runs_again_until_its_end(team: &Team) {
+    let row = wait_row(team);
+    assert_eq!(
+        (&row["status"], &row["finished_at_ms"], row.get("woken_by")),
+        (
+            &serde_json::json!("running"),
+            &serde_json::Value::Null,
+            None
+        ),
+        "the wait row runs again: {row}"
+    );
+    let reopened = crate::session::unix_epoch_ms();
+    let task = child_task(team);
+    let Outcome::Task(cancelled) = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::CancelTask {
+            task: task.task_id.clone(),
+            owner: task.owner_user_id.clone(),
+            revision: task.revision,
+        })
+        .unwrap()
+    else {
+        panic!("the cancelled task")
+    };
+    team.runtime
+        .cancel_agent_task_resources(&cancelled)
+        .await
+        .unwrap();
+    let row = wait_row(team);
+    assert_eq!(
+        (&row["status"], &row["woken_by"]["kind"]),
+        (
+            &serde_json::json!("completed"),
+            &serde_json::json!("cancelled")
+        ),
+        "the wait's end completes the row with its own cause: {row}"
+    );
+    assert!(
+        row["finished_at_ms"].as_u64().unwrap() >= reopened,
+        "the row keeps the time of its real end: {row}"
+    );
+}
+
+/// Finding 2 (r9 review of b532bcc596): admission completed the task's wait row; the cut that
+/// gives the task its wait back runs the row again.
+async fn local_cut_reopens_the_wait_row(label: &str, cancelled: Cancelled) {
+    let team = team_with(label, None, false).await;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_wait(&team, now).await;
+    let lanes = &team.runtime.provider_runtime_lanes;
+    let held = lanes.acquire(&team.child_run).await;
+    let waiting = lanes.notify_on_next_acquire_for_tests(&team.child_run);
+    let (message, fire) = deliver_message_and_fire(&team, &wake, now, cancelled).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+        .await
+        .expect("the batch's dispatch waits for the provider lane");
+    let prompt = message_prompt(&team, message);
+    assert_fire_resumed_the_task(&team, &prompt);
+    assert_eq!(
+        wait_row(&team)["status"],
+        "completed",
+        "admission completed the wait row"
+    );
+    cancel_schedule(&team, &wake);
+    drop(held);
+    let sent = wait_for_local_send(&prompt).await;
+    assert_sent_without_the_fire(&team, message, fire, &prompt, &sent);
+    assert_task_kept_waiting(&team, &prompt);
+    assert_wait_row_runs_again_until_its_end(&team).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_fire_that_led_the_batch_reopens_the_wait_row_it_closed() {
+    local_cut_reopens_the_wait_row("recurring-cut-row-lead", Cancelled::Lead).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_fire_behind_a_message_reopens_the_wait_row_the_message_closed() {
+    local_cut_reopens_the_wait_row("recurring-cut-row-follower", Cancelled::Follower).await;
+}
+
+/// Finding 2, a batch of the fire alone: the send boundary withdraws it and the task, which only
+/// that fire woke, waits again; so does its wait row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_fire_reopens_the_wait_row_it_closed() {
+    let team = team_with("recurring-withdrawn-row", None, false).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_wait(&team, now).await;
+    let lanes = &team.runtime.provider_runtime_lanes;
+    let held = lanes.acquire(&team.child_run).await;
+    let waiting = lanes.notify_on_next_acquire_for_tests(&team.child_run);
+    store
+        .agent_lifecycle(Operation::FireWakes { now: now + 60_000 })
+        .unwrap();
+    Box::pin(team.runtime.deliver_agent_inbox(&team.room, &team.child))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+        .await
+        .expect("the fire's dispatch waits for the provider lane");
+    let fire = store
+        .agent_inbox(&team.room, &team.child, 0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.source_id == wake.id)
+        .expect("the fire was admitted");
+    assert_fire_resumed_the_task(&team, fire.prompt_id.as_deref().unwrap());
+    assert_eq!(
+        wait_row(&team)["status"],
+        "completed",
+        "admission completed the wait row"
+    );
+    cancel_schedule(&team, &wake);
+    drop(held);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while child_task(&team).state != ExecutionState::Waiting && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        child_task(&team).state,
+        ExecutionState::Waiting,
+        "the withdrawn fire gives the task its wait back: {:?}",
+        inbox_summary(&team)
+    );
+    assert_wait_row_runs_again_until_its_end(&team).await;
+}
+
+/// Finding 2, leased child: the same cut at the relay's send boundary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_leased_fire_reopens_the_wait_row_it_closed() {
+    let label = "recurring-cut-row-relay";
+    let team = team_with(label, None, false).await;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_wait(&team, now).await;
+    let mut worker = lease_child(&team, label).await;
+    let lane = team
+        .runtime
+        .leased_agent_operations
+        .lock(&worker.leased)
+        .await;
+    let (message, fire) = deliver_message_and_fire(&team, &wake, now, Cancelled::Lead).await;
+    let prompt = message_prompt(&team, message);
+    wait_for_stage(&team, &prompt, "leased_agent_lane_wait_started").await;
+    assert_eq!(
+        wait_row(&team)["status"],
+        "completed",
+        "admission completed the wait row"
+    );
+    cancel_schedule(&team, &wake);
+    drop(lane);
+    let sent = worker
+        .relayed_prompts(std::time::Duration::from_secs(3))
+        .await;
+    assert_sent_without_the_fire(&team, message, fire, &prompt, &sent);
+    assert_task_kept_waiting(&team, &prompt);
+    assert_wait_row_runs_again_until_its_end(&team).await;
 }
 
 fn child_task(team: &Team) -> AgentTaskExecution {

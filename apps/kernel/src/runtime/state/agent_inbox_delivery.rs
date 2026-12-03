@@ -1294,6 +1294,7 @@ impl KernelRuntimeOwnedState {
     /// timers' cancels retired (row 619), then the dispatch ends the prompt
     /// (`end_withdrawn_prompt`); nor when it cut such fires out of a batch with live rows, then
     /// the dispatch sends the prompt again, derived again from those rows (`cut_wake_batch`).
+    /// Either way the row of a wait the prompt gave back runs again.
     pub(super) fn bind_agent_event_submission(
         &self,
         dispatch: &crate::app::KernelPromptDispatch,
@@ -1320,8 +1321,17 @@ impl KernelRuntimeOwnedState {
                 now: crate::session::unix_epoch_ms(),
             })?;
         let send = match bound {
-            Outcome::Event(bound) => bound.state != "expired",
-            Outcome::Cut => false,
+            Outcome::Event(bound) => {
+                let withdrawn = bound.state == "expired";
+                if withdrawn {
+                    self.record_wake_refused(&bound);
+                }
+                !withdrawn
+            }
+            Outcome::Cut(cut) => {
+                self.record_waits_released(&cut);
+                false
+            }
             _ => unreachable!(),
         };
         #[cfg(test)]
@@ -1381,10 +1391,12 @@ impl KernelRuntimeOwnedState {
                 sequence: event.sequence,
                 prompt: prompt.clone(),
             })?;
-        if matches!(outcome, Outcome::Cut) {
+        if let Outcome::Cut(cut) = outcome {
+            self.record_waits_released(&cut);
             return Ok(RelaySendBoundary::Cut);
         }
         Ok(if self.prompt_withdrawn(room, agent, prompt)? {
+            self.record_wake_refused(&event);
             RelaySendBoundary::Withdrawn
         } else {
             RelaySendBoundary::Send

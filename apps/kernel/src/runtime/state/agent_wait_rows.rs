@@ -2,7 +2,9 @@
 //! starts and rewrites that same row when the agent wakes, with what woke it and how long it
 //! waited, so every client shows the wait from the transcript instead of deriving it.
 use super::*;
-use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState, InboxEvent};
+use crate::durable_state::agent_lifecycle::{
+    AgentTaskExecution, CutBatch, ExecutionState, InboxEvent,
+};
 use crate::history::SessionHistoryEntry;
 use crate::terminal::{TerminalOutputAppend, TerminalOutputKind};
 
@@ -123,6 +125,22 @@ impl KernelRuntimeOwnedState {
                 &wait_merge_key(&task.task_id, wait.started_at_ms),
                 event,
             );
+        }
+    }
+
+    /// The send boundary's cut gave tasks their waits back (row 619): the row each one's
+    /// admission completed, through one of the rows the batch was admitted with, runs again, so
+    /// the wait's real end completes it with its own time and cause.
+    pub(super) fn record_waits_released(&self, cut: &CutBatch) {
+        let _rows = wait_rows_guard();
+        for task in &cut.released {
+            let Some(wait) = task.wait.as_ref() else {
+                continue;
+            };
+            let key = wait_merge_key(&task.task_id, wait.started_at_ms);
+            for event in &cut.admitted {
+                self.reopen_wait_row(task, &key, event);
+            }
         }
     }
 
