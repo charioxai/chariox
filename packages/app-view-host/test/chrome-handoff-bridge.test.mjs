@@ -726,7 +726,7 @@ test('multiple beforeUpdate handlers returning drafts reject explicitly instead 
   unsubSecond();
 });
 
-test('automatic form capture preserves repeated field names, checked checkboxes, and multi-select values across restore', async t => {
+test('automatic form capture preserves positional repeated slots and prototype-named fields across restore', async t => {
   const fakeDocument = {
     forms: [
       {
@@ -734,7 +734,7 @@ test('automatic form capture preserves repeated field names, checked checkboxes,
         elements: [
           { name: 'title', type: 'text', value: 'Fix handoff' },
           { name: 'tag', type: 'text', value: 'alpha' },
-          { name: 'tag', type: 'text', value: 'beta' },
+          { name: 'tag', type: 'text', value: '' },
           { name: 'tag', type: 'text', value: 'gamma' },
           { name: 'flag', type: 'checkbox', value: 'urgent', checked: true },
           { name: 'flag', type: 'checkbox', value: 'ignored', checked: false },
@@ -744,8 +744,18 @@ test('automatic form capture preserves repeated field names, checked checkboxes,
             type: 'select-multiple',
             selectedOptions: [{ value: 'admin' }, { value: 'editor' }],
           },
+          { name: 'constructor', type: 'text', value: 'ctor-value' },
+          { name: 'prototype', type: 'text', value: 'proto-value' },
+          { name: '__proto__', type: 'text', value: 'dunder-value' },
           { name: 'secret', type: 'password', value: 'never-capture' },
           { name: 'api_key', type: 'text', value: 'vault-secret', __charioxVaultFilled: true },
+        ],
+      },
+      {
+        id: 'empty-form',
+        elements: [
+          { name: 'untouched', type: 'text', value: '' },
+          { name: 'opt', type: 'checkbox', value: 'yes', checked: false },
         ],
       },
     ],
@@ -765,23 +775,32 @@ test('automatic form capture preserves repeated field names, checked checkboxes,
   await waitFor(() => prepares.length === 1, 'automatic form capture completed');
   assert.equal(prepares[0].ok, true);
   assert.equal(prepares[0].draft.entity_id, '__chariox_forms__');
+  assert.ok(!prepares[0].draft.draft.includes('never-capture'));
+  assert.ok(!prepares[0].draft.draft.includes('vault-secret'));
   const parsed = JSON.parse(prepares[0].draft.draft);
   assert.deepEqual(parsed, {
     forms: [
       {
         id: 'issue-form',
-        fields: {
-          title: 'Fix handoff',
-          tag: ['alpha', 'beta', 'gamma'],
-          flag: ['urgent', 'backend'],
-          roles: ['admin', 'editor'],
-        },
+        entries: [
+          { name: 'title', index: 0, kind: 'value', value: 'Fix handoff' },
+          { name: 'tag', index: 0, kind: 'value', value: 'alpha' },
+          { name: 'tag', index: 1, kind: 'value', value: '' },
+          { name: 'tag', index: 2, kind: 'value', value: 'gamma' },
+          { name: 'flag', index: 0, kind: 'checkbox', value: 'urgent', checked: true },
+          { name: 'flag', index: 1, kind: 'checkbox', value: 'ignored', checked: false },
+          { name: 'flag', index: 2, kind: 'checkbox', value: 'backend', checked: true },
+          { name: 'roles', index: 0, kind: 'select-multiple', values: ['admin', 'editor'] },
+          { name: 'constructor', index: 0, kind: 'value', value: 'ctor-value' },
+          { name: 'prototype', index: 0, kind: 'value', value: 'proto-value' },
+          { name: '__proto__', index: 0, kind: 'value', value: 'dunder-value' },
+        ],
       },
     ],
   });
   oldFrame.close();
 
-  // Verify the captured repeated fields restore intact in the replacement frame.
+  // Verify positional repeated slots and prototype-named fields restore intact without prototype pollution.
   const newFrame = createWiredPage(t, async () => ({ ok: true }));
   await newFrame.send({
     type: HANDOFF_RESTORE,
@@ -793,7 +812,18 @@ test('automatic form capture preserves repeated field names, checked checkboxes,
     sha256: prepares[0].draft.sha256,
   });
   await waitFor(() => newFrame.chariox.view.initialDraft !== null, 'form draft restored');
-  assert.deepEqual(JSON.parse(newFrame.chariox.view.initialDraft.draft), parsed);
+  const restored = JSON.parse(newFrame.chariox.view.initialDraft.draft);
+  assert.deepEqual(restored, parsed);
+  assert.equal(Object.getPrototypeOf(restored), Object.prototype);
+  assert.equal(Object.getPrototypeOf(restored.forms[0]), Object.prototype);
+  assert.deepEqual(
+    restored.forms[0].entries.filter(e => e.name === 'tag').map(e => [e.index, e.value]),
+    [[0, 'alpha'], [1, ''], [2, 'gamma']],
+  );
+  assert.deepEqual(
+    restored.forms[0].entries.filter(e => e.name === 'constructor' || e.name === 'prototype' || e.name === '__proto__').map(e => [e.name, e.value]),
+    [['constructor', 'ctor-value'], ['prototype', 'proto-value'], ['__proto__', 'dunder-value']],
+  );
 });
 
 test('reserved chrome calls forward canonical method names and sanitized payloads even via raw chariox.call or direct serveCalls', async t => {
