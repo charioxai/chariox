@@ -795,6 +795,19 @@ async fn leased_skill_receipts_wait_for_delivery_and_bind_tool_digest() {
 #[tokio::test]
 async fn leased_delivery_receipt_is_admitted_while_the_home_turn_is_dispatching() {
     let (runtime, context, storage, _) = fixture_with_dispatch(false).await;
+    // The receipt arrives while home dispatches the turn: the dispatch marks it Dispatching
+    // before the submit goes out, and nothing binds the worker run until the ACK settles.
+    runtime
+        .owned
+        .mark_active_prompt_delivery(
+            &context.home_session_id,
+            &context.home_agent_id,
+            context.home_prompt_id.as_deref().unwrap(),
+            crate::session::DurablePromptDeliveryPhase::Dispatching,
+            None,
+            None,
+        )
+        .unwrap();
     let session = runtime
         .owned
         .session_store
@@ -805,7 +818,6 @@ async fn leased_delivery_receipt_is_admitted_while_the_home_turn_is_dispatching(
         .prompt_state_owner
         .active_prompt_for_agent(&session, &context.home_agent_id)
         .unwrap();
-    // The worker has not acknowledged the submit: home still holds the turn as dispatching.
     assert_eq!(
         prompt.durable_delivery_phase(),
         Some(crate::session::DurablePromptDeliveryPhase::Dispatching)
