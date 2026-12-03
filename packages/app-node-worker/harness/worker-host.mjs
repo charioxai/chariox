@@ -757,7 +757,10 @@ const host = Object.freeze({
       title: String(title),
       body: body == null ? null : String(body),
     });
-    return String(res.notificationId);
+    if (!res || typeof res.notificationId !== 'string') {
+      throw makeError('APP_BROKER_PROTOCOL', 'invalid host.notify response');
+    }
+    return res.notificationId;
   },
   async openLink(url) {
     const res = await brokerCall('host.open_link', { url: String(url) });

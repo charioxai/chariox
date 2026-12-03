@@ -180,6 +180,13 @@ impl AppLifecycleService {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
             #[cfg(test)]
+            node_runtime: self
+                .0
+                .node_runtime
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            #[cfg(test)]
             start_checkpoint: self.0.start_checkpoint.lock().unwrap().clone(),
             #[cfg(test)]
             claim_checkpoint: self

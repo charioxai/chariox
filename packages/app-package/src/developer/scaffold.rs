@@ -64,10 +64,10 @@ pub fn create_scaffold(
 const README: &str = r#"# Your Chariox WASM App
 
 `src/app.ts` implements the `greet` tool declared in `bundle/schemas/tools.json`.
-Create the output directory with `mkdir -p bundle/runtime`, then compile it
-with `packages/app-sdk-tools/build-js.mjs` into
-`bundle/runtime/app.wasm` before packing. The SDK build tool resolves the WASM
-SDK and checks the component's imports; Node is a build tool only.
+Create the output directory with `mkdir -p bundle/runtime`, then build it
+with `packages/app-sdk-tools/build-node.mjs` (for `runtime.engine: "node"`)
+or `packages/app-sdk-tools/build-rust.py` (for Rust WASM components)
+before packing. The SDK build tool resolves the App SDK and checks dependencies.
 `bundle/ui/index.html` is the view. `app.json` is a contract-2 manifest;
 `publisher.json` holds only the public identity.
 

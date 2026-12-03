@@ -440,7 +440,13 @@ impl Broker for MockBroker {
                 }
             }
             "log.write" => Ok(Value::Null),
-            "host.notify" => Ok(json!({ "notificationId": "notif-1" })),
+            // Matches apps/kernel/src/runtime/app_backend_broker.rs:218-227:
+            // host.notify is not wired on the kernel broker and returns METHOD_UNAVAILABLE.
+            "host.notify" => Err(RemoteError {
+                code: "METHOD_UNAVAILABLE".into(),
+                message: "App capability is unavailable".into(),
+                retryable: Some(false),
+            }),
             "host.open_link" | "host.clipboard_write" => {
                 Ok(json!({ "operationId": "op-1", "state": "offered" }))
             }
@@ -571,7 +577,12 @@ export default {
       const expOp = await files.export('note.txt');
       const resp = await fetch('https://api.example.com/ok', { method: 'POST', body: 'ping' });
       const fetchedJson = await resp.json();
-      const notif = await host.notify('Title', 'Body');
+      let notifRefusal = null;
+      try {
+        await host.notify('Title', 'Body');
+      } catch (err) {
+        notifRefusal = { code: err?.code ?? null, retryable: err?.retryable ?? null };
+      }
       const link = await host.openLink('https://example.com');
       const clip = await host.writeClipboard('copied');
       const grants = await host.pickFile({ multiple: false, accept: ['.txt'] });
@@ -607,7 +618,7 @@ export default {
         impName,
         expOp,
         fetchedJson,
-        notif,
+        notifRefusal,
         link: link.offerId,
         clip: clip.offerId,
         grants,
@@ -698,6 +709,10 @@ export default {
     assert_eq!(val["stateValue"], json!({ "hi": "v8" }));
     assert_eq!(val["occPrefix"], json!(true));
     assert_eq!(val["fetchedJson"], json!({ "hello": "broker" }));
+    assert_eq!(
+        val["notifRefusal"],
+        json!({ "code": "METHOD_UNAVAILABLE", "retryable": false })
+    );
     assert_eq!(val["routeId"], json!("r-1"));
     assert_eq!(val["wsCommit"], json!({ "sha": "abc1234" }));
     assert_eq!(val["wsPush"], json!({ "pushed": true }));
@@ -1106,4 +1121,210 @@ fn node_runtime_open_verifies_worker_and_node_identity() {
     let _ = fs::set_permissions(&bin, fs::Permissions::from_mode(0o700));
     let _ = fs::remove_dir_all(&dir);
     let _ = AtomicUsize::new(0);
+}
+
+/// Regression test for FD3 reader cancel-safety: splitting a single length-prefixed
+/// frame across multiple 25 ms supervisor ticks while concurrent traffic flows in the
+/// opposite direction must NEVER poison `wire::Channel` or tear down the worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_fd3_frame_across_multiple_supervisor_ticks_does_not_corrupt_channel() {
+    use chariox_app_node_worker::{limits::Limits as WorkerRuntimeLimits, supervisor};
+    use chariox_app_runtime::worker_process::node_config::NodeLaunch;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tools = json!({
+        "tools": [
+            {
+                "name": "echo",
+                "description": "Echo payload and emit log traffic",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": { "tag": { "type": "string" } }
+                }
+            }
+        ]
+    });
+    let index_mjs = r#"
+import registry from 'chariox:app/registry@1.0.0';
+import log from 'chariox:app/log@1.0.0';
+
+export const handlers = {
+  register() {
+    registry.tool('echo');
+  },
+  async callTool(name, inputJson) {
+    const input = JSON.parse(inputJson);
+    if (name === 'echo') {
+      log.write('info', 'echo-heartbeat', JSON.stringify({ tag: input.tag }));
+      return JSON.stringify({ echoed: input.tag });
+    }
+    throw { code: 'HANDLER_NOT_FOUND', message: name };
+  },
+  async deliverEvent() { return 'null'; },
+  async lifecycle() { return null; },
+  async deliverWake() {},
+};
+export default handlers;
+"#;
+    let app = InstalledNodeApp::new(
+        "com.example.splitframe",
+        BROKER_CONTRACT_1_0,
+        index_mjs,
+        tools,
+        vec![],
+        false,
+    );
+    let inst_root = app.root.join("inst-split");
+    fs::create_dir_all(inst_root.join("data")).unwrap();
+    fs::create_dir_all(inst_root.join("tmp")).unwrap();
+    let generation = "gen-split-frame-1".to_owned();
+    let store = ReleaseStore::open_or_create(&app.database).unwrap();
+    let mut archive = store
+        .open_stored_archive(app.binding.package_digest())
+        .unwrap();
+    let bytes = archive.read_bytes().unwrap();
+    let verified = verify_app(
+        &bytes,
+        &VerificationPolicy::new(1009, vec![app.trust.publisher().clone()]),
+    )
+    .unwrap();
+    let lease = store.lease_verified(&verified, &bytes).unwrap();
+    let manifest = lease.manifest().wasm().unwrap().clone();
+    let launch = NodeLaunch {
+        generation: generation.clone(),
+        installation_id: "node-app-inst".into(),
+        release_digest: app.binding.package_digest().to_owned(),
+        entry_digest: "sha256:test".into(),
+        manifest,
+        release_root: lease.payload_path().to_string_lossy().into_owned(),
+        installation_root: Some(inst_root.to_string_lossy().into_owned()),
+        node_binary: find_node().to_string_lossy().into_owned(),
+        migrations: Vec::new(),
+        memory_limit_bytes: 256 * 1024 * 1024,
+    };
+
+    let (mut stream, server_stream) = tokio::net::UnixStream::pair().expect("unix pair");
+    let supervisor_task = tokio::spawn(async move {
+        supervisor::serve(launch, WorkerRuntimeLimits::default(), server_stream).await
+    });
+
+    async fn read_raw_frame(stream: &mut tokio::net::UnixStream) -> Value {
+        let mut len_buf = [0u8; 4];
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .expect("read frame len");
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.expect("read frame body");
+        serde_json::from_slice(&body).expect("valid frame json")
+    }
+
+    fn encode_raw_frame(value: &Value) -> Vec<u8> {
+        let body = serde_json::to_vec(value).expect("encode json");
+        let mut framed = Vec::with_capacity(4 + body.len());
+        framed.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    // Complete initial `worker.ready` handshake.
+    let ready = read_raw_frame(&mut stream).await;
+    assert_eq!(ready["method"], "worker.ready");
+    let ready_ack = encode_raw_frame(&json!({
+        "kind": "response",
+        "version": 1,
+        "generation": generation,
+        "id": ready["id"],
+        "result": null
+    }));
+    stream.write_all(&ready_ack).await.expect("ack ready");
+
+    let deadline_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 10_000;
+
+    // 1. Send a first call that triggers an outbound `log.write` from the child
+    // while we trickle the second request's bytes across multiple 25 ms ticks.
+    let first_req = encode_raw_frame(&json!({
+        "kind": "request",
+        "version": 1,
+        "generation": generation,
+        "id": "call-fast-1",
+        "method": "tools.invoke",
+        "deadline_ms": deadline_ms,
+        "params": { "name": "echo", "input": { "tag": "fast" } }
+    }));
+    stream.write_all(&first_req).await.expect("write fast req");
+
+    // 2. Trickle a second request in tiny pieces (first 2 bytes of header, then
+    // remaining 2 header bytes, then 3 body slices) separated by 45 ms sleeps so
+    // every piece crosses at least one 25 ms supervisor tick and child->kernel
+    // traffic (`log.write` + `call-fast-1` response).
+    let split_req = encode_raw_frame(&json!({
+        "kind": "request",
+        "version": 1,
+        "generation": generation,
+        "id": "call-split-2",
+        "method": "tools.invoke",
+        "deadline_ms": deadline_ms,
+        "params": { "name": "echo", "input": { "tag": "split-across-ticks" } }
+    }));
+    let cuts = [0, 2, 4, 16, split_req.len() / 2, split_req.len()];
+    for pair in cuts.windows(2) {
+        stream
+            .write_all(&split_req[pair[0]..pair[1]])
+            .await
+            .expect("write split chunk");
+        stream.flush().await.expect("flush split chunk");
+        tokio::time::sleep(Duration::from_millis(45)).await;
+    }
+
+    // Collect responses for both calls (answering any `log.write` broker calls in between).
+    let mut responses = std::collections::BTreeMap::new();
+    let collect = tokio::time::timeout(Duration::from_secs(10), async {
+        while responses.len() < 2 {
+            let frame = read_raw_frame(&mut stream).await;
+            match frame["kind"].as_str() {
+                Some("request") if frame["method"] == "log.write" => {
+                    let ack = encode_raw_frame(&json!({
+                        "kind": "response",
+                        "version": 1,
+                        "generation": generation,
+                        "id": frame["id"],
+                        "result": null
+                    }));
+                    stream.write_all(&ack).await.expect("ack log.write");
+                }
+                Some("response") => {
+                    let id = frame["id"].as_str().unwrap().to_owned();
+                    responses.insert(id, frame["result"].clone());
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        collect.is_ok(),
+        "timed out waiting for split-frame responses: {responses:?}"
+    );
+    assert_eq!(
+        responses.get("call-fast-1"),
+        Some(&json!({ "echoed": "fast" }))
+    );
+    assert_eq!(
+        responses.get("call-split-2"),
+        Some(&json!({ "echoed": "split-across-ticks" }))
+    );
+
+    drop(stream);
+    let serve_result = supervisor_task.await.expect("supervisor task joined");
+    assert!(
+        serve_result.is_ok(),
+        "supervisor should exit cleanly on FD3 close: {serve_result:?}"
+    );
 }

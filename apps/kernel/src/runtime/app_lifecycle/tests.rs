@@ -163,6 +163,12 @@ impl AppLifecycleService {
         self.0.fixture.lock().unwrap().take();
     }
 
+    /// Inject the built `chariox-app-node-worker` and `node` binaries for
+    /// real contained Node v2 lifecycle tests without mutating `target/debug/deps`.
+    pub(crate) fn fixture_node_runtime(&self, worker: PathBuf, node: PathBuf) {
+        *self.0.node_runtime.lock().unwrap() = Some((worker, node));
+    }
+
     pub(crate) fn fixture_inbox_workers_with_mode(
         &self,
         mode: chariox_app_runtime::worker_process::test_fixture::Mode,
@@ -1119,6 +1125,7 @@ fn callable_readiness_refuses_terminal_start_failure() {
     control.lifecycle().shutdown_blocking().unwrap();
 }
 mod admission;
+mod node_v2;
 mod snapshot_restore;
 
 #[test]
