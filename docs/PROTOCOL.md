@@ -4968,9 +4968,21 @@ as blocked obligations requiring exact reconciliation, without guessing success.
 Leased recipients (MP-08 / MP-09 / MP-10 / MP-11 A10, local protocol
 485, relay peer 83): the home kernel orders and delivers their events through the existing leased prompt
 dispatch. The worker's exact acceptance is the delivery receipt; a lost reply
-is reconciled from `GetLeasedPromptReceipt`, never a second turn; only a proven
+is reconciled from `ReconcileLeasedPromptReceipt`, never a second turn; only a proven
 worker rejection returns the event to pending, and the retry uses a new home
-prompt id because the worker fences a rejected one. A leased turn's completion
+prompt id because the worker fences a rejected one.
+`ReconcileLeasedPromptReceipt {leased_agent_id, home_prompt_id, execution_lease_id}` (relay peer 460,
+row 787) is the mutating reconciliation: the worker answers with its receipt for the exact home prompt
+under the home binding's execution lease, and when it has none it records `AdmissionRejected(not_received)`
+under the admission lock, so a submit that arrives later is refused and the home settles the turn once
+with that reason (no automatic replay). A worker that no longer holds the leased agent (a restart, a
+dropped lease) and kept no receipt of the prompt answers `not_received` for that lease too, once the
+caller's retained binding authorizes it. Its admission of a prompt the restart interrupted, left
+`Dispatching` or waiting for memory, it settles durably too: `not_received` before the prompt's provider
+run was bound, `interrupted` after, when the turn may have started. The home settles only on this encrypted answer after its usual
+receipt checks; a relay error, which the relay reports before the worker's key is checked, keeps the
+prompt in reconciliation.
+`GetLeasedPromptReceipt` stays read-only; the lease probe relies on it changing nothing. A leased turn's completion
 settles the home task as a local turn does, so delegators wake, and a leased
 run's `chariox.events.*` calls are forwarded home over `ForwardMetaRuntimeTool`
 with its current lease, worker run and running home prompt. Watched processes

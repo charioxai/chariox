@@ -485,6 +485,18 @@ impl<'a> ReplayState<'a> {
                     }
                     Err(error) => return Err(error),
                 }
+                if prompt_state.remote_settlement.is_some() {
+                    // A leased turn's ending also cleared its worker run from the binding, in
+                    // this event's place: a later acknowledgement binds its successor's run.
+                    self.agents
+                        .clear_ended_remote_worker_run(&prompt_state.agent_id);
+                }
+                if let Some(state) = prompt_state.agent_state {
+                    self.agents.set_agent_state(&prompt_state.agent_id, state)?;
+                }
+                if prompt_state.remote_settlement.is_some() || prompt_state.agent_state.is_some() {
+                    self.refresh_restored_agent_session_projection(&prompt_state.session_id)?;
+                }
                 self.sessions.note_session_activity(
                     &prompt_state.session_id,
                     prompt_state.last_activity_at_ms,

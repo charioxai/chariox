@@ -88,6 +88,17 @@ impl WorkerPromptReceiptStore {
             .get(&(leased_agent_id.to_string(), home_prompt_id.to_string()))
     }
 
+    /// The execution leases the retained receipts of a leased agent were admitted under.
+    pub(crate) fn execution_lease_ids_for_leased_agent<'a>(
+        &'a self,
+        leased_agent_id: &'a str,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        self.records
+            .values()
+            .filter(move |record| record.leased_agent_id == leased_agent_id)
+            .map(|record| record.receipt.execution_lease_id.as_str())
+    }
+
     pub(crate) fn caller_for_leased_agent(
         &self,
         leased_agent_id: &str,

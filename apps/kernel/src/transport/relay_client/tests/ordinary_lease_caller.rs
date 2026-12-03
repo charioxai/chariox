@@ -1,29 +1,5 @@
 use super::support::*;
 
-fn isolate_test_config(
-    mut config: DaemonConfig,
-    root: &std::path::Path,
-    name: &str,
-) -> DaemonConfig {
-    let state_root = root.join(name);
-    std::fs::create_dir_all(&state_root).expect("isolated daemon state root should be created");
-    config.user_config_path = state_root.join("config.toml");
-    config.local_socket_path =
-        DaemonConfig::default_local_socket_path(&format!("fixture:{}", state_root.display()));
-    config.user_config.state.path = Some(state_root.join("state.db").display().to_string());
-    config.user_config.history.operational.path = Some(
-        state_root
-            .join("operational-history.db")
-            .display()
-            .to_string(),
-    );
-    config.user_config.artifacts.operational.root =
-        Some(state_root.join("artifacts").display().to_string());
-    config.user_config.artifacts.operational.index_path =
-        Some(state_root.join("artifact-index.db").display().to_string());
-    config.with_session_history_root(state_root.join("sessions"))
-}
-
 fn assert_unauthorized(result: Result<RelayPeerResponse, crate::error::DaemonError>) {
     match result {
         Err(crate::error::DaemonError::RelayTransport { code, .. }) => {

@@ -263,7 +263,12 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// credential; a worker launches a leased Claude agent from its own tracked copy of the account. A request that
 /// still carries the field is refused as an unknown field.
 /// Peer 454 carries the recipient's urgent Room message delivery disposition.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 459;
+/// Peer 460 (row 787): `ReconcileLeasedPromptReceipt` settles a home prompt the worker never received: the
+/// worker durably records it as `AdmissionRejected(NotReceived)`, so a submit that arrives later is not admitted.
+/// It names the home's execution lease, so a worker that lost the leased agent answers for that exact lease.
+/// A worker that lost the leased agent mid-admission settles it as `NotReceived` before the provider run was
+/// bound and as `AdmissionRejected(Interrupted)` after, when the turn may have started.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 460;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
 pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
@@ -828,6 +833,12 @@ pub enum LeasedPromptRejection {
     AccountUnusable,
     ExecutableMissing,
     VaultLocked,
+    /// The prompt never reached the provider: the home reconciled it before its submit reached
+    /// the worker, or the worker lost the leased agent before the prompt's provider run was bound.
+    NotReceived,
+    /// The worker lost the leased agent after the prompt's provider run was bound: the turn may
+    /// have started and nothing will finish it.
+    Interrupted,
     Other,
 }
 
@@ -1395,6 +1406,15 @@ pub enum RelayPeerRequest {
     GetLeasedPromptReceipt {
         leased_agent_id: String,
         home_prompt_id: String,
+    },
+    /// The home could not tell whether its submit arrived. The worker answers with its receipt
+    /// for the exact prompt under `execution_lease_id`, and when it has none it records
+    /// `AdmissionRejected(NotReceived)` under the admission lock, so the answer is final: a later
+    /// submit is never admitted. A worker that no longer holds the leased agent answers the same.
+    ReconcileLeasedPromptReceipt {
+        leased_agent_id: String,
+        home_prompt_id: String,
+        execution_lease_id: String,
     },
     ReconcileLeasedPromptSteerReceipt {
         leased_agent_id: String,
@@ -2334,7 +2354,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "cce4d323da079743de7e1aac3e1b2ec343f5b24f76050b73ada96cbfd09f4737",
+            "5b40600930a6634e8f8d06dc92a5bd9c09ee90a1fbdac8c49b726a7a37097c84",
         );
     }
 
@@ -2436,6 +2456,40 @@ mod tests {
             serde_json::from_value::<RelayPeerRequest>(request_snapshot)
                 .expect("request should deserialize"),
             request
+        );
+        let fence = RelayPeerRequest::ReconcileLeasedPromptReceipt {
+            leased_agent_id: "leased-agent-1".to_string(),
+            home_prompt_id: "home-prompt-1".to_string(),
+            execution_lease_id: "lease-1".to_string(),
+        };
+        let fence_snapshot = serde_json::to_value(&fence).expect("fence request should serialize");
+        assert_eq!(
+            fence_snapshot,
+            serde_json::json!({
+                "kind": "reconcile_leased_prompt_receipt",
+                "leased_agent_id": "leased-agent-1",
+                "home_prompt_id": "home-prompt-1",
+                "execution_lease_id": "lease-1"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<RelayPeerRequest>(fence_snapshot)
+                .expect("fence request should deserialize"),
+            fence
+        );
+        assert_eq!(
+            serde_json::to_value(LeasedPromptReceiptPhase::AdmissionRejected(
+                LeasedPromptRejection::NotReceived
+            ))
+            .expect("not-received phase should serialize"),
+            serde_json::json!({"admission_rejected": "not_received"})
+        );
+        assert_eq!(
+            serde_json::to_value(LeasedPromptReceiptPhase::AdmissionRejected(
+                LeasedPromptRejection::Interrupted
+            ))
+            .expect("interrupted phase should serialize"),
+            serde_json::json!({"admission_rejected": "interrupted"})
         );
         let reconcile = RelayPeerRequest::ReconcileLeasedPromptSteerReceipt {
             leased_agent_id: "leased-agent-1".to_string(),

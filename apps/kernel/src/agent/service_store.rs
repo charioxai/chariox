@@ -191,12 +191,37 @@ impl AgentServiceStore {
         self.write().archive_agent(agent_id, archived, sessions)
     }
 
+    #[cfg(test)]
     pub(crate) fn set_agent_hidden(
         &self,
         agent_id: &str,
         hidden: bool,
     ) -> Result<AgentInstance, DaemonError> {
         self.write().set_agent_hidden(agent_id, hidden)
+    }
+
+    /// Hides or shows the agent and writes the whole agent durably under the agent guard, so
+    /// the record carries every state committed before it and none committed after.
+    pub(crate) fn set_agent_hidden_durably(
+        &self,
+        durable_state_store: &DurableKernelStateStore,
+        agent_id: &str,
+        hidden: bool,
+    ) -> Result<AgentInstance, DaemonError> {
+        let mut agents = self.write();
+        let previous = agents.get_agent(agent_id)?;
+        let updated = agents.set_agent_hidden(agent_id, hidden)?;
+        #[cfg(test)]
+        hidden_write_hook::run(agent_id);
+        if let Err(error) = durable_state_store.append_event(
+            "agent.updated",
+            Some(agent_id.to_string()),
+            serde_json::json!({ "agent": &updated, "capability_name": serde_json::Value::Null }),
+        ) {
+            agents.restore_agent(previous);
+            return Err(error);
+        }
+        Ok(updated)
     }
 
     pub fn destroy_agent(
@@ -621,6 +646,10 @@ impl AgentServiceStore {
             .set_remote_execution_active_worker_provider_run_id(agent_id, provider_run_id)
     }
 
+    pub fn clear_ended_remote_worker_run(&self, agent_id: &str) {
+        self.write().clear_ended_remote_worker_run(agent_id);
+    }
+
     pub fn clear_remote_execution(&self, agent_id: &str) -> Result<AgentInstance, DaemonError> {
         self.write().clear_remote_execution(agent_id)
     }
@@ -705,5 +734,36 @@ impl AgentServiceStore {
 
     pub fn remove_session_agents(&self, session_id: &str) -> Vec<AgentInstance> {
         self.write().remove_session_agents(session_id)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod hidden_write_hook {
+    //! A test runs one step between a hide's change of the agent and its durable write.
+    use std::sync::Mutex;
+
+    type Hook = (String, Box<dyn FnOnce() + Send>);
+    static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+    pub(crate) fn before_next_write(agent_id: &str, step: impl FnOnce() + Send + 'static) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((agent_id.to_string(), Box::new(step)));
+    }
+
+    pub(crate) fn run(agent_id: &str) {
+        let step = {
+            let mut hooks = HOOKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(hooked, _)| hooked == agent_id)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(step) = step {
+            step();
+        }
     }
 }

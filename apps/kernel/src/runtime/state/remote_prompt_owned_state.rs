@@ -8,23 +8,31 @@ use crate::runtime::prompt_state::RemotePromptDelivery;
 
 pub(super) enum RemotePromptDispatchSettlement {
     Settled(crate::session::PromptQueueItem),
+    /// The refused prompt is gone; the record carries the rest of its ending.
+    Rejected(Box<crate::durable_state::remote_prompt_settlements::RemotePromptSettlement>),
     Superseded,
     BindingChanged(crate::session::PromptQueueItem),
 }
 
 impl KernelRuntimeOwnedState {
+    /// The worker's answer to the dispatch: its run, or why it refused to start the turn.
     pub(super) fn settle_remote_dispatch_if_current(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
-        delivered_run_id: Option<&str>,
+        result: Result<&str, &DaemonError>,
     ) -> Result<RemotePromptDispatchSettlement, DaemonError> {
-        self.commit_remote_dispatch_if_current(
-            dispatch,
-            delivered_run_id.map_or(
-                RemotePromptDelivery::Rejected,
-                RemotePromptDelivery::Delivered,
+        match result {
+            Ok(run_id) => self.commit_remote_dispatch_if_current(
+                dispatch,
+                RemotePromptDelivery::Delivered(run_id),
+                None,
             ),
-        )
+            Err(error) => self.commit_remote_dispatch_if_current(
+                dispatch,
+                RemotePromptDelivery::Rejected,
+                Some(error),
+            ),
+        }
     }
 
     pub(super) fn defer_remote_dispatch_for_memory(
@@ -35,13 +43,17 @@ impl KernelRuntimeOwnedState {
         self.commit_remote_dispatch_if_current(
             dispatch,
             RemotePromptDelivery::WaitingForMemory(reason),
+            None,
         )
     }
 
+    /// A refusal (`rejection`) removes the prompt and records the rest of its ending in one
+    /// durable write, so a stop or failure after it still finishes that ending once.
     fn commit_remote_dispatch_if_current(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
         delivery: RemotePromptDelivery<'_>,
+        rejection: Option<&DaemonError>,
     ) -> Result<RemotePromptDispatchSettlement, DaemonError> {
         let delivered_run_id = match delivery {
             RemotePromptDelivery::Delivered(run_id) => Some(run_id),
@@ -52,6 +64,7 @@ impl KernelRuntimeOwnedState {
         let mut sessions = self.session_store.write();
         let session = sessions.get_session(&dispatch.session_id)?;
         let mut binding_changed = None;
+        let mut rejected = None;
         let settled = self
             .prompt_state_owner
             .settle_active_remote_dispatch_if_matches(
@@ -80,11 +93,49 @@ impl KernelRuntimeOwnedState {
                         active,
                         queued,
                     )?;
+                    let record = rejection.map(|error| {
+                        let mut ended = previous.clone();
+                        ended.set_status(crate::session::PromptStatus::Cancelled);
+                        crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::dispatch_rejected(
+                            &dispatch.session_id,
+                            &dispatch.agent_id,
+                            ended,
+                            &dispatch.leased_agent_id,
+                            super::remote_prompt_dispatch_settlement_runtime::remote_dispatch_failure_outcome(
+                                error,
+                                &dispatch.worker_kernel_id,
+                            ),
+                            error.to_string(),
+                        )
+                    });
+                    // The agent state this commit leaves: a refusal puts the agent in Error,
+                    // a memory wait leaves it Idle, and an acknowledged turn takes it out of a
+                    // failed predecessor's Error.
+                    let agent_state = if delivered_run_id.is_some() {
+                        (agent.state() == crate::agent::AgentState::Error)
+                            .then_some(crate::agent::AgentState::Idle)
+                    } else if waiting_for_memory {
+                        Some(crate::agent::AgentState::Idle)
+                    } else {
+                        Some(crate::agent::AgentState::Error)
+                    };
                     // Persist under the ownership locks so a successor cannot
                     // race the durable commit. This briefly blocks readers.
-                    if let Err(error) =
-                        self.persist_prompt_session_state(&mirrored, &dispatch.agent_id)
-                    {
+                    let persisted = match record.clone() {
+                        Some(record) => crate::durable_prompt_state::append_durable_prompt_state_event_with_remote_settlement(
+                            &self.durable_state_store,
+                            &mirrored,
+                            record,
+                            agent_state,
+                        ),
+                        None => crate::durable_prompt_state::append_durable_prompt_state_event_leaving_agent_state(
+                            &self.durable_state_store,
+                            &mirrored,
+                            &dispatch.agent_id,
+                            agent_state,
+                        ),
+                    };
+                    if let Err(error) = persisted {
                         sessions.mirror_agent_prompt_state(
                             &dispatch.session_id,
                             &dispatch.agent_id,
@@ -93,26 +144,24 @@ impl KernelRuntimeOwnedState {
                         )?;
                         return Err(error);
                     }
-                    agents.set_remote_execution_active_worker_provider_run_id(
-                        &dispatch.agent_id,
-                        delivered_run_id.map(str::to_string),
-                    )?;
-                    if delivered_run_id.is_some() {
-                        if agent.state() == crate::agent::AgentState::Error {
-                            agents.set_agent_state(
-                                &dispatch.agent_id,
-                                crate::agent::AgentState::Idle,
-                            )?;
-                        }
-                    } else {
-                        agents.set_agent_processing(&dispatch.agent_id, false)?;
-                        let state = if waiting_for_memory {
-                            crate::agent::AgentState::Idle
-                        } else {
-                            crate::agent::AgentState::Error
-                        };
+                    if let Some(state) = agent_state {
                         agents.set_agent_state(&dispatch.agent_id, state)?;
                     }
+                    if record.is_some() {
+                        // Under the lock a successor's acknowledgement takes: the refused turn's
+                        // worker run leaves the binding in memory, and its ending event
+                        // records that.
+                        agents.clear_ended_remote_worker_run(&dispatch.agent_id);
+                    } else {
+                        agents.set_remote_execution_active_worker_provider_run_id(
+                            &dispatch.agent_id,
+                            delivered_run_id.map(str::to_string),
+                        )?;
+                    }
+                    if delivered_run_id.is_none() {
+                        agents.set_agent_processing(&dispatch.agent_id, false)?;
+                    }
+                    rejected = record;
                     Ok(true)
                 },
             )?;
@@ -131,10 +180,13 @@ impl KernelRuntimeOwnedState {
                 self.clear_accepted_remote_lease_context(dispatch);
             }
         }
-        Ok(match (settled, binding_changed) {
-            (Some(prompt), _) => RemotePromptDispatchSettlement::Settled(prompt),
-            (None, Some(prompt)) => RemotePromptDispatchSettlement::BindingChanged(prompt),
-            (None, None) => RemotePromptDispatchSettlement::Superseded,
+        Ok(match (settled, rejected, binding_changed) {
+            (Some(_), Some(record), _) => {
+                RemotePromptDispatchSettlement::Rejected(Box::new(record))
+            }
+            (Some(prompt), None, _) => RemotePromptDispatchSettlement::Settled(prompt),
+            (None, _, Some(prompt)) => RemotePromptDispatchSettlement::BindingChanged(prompt),
+            (None, _, None) => RemotePromptDispatchSettlement::Superseded,
         })
     }
 
@@ -435,6 +487,7 @@ impl KernelRuntimeOwnedState {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -450,94 +503,34 @@ impl KernelRuntimeOwnedState {
         next_queued_prompt: Option<&crate::session::PromptQueueItem>,
         provider_termination: Option<crate::provider::ProviderRunTermination>,
         failure: Option<crate::provider::TurnOutcome>,
+        diagnostic: Option<&str>,
         receipt: Option<(&str, &crate::agent::RemoteAgentBinding)>,
     ) -> Result<crate::session::PromptCompletion, DaemonError> {
-        let sessions = self.session_store.read();
-        let mut agents = self.agent_store.write();
-        let agent = agents.get_agent(agent_id)?;
-        if agent.session_id() != session_id {
-            return Err(DaemonError::AgentNotInSession {
-                session_id: session_id.to_string(),
-                agent_id: agent_id.to_string(),
-            });
-        }
-        let session = sessions.get_session(session_id)?;
-        if receipt.is_some_and(|(_, expected)| {
-            agent.remote_execution() != Some(expected)
-                || expected
-                    .active_worker_provider_run_id
-                    .as_deref()
-                    .is_some_and(|run| run != remote_provider_run_id)
-        }) {
-            return Err(DaemonError::LocalTransport {
-                operation: "settle remote prompt receipt",
-                message: "remote binding changed before completion settled".into(),
-            });
-        }
-        let completed = self
-            .prompt_state_owner
-            .complete_active_prompt_if_matches(
-                &session,
-                agent_id,
-                receipt.map(|(prompt, _)| prompt),
-            )
-            .ok_or_else(|| DaemonError::NoActivePrompt {
-                session_id: session_id.to_string(),
-            })?;
-        agents.set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
-        drop(agents);
-        drop(sessions);
-        let settled_at_ms = crate::session::unix_epoch_ms();
-        let archive_enabled = self
-            .config_projection
-            .snapshot()
-            .user_config
-            .history
-            .archive
-            .mode
-            == crate::config::HistoryArchiveMode::External;
-        let settlement_status = if provider_termination.is_some() || failure.is_some() {
-            crate::git_observer::CompletedTurnSettlementStatus::Failed
-        } else {
-            crate::git_observer::CompletedTurnSettlementStatus::Completed
-        };
-        self.operational_history_store.record_prompt_settlement(
-            archive_enabled,
+        let settlement = self.commit_remote_prompt_ending(
             session_id,
             agent_id,
-            completed.id(),
-            Some(remote_provider_run_id),
-            settled_at_ms,
-            settlement_status.as_str(),
-            failure.as_ref(),
-        );
-        self.completed_git_turn_snapshots
-            .record_prompt_settlement_with_termination(
-                session_id,
-                agent_id,
-                remote_provider_run_id,
-                &completed,
-                settled_at_ms,
-                Some(completed.created_at_ms()),
-                settlement_status,
-                provider_termination.clone(),
-                failure,
-            );
-        if settlement_status == crate::git_observer::CompletedTurnSettlementStatus::Failed {
-            let _ = self
-                .agent_store
-                .mark_unexpected_provider_exit_error(agent_id, true);
-        }
-        let recipient_attachment_ids = self
-            .attachment_store
-            .list_session_attachment_ids(session_id);
-        self.record_assistant_message_completion(
-            session_id,
             remote_provider_run_id,
-            recipient_attachment_ids,
-            &format!("prompt-complete:{}", completed.id()),
-            settled_at_ms,
-        );
+            provider_termination,
+            failure,
+            diagnostic,
+            receipt,
+        )?;
+        let completed = settlement.prompt.clone();
+        // Before any successor starts; the queue goes on even if this fails: finishing the
+        // record does what is left.
+        if let Err(error) = self.record_committed_remote_prompt_ending(session_id, completed.id()) {
+            crate::logging::warn_with_fields(
+                "daemon.remote_prompt_dispatch",
+                "a leased turn's ending is committed but not all of it is written yet",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": completed.id(),
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        let session = self.session_store.get_session(session_id)?;
         let started_next = if let Some(expected_next) = next_queued_prompt {
             match self.begin_managed_activity_admission() {
                 Err(_) => None,
@@ -585,14 +578,133 @@ impl KernelRuntimeOwnedState {
         } else {
             None
         };
+        // The ending (and any successor it started) is already durable.
         let (active_prompt, queued_prompts) =
             self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
-        let _ = self.session_snapshot(session_id)?;
+        self.finish_prompt_owner_mirror(
+            &self.session_store.get_session(session_id)?,
+            agent_id,
+            active_prompt.is_none() && queued_prompts.is_empty(),
+            self.begin_managed_activity_mutation(),
+            true,
+        )?;
         Ok(crate::session::PromptCompletion {
             completed,
             started_next,
         })
+    }
+
+    /// Removes the exact active prompt of a leased turn that ended, and records its settlement,
+    /// in one durable write. If it fails the prompt stays active for a retry; once written, the
+    /// prompt leaves the prompt owner and every other effect of the ending is a step of the
+    /// record's finisher (right after it, on a retry of the receipt, or after a restart).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the receipt binding and native failure separate from process termination evidence"
+    )]
+    pub(super) fn commit_remote_prompt_ending(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        remote_provider_run_id: &str,
+        provider_termination: Option<crate::provider::ProviderRunTermination>,
+        failure: Option<crate::provider::TurnOutcome>,
+        diagnostic: Option<&str>,
+        receipt: Option<(&str, &crate::agent::RemoteAgentBinding)>,
+    ) -> Result<crate::durable_state::remote_prompt_settlements::RemotePromptSettlement, DaemonError>
+    {
+        let activity_mutation = self.begin_managed_activity_mutation();
+        let mut sessions = self.session_store.write();
+        let session = sessions.get_session(session_id)?;
+        let mut settlement = None;
+        let completed = self
+            .prompt_state_owner
+            .complete_active_prompt_with_commit(
+                &session,
+                agent_id,
+                receipt.map(|(prompt, _)| prompt),
+                |previous, queued| {
+                    // Lock order: activity -> session -> prompt owner -> agent.
+                    let mut agents = self.agent_store.write();
+                    let agent = agents.get_agent(agent_id)?;
+                    if agent.session_id() != session_id {
+                        return Err(DaemonError::AgentNotInSession {
+                            session_id: session_id.to_string(),
+                            agent_id: agent_id.to_string(),
+                        });
+                    }
+                    if receipt.is_some_and(|(_, expected)| {
+                        agent.remote_execution() != Some(expected)
+                            || expected
+                                .active_worker_provider_run_id
+                                .as_deref()
+                                .is_some_and(|run| run != remote_provider_run_id)
+                    }) {
+                        return Err(DaemonError::LocalTransport {
+                            operation: "settle remote prompt receipt",
+                            message: "remote binding changed before completion settled".into(),
+                        });
+                    }
+                    let mut ended = previous.clone();
+                    ended.set_status(crate::session::PromptStatus::Completed);
+                    let record = crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::new(
+                        session_id,
+                        agent_id,
+                        ended,
+                        agent
+                            .remote_execution()
+                            .map(|binding| binding.leased_agent_id.clone()),
+                        remote_provider_run_id,
+                        crate::session::unix_epoch_ms(),
+                        provider_termination.clone(),
+                        failure.clone(),
+                        diagnostic.map(str::to_string),
+                    );
+                    let mirrored = sessions.mirror_agent_prompt_state(
+                        session_id,
+                        agent_id,
+                        None,
+                        queued.clone(),
+                    )?;
+                    let agent_state = record.failed().then_some(crate::agent::AgentState::Error);
+                    if let Err(error) =
+                        crate::durable_prompt_state::append_durable_prompt_state_event_with_remote_settlement(
+                            &self.durable_state_store,
+                            &mirrored,
+                            record.clone(),
+                            agent_state,
+                        )
+                    {
+                        sessions.mirror_agent_prompt_state(
+                            session_id,
+                            agent_id,
+                            Some(previous.clone()),
+                            queued.clone(),
+                        )?;
+                        return Err(error);
+                    }
+                    // Under the lock a successor's acknowledgement takes, so none is admitted
+                    // in between: the ended worker run leaves the binding and a failed turn
+                    // puts its agent in Error, as the ending event records.
+                    agents.clear_ended_remote_worker_run(agent_id);
+                    if let Some(state) = agent_state {
+                        agents.set_agent_state(agent_id, state)?;
+                    }
+                    settlement = Some(record);
+                    Ok(())
+                },
+            )?;
+        if completed.is_none() {
+            return Err(DaemonError::NoActivePrompt {
+                session_id: session_id.to_string(),
+            });
+        }
+        let settlement = settlement.expect("the ending committed its settlement record");
+        let _ = sessions.note_session_activity(session_id, crate::session::unix_epoch_ms())?;
+        // Recording activity samples session state: never under the session write lock.
+        drop(sessions);
+        activity_mutation.record();
+        Ok(settlement)
     }
 
     pub(super) fn begin_remote_prompt_cancellation(
@@ -2065,6 +2177,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Some((first.id(), &binding)),
             )
             .unwrap();
@@ -2080,6 +2193,7 @@ mod tests {
                 &session,
                 &agent,
                 "worker-run-1",
+                None,
                 None,
                 None,
                 None,
@@ -2109,6 +2223,7 @@ mod tests {
                 &session,
                 &agent,
                 "worker-run-1",
+                None,
                 None,
                 None,
                 None,
@@ -2158,6 +2273,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Some((first.id(), &binding)),
                 )
             }
@@ -2169,6 +2285,7 @@ mod tests {
                 &session,
                 &agent,
                 "worker-run-1",
+                None,
                 None,
                 None,
                 None,

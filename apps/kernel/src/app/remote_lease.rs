@@ -314,6 +314,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         // Current owners take precedence; malformed retained state fails closed.
         let owner = if owner.is_none() && !self.app.leased_agents.contains_key(leased_agent_id) {
             self.retained_leased_agent_caller(leased_agent_id)?
+                .map(|retained| retained.caller)
         } else {
             owner
         };
@@ -934,8 +935,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .insert(agent.id.clone(), caller.clone());
         }
         self.app.leased_agents.insert(agent_id, agent.clone());
-        if let Some(caller) = caller.as_ref() {
-            self.retain_leased_agent_caller(&agent.id, caller)?;
+        if let Some(caller) = caller {
+            self.retain_leased_agent_caller(
+                &agent.id,
+                &caller_binding::RetainedLeasedAgentCaller {
+                    execution_lease_id: lease_id.to_string(),
+                    caller,
+                },
+            )?;
         }
         // The hidden backing session stays out of lists but is a real session: health checks
         // the backing agent against the session projection.

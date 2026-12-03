@@ -183,7 +183,7 @@ impl TurnOutcome {
         match (self.kind, self.retryable) {
             (TurnOutcomeKind::Completed | TurnOutcomeKind::AnsweredInTurn | TurnOutcomeKind::Cancelled, _) => "",
             (TurnOutcomeKind::InterruptedByRestart, _) => {
-                "The kernel restarted while this turn was running; send the request again and the agent continues the same conversation."
+                "Check the agent's work, then send the request again; the agent continues the same conversation."
             }
             (TurnOutcomeKind::Overloaded, true) => {
                 "Try again in a moment or choose another model."
@@ -619,6 +619,20 @@ mod tests {
             .iter()
             .any(|record| record.contains("provider reported a turn failure")));
         assert!(records.iter().all(|record| !record.contains(secret)));
+    }
+
+    #[test]
+    fn an_interrupted_worker_admission_notice_says_once_to_check_the_work_before_sending_again() {
+        let notice = TurnOutcome::new(
+            TurnOutcomeKind::InterruptedByRestart,
+            false,
+            "Worker kernel k restarted while starting this turn, so it may have partly run.",
+        )
+        .notice();
+        assert_eq!(
+            notice,
+            "Worker kernel k restarted while starting this turn, so it may have partly run. Check the agent's work, then send the request again; the agent continues the same conversation."
+        );
     }
 
     #[test]

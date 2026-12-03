@@ -1110,55 +1110,53 @@ impl KernelRuntimeOwnedState {
         entry: &crate::history::SessionHistoryEntry,
         context: crate::history::HistoryEventTurnContext,
     ) {
+        if let Err(error) = self.write_operational_history_entry_with_context(entry, context) {
+            warn_operational_history_append_failed(entry, &error);
+        }
+    }
+
+    /// Appends `entry`, or says why it could not: a caller that keeps its work for a retry keeps
+    /// it until this succeeds.
+    pub(super) fn write_operational_history_entry_with_context(
+        &self,
+        entry: &crate::history::SessionHistoryEntry,
+        context: crate::history::HistoryEventTurnContext,
+    ) -> Result<(), DaemonError> {
         let update = {
             let _append_guard = self.transcript_history_append_guard();
-            self.append_operational_history_entry_unlocked(entry, context)
+            self.append_operational_history_entry_unlocked(entry, context)?
         };
         self.apply_agent_output_sequence_update(update);
+        Ok(())
     }
 
     fn append_operational_history_entry_unlocked(
         &self,
         entry: &crate::history::SessionHistoryEntry,
         context: crate::history::HistoryEventTurnContext,
-    ) -> Option<AgentOutputSequenceUpdate> {
+    ) -> Result<Option<AgentOutputSequenceUpdate>, DaemonError> {
         let entry = self
             .room_secret_observations
             .protect_transcript_entry(entry.clone());
         let entry = &entry;
-        match self
+        let event = self
             .operational_history_store
-            .append_transcript(entry, context)
-        {
-            Ok(event) => {
-                let update = if is_unread_output_history_entry(entry) {
-                    entry.agent_id.as_deref().map(|agent_id| {
-                        (
-                            entry.session_id.clone(),
-                            agent_id.to_string(),
-                            event.sequence,
-                        )
-                    })
-                } else {
-                    None
-                };
-                if self.history_archive_enabled() {
-                    self.enqueue_history_archive_event(&event);
-                }
-                update
-            }
-            Err(error) => {
-                crate::logging::warn_with_fields(
-                    "daemon.history",
-                    "failed to append operational history",
-                    serde_json::json!({
-                        "session_id": entry.session_id.as_str(),
-                        "error": error.to_string(),
-                    }),
-                );
-                None
-            }
+            .append_transcript(entry, context)?;
+        let update = if is_unread_output_history_entry(entry) {
+            entry.agent_id.as_deref().map(|agent_id| {
+                (
+                    entry.session_id.clone(),
+                    agent_id.to_string(),
+                    event.sequence,
+                )
+            })
+        } else {
+            None
+        };
+        if self.history_archive_enabled() {
+            self.enqueue_history_archive_event(&event);
         }
+        Ok(update)
     }
 
     fn apply_agent_output_sequence_update(&self, update: Option<AgentOutputSequenceUpdate>) {
@@ -1399,7 +1397,9 @@ impl KernelRuntimeOwnedState {
             workflow_node_run_id,
         );
         let _append_guard = self.transcript_history_append_guard();
-        let _ = self.append_operational_history_entry_unlocked(&entry, context);
+        if let Err(error) = self.append_operational_history_entry_unlocked(&entry, context) {
+            warn_operational_history_append_failed(&entry, &error);
+        }
     }
 
     pub(super) fn record_started_user_prompt(
@@ -1873,6 +1873,20 @@ impl KernelRuntimeOwnedState {
                 .record_target_activity(session_id, agent_id);
         }
     }
+}
+
+fn warn_operational_history_append_failed(
+    entry: &crate::history::SessionHistoryEntry,
+    error: &DaemonError,
+) {
+    crate::logging::warn_with_fields(
+        "daemon.history",
+        "failed to append operational history",
+        serde_json::json!({
+            "session_id": entry.session_id.as_str(),
+            "error": error.to_string(),
+        }),
+    );
 }
 
 fn user_prompt_history_merge_key(prompt_id: &str) -> String {

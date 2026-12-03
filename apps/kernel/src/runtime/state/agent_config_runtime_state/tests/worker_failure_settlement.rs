@@ -249,3 +249,127 @@ async fn assert_offline_worker_failure_settlement(
         "provider termination must survive unacknowledged completion replay"
     );
 }
+
+// The worker's history fails to take a cancelled leased turn's event: the turn's own settlement
+// still goes to the projection, so the home receives the exact cancellation while the reusable
+// run stays healthy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leased_cancellation_whose_history_event_failed_still_reaches_the_home() {
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.accept_remote_leases = true;
+    let (app, runtime, _, _) = agent_config_runtime_with_config(config).await;
+    let (leased, run_id, prompt_id) = {
+        let mut app = app.lock().await;
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease(
+                "cancel-home",
+                "home-room",
+                "home-agent",
+                false,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            )
+            .unwrap();
+        let leased = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                Some("default".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        RemoteLeaseRuntime::new(&mut app)
+            .begin_leased_prompt_receipt(&leased.id, "home-prompt-1")
+            .unwrap();
+        let (run_id, outcome) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt_with_workflow_context(
+                &leased.id,
+                "work the person stops",
+                Vec::new(),
+                None,
+                Some(RemoteGitTurnContext {
+                    home_session_id: "home-room".into(),
+                    home_agent_id: "home-agent".into(),
+                    home_prompt_id: "home-prompt-1".into(),
+                    home_turn_id: "home-prompt-1".into(),
+                    source_attachment_id: None,
+                    workspace_live_sync_mode: None,
+                    prompt_origin: Some(crate::session::PromptOrigin::Chariox),
+                    external_provider: None,
+                    external_provider_session_id: None,
+                    external_provider_turn_id: None,
+                    prompt_summary: "work the person stops".into(),
+                }),
+                Vec::new(),
+                crate::extension::RemoteExtensionManifest::default(),
+            )
+            .unwrap();
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
+            panic!("the leased prompt should start");
+        };
+        (leased, run_id, prompt.id().to_string())
+    };
+    let owned = &runtime.owned;
+    assert!(owned.operational_history_store.capture_enabled());
+    let session = owned
+        .session_store
+        .get_session(&leased.backing_session_id)
+        .unwrap();
+    owned
+        .prompt_state_owner
+        .begin_cancelling_prompt_if_matches(&session, &leased.backing_agent_id, Some(&prompt_id))
+        .expect("the leased turn should begin its cancellation");
+    let fault = rusqlite::Connection::open(owned.operational_history_store.path()).unwrap();
+    fault
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_cancellation_event BEFORE INSERT ON history_events
+             WHEN NEW.prompt_id = '{prompt_id}'
+               AND json_extract(NEW.event_json, '$.metadata.{}') IS NOT NULL
+             BEGIN SELECT RAISE(FAIL, 'injected cancellation event failure'); END;",
+            crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY
+        ))
+        .unwrap();
+    // The provider acknowledged the abort; its run stays up for the next turn.
+    runtime
+        .finalize_cancelled_prompt(
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            &prompt_id,
+            Some(&run_id),
+        )
+        .await
+        .expect("the cancellation itself is durable");
+    assert!(
+        owned
+            .operational_history_store
+            .load_prompt_settlement_event(
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                &prompt_id
+            )
+            .unwrap()
+            .is_none(),
+        "the injected fault kept the cancellation's history event out"
+    );
+    let mut app = app.lock().await;
+    let (target, event) = RemoteLeaseRuntime::new(&mut app)
+        .drain_leased_runtime_projection_with_recovery(&leased.id, &run_id, false, true)
+        .unwrap()
+        .expect("the cancellation must reach the home");
+    assert_eq!(target, "cancel-home");
+    let RelayPeerEvent::LeasedRuntimeProjection { completions, .. } = event;
+    assert_eq!(completions.len(), 1, "the exact cancellation projects once");
+    assert_eq!(
+        completions[0].home_prompt_id.as_deref(),
+        Some("home-prompt-1")
+    );
+    assert_eq!(
+        completions[0].message_id,
+        format!("prompt-complete:{prompt_id}")
+    );
+}

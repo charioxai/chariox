@@ -197,6 +197,7 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         RelayPeerRequest::UpdateLeasedSudo { .. } => "update_leased_sudo",
         RelayPeerRequest::GetLeasedTurnAccounting { .. } => "get_leased_turn_accounting",
         RelayPeerRequest::GetLeasedPromptReceipt { .. } => "get_leased_prompt_receipt",
+        RelayPeerRequest::ReconcileLeasedPromptReceipt { .. } => "reconcile_leased_prompt_receipt",
         RelayPeerRequest::ReconcileLeasedPromptSteerReceipt { .. } => {
             "reconcile_leased_prompt_steer_receipt"
         }

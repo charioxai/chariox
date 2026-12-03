@@ -4,7 +4,11 @@
 import http from "node:http"
 import { randomBytes } from "node:crypto"
 
-export async function startOwnerCloud({ token, note, realm, relayPort, onServer, onPresence, onPresenceReport, listTargets = targets => targets }) {
+// A kernel asking Cloud for a token to look another kernel up (not for its own relay login).
+export const isKernelLookup = (pathname, ask) => pathname === "/relay/token" && !!ask.allowedActions?.includes("client.metadata.read")
+
+// `fault(pathname, ask)` may return { code, body } to answer a request as a failing Cloud would.
+export async function startOwnerCloud({ token, note, realm, relayPort, onServer, onPresence, onPresenceReport, listTargets = targets => targets, fault = () => null }) {
   const kernels = new Map()
   const machineIdsByCredential = new Map()
   const answer = (res, body, code = 200) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(body))
@@ -15,6 +19,11 @@ export async function startOwnerCloud({ token, note, realm, relayPort, onServer,
       try {
         const url = new URL(req.url, "http://local")
         const ask = raw ? JSON.parse(raw) : {}
+        const injected = fault(url.pathname, ask)
+        if (injected) {
+          note("owner-cloud-fault", { path: url.pathname, code: injected.code })
+          return answer(res, injected.body, injected.code)
+        }
         if (req.method === "GET" && url.pathname === "/relay/targets") {
           const targets = listTargets([...kernels.values()].map(k => ({
             daemonId: k.kernelId, machineId: k.machineId, status: k.status ?? "ONLINE", alias: k.alias,

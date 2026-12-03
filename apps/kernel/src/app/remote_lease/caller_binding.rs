@@ -4,26 +4,34 @@ use crate::error::DaemonError;
 
 const CALLER_EVENT: &str = "remote_lease.leased_agent_caller";
 
+/// The caller of a leased agent and the execution lease it was placed under, kept past a restart.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RetainedLeasedAgentCaller {
+    pub(super) execution_lease_id: String,
+    pub(super) caller: LeaseCallerBinding,
+}
+
 impl RemoteLeaseRuntime<'_> {
     pub(super) fn retain_leased_agent_caller(
         &self,
         leased_agent_id: &str,
-        caller: &LeaseCallerBinding,
+        retained: &RetainedLeasedAgentCaller,
     ) -> Result<(), DaemonError> {
         self.app.durable_state_store().append_event(
             CALLER_EVENT,
             Some(leased_agent_id.to_string()),
-            serde_json::json!(caller),
+            serde_json::json!(retained),
         )?;
         Ok(())
     }
 
-    /// Public caller coordinates only. This proves who may receive an absence
-    /// response; it never restores a resource, provider run, or sudo grant.
+    /// Public caller coordinates and the lease id only. This proves who may receive an absence
+    /// response and for which lease; it never restores a resource, provider run, or sudo grant.
     pub(super) fn retained_leased_agent_caller(
         &self,
         leased_agent_id: &str,
-    ) -> Result<Option<LeaseCallerBinding>, DaemonError> {
+    ) -> Result<Option<RetainedLeasedAgentCaller>, DaemonError> {
         self.app
             .durable_state_store()
             .load_subject_events_by_kind(leased_agent_id, CALLER_EVENT, 1)?

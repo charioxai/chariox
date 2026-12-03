@@ -1147,6 +1147,14 @@ impl AgentService {
         Ok(updated)
     }
 
+    /// A leased turn ended: its worker run leaves the agent's binding, in memory only. The
+    /// ending's own durable event records it, and a restart replays it in event order.
+    pub fn clear_ended_remote_worker_run(&mut self, agent_id: &str) {
+        if let Some(agent) = self.store.get_mut(agent_id) {
+            agent.set_remote_execution_active_worker_provider_run_id(None);
+        }
+    }
+
     pub fn clear_remote_execution(&mut self, agent_id: &str) -> Result<AgentInstance, DaemonError> {
         let agent = self
             .store

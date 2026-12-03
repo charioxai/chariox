@@ -155,7 +155,7 @@ async fn completed_remote_cancellation_recovers_after_active_run_was_cleared() {
     .await;
     assert_eq!(target, WORKER_ID);
     assert!(
-        matches!(request, RelayPeerRequest::GetLeasedPromptReceipt { home_prompt_id, .. } if home_prompt_id == prompt_id)
+        matches!(request, RelayPeerRequest::ReconcileLeasedPromptReceipt { home_prompt_id, .. } if home_prompt_id == prompt_id)
     );
     acknowledge_peer_request(
         &relay_state,

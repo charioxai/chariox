@@ -22,7 +22,7 @@ async function freePort() {
   await new Promise(r => server.close(r))
   return port
 }
-export async function createDrill(flags, { captureLedgers = true, kernelEnvironment = {}, copyClaudeAccount = true } = {}) {
+export async function createDrill(flags, { captureLedgers = true, kernelEnvironment = {}, copyClaudeAccount = true, cloudFault } = {}) {
   const required = key => { assert(flags.get(key), `${key} is required`); return resolve(flags.get(key)) }
   const stateRoot = required("--state-root"), evidence = required("--evidence-dir")
   assert(stateRoot.startsWith("/root/.chariox/dev/"))
@@ -79,9 +79,26 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       return `${h}.${b}.${createHmac("sha256", secret).update(`${h}.${b}`).digest("base64url")}`
     }
     const relayPort = await freePort()
-    start(required("--relay-binary"), [], { CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: realm, CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret }, "relay")
+    const startRelay = () => start(required("--relay-binary"), [], { CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: realm, CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret }, "relay")
+    let relayProcess = startRelay()
+    // A drill may cut the relay and bring it back on the same port.
+    const relay = {
+      stop: async () => {
+        relayProcess.kill("SIGTERM")
+        await until(() => relayProcess.exitCode !== null || relayProcess.signalCode !== null, "relay stopped", 15000)
+        record("relay-stopped", { pid: relayProcess.pid })
+      },
+      restart: () => { relayProcess = startRelay() },
+      // Frozen, the relay reads nothing: what a kernel sends it waits in the socket until it dies.
+      freeze: () => { relayProcess.kill("SIGSTOP"); record("relay-frozen", { pid: relayProcess.pid }) },
+      kill: async () => {
+        relayProcess.kill("SIGKILL")
+        await until(() => relayProcess.exitCode !== null || relayProcess.signalCode !== null, "relay killed", 15000)
+        record("relay-killed", { pid: relayProcess.pid })
+      },
+    }
     const enrolled = new Map()
-    const cloudEnv = await startOwnerCloud({ token, note: record, realm, relayPort, onServer: s => { cloud = s }, onPresence: peer => enrolled.set(peer.kernelId, peer) })
+    const cloudEnv = await startOwnerCloud({ token, note: record, realm, relayPort, onServer: s => { cloud = s }, onPresence: peer => enrolled.set(peer.kernelId, peer), fault: cloudFault })
     async function kernel(name) {
       const dir = join(root, name)
       for (const sub of ["chariox", "home", "tmp", "work", "logs", "history", "config", "cache", "state"]) mkdirSync(join(dir, sub), { recursive: true, mode: 0o700 })
@@ -89,7 +106,7 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       const ports = await Promise.all([freePort(), freePort(), freePort(), freePort()])
       const localEnv = { ...env, ...cloudEnv, ...kernelEnvironment, HOME: join(dir,"home"), TMPDIR: join(dir,"tmp"), XDG_CONFIG_HOME: join(dir,"config"), XDG_CACHE_HOME: join(dir,"cache"), XDG_STATE_HOME: join(dir,"state"), CHARIOX_HOME: join(dir,"chariox"), CHARIOX_LOG_DIR: join(dir,"logs"), CHARIOX_SESSION_HISTORY_DIR: join(dir,"history"), CHARIOX_DAEMON_SOCKET: `/var/tmp/aod2/ao-${process.pid}-${name}.sock`, CHARIOX_DAEMON_ALIAS: `ao-${name}`, CHARIOX_MACHINE_ALIAS: `ao-machine-${name}`, CHARIOX_KERNEL_PORT: String(ports[0]), CHARIOX_MCP_PORT: String(ports[1]), CHARIOX_OPENCODE_PORT: String(ports[2]), CHARIOX_CODEX_PORT: String(ports[3]) }
       mkdirSync("/var/tmp/aod2", { recursive: true })
-      start(required("--kernel-binary"), [], localEnv, name)
+      let child = start(required("--kernel-binary"), [], localEnv, name)
       const url = `ws://127.0.0.1:${ports[0]}/kernel`, client = new LocalIpcClient(url, { localAuthEnvironment: localEnv, controlRequestRetryDeadlineMs: 1000 })
       clients.push(client)
       const rpc = async request => {
@@ -98,15 +115,28 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
         return result
       }
       let status
-      await until(async () => { try { status = (await rpc({ RelayStatus: null })).RelayStatus.status; return status.connected } catch { return false } }, `${name} connected`)
+      const connected = () => until(async () => { try { status = (await rpc({ RelayStatus: null })).RelayStatus.status; return status.connected } catch { return false } }, `${name} connected`)
+      await connected()
       const passphrase = randomBytes(24).toString("hex")
       await rpc({ CreateCredentialVault: { origin: { kind: "passphrase", passphrase } } })
-      await rpc({ UnlockCredentialVault: { passphrase, duration: { kind: "until_kernel_stops" }, surface: "terminal" } })
+      const unlock = () => rpc({ UnlockCredentialVault: { passphrase, duration: { kind: "until_kernel_stops" }, surface: "terminal" } })
+      await unlock()
       record("kernel-ready", { name, kernel: status.daemon_id })
-      return { dir, env: localEnv, url, client, rpc, status }
+      // The same kernel on the same state, as after a crash or an upgrade.
+      const restart = async () => {
+        child.kill("SIGTERM")
+        await until(() => child.exitCode !== null || child.signalCode !== null, `${name} stopped`, 30000)
+        child = start(required("--kernel-binary"), [], localEnv, name)
+        await connected()
+        await unlock()
+        record("kernel-restarted", { name })
+      }
+      return { dir, env: localEnv, url, client, rpc, status, restart }
     }
     const a = await kernel("a"), b = await kernel("b")
-    const provider = flags.get("--provider") ?? "codex", model = provider === "codex" ? "gpt-6-luna" : "claude-haiku-5-5"
+    const provider = flags.get("--provider") ?? "codex"
+    // OpenCode runs its no-sign-in model: no account and no meter.
+    const model = { codex: "gpt-6-luna", opencode: "opencode/big-pickle" }[provider] ?? "claude-haiku-5-5"
     const work = join(a.dir, "work")
     execFileSync("git", ["init", "-q", "-b", "main", work])
     writeFileSync(join(work, "README.md"), "AO-PE-03 / AO-IN-02 real provider acceptance\n")
@@ -141,6 +171,8 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       save("account-transfer.json", { source_profile: profile, target_profile: profileB, worker: spawned.id, target_kernel: b.status.daemon_id })
       await a.rpc({ DestroyAgent: { session_id: bootstrap.id, agent_id: spawned.id } })
       record("account-transferred", { profile, profileB })
+    } else if (provider === "opencode") {
+      profile = (await a.rpc({ GetProviderAccountProfile: { provider, account_profile: "default" } })).ProviderAccountProfile.profile.profile_id
     } else {
       const value = readFileSync(process.env.CLAUDE_TOKEN_FILE ?? "/root/.claude-lanes/oauth-token.chariox", "utf8").trim()
       await a.rpc({ SetProviderAccountCredential: { provider, account_profile: "default", value, overwrite: true } })
@@ -187,6 +219,6 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       await tui.send("ping"); save("tui-initial.json", await tui.send("snapshot")); record("tui-ready")
     }
     save("provenance.json", { source, provider, model, profile, profileB, room, other, kernelA: a.status.daemon_id, kernelB: b.status.daemon_id, kernelSha256: createHash("sha256").update(readFileSync(required("--kernel-binary"))).digest("hex"), relaySha256: createHash("sha256").update(readFileSync(required("--relay-binary"))).digest("hex"), controlPlane: "loopback owner enrollment fixture; real kernels, encrypted relay, provider CLI and account copy" })
-    return { a, b, room, other, provider, model, profile, profileB, root, work, evidence, record, save, state, submit, query, cleanup, tui }
+    return { a, b, room, other, provider, model, profile, profileB, root, work, evidence, record, save, state, submit, query, cleanup, tui, relay }
   } catch (e) { await cleanup(); throw e }
 }
