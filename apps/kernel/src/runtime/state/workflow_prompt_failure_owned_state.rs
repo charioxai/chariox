@@ -1989,6 +1989,150 @@ mod tests {
         );
     }
 
+    /// Ends the step's turn (a refusal) while a prompt is accepted through the ordinary
+    /// submission path in the middle of that removal: the removal waits on the activity lock it
+    /// takes once its turn is chosen, the prompt is submitted and stored, then the removal goes
+    /// on. Returns the removal's result, the accepted prompt's id and the step's prompt id.
+    async fn turn_removal_racing_a_submission(
+        fixture: &WorkflowFailureFixture,
+    ) -> (Result<PromptQueueItem, DaemonError>, String, String) {
+        let owned = fixture.runtime.owned.clone();
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, _, run_id) = step_dispatched_onto_gone_codex_thread(fixture, false).await;
+        let activity = owned.begin_managed_activity_mutation();
+        let (attempted, removal_waits) = std::sync::mpsc::sync_channel(1);
+        let (acquired, _acquisitions) = std::sync::mpsc::sync_channel(1);
+        fixture
+            .runtime
+            .probe_next_managed_activity_lock_for_test(attempted, acquired);
+        let removal = {
+            let owned = owned.clone();
+            let (session_id, agent_id) = (fixture.session_id.clone(), agent_id.clone());
+            std::thread::spawn(move || {
+                owned.end_active_prompt_only_for_provider_run(
+                    &session_id,
+                    &agent_id,
+                    Some(&run_id),
+                    Some(crate::provider::TurnOutcome::settled(
+                        crate::git_observer::CompletedTurnSettlementStatus::Failed,
+                        None,
+                    )),
+                )
+            })
+        };
+        removal_waits
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the removal reaches the activity lock");
+        let accepted = fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .prompt_owner_submit_prepared_prompt(
+                &fixture.session_id,
+                PromptQueueItem::new(
+                    format!("accepted-{}", fixture.prompt.id()),
+                    &fixture.attachment_id,
+                    &agent_id,
+                    "accepted during the removal",
+                    PromptStatus::Queued,
+                ),
+                false,
+            )
+            .expect("the prompt is accepted and stored");
+        // A queued prompt takes the id the Room gives it.
+        let accepted_id = match accepted {
+            crate::session::PromptSubmissionOutcome::Started { prompt }
+            | crate::session::PromptSubmissionOutcome::Queued { prompt } => prompt.id().to_string(),
+        };
+        drop(activity);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !removal.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "the removal finishes");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        (removal.join().unwrap(), accepted_id, prompt_id)
+    }
+
+    // Review P1 on #1849 (r10d): a prompt accepted and stored while a refused turn's removal is
+    // under way is in the removal's stored state too, so a restart still has it.
+    #[tokio::test]
+    async fn a_prompt_accepted_during_a_turn_removal_is_still_queued_after_a_restart() {
+        let fixture = running_workflow_fixture("removal-races-submission").await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (removed, accepted_id, prompt_id) = turn_removal_racing_a_submission(&fixture).await;
+        assert_eq!(
+            removed.expect("the removal is written").id(),
+            prompt_id,
+            "the refused turn is removed"
+        );
+        let fixture = restarted(fixture).await;
+        let session = fixture
+            .runtime
+            .owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let kept: Vec<_> = session
+            .active_prompt_for_agent(&agent_id)
+            .into_iter()
+            .chain(
+                session
+                    .queued_prompts_for_agent(&agent_id)
+                    .into_iter()
+                    .flatten(),
+            )
+            .map(|prompt| prompt.id().to_string())
+            .collect();
+        assert_eq!(
+            kept,
+            vec![accepted_id],
+            "the accepted prompt survives the restart, and the refused turn does not"
+        );
+    }
+
+    // Review P1 on #1849 (r10d): a removal whose write is rejected puts its turn back without
+    // dropping a prompt accepted meanwhile.
+    #[tokio::test]
+    async fn a_rejected_turn_removal_puts_its_turn_back_ahead_of_a_prompt_accepted_meanwhile() {
+        let fixture = running_workflow_fixture("rejected-removal-races-submission").await;
+        let owned = fixture.runtime.owned.clone();
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let _rejection = install_turn_removal_failure(&fixture, &agent_id);
+        let (removed, accepted_id, prompt_id) = turn_removal_racing_a_submission(&fixture).await;
+        assert!(removed.is_err(), "the removal's append is rejected");
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let (active, queued) = owned.prompt_state_owner.state_parts(&session, &agent_id);
+        assert_eq!(
+            active.map(|prompt| prompt.id().to_string()),
+            Some(prompt_id.clone()),
+            "the refused turn is back in its slot"
+        );
+        assert_eq!(
+            queued
+                .iter()
+                .map(|prompt| prompt.id().to_string())
+                .collect::<Vec<_>>(),
+            vec![accepted_id.clone()],
+            "the accepted prompt waits behind it"
+        );
+        assert_eq!(
+            session
+                .active_prompt_for_agent(&agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            Some(prompt_id),
+            "the Room shows the turn again"
+        );
+        assert_eq!(
+            stored_prompt_state(&fixture, &agent_id)["queued_prompts"][0]["id"].as_str(),
+            Some(accepted_id.as_str()),
+            "the stored state keeps the accepted prompt"
+        );
+    }
+
     // Review P1 on #1849 (r10c): with history capture off nothing stores the refused turn's
     // outcome, so it is let go once its removal is durable. Its successor starts, and after a
     // restart the refused prompt is neither run again nor shown queued or active, and its step

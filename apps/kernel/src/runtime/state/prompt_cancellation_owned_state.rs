@@ -134,13 +134,12 @@ impl KernelRuntimeOwnedState {
         let session = self.session_store.get_session(session_id)?;
         let held = self
             .prompt_state_owner
-            .active_prompt_for_agent(&session, agent_id);
-        let cancelled = self
-            .prompt_state_owner
-            .cancel_active_prompt_only(&session, agent_id)
+            .active_prompt_for_agent(&session, agent_id)
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
+        let mut cancelled = held.clone();
+        cancelled.set_status(crate::session::PromptStatus::Cancelled);
         let ended_turn = crate::durable_prompt_state::EndedTurnSettlement {
             prompt: cancelled.clone(),
             provider_run_id: provider_run_id.map(str::to_string).or_else(|| {
@@ -150,37 +149,45 @@ impl KernelRuntimeOwnedState {
             }),
             failure,
         };
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
         let activity_mutation = self.begin_managed_activity_mutation();
-        // The removal's append (and any other written meanwhile) carries the turn; it is held for
-        // its settlement only once that append commits.
+        // Begun before the turn leaves its slot, so nothing starts in it until the removal commits
+        // or rolls back. The removal's append (and any other written meanwhile) carries the turn;
+        // it is held for its settlement only once that append commits.
         let removal = self
             .prompt_state_owner
             .begin_turn_removal(session_id, agent_id, ended_turn);
+        // The queue is read under the writes a submission's mirror also takes, so a prompt
+        // accepted meanwhile is in this append or in one stored after it, never dropped by it.
+        let writes = self.prompt_state_owner.lock_prompt_state_writes();
+        if self
+            .prompt_state_owner
+            .cancel_active_prompt_if_matches(&session, agent_id, held.id())
+            .is_none()
+        {
+            return Err(DaemonError::NoActivePrompt {
+                session_id: session_id.to_string(),
+            });
+        }
+        let (active_prompt, queued_prompts) =
+            self.prompt_state_owner.state_parts(&session, agent_id);
         let (committed, finished) = match self.commit_prompt_owner_agent_state(
             session_id,
             agent_id,
             active_prompt,
-            queued_prompts.clone(),
+            queued_prompts,
         ) {
             Ok(committed) => {
                 removal.commit();
+                drop(writes);
                 committed
             }
             Err(error) => {
                 drop(activity_mutation);
-                // The removal is not durable: the turn goes back to its owner, so the caller's
-                // retry still finds it and settles it, and nothing has announced its end yet.
-                if let Some(held) = held.filter(|held| held.id() == cancelled.id()) {
-                    self.prompt_state_owner
-                        .restore_reserved_prompt_if_unclaimed(
-                            &session,
-                            agent_id,
-                            held,
-                            &queued_prompts,
-                        );
-                }
+                // The removal is not durable: the turn goes back to its slot, ahead of any prompt
+                // accepted meanwhile, so the caller's retry still finds it and settles it, and
+                // nothing has announced its end yet.
+                self.prompt_state_owner
+                    .restore_removed_turn(&session, agent_id, held);
                 let (active_prompt, queued_prompts) =
                     self.prompt_state_owner.state_parts(&session, agent_id);
                 // Back on the Room before a checkpoint can read it.
@@ -190,6 +197,7 @@ impl KernelRuntimeOwnedState {
                     active_prompt,
                     queued_prompts,
                 )?;
+                drop(writes);
                 drop(removal);
                 return Err(error);
             }

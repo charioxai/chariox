@@ -284,6 +284,9 @@ pub(crate) struct PromptStateOwner {
     /// reads the Room's prompt state and the held turns, so a checkpoint sees a removal whole or
     /// not at all.
     turn_removals: Arc<StdMutex<()>>,
+    /// Taken from reading an agent's prompt state to storing it by a submission's mirror and a
+    /// turn's removal, so neither stores a copy older than one the other already stored.
+    prompt_state_writes: Arc<StdMutex<()>>,
     provider_launch_admission: Arc<std::sync::RwLock<ProviderLaunchAdmission>>,
     has_provider_launch_waiters: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1094,6 +1097,45 @@ impl PromptStateOwner {
         let mut cancelled = state.take_active_prompt()?;
         cancelled.set_status(PromptStatus::Cancelled);
         Some(cancelled)
+    }
+
+    /// Takes the active prompt `prompt_id` for its removal; `None` when another turn has the slot.
+    pub(crate) fn cancel_active_prompt_if_matches(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Option<PromptQueueItem> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        if state.active_prompt.as_ref().map(PromptQueueItem::id) != Some(prompt_id) {
+            return None;
+        }
+        let mut cancelled = state.take_active_prompt()?;
+        cancelled.set_status(PromptStatus::Cancelled);
+        Some(cancelled)
+    }
+
+    /// Puts back a turn whose removal was not written, keeping every prompt queued meanwhile. Its
+    /// open removal kept the slot empty; should something else hold it, the turn goes to the
+    /// queue's head rather than being lost.
+    pub(crate) fn restore_removed_turn(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt: PromptQueueItem,
+    ) {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        if state.active_prompt.is_none() {
+            state.set_active_prompt(Some(prompt));
+        } else {
+            state.queued_prompts.push_front(prompt);
+        }
     }
 
     pub(crate) fn bind_sudo_turn(
@@ -4040,6 +4082,13 @@ impl PromptStateOwner {
     /// Waits for any turn removal being written and keeps new ones out while held.
     pub(crate) fn lock_turn_removals(&self) -> std::sync::MutexGuard<'_, ()> {
         self.turn_removals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Held from reading an agent's prompt state to storing it (`prompt_state_writes`).
+    pub(crate) fn lock_prompt_state_writes(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.prompt_state_writes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }

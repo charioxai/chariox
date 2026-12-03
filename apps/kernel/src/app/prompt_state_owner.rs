@@ -481,6 +481,9 @@ impl DaemonApp {
         agent_id: &str,
     ) -> Result<RuntimeSession, DaemonError> {
         let session = self.sessions.get_session(session_id)?;
+        // A turn's removal reads and stores the queue under the same writes, so this append and
+        // the removal's are each built from the owner's state when stored, in that order.
+        let writes = self.prompt_state_owner.lock_prompt_state_writes();
         let (active_prompt, queued_prompts) =
             self.prompt_state_owner.state_parts(&session, agent_id);
         let session = self.sessions.mirror_agent_prompt_state(
@@ -497,6 +500,7 @@ impl DaemonApp {
                 agent_id,
             )?;
         }
+        drop(writes);
         self.provider_process_projection.invalidate();
         self.refresh_prompt_owner_session_projection(session_id)?;
         Ok(session)

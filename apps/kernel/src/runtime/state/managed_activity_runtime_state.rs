@@ -206,7 +206,7 @@ impl KernelRuntimeState {
     }
 
     #[cfg(test)]
-    fn probe_next_managed_activity_lock_for_test(
+    pub(super) fn probe_next_managed_activity_lock_for_test(
         &self,
         attempted: std::sync::mpsc::SyncSender<()>,
         acquired: std::sync::mpsc::SyncSender<()>,
