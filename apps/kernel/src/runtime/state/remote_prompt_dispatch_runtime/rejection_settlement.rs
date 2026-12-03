@@ -89,10 +89,11 @@ async fn a_rejection_whose_task_block_failed_is_finished_by_the_receipt_retry() 
 }
 
 // Review P1 (#1850 r9), same commit for a refusal: the agent still holds an earlier worker run
-// and clearing it fails once after the refusal committed. The refused prompt is gone at home,
-// and the home itself clears that run and finishes the refusal once.
+// and the refusal's ending cannot finish yet (its task block and any separate unbinding write
+// fail). The refusal's own commit already cleared that run; the home then finishes the refusal
+// once by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refusal_whose_worker_run_unbinding_failed_is_finished_without_a_restart() {
+async fn a_refusal_clears_its_worker_run_in_its_own_commit() {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("fake relay listener should bind");
@@ -119,10 +120,11 @@ async fn a_refusal_whose_worker_run_unbinding_failed_is_finished_without_a_resta
                AND json_extract(NEW.payload_json, '$.source') = 'remote_worker_run_changed'
                AND json_extract(NEW.payload_json,
                    '$.agent.remote_execution.active_worker_provider_run_id') IS NULL
-             BEGIN SELECT RAISE(FAIL, 'injected worker run unbinding failure'); END;"
+             BEGIN SELECT RAISE(FAIL, 'injected worker run unbinding failure'); END;
+             CREATE TRIGGER fail_rejection_block BEFORE INSERT ON agent_interrupted_blocks
+             BEGIN SELECT RAISE(FAIL, 'injected task block failure'); END;"
         ))
-        .expect("fault trigger should install");
-    // Whatever this run reports, its unbinding failed after the commit.
+        .expect("fault triggers should install");
     let _ = fixture
         .runtime
         .settle_verified_remote_prompt_rejection(&fixture.dispatch, rejection())
@@ -138,17 +140,13 @@ async fn a_refusal_whose_worker_run_unbinding_failed_is_finished_without_a_resta
             .is_none(),
         "the refused prompt is gone from the home"
     );
-    fault
-        .execute_batch("DROP TRIGGER fail_refusal_unbinding;")
-        .expect("fault trigger should drop");
-    // Nothing else starts a retry here.
-    wait_for_the_record_to_finish(&fixture.runtime, &session_id, &prompt_id).await;
-    assert_rejection_finished(
-        &fixture.runtime,
-        &session_id,
-        &agent_id,
-        &prompt_id,
-        RefusedTurnEnd::TaskBlocked,
+    assert!(
+        owned
+            .durable_state_store
+            .pending_remote_prompt_settlement(&session_id, &prompt_id)
+            .expect("settlement records should load")
+            .is_some(),
+        "the refusal is committed and not finished yet"
     );
     assert_eq!(
         owned
@@ -158,7 +156,19 @@ async fn a_refusal_whose_worker_run_unbinding_failed_is_finished_without_a_resta
             .remote_execution()
             .and_then(|binding| binding.active_worker_provider_run_id.clone()),
         None,
-        "the refusal clears the run the agent held"
+        "the refusal's commit clears the run the agent held"
+    );
+    fault
+        .execute_batch("DROP TRIGGER fail_refusal_unbinding; DROP TRIGGER fail_rejection_block;")
+        .expect("fault triggers should drop");
+    // Nothing else starts a retry here.
+    wait_for_the_record_to_finish(&fixture.runtime, &session_id, &prompt_id).await;
+    assert_rejection_finished(
+        &fixture.runtime,
+        &session_id,
+        &agent_id,
+        &prompt_id,
+        RefusedTurnEnd::TaskBlocked,
     );
 }
 

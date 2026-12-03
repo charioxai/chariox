@@ -34,10 +34,6 @@ pub(crate) struct RemotePromptSettlement {
     pub(crate) diagnostic: Option<String>,
     #[serde(default)]
     pub(crate) kind: RemotePromptEndingKind,
-    /// The worker run the agent's binding held when the ending committed: finishing the ending
-    /// clears it, unless a later turn bound its own run since.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) bound_worker_run: Option<String>,
 }
 
 /// How the leased turn ended, which decides the effects that follow it.
@@ -80,7 +76,6 @@ impl RemotePromptSettlement {
             failure,
             diagnostic,
             kind: RemotePromptEndingKind::TurnEnded,
-            bound_worker_run: None,
         }
     }
 
