@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
 
 mod harvest_route;
+mod inline_acknowledgement;
 mod rejection_settlement;
 
 #[derive(Clone)]
@@ -7773,10 +7774,21 @@ mod lost_worker_run {
 
     /// The fake worker answers home's drain with the lease gone, then accepts
     /// home's queued successor.
-    async fn lose_the_accepted_turn(
+    pub(super) async fn lose_the_accepted_turn(
         listener: TcpListener,
         fixture: &ReceiptReconciliationFixture,
         lost_run: &'static str,
+    ) {
+        lose_the_accepted_turn_answering_after(listener, fixture, lost_run, None).await;
+    }
+
+    /// The same; with `hold`, the fake worker notifies its first `Notify` once it has the
+    /// successor and answers it only after the second.
+    pub(super) async fn lose_the_accepted_turn_answering_after(
+        listener: TcpListener,
+        fixture: &ReceiptReconciliationFixture,
+        lost_run: &'static str,
+        hold: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     ) {
         let worker_id = fixture.worker_id.clone();
         let worker_machine_id = fixture.worker_machine_id.clone();
@@ -7824,6 +7836,10 @@ mod lost_worker_run {
                 "after a lost turn home may only submit its queued successor: {:?}",
                 next.request
             );
+            if let Some((received, answer)) = hold {
+                received.notify_one();
+                answer.notified().await;
+            }
             send_fake_worker_peer_response(
                 next,
                 &worker_id,

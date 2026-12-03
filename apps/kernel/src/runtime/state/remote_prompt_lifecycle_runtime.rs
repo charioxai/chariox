@@ -1123,39 +1123,40 @@ impl KernelRuntimeState {
                 attachments,
             )
             .await?;
-            owned
-                .agent_store
-                .set_remote_execution_active_worker_provider_run_id(
-                    target_agent_id,
-                    Some(provider_run_id.clone()),
-                )?;
-            // As on an ordinary acknowledgement: the worker took the successor, so the failed
-            // turn no longer holds the agent in Error, as its delivery commit records.
-            let leaves_error = (owned.agent_store.get_agent(target_agent_id)?.state()
-                == crate::agent::AgentState::Error)
-                .then_some(crate::agent::AgentState::Idle);
-            owned.mark_active_prompt_delivery_leaving_agent_state(
-                session_id,
-                target_agent_id,
-                started_next.id(),
-                crate::session::DurablePromptDeliveryPhase::Delivered,
-                Some(provider_run_id.clone()),
-                None,
-                leaves_error,
-            )?;
-            let _ = owned.session_snapshot(session_id)?;
-            let projected_provider_run_id = crate::provider::projected_leased_provider_run_id(
-                &dispatch.leased_agent_id,
-                &provider_run_id,
-            );
-            owned.echo_promoted_queued_prompt_to_attachments(
-                session_id,
-                &projected_provider_run_id,
-                started_next.id(),
-                started_next.source_attachment_id(),
-                started_next.prompt(),
-                started_next.attachments(),
-            );
+            // Acknowledged like any dispatch: the successor's delivery, its worker run and the
+            // agent state it leaves (out of a failed predecessor's Error) commit at once under
+            // the ending's ownership locks.
+            use super::remote_prompt_owned_state::RemotePromptDispatchSettlement;
+            match owned.settle_remote_dispatch_if_current(&dispatch, Ok(&provider_run_id))? {
+                RemotePromptDispatchSettlement::Settled(delivered) => {
+                    owned.settle_prompt_delivery(
+                        &owned.session_store.get_session(session_id)?,
+                        target_agent_id,
+                        &delivered,
+                    );
+                    owned.provider_process_projection.invalidate();
+                    let _ = owned.session_snapshot(session_id)?;
+                    let projected_provider_run_id =
+                        crate::provider::projected_leased_provider_run_id(
+                            &dispatch.leased_agent_id,
+                            &provider_run_id,
+                        );
+                    owned.echo_promoted_queued_prompt_to_attachments(
+                        session_id,
+                        &projected_provider_run_id,
+                        started_next.id(),
+                        started_next.source_attachment_id(),
+                        started_next.prompt(),
+                        started_next.attachments(),
+                    );
+                }
+                RemotePromptDispatchSettlement::BindingChanged(prompt) => {
+                    self.report_uncertain_remote_dispatch(&dispatch, &prompt);
+                }
+                // The successor already ended or was cancelled; that path carries it.
+                RemotePromptDispatchSettlement::Superseded
+                | RemotePromptDispatchSettlement::Rejected(_) => {}
+            }
         }
         finished?;
         Ok(completion)
