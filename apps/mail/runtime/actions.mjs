@@ -45,16 +45,16 @@ export class MailActions {
 
   recordChange(kind, detail = {}) {
     this.changeSeq += 1;
-    this.changeLog.push({ seq: this.changeSeq, kind, detail, ts: Date.now() });
-    if (this.changeLog.length > 256) {
-      this.changeLog.splice(0, this.changeLog.length - 256);
+    this.changeLog.push({ seq: this.changeSeq, delta: { kind, detail, ts: Date.now() } });
+    if (this.changeLog.length > 128) {
+      this.changeLog.splice(0, this.changeLog.length - 128);
     }
   }
 
   // ---- Reserved AV3 backend-served view tools ----
 
   viewActions() {
-    return { actions: this.uiActions };
+    return this.uiActions;
   }
 
   viewState() {

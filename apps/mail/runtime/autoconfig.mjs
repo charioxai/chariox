@@ -65,6 +65,42 @@ function parseServerBlock(body, defaultPort) {
 }
 
 /**
+ * Parses an Exchange POX Autodiscover XML response into IMAP/SMTP settings.
+ */
+export function parseExchangeAutodiscoverXml(xml) {
+  if (!xml || typeof xml !== 'string' || !xml.includes('<Autodiscover')) {
+    return null;
+  }
+  const protocols = matchAllBlocks(xml, 'Protocol');
+  let imap = null;
+  let smtp = null;
+  for (const proto of protocols) {
+    const type = (extractTag(proto.body, 'Type') || '').toUpperCase();
+    const host = extractTag(proto.body, 'Server');
+    if (!host) continue;
+    const port = Number(extractTag(proto.body, 'Port')) || (type === 'IMAP' ? 993 : 587);
+    const enc = (extractTag(proto.body, 'Encryption') || '').toUpperCase();
+    const ssl = (extractTag(proto.body, 'SSL') || 'on').toLowerCase() !== 'off';
+    const starttls = enc === 'TLS' || (!ssl && port === 587) || (port === 587 && enc !== 'SSL');
+    const tls = !starttls && ssl;
+    if (type === 'IMAP' && !imap) {
+      imap = { host: host.toLowerCase(), port, tls, starttls };
+    } else if (type === 'SMTP' && !smtp) {
+      smtp = { host: host.toLowerCase(), port, tls, starttls };
+    }
+  }
+  if (!imap || !smtp) return null;
+  return {
+    providerId: 'exchange',
+    displayName: 'Exchange / Autodiscover',
+    authModes: ['oauth2', 'app_password'],
+    recommendedAuth: 'oauth2',
+    imap,
+    smtp,
+  };
+}
+
+/**
  * 6-step Thunderbird autoconfig pipeline (docs/MAIL.md §4.5):
  * 1. Bundled ISPDB
  * 2. Provider HTTPS autoconfig / .well-known
@@ -142,7 +178,7 @@ export async function discoverMailConfig(email, { fetchFn, dns }) {
     }
   }
 
-  // Step 4: Microsoft Autodiscover hint when MX points to outlook/exchange
+  // Step 4: Microsoft Exchange Autodiscover (MX hint + POX XML POST over brokered TLS 443)
   if (
     mxRecords.some(
       (r) =>
@@ -162,6 +198,35 @@ export async function discoverMailConfig(email, { fetchFn, dns }) {
       imap: { host: 'outlook.office365.com', port: 993, tls: true, starttls: false },
       smtp: { host: 'smtp.office365.com', port: 587, tls: false, starttls: true },
     };
+  }
+  if (fetchFn) {
+    const poxXml =
+      `<?xml version="1.0" encoding="utf-8"?>` +
+      `<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006">` +
+      `<Request><EMailAddress>${trimmed.replace(/[<>&]/g, '')}</EMailAddress>` +
+      `<AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a</AcceptableResponseSchema>` +
+      `</Request></Autodiscover>`;
+    const autodiscoverUrls = [
+      `https://autodiscover.${domain}/autodiscover/autodiscover.xml`,
+      `https://${domain}/autodiscover/autodiscover.xml`,
+    ];
+    for (const url of autodiscoverUrls) {
+      try {
+        const res = await fetchFn(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/xml; charset=utf-8' },
+          body: poxXml,
+        });
+        if (res && res.ok) {
+          const parsed = parseExchangeAutodiscoverXml(await res.text());
+          if (parsed) {
+            return { found: true, source: 'autodiscover', email: trimmed, ...parsed };
+          }
+        }
+      } catch {
+        // Continue to DNS SRV fallback
+      }
+    }
   }
 
   // Step 5: DNS SRV (RFC 6186)

@@ -59,6 +59,10 @@ export function createBrokerImapClient(tcp, account, { expectedBindingId = null 
     secure,
     doSTARTTLS: Boolean(imap.starttls),
     auth,
+    tls: {
+      servername: imap.host,
+      onTlsEstablished: bindVaultOnTls,
+    },
     transport,
     logger: false,
     emitLogs: false,

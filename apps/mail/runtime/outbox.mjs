@@ -110,13 +110,38 @@ export function isAmbiguousDataError(err, phase = 'pre_data') {
 /**
  * Classifies an SMTP / network error into retryable (`queued`) vs permanent (`failed`).
  */
+export function resolveSendErrorCode(err) {
+  const rawCode = String(err?.code ?? '').toUpperCase();
+  const msg = String(err?.message ?? '');
+  if (rawCode === 'BINDING_MISMATCH' || /BINDING_MISMATCH/i.test(msg)) return 'BINDING_MISMATCH';
+  if (rawCode === 'ENDPOINT_NOT_BOUND' || /ENDPOINT_NOT_BOUND|is not bound for account/i.test(msg)) {
+    return 'ENDPOINT_NOT_BOUND';
+  }
+  if (rawCode === 'PORT_NOT_ALLOWED' || /PORT_NOT_ALLOWED/i.test(msg)) return 'PORT_NOT_ALLOWED';
+  if (rawCode === 'HOST_DENIED' || /HOST_DENIED/i.test(msg)) return 'HOST_DENIED';
+  if (rawCode === 'UNSUPPORTED_PORT' || /UNSUPPORTED_PORT/i.test(msg)) return 'UNSUPPORTED_PORT';
+  if (rawCode === 'UNSUPPORTED_AUTH_MECHANISM' || /UNSUPPORTED_AUTH_MECHANISM/i.test(msg)) {
+    return 'UNSUPPORTED_AUTH_MECHANISM';
+  }
+  if (rawCode === 'ACCOUNT_UNKNOWN' || /ACCOUNT_UNKNOWN/i.test(msg)) return 'ACCOUNT_UNKNOWN';
+  return String(err?.code || (err?.responseCode ? `SMTP_${err.responseCode}` : 'SEND_ERROR'));
+}
+
 export function isRetryableSendError(err, phase = 'pre_data') {
   if (isAmbiguousDataError(err, phase)) return false;
   const responseCode = Number(err?.responseCode ?? 0);
   if (responseCode >= 500 && responseCode < 600) return false;
   if (responseCode >= 400 && responseCode < 500) return true;
-  const code = String(err?.code ?? '').toUpperCase();
-  if (code === 'EAUTH' || code === 'ENDPOINT_NOT_BOUND' || code === 'ACCOUNT_UNKNOWN') {
+  const code = resolveSendErrorCode(err).toUpperCase();
+  if (
+    code === 'EAUTH' ||
+    code === 'ENDPOINT_NOT_BOUND' ||
+    code === 'ACCOUNT_UNKNOWN' ||
+    code === 'PORT_NOT_ALLOWED' ||
+    code === 'HOST_DENIED' ||
+    code === 'UNSUPPORTED_PORT' ||
+    code === 'UNSUPPORTED_AUTH_MECHANISM'
+  ) {
     return false;
   }
   return true;
@@ -533,7 +558,7 @@ export class MailOutboxService {
 
       const after = summarizeOutcomes(outcomes);
       const hasRetryable = after.retryable.length > 0 || after.pending.length > 0;
-      const code = String(err?.code || (err?.responseCode ? `SMTP_${err.responseCode}` : 'SEND_ERROR'));
+      const code = resolveSendErrorCode(err);
       const nextStatus = after.accepted.length > 0
         ? 'partial_failure'
         : hasRetryable

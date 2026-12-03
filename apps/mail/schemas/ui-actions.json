@@ -11,6 +11,31 @@
       }
     },
     {
+      "name": "mail_folders",
+      "description": "List folders for one or all configured accounts",
+      "effect": "read",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "accountId": { "type": "string", "maxLength": 64 }
+        }
+      }
+    },
+    {
+      "name": "mail_sync",
+      "description": "Trigger immediate IMAP sync and pending op flush for an account or all accounts",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "accountId": { "type": "string", "maxLength": 64 },
+          "folder": { "type": "string", "maxLength": 256 }
+        }
+      }
+    },
+    {
       "name": "mail_search",
       "description": "Search cached mail locally (FTS5) and optionally on IMAP server",
       "effect": "read",
@@ -299,6 +324,46 @@
         "required": ["email"],
         "properties": {
           "email": { "type": "string", "minLength": 3, "maxLength": 256 }
+        }
+      }
+    },
+    {
+      "name": "mail_undo",
+      "description": "Undo a recent recoverable mail action by undoToken",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["undoToken"],
+        "properties": {
+          "undoToken": { "type": "string", "minLength": 1, "maxLength": 128 }
+        }
+      }
+    },
+    {
+      "name": "mail_preferences",
+      "description": "Read or update Mail privacy and display preferences",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "update": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "hideUserAgent": { "type": "boolean" },
+              "hideTimezone": { "type": "boolean" },
+              "blockRemoteImages": { "type": "boolean" },
+              "defaultView": { "type": "string" },
+              "messageListDensity": { "type": "string" },
+              "swipeLeft": { "type": "string" },
+              "swipeRight": { "type": "string" },
+              "confirmDelete": { "type": "boolean" },
+              "undoSendDelaySeconds": { "type": "integer" },
+              "theme": { "type": "string" }
+            }
+          }
         }
       }
     }

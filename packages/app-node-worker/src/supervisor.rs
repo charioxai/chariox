@@ -204,6 +204,7 @@ fn spawn_contained_node(
     let mut cmd = Command::new(&node_bin);
     cmd.arg(format!("--max-old-space-size={}", limits.v8_heap_mib))
         .arg("--no-deprecation")
+        .arg("--openssl-config=/dev/null")
         .arg(harness.path())
         .env_clear()
         .env("LANG", "C.UTF-8")

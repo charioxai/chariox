@@ -1416,6 +1416,9 @@ const tcp = Object.freeze({
     const opts = typeof options === 'object' && options !== null ? options : {};
     if (isBrokerSocket(opts.socket)) {
       const sock = opts.socket;
+      if (typeof opts.onTlsEstablished === 'function') {
+        sock._onTlsEstablished = opts.onTlsEstablished;
+      }
       if (typeof secureConnectListener === 'function') {
         sock.once('secureConnect', secureConnectListener);
       }
@@ -1429,18 +1432,54 @@ const tcp = Object.freeze({
   },
 });
 
-// Intercept `tls.connect({ socket: brokerSocket, ... })` so unmodified libraries
-// such as `nodemailer` perform STARTTLS upgrades inside the kernel broker.
+function normalizeConnectCallArgs(args) {
+  let opts = {};
+  let cb;
+  if (typeof args[0] === 'number' || (typeof args[0] === 'string' && /^\d+$/.test(args[0]))) {
+    opts.port = Number(args[0]);
+    if (typeof args[1] === 'string') {
+      opts.host = args[1];
+      if (typeof args[2] === 'object' && args[2] !== null) {
+        opts = { ...args[2], ...opts };
+        if (typeof args[3] === 'function') cb = args[3];
+      } else if (typeof args[2] === 'function') {
+        cb = args[2];
+      }
+    } else if (typeof args[1] === 'object' && args[1] !== null) {
+      opts = { ...args[1], ...opts };
+      if (typeof args[2] === 'function') cb = args[2];
+    } else if (typeof args[1] === 'function') {
+      cb = args[1];
+    }
+  } else if (args[0] && typeof args[0] === 'object') {
+    opts = args[0];
+    if (typeof args[1] === 'function') cb = args[1];
+  }
+  return { opts, cb };
+}
+
+// Intercept `node:net` and `node:tls` connection factories when broker contract 1.2.0
+// is active so unmodified libraries (`imapflow`, `nodemailer`, etc.) run transparently
+// over kernel-brokered `BrokerSocket` streams inside the network-isolated sandbox.
 if (supports12) {
   const originalTlsConnect = tls.connect.bind(tls);
   tls.connect = function patchedTlsConnect(...args) {
-    const first = args[0];
-    if (first && typeof first === 'object' && isBrokerSocket(first.socket)) {
-      const cb = typeof args[1] === 'function' ? args[1] : undefined;
-      return tcp.connectTls(first, cb);
+    const { opts, cb } = normalizeConnectCallArgs(args);
+    if (isBrokerSocket(opts.socket) || (opts.host && opts.port)) {
+      return tcp.connectTls(opts, cb);
     }
     return originalTlsConnect(...args);
   };
+  const originalNetConnect = net.connect.bind(net);
+  const patchedNetConnect = function patchedNetConnect(...args) {
+    const { opts, cb } = normalizeConnectCallArgs(args);
+    if (!opts.path && opts.host && opts.port) {
+      return tcp.createConnection({ ...opts, tls: false }, cb);
+    }
+    return originalNetConnect(...args);
+  };
+  net.connect = patchedNetConnect;
+  net.createConnection = patchedNetConnect;
 }
 
 const dns = Object.freeze({

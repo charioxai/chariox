@@ -3,8 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { MailActions } from '../runtime/actions.mjs';
-import { discoverMailConfig, parseAutoconfigXml } from '../runtime/autoconfig.mjs';
+import { loadUiActionsFromDisk, MailActions } from '../runtime/actions.mjs';
+import {
+  discoverMailConfig,
+  parseAutoconfigXml,
+  parseExchangeAutodiscoverXml,
+} from '../runtime/autoconfig.mjs';
 import { createBrokerImapClient, createBrokerSmtpTransport } from '../runtime/broker-transport.mjs';
 import {
   canonicalJson,
@@ -19,6 +23,7 @@ import {
   compileRawMime,
   isAmbiguousDataError,
   isRetryableSendError,
+  resolveSendErrorCode,
 } from '../runtime/outbox.mjs';
 import { MailSyncEngine } from '../runtime/sync-engine.mjs';
 
@@ -1331,5 +1336,61 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     assert.equal(typeof imap.connect, 'function');
     assert.equal(typeof smtp.transporter.sendMail, 'function');
     assert.equal(typeof MailSyncEngine, 'function');
+  });
+
+  it('exposes raw UiActionDeclaration array via viewActions and classifies wrapped broker policy errors as permanent', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    const appRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    const uiActions = loadUiActionsFromDisk(appRoot);
+    const actions = new MailActions({ db, sync: null, outbox: null, dns: null, fetchFn: null, uiActions });
+
+    const exposed = actions.viewActions();
+    assert.ok(Array.isArray(exposed), 'view_actions must return a raw UiActionDeclaration array for AV3 backend_view');
+    const names = new Set(exposed.map((a) => a.name));
+    for (const required of [
+      'mail_accounts',
+      'mail_folders',
+      'mail_sync',
+      'mail_search',
+      'mail_read',
+      'mail_draft',
+      'mail_send',
+      'mail_undo',
+      'mail_preferences',
+      'mail_delete_permanent',
+      'mail_unsubscribe',
+    ]) {
+      assert.ok(names.has(required), `Missing UI action ${required}`);
+    }
+
+    const wrappedUnbound = Object.assign(new Error('Peer localhost:2525 is not bound for account `restricted-ep`'), {
+      code: 'ESOCKET',
+    });
+    assert.equal(resolveSendErrorCode(wrappedUnbound), 'ENDPOINT_NOT_BOUND');
+    assert.equal(isRetryableSendError(wrappedUnbound, 'pre_data'), false);
+
+    const poxXml = `<Autodiscover><Response><Account><Protocol><Type>IMAP</Type><Server>imap.corp.test</Server><Port>993</Port><SSL>on</SSL></Protocol><Protocol><Type>SMTP</Type><Server>smtp.corp.test</Server><Port>587</Port><Encryption>TLS</Encryption></Protocol></Account></Response></Autodiscover>`;
+    const parsedPox = parseExchangeAutodiscoverXml(poxXml);
+    assert.equal(parsedPox.imap.host, 'imap.corp.test');
+    assert.equal(parsedPox.smtp.starttls, true);
+
+    let postedUrl = null;
+    const discovered = await discoverMailConfig('alice@corp.test', {
+      dns: { resolveMx: async () => ({ records: [] }), resolveSrv: async () => ({ records: [] }) },
+      fetchFn: async (url, opts) => {
+        if (opts?.method === 'POST' && url.includes('autodiscover.xml')) {
+          postedUrl = url;
+          return { ok: true, text: async () => poxXml };
+        }
+        return { ok: false, text: async () => '' };
+      },
+    });
+    assert.equal(discovered.found, true);
+    assert.equal(discovered.source, 'autodiscover');
+    assert.ok(postedUrl?.endsWith('/autodiscover/autodiscover.xml'));
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

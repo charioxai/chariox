@@ -132,27 +132,24 @@ async fn install_one_builtin_app(
     let package_digest = verified.package_digest().to_owned();
     let archive_sha256 = format!("sha256:{:x}", Sha256::digest(&bytes));
 
-    // Skip if already installed and active at this exact package_digest.
+    // Skip if already installed and active for this owner (never duplicate a
+    // preinstalled built-in installation across kernel restarts).
     let check_store = store.clone();
     let check_owner = owner.to_owned();
-    let check_digest = package_digest.clone();
     let check_app_id = app_id.clone();
     let already_active = tokio::task::spawn_blocking(move || {
         check_store
             .list_app_installations(&check_owner, None, 200)
             .ok()
             .is_some_and(|list| {
-                list.installations.iter().any(|inst| {
-                    inst.app_id == check_app_id
-                        && inst
-                            .active
-                            .as_ref()
-                            .is_some_and(|a| a.release.package_digest == check_digest)
-                })
+                list.installations
+                    .iter()
+                    .any(|inst| inst.app_id == check_app_id && inst.active.is_some())
             })
     })
     .await
     .unwrap_or(false);
+    let _ = package_digest;
     if already_active {
         return Ok(());
     }

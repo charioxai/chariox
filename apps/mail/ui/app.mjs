@@ -349,4 +349,36 @@ el('btn-setup-discover').onclick = async () => {
   }
 };
 
+async function registerAgentViewBridge() {
+  if (!window.chariox?.call) return;
+  if (typeof window.chariox.view?.state === 'function') {
+    window.chariox.view.state(() => ({
+      selectedAccountId: state.selectedAccountId,
+      selectedFolder: state.selectedFolder,
+      selectedMessageId: state.selectedMessage?.id ?? null,
+      accountCount: state.accounts.length,
+      unreadTotal: state.accounts.reduce((acc, a) => acc + (a.unreadCount || 0), 0),
+      outboxPendingCount: state.outboxPending.length,
+    }));
+  }
+  if (typeof window.chariox.action !== 'function') return;
+  try {
+    const declarations = await callBackend('view_actions', {});
+    if (!Array.isArray(declarations)) return;
+    for (const decl of declarations) {
+      window.chariox.action(decl, async (input, caller) => {
+        const invoker = caller?.call ? caller : window.chariox;
+        const result = await invoker.call(decl.name, input ?? {});
+        if (decl.effect !== 'read') {
+          void refreshAll();
+        }
+        return result;
+      });
+    }
+  } catch {
+    // Host bridge or backend view_actions unavailable during offline bootstrap
+  }
+}
+
+registerAgentViewBridge();
 refreshAll();
