@@ -3,7 +3,8 @@ import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
-const setups=new Map(),probeArgs=['--display-native-codec-probe'];
+// The kernel's probe stops its own codec load at 15 s and answers 75; this guard only catches a probe that does not.
+const setups=new Map(),probeArgs=['--display-native-codec-probe'],probeGuardMs=20_000;
 const installer=fileURLToPath(new URL('./install-display-codec.py',import.meta.url));
 
 function run(command,args,environment,timeoutMs){
@@ -19,7 +20,7 @@ function run(command,args,environment,timeoutMs){
 }
 
 async function prepare({worker,python,root,environment,execute,explicit}){
- const initial=await execute(worker,probeArgs,environment,15_000);
+ const initial=await execute(worker,probeArgs,environment,probeGuardMs);
  if(initial.error)throw Error('codec probe spawn');
  if(initial.expired)throw Error('codec probe timeout');
  if(initial.code===0)return undefined;
@@ -31,7 +32,7 @@ async function prepare({worker,python,root,environment,execute,explicit}){
  const installed=await execute(python,[installer,'--root',root],environment,45_000);
  const codec=installed.stdout.trim(),expected=path.join(root,'libopenh264.so.8');
  if(installed.error||installed.expired||installed.code!==0||codec!==expected)throw Error('codec install');
- const verified=await execute(worker,probeArgs,{...environment,CHARIOX_BROWSER_DISPLAY_OPENH264:codec},15_000);
+ const verified=await execute(worker,probeArgs,{...environment,CHARIOX_BROWSER_DISPLAY_OPENH264:codec},probeGuardMs);
  if(verified.error||verified.expired||verified.code!==0)throw Error('codec probe');
  return codec;
 }

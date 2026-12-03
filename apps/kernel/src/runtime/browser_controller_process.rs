@@ -47,6 +47,36 @@ pub(crate) use display_frames::{DirectFrames, Next as DirectFrame};
 /// MP-08/MP-10/MP-11: native capture slot files (`<pool>/<index>`). Defined
 /// here, outside the optional native worker, because crash cleanup runs in
 /// every Unix build; the worker allocates exactly these.
+/// MD-2: the environment a browser host and its workers get from the kernel: OS display settings, never provider or
+/// control secrets (and no library path).
+const BROWSER_HOST_ENVIRONMENT: [&str; 25] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "TMPDIR",
+    "CHARIOX_KERNEL_BROWSER_EXECUTABLE",
+    "CHARIOX_KERNEL_BROWSER_HEADLESS",
+    "CHARIOX_KERNEL_BROWSER_HOME_URL",
+    "CHARIOX_BROWSER_DISPLAY_PYTHON",
+    "CHARIOX_BROWSER_DISPLAY_TIMING",
+    "CHARIOX_BROWSER_DISPLAY_GEOMETRY",
+    "CHARIOX_BROWSER_DISPLAY_SOFTWARE",
+    "LIBVA_DRIVER_NAME",
+    "CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER",
+    "CHARIOX_BROWSER_DISPLAY_OPENH264_ADAPTER",
+    "CHARIOX_BROWSER_DISPLAY_OPENH264",
+    "CHARIOX_BROWSER_DISPLAY_LIBYUV",
+    "CHARIOX_BROWSER_DISPLAY_STRIPE_WORKERS",
+];
+
 pub(crate) const RASTER_SLOT_NAMES: [&str; 6] = ["0", "1", "2", "3", "4", "5"];
 mod lifecycle_cancellation;
 mod owned_process_group;
@@ -320,33 +350,7 @@ impl BrowserControllerProcessStdioBackend {
         if self.host {
             // MD-2: browser descendants receive OS display settings, never provider/control secrets.
             command.env_clear();
-            for key in [
-                "PATH",
-                "HOME",
-                "USER",
-                "LOGNAME",
-                "LANG",
-                "LC_ALL",
-                "DISPLAY",
-                "WAYLAND_DISPLAY",
-                "XAUTHORITY",
-                "XDG_RUNTIME_DIR",
-                "DBUS_SESSION_BUS_ADDRESS",
-                "TMPDIR",
-                "CHARIOX_KERNEL_BROWSER_EXECUTABLE",
-                "CHARIOX_KERNEL_BROWSER_HEADLESS",
-                "CHARIOX_KERNEL_BROWSER_HOME_URL",
-                "CHARIOX_BROWSER_DISPLAY_PYTHON",
-                "CHARIOX_BROWSER_DISPLAY_TIMING",
-                "CHARIOX_BROWSER_DISPLAY_GEOMETRY",
-                "CHARIOX_BROWSER_DISPLAY_SOFTWARE",
-                "LIBVA_DRIVER_NAME",
-                "CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER",
-                "CHARIOX_BROWSER_DISPLAY_OPENH264_ADAPTER",
-                "CHARIOX_BROWSER_DISPLAY_OPENH264",
-                "CHARIOX_BROWSER_DISPLAY_LIBYUV",
-                "CHARIOX_BROWSER_DISPLAY_STRIPE_WORKERS",
-            ] {
+            for key in BROWSER_HOST_ENVIRONMENT {
                 if let Some(value) = std::env::var_os(key) {
                     command.env(key, value);
                 }
@@ -363,8 +367,7 @@ impl BrowserControllerProcessStdioBackend {
                 std::env::current_exe().ok()
             };
             if let Some(executable) = executable {
-                codec_unavailable =
-                    probe_native_codec(&executable, &command, NATIVE_CODEC_PROBE_DEADLINE);
+                codec_unavailable = probe_native_codec(&executable, &command);
                 command.env("CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER", executable);
             }
         }
@@ -1351,6 +1354,14 @@ fn check_native_codec(
     if output.status.success() {
         return None;
     }
+    if output.status.code() == Some(NATIVE_CODEC_PROBE_TIMED_OUT) {
+        crate::logging::warn_with_fields(
+            "daemon.browser_controller",
+            "native video codec probe timed out; the controller starts without the check",
+            serde_json::json!({ "deadline_secs": NATIVE_CODEC_PROBE_DEADLINE.as_secs() }),
+        );
+        return None;
+    }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let reason = stderr
         .lines()
@@ -1363,18 +1374,60 @@ fn check_native_codec(
     Some(NativeCodecUnavailable::new())
 }
 
-/// The worker-side codec probe's deadline (kernel-browser-native-codec.mjs).
+/// How long `--display-native-codec-probe` waits for its codec load.
 #[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
-const NATIVE_CODEC_PROBE_DEADLINE: Duration = Duration::from_secs(15);
+pub(crate) const NATIVE_CODEC_PROBE_DEADLINE: Duration = Duration::from_secs(15);
 
-/// Asks `executable` for its codec with the environment the controller passes its workers. It runs while the controller
-/// starts under the supervisor lock: a probe that does not end by `deadline` is stopped, and the controller starts as
-/// usual (a probe that did not answer is not a codec that does not load).
+/// `--display-native-codec-probe`'s status when its codec load did not end by its deadline (EX_TEMPFAIL).
+#[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
+pub(crate) const NATIVE_CODEC_PROBE_TIMED_OUT: i32 = 75;
+
+/// The kernel's one native codec probe, `--display-native-codec-probe`, which the controller, the browser host and
+/// install-user.sh call. It loads the codec in `load` (this kernel in `--display-native-codec-load`) with only the
+/// browser worker's share of `environment`, stops a load stuck past `deadline` and answers with its exit status, stdout
+/// and stderr: 0 loaded, 1 refused (its own reason), [`NATIVE_CODEC_PROBE_TIMED_OUT`] timed out.
+#[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
+pub(crate) fn run_native_codec_probe(
+    mut load: std::process::Command,
+    environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    deadline: Duration,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    use crate::runtime::bounded_process::BoundedCommandExt as _;
+    load.env_clear().stdin(Stdio::null());
+    for (key, value) in environment {
+        if BROWSER_HOST_ENVIRONMENT
+            .iter()
+            .any(|allowed| key == *allowed)
+        {
+            load.env(key, value);
+        }
+    }
+    match load.output_with_deadline(deadline) {
+        Ok(output) => (output.status.code().unwrap_or(1), output.stdout, output.stderr),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => (
+            NATIVE_CODEC_PROBE_TIMED_OUT,
+            Vec::new(),
+            format!(
+                "MD-DISPLAY: native codec probe timed out: the codec library did not load within {} s\n",
+                deadline.as_secs_f32()
+            )
+            .into_bytes(),
+        ),
+        Err(error) => (
+            1,
+            Vec::new(),
+            format!("MD-DISPLAY: native codec probe could not run: {error}\n").into_bytes(),
+        ),
+    }
+}
+
+/// Asks `executable`'s codec probe, with the environment the controller passes its workers. It runs while the controller
+/// starts under the supervisor lock; the probe ends by itself at its deadline, and one that timed out is not a codec
+/// that does not load: the controller starts as usual.
 #[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
 fn probe_native_codec(
     executable: &std::path::Path,
     controller: &std::process::Command,
-    deadline: Duration,
 ) -> Option<NativeCodecUnavailable> {
     use crate::runtime::bounded_process::BoundedCommandExt as _;
     check_native_codec(|| {
@@ -1385,7 +1438,7 @@ fn probe_native_codec(
                 probe.env(key, value);
             }
         }
-        probe.stdin(Stdio::null()).output_with_deadline(deadline)
+        probe.stdin(Stdio::null()).bounded_output()
     })
 }
 
@@ -2684,7 +2737,8 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessSupervisor<B> {
 mod tests {
     use super::{
         check_native_codec, display_packets, frame_channels_unavailable, native_codecs_unavailable,
-        open_frame_channel, probe_native_codec, with_native_display_diagnostic,
+        open_frame_channel, probe_native_codec, run_native_codec_probe,
+        with_native_display_diagnostic, NATIVE_CODEC_PROBE_TIMED_OUT,
     };
     use std::sync::Arc;
 
@@ -2765,33 +2819,105 @@ mod tests {
         ))
         .is_none());
         assert!(check_native_codec(|| output(0, "")).is_none());
+        assert!(check_native_codec(|| {
+            output(
+            NATIVE_CODEC_PROBE_TIMED_OUT,
+            "MD-DISPLAY: native codec probe timed out: the codec library did not load within 15 s\n"
+        )
+        })
+        .is_none());
         assert!(check_native_codec(|| Err(std::io::Error::other("no worker"))).is_none());
         assert_eq!(native_codecs_unavailable(), 0);
     }
 
-    // Row 497 review: the probe runs while the controller starts under the supervisor lock. One that never ends (a
-    // native library stuck while loading) is stopped at its deadline and the controller starts with stills and video.
+    // Row 497 review: a native library stuck while loading kept the controller's start (under the supervisor lock)
+    // and install-user.sh waiting forever. The kernel's one codec probe stops its load at the deadline and answers
+    // with its own timed-out status.
     #[cfg(unix)]
     #[test]
-    fn a_codec_probe_that_never_ends_is_stopped_and_the_controller_starts() {
+    fn the_codec_probe_stops_a_load_that_never_ends_and_says_it_timed_out() {
+        let shell = |script: &str| {
+            let mut load = std::process::Command::new("/bin/sh");
+            load.args(["-c", script]);
+            load
+        };
+        let (done, finished) = std::sync::mpsc::channel();
+        let stuck = shell("exec sleep 30");
+        std::thread::spawn(move || {
+            let _ = done.send(run_native_codec_probe(
+                stuck,
+                Vec::new(),
+                Duration::from_millis(300),
+            ));
+        });
+        let (status, _, stderr) = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a codec load that never ends is stopped at the probe's deadline");
+        assert_eq!(status, NATIVE_CODEC_PROBE_TIMED_OUT);
+        assert!(String::from_utf8_lossy(&stderr).contains("native codec probe timed out"));
+
+        // A load that answers is passed through as it is.
+        let refusal = "MD-DISPLAY: native codec unavailable: requires libavcodec.so.59 and its matching libavutil ABI";
+        let (status, _, stderr) = run_native_codec_probe(
+            shell(&format!("echo '{refusal}' >&2; exit 1")),
+            Vec::new(),
+            Duration::from_secs(10),
+        );
+        assert_eq!(
+            (status, String::from_utf8_lossy(&stderr).trim()),
+            (1, refusal)
+        );
+        let (status, stdout, _) = run_native_codec_probe(
+            shell("echo 'MP-08/MP-10: native decoder libavcodec.so.62'"),
+            Vec::new(),
+            Duration::from_secs(10),
+        );
+        assert_eq!(
+            (status, String::from_utf8_lossy(&stdout).trim()),
+            (0, "MP-08/MP-10: native decoder libavcodec.so.62")
+        );
+    }
+
+    // Row 497 review: the probe sees what the browser worker sees, whoever calls it: install-user.sh runs it with the
+    // service's whole environment (kernel.env included), and a library path there never reaches the worker.
+    #[cfg(unix)]
+    #[test]
+    fn the_codec_probe_loads_with_only_the_browser_workers_environment() {
+        let mut load = std::process::Command::new("/bin/sh");
+        load.args([
+            "-c",
+            "echo \"${LD_LIBRARY_PATH-none} ${CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER-none}\"",
+        ]);
+        let environment = [
+            ("LD_LIBRARY_PATH", "/opt/ffmpeg59/lib"),
+            ("CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER", "libx264"),
+        ]
+        .map(|(key, value)| {
+            (
+                std::ffi::OsString::from(key),
+                std::ffi::OsString::from(value),
+            )
+        });
+        let (status, stdout, _) =
+            run_native_codec_probe(load, environment, Duration::from_secs(10));
+        assert_eq!(
+            (status, String::from_utf8_lossy(&stdout).trim()),
+            (0, "none libx264")
+        );
+    }
+
+    // Row 497 review: a probe that timed out is not a codec that does not load; the controller starts as usual.
+    #[cfg(unix)]
+    #[test]
+    fn a_codec_probe_that_timed_out_lets_the_controller_start() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let worker = dir.path().join("stuck-worker");
-        std::fs::write(&worker, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let worker = dir.path().join("timed-out-worker");
+        std::fs::write(&worker, "#!/bin/sh\necho 'MD-DISPLAY: native codec probe timed out: the codec library did not load within 15 s' >&2\nexit 75\n").unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut controller = std::process::Command::new("node");
         controller.env("PATH", std::env::var_os("PATH").unwrap_or_default());
-        let (done, finished) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done.send(
-                probe_native_codec(&worker, &controller, Duration::from_millis(300)).is_none(),
-            );
-        });
-        assert_eq!(
-            finished.recv_timeout(Duration::from_secs(10)),
-            Ok(true),
-            "a probe that does not answer is stopped at its deadline and is not a missing codec"
-        );
+        assert!(probe_native_codec(&worker, &controller).is_none());
     }
 
     #[test]
