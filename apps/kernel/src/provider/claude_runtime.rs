@@ -3212,6 +3212,10 @@ mod background_continuation;
 #[path = "claude_runtime/tests/cold_restart.rs"]
 mod cold_restart;
 
+#[cfg(all(test, unix))]
+#[path = "claude_runtime/tests/handover_hooks.rs"]
+mod handover_hooks;
+
 pub(crate) fn drain_stopped_claude_events(
     run: &RuntimeProviderRun,
     state: &mut ClaudeRuntimeState,

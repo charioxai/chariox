@@ -35,7 +35,7 @@ mod turn_capacity;
 pub(crate) use projection::RemoteCompletionHarvest;
 pub(crate) use projection_delivery::{DrainedLeasedProjection, LeasedProjectionDelivery};
 pub(crate) use prompt_lifecycle::PreparedLeasedProviderRun;
-pub(crate) use turn_capacity::LeasedTurnWaitingForCapacity;
+pub(crate) use turn_capacity::{HeldTurnRecovery, LeasedTurnWaitingForCapacity};
 
 // Keep only small worker-generated IDs, not completed agents or prompt history.
 // Unknown IDs still return not-found; the home may reconcile only an authenticated
@@ -1081,6 +1081,18 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         crate::app::provider_runtime::ProviderProcessTracker::new(self.app)
                             .remove_run(&run_id)?;
                     }
+                    // The run a hot reload handed over to the lease goes with it, and the process
+                    // the lease held ends by the pid the handover recorded. A stop that fails keeps
+                    // the cleanup in this phase: the home's retry stops it again.
+                    #[cfg(unix)]
+                    crate::hot_reload::release_leased_run(
+                        &agent.backing_session_id,
+                        &agent.backing_agent_id,
+                    )
+                    .map_err(|error| DaemonError::LocalTransport {
+                        operation: "leased_agent.cleanup.provider.handed_over_stop",
+                        message: error.to_string(),
+                    })?;
                     Ok::<_, DaemonError>(())
                 })(),
                 LeasedAgentCleanupPhase::Attachment => {

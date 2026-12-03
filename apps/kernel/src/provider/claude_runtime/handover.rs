@@ -231,7 +231,8 @@ pub(crate) struct ClaudeHandover {
     stderr: RawFd,
     stdout_unread: Vec<u8>,
     stderr_unread: Vec<u8>,
-    // The running process's hooks read these paths from its environment.
+    // Files of the running process's launch, all in the one directory it laid out for the files
+    // its hooks write and read: the run that claims it names that directory's files.
     context_file: Option<PathBuf>,
     settings_file: Option<PathBuf>,
     usage_file: Option<PathBuf>,
@@ -269,6 +270,10 @@ struct ClaudeTurn {
     compactions: u64,
     #[serde(default)]
     compaction_started_at_ms: Option<u64>,
+    // How far the program read the hook events file the process goes on writing: the next one
+    // reads on from there and reports no event twice. A predecessor program hands none over.
+    #[serde(default)]
+    hook_events_offset: u64,
     start: ClaudeStartState,
 }
 
@@ -294,6 +299,7 @@ impl ClaudeTurn {
             main_stream_has_context: state.main_stream_has_context,
             compactions: state.compactions,
             compaction_started_at_ms: state.compaction_started_at_ms,
+            hook_events_offset: state.hook_events_offset,
             start: state
                 .turn_watchdog
                 .start_state(std::time::Instant::now(), crate::session::unix_epoch_ms()),
@@ -329,6 +335,11 @@ impl ClaudeHandover {
         credentials: crate::provider::ProviderCredentialEnvironment,
     ) {
         self.credentials = credentials;
+    }
+
+    /// The directory the process's launch laid out the files its hooks write and read in.
+    pub(crate) fn hook_files_root(&self) -> Option<PathBuf> {
+        Some(self.context_file.as_deref()?.parent()?.to_path_buf())
     }
 }
 
@@ -419,12 +430,10 @@ pub(super) fn adopted_resources(
     Ok(resources)
 }
 
-/// The handed-over turn and the files its process uses, in this program.
+/// The handed-over turn, in this program. The files its process uses are the claiming run's:
+/// the claim named the files of the handover's `hook_files_root` in the run's launch.
 pub(super) struct Adopted {
     turn: ClaudeTurn,
-    context_file: Option<PathBuf>,
-    settings_file: Option<PathBuf>,
-    usage_file: Option<PathBuf>,
 }
 
 /// # Safety
@@ -461,9 +470,6 @@ pub(super) unsafe fn adopt(
         output,
         Adopted {
             turn: handover.turn,
-            context_file: handover.context_file,
-            settings_file: handover.settings_file,
-            usage_file: handover.usage_file,
         },
     ))
 }
@@ -472,9 +478,6 @@ impl Adopted {
     /// Puts the turn that was running back into `state`.
     pub(super) fn restore_turn(self, state: &mut ClaudeRuntimeState) -> AdoptedTurn {
         let turn = self.turn;
-        state.context_file = self.context_file;
-        state.settings_file = self.settings_file;
-        state.usage_file = self.usage_file;
         state.session_id = turn.session_id;
         state.own_turn = turn.own_turn;
         state.background_notification_pending = turn.background_notification_pending;
@@ -491,6 +494,7 @@ impl Adopted {
         state.main_stream_has_context = turn.main_stream_has_context;
         state.compactions = turn.compactions;
         state.compaction_started_at_ms = turn.compaction_started_at_ms;
+        state.hook_events_offset = turn.hook_events_offset;
         AdoptedTurn {
             turn_id: turn.active_turn_id,
             prompt_message: turn.active_prompt_message,
@@ -527,13 +531,7 @@ mod tests {
             (after.compactions, after.compaction_started_at_ms),
             (0, None)
         );
-        Adopted {
-            turn,
-            context_file: None,
-            settings_file: None,
-            usage_file: None,
-        }
-        .restore_turn(&mut after);
+        Adopted { turn }.restore_turn(&mut after);
         assert_eq!(after.compactions, 1);
         assert_eq!(after.compaction_started_at_ms, Some(7_000));
     }

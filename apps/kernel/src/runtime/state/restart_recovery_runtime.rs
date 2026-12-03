@@ -1332,6 +1332,8 @@ impl KernelRuntimeState {
             )
             .await;
         }
+        // A new program has no run for the turn: it ends on the run it was delivered to, which
+        // is the run a leased turn's home reads its end from.
         let provider_run_id = if failed_delivery.is_some() {
             None
         } else {
@@ -1339,6 +1341,11 @@ impl KernelRuntimeState {
                 .provider_store
                 .get_run_for_agent(session_id, agent_id)
                 .map(|run| run.id().to_string())
+                .or_else(|| {
+                    prompt
+                        .durable_delivery_provider_run_id()
+                        .map(str::to_string)
+                })
         };
         self.owned.workflow_cancel_prompt(session_id, prompt)?;
         let queue_head_deferred = self
@@ -1502,6 +1509,40 @@ impl KernelRuntimeState {
         agent_id: &str,
         prompt: &crate::session::PromptQueueItem,
     ) -> Result<(), DaemonError> {
+        // A leased turn held for worker capacity waits in its place, with the steers it took,
+        // instead of starting now: a turn the previous program handed over gets its provider run
+        // once, and a later pass leaves it waiting.
+        let (session, agent, prompt_id) = (
+            session_id.to_string(),
+            agent_id.to_string(),
+            prompt.id().to_string(),
+        );
+        let held = self
+            .with_app_side_effect(move |app| {
+                crate::app::RemoteLeaseRuntime::new(app)
+                    .held_turn_recovery(&session, &agent, &prompt_id)
+            })
+            .await;
+        match held {
+            Some(crate::app::HeldTurnRecovery::Waiting) => return Ok(()),
+            Some(crate::app::HeldTurnRecovery::AwaitsItsRun) => {
+                let run = self
+                    .recover_local_prompt_provider(session_id, agent_id, prompt)
+                    .await?;
+                let (session, agent, prompt_id) = (
+                    session_id.to_string(),
+                    agent_id.to_string(),
+                    prompt.id().to_string(),
+                );
+                self.with_app_side_effect(move |app| {
+                    crate::app::RemoteLeaseRuntime::new(app)
+                        .resume_held_turn_after_restart(&session, &agent, &prompt_id, &run)
+                })
+                .await;
+                return Ok(());
+            }
+            None => {}
+        }
         let provider_run_id = self
             .recover_local_prompt_provider(session_id, agent_id, prompt)
             .await?;

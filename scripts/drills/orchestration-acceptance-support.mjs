@@ -103,7 +103,9 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       return { dir, env: localEnv, url, client, rpc, status, passphrase, process: kernelProcess, start: () => start(required("--kernel-binary"), [], localEnv, name) }
     }
     const a = await kernel("a"), b = await kernel("b")
-    const provider = flags.get("--provider") ?? "codex", model = provider === "codex" ? "gpt-6-luna" : "claude-haiku-5-5"
+    // OpenCode runs an account-free model: no account is linked or copied, each kernel uses its default profile.
+    const provider = flags.get("--provider") ?? "codex", model = { codex: "gpt-6-luna", opencode: "opencode/big-pickle" }[provider] ?? "claude-haiku-5-5"
+    const variant = provider === "opencode" ? null : "low"
     const work = join(a.dir, "work")
     execFileSync("git", ["init", "-q", "-b", "main", work])
     writeFileSync(join(work, "README.md"), "AO-PE-03 / AO-IN-02 real provider acceptance\n")
@@ -113,7 +115,7 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       const made = (await k.rpc({ CreateSession: { workspace_id: join(k.dir,"work"), worktree_id: join(k.dir,"work"), alias, agent_defaults: { provider, account_profile: account, model, effort: "low", permission_level: "yolo" } } })).SessionCreated
       const attachment = (await k.rpc({ AttachToSession: { session_id: made.session.id, client_id: "ao-driver", capability_level: "FullTerminal" } })).SessionAttached.attachment.id
       await k.client.subscribeToKernelEvents(made.session.id, attachment)
-      await k.rpc({ LaunchProviderRun: { session_id: made.session.id, agent_id: made.agent.id, adapter_key: provider, provider, account_profile: account, model, variant: "low", native_tui: false } })
+      await k.rpc({ LaunchProviderRun: { session_id: made.session.id, agent_id: made.agent.id, adapter_key: provider, provider, account_profile: account, model, variant, native_tui: false } })
       return { id: made.session.id, agent: made.agent.id, attachment }
     }
     let profile, profileB
@@ -138,6 +140,9 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       save("account-transfer.json", { source_profile: profile, target_profile: profileB, worker: spawned.id, target_kernel: b.status.daemon_id })
       await a.rpc({ DestroyAgent: { session_id: bootstrap.id, agent_id: spawned.id } })
       record("account-transferred", { profile, profileB })
+    } else if (provider === "opencode") {
+      const defaultProfile = async k => (await k.rpc({ GetProviderAccountProfile: { provider, account_profile: "default" } })).ProviderAccountProfile.profile.profile_id
+      profile = await defaultProfile(a); profileB = await defaultProfile(b)
     } else {
       const value = readFileSync(process.env.CLAUDE_TOKEN_FILE ?? "/root/.claude-lanes/oauth-token.chariox", "utf8").trim()
       await a.rpc({ SetProviderAccountCredential: { provider, account_profile: "default", value, overwrite: true } })

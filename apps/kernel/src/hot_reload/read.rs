@@ -67,6 +67,8 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
     let watched = parts(&mut document, "watched", &mut unreadable, watched_part);
     let local_jobs = parts(&mut document, "local_jobs", &mut unreadable, local_job_part);
     let admission = parts(&mut document, "admission", &mut unreadable, no_part);
+    let leases = parts(&mut document, "leases", &mut unreadable, lease_part);
+    let retiring = parts(&mut document, "retiring", &mut unreadable, provider_part);
     // What is left is the document's own: descriptors and listeners.
     let mut handover: Handover = serde_json::from_value(document).map_err(|e| e.to_string())?;
     handover.user_domain = user_domain;
@@ -77,6 +79,8 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
     handover.watched = watched;
     handover.local_jobs = local_jobs;
     handover.admission = admission;
+    handover.leases = leases;
+    handover.retiring = retiring;
     Ok(ReadHandover {
         handover,
         unreadable,
@@ -131,6 +135,16 @@ fn number(value: &Value, path: &[&str]) -> Option<i64> {
 
 fn no_part(_: &Value) -> (String, Vec<u32>, Vec<i32>) {
     (String::new(), Vec::new(), Vec::new())
+}
+
+fn lease_part(part: &Value) -> (String, Vec<u32>, Vec<i32>) {
+    (
+        text(part, &["leased_agent", "id"])
+            .unwrap_or_default()
+            .to_string(),
+        Vec::new(),
+        Vec::new(),
+    )
 }
 
 fn terminal_part(part: &Value) -> (String, Vec<u32>, Vec<i32>) {
@@ -240,9 +254,10 @@ pub(super) fn salvage_document(body: &[u8]) -> Vec<Unreadable> {
     let Ok(document) = serde_json::from_slice::<Value>(body) else {
         return Vec::new();
     };
-    let lists: [(&'static str, Salvage); 4] = [
+    let lists: [(&'static str, Salvage); 5] = [
         ("terminals", terminal_part),
         ("providers", provider_part),
+        ("retiring", provider_part),
         ("watched", watched_part),
         ("local_jobs", local_job_part),
     ];
