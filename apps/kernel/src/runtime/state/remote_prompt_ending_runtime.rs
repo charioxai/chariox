@@ -607,6 +607,19 @@ impl Drop for SettlementFinisher {
     }
 }
 
+/// Why the worker refused the turn, in words for the person: the record carries it.
+fn remote_dispatch_rejection_failure(
+    settlement: &RemotePromptSettlement,
+) -> crate::provider::TurnOutcome {
+    settlement.failure.clone().unwrap_or_else(|| {
+        let reason = match &settlement.kind {
+            RemotePromptEndingKind::DispatchRejected { error } => error.as_str(),
+            RemotePromptEndingKind::TurnEnded => "The worker kernel could not start this turn.",
+        };
+        crate::provider::TurnOutcome::new(crate::provider::TurnOutcomeKind::Other, false, reason)
+    })
+}
+
 #[cfg(test)]
 pub(super) mod finisher_pause {
     //! A test holds the next finisher of one ending right before it claims the record.
@@ -639,17 +652,4 @@ pub(super) mod finisher_pause {
             release.notified().await;
         }
     }
-}
-
-/// Why the worker refused the turn, in words for the person: the record carries it.
-fn remote_dispatch_rejection_failure(
-    settlement: &RemotePromptSettlement,
-) -> crate::provider::TurnOutcome {
-    settlement.failure.clone().unwrap_or_else(|| {
-        let reason = match &settlement.kind {
-            RemotePromptEndingKind::DispatchRejected { error } => error.as_str(),
-            RemotePromptEndingKind::TurnEnded => "The worker kernel could not start this turn.",
-        };
-        crate::provider::TurnOutcome::new(crate::provider::TurnOutcomeKind::Other, false, reason)
-    })
 }

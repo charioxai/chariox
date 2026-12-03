@@ -2040,8 +2040,8 @@ mod receipt_reconciliation {
         AfterCommit,
         /// After the turn's terminal history event, before its task and workflow node.
         AfterHistory,
-        /// Right after the terminal history event itself, before its git turn and completion.
-        AfterTerminalEvent,
+        /// Before the turn's git turn and completion message, right after its terminal event.
+        BeforeGitTurn,
     }
 
     /// What finishes the committed ending.
@@ -2109,7 +2109,7 @@ mod receipt_reconciliation {
     async fn a_home_stopped_right_after_a_leased_turns_terminal_event_shows_its_end_after_restart()
     {
         restarted_home_finishes_the_committed_ending(
-            SettlementStop::AfterTerminalEvent,
+            SettlementStop::BeforeGitTurn,
             false,
             SettlementResume::Restart,
         )
@@ -2688,7 +2688,7 @@ mod receipt_reconciliation {
                         )
                         .expect("the ending should commit and write its history");
                 }
-                SettlementStop::AfterTerminalEvent => {
+                SettlementStop::BeforeGitTurn => {
                     let settlement = owned
                         .commit_remote_prompt_ending(
                             &session_id,
