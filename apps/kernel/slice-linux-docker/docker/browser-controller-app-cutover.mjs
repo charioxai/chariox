@@ -397,8 +397,8 @@ function extractSemanticDigestsFromCommittedBytes(bytes) {
   return [...digests];
 }
 
-function extractDocumentKeyFromJsonValue(parsed, depth = 0) {
-  if (depth > 4 || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+function extractTopLevelDocumentKey(parsed) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   // Univer persists a single durable workbook per installation under backend state key
   // `workbook` regardless of the embedded `workbook.id`: bind all Univer workbooks to
   // that single installation slot so saving a new workbook with a distinct ID always
@@ -433,6 +433,13 @@ function extractDocumentKeyFromJsonValue(parsed, depth = 0) {
   if (explicitId) {
     return `document:${explicitId.trim()}`;
   }
+  return null;
+}
+
+function extractDocumentKeyFromJsonValue(parsed, depth = 0) {
+  if (depth > 4 || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const topLevel = extractTopLevelDocumentKey(parsed);
+  if (topLevel) return topLevel;
   for (const key of Object.keys(parsed)) {
     const val = parsed[key];
     if (typeof val === "string" && val.trim().startsWith("{")) {
@@ -469,16 +476,19 @@ function extractDocumentKeyFromCommittedBytes(bytes, params = {}, method = null)
     return "slot:workbook";
   }
   // Shared target-identity precedence with `app_cutover_runtime.rs::extract_document_key_from_call`:
-  // inspect explicit target identity in save params/payload first, then fall back to `params.id`.
-  const fromParams = extractDocumentKeyFromJsonValue(params);
-  if (fromParams) return fromParams;
+  // 1. Operation-level target identity directly on `params` (explicit document keys, then `params.id`)
+  // 2. Nested payload/content/bytes ONLY when the operation supplied no top-level target identity.
+  const topLevelTarget = extractTopLevelDocumentKey(params);
+  if (topLevelTarget) return topLevelTarget;
+  if (typeof params?.id === "string" && params.id.trim()) {
+    return `document:${params.id.trim()}`;
+  }
+  const fromNestedParams = extractDocumentKeyFromJsonValue(params);
+  if (fromNestedParams) return fromNestedParams;
   try {
     const fromJson = extractDocumentKeyFromJsonValue(JSON.parse(bytes.toString("utf8")));
     if (fromJson) return fromJson;
   } catch {}
-  if (typeof params?.id === "string" && params.id.trim()) {
-    return `document:${params.id.trim()}`;
-  }
   return null;
 }
 
@@ -852,6 +862,43 @@ export function decodeBlinkSerializedValue(inputBuf) {
       pos = declaredLen.next;
       return arr;
     }
+    if (tag === 0x61) { // 'a' BeginSparseJSArray
+      const lenInfo = readVarint(buf, pos);
+      if (!lenInfo || lenInfo.next > v8End) {
+        throw new Error("corrupt predecessor IndexedDB value: invalid SparseJSArray length");
+      }
+      pos = lenInfo.next;
+      const arr = new Array(lenInfo.value);
+      let count = 0;
+      skipPadding();
+      while (pos < v8End && buf[pos] !== 0x40) { // '@' EndSparseJSArray
+        const key = readValue();
+        const val = readValue();
+        Object.defineProperty(arr, String(key), {
+          value: val,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+        count += 1;
+        skipPadding();
+      }
+      if (pos >= v8End || buf[pos] !== 0x40) {
+        throw new Error("corrupt predecessor IndexedDB value: unterminated SparseJSArray");
+      }
+      pos += 1; // '@'
+      const propCount = readVarint(buf, pos);
+      if (!propCount || propCount.next > v8End || propCount.value !== count) {
+        throw new Error("corrupt predecessor IndexedDB value: SparseJSArray property count mismatch");
+      }
+      pos = propCount.next;
+      const declaredLen = readVarint(buf, pos);
+      if (!declaredLen || declaredLen.next > v8End || declaredLen.value !== lenInfo.value) {
+        throw new Error("corrupt predecessor IndexedDB value: SparseJSArray trailing length mismatch");
+      }
+      pos = declaredLen.next;
+      return arr;
+    }
     if (tag === 0x3b) { // ';' BeginJSMap
       const entries = [];
       skipPadding();
@@ -892,7 +939,30 @@ function encodeColdIdbValue(val) {
       entries: [...val.entries()].map(([mk, mv]) => [encodeColdIdbValue(mk), encodeColdIdbValue(mv)]),
     };
   }
-  if (Array.isArray(val)) return val.map(encodeColdIdbValue);
+  if (Array.isArray(val)) {
+    let hasHole = false;
+    for (let i = 0; i < val.length; i += 1) {
+      if (!Object.prototype.hasOwnProperty.call(val, i)) {
+        hasHole = true;
+        break;
+      }
+    }
+    const extraKeys = Object.keys(val).filter((k) => {
+      const idx = Number(k);
+      return !(Number.isInteger(idx) && idx >= 0 && idx < val.length && String(idx) === k);
+    });
+    if (hasHole || extraKeys.length > 0) {
+      const elements = [];
+      for (let i = 0; i < val.length; i += 1) {
+        if (Object.prototype.hasOwnProperty.call(val, i)) {
+          elements.push([i, encodeColdIdbValue(val[i])]);
+        }
+      }
+      const properties = extraKeys.map((k) => [k, encodeColdIdbValue(val[k])]);
+      return { __type: "Array", length: val.length, elements, properties };
+    }
+    return val.map(encodeColdIdbValue);
+  }
   if (typeof val === "object") {
     // Injective tagged JSON encoding: any plain object carrying own `__type` or `__proto__`
     // is escaped under `{ __type: "Object", entries }` so it can NEVER collide with a typed
@@ -950,6 +1020,26 @@ export function decodeStructuredRecoveryValue(val) {
         return new Date(val.ms);
       case "RegExp":
         return new RegExp(val.source, val.flags);
+      case "Array": {
+        const arr = new Array(val.length ?? 0);
+        for (const [idx, item] of val.elements ?? []) {
+          Object.defineProperty(arr, idx, {
+            value: decodeStructuredRecoveryValue(item),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+        for (const [k, v] of val.properties ?? []) {
+          Object.defineProperty(arr, k, {
+            value: decodeStructuredRecoveryValue(v),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+        return arr;
+      }
       case "Object": {
         const obj = {};
         for (const [k, v] of val.entries ?? []) {

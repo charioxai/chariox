@@ -59,6 +59,8 @@ async function checkPredecessorAttestation(invoke) {
 
 const DEFAULT_CUTOVER_LEASE_TTL_MS = 300_000
 const MAX_STOP_HANDOFF_SAFETY_MARGIN_MS = 30_000
+// Exceeds the single-Room worst case (15s version probe + 105s Begin = 120s) while bounding stalls.
+const MAX_CUTOVER_CAPTURE_STALL_MS = 150_000
 
 async function acquireAndStopWithFence({ barrier, serviceManager, service, phase = "upgrade", resumeOperationId = null, beforeStop = null, onFailure = null, now = () => performance.now() }) {
   const continuing = typeof resumeOperationId === "string" && resumeOperationId.length > 0
@@ -69,6 +71,8 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
   let stopDispatched = false
   let shutdownCommitted = false
   try {
+    let lastCompletedHosts = -1
+    let lastProgressAt = now()
     if (!continuing) {
       // Mark fenced before dispatching Begin: the kernel fences admission before replying,
       // so a lost or timed-out Begin reply must still trigger scoped Abort(operationId).
@@ -78,11 +82,33 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
       if (begunOpId && begunOpId !== operationId) {
         fail(`App Tab cutover barrier held ${phase} before stopping the host: Begin operation mismatch`)
       }
+      if (begun?.state?.inProgress === true && typeof begun?.state?.completedHosts === "number") {
+        lastCompletedHosts = begun.state.completedHosts
+        lastProgressAt = now()
+      }
     }
     const verifyOnce = async () => {
-      const startedAt = now()
+      let startedAt = now()
       verifyDispatched = true
-      const verification = await barrier.verify({ operationId })
+      let verification = await barrier.verify({ operationId })
+      while (verification?.state?.inProgress === true) {
+        const verifiedOpId = verification?.state?.operationId ?? null
+        if (verifiedOpId && verifiedOpId !== operationId) {
+          fail(`App Tab cutover barrier held ${phase} before stopping the host: Verify operation mismatch`)
+        }
+        const completed = typeof verification?.state?.completedHosts === "number"
+          ? verification.state.completedHosts
+          : -1
+        const currentAt = now()
+        if (completed > lastCompletedHosts) {
+          lastCompletedHosts = completed
+          lastProgressAt = currentAt
+        } else if (currentAt - lastProgressAt > MAX_CUTOVER_CAPTURE_STALL_MS) {
+          fail(`App Tab cutover barrier timed out waiting for multi-host capture progress (${phase})`)
+        }
+        startedAt = now()
+        verification = await barrier.verify({ operationId })
+      }
       const verifiedOpId = verification?.state?.operationId ?? null
       const token = typeof verification?.state?.handoffToken === "string" && verification.state.handoffToken
         ? verification.state.handoffToken

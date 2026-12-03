@@ -470,7 +470,7 @@ const BRIDGE_SOURCE = `(() => {
               return val.size === 0 && !val.type && !isFile;
             }
             if (val instanceof Map || val instanceof Set) return val.size === 0;
-            if (Array.isArray(val)) return val.length === 0;
+            if (Array.isArray(val)) return val.length === 0 && Object.keys(val).length === 0;
             if (ArrayBuffer.isView(val) || val instanceof ArrayBuffer) return val.byteLength === 0;
             const proto = Object.getPrototypeOf(val);
             if (proto === Object.prototype || proto === null) return Object.keys(val).length === 0;
@@ -526,6 +526,28 @@ const BRIDGE_SOURCE = `(() => {
                 return { __type: "ArrayBuffer", bytesBase64: bytesToBase64(bytes) };
               }
               if (Array.isArray(val)) {
+                let hasHole = false;
+                for (let i = 0; i < val.length; i += 1) {
+                  if (!Object.prototype.hasOwnProperty.call(val, i)) {
+                    hasHole = true;
+                    break;
+                  }
+                }
+                const extraKeys = Object.keys(val).filter((k) => {
+                  const idx = Number(k);
+                  return !(Number.isInteger(idx) && idx >= 0 && idx < val.length && String(idx) === k);
+                });
+                if (hasHole || extraKeys.length > 0) {
+                  const elements = [];
+                  for (let i = 0; i < val.length; i += 1) {
+                    if (Object.prototype.hasOwnProperty.call(val, i)) {
+                      elements.push([i, await encodeIdbValue(val[i], seen)]);
+                    }
+                  }
+                  const properties = [];
+                  for (const k of extraKeys) properties.push([k, await encodeIdbValue(val[k], seen)]);
+                  return { __type: "Array", length: val.length, elements, properties };
+                }
                 const items = [];
                 for (const item of val) items.push(await encodeIdbValue(item, seen));
                 return items;

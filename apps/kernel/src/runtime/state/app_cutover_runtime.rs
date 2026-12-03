@@ -1,6 +1,6 @@
 //! Host-wide L17 predecessor App Tab cutover barrier orchestration.
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,9 @@ use crate::transport::room_browser_controller::{
 /// App Tab admission on a live host indefinitely.
 const APP_TAB_CUTOVER_LEASE_TTL: Duration = Duration::from_secs(300);
 const APP_TAB_CUTOVER_COMMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-RPC wait slice before Begin/Verify returns a resumable `inProgress` status
+/// so multi-batch Room fan-outs never hit CLI or Setup subprocess timeouts.
+const APP_TAB_CUTOVER_BEGIN_SYNC_WAIT: Duration = Duration::from_secs(25);
 const MAX_SAVED_CUTOVER_RECEIPTS: usize = 128;
 static NEXT_CUTOVER_SAVE_RECEIPT_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_CUTOVER_BACKEND_COMMIT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -35,10 +38,27 @@ impl Drop for CommitStopFenceGuard {
     }
 }
 
+pub(crate) type CutoverCaptureOutcome = (Vec<Value>, Vec<Value>);
+pub(crate) type CutoverCaptureResultSlot = Arc<std::sync::Mutex<Option<CutoverCaptureOutcome>>>;
+
+#[derive(Debug)]
+pub(crate) struct AppTabCutoverCaptureTask {
+    pub operation_id: String,
+    pub total_hosts: usize,
+    pub completed_hosts: Arc<AtomicUsize>,
+    pub done: Arc<AtomicBool>,
+    pub result: CutoverCaptureResultSlot,
+    pub notify: Arc<tokio::sync::Notify>,
+    pub abort_handle: tokio::task::AbortHandle,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct AppTabCutoverLeaseState {
     pub active: Option<AppTabCutoverLease>,
     pub used_operation_ids: BTreeSet<String>,
+    pub active_capture: Option<Arc<AppTabCutoverCaptureTask>>,
+    #[cfg(test)]
+    pub begin_sync_wait_override_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -287,6 +307,78 @@ impl KernelRuntimeState {
         }
     }
 
+    fn refresh_app_tab_cutover_lease_if_same(&self, operation_id: &str) {
+        let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() else {
+            return;
+        };
+        if let Some(lease) = guard
+            .active
+            .as_mut()
+            .filter(|l| l.operation_id == operation_id && !l.committed_for_shutdown)
+        {
+            lease.expires_at = Instant::now() + APP_TAB_CUTOVER_LEASE_TTL;
+        }
+    }
+
+    fn begin_sync_wait(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(ms) = self
+            .owned
+            .app_tab_cutover_lease
+            .lock()
+            .ok()
+            .and_then(|guard| guard.begin_sync_wait_override_ms)
+        {
+            return Duration::from_millis(ms);
+        }
+        APP_TAB_CUTOVER_BEGIN_SYNC_WAIT
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_begin_sync_wait_override_ms(&self, ms: Option<u64>) {
+        if let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() {
+            guard.begin_sync_wait_override_ms = ms;
+        }
+    }
+
+    fn cancel_active_app_tab_cutover_capture(&self) {
+        let task = self
+            .owned
+            .app_tab_cutover_lease
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.active_capture.take());
+        if let Some(task) = task {
+            task.abort_handle.abort();
+            task.notify.notify_waiters();
+        }
+    }
+
+    fn active_app_tab_cutover_capture(
+        &self,
+        operation_id: &str,
+    ) -> Option<Arc<AppTabCutoverCaptureTask>> {
+        let guard = self.owned.app_tab_cutover_lease.lock().ok()?;
+        guard
+            .active_capture
+            .as_ref()
+            .filter(|task| task.operation_id == operation_id)
+            .cloned()
+    }
+
+    fn clear_active_app_tab_cutover_capture(&self, operation_id: &str) {
+        let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() else {
+            return;
+        };
+        if guard
+            .active_capture
+            .as_ref()
+            .is_some_and(|task| task.operation_id == operation_id)
+        {
+            guard.active_capture = None;
+        }
+    }
+
     pub(crate) async fn execute_app_tab_cutover_barrier(
         &self,
         action: AppTabCutoverBarrierAction,
@@ -311,7 +403,7 @@ impl KernelRuntimeState {
         let lease_ttl_ms = APP_TAB_CUTOVER_LEASE_TTL.as_millis() as u64;
         // Anchor lease renewal BEFORE fan-out so controller fan-out latency is subtracted
         // from rather than added to the remaining live-fence window.
-        let op_started = Instant::now();
+        let mut op_started = Instant::now();
         let mut resolve_target_scope: Option<String> = None;
         let mut commit_stop_fence_guard: Option<CommitStopFenceGuard> = None;
         let mut _commit_stop_write_guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>> = None;
@@ -367,6 +459,7 @@ impl KernelRuntimeState {
                         }),
                     });
                 }
+                self.cancel_active_app_tab_cutover_capture();
                 (
                     BrowserAppViewRequest::CutoverBegin {
                         operation_id: op_id.clone(),
@@ -412,6 +505,35 @@ impl KernelRuntimeState {
                             }),
                         });
                     }
+                }
+                if let Some(capture) = self.active_app_tab_cutover_capture(&active.operation_id) {
+                    let done = await_capture_slice(&capture, self.begin_sync_wait()).await;
+                    if !done {
+                        self.refresh_app_tab_cutover_lease_if_same(&active.operation_id);
+                        let completed = capture.completed_hosts.load(Ordering::Acquire);
+                        let total = capture.total_hosts;
+                        return Ok(LocalDaemonResponse::AppTabCutoverBarrier {
+                            ready: false,
+                            blockers: vec![json!({
+                                "kind": "cutover_capture_in_progress",
+                                "message": format!(
+                                    "Cutover capture in progress ({completed}/{total} hosts completed)"
+                                ),
+                            })],
+                            state: json!({
+                                "action": "verify",
+                                "operationId": active.operation_id,
+                                "admissionClosed": true,
+                                "inProgress": true,
+                                "completedHosts": completed,
+                                "totalHosts": total,
+                                "hosts": [],
+                                "saveReceipts": self.collect_app_cutover_save_receipts(&[]),
+                            }),
+                        });
+                    }
+                    self.clear_active_app_tab_cutover_capture(&active.operation_id);
+                    op_started = Instant::now();
                 }
                 self.set_app_tab_cutover_lease(Some(AppTabCutoverLease {
                     operation_id: active.operation_id.clone(),
@@ -585,6 +707,7 @@ impl KernelRuntimeState {
                             });
                         }
                     }
+                    self.cancel_active_app_tab_cutover_capture();
                     (
                         BrowserAppViewRequest::CutoverAbort {
                             operation_id: Some(active.operation_id.clone()),
@@ -592,6 +715,7 @@ impl KernelRuntimeState {
                         Some(active.operation_id),
                     )
                 } else {
+                    self.cancel_active_app_tab_cutover_capture();
                     (
                         BrowserAppViewRequest::CutoverAbort {
                             operation_id: requested_op_id.clone(),
@@ -713,22 +837,6 @@ impl KernelRuntimeState {
             None => true,
             Some(scope) => scope.starts_with("user:") || scope.starts_with("profile:"),
         };
-        let kernel_host_fut = async {
-            if !dispatch_kernel_host {
-                return None;
-            }
-            let browser_host = self.owned.kernel_browser_host.clone();
-            let method = request.method();
-            let params = request.params();
-            let scope_filter = resolve_target_scope.clone();
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    browser_host.cutover_barrier(method, params, scope_filter.as_deref())
-                })
-                .await,
-            )
-        };
-
         let dispatch_rooms = match resolve_target_scope.as_deref() {
             None => true,
             Some(scope) => scope.starts_with("room:"),
@@ -771,117 +879,316 @@ impl KernelRuntimeState {
             Vec::new()
         };
 
-        let rooms_fut = async {
-            use futures_util::stream::{self, StreamExt};
-            let request_ref = &request;
-            stream::iter(
-                target_room_sessions
-                    .into_iter()
-                    .map(|session_id| async move {
-                        let scope = format!("room:{session_id}");
-                        let result = Box::pin(self.room_browser_controller_command(
-                            &session_id,
-                            RoomBrowserControllerCommand::AppView {
-                                request: request_ref.clone(),
+        if action == AppTabCutoverBarrierAction::Begin {
+            let op_id = operation_id.clone().unwrap_or_default();
+            let total_hosts = usize::from(dispatch_kernel_host) + target_room_sessions.len();
+            let completed_hosts = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(AtomicBool::new(false));
+            let result_slot: CutoverCaptureResultSlot = Arc::new(std::sync::Mutex::new(None));
+            let notify = Arc::new(tokio::sync::Notify::new());
+
+            let rt = self.clone();
+            let bg_request = request.clone();
+            let bg_op_id = op_id.clone();
+            let bg_completed = completed_hosts.clone();
+            let bg_done = done.clone();
+            let bg_result = result_slot.clone();
+            let bg_notify = notify.clone();
+
+            let join_handle = tokio::spawn(async move {
+                use futures_util::stream::{self, StreamExt};
+                let kernel_fut = async {
+                    if !dispatch_kernel_host {
+                        return None;
+                    }
+                    let browser_host = rt.owned.kernel_browser_host.clone();
+                    let method = bg_request.method();
+                    let params = bg_request.params();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        browser_host.cutover_barrier(method, params, None)
+                    })
+                    .await;
+                    bg_completed.fetch_add(1, Ordering::Release);
+                    rt.refresh_app_tab_cutover_lease_if_same(&bg_op_id);
+                    bg_notify.notify_waiters();
+                    Some(outcome)
+                };
+                let rooms_fut =
+                    async {
+                        let rt_ref = &rt;
+                        let req_ref = &bg_request;
+                        let op_ref = &bg_op_id;
+                        let completed_ref = &bg_completed;
+                        let notify_ref = &bg_notify;
+                        stream::iter(target_room_sessions.into_iter().map(
+                            |session_id| async move {
+                                let scope = format!("room:{session_id}");
+                                let outcome = Box::pin(rt_ref.room_browser_controller_command(
+                                    &session_id,
+                                    RoomBrowserControllerCommand::AppView {
+                                        request: req_ref.clone(),
+                                    },
+                                ))
+                                .await;
+                                completed_ref.fetch_add(1, Ordering::Release);
+                                rt_ref.refresh_app_tab_cutover_lease_if_same(op_ref);
+                                notify_ref.notify_waiters();
+                                (scope, outcome)
                             },
                         ))
-                        .await;
-                        (scope, result)
-                    }),
-            )
-            .buffer_unordered(MAX_ROOM_CUTOVER_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await
-        };
-
-        let (kernel_host_outcome, mut room_outcomes) = tokio::join!(kernel_host_fut, rooms_fut);
-        room_outcomes.sort_by(|(a, _), (b, _)| a.cmp(b));
-
-        if let Some(outcome) = kernel_host_outcome {
-            match outcome {
-                Ok(Ok(results)) => {
-                    for (scope, result) in results {
-                        if action == AppTabCutoverBarrierAction::Resolve {
-                            if result.get("matched") != Some(&Value::Bool(false)) {
-                                resolve_matched += 1;
-                                hosts.push(json!({ "scope": scope, "result": result }));
+                        .buffer_unordered(MAX_ROOM_CUTOVER_CONCURRENCY)
+                        .collect::<Vec<_>>()
+                        .await
+                    };
+                let (kernel_outcome, mut room_outcomes) = tokio::join!(kernel_fut, rooms_fut);
+                room_outcomes.sort_by(|(a, _), (b, _)| a.cmp(b));
+                let mut bg_blockers = Vec::new();
+                let mut bg_hosts = Vec::new();
+                if let Some(outcome) = kernel_outcome {
+                    match outcome {
+                        Ok(Ok(results)) => {
+                            for (scope, result) in results {
+                                collect_host_cutover_outcome(
+                                    scope,
+                                    result,
+                                    &mut bg_blockers,
+                                    &mut bg_hosts,
+                                );
                             }
-                        } else {
-                            collect_host_cutover_outcome(scope, result, &mut blockers, &mut hosts);
+                        }
+                        Ok(Err(error)) => {
+                            bg_blockers.push(json!({
+                                "kind": "host_unreachable",
+                                "scope": "kernel_browser_host",
+                                "message": format!("kernel browser host cutover barrier failed: {error}"),
+                            }));
+                        }
+                        Err(error) => {
+                            bg_blockers.push(json!({
+                                "kind": "host_unreachable",
+                                "scope": "kernel_browser_host",
+                                "message": format!("kernel browser host cutover task failed: {error}"),
+                            }));
                         }
                     }
                 }
-                Ok(Err(error)) => {
-                    if action == AppTabCutoverBarrierAction::Resolve {
-                        return Err(DaemonError::MachineRequest {
-                            code: "app_cutover_resolve_failed".into(),
-                            message: format!(
-                                "kernel browser host cutover resolution failed: {error}"
-                            ),
-                        });
+                for (scope, outcome) in room_outcomes {
+                    match outcome {
+                        Ok(RoomBrowserControllerResult::AppView {
+                            result: Some(value),
+                        }) => {
+                            collect_host_cutover_outcome(
+                                scope,
+                                value,
+                                &mut bg_blockers,
+                                &mut bg_hosts,
+                            );
+                        }
+                        Ok(_) => {
+                            bg_blockers.push(json!({
+                                "kind": "host_unreachable",
+                                "scope": scope,
+                                "message": "Room browser controller returned no cutover barrier state",
+                            }));
+                        }
+                        Err(error) => {
+                            bg_blockers.push(json!({
+                                "kind": "host_unreachable",
+                                "scope": scope,
+                                "message": format!(
+                                    "Room browser controller cutover barrier failed: {error}"
+                                ),
+                            }));
+                        }
                     }
-                    blockers.push(json!({
-                        "kind": "host_unreachable",
-                        "scope": "kernel_browser_host",
-                        "message": format!("kernel browser host cutover barrier failed: {error}"),
-                    }));
                 }
-                Err(error) => {
-                    if action == AppTabCutoverBarrierAction::Resolve {
-                        return Err(DaemonError::MachineRequest {
-                            code: "app_cutover_resolve_failed".into(),
-                            message: format!(
-                                "kernel browser host cutover resolution task failed: {error}"
-                            ),
-                        });
-                    }
-                    blockers.push(json!({
-                        "kind": "host_unreachable",
-                        "scope": "kernel_browser_host",
-                        "message": format!("kernel browser host cutover task failed: {error}"),
-                    }));
+                if let Ok(mut guard) = bg_result.lock() {
+                    *guard = Some((bg_blockers, bg_hosts));
                 }
-            }
-        }
+                bg_done.store(true, Ordering::Release);
+                bg_notify.notify_waiters();
+            });
 
-        for (scope, outcome) in room_outcomes {
-            match outcome {
-                Ok(RoomBrowserControllerResult::AppView {
-                    result: Some(value),
-                }) => {
-                    if action == AppTabCutoverBarrierAction::Resolve {
-                        resolve_matched += 1;
-                        hosts.push(json!({ "scope": scope, "result": value }));
-                    } else {
-                        collect_host_cutover_outcome(scope, value, &mut blockers, &mut hosts);
-                    }
+            let capture_task = Arc::new(AppTabCutoverCaptureTask {
+                operation_id: op_id.clone(),
+                total_hosts,
+                completed_hosts,
+                done,
+                result: result_slot,
+                notify,
+                abort_handle: join_handle.abort_handle(),
+            });
+            if let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() {
+                guard.active_capture = Some(capture_task.clone());
+            }
+
+            if !await_capture_slice(&capture_task, self.begin_sync_wait()).await {
+                let completed = capture_task.completed_hosts.load(Ordering::Acquire);
+                return Ok(LocalDaemonResponse::AppTabCutoverBarrier {
+                    ready: false,
+                    blockers: vec![json!({
+                        "kind": "cutover_capture_in_progress",
+                        "message": format!(
+                            "Cutover capture in progress ({completed}/{total_hosts} hosts completed)"
+                        ),
+                    })],
+                    state: json!({
+                        "action": "begin",
+                        "operationId": op_id,
+                        "admissionClosed": self.is_app_tab_cutover_active(),
+                        "inProgress": true,
+                        "completedHosts": completed,
+                        "totalHosts": total_hosts,
+                        "hosts": [],
+                        "saveReceipts": self.collect_app_cutover_save_receipts(&[]),
+                    }),
+                });
+            }
+
+            self.clear_active_app_tab_cutover_capture(&op_id);
+            if let Some((captured_blockers, captured_hosts)) = capture_task
+                .result
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take())
+            {
+                blockers = captured_blockers;
+                hosts = captured_hosts;
+            }
+        } else {
+            let kernel_host_fut = async {
+                if !dispatch_kernel_host {
+                    return None;
                 }
-                Ok(_) => {
-                    if action != AppTabCutoverBarrierAction::Resolve {
-                        blockers.push(json!({
-                            "kind": "host_unreachable",
-                            "scope": scope,
-                            "message": "Room browser controller returned no cutover barrier state",
-                        }));
+                let browser_host = self.owned.kernel_browser_host.clone();
+                let method = request.method();
+                let params = request.params();
+                let scope_filter = resolve_target_scope.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        browser_host.cutover_barrier(method, params, scope_filter.as_deref())
+                    })
+                    .await,
+                )
+            };
+
+            let rooms_fut = async {
+                use futures_util::stream::{self, StreamExt};
+                let request_ref = &request;
+                stream::iter(
+                    target_room_sessions
+                        .into_iter()
+                        .map(|session_id| async move {
+                            let scope = format!("room:{session_id}");
+                            let result = Box::pin(self.room_browser_controller_command(
+                                &session_id,
+                                RoomBrowserControllerCommand::AppView {
+                                    request: request_ref.clone(),
+                                },
+                            ))
+                            .await;
+                            (scope, result)
+                        }),
+                )
+                .buffer_unordered(MAX_ROOM_CUTOVER_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await
+            };
+
+            let (kernel_host_outcome, mut room_outcomes) = tokio::join!(kernel_host_fut, rooms_fut);
+            room_outcomes.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+            if let Some(outcome) = kernel_host_outcome {
+                match outcome {
+                    Ok(Ok(results)) => {
+                        for (scope, result) in results {
+                            if action == AppTabCutoverBarrierAction::Resolve {
+                                if result.get("matched") != Some(&Value::Bool(false)) {
+                                    resolve_matched += 1;
+                                    hosts.push(json!({ "scope": scope, "result": result }));
+                                }
+                            } else {
+                                collect_host_cutover_outcome(
+                                    scope,
+                                    result,
+                                    &mut blockers,
+                                    &mut hosts,
+                                );
+                            }
+                        }
                     }
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    if action == AppTabCutoverBarrierAction::Resolve {
-                        if !message.contains("app_cutover_unknown_item")
-                            && !message.contains("Unknown cutover item")
-                        {
+                    Ok(Err(error)) => {
+                        if action == AppTabCutoverBarrierAction::Resolve {
                             return Err(DaemonError::MachineRequest {
                                 code: "app_cutover_resolve_failed".into(),
-                                message: format!("Room browser controller cutover resolution failed ({scope}): {message}"),
+                                message: format!(
+                                    "kernel browser host cutover resolution failed: {error}"
+                                ),
                             });
                         }
-                    } else {
                         blockers.push(json!({
                             "kind": "host_unreachable",
-                            "scope": scope,
-                            "message": format!("Room browser controller cutover barrier failed: {message}"),
+                            "scope": "kernel_browser_host",
+                            "message": format!("kernel browser host cutover barrier failed: {error}"),
                         }));
+                    }
+                    Err(error) => {
+                        if action == AppTabCutoverBarrierAction::Resolve {
+                            return Err(DaemonError::MachineRequest {
+                                code: "app_cutover_resolve_failed".into(),
+                                message: format!(
+                                    "kernel browser host cutover resolution task failed: {error}"
+                                ),
+                            });
+                        }
+                        blockers.push(json!({
+                            "kind": "host_unreachable",
+                            "scope": "kernel_browser_host",
+                            "message": format!("kernel browser host cutover task failed: {error}"),
+                        }));
+                    }
+                }
+            }
+
+            for (scope, outcome) in room_outcomes {
+                match outcome {
+                    Ok(RoomBrowserControllerResult::AppView {
+                        result: Some(value),
+                    }) => {
+                        if action == AppTabCutoverBarrierAction::Resolve {
+                            resolve_matched += 1;
+                            hosts.push(json!({ "scope": scope, "result": value }));
+                        } else {
+                            collect_host_cutover_outcome(scope, value, &mut blockers, &mut hosts);
+                        }
+                    }
+                    Ok(_) => {
+                        if action != AppTabCutoverBarrierAction::Resolve {
+                            blockers.push(json!({
+                                "kind": "host_unreachable",
+                                "scope": scope,
+                                "message": "Room browser controller returned no cutover barrier state",
+                            }));
+                        }
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        if action == AppTabCutoverBarrierAction::Resolve {
+                            if !message.contains("app_cutover_unknown_item")
+                                && !message.contains("Unknown cutover item")
+                            {
+                                return Err(DaemonError::MachineRequest {
+                                    code: "app_cutover_resolve_failed".into(),
+                                    message: format!("Room browser controller cutover resolution failed ({scope}): {message}"),
+                                });
+                            }
+                        } else {
+                            blockers.push(json!({
+                                "kind": "host_unreachable",
+                                "scope": scope,
+                                "message": format!("Room browser controller cutover barrier failed: {message}"),
+                            }));
+                        }
                     }
                 }
             }
@@ -1046,6 +1353,22 @@ impl KernelRuntimeState {
     }
 }
 
+async fn await_capture_slice(task: &AppTabCutoverCaptureTask, wait: Duration) -> bool {
+    if task.done.load(Ordering::Acquire) {
+        return true;
+    }
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let notified = task.notify.notified();
+        if task.done.load(Ordering::Acquire) {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return task.done.load(Ordering::Acquire);
+        }
+    }
+}
+
 fn collect_host_cutover_outcome(
     scope: String,
     result: Value,
@@ -1117,10 +1440,7 @@ fn parse_numeric_revision(rev: Option<&str>) -> Option<u64> {
     rev?.trim().parse::<u64>().ok()
 }
 
-fn extract_explicit_document_key_from_json(parsed: &Value, depth: usize) -> Option<String> {
-    if depth > 4 {
-        return None;
-    }
+fn extract_top_level_document_key(parsed: &Value) -> Option<String> {
     let obj = parsed.as_object()?;
     if obj.get("workbook").is_some_and(Value::is_object) {
         return Some("slot:workbook".into());
@@ -1151,6 +1471,20 @@ fn extract_explicit_document_key_from_json(parsed: &Value, depth: usize) -> Opti
     {
         return Some(format!("document:{doc_id}"));
     }
+    None
+}
+
+fn extract_nested_document_key_from_json(parsed: &Value, depth: usize) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    let obj = parsed.as_object()?;
+    if depth > 0 {
+        let found = extract_top_level_document_key(parsed);
+        if found.is_some() {
+            return found;
+        }
+    }
     for key in [
         "payload",
         "document",
@@ -1162,9 +1496,9 @@ fn extract_explicit_document_key_from_json(parsed: &Value, depth: usize) -> Opti
         let nested_found = match obj.get(key) {
             Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
                 .ok()
-                .and_then(|nested| extract_explicit_document_key_from_json(&nested, depth + 1)),
+                .and_then(|nested| extract_nested_document_key_from_json(&nested, depth + 1)),
             Some(nested) if nested.is_object() => {
-                extract_explicit_document_key_from_json(nested, depth + 1)
+                extract_nested_document_key_from_json(nested, depth + 1)
             }
             _ => None,
         };
@@ -1177,10 +1511,12 @@ fn extract_explicit_document_key_from_json(parsed: &Value, depth: usize) -> Opti
 
 /// Shared document-key contract matching `browser-controller-app-cutover.mjs`:
 /// Univer workbooks bind to `"slot:workbook"` and per-document Apps bind to `"document:<id>"`.
-/// Target identity is derived strictly from the save request (`method`, `params`), matching
-/// `browser-controller-app-cutover.mjs::extractDocumentKeyFromCommittedBytes`, so backend
-/// response metadata (such as `{ id: "save-4", documentId: "copy-B" }`) can never redirect
-/// the watermark away from the saved target document.
+///
+/// Precedence is strictly:
+/// 1. Operation-level target identity directly on `params` (explicit document keys, then `params.id`).
+/// 2. Nested payload/content JSON inside `params` ONLY when the operation supplied no top-level target.
+///
+/// Backend response metadata (`_value`) is never consulted so response IDs cannot redirect the watermark.
 fn extract_document_key_from_call(method: &str, params: &Value, _value: &Value) -> Option<String> {
     if method == "save_workbook"
         || params
@@ -1190,8 +1526,9 @@ fn extract_document_key_from_call(method: &str, params: &Value, _value: &Value) 
     {
         return Some("slot:workbook".into());
     }
-    extract_explicit_document_key_from_json(params, 0)
+    extract_top_level_document_key(params)
         .or_else(|| non_empty_str(params, "id").map(|id| format!("document:{id}")))
+        .or_else(|| extract_nested_document_key_from_json(params, 0))
 }
 
 fn receipt_matches_resolved_content(receipt: &Value, resolved: &Value) -> bool {
@@ -2356,7 +2693,8 @@ mod tests {
             &worker_b.machine_id,
         );
         let slices = app.slices().clone();
-        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 2);
+        let app_arc = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(app_arc.clone(), 2);
         let state = router.runtime_state_for_tests();
         state
             .bind_room_environment_slice(
@@ -3399,17 +3737,17 @@ mod tests {
             other => panic!("unexpected multidoc verify: {other:?}"),
         };
 
-        // Now dispatch a REAL client-rendered `CallUserAppView` save using the `id` fallback
-        // (`{ id: "doc-A", content: "v4" }`) whose backend response explicitly returns a
-        // DIFFERENT `documentId` (`{ id: "save-4", documentId: "copy-B", savedRevision: "4" }`)
-        // racing in-flight with CommitStop!
+        // Now dispatch a REAL client-rendered `CallUserAppView` save using the operation-level
+        // `id` target (`{ id: "doc-A", content: '{"documentId":"copy-B"}' }`) where BOTH the
+        // nested JSON content (`copy-B`) AND the backend response (`{ id: "save-4", documentId: "copy-C" }`)
+        // carry different document IDs while racing in-flight with CommitStop!
         let router_for_call = router.clone();
         let view_id_for_call = md_view_id.clone();
         let user_call_task = tokio::spawn(async move {
             let req = LocalDaemonRequest::CallUserAppView(crate::local::CallUserAppViewRequest {
                 view_id: view_id_for_call,
                 method: "save_document".into(),
-                input: json!({ "id": "doc-A", "content": "v4" }),
+                input: json!({ "id": "doc-A", "content": "{\"documentId\":\"copy-B\"}" }),
             });
             let mut cmd =
                 KernelCommand::from_local_request("call-user-view-save-doc-a", None, None, &req);
@@ -3441,7 +3779,7 @@ mod tests {
             LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
                 action: AppTabCutoverBarrierAction::CommitStop,
                 operation_id: Some("op-multi-doc".into()),
-                handoff_token: Some(md_handoff),
+                handoff_token: Some(md_handoff.clone()),
                 resolution: None,
             }),
         );
@@ -3478,6 +3816,173 @@ mod tests {
             other => panic!("unexpected in-flight doc-A CallUserAppView response: {other:?}"),
         }
         md_worker_loop.abort();
+
+        // 11. Multi-batch (> 8 Rooms) resumable Begin capture through the owner path:
+        //     Add 7 more active Room workers (total = 9 live Rooms > MAX_ROOM_CUTOVER_CONCURRENCY=8),
+        //     configure a 250ms per-RPC sync slice with 400ms capture delay per Room, and prove:
+        //     (a) Begin returns promptly with `inProgress: true` instead of timing out,
+        //     (b) Verify polls forward progress across Batch 1 (Rooms 1..8) and Batch 2 (Room 9),
+        //     (c) Final Verify returns `ready: true` with a valid handoffToken and all 9 Rooms!
+        let (cmd, req) = dispatch_host(
+            "scope-abort-before-9-rooms",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Abort,
+                operation_id: Some("op-multi-doc".into()),
+                handoff_token: Some(md_handoff),
+                resolution: None,
+            }),
+        );
+        let _ = router.dispatch(cmd, req).await.unwrap();
+        worker_a.saved_resolutions.lock().unwrap().clear();
+        worker_a.save_receipts.lock().unwrap().clear();
+        worker_a.admission_closed.store(true, Ordering::SeqCst);
+        worker_b.admission_closed.store(true, Ordering::SeqCst);
+        worker_a.resolved.store(true, Ordering::SeqCst);
+        worker_b.resolved.store(true, Ordering::SeqCst);
+
+        let mut extra_workers = Vec::new();
+        for idx in 0..7usize {
+            let w = spawn_room_worker(
+                addr,
+                &format!("cutover-room-worker-extra-{idx}"),
+                &format!("cutover-room-machine-extra-{idx}"),
+                shared_item_id,
+                shared_sha,
+                registry.clone(),
+            )
+            .await;
+            w.resolved.store(true, Ordering::SeqCst);
+            w.admission_closed.store(true, Ordering::SeqCst);
+            w.begin_delay_ms.store(400, Ordering::SeqCst);
+            let (extra_room, extra_slice) = {
+                let mut app_guard = app_arc.lock().await;
+                let extra_room = crate::app::KernelSessionService::new(&mut app_guard)
+                    .create_session(CreateSessionRequest::new(
+                        workspace.path().display().to_string(),
+                        workspace.path().display().to_string(),
+                    ))
+                    .unwrap()
+                    .0;
+                let extra_slice = create_slice(
+                    &mut app_guard,
+                    &format!("room-extra-slice-{idx}"),
+                    &w.daemon_id,
+                    &w.machine_id,
+                );
+                (extra_room, extra_slice)
+            };
+            router
+                .runtime_state_for_tests()
+                .bind_room_environment_slice(
+                    crate::local::BindRoomEnvironmentSliceRequest {
+                        session_id: extra_room.id().into(),
+                        slice_ref: extra_slice.id.clone(),
+                    },
+                    extra_room.owner_user_id(),
+                )
+                .unwrap();
+            slices
+                .set_status(
+                    &extra_slice.id,
+                    SliceStatus::Running,
+                    crate::session::unix_epoch_ms(),
+                )
+                .unwrap();
+            extra_workers.push(w);
+        }
+        worker_a.begin_delay_ms.store(400, Ordering::SeqCst);
+        worker_b.begin_delay_ms.store(400, Ordering::SeqCst);
+        router
+            .runtime_state_for_tests()
+            .set_begin_sync_wait_override_ms(Some(250));
+
+        let (cmd, req) = dispatch_host(
+            "scope-begin-9-rooms",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Begin,
+                operation_id: Some("op-9-room-batches".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready,
+                blockers,
+                state,
+            } => {
+                assert!(
+                    !ready,
+                    "multi-batch Begin must return resumable inProgress state"
+                );
+                assert_eq!(state["inProgress"], json!(true));
+                assert_eq!(state["totalHosts"], json!(10));
+                assert_eq!(blockers[0]["kind"], json!("cutover_capture_in_progress"));
+            }
+            other => panic!("unexpected 9-room Begin response: {other:?}"),
+        }
+
+        let mut saw_verify_in_progress = false;
+        let mut batch_handoff = None;
+        for poll in 0..12 {
+            let (cmd, req) = dispatch_host(
+                &format!("scope-verify-9-rooms-{poll}"),
+                LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                    action: AppTabCutoverBarrierAction::Verify,
+                    operation_id: Some("op-9-room-batches".into()),
+                    handoff_token: None,
+                    resolution: None,
+                }),
+            );
+            match router.dispatch(cmd, req).await.unwrap() {
+                LocalDaemonResponse::AppTabCutoverBarrier {
+                    ready,
+                    blockers,
+                    state,
+                } => {
+                    if state["inProgress"] == json!(true) {
+                        saw_verify_in_progress = true;
+                        assert!(!ready);
+                        assert_eq!(blockers[0]["kind"], json!("cutover_capture_in_progress"));
+                        assert_eq!(state["totalHosts"], json!(10));
+                        continue;
+                    }
+                    assert!(
+                        ready,
+                        "9-room Verify MUST succeed once all batches complete: blockers={blockers:?}"
+                    );
+                    assert!(
+                        state["hosts"].as_array().unwrap().len() >= 9,
+                        "all 9 Room hosts must be verified"
+                    );
+                    batch_handoff = Some(state["handoffToken"].as_str().unwrap().to_string());
+                    break;
+                }
+                other => panic!("unexpected 9-room Verify response: {other:?}"),
+            }
+        }
+        assert!(
+            saw_verify_in_progress,
+            "multi-batch 9-room capture MUST exercise at least one resumable Verify inProgress poll across Batch 1 -> Batch 2"
+        );
+        let batch_handoff = batch_handoff.expect("9-room Verify must mint handoffToken");
+        router
+            .runtime_state_for_tests()
+            .set_begin_sync_wait_override_ms(None);
+        let (cmd, req) = dispatch_host(
+            "scope-abort-9-rooms",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Abort,
+                operation_id: Some("op-9-room-batches".into()),
+                handoff_token: Some(batch_handoff),
+                resolution: None,
+            }),
+        );
+        let _ = router.dispatch(cmd, req).await.unwrap();
+        for w in extra_workers {
+            let _ = w.stop.send(());
+            let _ = w.task.await;
+        }
 
         let _ = worker_a.stop.send(());
         let _ = worker_b.stop.send(());

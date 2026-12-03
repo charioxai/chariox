@@ -2577,6 +2577,12 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
             store.put({ cursor: { __type: "Undefined" }, amount: { __type: "Number", value: "NaN" } }, "plain-nested-tags");
             store.put(new Map([["", "empty-key-val"], [null, "null-key-val"], [undefined, "undef-key-val"]]), "map-rec");
             store.put({ __type: "Map", entries: [["", "empty-key-val"], [null, "null-key-val"], [undefined, "undef-key-val"]] }, "plain-map-tag");
+            store.put(Object.assign(["row"], { unsavedTitle: "new title" }), "array-with-prop");
+            const sparseArr = [];
+            sparseArr[0] = null;
+            sparseArr[1] = undefined;
+            sparseArr[3] = "tail";
+            store.put(sparseArr, "sparse-hole-arr");
             store.put(Object.defineProperty({}, "__proto__", { value: "own-proto-draft", enumerable: true }), "proto-only");
             // Finding 2: numeric 1 vs string "num:1" with TWO distinct Blobs in the same store!
             store.put(new Blob(["alpha-num-1-blob"], { type: "text/plain" }), 1);
@@ -2670,6 +2676,20 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     { __type: "Object", entries: [["__proto__", "own-proto-draft"]] },
     "live capture MUST preserve sole own '__proto__' property via injective Object marker",
   );
+  // Review 6160609906 Finding 1: array with named properties and sparse array holes vs null vs undefined (live)
+  const decodedLivePropArr = decodeStructuredRecoveryValue(liveDrafts?.['str:"array-with-prop"']);
+  assert.ok(Array.isArray(decodedLivePropArr));
+  assert.equal(decodedLivePropArr[0], "row");
+  assert.equal(decodedLivePropArr.unsavedTitle, "new title", "live capture MUST preserve named own properties on arrays");
+  const decodedLiveSparse = decodeStructuredRecoveryValue(liveDrafts?.['str:"sparse-hole-arr"']);
+  assert.ok(Array.isArray(decodedLiveSparse));
+  assert.equal(decodedLiveSparse.length, 4);
+  assert.equal(Object.prototype.hasOwnProperty.call(decodedLiveSparse, 0), true);
+  assert.equal(decodedLiveSparse[0], null);
+  assert.equal(Object.prototype.hasOwnProperty.call(decodedLiveSparse, 1), true);
+  assert.equal(decodedLiveSparse[1], undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(decodedLiveSparse, 2), false, "live capture MUST preserve array hole distinct from null/undefined");
+  assert.equal(decodedLiveSparse[3], "tail");
   // Finding 4: DB and store named "__proto__" plus empty DB name "" MUST survive live capture!
   const protoDb = Object.getOwnPropertyDescriptor(capturedLive.payload?.indexedDB ?? {}, "__proto__")?.value;
   const protoStore = Object.getOwnPropertyDescriptor(protoDb ?? {}, "__proto__")?.value;
@@ -2804,6 +2824,43 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     Object.getOwnPropertyDescriptor(decodedColdProto, "__proto__")?.value,
     "own-proto-draft",
     "cold decoder MUST preserve own '__proto__' value without classifying the record as empty",
+  );
+  // Review 6160609906 Finding 1: closed-profile array named properties and holes vs null vs undefined!
+  const coldPropArr = coldPayload.indexedDB.find((rec) => rec.key === 'str:"array-with-prop"');
+  assert.ok(coldPropArr, `cold custom IndexedDB MUST preserve array-with-prop: ${JSON.stringify(coldPayload)}`);
+  const decodedColdPropArr = decodeStructuredRecoveryValue(coldPropArr.value);
+  assert.ok(Array.isArray(decodedColdPropArr));
+  assert.equal(decodedColdPropArr.length, 1);
+  assert.equal(decodedColdPropArr[0], "row");
+  assert.equal(decodedColdPropArr.unsavedTitle, "new title", "cold recovery MUST preserve named own properties on arrays");
+  const coldSparseArr = coldPayload.indexedDB.find((rec) => rec.key === 'str:"sparse-hole-arr"');
+  assert.ok(coldSparseArr, `cold custom IndexedDB MUST preserve sparse-hole-arr: ${JSON.stringify(coldPayload)}`);
+  const decodedColdSparse = decodeStructuredRecoveryValue(coldSparseArr.value);
+  assert.ok(Array.isArray(decodedColdSparse));
+  assert.equal(decodedColdSparse.length, 4);
+  assert.equal(Object.prototype.hasOwnProperty.call(decodedColdSparse, 0), true);
+  assert.equal(decodedColdSparse[0], null);
+  assert.equal(Object.prototype.hasOwnProperty.call(decodedColdSparse, 1), true);
+  assert.equal(decodedColdSparse[1], undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(decodedColdSparse, 2), false, "cold recovery MUST preserve array hole distinct from null and undefined");
+  assert.equal(decodedColdSparse[3], "tail");
+
+  // Review 6160609906 Finding 2: Browser save receipt takes operation-level `params.id`
+  // BEFORE nested JSON content (`{"documentId":"copy-B"}`), matching Rust watermark precedence!
+  const targetRec = rtTabs.cutover.recordCommittedSave({
+    targetId: rtOpen.target_id,
+    origin: "https://app.custom-idb.invalid",
+    installation: "inst-custom-idb",
+    callId: "c-target-prec",
+    method: "save_document",
+    params: { id: "doc-A", content: JSON.stringify({ documentId: "copy-B" }) },
+    committedBytes: Buffer.from(JSON.stringify({ documentId: "copy-B" }), "utf8"),
+    savedRevision: "4",
+  });
+  assert.equal(
+    targetRec?.documentKey,
+    "document:doc-A",
+    "operation-level params.id MUST take precedence over nested content documentId",
   );
   const coldBlobNum1 = coldPayload.indexedDB.find((rec) => rec.key === "num:1");
   const coldBlobStrNum1 = coldPayload.indexedDB.find((rec) => rec.key === 'str:"num:1"');

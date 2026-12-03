@@ -543,6 +543,9 @@ pub fn summarize_cutover_response_for_setup(payload: &Value) -> Value {
         "leaseRemainingMs",
         "committed",
         "admissionClosed",
+        "inProgress",
+        "completedHosts",
+        "totalHosts",
         "ignored",
         "resolved",
     ] {
@@ -1029,16 +1032,36 @@ mod tests {
             .unwrap()
             .ends_with("..."));
 
-        // CLI RPC timeout for Begin is coordinated above sequential multi-Tab capture times
+        // CLI RPC timeout for Begin is coordinated above the 25s resumable progress slice
         // and below both the 300s kernel lease TTL and Setup's 300s subprocess timeout.
         assert!(
             cutover_barrier_cli_timeout(crate::local::AppTabCutoverBarrierAction::Begin)
-                >= std::time::Duration::from_secs(120)
+                >= std::time::Duration::from_secs(60)
         );
         assert!(
             cutover_barrier_cli_timeout(crate::local::AppTabCutoverBarrierAction::Begin)
                 < std::time::Duration::from_secs(300)
         );
+        let in_progress_raw = json!({
+            "ready": false,
+            "blockers": [{
+                "kind": "cutover_capture_in_progress",
+                "message": "Cutover capture in progress (8/9 hosts completed)"
+            }],
+            "state": {
+                "action": "verify",
+                "operationId": "cutover-op-batch",
+                "admissionClosed": true,
+                "inProgress": true,
+                "completedHosts": 8,
+                "totalHosts": 9,
+                "hosts": []
+            }
+        });
+        let in_progress_summary = summarize_cutover_response_for_setup(&in_progress_raw);
+        assert_eq!(in_progress_summary["state"]["inProgress"], json!(true));
+        assert_eq!(in_progress_summary["state"]["completedHosts"], json!(8));
+        assert_eq!(in_progress_summary["state"]["totalHosts"], json!(9));
     }
 }
 
