@@ -51,6 +51,12 @@ impl AppLifecycleService {
                     ) {
                         if error == InstallOperationError::CommitUnknown {
                             let _ = self.0.store.fence_writer();
+                            self.0.publisher.fence_handoff_storage_error(
+                                owner,
+                                &operation.token.installation_id,
+                                request_id,
+                                "install_notification_fail_commit_unknown",
+                            );
                         }
                         return Err(error.into());
                     }
@@ -95,6 +101,14 @@ pub(super) fn activate(
     let commit = context.budget();
     commit.check()?;
     let report = healthy.take_health().map_err(|_| LifecycleError::Health)?;
+    #[cfg(test)]
+    if context
+        .fixture
+        .as_ref()
+        .is_some_and(|fixture| fixture.fail_commit_unknown)
+    {
+        return Err(LifecycleError::CommitUnknown);
+    }
     let committed =
         context
             .store

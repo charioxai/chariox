@@ -271,7 +271,10 @@ impl AppControlService {
                     Ok(response) => return Ok(response),
                     Err(waiter) => {
                         // Blocking permit is already released before awaiting the handoff barrier.
-                        waiter.wait().await;
+                        waiter
+                            .wait()
+                            .await
+                            .map_err(|_| crate::local::AppRequestErrorCode::StorageUnavailable)?;
                     }
                 }
             }

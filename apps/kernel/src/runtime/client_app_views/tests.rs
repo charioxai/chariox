@@ -540,7 +540,8 @@ async fn open_durable_surfaces_storage_failure_and_open_or_held_resumes_after_ab
         .unwrap();
     tokio::time::timeout(Duration::from_millis(200), waiter.wait())
         .await
-        .expect("held waiter wakes on abort");
+        .expect("held waiter wakes on abort")
+        .expect("abort wakes held waiter cleanly");
     let Ok(Response::Opened(resumed)) = views.open_or_held(&store, "alice", "installed").unwrap()
     else {
         panic!("expected Open to succeed after abort");

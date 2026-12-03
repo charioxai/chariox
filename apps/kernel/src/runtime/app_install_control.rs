@@ -59,6 +59,8 @@ struct Shared {
     admission: Arc<Semaphore>,
     lifecycle: AppLifecycleService,
     handoff: HandoffSlotHandle,
+    #[cfg(test)]
+    after_handoff_checkpoint: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 struct State {
     entries: BTreeMap<Key, Entry>,
@@ -141,6 +143,8 @@ impl AppInstallControl {
                 admission,
                 lifecycle,
                 handoff,
+                #[cfg(test)]
+                after_handoff_checkpoint: Mutex::new(None),
             }),
             state: Mutex::new(State::default()),
             pumping: AtomicBool::new(false),
@@ -150,6 +154,43 @@ impl AppInstallControl {
             request_checkpoint: Mutex::new(None),
         }))
     }
+    #[cfg(test)]
+    pub(crate) fn fixture_after_handoff_checkpoint(
+        &self,
+        checkpoint: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self
+            .0
+            .shared
+            .after_handoff_checkpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = checkpoint;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_start_job_for_test(
+        &self,
+        owner: &str,
+        request_id: &str,
+    ) -> std::result::Result<(), &'static str> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        match jobs::run(
+            self.0.shared.clone(),
+            (owner.to_owned(), request_id.to_owned()),
+            cancelled,
+            jobs::Job::Start,
+        )
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(jobs::Error::Busy) => Err("busy"),
+            Err(jobs::Error::LiveLimit) => Err("live_limit"),
+            Err(jobs::Error::Failed(code)) => Err(code),
+            Err(jobs::Error::Storage) => Err("storage"),
+            Err(jobs::Error::Unknown) => Err("unknown"),
+        }
+    }
+
     fn notify(&self, key: Key) {
         if self.0.stopped.load(Ordering::Acquire) {
             return;

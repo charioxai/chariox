@@ -25,6 +25,8 @@ pub(super) struct FixturePlatform {
     pub(super) budget: Option<Duration>,
     /// The kernel stops right after an update commits, before activation.
     pub(super) stop_after_commit: bool,
+    /// Simulates an indeterminate durable commit (`CommitUnknown`) during first-install activation.
+    pub(super) fail_commit_unknown: bool,
     pub(super) observations:
         Arc<Mutex<Vec<chariox_app_runtime::worker_process::test_fixture::Observation>>>,
 }

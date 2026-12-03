@@ -231,6 +231,35 @@ impl AppWorkerPublisher {
             let _ = handoff.abort_handoff_for_request(owner, installation, request_id, reason);
         }
     }
+    pub(crate) fn fence_handoff_storage_error(
+        &self,
+        owner: &str,
+        installation: &str,
+        request_id: &str,
+        reason: &str,
+    ) {
+        if let Some(handoff) = self.handoff.as_ref().and_then(|slot| slot.get_existing()) {
+            let _ = handoff.fence_storage_error(owner, installation, Some(request_id), reason);
+        }
+    }
+    pub(crate) fn claim_handoff_for_lifecycle(
+        &self,
+        owner: &str,
+        installation: &str,
+        request_id: &str,
+    ) -> Option<HandoffLifecycleClaim> {
+        let handoff = self.handoff.as_ref()?.get_existing()?;
+        let token = handoff
+            .claim_handoff_for_lifecycle(owner, installation, request_id)
+            .ok()??;
+        Some(HandoffLifecycleClaim {
+            handoff,
+            owner: owner.to_owned(),
+            installation: installation.to_owned(),
+            token,
+            disarmed: false,
+        })
+    }
     pub(crate) fn require_quiescent_handoff_for_recovery(
         &self,
         owner: &str,
@@ -363,6 +392,36 @@ impl AppWorkerPublisher {
     }
     pub(crate) fn forget_dormant(&self, owner: &str, installation: &str) {
         self.workers.forget_dormant(owner, installation);
+    }
+}
+
+/// Transfers sole pre-spawn ownership of an active update handoff barrier to the
+/// lifecycle start holding the per-installation operation guard. Dropping without
+/// `disarm()` aborts only this exact claimed barrier.
+pub(crate) struct HandoffLifecycleClaim {
+    handoff: crate::runtime::client_app_view_handoff::ClientAppViewHandoffCoordinator,
+    owner: String,
+    installation: String,
+    token: u64,
+    disarmed: bool,
+}
+
+impl HandoffLifecycleClaim {
+    pub(crate) fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for HandoffLifecycleClaim {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.handoff.abort_handoff_for_token(
+                &self.owner,
+                &self.installation,
+                self.token,
+                "install_start_failed",
+            );
+        }
     }
 }
 

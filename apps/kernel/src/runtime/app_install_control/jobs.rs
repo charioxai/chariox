@@ -371,6 +371,17 @@ pub(super) async fn run(
                         notice.handoff_id,
                         joined_existing,
                     ));
+                    #[cfg(test)]
+                    {
+                        let checkpoint = shared
+                            .after_handoff_checkpoint
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(checkpoint) = checkpoint {
+                            let _ = tokio::task::spawn_blocking(move || checkpoint()).await;
+                        }
+                    }
                 }
             }
             let stop_handoff = handoff_slot.get_existing();
@@ -440,7 +451,7 @@ pub(super) async fn run(
                         // writer-confirmed commit_first_app_install or pre-commit failure boundary.
                     }
                     Ok(false) if !joined_existing => {
-                        let _ = handoff.abort_update(
+                        let _ = handoff.abort_handoff_if_unclaimed(
                             &owner,
                             &installation,
                             &handoff_id,
@@ -448,7 +459,9 @@ pub(super) async fn run(
                         );
                     }
                     Err(_) if !joined_existing => {
-                        let _ = handoff.abort_update(
+                        // Never abort a barrier whose ownership has already been transferred to
+                        // a lifecycle start operation (e.g. recovery paused inside prepare_update).
+                        let _ = handoff.abort_handoff_if_unclaimed(
                             &owner,
                             &installation,
                             &handoff_id,

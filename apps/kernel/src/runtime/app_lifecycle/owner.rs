@@ -136,6 +136,14 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
         Ok(value) => value,
         Err(LifecycleError::CommitUnknown) => {
             let _ = context.store.fence_writer();
+            if let StartKind::First { request_id, .. } = &context.kind {
+                context.publisher.fence_handoff_storage_error(
+                    &context.owner,
+                    &context.installation,
+                    request_id,
+                    "install_claim_commit_unknown",
+                );
+            }
             return;
         }
         Err(error) => {
@@ -158,6 +166,12 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
                 match receipt {
                     Some(Err(InstallOperationError::CommitUnknown)) => {
                         let _ = context.store.fence_writer();
+                        context.publisher.fence_handoff_storage_error(
+                            &context.owner,
+                            &context.installation,
+                            request_id,
+                            "install_claim_receipt_commit_unknown",
+                        );
                         return;
                     }
                     Some(Err(error)) => crate::logging::warn_with_fields(
@@ -217,8 +231,17 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
     let uncertain = matches!(&outcome, Ok(Err(LifecycleError::CommitUnknown)));
     if uncertain {
         // Native owner/peer already dropped and reaped during error unwinding.
-        // Do not let an unconfirmed install trigger abort or a fresh admission.
+        // Fence the writer and wake held Opens with a typed storage error while
+        // keeping generation admission fenced until restart recovery.
         let _ = context.store.fence_writer();
+        if let StartKind::First { request_id, .. } = &context.kind {
+            context.publisher.fence_handoff_storage_error(
+                &context.owner,
+                &context.installation,
+                request_id,
+                "install_commit_unknown",
+            );
+        }
         return;
     }
     let (phase, failure) = match outcome {
@@ -247,20 +270,6 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
     };
     // Cleanup records must still be writable after the stop flag/revocation;
     // exact attempt CAS prevents a late old owner overwriting a replacement.
-    if admission.active().is_none() {
-        if let StartKind::First {
-            request_id,
-            replace: true,
-        } = &context.kind
-        {
-            context.publisher.abort_handoff_precommit(
-                &context.owner,
-                &context.installation,
-                request_id,
-                failure.as_deref().unwrap_or("install_precommit_failed"),
-            );
-        }
-    }
     if let Some(active) = admission.active() {
         let manual_requested = context.control.manual.load(Ordering::Acquire);
         let recorded = context.store.record_app_worker(
@@ -282,7 +291,37 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
         );
         if matches!(result, Err(InstallOperationError::CommitUnknown)) {
             let _ = context.store.fence_writer();
+            if let StartKind::First { request_id, .. } = &context.kind {
+                context.publisher.fence_handoff_storage_error(
+                    &context.owner,
+                    &context.installation,
+                    request_id,
+                    "install_finish_commit_unknown",
+                );
+            }
+        } else if let StartKind::First {
+            request_id,
+            replace: true,
+        } = &context.kind
+        {
+            context.publisher.abort_handoff_precommit(
+                &context.owner,
+                &context.installation,
+                request_id,
+                failure.as_deref().unwrap_or("install_precommit_failed"),
+            );
         }
+    } else if let StartKind::First {
+        request_id,
+        replace: true,
+    } = &context.kind
+    {
+        context.publisher.abort_handoff_precommit(
+            &context.owner,
+            &context.installation,
+            request_id,
+            failure.as_deref().unwrap_or("install_precommit_failed"),
+        );
     }
 }
 fn serve(context: &Context, admission: &mut Admitted) -> Result<WorkerExit> {

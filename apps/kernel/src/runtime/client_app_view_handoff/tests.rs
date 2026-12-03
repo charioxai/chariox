@@ -511,7 +511,8 @@ async fn open_waiter_retains_completion_after_abort_and_late_prepare_ready_is_re
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_millis(200), waiter.wait())
         .await
-        .expect("OpenWaiter must retain completion even if awaited after abort");
+        .expect("OpenWaiter must retain completion even if awaited after abort")
+        .expect("abort wakes OpenWaiter cleanly");
 
     // Late prepareReady at or after deadline_ms MUST be rejected so an expired handoff
     // can never become committable before handle_prepare_timeout runs!

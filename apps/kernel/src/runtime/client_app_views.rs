@@ -371,13 +371,18 @@ impl ClientAppViews {
                 }
                 return Err(Error::LimitExceeded);
             }
-            if handoff
-                .register_open_view(owner, installation, &id)
-                .is_err()
-            {
-                let waiter = match handoff.check_open_admission(owner, installation) {
-                    Ok(OpenGate::Held { waiter, .. }) => Some(waiter),
-                    _ => None,
+            if let Err(err) = handoff.register_open_view(owner, installation, &id) {
+                let storage_error = matches!(
+                    err,
+                    crate::runtime::client_app_view_handoff::HandoffError::Storage(_)
+                );
+                let waiter = if storage_error {
+                    None
+                } else {
+                    match handoff.check_open_admission(owner, installation) {
+                        Ok(OpenGate::Held { waiter, .. }) => Some(waiter),
+                        _ => None,
+                    }
                 };
                 drop(views);
                 for (exp_owner, exp_inst, exp_id) in expired {
@@ -385,6 +390,7 @@ impl ClientAppViews {
                 }
                 return match waiter {
                     Some(waiter) => Ok(Err(waiter)),
+                    None if storage_error => Err(Error::StorageUnavailable),
                     None => Err(Error::Conflict),
                 };
             }

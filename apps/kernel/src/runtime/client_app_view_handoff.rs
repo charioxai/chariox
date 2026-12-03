@@ -20,7 +20,14 @@ pub mod checkpoint;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static NEXT_HANDOFF_OWNER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_handoff_owner_token() -> u64 {
+    NEXT_HANDOFF_OWNER_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -152,18 +159,40 @@ pub enum AdmissionDecision {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenWaitState {
+    Pending,
+    Released,
+    FencedStorage,
+}
+
 /// Completion-retaining wait handle for held `ClientAppView::Open` callers.
-/// Unlike bare `Notify::notified()`, calling `.wait().await` after commit/abort has already
+/// Unlike bare `Notify::notified()`, calling `.wait().await` after commit/abort/fence has already
 /// occurred returns immediately without stranding the caller.
 #[derive(Clone, Debug)]
-pub struct OpenWaiter(watch::Receiver<bool>);
+pub struct OpenWaiter(watch::Receiver<OpenWaitState>);
 
 impl OpenWaiter {
-    pub async fn wait(mut self) {
-        if *self.0.borrow() {
-            return;
+    pub async fn wait(mut self) -> Result<(), HandoffError> {
+        let state = *self.0.borrow();
+        let final_state = match state {
+            OpenWaitState::Pending => match self
+                .0
+                .wait_for(|current| *current != OpenWaitState::Pending)
+                .await
+            {
+                Ok(guard) => *guard,
+                Err(_) => OpenWaitState::Released,
+            },
+            other => other,
+        };
+        match final_state {
+            OpenWaitState::Released | OpenWaitState::Pending => Ok(()),
+            OpenWaitState::FencedStorage => Err(HandoffError::Storage(
+                "durable writer fenced after indeterminate install commit; recovery required"
+                    .into(),
+            )),
         }
-        let _ = self.0.wait_for(|done| *done).await;
     }
 }
 
@@ -221,14 +250,16 @@ pub struct PrepareReadyResult {
 struct PreparingState {
     handoff_id: String,
     owner_request_id: Option<String>,
+    owner_token: u64,
+    lifecycle_owned: bool,
     from_generation: u64,
     next_generation: u64,
     deadline_ms: u64,
     participants: BTreeSet<String>,
     ready_views: BTreeMap<String, Option<DraftRef>>,
     prepare_saves_open: bool,
-    open_done_tx: watch::Sender<bool>,
-    open_done_rx: watch::Receiver<bool>,
+    open_done_tx: watch::Sender<OpenWaitState>,
+    open_done_rx: watch::Receiver<OpenWaitState>,
     progress_tx: watch::Sender<u64>,
     #[cfg(test)]
     held_waiters_tx: watch::Sender<usize>,
@@ -238,6 +269,7 @@ struct PreparingState {
 struct InstallationBarrier {
     active_generation: u64,
     fenced_generations: BTreeSet<u64>,
+    fenced_storage_error: Option<String>,
     open_views: BTreeSet<String>,
     preparing: Option<PreparingState>,
 }
@@ -279,10 +311,14 @@ impl ClientAppViewHandoffCoordinator {
             .or_insert_with(|| InstallationBarrier {
                 active_generation,
                 fenced_generations: BTreeSet::new(),
+                fenced_storage_error: None,
                 open_views: BTreeSet::new(),
                 preparing: None,
             });
-        if entry.preparing.is_none() && active_generation > entry.active_generation {
+        if entry.preparing.is_none()
+            && entry.fenced_storage_error.is_none()
+            && active_generation > entry.active_generation
+        {
             entry.active_generation = active_generation;
         }
         Ok(())
@@ -302,6 +338,9 @@ impl ClientAppViewHandoffCoordinator {
         let Some(state) = map.get(&(owner_id.to_owned(), installation_id.to_owned())) else {
             return Err(HandoffError::NotFound("installation not registered".into()));
         };
+        if let Some(reason) = &state.fenced_storage_error {
+            return Err(HandoffError::Storage(reason.clone()));
+        }
         if let Some(prep) = &state.preparing {
             #[cfg(test)]
             let _ = prep.held_waiters_tx.send_modify(|count| *count += 1);
@@ -425,6 +464,9 @@ impl ClientAppViewHandoffCoordinator {
         let Some(state) = map.get_mut(&(owner_id.to_owned(), installation_id.to_owned())) else {
             return Err(HandoffError::NotFound("installation not registered".into()));
         };
+        if let Some(reason) = &state.fenced_storage_error {
+            return Err(HandoffError::Storage(reason.clone()));
+        }
         if state.preparing.is_some() {
             return Err(HandoffError::Conflict(REASON_APP_UPDATE_PREPARING.into()));
         }
@@ -504,6 +546,9 @@ impl ClientAppViewHandoffCoordinator {
         let Some(state) = map.get_mut(&(owner_id.to_owned(), installation_id.to_owned())) else {
             return Err(HandoffError::NotFound("installation not registered".into()));
         };
+        if let Some(reason) = &state.fenced_storage_error {
+            return Err(HandoffError::Storage(reason.clone()));
+        }
         if let Some(existing) = &state.preparing {
             if owner_request_id.is_some()
                 && existing.owner_request_id.as_deref() == owner_request_id
@@ -538,13 +583,15 @@ impl ClientAppViewHandoffCoordinator {
         let participants = state.open_views.clone();
         let prepare_saves_open = !participants.is_empty();
         let from_generation = state.active_generation;
-        let (open_done_tx, open_done_rx) = watch::channel(false);
+        let (open_done_tx, open_done_rx) = watch::channel(OpenWaitState::Pending);
         let (progress_tx, _) = watch::channel(0u64);
         #[cfg(test)]
         let (held_waiters_tx, _) = watch::channel(0usize);
         state.preparing = Some(PreparingState {
             handoff_id: handoff_id.clone(),
             owner_request_id: owner_request_id.map(str::to_owned),
+            owner_token: next_handoff_owner_token(),
+            lifecycle_owned: false,
             from_generation,
             next_generation,
             deadline_ms,
@@ -590,6 +637,9 @@ impl ClientAppViewHandoffCoordinator {
         )) else {
             return Err(HandoffError::NotFound("installation not registered".into()));
         };
+        if let Some(reason) = &state.fenced_storage_error {
+            return Err(HandoffError::Storage(reason.clone()));
+        }
 
         let mut active_prepare_handoff: Option<&str> = None;
         let refuse_reason = if state.fenced_generations.contains(&request.key.generation)
@@ -861,7 +911,7 @@ impl ClientAppViewHandoffCoordinator {
         let _ = self
             .store
             .cleanup_handoff_uploads(owner_id, installation_id, &outcome.handoff_id);
-        let _ = open_done_tx.send(true);
+        let _ = open_done_tx.send(OpenWaitState::Released);
         Ok(outcome)
     }
 
@@ -906,7 +956,7 @@ impl ClientAppViewHandoffCoordinator {
         let _ = self
             .store
             .cleanup_handoff_uploads(owner_id, installation_id, &outcome.handoff_id);
-        let _ = open_done_tx.send(true);
+        let _ = open_done_tx.send(OpenWaitState::Released);
         Ok(outcome)
     }
 
@@ -953,7 +1003,7 @@ impl ClientAppViewHandoffCoordinator {
         let _ =
             self.store
                 .cleanup_handoff_uploads(owner_id, installation_id, &timed_out.0.handoff_id);
-        let _ = timed_out.1.send(true);
+        let _ = timed_out.1.send(OpenWaitState::Released);
         Ok(Some(timed_out.0))
     }
 
@@ -1030,6 +1080,164 @@ impl ClientAppViewHandoffCoordinator {
         };
         self.abort_update(owner_id, installation_id, &handoff_id, reason)
             .map(Some)
+    }
+
+    /// Transfers sole ownership of the active `PreparingUpdate` barrier for `request_id`
+    /// into the lifecycle start operation that holds the per-installation start guard.
+    /// Once claimed, a competing install job that hits `Busy` cannot abort the barrier.
+    pub fn claim_handoff_for_lifecycle(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        request_id: &str,
+    ) -> Result<Option<u64>, HandoffError> {
+        let mut map = self
+            .installations
+            .lock()
+            .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+        let Some(state) = map.get_mut(&(owner_id.to_owned(), installation_id.to_owned())) else {
+            return Ok(None);
+        };
+        let Some(prep) = state.preparing.as_mut() else {
+            return Ok(None);
+        };
+        if prep.owner_request_id.as_deref() != Some(request_id) {
+            return Ok(None);
+        }
+        let token = next_handoff_owner_token();
+        prep.owner_token = token;
+        prep.lifecycle_owned = true;
+        Ok(Some(token))
+    }
+
+    /// Aborts the barrier for `handoff_id` ONLY if ownership has NOT yet been transferred
+    /// to a lifecycle start operation or owner thread.
+    pub fn abort_handoff_if_unclaimed(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        handoff_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<Option<AbortOutcome>, HandoffError> {
+        let (outcome, open_done_tx) = {
+            let mut map = self
+                .installations
+                .lock()
+                .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+            let Some(state) = map.get_mut(&(owner_id.to_owned(), installation_id.to_owned()))
+            else {
+                return Ok(None);
+            };
+            let Some(prep) = state.preparing.as_ref() else {
+                return Ok(None);
+            };
+            if prep.handoff_id != handoff_id || prep.lifecycle_owned {
+                return Ok(None);
+            }
+            let prep = state.preparing.take().expect("checked present");
+            (
+                AbortOutcome {
+                    handoff_id: prep.handoff_id,
+                    restored_generation: state.active_generation,
+                    reason: reason.into(),
+                },
+                prep.open_done_tx,
+            )
+        };
+        let _ = self
+            .store
+            .cleanup_handoff_uploads(owner_id, installation_id, &outcome.handoff_id);
+        let _ = open_done_tx.send(OpenWaitState::Released);
+        Ok(Some(outcome))
+    }
+
+    /// Aborts the barrier ONLY if it is still owned by the exact lifecycle start `token`.
+    pub fn abort_handoff_for_token(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        token: u64,
+        reason: impl Into<String>,
+    ) -> Result<Option<AbortOutcome>, HandoffError> {
+        let (outcome, open_done_tx) = {
+            let mut map = self
+                .installations
+                .lock()
+                .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+            let Some(state) = map.get_mut(&(owner_id.to_owned(), installation_id.to_owned()))
+            else {
+                return Ok(None);
+            };
+            let Some(prep) = state.preparing.as_ref() else {
+                return Ok(None);
+            };
+            if prep.owner_token != token {
+                return Ok(None);
+            }
+            let prep = state.preparing.take().expect("checked present");
+            (
+                AbortOutcome {
+                    handoff_id: prep.handoff_id,
+                    restored_generation: state.active_generation,
+                    reason: reason.into(),
+                },
+                prep.open_done_tx,
+            )
+        };
+        let _ = self
+            .store
+            .cleanup_handoff_uploads(owner_id, installation_id, &outcome.handoff_id);
+        let _ = open_done_tx.send(OpenWaitState::Released);
+        Ok(Some(outcome))
+    }
+
+    /// Marks the installation's generation admission fenced after an indeterminate durable
+    /// commit (`CommitUnknown`) and wakes any held `ClientAppView::Open` waiters with a
+    /// typed storage error instead of leaving them stranded or reopening admission.
+    pub fn fence_storage_error(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        request_id: Option<&str>,
+        reason: impl Into<String>,
+    ) -> Result<bool, HandoffError> {
+        let reason = reason.into();
+        let fenced_prep = {
+            let mut map = self
+                .installations
+                .lock()
+                .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+            let state = map
+                .entry((owner_id.to_owned(), installation_id.to_owned()))
+                .or_insert_with(|| InstallationBarrier {
+                    active_generation: 0,
+                    fenced_generations: BTreeSet::new(),
+                    fenced_storage_error: None,
+                    open_views: BTreeSet::new(),
+                    preparing: None,
+                });
+            state.fenced_storage_error = Some(reason);
+            let matches = state.preparing.as_ref().is_some_and(|prep| {
+                request_id.is_none_or(|expected| prep.owner_request_id.as_deref() == Some(expected))
+            });
+            if matches {
+                let prep = state.preparing.take().expect("checked present");
+                state.fenced_generations.insert(prep.from_generation);
+                Some((prep.handoff_id, prep.open_done_tx, prep.progress_tx))
+            } else {
+                None
+            }
+        };
+        if let Some((handoff_id, open_done_tx, progress_tx)) = fenced_prep {
+            let _ = self
+                .store
+                .cleanup_handoff_uploads(owner_id, installation_id, &handoff_id);
+            let _ = open_done_tx.send(OpenWaitState::FencedStorage);
+            let next = progress_tx.borrow().wrapping_add(1);
+            let _ = progress_tx.send(next);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Aborts any active handoff on `(owner_id, installation_id)` (e.g. for direct coordinator tests).
