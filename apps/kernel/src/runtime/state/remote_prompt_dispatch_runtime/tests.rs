@@ -2197,6 +2197,106 @@ mod receipt_reconciliation {
         );
     }
 
+    /// A host-lost failure of the fixture's turn, as the worker reports it.
+    fn lost_worker_termination(reason: &str) -> crate::provider::ProviderRunTermination {
+        let mut termination = crate::provider::ProviderRunTermination::host_lost(
+            reason,
+            crate::session::unix_epoch_ms(),
+        );
+        termination.failure = Some(crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::ProviderCrashed,
+            false,
+            reason,
+        ));
+        termination
+    }
+
+    // Review P2 (#1850 r9): the restart resume reads the pending ending and pauses before it
+    // claims it; the receipt retry finishes the ending meanwhile. The resume then finds nothing
+    // left to finish: one finished event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_overlapping_finishers_of_one_ending_write_one_finished_event() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture =
+            make_receipt_reconciliation_fixture(&relay_url, "overlapping-finishers").await;
+        let session_id = fixture.session_id.clone();
+        let agent_id = fixture.agent_id.clone();
+        let prompt_id = fixture.dispatch.prompt_id.clone();
+        let reason = "The worker restarted while starting this turn, so it may have partly run.";
+        let owned = &fixture.runtime.owned;
+        let mut config = owned.config_projection.snapshot();
+        config.room_agent_tools = true;
+        owned.config_projection.update(config);
+        let binding = owned
+            .agent_store
+            .get_agent(&agent_id)
+            .expect("home agent should exist")
+            .remote_execution()
+            .cloned()
+            .expect("home agent should be leased");
+        let termination = lost_worker_termination(reason);
+        let outcome = termination.failure.clone();
+        owned
+            .commit_remote_prompt_ending(
+                &session_id,
+                &agent_id,
+                &format!("remote-dispatch:{prompt_id}"),
+                Some(termination),
+                outcome,
+                None,
+                Some((&prompt_id, &binding)),
+            )
+            .expect("the ending should commit");
+        let (reached, release) =
+            super::super::super::remote_prompt_ending_runtime::finisher_pause::pause_next(
+                &prompt_id,
+            );
+        let resuming = fixture.runtime.clone();
+        let resume = tokio::spawn(async move {
+            resuming
+                .resume_remote_prompt_settlements_after_restart()
+                .await;
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), reached.notified())
+            .await
+            .expect("the restart resume reaches the ending's claim");
+        fixture
+            .runtime
+            .resume_remote_prompt_settlement(&session_id, &prompt_id)
+            .await
+            .expect("the receipt retry finishes the ending");
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(30), resume)
+            .await
+            .expect("the restart resume ends")
+            .expect("the restart resume does not panic");
+        let finished = owned
+            .durable_state_store
+            .load_events_by_kind("session.remote_prompt_settlement.finished")
+            .expect("durable events should load")
+            .into_iter()
+            .filter(|event| {
+                event
+                    .payload
+                    .get("prompt_id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(prompt_id.as_str())
+            })
+            .count();
+        assert_eq!(finished, 1, "one finished event for the ending");
+        assert_committed_ending_finished(
+            &fixture.runtime,
+            &session_id,
+            &agent_id,
+            &prompt_id,
+            reason,
+            None,
+        );
+    }
+
     // A leased turn fails and its terminal event cannot be written, so its ending stays
     // recorded; its successor then starts and the worker acknowledges it. Finishing the old
     // ending does not put the agent back in Error over that successor.

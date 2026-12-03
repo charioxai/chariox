@@ -265,7 +265,13 @@ impl KernelRuntimeState {
             .owned
             .record_remote_dispatch_rejection_history(settlement)
         {
-            Ok(()) => self.finish_remote_prompt_settlement(settlement).await,
+            Ok(()) => {
+                self.resume_remote_prompt_settlement(
+                    &settlement.session_id,
+                    settlement.prompt.id(),
+                )
+                .await
+            }
             Err(error) => Err(error),
         };
         if let Err(error) = finished {

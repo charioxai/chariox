@@ -1,7 +1,7 @@
 //! What follows the durable ending of a leased turn at its home. The commit that removes the
 //! exact prompt also records its settlement; every effect below checks whether it already
 //! happened, so finishing the record runs them once whether it follows the commit, a retry of
-//! the turn's receipt, or a restart of the home.
+//! the turn's receipt, or a restart of the home. A finisher claims the record before it reads it.
 
 use super::*;
 use crate::durable_state::remote_prompt_settlements::{
@@ -273,12 +273,26 @@ impl KernelRuntimeOwnedState {
 }
 
 impl KernelRuntimeState {
-    /// Finishes the committed ending of `prompt_id`, if the home still holds its record.
+    /// Finishes the committed ending of `prompt_id`, if the home still holds its record. One
+    /// finisher at a time per record, and it reads the record only once it holds it: another
+    /// finisher may have finished it since the caller saw it.
     pub(super) async fn resume_remote_prompt_settlement(
         &self,
         session_id: &str,
         prompt_id: &str,
     ) -> Result<(), DaemonError> {
+        #[cfg(test)]
+        finisher_pause::before_claim(prompt_id).await;
+        let Some(_finisher) = SettlementFinisher::claim(
+            &self.owned.remote_prompt_settlement_finishers,
+            session_id,
+            prompt_id,
+        ) else {
+            return Err(DaemonError::LocalTransport {
+                operation: "finish leased turn ending",
+                message: "another finisher is writing this ending".into(),
+            });
+        };
         let Some(settlement) = self
             .owned
             .durable_state_store
@@ -286,7 +300,7 @@ impl KernelRuntimeState {
         else {
             return Ok(());
         };
-        self.finish_remote_prompt_settlement(&settlement).await
+        self.finish_remote_prompt_settlement_once(&settlement).await
     }
 
     /// A home that stopped after committing a leased turn's ending finishes it now. Its queued
@@ -308,7 +322,10 @@ impl KernelRuntimeState {
             }
         };
         for settlement in pending {
-            if let Err(error) = self.finish_remote_prompt_settlement(&settlement).await {
+            if let Err(error) = self
+                .resume_remote_prompt_settlement(&settlement.session_id, settlement.prompt.id())
+                .await
+            {
                 self.retry_remote_prompt_settlement(&settlement.session_id, settlement.prompt.id());
                 crate::logging::warn_with_fields(
                     "durable_state.recovery",
@@ -361,25 +378,8 @@ impl KernelRuntimeState {
         });
     }
 
-    /// History, task and workflow node of the ended turn, then the record goes. One finisher
-    /// at a time per record, so two never both write a step the other has not marked yet.
-    pub(super) async fn finish_remote_prompt_settlement(
-        &self,
-        settlement: &RemotePromptSettlement,
-    ) -> Result<(), DaemonError> {
-        let Some(_finisher) = SettlementFinisher::claim(
-            &self.owned.remote_prompt_settlement_finishers,
-            &settlement.session_id,
-            settlement.prompt.id(),
-        ) else {
-            return Err(DaemonError::LocalTransport {
-                operation: "finish leased turn ending",
-                message: "another finisher is writing this ending".into(),
-            });
-        };
-        self.finish_remote_prompt_settlement_once(settlement).await
-    }
-
+    /// History, task and workflow node of the ended turn under its claim, then the record
+    /// goes.
     async fn finish_remote_prompt_settlement_once(
         &self,
         settlement: &RemotePromptSettlement,
@@ -478,6 +478,40 @@ impl Drop for SettlementFinisher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod finisher_pause {
+    //! A test holds the next finisher of one ending right before it claims the record.
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    type Pause = (String, Arc<Notify>, Arc<Notify>);
+    static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+
+    /// The next finisher of `prompt_id` notifies the first and waits for the second.
+    pub(in crate::runtime::state) fn pause_next(prompt_id: &str) -> (Arc<Notify>, Arc<Notify>) {
+        let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *PAUSE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+            prompt_id.to_string(),
+            Arc::clone(&reached),
+            Arc::clone(&release),
+        ));
+        (reached, release)
+    }
+
+    pub(super) async fn before_claim(prompt_id: &str) {
+        let paused = PAUSE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|(paused, _, _)| paused == prompt_id);
+        if let Some((_, reached, release)) = paused {
+            reached.notify_one();
+            release.notified().await;
+        }
     }
 }
 
