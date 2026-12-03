@@ -58,7 +58,7 @@ All client secrets are entered directly into the deployment Vault / secret store
 - **Configuration:**
   - Name: `Chariox Mail`
   - Supported account types: **Accounts in any organizational directory (Any Microsoft Entra ID tenant - Multitenant) and personal Microsoft accounts (e.g. Skype, Xbox)**
-  - Platform: **Mobile and desktop applications** -> Redirect URI: `http://localhost` (loopback PKCE, public client; no client secret needed!)
+  - Platform: **Mobile and desktop applications** -> Redirect URI: `http://localhost/oauth/callback` (exact path matching the kernel's `http://localhost:<ephemeral>/oauth/callback` request; Entra ID ignores the ephemeral port while requiring an exact path match; public client, no client secret needed!)
   - API permissions (Delegated, Microsoft Graph / Office 365 Exchange Online):
     - `openid`, `profile`, `email`, `offline_access`
     - `https://outlook.office.com/IMAP.AccessAsUser.All`
@@ -104,7 +104,7 @@ Once Parts 2–4 are ready, the Mail agent runs all blocked cells sequentially o
 | 1 | `mail/M1-ADD-APPPW` | iCloud (or Fastmail) sign-in + 2FA (`popup_browser_region`) + `app_binding_permission` | Agent creates app password, stores in Vault, owner approves binding, syncs mailbox |
 | 2 | `mail/M2-GMAIL-APPPW` | `arroba.fortytwo@gmail.com` sign-in + 2FA (`popup_browser_region`) + `app_binding_permission` | Agent creates Gmail app password, stores in Vault, owner approves binding, syncs & sends |
 | 3 | `mail/M2-GMAIL-OAUTH` | Google unverified app warning ("Advanced -> Continue") + consent (`popup_browser_region`) + `app_binding_permission` | OAuth refresh token in Vault via loopback PKCE; owner approves binding; IMAP/SMTP XOAUTH2 works |
-| 4 | `mail/M2-MS-OAUTH` | Outlook.com consent, then M365 consent (`popup_browser_region`) + `app_binding_permission` | OAuth tokens in Vault via `http://localhost` loopback PKCE; owner approves binding; IMAP/SMTP XOAUTH2 + refresh works |
+| 4 | `mail/M2-MS-OAUTH` | Outlook.com consent, then M365 consent (`popup_browser_region`) + `app_binding_permission` | OAuth tokens in Vault via `http://localhost:<port>/oauth/callback` (registered `http://localhost/oauth/callback`) loopback PKCE; owner approves binding; IMAP/SMTP XOAUTH2 + refresh works |
 | 5 | `mail/M2-BLOCKED` | M365 IMAP-blocked test account consent (`popup_browser_region`) + agent `Question` card | Clear in-app Mail guidance panel (and registered `Question` card during agent setup); zero raw IMAP/OAuth error text; zero unregistered card types |
 | 6 | `mail/M2-YAHOO-OAUTH` | Yahoo consent, then AOL consent (`popup_browser_region`) + `app_binding_permission` | OAuth tokens in Vault via verified kernel-owned redirect; IMAP/SMTP XOAUTH2 works (or explicitly `BLOCKED` -> app password if portal rejects kernel-owned redirects) |
 | 7 | `mail/M1-EVENT-AGENT` | None (re-run with real `ma.gutierrez` Codex agent) | Upgrades `PASS (stand-in)` -> `PASS` |
