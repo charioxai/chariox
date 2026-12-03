@@ -329,7 +329,7 @@ fn sync_back_staging_via_broker(
                 });
             }
             Err(err) => {
-                if published_any {
+                if published_any || err.is_post_publish_uncertain() {
                     return Err(HarnessError::SyncBackPartialFailure {
                         failed_path: rel.clone(),
                         preserved_staging_dir: staging_root.to_path_buf(),
@@ -377,7 +377,7 @@ fn sync_back_staging_via_broker(
                 });
             }
             Err(err) => {
-                if published_any {
+                if published_any || err.is_post_publish_uncertain() {
                     return Err(HarnessError::SyncBackPartialFailure {
                         failed_path: rel.clone(),
                         preserved_staging_dir: staging_root.to_path_buf(),

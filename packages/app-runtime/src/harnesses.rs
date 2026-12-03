@@ -1023,6 +1023,7 @@ impl HarnessSupervisor {
                 | Err(HarnessError::FolderGrant(
                     FolderGrantError::UnsupportedAtomicCas(_)
                         | FolderGrantError::PublishedRecoveryPreserved { .. }
+                        | FolderGrantError::PublishedSyncUncertain(_)
                 ))
         );
         if !preserve_staging {
@@ -1953,5 +1954,257 @@ mod teardown_failure_tests {
             !staging_root.join(&handle.run_id).exists(),
             "staging directory must be cleaned up once revocation teardown succeeds"
         );
+    }
+
+    #[test]
+    fn post_root_exit_teardown_failure_with_live_descendant_returns_promptly_and_retains_run() {
+        let tmp = ScopedTmp::new("post-root-fail");
+        let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+        let workspace = tmp.path().join("workspace");
+        let staging_root = tmp.path().join("staging");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let grant = grants
+            .create_grant(CreateFolderGrant {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                label: "Post Root Fail".to_string(),
+                root_path: workspace.clone(),
+                access_mode: FolderAccessMode::ReadWrite,
+            })
+            .unwrap();
+        let supervisor = HarnessSupervisor::new(grants, staging_root.clone()).unwrap();
+
+        // Harness spawns a detached `sleep 30` descendant (writing its PID to `desc.pid`),
+        // then exits cleanly once `desc.pid` is written!
+        let perl_script = concat!(
+            "use POSIX qw(setsid); ",
+            "my $p = fork(); die unless defined $p; ",
+            "if ($p == 0) { ",
+            "  setsid(); ",
+            "  my $g = fork(); die unless defined $g; ",
+            "  if ($g == 0) { ",
+            "    open my $fh, '>', 'desc.pid' or die; ",
+            "    print $fh $$; close $fh; ",
+            "    exec '/bin/sleep', '30'; ",
+            "  } ",
+            "  exit 0; ",
+            "} ",
+            "while (!-s 'desc.pid') { select(undef, undef, undef, 0.01); } ",
+            "exit 0;"
+        );
+        let handle = supervisor
+            .launch(HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(grant.grant_id.clone()),
+                requires_write: true,
+                app_data_dir: None,
+                program: PathBuf::from("/usr/bin/perl"),
+                args: vec!["-e".to_string(), perl_script.to_string()],
+                env: vec![],
+            })
+            .unwrap();
+
+        #[cfg(target_os = "macos")]
+        let pid_file = staging_root.join(&handle.run_id).join("desc.pid");
+        #[cfg(not(target_os = "macos"))]
+        let pid_file = workspace.join("desc.pid");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut desc_pid: Option<u32> = None;
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    desc_pid = Some(pid);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let desc_pid = desc_pid.expect("detached descendant wrote desc.pid");
+
+        // Inject teardown failure BEFORE `wait_run` collects root exit and attempts descendant
+        // teardown. On Linux, `wait_run` MUST NOT block on `waitpid(subreaper)` while the live
+        // descendant prevents the subreaper from exiting; it must return promptly and retain
+        // the run in `TeardownFailed`.
+        set_teardown_failure(&supervisor, &handle.run_id, true);
+
+        let started = Instant::now();
+        let err = supervisor.wait_run(&handle.run_id).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("injected harness teardown failure"),
+            "unexpected wait_run error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "wait_run blocked after failed post-root descendant teardown ({:?})",
+            started.elapsed()
+        );
+        assert!(
+            supervisor.runs.lock().unwrap().contains_key(&handle.run_id),
+            "run registration must be retained in TeardownFailed after failed post-root teardown"
+        );
+        assert_eq!(
+            unsafe { libc::kill(desc_pid as libc::pid_t, 0) },
+            0,
+            "detached descendant {desc_pid} should still be alive while teardown failed"
+        );
+
+        // Clear teardown failure and retry via `revoke_grant`: must kill & reap the live
+        // descendant (and Linux subreaper), remove registration, clean staging, and succeed.
+        set_teardown_failure(&supervisor, &handle.run_id, false);
+        let receipt = supervisor.revoke_grant("owner-1", &grant.grant_id).unwrap();
+        assert_eq!(receipt.terminated_runs, 1);
+        assert!(
+            !supervisor.runs.lock().unwrap().contains_key(&handle.run_id),
+            "run registration must be removed after verified cleanup"
+        );
+        assert!(
+            !staging_root.join(&handle.run_id).exists(),
+            "staging directory must be cleaned up after verified cleanup"
+        );
+        assert_ne!(
+            unsafe { libc::kill(desc_pid as libc::pid_t, 0) },
+            0,
+            "detached descendant {desc_pid} must be dead after retry teardown succeeds"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn first_publish_uncertain_sync_failure_preserves_staging_for_wait_and_cancel() {
+        struct SyncResetGuard;
+        impl Drop for SyncResetGuard {
+            fn drop(&mut self) {
+                crate::folder_grants::set_inject_post_publish_sync_failure_for_test(false);
+            }
+        }
+
+        let tmp = ScopedTmp::new("first-publish-uncertain");
+        let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+        let workspace = tmp.path().join("workspace");
+        let staging_root = tmp.path().join("staging");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let grant = grants
+            .create_grant(CreateFolderGrant {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                label: "First Publish Uncertain".to_string(),
+                root_path: workspace.clone(),
+                access_mode: FolderAccessMode::ReadWrite,
+            })
+            .unwrap();
+        let supervisor = HarnessSupervisor::new(grants, staging_root).unwrap();
+
+        // Harness creates a SINGLE file (`published_any == false` when it runs!).
+        let handle = supervisor
+            .launch(HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(grant.grant_id),
+                requires_write: true,
+                app_data_dir: None,
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_string(),
+                    "printf 'first-file-payload' > ./first-only.txt".to_string(),
+                ],
+                env: vec![],
+            })
+            .unwrap();
+
+        let entered_publishing = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_publishing = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_t = Arc::clone(&entered_publishing);
+        let release_t = Arc::clone(&release_publishing);
+        let sup_waiter = supervisor.clone();
+        let run_id_waiter = handle.run_id.clone();
+
+        let waiter = std::thread::spawn(move || {
+            let _reset = SyncResetGuard;
+            sup_waiter.wait_run_with_publish_hook(&run_id_waiter, move || {
+                {
+                    let (lock, cv) = &*entered_t;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (lock, cv) = &*release_t;
+                let mut go = lock.lock().unwrap();
+                while !*go {
+                    go = cv.wait(go).unwrap();
+                }
+                // Inject post-rename directory fsync failure (`PublishedSyncUncertain`) on
+                // the VERY FIRST mutation while `published_any == false`!
+                crate::folder_grants::set_inject_post_publish_sync_failure_for_test(true);
+            })
+        });
+
+        {
+            let (lock, cv) = &*entered_publishing;
+            let mut entered = lock.lock().unwrap();
+            while !*entered {
+                entered = cv.wait(entered).unwrap();
+            }
+        }
+
+        let sup_canceller = supervisor.clone();
+        let run_id_canceller = handle.run_id.clone();
+        let canceller = std::thread::spawn(move || sup_canceller.cancel_run(&run_id_canceller));
+        std::thread::sleep(Duration::from_millis(60));
+
+        {
+            let (lock, cv) = &*release_publishing;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        let wait_err = waiter.join().unwrap().unwrap_err();
+        let cancel_err = canceller.join().unwrap().unwrap_err();
+
+        // The first file's atomic rename DID publish to host before fsync failed.
+        assert_eq!(
+            std::fs::read(workspace.join("first-only.txt")).unwrap(),
+            b"first-file-payload"
+        );
+
+        for (label, err) in [("wait_run", wait_err), ("cancel_run", cancel_err)] {
+            assert_eq!(
+                err.code(),
+                "SYNC_BACK_PARTIAL_FAILURE",
+                "{label}: expected SYNC_BACK_PARTIAL_FAILURE on uncertain first publish, got {err:?}"
+            );
+            assert!(
+                err.is_post_publish_uncertain(),
+                "{label}: uncertain first publish must set is_post_publish_uncertain() == true"
+            );
+            match err {
+                HarnessError::SyncBackPartialFailure {
+                    failed_path,
+                    preserved_staging_dir,
+                    reason,
+                } => {
+                    assert_eq!(failed_path, "first-only.txt", "{label}");
+                    assert!(
+                        reason.contains("PUBLISHED_SYNC_UNCERTAIN"),
+                        "{label}: reason must preserve underlying uncertainty: {reason}"
+                    );
+                    assert!(
+                        preserved_staging_dir.exists(),
+                        "{label}: staging directory must be preserved on uncertain first publish"
+                    );
+                    assert_eq!(
+                        std::fs::read(preserved_staging_dir.join("first-only.txt")).unwrap(),
+                        b"first-file-payload",
+                        "{label}: staged file must remain intact inside preserved staging dir"
+                    );
+                }
+                other => panic!("{label}: expected SyncBackPartialFailure, got {other:?}"),
+            }
+        }
     }
 }

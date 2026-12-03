@@ -924,10 +924,35 @@ impl NoOpenWriterGuard {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static INJECT_WRITER_INSPECTION_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+std::thread_local! {
+    static INJECT_POST_PUBLISH_SYNC_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_inject_writer_inspection_failure_for_test(fail: bool) {
+    INJECT_WRITER_INSPECTION_FAILURE.with(|c| c.set(fail));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn set_inject_post_publish_sync_failure_for_test(fail: bool) {
+    INJECT_POST_PUBLISH_SYNC_FAILURE.with(|c| c.set(fail));
+}
+
 fn acquire_no_open_writer_guard(
     fd: RawFd,
     st: &libc::stat,
 ) -> std::result::Result<NoOpenWriterGuard, ()> {
+    #[cfg(test)]
+    if INJECT_WRITER_INSPECTION_FAILURE.with(std::cell::Cell::get) {
+        return Err(());
+    }
+
     #[cfg(target_os = "linux")]
     {
         // On Linux, `F_SETLEASE(F_RDLCK)` atomically verifies kernel-global
@@ -942,9 +967,9 @@ fn acquire_no_open_writer_guard(
             return Err(());
         }
         // Filesystem does not support leases (e.g. EINVAL/EOPNOTSUPP/EACCES): fall back to
-        // scanning `/proc/*/fd` and `/proc/*/maps` for open write descriptors or writable
-        // shared mappings on `(st_dev, st_ino)`.
-        match inode_has_open_writer(st.st_dev, st.st_ino, fd, false) {
+        // fail-closed scanning of `/proc/*/fd` and `/proc/*/maps` for open write descriptors
+        // or writable shared mappings on `(st_dev, st_ino)`.
+        match inode_has_open_writer(st.st_dev, st.st_ino, fd, true) {
             Ok(false) => Ok(NoOpenWriterGuard::ScanVerified),
             Ok(true) | Err(()) => Err(()),
         }
@@ -952,7 +977,7 @@ fn acquire_no_open_writer_guard(
 
     #[cfg(target_os = "macos")]
     {
-        match inode_has_open_writer(st.st_dev, st.st_ino, fd, false) {
+        match inode_has_open_writer(st.st_dev, st.st_ino, fd, true) {
             Ok(false) => Ok(NoOpenWriterGuard::ScanVerified),
             Ok(true) | Err(()) => Err(()),
         }
@@ -966,7 +991,33 @@ fn acquire_no_open_writer_guard(
 }
 
 #[cfg(target_os = "linux")]
+fn is_vanished_proc_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "linux")]
 fn inode_has_open_writer(
+    target_dev: libc::dev_t,
+    target_ino: libc::ino_t,
+    ignore_self_fd: RawFd,
+    check_shared_mmaps: bool,
+) -> std::result::Result<bool, ()> {
+    #[cfg(test)]
+    if INJECT_WRITER_INSPECTION_FAILURE.with(std::cell::Cell::get) {
+        return Err(());
+    }
+    inode_has_open_writer_in_proc_root(
+        Path::new("/proc"),
+        target_dev,
+        target_ino,
+        ignore_self_fd,
+        check_shared_mmaps,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn inode_has_open_writer_in_proc_root(
+    proc_root: &Path,
     target_dev: libc::dev_t,
     target_ino: libc::ino_t,
     ignore_self_fd: RawFd,
@@ -975,7 +1026,7 @@ fn inode_has_open_writer(
     let self_pid = std::process::id();
     let target_dev_major = libc::major(target_dev);
     let target_dev_minor = libc::minor(target_dev);
-    let entries = std::fs::read_dir("/proc").map_err(|_| ())?;
+    let entries = std::fs::read_dir(proc_root).map_err(|_| ())?;
     for entry in entries.flatten() {
         let Some(pid) = entry
             .file_name()
@@ -984,72 +1035,96 @@ fn inode_has_open_writer(
         else {
             continue;
         };
-        if let Ok(fd_dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
-            for fd_entry in fd_dir.flatten() {
-                let Some(fd_num) = fd_entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|s| s.parse::<RawFd>().ok())
-                else {
-                    continue;
-                };
-                if pid == self_pid && fd_num == ignore_self_fd {
-                    continue;
-                }
-                let fd_path = fd_entry.path();
-                let Ok(meta) = std::fs::metadata(&fd_path) else {
-                    continue;
-                };
-                use std::os::unix::fs::MetadataExt;
-                if meta.dev() != target_dev || meta.ino() != target_ino {
-                    continue;
-                }
-                let Ok(info) = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd_num}"))
-                else {
-                    return Err(());
-                };
-                if let Some(flags_line) = info.lines().find_map(|l| l.strip_prefix("flags:")) {
-                    if let Ok(flags) = i32::from_str_radix(flags_line.trim(), 8) {
-                        if (flags & libc::O_ACCMODE) != libc::O_RDONLY {
-                            return Ok(true);
-                        }
-                    }
-                }
-            }
-        }
-        if check_shared_mmaps {
-            if let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) {
-                for line in maps.lines() {
-                    let mut parts = line.split_whitespace();
-                    let (_range, Some(perms), _offset, Some(dev_str), Some(ino_str)) = (
-                        parts.next(),
-                        parts.next(),
-                        parts.next(),
-                        parts.next(),
-                        parts.next(),
-                    ) else {
+        let pid_dir = proc_root.join(pid.to_string());
+        match std::fs::read_dir(pid_dir.join("fd")) {
+            Ok(fd_dir) => {
+                for fd_entry in fd_dir {
+                    let fd_entry = match fd_entry {
+                        Ok(e) => e,
+                        Err(err) if is_vanished_proc_error(&err) => continue,
+                        Err(_) => return Err(()),
+                    };
+                    let Some(fd_num) = fd_entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|s| s.parse::<RawFd>().ok())
+                    else {
                         continue;
                     };
-                    // Shared writable file mapping (`w` + `s`, e.g. `rw-s`).
-                    if !perms.contains('w') || !perms.ends_with('s') {
+                    if pid == self_pid && fd_num == ignore_self_fd {
                         continue;
                     }
-                    let Ok(ino) = ino_str.parse::<u64>() else {
-                        continue;
+                    let fd_path = fd_entry.path();
+                    let meta = match std::fs::metadata(&fd_path) {
+                        Ok(m) => m,
+                        Err(err) if is_vanished_proc_error(&err) => continue,
+                        Err(_) => return Err(()),
                     };
-                    if ino != target_ino {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.dev() != target_dev || meta.ino() != target_ino {
                         continue;
                     }
-                    if let Some((maj_s, min_s)) = dev_str.split_once(':') {
-                        if let (Ok(maj), Ok(min)) = (
-                            u32::from_str_radix(maj_s, 16),
-                            u32::from_str_radix(min_s, 16),
-                        ) {
-                            if maj == target_dev_major && min == target_dev_minor {
+                    let Ok(info) =
+                        std::fs::read_to_string(pid_dir.join("fdinfo").join(fd_num.to_string()))
+                    else {
+                        return Err(());
+                    };
+                    if let Some(flags_line) = info.lines().find_map(|l| l.strip_prefix("flags:")) {
+                        if let Ok(flags) = i32::from_str_radix(flags_line.trim(), 8) {
+                            if (flags & libc::O_ACCMODE) != libc::O_RDONLY {
                                 return Ok(true);
                             }
                         }
                     }
+                }
+            }
+            Err(err) if is_vanished_proc_error(&err) => {}
+            Err(_) => {
+                // Unreadable `/proc/<pid>/fd` (e.g. EACCES/EPERM): fail closed so unlink
+                // safety is never assumed when another process could hold an open writer.
+                return Err(());
+            }
+        }
+        if check_shared_mmaps {
+            match std::fs::read_to_string(pid_dir.join("maps")) {
+                Ok(maps) => {
+                    for line in maps.lines() {
+                        let mut parts = line.split_whitespace();
+                        let (_range, Some(perms), _offset, Some(dev_str), Some(ino_str)) = (
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                        ) else {
+                            continue;
+                        };
+                        // Shared writable file mapping (`w` + `s`, e.g. `rw-s`).
+                        if !perms.contains('w') || !perms.ends_with('s') {
+                            continue;
+                        }
+                        let Ok(ino) = ino_str.parse::<u64>() else {
+                            continue;
+                        };
+                        if ino != target_ino {
+                            continue;
+                        }
+                        if let Some((maj_s, min_s)) = dev_str.split_once(':') {
+                            if let (Ok(maj), Ok(min)) = (
+                                u32::from_str_radix(maj_s, 16),
+                                u32::from_str_radix(min_s, 16),
+                            ) {
+                                if maj == target_dev_major && min == target_dev_minor {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) if is_vanished_proc_error(&err) => {}
+                Err(_) => {
+                    // Unreadable `/proc/<pid>/maps` (e.g. EACCES/EPERM): fail closed.
+                    return Err(());
                 }
             }
         }
@@ -1081,6 +1156,10 @@ fn inode_has_open_writer(
     ignore_self_fd: RawFd,
     check_shared_mmaps: bool,
 ) -> std::result::Result<bool, ()> {
+    #[cfg(test)]
+    if INJECT_WRITER_INSPECTION_FAILURE.with(std::cell::Cell::get) {
+        return Err(());
+    }
     const PROC_UID_ONLY: u32 = 4;
     const PROC_PIDFDVNODEINFO: libc::c_int = 1;
     const PROC_PIDREGIONINFO: libc::c_int = 7;
@@ -1116,8 +1195,15 @@ fn inode_has_open_writer(
         if pid <= 0 {
             continue;
         }
+        clear_errno();
         let fd_bytes =
             unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if fd_bytes <= 0 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if matches!(err, Some(libc::EPERM) | Some(libc::EACCES)) {
+                return Err(());
+            }
+        }
         if fd_bytes > 0 {
             let fd_cap = ((fd_bytes as usize) / fd_entry_size).min(4096) + 8;
             let mut fds = vec![
@@ -1127,6 +1213,7 @@ fn inode_has_open_writer(
                 };
                 fd_cap
             ];
+            clear_errno();
             let actual_fd_bytes = unsafe {
                 libc::proc_pidinfo(
                     pid,
@@ -1136,7 +1223,12 @@ fn inode_has_open_writer(
                     (fds.len() * fd_entry_size) as libc::c_int,
                 )
             };
-            if actual_fd_bytes > 0 {
+            if actual_fd_bytes <= 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if matches!(err, Some(libc::EPERM) | Some(libc::EACCES)) {
+                    return Err(());
+                }
+            } else {
                 let actual_fds = (actual_fd_bytes as usize) / fd_entry_size;
                 for fd_info in &fds[..actual_fds] {
                     if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
@@ -1207,53 +1299,80 @@ fn inode_has_open_writer(
             const _: () = assert!(std::mem::size_of::<MacosVnodeInfoPath>() == 1176);
             const _: () = assert!(std::mem::size_of::<MacosProcRegionWithPathInfo>() == 1272);
 
-            let mut addr: u64 = 0;
-            loop {
-                let mut ri: MacosProcRegionInfo = unsafe { std::mem::zeroed() };
-                clear_errno();
-                let rc = unsafe {
-                    libc::proc_pidinfo(
-                        pid,
-                        PROC_PIDREGIONINFO,
-                        addr,
-                        (&mut ri as *mut MacosProcRegionInfo).cast(),
-                        std::mem::size_of::<MacosProcRegionInfo>() as libc::c_int,
-                    )
-                };
-                if rc <= 0 {
-                    let err = std::io::Error::last_os_error().raw_os_error();
-                    if addr == 0 && matches!(err, Some(libc::EPERM) | Some(libc::EACCES)) {
-                        return Err(());
-                    }
-                    break;
-                }
-                if (ri.pri_max_protection & VM_PROT_WRITE) != 0
-                    && ri.pri_share_mode != SM_COW
-                    && ri.pri_share_mode != SM_EMPTY
-                    && ri.pri_obj_id != 0
-                {
-                    let mut rpi: MacosProcRegionWithPathInfo = unsafe { std::mem::zeroed() };
-                    let prc = unsafe {
+            let mut region_scan_ok = false;
+            for _attempt in 0..3 {
+                let mut addr: u64 = 0;
+                let mut need_retry = false;
+                loop {
+                    let mut ri: MacosProcRegionInfo = unsafe { std::mem::zeroed() };
+                    clear_errno();
+                    let rc = unsafe {
                         libc::proc_pidinfo(
                             pid,
-                            PROC_PIDREGIONPATHINFO,
-                            ri.pri_address,
-                            (&mut rpi as *mut MacosProcRegionWithPathInfo).cast(),
-                            std::mem::size_of::<MacosProcRegionWithPathInfo>() as libc::c_int,
+                            PROC_PIDREGIONINFO,
+                            addr,
+                            (&mut ri as *mut MacosProcRegionInfo).cast(),
+                            std::mem::size_of::<MacosProcRegionInfo>() as libc::c_int,
                         )
                     };
-                    if prc > 0
-                        && rpi.prp_vip.vip_vi.vi_stat.vst_dev == target_dev as u32
-                        && rpi.prp_vip.vip_vi.vi_stat.vst_ino == target_ino
-                    {
-                        return Ok(true);
+                    if rc <= 0 {
+                        let err = std::io::Error::last_os_error().raw_os_error();
+                        if matches!(err, Some(libc::EPERM) | Some(libc::EACCES)) {
+                            return Err(());
+                        }
+                        break;
                     }
+                    if (ri.pri_max_protection & VM_PROT_WRITE) != 0
+                        && ri.pri_share_mode != SM_COW
+                        && ri.pri_share_mode != SM_EMPTY
+                        && ri.pri_obj_id != 0
+                    {
+                        let mut rpi: MacosProcRegionWithPathInfo = unsafe { std::mem::zeroed() };
+                        clear_errno();
+                        let prc = unsafe {
+                            libc::proc_pidinfo(
+                                pid,
+                                PROC_PIDREGIONPATHINFO,
+                                ri.pri_address,
+                                (&mut rpi as *mut MacosProcRegionWithPathInfo).cast(),
+                                std::mem::size_of::<MacosProcRegionWithPathInfo>() as libc::c_int,
+                            )
+                        };
+                        if prc <= 0 {
+                            let err = std::io::Error::last_os_error().raw_os_error();
+                            if err == Some(libc::ESRCH) {
+                                break;
+                            }
+                            if matches!(err, Some(libc::EPERM) | Some(libc::EACCES)) {
+                                return Err(());
+                            }
+                            // A concurrent `munmap`/`execve` between `PROC_PIDREGIONINFO` and
+                            // `PROC_PIDREGIONPATHINFO` can return `EINVAL`/0 transiently;
+                            // restart this PID's region scan before failing closed.
+                            need_retry = true;
+                            break;
+                        }
+                        if rpi.prp_vip.vip_vi.vi_stat.vst_dev == target_dev as u32
+                            && rpi.prp_vip.vip_vi.vi_stat.vst_ino == target_ino
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    let next = ri.pri_address.saturating_add(ri.pri_size);
+                    if next <= addr {
+                        break;
+                    }
+                    addr = next;
                 }
-                let next = ri.pri_address.saturating_add(ri.pri_size);
-                if next <= addr {
+                if !need_retry {
+                    region_scan_ok = true;
                     break;
                 }
-                addr = next;
+            }
+            if !region_scan_ok {
+                // Region-to-vnode resolution remained inconclusive across retries: fail closed
+                // so unlink safety is never assumed when a writable shared mapping cannot be resolved.
+                return Err(());
             }
         }
     }
@@ -1451,6 +1570,12 @@ fn atomic_swap_entries(
 }
 
 pub(super) fn sync_post_publish_fd(fd: RawFd, label: &str) -> Result<()> {
+    #[cfg(all(test, target_os = "macos"))]
+    if INJECT_POST_PUBLISH_SYNC_FAILURE.with(std::cell::Cell::get) {
+        return Err(FolderGrantError::PublishedSyncUncertain(format!(
+            "mutation published before {label} fsync failed: injected post-publish fsync failure"
+        )));
+    }
     fsync_fd(fd).map_err(|err| {
         FolderGrantError::PublishedSyncUncertain(format!(
             "mutation published before {label} fsync failed: {err}"
@@ -1851,3 +1976,58 @@ fn clear_errno() {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn clear_errno() {}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_writer_scan_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn linux_proc_writer_scan_fails_closed_on_unreadable_maps_and_fd() {
+        // When running as root (uid 0), chmod 0o000 is bypassed by CAP_DAC_OVERRIDE;
+        // on non-root Linux hosts, verify genuine EACCES causes fail-closed Err(()).
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let fake_proc =
+            std::env::temp_dir().join(format!("chariox-fake-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_proc);
+        let pid_dir = fake_proc.join("424242");
+        let fd_dir = pid_dir.join("fd");
+        let maps_file = pid_dir.join("maps");
+        std::fs::create_dir_all(&fd_dir).unwrap();
+        std::fs::write(&maps_file, "").unwrap();
+
+        // Readable empty proc entry -> Ok(false).
+        assert_eq!(
+            inode_has_open_writer_in_proc_root(&fake_proc, 1, 2, -1, true),
+            Ok(false)
+        );
+
+        // Unreadable maps (EACCES) -> must fail closed with Err(()).
+        std::fs::set_permissions(&maps_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            inode_has_open_writer_in_proc_root(&fake_proc, 1, 2, -1, true),
+            Err(())
+        );
+        std::fs::set_permissions(&maps_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Unreadable fd dir (EACCES) -> must fail closed with Err(()).
+        std::fs::set_permissions(&fd_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            inode_has_open_writer_in_proc_root(&fake_proc, 1, 2, -1, true),
+            Err(())
+        );
+        std::fs::set_permissions(&fd_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Vanished fd/maps (ENOENT) -> process exited -> Ok(false).
+        std::fs::remove_dir_all(&fd_dir).unwrap();
+        std::fs::remove_file(&maps_file).unwrap();
+        assert_eq!(
+            inode_has_open_writer_in_proc_root(&fake_proc, 1, 2, -1, true),
+            Ok(false)
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_proc);
+    }
+}

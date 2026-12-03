@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
@@ -93,14 +93,25 @@ impl Drop for LinuxCgroup {
 }
 
 struct ExecutionDomainState {
-    root_pid: u32,
+    /// Active numeric PID anchor for the root harness; retired to `None` as soon as the
+    /// root is reaped so retries can never match a reused PID.
+    root_pid: Option<u32>,
+    /// Active PGID anchor (`pgid == root_pid`); retired to `None` as soon as the root is
+    /// reaped so retries can never match a reused process group.
+    root_pgid: Option<u32>,
     #[cfg(target_os = "linux")]
+    /// Active numeric PID anchor for the per-run subreaper; retired to `None` as soon as
+    /// the subreaper is reaped so retries can never match a reused PID.
     subreaper_pid: Option<u32>,
+    #[cfg(target_os = "linux")]
+    subreaper_started: Option<String>,
     #[cfg(target_os = "linux")]
     cgroup: Option<Arc<LinuxCgroup>>,
     #[cfg(target_os = "macos")]
     domain_mach_marker: std::ffi::CString,
     root_started: Option<String>,
+    /// Verified `(pid -> start_time)` member identities; always start-time verified on
+    /// lookup, independent of retired numeric PID/PGID anchors.
     known_members: HashMap<u32, String>,
     #[cfg(test)]
     fail_teardown_for_test: bool,
@@ -140,16 +151,23 @@ impl ExecutionDomainHandle {
     fn new_linux(root_pid: u32, subreaper_pid: u32, cgroup: Option<Arc<LinuxCgroup>>) -> Self {
         let mut known_members = HashMap::new();
         let mut root_started = None;
-        if let Some((snapshot, _)) = snapshot_processes() {
+        let mut subreaper_started = None;
+        let mut ignored_zombies = HashSet::new();
+        if let Some((snapshot, _)) = snapshot_processes(&mut ignored_zombies) {
             if let Some(root) = snapshot.get(&root_pid) {
                 root_started = Some(root.started.clone());
                 known_members.insert(root_pid, root.started.clone());
             }
+            if let Some(sr) = snapshot.get(&subreaper_pid) {
+                subreaper_started = Some(sr.started.clone());
+            }
         }
         Self {
             state: Arc::new(Mutex::new(ExecutionDomainState {
-                root_pid,
+                root_pid: Some(root_pid),
+                root_pgid: Some(root_pid),
                 subreaper_pid: Some(subreaper_pid),
+                subreaper_started,
                 cgroup,
                 root_started,
                 known_members,
@@ -163,7 +181,8 @@ impl ExecutionDomainHandle {
     fn new_unix(root_pid: u32, #[cfg(target_os = "macos")] domain_token: String) -> Self {
         let mut known_members = HashMap::new();
         let mut root_started = None;
-        if let Some((snapshot, _)) = snapshot_processes() {
+        let mut ignored_zombies = HashSet::new();
+        if let Some((snapshot, _)) = snapshot_processes(&mut ignored_zombies) {
             if let Some(root) = snapshot.get(&root_pid) {
                 root_started = Some(root.started.clone());
                 known_members.insert(root_pid, root.started.clone());
@@ -177,7 +196,8 @@ impl ExecutionDomainHandle {
         .expect("hex domain token contains no NUL");
         Self {
             state: Arc::new(Mutex::new(ExecutionDomainState {
-                root_pid,
+                root_pid: Some(root_pid),
+                root_pgid: Some(root_pid),
                 #[cfg(target_os = "macos")]
                 domain_mach_marker,
                 root_started,
@@ -186,6 +206,25 @@ impl ExecutionDomainHandle {
                 fail_teardown_for_test: false,
             })),
         }
+    }
+
+    /// Retires the numeric root PID and PGID anchors once the root has been reaped so
+    /// subsequent retry scans can never seed a reused PID/PGID while verified surviving
+    /// `known_members` (keyed by start identity) remain tracked.
+    pub(super) fn retire_root_anchor(&self) {
+        let mut state = self.state.lock().expect("domain lock poisoned");
+        state.root_pid = None;
+        state.root_pgid = None;
+        state.root_started = None;
+    }
+
+    /// Retires the Linux subreaper PID anchor once the subreaper has been reaped so
+    /// subsequent retry scans can never seed a reused subreaper PID.
+    #[cfg(target_os = "linux")]
+    pub(super) fn retire_subreaper_anchor(&self) {
+        let mut state = self.state.lock().expect("domain lock poisoned");
+        state.subreaper_pid = None;
+        state.subreaper_started = None;
     }
 
     #[cfg(test)]
@@ -225,11 +264,13 @@ impl ExecutionDomainHandle {
                 )));
             }
         }
-        let initial = self.collect_live_members(include_root, root_reaped);
+        let mut known_dead_zombies: HashSet<(u32, String)> = HashSet::new();
+        let initial = self.collect_live_members(include_root, root_reaped, &mut known_dead_zombies);
         if initial.is_clean_and_stable() {
             // Require two consecutive stable empty scans so a member that spawned a child
             // right as it exited during the first scan cannot escape undetected.
-            let confirm = self.collect_live_members(include_root, root_reaped);
+            let confirm =
+                self.collect_live_members(include_root, root_reaped, &mut known_dead_zombies);
             if confirm.is_clean_and_stable() {
                 return Ok(());
             }
@@ -240,7 +281,8 @@ impl ExecutionDomainHandle {
         let deadline = Instant::now() + TERM_GRACE_PERIOD;
         let mut grace_stable_empty = 0usize;
         while Instant::now() < deadline {
-            let scan = self.collect_live_members(include_root, root_reaped);
+            let scan =
+                self.collect_live_members(include_root, root_reaped, &mut known_dead_zombies);
             if scan.is_clean_and_stable() {
                 grace_stable_empty += 1;
                 if grace_stable_empty >= 2 {
@@ -277,7 +319,8 @@ impl ExecutionDomainHandle {
                     cg.try_cgroup_kill();
                 }
             }
-            let scan = self.collect_live_members(include_root, root_reaped);
+            let scan =
+                self.collect_live_members(include_root, root_reaped, &mut known_dead_zombies);
             if scan.is_clean_and_stable() {
                 stable_empty_scans += 1;
                 if stable_empty_scans >= 2 {
@@ -295,9 +338,11 @@ impl ExecutionDomainHandle {
             }
             std::thread::sleep(KILL_POLL_INTERVAL);
         }
-        let final_scan = self.collect_live_members(include_root, root_reaped);
+        let final_scan =
+            self.collect_live_members(include_root, root_reaped, &mut known_dead_zombies);
         if final_scan.is_clean_and_stable() {
-            let confirm = self.collect_live_members(include_root, root_reaped);
+            let confirm =
+                self.collect_live_members(include_root, root_reaped, &mut known_dead_zombies);
             if confirm.is_clean_and_stable() {
                 return Ok(());
             }
@@ -318,16 +363,20 @@ impl ExecutionDomainHandle {
         ))))
     }
 
-    fn collect_live_members(&self, include_root: bool, root_reaped: bool) -> DomainScan {
-        let Some((processes, mut unstable)) = snapshot_processes() else {
+    fn collect_live_members(
+        &self,
+        include_root: bool,
+        root_reaped: bool,
+        known_dead_zombies: &mut HashSet<(u32, String)>,
+    ) -> DomainScan {
+        let Some((processes, mut unstable)) = snapshot_processes(known_dead_zombies) else {
             let mut fallback = Vec::new();
             if include_root && !root_reaped {
                 let state = self.state.lock().expect("domain lock poisoned");
-                if state.root_pid > 1 && state.root_pid != std::process::id() {
-                    fallback.push((
-                        state.root_pid,
-                        state.root_started.clone().unwrap_or_default(),
-                    ));
+                if let Some(root_pid) = state.root_pid {
+                    if root_pid > 1 && root_pid != std::process::id() {
+                        fallback.push((root_pid, state.root_started.clone().unwrap_or_default()));
+                    }
                 }
             }
             return DomainScan {
@@ -341,18 +390,14 @@ impl ExecutionDomainHandle {
 
         let self_pid = std::process::id();
         let mut state = self.state.lock().expect("domain lock poisoned");
-        let root_pid = state.root_pid;
-        if root_pid <= 1 || root_pid == self_pid {
-            return DomainScan {
-                members: Vec::new(),
-                unstable: false,
-                unverified_reason: None,
-            };
-        }
+        let root_pid = state.root_pid.filter(|&pid| pid > 1 && pid != self_pid);
+        let root_pgid = state.root_pgid.filter(|&pgid| pgid > 1 && pgid != self_pid);
         if state.root_started.is_none() && !root_reaped {
-            if let Some(root) = processes.get(&root_pid) {
-                state.root_started = Some(root.started.clone());
-                state.known_members.insert(root_pid, root.started.clone());
+            if let Some(rpid) = root_pid {
+                if let Some(root) = processes.get(&rpid) {
+                    state.root_started = Some(root.started.clone());
+                    state.known_members.insert(rpid, root.started.clone());
+                }
             }
         }
 
@@ -364,26 +409,37 @@ impl ExecutionDomainHandle {
         #[cfg(not(target_os = "macos"))]
         let _ = &mut unstable;
         #[cfg(target_os = "linux")]
-        let subreaper_pid = state.subreaper_pid;
+        let subreaper_pid = state.subreaper_pid.filter(|&sr| sr > 1 && sr != self_pid);
 
-        // 1. Seed with root if its start identity matches.
-        if let Some(root_info) = processes.get(&root_pid) {
-            let matches_root = state
-                .root_started
-                .as_deref()
-                .is_none_or(|expected| expected == root_info.started);
-            if matches_root {
-                domain_pids.insert(root_pid);
+        // 1. Seed with active (unretired) root PID only if its start identity matches.
+        if !root_reaped {
+            if let Some(rpid) = root_pid {
+                if let Some(root_info) = processes.get(&rpid) {
+                    let matches_root = state
+                        .root_started
+                        .as_deref()
+                        .is_none_or(|expected| expected == root_info.started);
+                    if matches_root {
+                        domain_pids.insert(rpid);
+                    }
+                }
             }
         }
 
-        // 2. Linux: seed with per-run subreaper (as PPID anchor for all reparented
-        //    `setsid()`/double-forked descendants) AND all PIDs in the per-run cgroup v2.
+        // 2. Linux: seed with active (unretired) per-run subreaper (verified by start
+        //    identity) as PPID anchor for reparented `setsid()`/double-forked descendants,
+        //    AND all PIDs in the per-run cgroup v2.
         #[cfg(target_os = "linux")]
         {
             if let Some(sr) = subreaper_pid {
-                if sr > 1 && sr != self_pid && processes.contains_key(&sr) {
-                    domain_pids.insert(sr);
+                if let Some(sr_info) = processes.get(&sr) {
+                    let matches_sr = state
+                        .subreaper_started
+                        .as_deref()
+                        .is_none_or(|expected| expected == sr_info.started);
+                    if matches_sr {
+                        domain_pids.insert(sr);
+                    }
                 }
             }
             if let Some(cg) = &state.cgroup {
@@ -395,17 +451,20 @@ impl ExecutionDomainHandle {
             }
         }
 
-        // 3. While root_pid (or its subreaper) is unreaped, its private process group
-        //    (pgid == root_pid) is exclusively owned by this harness domain.
+        // 3. While root_pid is unreaped and unretired, its private process group
+        //    (`pgid == root_pgid`) is exclusively owned by this harness domain.
         if !root_reaped {
-            for (&pid, info) in &processes {
-                if pid > 1 && pid != self_pid && info.pgid == root_pid {
-                    domain_pids.insert(pid);
+            if let Some(pgid) = root_pgid {
+                for (&pid, info) in &processes {
+                    if pid > 1 && pid != self_pid && info.pgid == pgid {
+                        domain_pids.insert(pid);
+                    }
                 }
             }
         }
 
-        // 4. Retain any previously observed domain member whose start identity still matches.
+        // 4. Retain any previously observed domain member whose start identity still matches
+        //    (completely independent of retired numeric root/subreaper PID/PGID anchors).
         for (&pid, expected_started) in &state.known_members {
             if pid > 1 && pid != self_pid {
                 if let Some(info) = processes.get(&pid) {
@@ -490,7 +549,7 @@ impl ExecutionDomainHandle {
 
         let mut live: Vec<(u32, String)> = domain_pids
             .into_iter()
-            .filter(|&pid| include_root || pid != root_pid)
+            .filter(|&pid| include_root || Some(pid) != root_pid)
             .filter_map(|pid| {
                 let info = processes.get(&pid)?;
                 if info.is_zombie {
@@ -501,8 +560,8 @@ impl ExecutionDomainHandle {
             .collect();
         // Signal descendants before the root leader (higher PIDs first, root last).
         live.sort_by(|(a, _), (b, _)| {
-            let a_is_root = *a == root_pid;
-            let b_is_root = *b == root_pid;
+            let a_is_root = Some(*a) == root_pid;
+            let b_is_root = Some(*b) == root_pid;
             a_is_root.cmp(&b_is_root).then_with(|| b.cmp(a))
         });
         DomainScan {
@@ -738,6 +797,9 @@ mod platform {
                 stdout_r: self.stdout_r.take(),
                 stderr_r: self.stderr_r.take(),
                 keepalive_w: self.keepalive_w.take(),
+                saved_root_status: None,
+                saved_stdout: Vec::new(),
+                saved_stderr: Vec::new(),
                 reaped: false,
                 domain,
             };
@@ -781,6 +843,9 @@ mod platform {
         stdout_r: Option<OwnedFd>,
         stderr_r: Option<OwnedFd>,
         keepalive_w: Option<OwnedFd>,
+        saved_root_status: Option<i32>,
+        saved_stdout: Vec<u8>,
+        saved_stderr: Vec<u8>,
         reaped: bool,
         domain: ExecutionDomainHandle,
     }
@@ -792,6 +857,8 @@ mod platform {
                 self.keepalive_w.take();
                 let _ = waitpid_reap_status(self.subreaper_pid);
                 self.reaped = true;
+                self.domain.retire_subreaper_anchor();
+                self.domain.retire_root_anchor();
             }
         }
     }
@@ -808,25 +875,37 @@ mod platform {
         /// Waits for `H` to exit (`status_r` written by subreaper `S`), terminates any
         /// lingering/reparented descendants under `S`, reaps `S` (proving `ECHILD`, i.e.
         /// zero descendants remain), and collects stdout/stderr with a bounded drain timeout.
-        /// Fails loudly if `status_r` hits EOF without an explicit 4-byte child exit status
+        /// Fails loudly if `status_r` hits EOF without an explicit 4-byte child exit status,
+        /// if descendant teardown fails (returning promptly without blocking on `waitpid(S)`),
         /// or if `S` itself exits abnormally.
         pub(in super::super) fn wait_output(&mut self) -> Result<ProcessOutput> {
             if self.reaped {
+                let (exit_code, signal) = self
+                    .saved_root_status
+                    .map(|raw| {
+                        let st = ExitStatus::from_raw(raw);
+                        (st.code(), st.signal())
+                    })
+                    .unwrap_or((None, None));
                 return Ok(ProcessOutput {
-                    exit_code: None,
-                    signal: None,
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
+                    exit_code,
+                    signal,
+                    stdout: std::mem::take(&mut self.saved_stdout),
+                    stderr: std::mem::take(&mut self.saved_stderr),
                 });
             }
             let stdout_reader = self.stdout_r.take().map(BoundedPipeReader::spawn);
             let stderr_reader = self.stderr_r.take().map(BoundedPipeReader::spawn);
 
-            let mut wstatus_opt = None;
-            if let Some(status_r) = self.status_r.take() {
-                let mut buf = [0u8; 4];
-                if read_exact_fd(status_r.as_raw_fd(), &mut buf)? == 4 {
-                    wstatus_opt = Some(i32::from_ne_bytes(buf));
+            let mut wstatus_opt = self.saved_root_status;
+            if wstatus_opt.is_none() {
+                if let Some(status_r) = self.status_r.take() {
+                    let mut buf = [0u8; 4];
+                    if read_exact_fd(status_r.as_raw_fd(), &mut buf)? == 4 {
+                        let raw = i32::from_ne_bytes(buf);
+                        self.saved_root_status = Some(raw);
+                        wstatus_opt = Some(raw);
+                    }
                 }
             }
 
@@ -837,6 +916,8 @@ mod platform {
                 let _ = waitpid_reap_status(self.subreaper_pid);
                 self.keepalive_w.take();
                 self.reaped = true;
+                self.domain.retire_subreaper_anchor();
+                self.domain.retire_root_anchor();
                 let _ = stdout_reader.map(|r| r.collect_bounded(PIPE_DRAIN_TIMEOUT));
                 let _ = stderr_reader.map(|r| r.collect_bounded(PIPE_DRAIN_TIMEOUT));
                 return Err(HarnessError::Io(io::Error::new(
@@ -845,21 +926,46 @@ mod platform {
                 )));
             }
 
+            // Root `H` has exited and been reaped by `S`: immediately retire the root PID/PGID
+            // anchors so no retry scan can ever seed a reused root PID/PGID.
+            self.domain.retire_root_anchor();
+
             // Terminate any lingering or reparented (`setsid()` / double-fork) descendants
             // still attached to our per-run subreaper before waiting for `S` to exit.
-            let teardown_res = self.domain.terminate_non_root_descendants();
+            if let Err(err) = self.domain.terminate_non_root_descendants() {
+                // Do NOT block on `waitpid(subreaper)` while a descendant may still be alive
+                // and `keepalive_w` is still open: perform a non-blocking `WNOHANG` check only,
+                // preserve any collected output and root exit status, and return promptly so
+                // `wait_run` transitions to `TeardownFailed` and unblocks callers.
+                if waitpid_try_reap_status(self.subreaper_pid).is_some() {
+                    self.keepalive_w.take();
+                    self.reaped = true;
+                    self.domain.retire_subreaper_anchor();
+                }
+                if let Some(r) = stdout_reader {
+                    self.saved_stdout
+                        .extend_from_slice(&r.collect_bounded(Duration::from_millis(50)));
+                }
+                if let Some(r) = stderr_reader {
+                    self.saved_stderr
+                        .extend_from_slice(&r.collect_bounded(Duration::from_millis(50)));
+                }
+                return Err(err);
+            }
+
             let subreaper_status = waitpid_reap_status(self.subreaper_pid);
             self.keepalive_w.take();
             self.reaped = true;
+            self.domain.retire_subreaper_anchor();
 
-            let stdout = stdout_reader
-                .map(|r| r.collect_bounded(PIPE_DRAIN_TIMEOUT))
-                .unwrap_or_default();
-            let stderr = stderr_reader
-                .map(|r| r.collect_bounded(PIPE_DRAIN_TIMEOUT))
-                .unwrap_or_default();
-
-            teardown_res?;
+            if let Some(r) = stdout_reader {
+                self.saved_stdout
+                    .extend_from_slice(&r.collect_bounded(PIPE_DRAIN_TIMEOUT));
+            }
+            if let Some(r) = stderr_reader {
+                self.saved_stderr
+                    .extend_from_slice(&r.collect_bounded(PIPE_DRAIN_TIMEOUT));
+            }
 
             if let Some(sr_status) = subreaper_status {
                 if !sr_status.success() {
@@ -878,8 +984,8 @@ mod platform {
             Ok(ProcessOutput {
                 exit_code,
                 signal,
-                stdout,
-                stderr,
+                stdout: std::mem::take(&mut self.saved_stdout),
+                stderr: std::mem::take(&mut self.saved_stderr),
             })
         }
 
@@ -887,37 +993,52 @@ mod platform {
         /// reaps the per-run subreaper `S` (guaranteeing zero surviving processes), and
         /// drains any buffered output non-blockingly.
         pub(in super::super) fn terminate_and_wait(&mut self) -> Result<ProcessOutput> {
+            if self.reaped {
+                // Ensure numeric anchors are retired before any retry scan against verified
+                // surviving `known_members` or cgroup entries.
+                self.domain.retire_subreaper_anchor();
+                self.domain.retire_root_anchor();
+            }
             self.domain.terminate_all()?;
             if self.reaped {
+                let (exit_code, signal) = self
+                    .saved_root_status
+                    .map(|raw| {
+                        let st = ExitStatus::from_raw(raw);
+                        (st.code(), st.signal())
+                    })
+                    .unwrap_or((None, None));
                 return Ok(ProcessOutput {
-                    exit_code: None,
-                    signal: None,
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
+                    exit_code,
+                    signal,
+                    stdout: std::mem::take(&mut self.saved_stdout),
+                    stderr: std::mem::take(&mut self.saved_stderr),
                 });
             }
             self.keepalive_w.take();
             let _ = waitpid_reap_status(self.subreaper_pid);
             self.reaped = true;
+            self.domain.retire_subreaper_anchor();
+            self.domain.retire_root_anchor();
 
-            let mut wstatus_opt = None;
-            if let Some(status_r) = self.status_r.take() {
-                let bytes = drain_fd_nonblocking(status_r);
-                if bytes.len() >= 4 {
-                    wstatus_opt =
-                        Some(i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+            let mut wstatus_opt = self.saved_root_status;
+            if wstatus_opt.is_none() {
+                if let Some(status_r) = self.status_r.take() {
+                    let bytes = drain_fd_nonblocking(status_r);
+                    if bytes.len() >= 4 {
+                        wstatus_opt =
+                            Some(i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                    }
                 }
             }
-            let stdout = self
-                .stdout_r
-                .take()
-                .map(drain_fd_nonblocking)
-                .unwrap_or_default();
-            let stderr = self
-                .stderr_r
-                .take()
-                .map(drain_fd_nonblocking)
-                .unwrap_or_default();
+            let mut stdout = std::mem::take(&mut self.saved_stdout);
+            if let Some(r) = self.stdout_r.take() {
+                stdout.extend_from_slice(&drain_fd_nonblocking(r));
+            }
+            let mut stderr = std::mem::take(&mut self.saved_stderr);
+            if let Some(r) = self.stderr_r.take() {
+                stderr.extend_from_slice(&drain_fd_nonblocking(r));
+            }
 
             let (exit_code, signal) = wstatus_opt
                 .map(|raw| {
@@ -932,6 +1053,27 @@ mod platform {
                 stdout,
                 stderr,
             })
+        }
+    }
+
+    fn waitpid_try_reap_status(pid: libc::pid_t) -> Option<ExitStatus> {
+        if pid <= 1 {
+            return None;
+        }
+        loop {
+            let mut status: libc::c_int = 0;
+            let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if rc > 0 {
+                return Some(ExitStatus::from_raw(status));
+            }
+            if rc == 0 {
+                return None;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
         }
     }
 
@@ -1738,6 +1880,7 @@ mod platform {
                 .map(|r| r.collect_bounded(PIPE_DRAIN_TIMEOUT))
                 .unwrap_or_default();
             let status = child.wait()?;
+            self.domain.retire_root_anchor();
             teardown_res?;
             Ok(ProcessOutput {
                 exit_code: status.code(),
@@ -1748,12 +1891,17 @@ mod platform {
         }
 
         pub(in super::super) fn terminate_and_wait(&mut self) -> Result<ProcessOutput> {
+            if self.child.is_none() {
+                self.domain.retire_root_anchor();
+            }
             if let Err(err) = self.domain.terminate_all() {
                 if let Some(mut child) = self.child.take() {
                     if child.try_wait().ok().flatten().is_none() {
                         // Keep unreaped live child so subsequent retry can kill & reap it
                         // without blocking indefinitely here.
                         self.child = Some(child);
+                    } else {
+                        self.domain.retire_root_anchor();
                     }
                 }
                 return Err(err);
@@ -1770,6 +1918,7 @@ mod platform {
             let stderr_fd = child.stderr.take().map(OwnedFd::from);
 
             let status = child.wait()?;
+            self.domain.retire_root_anchor();
             let stdout = stdout_fd.map(drain_fd_nonblocking).unwrap_or_default();
             let stderr = stderr_fd.map(drain_fd_nonblocking).unwrap_or_default();
 
@@ -2020,20 +2169,19 @@ fn macos_proc_bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     }
 }
 
-/// Checks via `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID, pid)` whether `pid` is an
-/// already-dead unreaped zombie (`p_stat == SZOMB`). On macOS XNU, `proc_listpids`
-/// still returns unreaped zombies while `proc_pidinfo(PROC_PIDTBSDINFO)` returns `0`
-/// (`ESRCH`) for them; distinguishing zombies from truly disappeared live processes
-/// prevents our own unreaped root child from falsely flagging scans as unstable.
+/// Queries `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID, pid)` for an unreaped zombie's
+/// start identity (`"{tv_sec}:{tv_usec}"`). Returns `Some(started)` iff `pid` is currently
+/// an unreaped zombie (`p_stat == SZOMB`), and `None` if it is live, disappeared, or
+/// unreadable. Used to distinguish newly-transitioned zombies (which MUST mark a scan
+/// `unstable = true` so a departing spawner cannot hide its successor) from zombies that
+/// were already known-dead in a prior scan iteration.
 #[cfg(target_os = "macos")]
-fn macos_pid_is_zombie(pid: u32) -> bool {
+fn macos_zombie_identity(pid: u32) -> Option<String> {
     const KINFO_PROC_SIZE: usize = 648;
     const KP_PROC_P_STAT_OFFSET: usize = 36;
-    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
+    let raw_pid = libc::pid_t::try_from(pid).ok()?;
     if raw_pid <= 0 {
-        return false;
+        return None;
     }
     let mut mib = [
         libc::CTL_KERN,
@@ -2053,7 +2201,13 @@ fn macos_pid_is_zombie(pid: u32) -> bool {
             0,
         )
     };
-    rc == 0 && len == KINFO_PROC_SIZE && u32::from(buf[KP_PROC_P_STAT_OFFSET]) == MACOS_SZOMB
+    if rc == 0 && len == KINFO_PROC_SIZE && u32::from(buf[KP_PROC_P_STAT_OFFSET]) == MACOS_SZOMB {
+        let tv_sec = i64::from_ne_bytes(buf[0..8].try_into().ok()?);
+        let tv_usec = i32::from_ne_bytes(buf[8..12].try_into().ok()?);
+        Some(format!("{tv_sec}:{tv_usec}"))
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2213,8 +2367,14 @@ fn macos_pid_in_seatbelt_domain(
 }
 
 /// Snapshots live processes, returning `(process_map, unstable)` where `unstable == true`
-/// indicates an enumerated process disappeared before its metadata could be inspected.
-fn snapshot_processes() -> Option<(BTreeMap<u32, ProcInfo>, bool)> {
+/// indicates an enumerated process disappeared or newly transitioned into a zombie before
+/// metadata/policy inspection could confirm quiescence.
+fn snapshot_processes(
+    known_dead_zombies: &mut HashSet<(u32, String)>,
+) -> Option<(BTreeMap<u32, ProcInfo>, bool)> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = known_dead_zombies;
+
     #[cfg(target_os = "linux")]
     {
         let mut out = BTreeMap::new();
@@ -2267,23 +2427,33 @@ fn snapshot_processes() -> Option<(BTreeMap<u32, ProcInfo>, bool)> {
             }
             let pid = raw_pid as u32;
             let Some(bsd) = macos_proc_bsd_info(pid) else {
-                // On macOS XNU, `proc_listpids` still includes unreaped zombies while
-                // `proc_pidinfo(PROC_PIDTBSDINFO)` returns 0 for them. Only mark the scan
-                // unstable when an enumerated PID actually vanished or failed inspection
-                // without being an already-dead zombie.
-                if !macos_pid_is_zombie(pid) {
+                // On macOS XNU, `proc_listpids` includes unreaped zombies while
+                // `proc_pidinfo(PROC_PIDTBSDINFO)` returns 0 for them. If this PID is a
+                // NEWLY observed zombie (not already known-dead in an earlier scan), mark
+                // `unstable = true` so a member that spawned a successor and exited right
+                // after enumeration cannot hide behind a clean confirmation scan!
+                if let Some(zombie_started) = macos_zombie_identity(pid) {
+                    if known_dead_zombies.insert((pid, zombie_started)) {
+                        unstable = true;
+                    }
+                } else {
                     unstable = true;
                 }
                 continue;
             };
+            let started = macos_format_started(&bsd);
+            let is_zombie = bsd.pbi_status == MACOS_SZOMB;
+            if is_zombie && known_dead_zombies.insert((pid, started.clone())) {
+                unstable = true;
+            }
             out.insert(
                 pid,
                 ProcInfo {
                     ppid: bsd.pbi_ppid,
                     pgid: bsd.pbi_pgid,
                     uid: bsd.pbi_uid,
-                    started: macos_format_started(&bsd),
-                    is_zombie: bsd.pbi_status == MACOS_SZOMB,
+                    started,
+                    is_zombie,
                 },
             );
         }
@@ -2793,6 +2963,129 @@ mod tests {
         assert!(
             gone,
             "adopted descendant PID {desc_pid} survived simulated kernel exit!"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_newly_observed_zombie_marks_scan_unstable_until_known_dead() {
+        // Spawn a short-lived child and let it exit WITHOUT reaping so it sits as a real
+        // macOS zombie (`p_stat == SZOMB`) in `proc_listpids(PROC_UID_ONLY)`.
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn short-lived child");
+        let zpid = child.id();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut zombie_id = None;
+        while Instant::now() < deadline {
+            if let Some(id) = macos_zombie_identity(zpid) {
+                zombie_id = Some(id);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let zombie_id = zombie_id.expect("unreaped child must become a macOS zombie");
+
+        let mut known_dead_zombies = HashSet::new();
+        let (_, unstable_first) =
+            snapshot_processes(&mut known_dead_zombies).expect("first macOS process snapshot");
+        assert!(
+            unstable_first,
+            "first scan observing a newly-transitioned zombie PID {zpid} must mark unstable = true"
+        );
+        assert!(
+            known_dead_zombies.contains(&(zpid, zombie_id.clone())),
+            "observed zombie (pid, start_time) must be recorded as known-dead for subsequent scans"
+        );
+
+        // Subsequent scans with the SAME pre-existing zombie still unreaped must be able to
+        // settle (`unstable == false`) rather than looping forever (allow a couple retries in
+        // case an unrelated background process happens to exit at the same millisecond).
+        let mut settled = false;
+        for _ in 0..5 {
+            let (_, unstable_next) =
+                snapshot_processes(&mut known_dead_zombies).expect("follow-up snapshot");
+            if !unstable_next {
+                settled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.wait();
+        assert!(
+            settled,
+            "already-known-dead zombie PID {zpid} must not keep follow-up scans permanently unstable"
+        );
+    }
+
+    #[test]
+    fn retired_root_and_subreaper_anchors_are_not_reseeded_while_known_members_persist() {
+        // Spawn an unrelated "reused" child whose PID we pretend was previously our root_pid
+        // (and on Linux, subreaper_pid), plus a second verified known member. After retiring
+        // the numeric anchors, `collect_live_members` MUST NOT seed the retired PID/PGID
+        // while STILL surfacing the start-time-verified known member.
+        let mut unrelated = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn unrelated process");
+        let mut survivor = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn survivor process");
+        let unrelated_pid = unrelated.id();
+        let survivor_pid = survivor.id();
+
+        let mut zombies = HashSet::new();
+        let (snap, _) = snapshot_processes(&mut zombies).expect("snapshot");
+        let survivor_started = snap
+            .get(&survivor_pid)
+            .expect("survivor in snapshot")
+            .started
+            .clone();
+
+        let mut known = HashMap::new();
+        known.insert(survivor_pid, survivor_started);
+        let domain = ExecutionDomainHandle {
+            state: Arc::new(Mutex::new(ExecutionDomainState {
+                root_pid: Some(unrelated_pid),
+                root_pgid: Some(unrelated_pid),
+                #[cfg(target_os = "linux")]
+                subreaper_pid: Some(unrelated_pid),
+                #[cfg(target_os = "linux")]
+                subreaper_started: None,
+                #[cfg(target_os = "linux")]
+                cgroup: None,
+                #[cfg(target_os = "macos")]
+                domain_mach_marker: std::ffi::CString::new(format!(
+                    "{}00000000000000000000000000000000",
+                    crate::harnesses::containment::MACOS_DOMAIN_MACH_PREFIX
+                ))
+                .unwrap(),
+                root_started: None,
+                known_members: known,
+                fail_teardown_for_test: false,
+            })),
+        };
+
+        domain.retire_root_anchor();
+        #[cfg(target_os = "linux")]
+        domain.retire_subreaper_anchor();
+
+        let scan = domain.collect_live_members(true, false, &mut zombies);
+        let found_pids: Vec<u32> = scan.members.iter().map(|(pid, _)| *pid).collect();
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+        let _ = survivor.kill();
+        let _ = survivor.wait();
+
+        assert!(
+            !found_pids.contains(&unrelated_pid),
+            "retired root/subreaper PID {unrelated_pid} must never be re-seeded on retry: {found_pids:?}"
+        );
+        assert!(
+            found_pids.contains(&survivor_pid),
+            "verified known_members entry {survivor_pid} must remain tracked after anchor retirement: {found_pids:?}"
         );
     }
 }

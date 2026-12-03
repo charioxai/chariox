@@ -991,6 +991,9 @@ fn validate_id(value: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use fs_broker::set_inject_post_publish_sync_failure_for_test;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1001,5 +1004,102 @@ mod tests {
         assert_eq!(err.code(), "PUBLISHED_SYNC_UNCERTAIN");
         assert!(err.is_post_publish_uncertain());
         assert!(!FolderGrantError::GrantRevoked.is_post_publish_uncertain());
+    }
+
+    #[test]
+    fn writer_inspection_failure_preserves_displaced_inode_under_visible_recovery_path() {
+        use sha2::{Digest, Sha256};
+
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                fs_broker::set_inject_writer_inspection_failure_for_test(false);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "chariox-writer-inspect-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let granted = dir.join("workspace");
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::write(granted.join("doc.md"), b"v1-base").unwrap();
+        std::fs::write(granted.join("del.md"), b"v1-base").unwrap();
+        let v1_hash: [u8; 32] = Sha256::digest(b"v1-base").into();
+
+        let store = FolderGrantStore::open(&dir.join("grants.sqlite")).unwrap();
+        let grant = store
+            .create_grant(CreateFolderGrant {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                label: "Writer Inspect Fail".to_string(),
+                root_path: granted.clone(),
+                access_mode: FolderAccessMode::ReadWrite,
+            })
+            .unwrap();
+
+        let _reset = ResetGuard;
+        fs_broker::set_inject_writer_inspection_failure_for_test(true);
+
+        // Write CAS: inspection fails -> displaced inode MUST be preserved at visible recovery path.
+        let write_err = store
+            .write_file_if_base_matches(
+                "owner-1",
+                "inst-1",
+                &grant.grant_id,
+                "doc.md",
+                b"harness-v2",
+                Some(v1_hash),
+            )
+            .unwrap_err();
+        assert_eq!(write_err.code(), "PUBLISHED_RECOVERY_PRESERVED");
+        assert!(write_err.is_post_publish_uncertain());
+        let write_recovery = match write_err {
+            FolderGrantError::PublishedRecoveryPreserved {
+                path,
+                recovery_path,
+                ..
+            } => {
+                assert_eq!(path, "doc.md");
+                recovery_path
+            }
+            other => panic!("expected PublishedRecoveryPreserved, got {other:?}"),
+        };
+        assert_eq!(
+            std::fs::read(granted.join("doc.md")).unwrap(),
+            b"harness-v2"
+        );
+        assert_eq!(
+            std::fs::read(granted.join(&write_recovery)).unwrap(),
+            b"v1-base",
+            "displaced inode must be preserved at visible recovery path when writer inspection fails"
+        );
+
+        // Remove CAS: inspection fails -> displaced inode MUST be preserved at visible recovery path.
+        let remove_err = store
+            .remove_file_if_base_matches("owner-1", "inst-1", &grant.grant_id, "del.md", v1_hash)
+            .unwrap_err();
+        assert_eq!(remove_err.code(), "PUBLISHED_RECOVERY_PRESERVED");
+        assert!(remove_err.is_post_publish_uncertain());
+        let del_recovery = match remove_err {
+            FolderGrantError::PublishedRecoveryPreserved {
+                path,
+                recovery_path,
+                ..
+            } => {
+                assert_eq!(path, "del.md");
+                recovery_path
+            }
+            other => panic!("expected PublishedRecoveryPreserved, got {other:?}"),
+        };
+        assert!(!granted.join("del.md").exists());
+        assert_eq!(
+            std::fs::read(granted.join(&del_recovery)).unwrap(),
+            b"v1-base",
+            "quarantined inode must be preserved at visible recovery path when writer inspection fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
