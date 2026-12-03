@@ -37,6 +37,14 @@ pub(crate) struct EndedTurnSettlement {
     pub(crate) failure: Option<crate::provider::TurnOutcome>,
 }
 
+/// A held ended turn in a durable checkpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HeldEndedTurn {
+    pub(crate) session_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) ended_turn: EndedTurnSettlement,
+}
+
 impl DurablePromptStateEventPayload {
     pub(crate) fn decode(payload: &str) -> Result<Self, serde_json::Error> {
         let mut state: Self = serde_json::from_str(payload)?;
@@ -44,7 +52,14 @@ impl DurablePromptStateEventPayload {
         Ok(state)
     }
 
-    pub(crate) fn capture(session: &RuntimeSession, agent_id: &str) -> Self {
+    /// The agent's stored prompt state: the Room's turns and the ended turn `prompts` holds until
+    /// its settlement is published. Every prompt-state append is built here, so no writer drops a
+    /// held settlement and replay clears one only from a state written after its publication.
+    pub(crate) fn capture(
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompts: &crate::runtime::prompt_state::PromptStateOwner,
+    ) -> Self {
         let active_prompt = session.active_prompt_for_agent(agent_id).cloned();
         let queued_prompts = session
             .queued_prompts_for_agent(agent_id)
@@ -67,7 +82,7 @@ impl DurablePromptStateEventPayload {
                 .iter()
                 .find(|agent| agent.id() == agent_id)
                 .and_then(|agent| agent.last_prompt_sent_at_ms()),
-            ended_turn: None,
+            ended_turn: prompts.held_ended_turn(session.id(), agent_id),
         }
     }
 
@@ -91,22 +106,14 @@ impl DurablePromptStateEventPayload {
 
 pub(crate) fn append_durable_prompt_state_event(
     store: &DurableKernelStateStore,
+    prompts: &crate::runtime::prompt_state::PromptStateOwner,
     session: &RuntimeSession,
     agent_id: &str,
 ) -> Result<(), DaemonError> {
-    append_durable_prompt_state_event_ending(store, session, agent_id, None)
-}
-
-/// The agent's prompt state, with the turn it ended whose settlement is not published yet.
-pub(crate) fn append_durable_prompt_state_event_ending(
-    store: &DurableKernelStateStore,
-    session: &RuntimeSession,
-    agent_id: &str,
-    ended_turn: Option<&EndedTurnSettlement>,
-) -> Result<(), DaemonError> {
-    let mut payload = DurablePromptStateEventPayload::capture(session, agent_id);
-    payload.ended_turn = ended_turn.cloned();
-    let payload = serde_json::to_value(payload).map_err(|error| DaemonError::LocalTransport {
+    let payload = serde_json::to_value(DurablePromptStateEventPayload::capture(
+        session, agent_id, prompts,
+    ))
+    .map_err(|error| DaemonError::LocalTransport {
         operation: "durable_state.encode_prompt_state_event",
         message: error.to_string(),
     })?;
@@ -160,9 +167,12 @@ mod tests {
             std::collections::VecDeque::new(),
         );
 
-        let encoded =
-            serde_json::to_value(DurablePromptStateEventPayload::capture(&session, "agent-1"))
-                .expect("event should encode");
+        let encoded = serde_json::to_value(DurablePromptStateEventPayload::capture(
+            &session,
+            "agent-1",
+            &crate::runtime::prompt_state::PromptStateOwner::default(),
+        ))
+        .expect("event should encode");
         assert_eq!(encoded["private_states"][0]["delivery_phase"], "delivered");
         assert_eq!(encoded["private_states"][0]["source_client_id"], "client-1");
         assert_eq!(encoded["private_states"][0]["source_user_id"], "user-1");

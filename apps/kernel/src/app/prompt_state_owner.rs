@@ -492,6 +492,7 @@ impl DaemonApp {
         if !self.sessions.is_ephemeral_session(session_id) {
             crate::durable_prompt_state::append_durable_prompt_state_event(
                 &self.durable_state,
+                &self.prompt_state_owner,
                 &session,
                 agent_id,
             )?;

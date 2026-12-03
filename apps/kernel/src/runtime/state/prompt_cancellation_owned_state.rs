@@ -153,16 +153,20 @@ impl KernelRuntimeOwnedState {
         let (active_prompt, queued_prompts) =
             self.prompt_state_owner.state_parts(&session, agent_id);
         let activity_mutation = self.begin_managed_activity_mutation();
+        // Held before the removal is written, so that append (and every later one) carries it.
+        self.prompt_state_owner
+            .hold_ended_turn(session_id, agent_id, Some(ended_turn));
         let (committed, finished) = match self.commit_prompt_owner_agent_state(
             session_id,
             agent_id,
             active_prompt,
             queued_prompts.clone(),
-            Some(&ended_turn),
         ) {
             Ok(committed) => committed,
             Err(error) => {
                 drop(activity_mutation);
+                self.prompt_state_owner
+                    .release_ended_turn(session_id, agent_id, cancelled.id());
                 // The removal is not durable: the turn goes back to its owner, so the caller's
                 // retry still finds it and settles it, and nothing has announced its end yet.
                 if let Some(held) = held.filter(|held| held.id() == cancelled.id()) {
@@ -185,8 +189,6 @@ impl KernelRuntimeOwnedState {
                 return Err(error);
             }
         };
-        self.prompt_state_owner
-            .hold_ended_turn(session_id, agent_id, Some(ended_turn));
         self.finish_prompt_owner_agent_state_commit(
             &committed,
             agent_id,

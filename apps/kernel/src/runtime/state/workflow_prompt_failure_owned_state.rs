@@ -1878,6 +1878,34 @@ mod tests {
         );
     }
 
+    /// Runs the reaper until the settlement's retry has recorded `prompt_id`'s outcome; returns
+    /// what those passes asked the dispatcher to do.
+    async fn settled_by_retry(
+        fixture: &WorkflowFailureFixture,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> WorkflowPromptDispatches {
+        let owned = &fixture.runtime.owned;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut follow_ups = WorkflowPromptDispatches::default();
+            loop {
+                follow_ups.extend(owned.reap_structured_prompt_jobs());
+                if owned
+                    .operational_history_store
+                    .load_prompt_settlement_event(&fixture.session_id, agent_id, prompt_id)
+                    .unwrap()
+                    .is_some()
+                {
+                    follow_ups.extend(owned.reap_structured_prompt_jobs());
+                    break follow_ups;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the settlement's retry ends the turn")
+    }
+
     /// Fails every append that takes `agent_id`'s turn off the Room (its stored prompt state
     /// with no active prompt) until the returned connection drops the trigger.
     fn install_turn_removal_failure(
@@ -2047,24 +2075,7 @@ mod tests {
         connection
             .execute_batch("DROP TRIGGER fail_staged_profile_append;")
             .expect("staged profile failure trigger should clear");
-        let follow_ups = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let mut follow_ups = WorkflowPromptDispatches::default();
-            loop {
-                follow_ups.extend(owned.reap_structured_prompt_jobs());
-                if owned
-                    .operational_history_store
-                    .load_prompt_settlement_event(&fixture.session_id, &agent_id, &prompt_id)
-                    .unwrap()
-                    .is_some()
-                {
-                    follow_ups.extend(owned.reap_structured_prompt_jobs());
-                    break follow_ups;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the settlement's retry ends the turn");
+        let follow_ups = settled_by_retry(&fixture, &agent_id, &prompt_id).await;
         assert_eq!(
             recorded_settlement_status(&fixture, &agent_id, &prompt_id)
                 .await
@@ -2108,15 +2119,45 @@ mod tests {
         );
     }
 
-    // Review P1 on #1849 (r9x): the kernel exits after the refused turn's removal commits and
-    // before its outcome is published. Startup settles the turn from the removal's record: it
-    // ends failed with its completion, once, before startup promotes the idle queue.
+    // Review P1 on #1849 (r9x, r10a): the kernel exits after the refused turn's removal commits
+    // and before its outcome is published, and a prompt accepted in between writes the agent's
+    // state again. Startup settles the turn from the stored record: it ends failed with its
+    // completion, once, before the queue moves.
     #[tokio::test]
     async fn a_refused_turn_removed_before_a_restart_is_settled_once_by_startup() {
         let fixture = running_workflow_fixture("refusal-removal-restart").await;
         let agent_id = fixture.prompt.target_agent_id().to_string();
         let (prompt_id, next_id, connection) =
             refused_turn_whose_settlement_fails_after_its_removal(&fixture).await;
+        let outcome = fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .prompt_owner_submit_prepared_prompt(
+                &fixture.session_id,
+                PromptQueueItem::new(
+                    format!("later-{prompt_id}"),
+                    &fixture.attachment_id,
+                    &agent_id,
+                    "a prompt accepted after the removal",
+                    PromptStatus::Queued,
+                ),
+                false,
+            )
+            .expect("a prompt is accepted after the removal");
+        let crate::session::PromptSubmissionOutcome::Queued { prompt: later } = outcome else {
+            panic!("the accepted prompt waits behind the held turn")
+        };
+        let later_id = later.id().to_string();
+        assert!(
+            stored_prompt_state(&fixture, &agent_id)["queued_prompts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|prompt| prompt["id"] == later_id.as_str()),
+            "the accepted prompt is durable"
+        );
         connection
             .execute_batch("DROP TRIGGER fail_staged_profile_append;")
             .expect("staged profile failure trigger should clear");
@@ -2137,6 +2178,7 @@ mod tests {
                 .to_string()
         };
         let _recovery = fixture.runtime.spawn_durable_restart_recovery();
+        settled_by_retry(&fixture, &agent_id, &prompt_id).await;
         assert_eq!(
             recorded_settlement_status(&fixture, &agent_id, &prompt_id)
                 .await
@@ -2153,7 +2195,6 @@ mod tests {
                 .any(|record| record.message_id == completion),
             "the turn's completion reaches the Room"
         );
-        // Startup's idle-queue promotion, which runs after this settlement, starts the head.
         let session = owned
             .session_store
             .get_session(&fixture.session_id)

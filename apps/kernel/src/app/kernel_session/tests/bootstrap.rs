@@ -138,6 +138,7 @@ fn bootstrap_rejects_prompt_work_for_a_deleted_agent() {
             }
             crate::durable_prompt_state::append_durable_prompt_state_event(
                 &app.durable_state_store(),
+                &crate::runtime::prompt_state::PromptStateOwner::default(),
                 &state,
                 removed.id(),
             )

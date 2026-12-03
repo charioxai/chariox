@@ -49,7 +49,7 @@ impl PromptStateOwner {
             state.queued_prompts.clone(),
         )?;
         if let Err(error) = crate::durable_prompt_state::append_durable_prompt_state_event(
-            durable, &mirrored, agent_id,
+            durable, self, &mirrored, agent_id,
         ) {
             sessions.mirror_agent_prompt_state(
                 session_id,

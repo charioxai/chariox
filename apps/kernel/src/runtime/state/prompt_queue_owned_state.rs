@@ -335,7 +335,6 @@ impl KernelRuntimeOwnedState {
             agent_id,
             active_prompt,
             queued_prompts,
-            None,
         )?;
         self.finish_prompt_owner_agent_state_commit(
             &session,
@@ -347,15 +346,13 @@ impl KernelRuntimeOwnedState {
     }
 
     /// The durable commit of a mirror: the Room takes the owner's state and one append stores
-    /// it, with `ended_turn` when it takes that turn off the Room. Returns the mirrored Room and
-    /// whether the agent's prompt work finished.
+    /// it. Returns the mirrored Room and whether the agent's prompt work finished.
     pub(super) fn commit_prompt_owner_agent_state(
         &self,
         session_id: &str,
         agent_id: &str,
         active_prompt: Option<crate::session::PromptQueueItem>,
         queued_prompts: std::collections::VecDeque<crate::session::PromptQueueItem>,
-        ended_turn: Option<&crate::durable_prompt_state::EndedTurnSettlement>,
     ) -> Result<(crate::session::RuntimeSession, bool), DaemonError> {
         let before = self.session_store.get_session(session_id)?;
         let had_prompt_work = before.active_prompt_for_agent(agent_id).is_some()
@@ -382,17 +379,7 @@ impl KernelRuntimeOwnedState {
             active_prompt,
             queued_prompts,
         )?;
-        match ended_turn {
-            Some(ended_turn) => {
-                crate::durable_prompt_state::append_durable_prompt_state_event_ending(
-                    &self.durable_state_store,
-                    &session,
-                    agent_id,
-                    Some(ended_turn),
-                )?
-            }
-            None => self.persist_prompt_session_state(&session, agent_id)?,
-        }
+        self.persist_prompt_session_state(&session, agent_id)?;
         Ok((session, finished))
     }
 
@@ -434,20 +421,16 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
-    /// Every later append of the agent's state keeps carrying a held ended turn, so its
-    /// settlement survives a restart until it is published.
     pub(super) fn persist_prompt_session_state(
         &self,
         session: &crate::session::RuntimeSession,
         agent_id: &str,
     ) -> Result<(), DaemonError> {
-        crate::durable_prompt_state::append_durable_prompt_state_event_ending(
+        crate::durable_prompt_state::append_durable_prompt_state_event(
             &self.durable_state_store,
+            &self.prompt_state_owner,
             session,
             agent_id,
-            self.prompt_state_owner
-                .held_ended_turn(session.id(), agent_id)
-                .as_ref(),
         )
     }
 

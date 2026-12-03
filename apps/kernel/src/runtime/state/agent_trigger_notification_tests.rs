@@ -2754,6 +2754,7 @@ async fn r6_notification_deadline_survives_queue_recovery_and_blocks_promotion_a
                 crate::durable_prompt_state::DurablePromptStateEventPayload::capture(
                     &room,
                     &rig.agent_id,
+                    &rig.runtime.owned.prompt_state_owner,
                 ),
             )
             .unwrap();

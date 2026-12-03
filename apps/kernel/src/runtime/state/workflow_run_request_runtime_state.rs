@@ -394,6 +394,7 @@ impl KernelRuntimeState {
                 };
                 let durable_session = sessions.get_session(session_id)?;
                 if let Err(error) = durable_state_store.persist_workflow_prompt_transitions(
+                    &owned.prompt_state_owner,
                     &durable_session,
                     &affected_prompt_agent_ids,
                     if pause {

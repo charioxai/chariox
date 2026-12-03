@@ -971,6 +971,7 @@ impl DaemonApp {
                     &self.agents,
                     &self.slices,
                     &self.metaagent_events,
+                    &self.prompt_state_owner,
                 );
                 self.durable_state.save_snapshot(
                     sequence,
@@ -1526,7 +1527,11 @@ mod tests {
                 .end_session(session.id())
                 .expect("Room should end");
 
-            let mut late = DurablePromptStateEventPayload::capture(&session, agent.id());
+            let mut late = DurablePromptStateEventPayload::capture(
+                &session,
+                agent.id(),
+                &crate::runtime::prompt_state::PromptStateOwner::default(),
+            );
             late.active_prompt = Some(crate::session::PromptQueueItem::new(
                 "late-prompt",
                 "attachment-1",

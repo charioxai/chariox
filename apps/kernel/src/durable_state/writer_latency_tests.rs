@@ -195,7 +195,11 @@ fn a_prompt_commit_decodes_its_queue_once() {
         .collect();
     session.mirror_agent_prompt_state("agent", None, queued);
     let payload_json = serde_json::to_string(
-        &crate::durable_prompt_state::DurablePromptStateEventPayload::capture(&session, "agent"),
+        &crate::durable_prompt_state::DurablePromptStateEventPayload::capture(
+            &session,
+            "agent",
+            &crate::runtime::prompt_state::PromptStateOwner::default(),
+        ),
     )
     .unwrap();
     let budget = payload_json.len() * 2 + 512 * 1024;

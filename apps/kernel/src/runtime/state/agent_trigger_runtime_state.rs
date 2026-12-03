@@ -1225,7 +1225,9 @@ pub(super) mod tests {
         let session = runtime.owned.session_snapshot(&session_id).unwrap();
         let crashed = serde_json::to_value(
             crate::durable_prompt_state::DurablePromptStateEventPayload::capture(
-                &session, &agent_id,
+                &session,
+                &agent_id,
+                &runtime.owned.prompt_state_owner,
             ),
         )
         .unwrap();

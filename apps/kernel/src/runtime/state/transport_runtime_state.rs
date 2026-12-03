@@ -38,6 +38,7 @@ impl KernelRuntimeState {
                     agents: self.owned.agent_store.clone(),
                     slices: self.owned.slice_store.clone(),
                     metaagent_events: self.owned.metaagent_events.clone(),
+                    prompts: self.owned.prompt_state_owner.clone(),
                 },
                 policy,
             ),

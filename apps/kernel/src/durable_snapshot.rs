@@ -44,6 +44,9 @@ pub(crate) struct DurableKernelSnapshotPayload {
     pub(crate) metaagent_event_records: Vec<MetaagentEventRecord>,
     #[serde(default)]
     pub(crate) metaagent_event_subscriptions: Vec<MetaagentEventSubscription>,
+    /// The checkpoint replaces the prompt-state records that carried these settlements.
+    #[serde(default)]
+    pub(crate) ended_turns: Vec<crate::durable_prompt_state::HeldEndedTurn>,
 }
 
 impl DurableKernelSnapshotPayload {
@@ -52,6 +55,7 @@ impl DurableKernelSnapshotPayload {
         agents: &AgentServiceStore,
         slices: &SliceStore,
         metaagent_events: &MetaagentEventStore,
+        prompts: &crate::runtime::prompt_state::PromptStateOwner,
     ) -> Self {
         let projects = sessions.read().durable_projects();
         let durable_sessions = sessions.read().durable_sessions();
@@ -75,6 +79,18 @@ impl DurableKernelSnapshotPayload {
         let pending_slice_backup_restore_acknowledgements =
             slices.list_pending_restore_acknowledgements();
         let metaagent_snapshot = metaagent_events.snapshot();
+        let ended_turns = prompts
+            .held_ended_turns()
+            .into_iter()
+            .filter(|(session_id, _, _)| durable_session_ids.contains(session_id))
+            .map(
+                |(session_id, agent_id, ended_turn)| crate::durable_prompt_state::HeldEndedTurn {
+                    session_id,
+                    agent_id,
+                    ended_turn,
+                },
+            )
+            .collect();
         Self {
             projects,
             sessions: durable_sessions,
@@ -87,6 +103,7 @@ impl DurableKernelSnapshotPayload {
             pending_slice_backup_restore_acknowledgements,
             metaagent_event_records: metaagent_snapshot.records,
             metaagent_event_subscriptions: metaagent_snapshot.subscriptions,
+            ended_turns,
         }
     }
 }
@@ -171,6 +188,7 @@ pub(crate) struct DurableSnapshotSources {
     pub(crate) agents: AgentServiceStore,
     pub(crate) slices: SliceStore,
     pub(crate) metaagent_events: MetaagentEventStore,
+    pub(crate) prompts: crate::runtime::prompt_state::PromptStateOwner,
 }
 
 #[derive(Clone)]
@@ -181,6 +199,7 @@ pub(crate) struct DurableSnapshotScheduler {
     agents: AgentServiceStore,
     slices: SliceStore,
     metaagent_events: MetaagentEventStore,
+    prompts: crate::runtime::prompt_state::PromptStateOwner,
     policy: DurableCheckpointPolicy,
     checkpoint_marker: Arc<Mutex<Option<DurableCheckpointMarker>>>,
 }
@@ -219,6 +238,7 @@ impl DurableSnapshotScheduler {
             agents: sources.agents,
             slices: sources.slices,
             metaagent_events: sources.metaagent_events,
+            prompts: sources.prompts,
             policy,
             checkpoint_marker: Arc::new(Mutex::new(None)),
         }
@@ -313,6 +333,7 @@ impl DurableSnapshotScheduler {
                     &self.agents,
                     &self.slices,
                     &self.metaagent_events,
+                    &self.prompts,
                 ))
             })?;
         self.durable_state.save_entity_checkpoint(
@@ -415,6 +436,14 @@ fn checkpoint_entities(
 }
 
 fn checkpoint_entity_id(kind: &str, value: &serde_json::Value, index: usize) -> String {
+    if kind == "ended_turns" {
+        if let (Some(session_id), Some(agent_id)) = (
+            value.get("session_id").and_then(serde_json::Value::as_str),
+            value.get("agent_id").and_then(serde_json::Value::as_str),
+        ) {
+            return format!("{session_id}:{agent_id}");
+        }
+    }
     if kind == "prompt_private_states" {
         if let (Some(session_id), Some(prompt_id)) = (
             value.get("session_id").and_then(serde_json::Value::as_str),
@@ -498,6 +527,7 @@ mod tests {
             app.agents(),
             &app.slices(),
             &app.metaagent_event_store(),
+            &app.prompt_state_owner(),
         );
 
         assert!(snapshot
@@ -567,6 +597,7 @@ mod tests {
             app.agents(),
             &app.slices(),
             &app.metaagent_event_store(),
+            &app.prompt_state_owner(),
         );
 
         assert_eq!(snapshot.pending_slice_backup_restores, vec![transaction]);
@@ -588,6 +619,7 @@ mod tests {
                 agents: app.agents().clone(),
                 slices: app.slices(),
                 metaagent_events: app.metaagent_event_store(),
+                prompts: app.prompt_state_owner(),
             },
             10,
         );
@@ -642,6 +674,7 @@ mod tests {
                 agents: app.agents().clone(),
                 slices: app.slices(),
                 metaagent_events: app.metaagent_event_store(),
+                prompts: app.prompt_state_owner(),
             },
             1,
         );
@@ -674,6 +707,7 @@ mod tests {
                 agents: app.agents().clone(),
                 slices: app.slices(),
                 metaagent_events: app.metaagent_event_store(),
+                prompts: app.prompt_state_owner(),
             },
             1,
         );
@@ -721,6 +755,7 @@ mod tests {
                 agents: app.agents().clone(),
                 slices: app.slices(),
                 metaagent_events: app.metaagent_event_store(),
+                prompts: app.prompt_state_owner(),
             },
             1,
         );
