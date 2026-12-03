@@ -359,7 +359,7 @@ const BRIDGE_SOURCE = `(() => {
         }
         for (const k of parsedIndex) {
           const v = afterLs.get(k);
-          if (k !== DRAFT_INDEX_KEY && v && v !== "{}" && v !== "null") indexedDraftKeys.add(k);
+          if (k !== DRAFT_INDEX_KEY && k !== PREF_INDEX_KEY && typeof v === "string") indexedDraftKeys.add(k);
         }
       }
       const authoritativePrefKeys = new Set();
@@ -378,12 +378,13 @@ const BRIDGE_SOURCE = `(() => {
           if (k !== DRAFT_INDEX_KEY && k !== PREF_INDEX_KEY) authoritativePrefKeys.add(k);
         }
       }
-      // Any LocalStorage key written or modified during beforeUpdate (e.g. a legacy handler
-      // writing an arbitrary key like "editorDraft") is recorded in the origin's partial draft index
-      // so both live capture and cold disk inventory preserve it. Unclassified keys remain preserved
-      // unless explicitly listed in chariox.cutover.preference-keys.v1 or matching a scalar UI preference.
+      // Any LocalStorage key written or modified during beforeUpdate (including an intentional
+      // empty string "" / "{}" / "null" when clearing an editor) is recorded in the origin's
+      // partial draft index so both live capture and cold disk inventory preserve it. Unclassified
+      // keys remain preserved unless explicitly listed in chariox.cutover.preference-keys.v1 or
+      // matching a scalar UI preference.
       for (const [k, v] of afterLs.entries()) {
-        if (k === DRAFT_INDEX_KEY || k === PREF_INDEX_KEY || !v || v === "{}" || v === "null") continue;
+        if (k === DRAFT_INDEX_KEY || k === PREF_INDEX_KEY || typeof v !== "string") continue;
         if (touchedDuringBeforeUpdate.has(k) || !beforeLs.has(k) || beforeLs.get(k) !== v) {
           if (!draftKeyRe.test(k)) indexedDraftKeys.add(k);
         }
@@ -398,7 +399,7 @@ const BRIDGE_SOURCE = `(() => {
         }
       }
       for (const [k, v] of afterLs.entries()) {
-        if (k === DRAFT_INDEX_KEY || k === PREF_INDEX_KEY || !v || v === "{}" || v === "null") continue;
+        if (k === DRAFT_INDEX_KEY || k === PREF_INDEX_KEY || typeof v !== "string") continue;
         if (
           draftKeyRe.test(k)
           || indexedDraftKeys.has(k)
@@ -478,7 +479,8 @@ const BRIDGE_SOURCE = `(() => {
             }
             if (val instanceof Map || val instanceof Set) return val.size === 0;
             if (Array.isArray(val)) return val.length === 0 && Object.keys(val).length === 0;
-            if (ArrayBuffer.isView(val) || val instanceof ArrayBuffer) return val.byteLength === 0;
+            if (ArrayBuffer.isView(val)) return val.byteLength === 0 && val.buffer.byteLength === 0;
+            if (val instanceof ArrayBuffer) return val.byteLength === 0;
             const proto = Object.getPrototypeOf(val);
             if (proto === Object.prototype || proto === null) return Object.keys(val).length === 0;
             return false;
@@ -490,7 +492,9 @@ const BRIDGE_SOURCE = `(() => {
               const prev = counts.get(val) ?? 0;
               counts.set(val, prev + 1);
               if (prev > 0) return;
-              if (val instanceof Map) {
+              if (ArrayBuffer.isView(val)) {
+                walk(val.buffer);
+              } else if (val instanceof Map) {
                 for (const [mk, mv] of val.entries()) { walk(mk); walk(mv); }
               } else if (val instanceof Set) {
                 for (const sv of val.values()) walk(sv);
@@ -500,7 +504,6 @@ const BRIDGE_SOURCE = `(() => {
                 !(typeof Blob !== "undefined" && val instanceof Blob)
                 && !(val instanceof Date)
                 && !(val instanceof RegExp)
-                && !ArrayBuffer.isView(val)
                 && !(val instanceof ArrayBuffer)
               ) {
                 const proto = Object.getPrototypeOf(val);
@@ -561,8 +564,12 @@ const BRIDGE_SOURCE = `(() => {
               if (val instanceof Date) return wrap({ __type: "Date", iso: val.toISOString(), ms: val.getTime() });
               if (val instanceof RegExp) return wrap({ __type: "RegExp", source: val.source, flags: val.flags });
               if (ArrayBuffer.isView(val)) {
-                const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
-                return wrap({ __type: val.constructor?.name || "TypedArray", bytesBase64: bytesToBase64(bytes) });
+                return wrap({
+                  __type: val.constructor?.name || "TypedArray",
+                  buffer: await encode(val.buffer),
+                  byteOffset: val.byteOffset,
+                  byteLength: val.byteLength,
+                });
               }
               if (val instanceof ArrayBuffer) {
                 const bytes = new Uint8Array(val);

@@ -325,18 +325,33 @@ function extractRevisionFromPayload(value, depth = 0) {
   return null;
 }
 
+const UNIVER_ENVELOPE_META_KEYS = new Set([
+  "workbook",
+  "format",
+  "base",
+  "baseVersion",
+  "baseRevision",
+  "base_revision",
+  "version",
+  "revision",
+  "updatedAt",
+  "savedAt",
+]);
+
 function extractSemanticDigestsFromJsonValue(parsed, out) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
   out.add(sha256CanonicalJson(parsed));
-  if (parsed.workbook && typeof parsed.workbook === "object" && !Array.isArray(parsed.workbook)) {
+  // Require whole-record equivalence for generic drafts; only unwrap known Univer
+  // `{ format: "chariox-univer-workbook", base/baseVersion/version, workbook }` envelopes
+  // whose sibling keys are strictly Univer envelope metadata.
+  if (
+    parsed.workbook
+    && typeof parsed.workbook === "object"
+    && !Array.isArray(parsed.workbook)
+    && (!Object.hasOwn(parsed, "format") || parsed.format === "chariox-univer-workbook")
+    && Object.keys(parsed).every((k) => UNIVER_ENVELOPE_META_KEYS.has(k))
+  ) {
     out.add(sha256CanonicalJson(parsed.workbook));
-  }
-  for (const key of ["scene", "document", "content"]) {
-    const inner = parsed[key];
-    if (inner !== undefined && inner !== null) {
-      if (typeof inner === "string") out.add(sha256Hex(Buffer.from(inner, "utf8")));
-      else if (typeof inner === "object") out.add(sha256CanonicalJson(inner));
-    }
   }
 }
 
@@ -365,7 +380,7 @@ function extractSemanticDigestsFromDraftPayload(payload) {
       : Boolean(idbDrafts && Object.keys(idbDrafts).length > 0);
     if (hasFormDrafts || hasIndexedDbDrafts) return [];
     const ls = payload.localStorage && typeof payload.localStorage === "object" ? payload.localStorage : {};
-    const lsEntries = Object.entries(ls).filter(([, v]) => typeof v === "string" && v.length > 0);
+    const lsEntries = Object.entries(ls).filter(([, v]) => typeof v === "string");
     if (lsEntries.length === 1) {
       const [, raw] = lsEntries[0];
       digests.add(sha256Hex(Buffer.from(raw, "utf8")));
@@ -376,9 +391,9 @@ function extractSemanticDigestsFromDraftPayload(payload) {
     return [...digests];
   }
   // Disk LocalStorage profile drafts store a plain { [storageKey]: rawString } map.
-  // When there is exactly one non-empty string value, unwrap it identically to live localStorage.
+  // When there is exactly one string value, unwrap it identically to live localStorage.
   const entries = Object.entries(payload);
-  if (entries.length === 1 && typeof entries[0][1] === "string" && entries[0][1].length > 0) {
+  if (entries.length === 1 && typeof entries[0][1] === "string") {
     const [, raw] = entries[0];
     digests.add(sha256Hex(Buffer.from(raw, "utf8")));
     try {
@@ -703,6 +718,7 @@ export function decodeBlinkSerializedValue(inputBuf) {
   let pos = envelopeStart;
   let v8End = buf.length;
   let sawHeader = false;
+  let v8Version = 0;
 
   // Chromium IndexedDB `IDBValueWrapper` wraps compressible values (> ~64 KiB) with
   // `0xFF 0x11 0x02 <snappy-compressed Blink SerializedScriptValue>`. Unwrap Snappy so
@@ -717,6 +733,7 @@ export function decodeBlinkSerializedValue(inputBuf) {
   if (pos + 1 < v8End && buf[pos] === 0xff) {
     // First 0xFF <ver> may be either the Blink envelope header (followed by 0xFE trailer
     // offset header and/or V8 0xFF <v8Ver>) or a direct V8 ValueSerializer header.
+    v8Version = buf[pos + 1];
     pos += 2;
     sawHeader = true;
     if (pos < buf.length && buf[pos] === 0xfe) {
@@ -739,6 +756,7 @@ export function decodeBlinkSerializedValue(inputBuf) {
     }
     while (pos < v8End && buf[pos] === 0x00) pos += 1; // V8 kPadding before V8 version header
     if (pos + 1 < v8End && buf[pos] === 0xff) {
+      v8Version = buf[pos + 1];
       pos += 2; // V8 ValueSerializer version header
     }
   }
@@ -749,6 +767,53 @@ export function decodeBlinkSerializedValue(inputBuf) {
     while (pos < v8End && buf[pos] === 0x00) pos += 1;
   };
   const objectTable = [];
+  const readArrayBufferView = (ab) => {
+    pos += 1; // 'V'
+    if (pos >= v8End) throw new Error("corrupt predecessor IndexedDB value: truncated ArrayBufferView");
+    const viewTag = buf[pos++];
+    const offsetInfo = readVarint(buf, pos);
+    if (!offsetInfo || offsetInfo.next > v8End) {
+      throw new Error("corrupt predecessor IndexedDB value: invalid ArrayBufferView offset");
+    }
+    pos = offsetInfo.next;
+    const lenInfo = readVarint(buf, pos);
+    if (!lenInfo || lenInfo.next > v8End) {
+      throw new Error("corrupt predecessor IndexedDB value: invalid ArrayBufferView length");
+    }
+    pos = lenInfo.next;
+    // V8 format >= 14 appends a varint flags field (BitField for length-tracking/resizable views).
+    if (v8Version >= 14) {
+      const flagsInfo = readVarint(buf, pos);
+      if (!flagsInfo || flagsInfo.next > v8End) {
+        throw new Error("corrupt predecessor IndexedDB value: invalid ArrayBufferView flags");
+      }
+      pos = flagsInfo.next;
+    }
+    const viewCtors = {
+      0x62: Int8Array, // 'b'
+      0x42: Uint8Array, // 'B'
+      0x43: Uint8ClampedArray, // 'C'
+      0x77: Int16Array, // 'w'
+      0x57: Uint16Array, // 'W'
+      0x64: Int32Array, // 'd'
+      0x44: Uint32Array, // 'D'
+      0x66: Float32Array, // 'f'
+      0x46: Float64Array, // 'F'
+      0x71: BigInt64Array, // 'q'
+      0x51: BigUint64Array, // 'Q'
+    };
+    let view;
+    if (viewTag === 0x3f) { // '?' DataView
+      view = new DataView(ab, offsetInfo.value, lenInfo.value);
+    } else if (viewCtors[viewTag]) {
+      const Ctor = viewCtors[viewTag];
+      view = new Ctor(ab, offsetInfo.value, lenInfo.value / Ctor.BYTES_PER_ELEMENT);
+    } else {
+      throw new Error(`corrupt predecessor IndexedDB value: unsupported ArrayBufferView tag 0x${viewTag.toString(16)}`);
+    }
+    objectTable.push(view);
+    return view;
+  };
   const readValue = () => {
     skipPadding();
     if (pos >= v8End) throw new Error("corrupt predecessor IndexedDB value: unexpected EOF");
@@ -757,13 +822,32 @@ export function decodeBlinkSerializedValue(inputBuf) {
     if (tag === 0x5f) return undefined; // '_' Undefined (V8 SerializationTag::kUndefined)
     if (tag === 0x54) return true; // 'T' True
     if (tag === 0x46) return false; // 'F' False
+    if (tag === 0x42) { // 'B' ArrayBuffer
+      const lenInfo = readVarint(buf, pos);
+      if (!lenInfo || lenInfo.next + lenInfo.value > v8End) {
+        throw new Error("corrupt predecessor IndexedDB value: invalid ArrayBuffer length");
+      }
+      pos = lenInfo.next;
+      const slice = buf.subarray(pos, pos + lenInfo.value);
+      pos += lenInfo.value;
+      const ab = slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
+      objectTable.push(ab);
+      if (pos < v8End && buf[pos] === 0x56) { // 'V' ArrayBufferView attached directly to this buffer
+        return readArrayBufferView(ab);
+      }
+      return ab;
+    }
     if (tag === 0x5e) { // '^' ObjectReference (V8 SerializationTag::kObjectReference)
       const idInfo = readVarint(buf, pos);
       if (!idInfo || idInfo.next > v8End || idInfo.value >= objectTable.length) {
         throw new Error("corrupt predecessor IndexedDB value: invalid ObjectReference");
       }
       pos = idInfo.next;
-      return objectTable[idInfo.value];
+      const target = objectTable[idInfo.value];
+      if (target instanceof ArrayBuffer && pos < v8End && buf[pos] === 0x56) {
+        return readArrayBufferView(target);
+      }
+      return target;
     }
     if (tag === 0x49) { // 'I' Int32 (zigzag varint)
       const v = readVarint(buf, pos);
@@ -946,7 +1030,11 @@ function encodeColdIdbValue(root) {
     const prev = refCounts.get(val) ?? 0;
     refCounts.set(val, prev + 1);
     if (prev > 0) return;
-    if (val instanceof Map) {
+    if (ArrayBuffer.isView(val)) {
+      countWalk(val.buffer);
+    } else if (val instanceof ArrayBuffer) {
+      return;
+    } else if (val instanceof Map) {
       for (const [mk, mv] of val.entries()) { countWalk(mk); countWalk(mv); }
     } else if (Array.isArray(val)) {
       for (const k of Object.keys(val)) countWalk(val[k]);
@@ -971,6 +1059,20 @@ function encodeColdIdbValue(root) {
     const sharedId = (refCounts.get(val) ?? 0) > 1 ? nextRefId++ : null;
     if (sharedId !== null) assignedIds.set(val, sharedId);
     const wrap = (body) => (sharedId !== null ? { __type: "Def", id: sharedId, value: body } : body);
+    if (ArrayBuffer.isView(val)) {
+      return wrap({
+        __type: val.constructor?.name || "TypedArray",
+        buffer: encode(val.buffer),
+        byteOffset: val.byteOffset,
+        byteLength: val.byteLength,
+      });
+    }
+    if (val instanceof ArrayBuffer) {
+      return wrap({
+        __type: "ArrayBuffer",
+        bytesBase64: Buffer.from(new Uint8Array(val)).toString("base64"),
+      });
+    }
     if (val instanceof Map) {
       return wrap({
         __type: "Map",
@@ -1078,6 +1180,47 @@ export function decodeStructuredRecoveryValue(root) {
           if (registerId !== null) refs.set(registerId, r);
           return r;
         }
+        case "ArrayBuffer": {
+          const u8 = Buffer.from(val.bytesBase64 ?? "", "base64");
+          const ab = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+          if (registerId !== null) refs.set(registerId, ab);
+          return ab;
+        }
+        case "DataView": {
+          const ab = val.buffer !== undefined
+            ? decode(val.buffer)
+            : (() => {
+                const u8 = Buffer.from(val.bytesBase64 ?? "", "base64");
+                return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+              })();
+          const dv = new DataView(ab, val.byteOffset ?? 0, val.byteLength ?? (ab.byteLength - (val.byteOffset ?? 0)));
+          if (registerId !== null) refs.set(registerId, dv);
+          return dv;
+        }
+        case "Int8Array":
+        case "Uint8Array":
+        case "Uint8ClampedArray":
+        case "Int16Array":
+        case "Uint16Array":
+        case "Int32Array":
+        case "Uint32Array":
+        case "Float32Array":
+        case "Float64Array":
+        case "BigInt64Array":
+        case "BigUint64Array": {
+          const Ctor = globalThis[val.__type];
+          const ab = val.buffer !== undefined
+            ? decode(val.buffer)
+            : (() => {
+                const u8 = Buffer.from(val.bytesBase64 ?? "", "base64");
+                return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+              })();
+          const byteOffset = val.byteOffset ?? 0;
+          const byteLength = val.byteLength ?? (ab.byteLength - byteOffset);
+          const view = new Ctor(ab, byteOffset, byteLength / Ctor.BYTES_PER_ELEMENT);
+          if (registerId !== null) refs.set(registerId, view);
+          return view;
+        }
         case "Array": {
           const arr = new Array(val.length ?? 0);
           if (registerId !== null) refs.set(registerId, arr);
@@ -1160,7 +1303,7 @@ export async function readProfileDraftsFromDisk(profileDir) {
       if (!label) continue;
       const storageKey = decodeChromiumString(key.subarray(sep + 1));
       const storageVal = decodeChromiumString(value);
-      if (typeof storageKey !== "string" || !storageVal || storageVal === "{}" || storageVal === "null") continue;
+      if (typeof storageKey !== "string" || typeof storageVal !== "string") continue;
       let bucket = byOrigin.get(origin);
       if (!bucket) {
         bucket = { origin, label, entries: Object.create(null) };

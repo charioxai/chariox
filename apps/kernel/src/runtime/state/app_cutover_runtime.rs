@@ -1468,6 +1468,7 @@ impl KernelRuntimeState {
                         in_flight: BTreeSet::new(),
                     }));
                     let edf_wake = Arc::new(tokio::sync::Notify::new());
+                    let primary_done = Arc::new(AtomicBool::new(false));
 
                     let edf_renewal_fut = async {
                         let mut renewal_set: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
@@ -1480,6 +1481,29 @@ impl KernelRuntimeState {
                                 break;
                             }
                             while renewal_set.try_join_next().is_some() {}
+                            if primary_done.load(Ordering::Acquire) {
+                                if track_latest_outcome {
+                                    // Drain already-in-flight Verify/CommitStop renewals so late
+                                    // tab_navigated or host_unreachable responses are recorded
+                                    // into `latest_host_results` before committing shutdown.
+                                    while !renewal_set.is_empty() {
+                                        if !rt
+                                            .active_app_tab_cutover_lease()
+                                            .is_some_and(|l| l.operation_id == bg_op_id)
+                                        {
+                                            renewal_set.abort_all();
+                                            break;
+                                        }
+                                        tokio::select! {
+                                            _ = renewal_set.join_next() => {}
+                                            _ = tokio::time::sleep(keepalive_interval) => {}
+                                        }
+                                    }
+                                } else {
+                                    renewal_set.abort_all();
+                                }
+                                break;
+                            }
                             let available = renewal_limit.saturating_sub(renewal_set.len());
                             let (to_dispatch, next_due) = {
                                 let mut q = match edf_queue.lock() {
@@ -1623,6 +1647,7 @@ impl KernelRuntimeState {
                             if renewal_set.len() >= renewal_limit {
                                 tokio::select! {
                                     Some(_) = renewal_set.join_next() => {}
+                                    _ = edf_wake.notified() => {}
                                     _ = tokio::time::sleep(keepalive_interval) => {}
                                 }
                             } else {
@@ -1637,8 +1662,6 @@ impl KernelRuntimeState {
                                 }
                             }
                         }
-                        // Stay pending after exiting so select! completes via the primary join.
-                        std::future::pending::<()>().await;
                     };
 
                     let kernel_fut = async {
@@ -1746,11 +1769,14 @@ impl KernelRuntimeState {
                         .await
                     };
 
-                    let (kernel_outcome, mut room_outcomes) = tokio::select! {
-                        biased;
-                        res = async { tokio::join!(kernel_fut, rooms_fut) } => res,
-                        _ = edf_renewal_fut => unreachable!(),
+                    let primary_fut = async {
+                        let res = tokio::join!(kernel_fut, rooms_fut);
+                        primary_done.store(true, Ordering::Release);
+                        edf_wake.notify_one();
+                        res
                     };
+                    let ((kernel_outcome, mut room_outcomes), ()) =
+                        tokio::join!(primary_fut, edf_renewal_fut);
                     room_outcomes.sort_by(|(a, _), (b, _)| a.cmp(b));
                     let latest_snapshot = if track_latest_outcome {
                         latest_host_results
@@ -5136,21 +5162,45 @@ mod tests {
         let handoff_pause_ms = (verify_remaining_ms / 2).clamp(100, 350);
         tokio::time::sleep(Duration::from_millis(handoff_pause_ms)).await;
 
-        // Review 6162853918 Finding 1: If an early Room passes its primary CommitStop check
-        // (`ready: true`), then navigates to a new document while later CommitStop batches are
-        // still pending, its next EDF renewal discovers `tab_navigated` with `admissionClosed: true`
-        // and MUST block CommitStop AND release the shutdown write fence!
-        let (first_room_id, first_nav_flag) = {
-            let mut pairs: Vec<(String, Arc<AtomicBool>)> = vec![
-                (room_a.id().to_string(), worker_a.navigated.clone()),
-                (room_b.id().to_string(), worker_b.navigated.clone()),
+        // Review 6162853918 Finding 1 & Review 6163708047 Finding 1: If an early Room passes its
+        // primary CommitStop check (`ready: true`), then navigates to a new document while later
+        // CommitStop batches are still pending, AND its EDF renewal is STILL IN FLIGHT when the
+        // last primary batch finishes (8 remaining Rooms x 60ms = ~480ms < renewal's 600ms delay),
+        // CommitStop MUST drain the in-flight renewal, surface `tab_navigated`, reject shutdown,
+        // and release the shutdown write fence!
+        let (first_room_id, first_nav_flag, first_delay_atomic, first_verify_calls) = {
+            let mut pairs: Vec<(String, Arc<AtomicBool>, Arc<AtomicU64>, Arc<AtomicUsize>)> = vec![
+                (
+                    room_a.id().to_string(),
+                    worker_a.navigated.clone(),
+                    worker_a.verify_delay_ms.clone(),
+                    worker_a.verify_calls.clone(),
+                ),
+                (
+                    room_b.id().to_string(),
+                    worker_b.navigated.clone(),
+                    worker_b.verify_delay_ms.clone(),
+                    worker_b.verify_calls.clone(),
+                ),
             ];
             for (rid, w) in extra_room_ids.iter().zip(extra_workers.iter()) {
-                pairs.push((rid.clone(), w.navigated.clone()));
+                pairs.push((
+                    rid.clone(),
+                    w.navigated.clone(),
+                    w.verify_delay_ms.clone(),
+                    w.verify_calls.clone(),
+                ));
             }
             pairs.sort_by(|a, b| a.0.cmp(&b.0));
             pairs.into_iter().next().unwrap()
         };
+        worker_a.verify_delay_ms.store(60, Ordering::SeqCst);
+        worker_b.verify_delay_ms.store(60, Ordering::SeqCst);
+        for w in &extra_workers {
+            w.verify_delay_ms.store(60, Ordering::SeqCst);
+        }
+        let calls_before_nav_race = first_verify_calls.load(Ordering::SeqCst);
+        let nav_race_started = Instant::now();
         let mut triggered_nav = false;
         let mut saw_nav_block = false;
         for poll in 0..40 {
@@ -5173,14 +5223,18 @@ mod tests {
                         let completed = state["completedHosts"].as_u64().unwrap_or(0);
                         if !triggered_nav && completed >= 2 {
                             // Batch 1 (first_room_id + kernel_browser_host) passed primary check!
+                            // Delay first_room's EDF renewal (600ms) past the remaining 8 Rooms
+                            // (~480ms) while staying inside its 1200ms lease TTL so the renewal
+                            // is genuinely STILL IN FLIGHT when primary_fut finishes.
                             first_nav_flag.store(true, Ordering::SeqCst);
+                            first_delay_atomic.store(600, Ordering::SeqCst);
                             triggered_nav = true;
                         }
                         continue;
                     }
                     assert!(
                         !ready,
-                        "CommitStop MUST fail closed when a later renewal on early room:{first_room_id} discovers tab_navigated: state={state:?}"
+                        "CommitStop MUST fail closed after draining an in-flight renewal on early room:{first_room_id} that discovers tab_navigated: state={state:?}"
                     );
                     assert_eq!(state["committed"], json!(false));
                     assert!(
@@ -5189,6 +5243,15 @@ mod tests {
                                 && b["scope"] == json!(format!("room:{first_room_id}"))
                         }),
                         "CommitStop blockers must surface tab_navigated for room:{first_room_id}: blockers={blockers:?}"
+                    );
+                    assert!(
+                        nav_race_started.elapsed() >= Duration::from_millis(800),
+                        "CommitStop must wait for first_room's in-flight 600ms renewal instead of dropping it when primary batches finish at ~540ms (elapsed={:?})",
+                        nav_race_started.elapsed()
+                    );
+                    assert!(
+                        first_verify_calls.load(Ordering::SeqCst) >= calls_before_nav_race + 2,
+                        "first_room must have executed both its primary CommitStop check and its in-flight EDF renewal"
                     );
                     saw_nav_block = true;
                     break;
@@ -5208,6 +5271,11 @@ mod tests {
             "rejected CommitStop MUST release the shutdown write fence"
         );
         first_nav_flag.store(false, Ordering::SeqCst);
+        worker_a.verify_delay_ms.store(150, Ordering::SeqCst);
+        worker_b.verify_delay_ms.store(150, Ordering::SeqCst);
+        for w in &extra_workers {
+            w.verify_delay_ms.store(150, Ordering::SeqCst);
+        }
 
         // Now run CommitStop strictly past the shortened 1200ms TTL across all 9 batches!
         let commit_started = Instant::now();

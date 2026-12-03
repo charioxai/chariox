@@ -2552,6 +2552,9 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   let emptyNavDone;
   const emptyNavPromise = new Promise((r) => { emptyNavDone = r; });
   let emptySessionId = null;
+  let clearedNavDone;
+  const clearedNavPromise = new Promise((r) => { clearedNavDone = r; });
+  let clearedSessionId = null;
   ws.addEventListener("message", (ev) => {
     const msg = JSON.parse(ev.data.toString());
     if (msg.id && pending.has(msg.id)) {
@@ -2564,6 +2567,12 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
         ? `<!doctype html><p>Empty-Key LocalStorage App</p><script>
             window.chariox.view.beforeUpdate(() => {
               localStorage.setItem("", JSON.stringify({ unsavedTitle: "empty-key-only-title" }));
+            });
+          </script>`
+        : reqUrl.startsWith("https://app.cleared-draft.invalid/")
+        ? `<!doctype html><p>Cleared-Editor Draft App</p><script>
+            window.chariox.view.beforeUpdate(() => {
+              localStorage.setItem("editorBody", "");
             });
           </script>`
         : `<!doctype html><p>Custom IDB App</p><script>
@@ -2601,6 +2610,14 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
             // Review 6162853918 Finding 4: shared object identity within a record (row referenced as Map key)
             const sharedRow = { id: 42, title: "shared-draft" };
             store.put({ row: sharedRow, edits: new Map([[sharedRow, "pending"]]) }, "shared-ref-rec");
+            // Review 6163708047 Finding 4: overlapping TypedArray + DataView sharing one backing ArrayBuffer with offsets!
+            const sharedBuf = new ArrayBuffer(12);
+            new Uint8Array(sharedBuf).set([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+            store.put({
+              buf: sharedBuf,
+              head: new Uint8Array(sharedBuf, 2, 6),
+              tail: new DataView(sharedBuf, 4, 6),
+            }, "shared-buf-views");
             store.put(Object.defineProperty({}, "__proto__", { value: "own-proto-draft", enumerable: true }), "proto-only");
             // Finding 2: numeric 1 vs string "num:1" with TWO distinct Blobs in the same store!
             store.put(new Blob(["alpha-num-1-blob"], { type: "text/plain" }), 1);
@@ -2629,6 +2646,7 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
       }));
     } else if (msg.method === "Page.loadEventFired") {
       if (emptySessionId && msg.sessionId === emptySessionId) emptyNavDone();
+      else if (clearedSessionId && msg.sessionId === clearedSessionId) clearedNavDone();
       else navDone();
     }
   });
@@ -2783,6 +2801,22 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     rtSharedDecoded.row,
     "Map key and row reference MUST reconstruct to the exact same object instance",
   );
+  // Review 6163708047 Finding 4: overlapping Uint8Array + DataView preserve shared ArrayBuffer & offsets across reload!
+  const rtViewsDecoded = decodeStructuredRecoveryValue(rtPayload.indexedDB["my-app-drafts"].drafts['str:"shared-buf-views"']);
+  assert.ok(rtViewsDecoded?.buf instanceof ArrayBuffer, "buf MUST decode as ArrayBuffer");
+  assert.ok(rtViewsDecoded?.head instanceof Uint8Array, "head MUST decode as Uint8Array");
+  assert.ok(rtViewsDecoded?.tail instanceof DataView, "tail MUST decode as DataView");
+  assert.strictEqual(rtViewsDecoded.head.buffer, rtViewsDecoded.buf, "Uint8Array view MUST share backing ArrayBuffer");
+  assert.strictEqual(rtViewsDecoded.tail.buffer, rtViewsDecoded.buf, "DataView MUST share backing ArrayBuffer");
+  assert.equal(rtViewsDecoded.head.byteOffset, 2);
+  assert.equal(rtViewsDecoded.head.byteLength, 6);
+  assert.equal(rtViewsDecoded.tail.byteOffset, 4);
+  assert.equal(rtViewsDecoded.tail.byteLength, 6);
+  assert.deepEqual([...rtViewsDecoded.head], [30, 40, 50, 60, 70, 80]);
+  assert.equal(rtViewsDecoded.tail.getUint8(0), 50);
+  // Mutating through head MUST be visible through tail (overlapping slice [4..8])!
+  rtViewsDecoded.head[2] = 222;
+  assert.equal(rtViewsDecoded.tail.getUint8(0), 222, "overlapping views MUST reflect writes through the shared ArrayBuffer");
   assert.equal(liveDrafts?.["num:1"]?.__type, "Blob", "live capture MUST preserve Blob under numeric key 1");
   assert.equal(
     Buffer.from(liveDrafts?.["num:1"]?.bytesBase64 ?? "", "base64").toString("utf8"),
@@ -2840,6 +2874,41 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     JSON.stringify({ unsavedTitle: "empty-key-only-title" }),
     "outgoing recovery copy JSON MUST preserve draft stored under empty LocalStorage key ''",
   );
+
+  // Review 6163708047 Finding 3: Dedicated real Chromium origin whose beforeUpdate clears an
+  // editor by writing an intentional empty string "" to LocalStorage.
+  const { targetId: clearedTargetId } = await send("Target.createTarget", { url: "about:blank" });
+  const attachedCleared = await send("Target.attachToTarget", { targetId: clearedTargetId, flatten: true });
+  clearedSessionId = attachedCleared.sessionId;
+  await send("Page.enable", {}, clearedSessionId);
+  await send("Runtime.enable", {}, clearedSessionId);
+  await send("Runtime.addBinding", { name: "__charioxAppCall" }, clearedSessionId);
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: bridgeSrc }, clearedSessionId);
+  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.cleared-draft.invalid/*" }] }, clearedSessionId);
+  await send("Page.navigate", { url: "https://app.cleared-draft.invalid/" }, clearedSessionId);
+  await clearedNavPromise;
+  const clearedEval = await send("Runtime.evaluate", {
+    expression: `globalThis.__charioxCutoverProtectOutgoing("cutover", 5000, "op-real-cleared-draft")`,
+    awaitPromise: true,
+    returnByValue: true,
+  }, clearedSessionId);
+  const capturedClearedLive = clearedEval?.result?.value;
+  assert.equal(capturedClearedLive?.ok, true, `real Chrome cleared-draft capture failed: ${JSON.stringify(clearedEval)}`);
+  assert.equal(capturedClearedLive?.dirty, true, "intentional empty-string draft written by beforeUpdate MUST be captured as dirty");
+  assert.strictEqual(
+    capturedClearedLive?.payload?.localStorage?.editorBody,
+    "",
+    "live capture MUST preserve intentional empty-string draft value ''",
+  );
+  const clearedRtOpen = await rtTabs.open({ origin_label: "cleared-draft", installation_id: "inst-cleared-draft", assets: [asset("index.html", "<p>v1</p>")] });
+  const clearedRtSession = [...rtTabs.apps.entries()].find(([, a]) => a.targetId === clearedRtOpen.target_id)[0];
+  rtPs.set(clearedRtSession, { fenced: false, draft: capturedClearedLive });
+  await rtTabs.reload({ target_id: clearedRtOpen.target_id, assets: [asset("index.html", "<p>v2</p>")] });
+  const persistedCleared = [...rtTabs.cutover.outgoingCopies.values()].find((c) => c.installation === "inst-cleared-draft");
+  assert.ok(persistedCleared?.copyPath, "outgoing reload MUST persist recovery copy for intentional empty-string draft");
+  const clearedRtEnvelope = JSON.parse(await readFile(persistedCleared.copyPath, "utf8"));
+  const clearedRtPayload = JSON.parse(Buffer.from(clearedRtEnvelope.payloadBase64, "base64").toString("utf8"));
+  assert.strictEqual(clearedRtPayload.localStorage?.editorBody, "", "outgoing recovery copy MUST preserve '' draft");
 
   // 2. Closed Tab (cold on-disk profile after Chrome exits): readProfileDraftsFromDisk MUST
   //    preserve nested undefined/NaN and Map contents, keep own "__proto__" non-empty, AND
@@ -2969,6 +3038,21 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     decodedColdShared.row,
     "cold recovery Map key and row reference MUST reconstruct to the exact same object instance",
   );
+  // Review 6163708047 Finding 4: closed-profile V8 ArrayBuffer + ArrayBufferView preserves buffer identity & offsets!
+  const coldViewsRec = coldPayload.indexedDB.find((rec) => rec.key === 'str:"shared-buf-views"');
+  assert.ok(coldViewsRec, `cold custom IndexedDB MUST preserve shared-buf-views: ${JSON.stringify(coldPayload)}`);
+  const decodedColdViews = decodeStructuredRecoveryValue(coldViewsRec.value);
+  assert.ok(decodedColdViews?.buf instanceof ArrayBuffer);
+  assert.ok(decodedColdViews?.head instanceof Uint8Array);
+  assert.ok(decodedColdViews?.tail instanceof DataView);
+  assert.strictEqual(decodedColdViews.head.buffer, decodedColdViews.buf);
+  assert.strictEqual(decodedColdViews.tail.buffer, decodedColdViews.buf);
+  assert.equal(decodedColdViews.head.byteOffset, 2);
+  assert.equal(decodedColdViews.head.byteLength, 6);
+  assert.equal(decodedColdViews.tail.byteOffset, 4);
+  assert.equal(decodedColdViews.tail.byteLength, 6);
+  assert.deepEqual([...decodedColdViews.head], [30, 40, 50, 60, 70, 80]);
+  assert.equal(decodedColdViews.tail.getUint8(0), 50);
   // Review 6161356052 Finding 1: closed-profile LocalStorage key "__proto__" MUST be inventoried!
   const coldProtoLs = coldDrafts.find(
     (d) => d.origin === "https://app.custom-idb.invalid" && d.storageKey === "__proto__",
@@ -2995,6 +3079,77 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     JSON.stringify({ unsavedTitle: "empty-key-only-title" }),
     "cold LocalStorage recovery JSON MUST preserve value keyed by ''",
   );
+  // Review 6163708047 Finding 3: closed-profile intentional empty-string draft "" MUST be inventoried!
+  const coldClearedLs = coldDrafts.find(
+    (d) => d.origin === "https://app.cleared-draft.invalid" && d.storageKey === "editorBody",
+  );
+  assert.ok(
+    coldClearedLs,
+    `cold profile scan MUST inventory intentional empty-string draft; found: ${JSON.stringify(coldDrafts.map((d) => [d.origin, d.storageKey]))}`,
+  );
+  const coldClearedPayload = JSON.parse(coldClearedLs.payloadBytes.toString("utf8"));
+  assert.strictEqual(coldClearedPayload.editorBody, "", "cold LocalStorage recovery JSON MUST preserve '' value");
+
+  // Review 6163708047 Finding 2: A save receipt matching only a nested `content` field MUST NOT
+  // mark a generic draft with a changed sibling `title` field as Saved!
+  const { browser: bSib, pageState: psSib } = fakeCutoverBrowser();
+  const tabsSib = new AppTabs(bSib, { cutover: { recoveryDir: join(dir, "rec-sibling") } });
+  const sibOpen = await tabsSib.open({ origin_label: "sib-app", installation_id: "inst-sib", assets: [asset("index.html", "<p>s</p>")] });
+  const sibSession = [...tabsSib.apps.keys()][0];
+  psSib.set(sibSession, {
+    fenced: false,
+    draft: {
+      ok: true,
+      hookInstalled: true,
+      dirty: true,
+      entityId: "chariox.draft.sib",
+      storageKey: "chariox.draft.sib",
+      payload: {
+        localStorage: {
+          "chariox.draft.sib": JSON.stringify({ content: "unchanged", title: "new unsaved title" }),
+        },
+        formDrafts: {},
+      },
+    },
+  });
+  // Record committed save with the SAME `content` but OLD `title` (and another with raw `"unchanged"`).
+  const oldTitleReceipt = tabsSib.cutover.recordCommittedSave({
+    targetId: sibOpen.target_id,
+    origin: "https://app.sib-app.invalid",
+    installation: "inst-sib",
+    callId: "c-sib-old",
+    method: "save_document",
+    params: { id: "doc-sib", content: "unchanged", title: "old title" },
+    committedBytes: Buffer.from(JSON.stringify({ content: "unchanged", title: "old title" }), "utf8"),
+    savedRevision: "3",
+  });
+  const rawContentReceipt = tabsSib.cutover.recordCommittedSave({
+    targetId: sibOpen.target_id,
+    origin: "https://app.sib-app.invalid",
+    installation: "inst-sib",
+    callId: "c-sib-raw",
+    method: "save_document",
+    params: { id: "doc-sib", content: "unchanged" },
+    committedBytes: Buffer.from("unchanged", "utf8"),
+    savedRevision: "4",
+  });
+  const sibBegin = await tabsSib.beginCutover({ operationId: "op-sib-whole-record" });
+  assert.equal(sibBegin.status, "holding");
+  const sibBlocker = sibBegin.blockers.find((b) => b.kind === "dirty_tab");
+  assert.ok(sibBlocker);
+  for (const rec of [oldTitleReceipt, rawContentReceipt]) {
+    await assert.rejects(
+      tabsSib.resolveCutoverItem({
+        itemId: sibBlocker.itemId,
+        kind: "saved",
+        sha256: sibBlocker.sha256,
+        savedRevision: rec.savedRevision,
+        saveReceiptId: rec.saveReceiptId,
+      }),
+      /app_cutover_save_unverified|does not match/i,
+      `matching only 'content' MUST NOT attest changed sibling 'title' (receipt=${rec.saveReceiptId})`,
+    );
+  }
 
   // Review 6160609906 Finding 2: Browser save receipt takes operation-level `params.id`
   // BEFORE nested JSON content (`{"documentId":"copy-B"}`), matching Rust watermark precedence!
