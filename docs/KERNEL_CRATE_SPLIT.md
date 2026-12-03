@@ -10,7 +10,7 @@
 
 ## What the module graph says (2026-12-02, at 17ff97d6896)
 
-`scripts/kernel-crate-split/` rebuilds the graph from `crate::`, `super::`, `self::`, relative and workspace-crate `use` paths: `modgraph.py` (crate roots from the Cargo targets), then `edges.py` (a reference inside a `#[cfg(test)]` item is a test edge), then `layers.py` (cycles) or `cut.py` (what a candidate crate needs from above). Fixture tests: `python3 -m unittest scripts/kernel-crate-split/test_edges.py`. Path references miss method calls through inherent impls, so every count below is a lower bound. Counts recomputed on 12-03 with test scopes and workspace crates.
+`scripts/kernel-crate-split/` rebuilds the graph from `crate::`, `super::`, `self::`, relative and workspace-crate `use` paths: `modgraph.py` (crate roots from the Cargo targets), then `edges.py` (a reference inside a `#[cfg(test)]` item is a test edge), then `layers.py` (cycles) or `cut.py` (what a candidate crate needs from above). Fixture tests: `python3 -m unittest scripts/kernel-crate-split/test_edges.py`. The counts are approximate (see Known limits below). Counts recomputed on 12-03 with test scopes and workspace crates.
 
 - 1.32M of the 1.47M lines form one strongly connected component, even at second-level modules (`runtime::state::x`, `provider::x`). Ignoring test code changes nothing: `runtime`, `provider`, `transport`, `app`, `durable_state`, `local` and `session` all reference each other.
 - `runtime::state` (470K lines) is built around one type. `KernelRuntimeState` has 491 `impl` blocks in 447 files. An inherent impl must live in its type's crate, so this module cannot be cut along file lines.
@@ -18,6 +18,15 @@
 - The provider adapters (Claude, Codex, OpenCode, Antigravity: 56K lines) define no impls on core types. But the core calls them about 360 times through 93 names, mostly from `provider::{run_actor, service, registry}`, `runtime::state`, `local::provider_requests` and `app`. The registry's `AgentEndpointAdapter` trait covers only connect, park, resume and terminate.
 - The native display worker has one upward edge, and only the binary uses it.
 - `local::api::types` (the protocol types, 14.6K lines) holds 1003 of the kernel's 2621 serde derives. Derives are expanded again on every build of their crate, so a protocol crate takes far more than 1% of the per-build work out of the kernel. It embeds 179 types from `session`, `workflow_code`, `slice`, `room_terminal`, `account_profile` and others, and those must move down with it.
+
+## Known limits of the graph script
+
+The scripts are a planning tool: they scan Rust text with regular expressions, not a Rust parser, and nothing in the product depends on them. They do not see:
+- method calls through inherent impls or traits (no type information), so references are undercounted;
+- paths that macros generate or hide (`include!`, `macro_rules!` bodies, derives);
+- every syntax shape. For example, a comparison inside a generic argument (`Holder<{ 2 > 1 }, T>`) can end a `#[cfg(test)]` field's scope early, so a test reference counts as production.
+
+Each counting fix in this PR moved the item counts by up to about 15% (bottom crate 168 → 144 → 151 production items, leaf services 82 → 64). The size of the large cycle moved by about 1.5% (1.34M → 1.32M lines). Read the item counts as ±15% and the cycle size as ±2%. The conclusions above hold within that margin. Exact counts would need a real Rust parser (`syn` or rust-analyzer); that is a dev follow-up.
 
 ## Crates
 
