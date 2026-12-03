@@ -1645,6 +1645,7 @@ fn a02_review_wake_wait_is_consumed_at_provider_io() {
         target: None,
         run: "run".into(),
         submit_epoch: 1,
+        before_send: true,
         now: 6,
     };
     f.apply(bind());
@@ -2158,6 +2159,7 @@ fn late_steer_rejection_retries_idle(timed_out: bool) {
         target: Some("ending-turn".into()),
         run: "run".into(),
         submit_epoch: 7,
+        before_send: true,
         now: attempted_at,
     });
     if timed_out {
@@ -3216,6 +3218,7 @@ fn a02_g02_provider_start_failure_after_the_fence_is_a_refusal() {
             target: None,
             run: "run".into(),
             submit_epoch: 7,
+            before_send: true,
             now,
         });
         let finished = crate::provider::FinishedProviderPromptSubmitJob {

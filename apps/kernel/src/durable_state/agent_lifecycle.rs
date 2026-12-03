@@ -77,6 +77,7 @@ mod tests;
 mod transition_log;
 mod transitions;
 mod types;
+pub(crate) use delivery::batch_woken_task;
 pub(crate) use types::{DelegateGoneReason, ReplyOutcome};
 #[cfg(test)]
 mod wait_recheck_tests;
@@ -102,8 +103,8 @@ pub use types::{
 };
 mod wake_receipts;
 pub(crate) use types::{
-    unresolved_source_outcome, CancelInitiator, InboxEvent, Operation, Outcome, Registration,
-    UndeliveredDelegateEnd, WakeEnd,
+    unresolved_source_outcome, CancelInitiator, CutBatch, InboxEvent, Operation, Outcome,
+    Registration, UndeliveredDelegateEnd, WakeEnd,
 };
 pub(crate) const SWEEP_MS: u64 = 30_000;
 pub(crate) const DELIVERY_TIMEOUT_MS: u64 = 120_000;
@@ -890,6 +891,53 @@ impl DurableKernelStateStore {
             decode_inbox(seq, room, agent, &source, &id, &payload)
         })
         .collect()
+    }
+    /// The send boundary's cut of this prompt's batch (row 619), rebuilt from the rows it wrote:
+    /// the rows the batch was admitted with (those it still carries and the cut ones) and the
+    /// tasks it gave their waits back, as they are now. `None` when nothing was cut out of the
+    /// prompt. Every send of the prompt derives its text from it again and runs the rows of
+    /// those waits again, so a stop before either is repaired at the next send.
+    pub(crate) fn agent_prompt_cut(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+    ) -> Result<Option<CutBatch>, DaemonError> {
+        let cut = {
+            let db = self.lock_connection("agent.lifecycle.prompt_cut")?;
+            let mut q = db.prepare("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.payload.cut_from_prompt')=?3 ELSE 0 END ORDER BY sequence").map_err(sql)?;
+            let rows = q
+                .query_map(params![room, agent, prompt], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(sql)?;
+            rows.map(|row| {
+                let (seq, source, id, payload) = row.map_err(sql)?;
+                decode_inbox(seq, room, agent, &source, &id, &payload)
+            })
+            .collect::<Result<Vec<_>, DaemonError>>()?
+        };
+        if cut.is_empty() {
+            return Ok(None);
+        }
+        let mut released: Vec<AgentTaskExecution> = Vec::new();
+        for e in &cut {
+            let ids = e.payload[delivery::CUT_RELEASED_TASKS].as_array();
+            for id in ids.into_iter().flatten().filter_map(|id| id.as_str()) {
+                if released.iter().any(|t| t.task_id == id) {
+                    continue;
+                }
+                released.extend(self.agent_task(id)?);
+            }
+        }
+        let mut admitted = self.agent_events_for_prompt(room, agent, prompt)?;
+        admitted.extend(cut);
+        Ok(Some(CutBatch { released, admitted }))
     }
     /// The row that leads the batch of a prompt: its receipt is the batch's.
     pub(crate) fn agent_event_for_prompt(

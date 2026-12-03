@@ -602,6 +602,52 @@ impl KernelRuntimeState {
         Ok(true)
     }
 
+    /// The leased send boundary withdrew this prompt (`relay_send_boundary`): its timers'
+    /// cancels retired every fire it carried before the home relayed it, so the worker never got
+    /// it. The prompt ends here: the task its admission opened is withdrawn, the prompt ends
+    /// cancelled (also when a cancel already waits for an acknowledgement that will never come)
+    /// and the agent's queue moves on.
+    pub(super) fn end_withdrawn_remote_prompt(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+    ) -> Result<(), DaemonError> {
+        let (room, agent) = (&dispatch.session_id, &dispatch.agent_id);
+        let owned = &self.owned;
+        let session = owned.session_store.get_session(room)?;
+        let Some(prompt) = owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .filter(|prompt| prompt.id() == dispatch.prompt_id)
+        else {
+            return Ok(());
+        };
+        if owned
+            .durable_state_store
+            .agent_task(&dispatch.prompt_id)?
+            .is_some()
+        {
+            owned.withdraw_agent_task(&dispatch.prompt_id)?;
+        }
+        if prompt.status() != crate::session::PromptStatus::Cancelling {
+            if owned
+                .prompt_state_owner
+                .begin_cancelling_prompt_if_matches(&session, agent, Some(&dispatch.prompt_id))
+                .is_none()
+            {
+                return Ok(());
+            }
+            let (active_prompt, queued_prompts) =
+                owned.prompt_state_owner.state_parts(&session, agent);
+            owned.mirror_prompt_owner_agent_state(room, agent, active_prompt, queued_prompts)?;
+        }
+        self.finalize_remote_prompt_cancellation_and_advance(
+            room,
+            agent,
+            prompt.source_attachment_id(),
+        )?;
+        Ok(())
+    }
+
     pub(super) fn finalize_remote_prompt_cancellation_and_advance(
         &self,
         session_id: &str,
@@ -1117,13 +1163,17 @@ impl KernelRuntimeState {
                     .map(str::to_string),
                 workflow_context,
             };
-            let provider_run_id = super::remote_prompt_worker_submission_runtime::submit_remote_prompt_to_worker_with_binding_refresh(
+            let Some(provider_run_id) = super::remote_prompt_worker_submission_runtime::submit_remote_prompt_to_worker_with_binding_refresh(
                 self,
                 &mut dispatch,
                 remote_prompt,
                 attachments,
             )
-            .await?;
+            .await?
+            else {
+                // The send boundary withdrew it and ended it; the queue already moved on.
+                return Ok(completion);
+            };
             owned
                 .agent_store
                 .set_remote_execution_active_worker_provider_run_id(

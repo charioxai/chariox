@@ -18,6 +18,7 @@ mod handed_over_run;
 mod lost_process;
 mod mcp_paging;
 mod owner_wait;
+mod recurring_after_turn;
 mod stale_waits;
 #[cfg(unix)]
 mod unwatched_work;

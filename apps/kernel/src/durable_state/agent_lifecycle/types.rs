@@ -239,6 +239,11 @@ impl InboxEvent {
             None => format!("agent-event-{}-{}", self.agent_id, self.sequence),
         }
     }
+    /// A fire its timer's cancel retired after the fire was admitted to a turn: it starts no
+    /// turn and no turn reads it (row 619).
+    pub(crate) fn is_retired_fire(&self) -> bool {
+        self.kind == "timer_fired" && self.payload[super::wakes::TIMER_CANCELLED] == true
+    }
     /// The outcome of a source the recipient waited on: the receipt of a source or a child's `child_finished`.
     pub(crate) fn is_source_outcome(&self) -> bool {
         matches!(
@@ -659,6 +664,20 @@ pub(crate) enum Operation {
         run: String,
         submit_epoch: u64,
         now: u64,
+        /// The bind comes before any provider I/O (the local send boundary), so a prompt its
+        /// timers' cancels emptied is withdrawn here, and their retired fires are cut out of a
+        /// batch that also carries live rows. A leased worker's receipt binds an attempt
+        /// the worker already sent.
+        before_send: bool,
+    },
+    /// The send boundary of a leased agent's prompt: the home is about to relay it to the
+    /// worker. A prompt its timers' cancels emptied is withdrawn, and retired fires are cut out of
+    /// a batch with live rows, as at the local bind.
+    WithdrawRetiredSend {
+        room: String,
+        agent: String,
+        sequence: u64,
+        prompt: String,
     },
     Receipt {
         room: String,
@@ -883,12 +902,27 @@ pub(crate) enum Operation {
         now: u64,
     },
 }
+/// What the send boundary's cut undid of a batch's admission (row 619), rebuilt from the rows
+/// the cut wrote (`agent_prompt_cut`).
+#[derive(Debug)]
+pub(crate) struct CutBatch {
+    /// The tasks the batch had resumed that no row it keeps wakes, as they are now: they waited
+    /// again at the cut.
+    pub released: Vec<AgentTaskExecution>,
+    /// The rows the batch carried when it was admitted, cut ones included: one of them ended
+    /// the wait of each released task.
+    pub admitted: Vec<InboxEvent>,
+}
+
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Deadline(Option<crate::local::AgentDeadline>),
     LeasedProcess(Option<super::LeasedProcessReceipt>),
     Task(AgentTaskExecution),
     Event(InboxEvent),
+    /// The send boundary cut fires their timers' cancels retired out of a prompt's batch and
+    /// bound nothing: the prompt is sent again, rendered from the rows it still carries.
+    Cut,
     Settled {
         task: AgentTaskExecution,
         correction: bool,

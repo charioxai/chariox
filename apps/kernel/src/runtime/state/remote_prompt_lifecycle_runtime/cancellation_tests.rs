@@ -1367,7 +1367,8 @@ async fn dispatching_cancellation_waits_for_exact_receipt_without_replay() {
         submit
             .await
             .expect("submit task should join")
-            .expect("fake worker should ACK"),
+            .expect("fake worker should ACK")
+            .expect("the prompt was relayed"),
         WORKER_RUN_ID
     );
 

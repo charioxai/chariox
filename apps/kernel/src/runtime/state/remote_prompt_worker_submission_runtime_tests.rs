@@ -474,7 +474,8 @@ async fn connected_held_prompt_response_does_not_block_remote_manifest_sync() {
         submit_task
             .await
             .expect("prompt submission task should not panic")
-            .expect("prompt submission should succeed"),
+            .expect("prompt submission should succeed")
+            .expect("the prompt was relayed"),
         "provider-run-manifest-lane"
     );
 }
@@ -663,7 +664,8 @@ async fn trigger_origin_peer_submission(
         submit_task
             .await
             .expect("prompt submission task should not panic")
-            .expect("prompt submission should succeed"),
+            .expect("prompt submission should succeed")
+            .expect("the prompt was relayed"),
         "provider-run-manifest-lane"
     );
 }
@@ -848,7 +850,7 @@ impl WorkflowSubmissionFixture {
         }
     }
 
-    async fn submit(&mut self) -> Result<String, DaemonError> {
+    async fn submit(&mut self) -> Result<Option<String>, DaemonError> {
         let prompt = self.dispatch.prompt.clone();
         submit_remote_prompt_to_worker_with_binding_refresh(
             &self.runtime,
@@ -859,7 +861,7 @@ impl WorkflowSubmissionFixture {
         .await
     }
 
-    async fn submit_after_rejecting_vault_unlock(&self) -> Result<String, DaemonError> {
+    async fn submit_after_rejecting_vault_unlock(&self) -> Result<Option<String>, DaemonError> {
         let runtime = self.runtime.clone();
         let mut dispatch = self.dispatch.clone();
         let session_id = dispatch.session_id.clone();
@@ -922,7 +924,7 @@ impl WorkflowSubmissionFixture {
         submission.await
     }
 
-    async fn submit_after_unlocking_vault(&self) -> Result<String, DaemonError> {
+    async fn submit_after_unlocking_vault(&self) -> Result<Option<String>, DaemonError> {
         let runtime = self.runtime.clone();
         let mut dispatch = self.dispatch.clone();
         let session_id = dispatch.session_id.clone();
@@ -985,7 +987,7 @@ impl WorkflowSubmissionFixture {
         submission.await
     }
 
-    async fn submit_after_cancelling_sign_in_card(&self) -> Result<String, DaemonError> {
+    async fn submit_after_cancelling_sign_in_card(&self) -> Result<Option<String>, DaemonError> {
         let runtime = self.runtime.clone();
         let mut dispatch = self.dispatch.clone();
         let session_id = dispatch.session_id.clone();
@@ -1068,7 +1070,11 @@ fn classify_error(
     error: DaemonError,
     request_transport_started: bool,
 ) -> RemotePromptSubmissionOutcome {
-    classify_remote_prompt_submission_outcome(Err(error), request_transport_started)
+    classify_remote_prompt_submission_outcome(
+        Err(error),
+        super::super::agent_inbox_delivery::RelaySendBoundary::Send,
+        request_transport_started,
+    )
 }
 
 #[test]

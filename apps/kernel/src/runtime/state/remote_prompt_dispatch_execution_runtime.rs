@@ -127,6 +127,12 @@ impl KernelRuntimeState {
         .await;
         #[cfg(test)]
         record_remote_prompt_dispatch_test_stage(&dispatch.prompt_id, "worker_submission_returned");
+        let result = match result {
+            // The send boundary withdrew the prompt and ended it; nothing reached the worker.
+            Ok(None) => return None,
+            Ok(Some(run)) => Ok(run),
+            Err(error) => Err(error),
+        };
         match &result {
             Ok(provider_run_id) => crate::logging::info_with_fields(
                 "daemon.remote_prompt_dispatch",

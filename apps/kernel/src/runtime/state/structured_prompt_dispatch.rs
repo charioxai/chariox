@@ -138,7 +138,9 @@ impl KernelRuntimeState {
             dispatch.prompt_origin,
             dispatch.steering,
         );
-        owned.bind_agent_event_submission(dispatch)?;
+        if !owned.bind_agent_event_submission(dispatch)? {
+            return Ok(false);
+        }
         let result = owned.provider_store.enqueue_structured_prompt_submit(
             dispatch.session_id.clone(),
             dispatch.provider_run_id.clone(),

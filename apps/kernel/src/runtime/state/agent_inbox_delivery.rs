@@ -51,6 +51,23 @@ fn wake_disposition(
     if event.kind == "peer_event" || event.payload["after_turn"] == true {
         return WakeDisposition::Deliver;
     }
+    // A recurring timer the ended turn left armed wakes the agent (row 619), with the fire that
+    // was queued while that turn still ran too: it is the agent's, not the turn's.
+    if event.kind == "timer_fired"
+        && event.payload["task_id"].as_str().is_some_and(|armed_by| {
+            tasks.iter().any(|task| {
+                task.task_id == armed_by
+                    && task.state == ExecutionState::Done
+                    && task.obligations.iter().any(|o| {
+                        event.payload["wake_id"].as_str() == Some(o.id.as_str())
+                            && o.outlives_turn()
+                            && o.dispatch_state != "cancel_requested"
+                    })
+            })
+        })
+    {
+        return WakeDisposition::Deliver;
+    }
     let mut ids = Vec::new();
     if let Some(id) = event.payload["task_id"].as_str() {
         ids.push(id);
@@ -364,31 +381,15 @@ impl KernelRuntimeState {
         )?;
         let through = batch.last().map_or(event.sequence, |last| last.sequence);
         let attachment = self.ensure_agent_message_attachment(room, &target)?;
-        let workflow = match tasks.iter().find(|t| {
-            t.state == ExecutionState::Waiting
-                && (event.payload["task_id"].as_str() == Some(t.task_id.as_str())
-                    || event.payload["task_ids"].as_array().is_some_and(|ids| {
-                        ids.iter().any(|id| id.as_str() == Some(t.task_id.as_str()))
-                    }))
-        }) {
-            Some(task) => self.owned.agent_workflow_task_context(task)?,
-            None => None,
-        };
+        let WakeBatch {
+            text,
+            shown,
+            workflow,
+        } = self.wake_batch(room, agent, &event, &batch, work.as_deref(), &tasks, None)?;
         let workflow_attachment = workflow
             .as_ref()
             .map(|(run, _)| crate::scheduler::runtime::workflow_prompt_source_attachment_id(run));
         let prompt_id = event.transport_prompt_id(leased);
-        let after = self
-            .owned
-            .durable_state_store
-            .agent_read_cursor(&event, work.as_deref())?;
-        let (text, shown) = match self.parent_brief(agent, &event, &batch) {
-            Some(brief) => (brief, vec![event.sequence]),
-            None => {
-                let wake = self.inline_wake(room, agent, &event, &batch, after)?;
-                (wake.text, wake.shown)
-            }
-        };
         let attachments = std::iter::once(&event)
             .chain(&batch)
             .map(|row| {
@@ -574,48 +575,7 @@ impl KernelRuntimeState {
                     self.record_agent_delivery_receipt(room, agent, event.sequence, "rejected")?;
                 }
                 Err(e) => {
-                    if let DaemonError::VaultUnlock {
-                        code: "vault_unlock_declined",
-                        retryable: false,
-                        ..
-                    } = &e
-                    {
-                        self.owned.block_vault_refused_inbox_start(
-                            room,
-                            agent,
-                            event.sequence,
-                            &e,
-                        )?;
-                    }
-                    // A start that will be tried again has not failed for whoever waits on it:
-                    // a reply request or a delegate obligation ends only when the attempts are
-                    // spent (or the refusal is final), not at the first refused start.
-                    let mut start_will_be_retried = false;
-                    // Refusals that waiting cannot change are final at once: a deadline that has
-                    // ended, a declined Vault unlock, and a provider account that is not signed
-                    // in. A usage limit is not final: it resets.
-                    if crate::error::is_agent_deadline_refusal(&e)
-                        || matches!(
-                            &e,
-                            DaemonError::VaultUnlock {
-                                code: "vault_unlock_declined",
-                                ..
-                            } | DaemonError::ProviderProfileRefused {
-                                reason: crate::error::ProviderProfileRefusal::Unauthenticated,
-                                ..
-                            }
-                        )
-                    {
-                        let state = ledger::delivery_receipt_state(None, false);
-                        self.record_agent_delivery_receipt(room, agent, event.sequence, state)?;
-                    } else {
-                        start_will_be_retried =
-                            self.record_agent_start_failure(room, agent, event.sequence, &e)?;
-                    }
-                    if !crate::error::is_agent_deadline_refusal(&e) && !start_will_be_retried {
-                        self.owned
-                            .settle_failed_delegate_start(room, agent, &e.to_string())?;
-                    }
+                    self.record_refused_inbox_start(room, agent, event.sequence, &e)?;
                     // The parent is told once that the ended limit refused this work, with the way to
                     // extend it; the refused delivery itself stays retired.
                     if crate::error::is_agent_deadline_refusal(&e) {
@@ -992,6 +952,7 @@ impl KernelRuntimeState {
                             run,
                         ),
                         submit_epoch: 0,
+                        before_send: false,
                         now: crate::session::unix_epoch_ms(),
                     })?;
             }
@@ -1005,10 +966,59 @@ impl KernelRuntimeState {
             );
         }
     }
+    /// The agent could not start for this delivery. Whoever waits on the agent (a reply request,
+    /// a delegate obligation) is told it failed only when the start has failed for good.
+    pub(super) fn record_refused_inbox_start(
+        &self,
+        room: &str,
+        agent: &str,
+        sequence: u64,
+        e: &DaemonError,
+    ) -> Result<(), DaemonError> {
+        if let DaemonError::VaultUnlock {
+            code: "vault_unlock_declined",
+            retryable: false,
+            ..
+        } = e
+        {
+            self.owned
+                .block_vault_refused_inbox_start(room, agent, sequence, e)?;
+        }
+        // A start that will be tried again has not failed for whoever waits on it:
+        // a reply request or a delegate obligation ends only when the attempts are
+        // spent (or the refusal is final), not at the first refused start.
+        let mut start_will_be_retried = false;
+        // Refusals that waiting cannot change are final at once: a deadline that has
+        // ended, a declined Vault unlock, and a provider account that is not signed
+        // in. A usage limit is not final: it resets.
+        if crate::error::is_agent_deadline_refusal(e)
+            || matches!(
+                e,
+                DaemonError::VaultUnlock {
+                    code: "vault_unlock_declined",
+                    ..
+                } | DaemonError::ProviderProfileRefused {
+                    reason: crate::error::ProviderProfileRefusal::Unauthenticated,
+                    ..
+                }
+            )
+        {
+            let state = ledger::delivery_receipt_state(None, false);
+            self.record_agent_delivery_receipt(room, agent, sequence, state)?;
+        } else {
+            start_will_be_retried = self.record_agent_start_failure(room, agent, sequence, e)?;
+        }
+        if !crate::error::is_agent_deadline_refusal(e) && !start_will_be_retried {
+            self.owned
+                .settle_failed_delegate_start(room, agent, &e.to_string())?;
+        }
+        Ok(())
+    }
     /// The agent could not start for this delivery: it stays pending, says when it tries again,
     /// and the sweep ends it only after the attempts are spent.
-    /// Returns whether the delivery will be tried again: attempts remain, or the start waits on
-    /// the owner. Only a spent budget lets the sweep end it.
+    /// Returns whether whoever waits on the agent keeps waiting: attempts remain, the start waits
+    /// on the owner, or the delivery was a fire its cancelled timer retired (row 619), which
+    /// failed no one. Only a spent budget lets the sweep end it.
     pub(super) fn record_agent_start_failure(
         &self,
         room: &str,
@@ -1040,6 +1050,10 @@ impl KernelRuntimeState {
         else {
             unreachable!()
         };
+        // The agent is still there for the next delivery; it tries the start again then.
+        if event.state == "expired" {
+            return Ok(true);
+        }
         self.owned.record_wake_refused(&event);
         let failure = self
             .owned
@@ -1089,6 +1103,10 @@ impl KernelRuntimeState {
         // uncertain receipt needs a client notice. Sweep surfaces bounded failures.
         if event.state == "pending" {
             self.owned.record_wake_refused(&event);
+            return Ok(());
+        }
+        // A refusal retired a fire whose timer was cancelled: there is no delivery to reconcile.
+        if event.state == "expired" && matches!(state, "rejected" | "recovered") {
             return Ok(());
         }
         self.owned.record_notice_for_agent(
@@ -1271,20 +1289,28 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
-    /// Bind only after dispatch admission and immediately before provider I/O.
+    /// Bind only after dispatch admission and immediately before provider I/O. Returns whether
+    /// the dispatch may send: not when the bind withdrew a prompt that carries only fires their
+    /// timers' cancels retired (row 619), then the dispatch ends the prompt
+    /// (`end_withdrawn_prompt`); nor when it cut such fires out of a batch with live rows, then
+    /// the dispatch sends the prompt again, derived again from those rows (`cut_wake_batch`).
+    /// Either way the row of a wait the prompt gave back runs again: every bind of a cut prompt
+    /// runs it again from the durable cut, so a stop before that transcript write is repaired at
+    /// the prompt's next send.
     pub(super) fn bind_agent_event_submission(
         &self,
         dispatch: &crate::app::KernelPromptDispatch,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<bool, DaemonError> {
         let Some(event) = self.durable_state_store.agent_event_for_prompt(
             &dispatch.session_id,
             &dispatch.agent_id,
             &dispatch.prompt_id,
         )?
         else {
-            return Ok(());
+            return Ok(true);
         };
-        self.durable_state_store
+        let bound = self
+            .durable_state_store
             .agent_lifecycle(Operation::BindSubmission {
                 room: dispatch.session_id.clone(),
                 agent: dispatch.agent_id.clone(),
@@ -1293,11 +1319,240 @@ impl KernelRuntimeOwnedState {
                 target: dispatch.target_active_prompt_id.clone(),
                 run: dispatch.provider_run_id.clone(),
                 submit_epoch: self.provider_store.structured_submit_epoch(),
+                before_send: true,
                 now: crate::session::unix_epoch_ms(),
             })?;
-        Ok(())
+        let send = match bound {
+            Outcome::Event(bound) => {
+                let withdrawn = bound.state == "expired";
+                if withdrawn {
+                    self.record_wake_refused(&bound);
+                }
+                !withdrawn
+            }
+            Outcome::Cut => false,
+            _ => unreachable!(),
+        };
+        self.record_waits_released(
+            &dispatch.session_id,
+            &dispatch.agent_id,
+            &dispatch.prompt_id,
+        );
+        #[cfg(test)]
+        if send {
+            record_sent_prompt_for_test(dispatch);
+        }
+        Ok(send)
+    }
+
+    /// Whether the send boundary withdrew this prompt: every row it carries is a fire its
+    /// timer's cancel retired before anything was sent.
+    pub(super) fn prompt_withdrawn_at_send(
+        &self,
+        dispatch: &crate::app::KernelPromptDispatch,
+    ) -> Result<bool, DaemonError> {
+        self.prompt_withdrawn(
+            &dispatch.session_id,
+            &dispatch.agent_id,
+            &dispatch.prompt_id,
+        )
+    }
+
+    fn prompt_withdrawn(&self, room: &str, agent: &str, prompt: &str) -> Result<bool, DaemonError> {
+        let batch = self
+            .durable_state_store
+            .agent_events_for_prompt(room, agent, prompt)?;
+        Ok(!batch.is_empty()
+            && batch
+                .iter()
+                .all(|e| e.state == "expired" && e.is_retired_fire()))
+    }
+
+    /// The leased send boundary, the relay's last check before the request leaves for the worker
+    /// (row 619): a prompt that carries only fires their timers' cancels retired is withdrawn,
+    /// and the caller ends it; such fires in a batch with live rows are cut out, and the caller
+    /// relays the prompt again, rendered from those rows. Every relay of a cut prompt runs the
+    /// rows of the waits its cut gave back again, as the local bind does.
+    pub(super) fn relay_send_boundary(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+    ) -> Result<RelaySendBoundary, DaemonError> {
+        let (room, agent, prompt) = (
+            &dispatch.session_id,
+            &dispatch.agent_id,
+            &dispatch.prompt_id,
+        );
+        let Some(event) = self
+            .durable_state_store
+            .agent_event_for_prompt(room, agent, prompt)?
+        else {
+            return Ok(RelaySendBoundary::Send);
+        };
+        let outcome = self
+            .durable_state_store
+            .agent_lifecycle(Operation::WithdrawRetiredSend {
+                room: room.clone(),
+                agent: agent.clone(),
+                sequence: event.sequence,
+                prompt: prompt.clone(),
+            })?;
+        let decided = if matches!(outcome, Outcome::Cut) {
+            RelaySendBoundary::Cut
+        } else if self.prompt_withdrawn(room, agent, prompt)? {
+            self.record_wake_refused(&event);
+            RelaySendBoundary::Withdrawn
+        } else {
+            RelaySendBoundary::Send
+        };
+        self.record_waits_released(room, agent, prompt);
+        Ok(decided)
     }
 }
+
+/// What the leased send boundary decided for a prompt (`relay_send_boundary`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelaySendBoundary {
+    Send,
+    Withdrawn,
+    Cut,
+}
+
+/// What a wake's prompt carries, derived from its rows (row 619): its text, the rows whose text
+/// it shows, and the workflow context of the task the rows wake (`ledger::batch_woken_task`).
+/// Admission derives it from the rows it admits; every send of a prompt the send boundary cut
+/// rows out of derives it again from the rows the prompt still carries.
+pub(super) struct WakeBatch {
+    pub text: String,
+    pub shown: Vec<u64>,
+    pub workflow: Option<(String, String)>,
+}
+
+impl KernelRuntimeState {
+    /// The prompt the send boundary cut retired fires out of, derived again from the rows it
+    /// still carries (`wake_batch`): the rows its text shows count as shown, and a workflow
+    /// context no remaining row wakes leaves the prompt. `None` for a prompt nothing was cut out
+    /// of. Every send of the prompt uses it, so a restart never sends a cut fire either.
+    pub(super) fn cut_wake_batch(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+    ) -> Result<Option<WakeBatch>, DaemonError> {
+        let store = &self.owned.durable_state_store;
+        if store.agent_prompt_cut(room, agent, prompt)?.is_none() {
+            return Ok(None);
+        }
+        let rows = store.agent_events_for_prompt(room, agent, prompt)?;
+        let Some((lead, batch)) = rows.split_first() else {
+            return Ok(None);
+        };
+        let work = self.owned.sudo_work_task(room, agent);
+        let tasks = store.agent_tasks(Some(room), Some(agent))?;
+        let wake = self.wake_batch(
+            room,
+            agent,
+            lead,
+            batch,
+            work.as_deref(),
+            &tasks,
+            Some(prompt),
+        )?;
+        self.mark_prompt_events_shown(room, agent, &wake.shown)?;
+        if wake.workflow.is_none() {
+            self.owned.leave_cut_workflow(room, agent, prompt)?;
+        }
+        Ok(Some(wake))
+    }
+
+    /// The facts of a wake for `lead` and its `batch` (`WakeBatch`). `prompt` is the prompt the
+    /// rows already carry, `None` at their admission.
+    #[allow(clippy::too_many_arguments)]
+    fn wake_batch(
+        &self,
+        room: &str,
+        agent: &str,
+        lead: &ledger::InboxEvent,
+        batch: &[ledger::InboxEvent],
+        work: Option<&str>,
+        tasks: &[ledger::AgentTaskExecution],
+        prompt: Option<&str>,
+    ) -> Result<WakeBatch, DaemonError> {
+        let (text, shown) = match self.parent_brief(agent, lead, batch) {
+            Some(brief) => (brief, vec![lead.sequence]),
+            None => {
+                let after = self
+                    .owned
+                    .durable_state_store
+                    .agent_read_cursor(lead, work)?;
+                let wake = self.inline_wake(room, agent, lead, batch, after)?;
+                (wake.text, wake.shown)
+            }
+        };
+        let rows: Vec<_> = std::iter::once(lead).chain(batch).cloned().collect();
+        let workflow = match ledger::batch_woken_task(tasks, &rows, prompt) {
+            Some(task) => self.owned.agent_workflow_task_context(task)?,
+            None => None,
+        };
+        Ok(WakeBatch {
+            text,
+            shown,
+            workflow,
+        })
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    /// A cut prompt whose remaining rows wake no task is no workflow node's turn: it leaves the
+    /// workflow context its admission gave it, before it is sent.
+    fn leave_cut_workflow(&self, room: &str, agent: &str, prompt: &str) -> Result<(), DaemonError> {
+        let session = self.session_store.get_session(room)?;
+        let Some(previous) = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .filter(|active| active.id() == prompt && active.workflow_run_id().is_some())
+        else {
+            return Ok(());
+        };
+        let mut replacement = previous.clone();
+        replacement.clear_workflow_context();
+        if !self.prompt_state_owner.replace_active_prompt_if_matches(
+            &session,
+            agent,
+            &previous,
+            replacement,
+        ) {
+            return Ok(());
+        }
+        let (active_prompt, queued_prompts) = self.prompt_state_owner.state_parts(&session, agent);
+        self.mirror_prompt_owner_agent_state(room, agent, active_prompt, queued_prompts)
+    }
+}
+
+/// The texts the local send boundary let reach the provider, by prompt.
+#[cfg(test)]
+static SENT_PROMPTS_FOR_TEST: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_sent_prompt_for_test(dispatch: &crate::app::KernelPromptDispatch) {
+    SENT_PROMPTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((dispatch.prompt_id.clone(), dispatch.prompt.clone()));
+}
+
+/// Every text the local send boundary let reach the provider for `prompt`, in order.
+#[cfg(test)]
+pub(crate) fn sent_prompts_for_test(prompt: &str) -> Vec<String> {
+    SENT_PROMPTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(id, _)| id == prompt)
+        .map(|(_, text)| text.clone())
+        .collect()
+}
+
 #[cfg(test)]
 impl KernelRuntimeState {
     /// The leased turn's public answer as its projection records it at home:

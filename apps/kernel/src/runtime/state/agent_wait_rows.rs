@@ -126,6 +126,49 @@ impl KernelRuntimeOwnedState {
         }
     }
 
+    /// The send boundary's cut of `prompt` gave tasks their waits back (row 619): the row each
+    /// one's admission completed, through one of the rows the batch was admitted with, runs again,
+    /// so the wait's real end completes it with its own time and cause. The cut is read from the
+    /// rows it wrote, so every send of the prompt repeats this, after a restart too; a row runs
+    /// again only while its task still waits that wait. Only a cut prompt takes the rows' lock:
+    /// every send asks, the relay's under its own state lock.
+    pub(super) fn record_waits_released(&self, room: &str, agent: &str, prompt: &str) {
+        let read_cut = || match self
+            .durable_state_store
+            .agent_prompt_cut(room, agent, prompt)
+        {
+            Ok(cut) => cut,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.agent_lifecycle",
+                    "the cut's wait rows were not read",
+                    serde_json::json!({"agent_id": agent, "prompt_id": prompt, "error": error.to_string()}),
+                );
+                None
+            }
+        };
+        if read_cut().is_none() {
+            return;
+        }
+        let _rows = wait_rows_guard();
+        // The tasks as they are under the lock, which a wake's row write also takes.
+        let Some(cut) = read_cut() else {
+            return;
+        };
+        for task in &cut.released {
+            let Some(wait) = task.wait.as_ref() else {
+                continue;
+            };
+            if task.state != ExecutionState::Waiting {
+                continue;
+            }
+            let key = wait_merge_key(&task.task_id, wait.started_at_ms);
+            for event in &cut.admitted {
+                self.reopen_wait_row(task, &key, event);
+            }
+        }
+    }
+
     /// The event is the end of a source the task's wait is on.
     fn event_reports_wait_source(&self, task: &AgentTaskExecution, event: &InboxEvent) -> bool {
         let Some(wait) = task.wait.as_ref() else {
