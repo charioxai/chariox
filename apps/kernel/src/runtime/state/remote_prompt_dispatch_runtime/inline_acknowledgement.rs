@@ -2,7 +2,9 @@
 //! acknowledged like any other dispatch, its delivery and the agent state it leaves in one
 //! commit under the ending's ownership locks. An owner update or the successor's own failure
 //! lands wholly before or wholly after it, alike in memory and after a restart.
-use super::lost_worker_run::{delivered_fixture, lose_the_accepted_turn_answering_after};
+use super::lost_worker_run::{
+    delivered_fixture, lose_the_accepted_turn, lose_the_accepted_turn_answering_after,
+};
 use super::*;
 use std::time::Duration;
 
@@ -12,6 +14,8 @@ const SUCCESSOR_RUN: &str = "worker-run-successor";
 /// How long one side of a race waits for the other. An acknowledgement that does not hold
 /// the agent for its whole commit lets the other side finish well within it.
 const RACE_WINDOW: Duration = Duration::from_secs(1);
+
+type HideThread = std::thread::JoinHandle<Result<crate::agent::AgentInstance, DaemonError>>;
 
 fn hide_request(
     fixture: &ReceiptReconciliationFixture,
@@ -91,6 +95,60 @@ fn bound_run(agent: &crate::agent::AgentInstance) -> Option<&str> {
         .and_then(|binding| binding.active_worker_provider_run_id.as_deref())
 }
 
+// The reviewer's interleaving on #1850: the owner hides the agent right after the inline
+// acknowledgement wrote the successor's delivery with Idle, before memory left Error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_hide_right_after_an_inline_acknowledgement_keeps_its_successor_out_of_error() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = delivered_fixture(&relay_url, "inline-ack-hide-after", LOST_RUN).await;
+    let (request, owner) = hide_request(&fixture);
+    let runtime = fixture.runtime.clone();
+    let hide_slot = Arc::new(std::sync::Mutex::new(None::<HideThread>));
+    let slot = Arc::clone(&hide_slot);
+    crate::durable_prompt_state::idle_commit_hook::after_next(&fixture.agent_id, move || {
+        let (done, finished) = std::sync::mpsc::channel();
+        let hide = std::thread::spawn(move || {
+            let hidden = runtime.hide_agent_in_session(&request, &owner);
+            let _ = done.send(());
+            hidden
+        });
+        let _ = finished.recv_timeout(RACE_WINDOW);
+        *slot.lock().unwrap() = Some(hide);
+    });
+
+    lose_the_accepted_turn(listener, &fixture, LOST_RUN).await;
+    wait_for_successor_delivered(&fixture).await;
+    let hide = hide_slot
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the acknowledgement takes the agent out of the lost turn's Error");
+    tokio::task::spawn_blocking(move || hide.join().expect("hide thread"))
+        .await
+        .unwrap()
+        .expect("the owner hides the agent");
+
+    let live = fixture
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&fixture.agent_id)
+        .unwrap();
+    assert!(live.hidden(), "the hide holds");
+    assert_ne!(live.state(), crate::agent::AgentState::Error);
+    let restarted = restarted_agent(fixture).await;
+    assert!(restarted.hidden(), "the hide is durable");
+    assert_ne!(
+        restarted.state(),
+        crate::agent::AgentState::Error,
+        "the hide never writes the lost turn's Error over its delivered successor"
+    );
+    assert_eq!(bound_run(&restarted), Some(SUCCESSOR_RUN));
+}
+
 // #1850: an owner hide changed the agent while the lost turn's Error still held, and writes
 // the agent durably only after the inline acknowledgement would have.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -147,4 +205,96 @@ async fn an_owner_hide_begun_before_an_inline_acknowledgement_never_writes_back_
         Some(SUCCESSOR_RUN),
         "the hide's durable write keeps the successor bound"
     );
+}
+
+// The reviewer's interleaving on #1869: the successor's own failed ending commits right
+// after its inline acknowledgement wrote the delivery with Idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successor_failing_during_its_inline_acknowledgement_keeps_its_own_error() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = delivered_fixture(&relay_url, "inline-ack-fails", LOST_RUN).await;
+    let mut binding = fixture
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&fixture.agent_id)
+        .unwrap()
+        .remote_execution()
+        .cloned()
+        .expect("agent is leased");
+    binding.active_worker_provider_run_id = Some(SUCCESSOR_RUN.to_string());
+    let runtime = fixture.runtime.clone();
+    let handle = tokio::runtime::Handle::current();
+    let session_id = fixture.session_id.clone();
+    let agent_id = fixture.agent_id.clone();
+    let successor = fixture.successor_prompt_id.clone();
+    let ending_slot = Arc::new(std::sync::Mutex::new(None));
+    let slot = Arc::clone(&ending_slot);
+    crate::durable_prompt_state::idle_commit_hook::after_next(&fixture.agent_id, move || {
+        let (done, finished) = std::sync::mpsc::channel();
+        let ending = std::thread::spawn(move || {
+            let ended = handle
+                .block_on(runtime.settle_remote_prompt_receipt(
+                    &session_id,
+                    &agent_id,
+                    crate::runtime::state::remote_prompt_lifecycle_runtime::RemotePromptReceipt {
+                        prompt_id: &successor,
+                        binding: &binding,
+                        provider_run_id: SUCCESSOR_RUN,
+                        termination: None,
+                        diagnostic: Some("the successor's provider failed".to_string()),
+                    },
+                    None,
+                ))
+                .map(|_| ());
+            let _ = done.send(());
+            ended
+        });
+        let _ = finished.recv_timeout(RACE_WINDOW);
+        *slot.lock().unwrap() = Some(ending);
+    });
+
+    lose_the_accepted_turn(listener, &fixture, LOST_RUN).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let ending = loop {
+        if let Some(ending) = ending_slot.lock().unwrap().take() {
+            break ending;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the acknowledgement takes the agent out of the lost turn's Error"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    tokio::task::spawn_blocking(move || ending.join().expect("ending thread"))
+        .await
+        .unwrap()
+        .expect("the successor's failed ending settles");
+
+    let owned = &fixture.runtime.owned;
+    let session = owned
+        .session_store
+        .get_session(&fixture.session_id)
+        .unwrap();
+    assert!(
+        owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &fixture.agent_id)
+            .is_none(),
+        "the failed successor ended"
+    );
+    assert_eq!(
+        owned
+            .agent_store
+            .get_agent(&fixture.agent_id)
+            .unwrap()
+            .state(),
+        crate::agent::AgentState::Error,
+        "the acknowledgement never clears the successor's own Error"
+    );
+    let restarted = restarted_agent(fixture).await;
+    assert_eq!(restarted.state(), crate::agent::AgentState::Error);
 }

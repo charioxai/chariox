@@ -121,66 +121,7 @@ impl KernelRuntimeState {
             (RemotePromptDispatchSettlement::Settled(_), Err(error)) => return Err(error),
             (RemotePromptDispatchSettlement::Superseded, _) => return Ok(()),
             (RemotePromptDispatchSettlement::BindingChanged(prompt), _) => {
-                self.record_leased_event_receipt(&dispatch, None, "uncertain");
-                let workflow_id = prompt.workflow_run_id().and_then(|run_id| {
-                    self.owned
-                        .session_store
-                        .get_session(&dispatch.session_id)
-                        .ok()
-                        .and_then(|session| {
-                            session
-                                .workflow_run(run_id)
-                                .map(|run| run.workflow_id().to_string())
-                        })
-                });
-                let message = format!(
-                    "Remote delivery of prompt `{}` is uncertain because its worker binding changed before acknowledgement. The prompt remains pending; it was not replayed or cancelled. Check the previous worker's turn before deciding whether to retry.",
-                    dispatch.prompt_id,
-                );
-                crate::logging::warn_with_fields(
-                    "daemon.remote_prompt_dispatch",
-                    &message,
-                    serde_json::json!({
-                        "session_id": dispatch.session_id,
-                        "agent_id": dispatch.agent_id,
-                        "prompt_id": dispatch.prompt_id,
-                        "worker_kernel_id": dispatch.worker_kernel_id,
-                        "leased_agent_id": dispatch.leased_agent_id,
-                        "delivery_uncertain": true,
-                        "prompt_replayed": false,
-                    }),
-                );
-                let provider_run_id = format!("remote-dispatch:{}", dispatch.prompt_id);
-                let merge_key = Some(format!("remote-dispatch-uncertain:{}", dispatch.prompt_id));
-                self.owned.fan_out_remote_dispatch_error(
-                    &dispatch,
-                    &provider_run_id,
-                    merge_key.clone(),
-                    &message,
-                );
-                self.owned.append_operational_history_entry_with_context(
-                    &SessionHistoryEntry::provider_output(
-                        &dispatch.session_id,
-                        &provider_run_id,
-                        Some(&dispatch.agent_id),
-                        crate::terminal::TerminalOutputKind::ProviderError,
-                        merge_key,
-                        message,
-                    )
-                    .with_prompt_origin(dispatch.prompt_origin)
-                    .with_source_attachment_id(Some(dispatch.source_attachment_id.clone())),
-                    crate::history::HistoryEventTurnContext {
-                        session_id: Some(dispatch.session_id.clone()),
-                        agent_id: Some(dispatch.agent_id.clone()),
-                        provider_run_id: Some(provider_run_id),
-                        prompt_id: Some(dispatch.prompt_id.clone()),
-                        turn_id: Some(dispatch.prompt_id.clone()),
-                        workflow_id,
-                        workflow_run_id: prompt.workflow_run_id().map(str::to_string),
-                        workflow_node_id: prompt.workflow_node_run_id().map(str::to_string),
-                        ..Default::default()
-                    },
-                );
+                self.report_uncertain_remote_dispatch(&dispatch, &prompt);
                 return Ok(());
             }
         };
@@ -243,6 +184,75 @@ impl KernelRuntimeState {
             );
         }
         Ok(())
+    }
+
+    /// The worker took `prompt` but its binding changed before the acknowledgement: the prompt
+    /// stays pending, neither replayed nor cancelled, and its delivery is shown uncertain.
+    pub(super) fn report_uncertain_remote_dispatch(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+        prompt: &crate::session::PromptQueueItem,
+    ) {
+        self.record_leased_event_receipt(dispatch, None, "uncertain");
+        let workflow_id = prompt.workflow_run_id().and_then(|run_id| {
+            self.owned
+                .session_store
+                .get_session(&dispatch.session_id)
+                .ok()
+                .and_then(|session| {
+                    session
+                        .workflow_run(run_id)
+                        .map(|run| run.workflow_id().to_string())
+                })
+        });
+        let message = format!(
+            "Remote delivery of prompt `{}` is uncertain because its worker binding changed before acknowledgement. The prompt remains pending; it was not replayed or cancelled. Check the previous worker's turn before deciding whether to retry.",
+            dispatch.prompt_id,
+        );
+        crate::logging::warn_with_fields(
+            "daemon.remote_prompt_dispatch",
+            &message,
+            serde_json::json!({
+                "session_id": dispatch.session_id,
+                "agent_id": dispatch.agent_id,
+                "prompt_id": dispatch.prompt_id,
+                "worker_kernel_id": dispatch.worker_kernel_id,
+                "leased_agent_id": dispatch.leased_agent_id,
+                "delivery_uncertain": true,
+                "prompt_replayed": false,
+            }),
+        );
+        let provider_run_id = format!("remote-dispatch:{}", dispatch.prompt_id);
+        let merge_key = Some(format!("remote-dispatch-uncertain:{}", dispatch.prompt_id));
+        self.owned.fan_out_remote_dispatch_error(
+            dispatch,
+            &provider_run_id,
+            merge_key.clone(),
+            &message,
+        );
+        self.owned.append_operational_history_entry_with_context(
+            &SessionHistoryEntry::provider_output(
+                &dispatch.session_id,
+                &provider_run_id,
+                Some(&dispatch.agent_id),
+                crate::terminal::TerminalOutputKind::ProviderError,
+                merge_key,
+                message,
+            )
+            .with_prompt_origin(dispatch.prompt_origin)
+            .with_source_attachment_id(Some(dispatch.source_attachment_id.clone())),
+            crate::history::HistoryEventTurnContext {
+                session_id: Some(dispatch.session_id.clone()),
+                agent_id: Some(dispatch.agent_id.clone()),
+                provider_run_id: Some(provider_run_id),
+                prompt_id: Some(dispatch.prompt_id.clone()),
+                turn_id: Some(dispatch.prompt_id.clone()),
+                workflow_id,
+                workflow_run_id: prompt.workflow_run_id().map(str::to_string),
+                workflow_node_id: prompt.workflow_node_run_id().map(str::to_string),
+                ..Default::default()
+            },
+        );
     }
 
     /// The refused prompt is gone with its record: this run shows the refusal to the attached
