@@ -7,9 +7,12 @@
 //      (review of #1889: it was retired with the turn);
 //   e  it is never scheduled and overdue (11-30 02:51Z: a recurring timer held past due behind its queued fire);
 //   b  the person's cancel, between two fires, starts no further turn (review of #1889: the cancellation woke the agent).
-// Fire times are read from the wake itself: each fire's lateness is its fired_at minus the due time it had before that fire.
+// Fire times are read from the wake itself, sampled from the moment it is armed: each fire's lateness is its fired_at minus
+// the due time the wake had before that fire, the first one's too. Each fire is matched to its own inbox row (by sequence)
+// and through that row's prompt to the turn it started; the drill lets the last fire's delivery settle before judging.
 // Run: node scripts/drills/recurring-timer-after-turn.mjs --kernel-binary <path> --state-root <dir under ~/.chariox/dev>
 //      --evidence-dir <dir> [--provider opencode|codex] [--codex-profile-path <CODEX_HOME>] [--model <model>] [--observe-ms 270000]
+import { execFileSync } from "node:child_process"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -49,45 +52,68 @@ try {
   const wakeOf = async () => ((await k.session(R)).agent_wakes ?? []).find(w => w.agent_id === agent && w.label === LABEL)
   const turns = async () => ((await k.rpc({ GetSessionHistoryOutline: { session_id: R, agent_ids: [agent], latest_prompt_count: 40, include_prefetched_content: true } })).SessionHistoryOutline.agents[0]?.turns ?? []).sort((a, b) => a.started_at_ms - b.started_at_ms)
   await k.rpc(submitPromptRequest(R, attached, agent, `Call the chariox events_timer tool once with delay_ms 5000, interval_ms 60000 and label "${LABEL}". Then run the shell command \`sleep 20\` and let it finish. Do NOT call events_yield and do not wait for the timer. Then end your turn with the single word ARMED. Each time a wake for ${LABEL} arrives later, acknowledge it as handled and reply with the single word TICK; never cancel the timer.`, []))
-  await until(async () => !!(await wakeOf()), "the recurring timer is armed", 300000)
-  await until(async () => (await turns()).some(t => t.lifecycle === "completed"), "the arming turn completed", 300000)
-  const armed = await wakeOf()
-  const arming = (await turns())[0]
-  k.note("armed", { id: armed.id, interval_ms: armed.interval_ms, next_due_ms: armed.next_due_ms, state: armed.state, fire_count: armed.fire_count, arming_turn: { started_at_ms: arming?.started_at_ms, completed_at_ms: arming?.completed_at_ms } })
-  // Sample the wake: each new fire's lateness is measured against the due time seen just before it.
+  const db = join(k.dir, "chariox", "state", "kernel.db")
+  const fireRows = id => JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", db, `SELECT sequence, payload FROM agent_inbox WHERE room_id='${R}' AND agent_id='${agent}' ORDER BY sequence`]).toString() || "[]")
+    .map(r => ({ sequence: r.sequence, ...JSON.parse(r.payload) }))
+    .filter(e => e.kind === "timer_fired" && e.source_id === id)
+  // Sample the wake from its arming on: each new fire's lateness is measured against the due time seen just before it.
   const samples = [], fires = []
-  // The arming turn outlasts its first due time: that fire comes while the turn still runs.
-  if (armed.fire_count > 0) fires.push({ fire: 1, due: null, fired: new Date(armed.last_fired_at_ms).toISOString(), fired_ms: armed.last_fired_at_ms, late_ms: 0, state_after: armed.state, missed_fires: armed.missed_fires, during_arming_turn: true })
-  let seen = armed
-  const t0 = Date.now()
-  while (Date.now() - t0 < observeMs) {
-    await delay(2000)
+  let seen = null
+  const sample = async () => {
     let w
-    try { w = await wakeOf() } catch { continue }
-    if (!w) continue
+    try { w = await wakeOf() } catch { return }
+    if (!w) return
     const now = Date.now()
-    samples.push({ at: new Date(now).toISOString(), state: w.state, fire_count: w.fire_count, next_due_ms: w.next_due_ms, overdue_ms: w.state === "scheduled" && w.next_due_ms ? Math.max(0, now - w.next_due_ms) : 0, last_delivery: w.last_delivery, missed_fires: w.missed_fires })
-    if (w.fire_count > seen.fire_count) {
-      fires.push({ fire: w.fire_count, due: new Date(seen.next_due_ms).toISOString(), fired: new Date(w.last_fired_at_ms).toISOString(), fired_ms: w.last_fired_at_ms, late_ms: w.last_fired_at_ms - seen.next_due_ms, state_after: w.state, next_due: w.next_due_ms ? new Date(w.next_due_ms).toISOString() : null })
+    samples.push({ at: new Date(now).toISOString(), state: w.state, fire_count: w.fire_count, next_due_ms: w.next_due_ms, overdue_ms: w.state === "scheduled" && w.next_due_ms ? Math.max(0, now - w.next_due_ms) : 0, last_delivery: w.last_delivery, last_sequence: w.last_sequence, missed_fires: w.missed_fires })
+    const before = seen ?? { fire_count: 0, next_due_ms: null }
+    if (w.fire_count > before.fire_count) {
+      // Fires the sampling stepped over have no due time of their own: they are recorded and fail the timing cell.
+      for (let n = before.fire_count + 1; n < w.fire_count; n++) fires.push({ fire: n, due_ms: null, fired_ms: null, late_ms: null, sequence: null })
+      const due = w.fire_count === before.fire_count + 1 ? before.next_due_ms : null
+      fires.push({ fire: w.fire_count, due_ms: due, fired_ms: w.last_fired_at_ms, late_ms: due === null ? null : w.last_fired_at_ms - due, sequence: w.last_sequence, state_after: w.state, next_due_ms: w.next_due_ms })
       k.note("fired", fires.at(-1))
     }
     seen = w
     writeFileSync(join(evidence, "samples.json"), JSON.stringify(samples, null, 1) + "\n", { mode: 0o600 })
-    writeFileSync(join(evidence, "fires.json"), JSON.stringify(fires, null, 1) + "\n", { mode: 0o600 })
+  }
+  await until(async () => { await sample(); return !!seen }, "the recurring timer is armed", 300000)
+  k.note("armed", { id: seen.id, interval_ms: seen.interval_ms, first_due_ms: seen.fire_count === 0 ? seen.next_due_ms : null, state: seen.state, fire_count: seen.fire_count })
+  await until(async () => { await sample(); return (await turns()).some(t => t.lifecycle === "completed") }, "the arming turn completed", 300000)
+  const arming = (await turns())[0]
+  k.note("arming-turn", { prompt_id: arming?.prompt_id, started_at_ms: arming?.started_at_ms, completed_at_ms: arming?.completed_at_ms })
+  const t0 = Date.now()
+  while (Date.now() - t0 < observeMs) {
+    await delay(2000)
+    await sample()
   }
   const last = await wakeOf()
-  const allTurns = await turns()
+  // Each fire's own inbox row, and the turn its prompt started.
+  const settle = async () => {
+    const rows = fireRows(seen.id), allTurns = await turns()
+    for (const f of fires) {
+      const row = rows.find(r => r.sequence === f.sequence) ?? rows.find(r => r.occurrence_id === `${seen.id}-fire-${f.fire}`)
+      const turn = row?.prompt_id ? allTurns.find(t => t.prompt_id === row.prompt_id) : null
+      Object.assign(f, { sequence: row?.sequence ?? f.sequence, delivery: row?.state ?? null, prompt_id: row?.prompt_id ?? null, turn: turn ? { prompt_id: turn.prompt_id, started_at_ms: turn.started_at_ms, completed_at_ms: turn.completed_at_ms, lifecycle: turn.lifecycle } : null })
+    }
+    return allTurns
+  }
+  // The last fire's delivery settles: every fire's prompt has run to its end (or the wait times out and the cells say so).
+  await until(async () => { await settle(); return fires.every(f => f.turn?.lifecycle === "completed") }, "the last fire's delivery settles", 240000).catch(() => {})
+  const allTurns = await settle()
+  writeFileSync(join(evidence, "fires.json"), JSON.stringify(fires, null, 1) + "\n", { mode: 0o600 })
   writeFileSync(join(evidence, "turns.json"), JSON.stringify(allTurns.map(t => ({ prompt_id: t.prompt_id, started_at_ms: t.started_at_ms, completed_at_ms: t.completed_at_ms, lifecycle: t.lifecycle })), null, 1) + "\n", { mode: 0o600 })
-  const ticks = allTurns.filter(t => t.lifecycle === "completed").length - 1
-  // c: the fire queued during the arming turn wakes the agent when that turn ends, before the next fire.
+  writeFileSync(join(evidence, "fire-rows.json"), JSON.stringify(fireRows(seen.id), null, 1) + "\n", { mode: 0o600 })
   const ended = arming?.completed_at_ms ?? 0
-  const queuedFire = fires.find(f => f.fired_ms < ended)
-  const nextFire = fires.find(f => f.fired_ms >= ended)
-  const woken = allTurns.find(t => t.started_at_ms >= ended && (!nextFire || t.started_at_ms < nextFire.fired_ms))
-  cell("c-the-fire-during-the-turn-wakes-the-agent-after-it", !!queuedFire && !!woken, { fire_during_turn: queuedFire ?? null, arming_turn_ended_ms: ended, next_fire_ms: nextFire?.fired_ms ?? null, woken_turn_started_ms: woken?.started_at_ms ?? null })
+  // A fire wakes the agent when its own row's prompt is a turn of its own, not the arming turn, that ran to its end.
+  const woke = f => !!f.turn && f.turn.prompt_id !== arming?.prompt_id && f.turn.lifecycle === "completed"
+  // c: the fire that came during the arming turn wakes the agent when that turn ends, before the next fire.
+  const queuedFire = fires.find(f => f.fired_ms !== null && f.fired_ms < ended)
+  const nextFire = fires.find(f => f.fired_ms !== null && f.fired_ms >= ended)
+  const queuedWoke = !!queuedFire && woke(queuedFire) && queuedFire.turn.started_at_ms >= ended && (!nextFire || queuedFire.turn.started_at_ms < nextFire.fired_ms)
+  cell("c-the-fire-during-the-turn-wakes-the-agent-after-it", queuedWoke, { fire_during_turn: queuedFire ?? null, arming_turn_ended_ms: ended, next_fire_ms: nextFire?.fired_ms ?? null })
   cell("a-the-recurring-timer-keeps-firing-after-the-turn", fires.length >= 3 && last?.state === "scheduled", { fires: fires.length, state: last?.state })
-  cell("a-each-fire-is-on-time", fires.length > 0 && fires.every(f => f.late_ms <= TOLERANCE_MS), { late_ms: fires.map(f => f.late_ms) })
-  cell("a-each-fire-wakes-the-agent", ticks >= Math.min(fires.length, 3) && ticks >= 2, { completed_turns_after_arming: ticks, fires: fires.length })
+  cell("a-each-fire-is-on-time", fires.length > 0 && fires.every(f => f.late_ms !== null && f.late_ms <= TOLERANCE_MS), { late_ms: fires.map(f => f.late_ms) })
+  cell("a-each-fire-wakes-the-agent", fires.length >= 3 && fires.every(woke), { fires: fires.map(f => ({ fire: f.fire, sequence: f.sequence, delivery: f.delivery, prompt_id: f.prompt_id, turn: f.turn?.lifecycle ?? null })) })
   const worst = Math.max(0, ...samples.map(s => s.overdue_ms))
   cell("e-never-scheduled-and-overdue", worst <= TOLERANCE_MS, { worst_overdue_ms: worst })
   // The person cancels it from the agent's pane; it fires no more.
