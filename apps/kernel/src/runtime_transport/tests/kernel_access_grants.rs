@@ -1080,8 +1080,12 @@ async fn a_fixture_that_never_becomes_ready_is_reaped() {
         .expect_err("a fixture that never publishes its address is not ready");
     assert!(error.contains("without publishing its address"), "{error}");
     drop(starting);
+    // SAFETY: signal 0 signals nothing; ESRCH: no process holds the PID, not
+    // even an unreaped one.
+    let reaped = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     assert!(
-        !crate::test_support::process_alive(pid as i32),
+        reaped,
         "the timed-out fixture process must be killed and reaped"
     );
     assert!(
