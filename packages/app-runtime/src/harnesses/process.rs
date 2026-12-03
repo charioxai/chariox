@@ -484,10 +484,12 @@ impl ExecutionDomainHandle {
             unstable,
             post_scan_root_valid,
             post_scan_subreaper_valid,
+            pid_still_matches_started,
         )
     }
 
-    fn collect_live_members_from_snapshot(
+    #[allow(clippy::too_many_arguments)]
+    fn collect_live_members_from_snapshot<F>(
         &self,
         include_root: bool,
         root_reaped: bool,
@@ -495,7 +497,11 @@ impl ExecutionDomainHandle {
         mut unstable: bool,
         post_scan_root_valid: bool,
         post_scan_subreaper_valid: bool,
-    ) -> DomainScan {
+        mut validate_parent: F,
+    ) -> DomainScan
+    where
+        F: FnMut(u32, &str) -> bool,
+    {
         #[cfg(not(target_os = "linux"))]
         let _ = post_scan_subreaper_valid;
 
@@ -506,6 +512,14 @@ impl ExecutionDomainHandle {
         let root_pgid = state.root_pgid.filter(|&pgid| pgid > 1 && pgid != self_pid);
 
         let mut domain_pids = BTreeSet::new();
+        let mut parent_validation_cache: HashMap<u32, bool> = HashMap::new();
+        if let Some(rpid) = root_pid {
+            parent_validation_cache.insert(rpid, post_scan_root_valid);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(sr) = state.subreaper_pid.filter(|&sr| sr > 1 && sr != self_pid) {
+            parent_validation_cache.insert(sr, post_scan_subreaper_valid);
+        }
         #[cfg(target_os = "macos")]
         let mut unverified_reason: Option<String> = None;
         #[cfg(not(target_os = "macos"))]
@@ -640,16 +654,40 @@ impl ExecutionDomainHandle {
 
         // 6. Transitive PPID closure (on Linux this includes all children reparented to
         //    `subreaper_pid` by the kernel's `PR_SET_CHILD_SUBREAPER`!).
+        //    Validate EVERY parent->child edge temporally (`child.started >= parent.started`)
+        //    AND revalidate each intermediate parent's `(pid, start_time)` AFTER the snapshot
+        //    so a mid-scan PID reuse of an intermediate descendant can never classify, store,
+        //    or signal an unrelated child of the replacement process.
         loop {
             let mut added = false;
             for (&pid, info) in processes {
                 if pid <= 1 || pid == self_pid || domain_pids.contains(&pid) {
                     continue;
                 }
-                if domain_pids.contains(&info.ppid) {
-                    domain_pids.insert(pid);
-                    added = true;
+                if !domain_pids.contains(&info.ppid) {
+                    continue;
                 }
+                let Some(parent_info) = processes.get(&info.ppid) else {
+                    continue;
+                };
+                if parent_info.is_zombie {
+                    unstable = true;
+                    continue;
+                }
+                if !started_not_earlier(&info.started, &parent_info.started) {
+                    continue;
+                }
+                let parent_valid = *parent_validation_cache
+                    .entry(info.ppid)
+                    .or_insert_with(|| validate_parent(info.ppid, &parent_info.started));
+                if !parent_valid {
+                    // Intermediate parent vanished or changed start identity mid-scan;
+                    // do not trust edges from it in this snapshot and force a rescan.
+                    unstable = true;
+                    continue;
+                }
+                domain_pids.insert(pid);
+                added = true;
             }
             if !added {
                 break;
@@ -997,7 +1035,12 @@ mod platform {
             if matches!(self.subreaper_state, SubreaperState::Running) {
                 let _ = self.domain.terminate_all();
                 self.keepalive_w.take();
-                let _ = waitpid_reap_bounded(self.subreaper_pid, SUBREAPER_REAP_TIMEOUT);
+                if waitpid_reap_bounded(self.subreaper_pid, SUBREAPER_REAP_TIMEOUT).is_none() {
+                    // Subreaper is still draining a slow child past the bounded Drop window:
+                    // hand its PID to the single process-wide background reaper so it is
+                    // always reaped once it exits (zero leaked zombies, zero per-drop threads).
+                    enqueue_background_subreaper_reap(self.subreaper_pid);
+                }
                 self.subreaper_state = SubreaperState::ReapedClean;
                 self.domain.retire_subreaper_anchor();
                 self.domain.retire_root_anchor();
@@ -1012,6 +1055,27 @@ mod platform {
 
         pub(in super::super) fn domain(&self) -> ExecutionDomainHandle {
             self.domain.clone()
+        }
+
+        #[cfg(test)]
+        pub(super) fn new_for_drop_reaper_test(
+            pid: u32,
+            subreaper_pid: libc::pid_t,
+            domain: ExecutionDomainHandle,
+        ) -> Self {
+            Self {
+                pid,
+                subreaper_pid,
+                status_r: None,
+                stdout_r: None,
+                stderr_r: None,
+                keepalive_w: None,
+                saved_root_status: None,
+                saved_stdout: Vec::new(),
+                saved_stderr: Vec::new(),
+                subreaper_state: SubreaperState::Running,
+                domain,
+            }
         }
 
         fn build_saved_output(&mut self) -> ProcessOutput {
@@ -1289,6 +1353,63 @@ mod platform {
     }
 
     const SUBREAPER_REAP_TIMEOUT: Duration = Duration::from_millis(500);
+
+    /// Hands off a timed-out subreaper PID to a single process-wide shared background
+    /// reaper thread so `Drop` stays bounded without leaking an unreaped zombie or
+    /// spawning one thread per drop.
+    fn enqueue_background_subreaper_reap(pid: libc::pid_t) {
+        if pid <= 1 {
+            return;
+        }
+        static REAPER_TX: std::sync::OnceLock<mpsc::Sender<libc::pid_t>> =
+            std::sync::OnceLock::new();
+        let tx = REAPER_TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<libc::pid_t>();
+            let _ = std::thread::Builder::new()
+                .name("chariox-subreaper-reaper".to_string())
+                .spawn(move || {
+                    let mut pending: Vec<libc::pid_t> = Vec::new();
+                    loop {
+                        if pending.is_empty() {
+                            match rx.recv() {
+                                Ok(p) => pending.push(p),
+                                Err(_) => break,
+                            }
+                        } else {
+                            while let Ok(p) = rx.try_recv() {
+                                if !pending.contains(&p) {
+                                    pending.push(p);
+                                }
+                            }
+                        }
+                        pending.retain(|&p| {
+                            let mut status: libc::c_int = 0;
+                            let rc = unsafe { libc::waitpid(p, &mut status, libc::WNOHANG) };
+                            if rc > 0 {
+                                return false;
+                            }
+                            if rc < 0 {
+                                let err = io::Error::last_os_error();
+                                if err.raw_os_error() == Some(libc::ECHILD) {
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+                        if !pending.is_empty() {
+                            match rx.recv_timeout(Duration::from_millis(25)) {
+                                Ok(p) if !pending.contains(&p) => pending.push(p),
+                                Ok(_) => {}
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    }
+                });
+            tx
+        });
+        let _ = tx.send(pid);
+    }
 
     /// Polls `waitpid(pid, WNOHANG)` up to `timeout`.
     /// Returns:
@@ -2419,6 +2540,33 @@ fn pid_still_matches_started(pid: u32, expected_started: &str) -> bool {
     }
 }
 
+/// Returns `true` iff `child_started` is at or after `parent_started` in the OS start-time
+/// representation (Linux monotonic boot jiffies `u64`; macOS `"{tv_sec}:{tv_usec}"`).
+fn started_not_earlier(child_started: &str, parent_started: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match (child_started.parse::<u64>(), parent_started.parse::<u64>()) {
+            (Ok(c), Ok(p)) => c >= p,
+            _ => false,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        fn parse_tv(s: &str) -> Option<(i64, i32)> {
+            let (sec, usec) = s.split_once(':')?;
+            Some((sec.parse::<i64>().ok()?, usec.parse::<i32>().ok()?))
+        }
+        match (parse_tv(child_started), parse_tv(parent_started)) {
+            (Some(c), Some(p)) => c >= p,
+            _ => false,
+        }
+    }
+    #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        !child_started.is_empty() && !parent_started.is_empty()
+    }
+}
+
 #[cfg(target_os = "macos")]
 const MACOS_PROC_UID_ONLY: u32 = 4;
 #[cfg(target_os = "macos")]
@@ -3480,14 +3628,28 @@ mod tests {
         );
     }
 
+    fn test_started_ts(ticks: u64) -> String {
+        #[cfg(target_os = "macos")]
+        {
+            format!("{ticks}:0")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            ticks.to_string()
+        }
+    }
+
     #[test]
     fn mid_scan_root_exit_and_pgid_pid_reuse_never_seeds_unrelated_candidate() {
         let root_pid = 42_001u32;
         let unrelated_pid = 42_099u32;
         let mut processes = BTreeMap::new();
         // Simulated snapshot where `root_pid` was read early while still our original root
-        // (`started == "1000"`), then exited and had its PID/PGID reused BEFORE
+        // (`started == 1000`), then exited and had its PID/PGID reused BEFORE
         // `unrelated_pid` was read (so `unrelated_pid` carries `ppid = root_pid, pgid = root_pid`).
+        // Use a non-self UID on macOS so Step 5 (`sandbox_check`) does not probe fake PIDs.
+        #[cfg(target_os = "macos")]
+        let synthetic_uid = unsafe { libc::getuid() }.wrapping_add(1);
         processes.insert(
             root_pid,
             ProcInfo {
@@ -3495,8 +3657,8 @@ mod tests {
                 #[cfg(not(target_os = "linux"))]
                 pgid: root_pid,
                 #[cfg(target_os = "macos")]
-                uid: unsafe { libc::getuid() },
-                started: "1000".to_string(),
+                uid: synthetic_uid,
+                started: test_started_ts(1000),
                 is_zombie: false,
             },
         );
@@ -3507,8 +3669,8 @@ mod tests {
                 #[cfg(not(target_os = "linux"))]
                 pgid: root_pid,
                 #[cfg(target_os = "macos")]
-                uid: unsafe { libc::getuid() },
-                started: "2000".to_string(),
+                uid: synthetic_uid,
+                started: test_started_ts(2000),
                 is_zombie: false,
             },
         );
@@ -3530,7 +3692,7 @@ mod tests {
                     crate::harnesses::containment::MACOS_DOMAIN_MACH_PREFIX
                 ))
                 .unwrap(),
-                root_started: Some("1000".to_string()),
+                root_started: Some(test_started_ts(1000)),
                 known_members: HashMap::new(),
                 fail_teardown_for_test: false,
                 #[cfg(target_os = "linux")]
@@ -3541,8 +3703,15 @@ mod tests {
         // Post-scan revalidation detects `root_pid` no longer matches `root_started`
         // (`post_scan_root_valid == false`): MUST NOT seed `unrelated_pid` AND MUST mark
         // `unstable == true` so teardown rescans instead of declaring quiescence.
-        let scan =
-            domain.collect_live_members_from_snapshot(true, false, &processes, false, false, false);
+        let scan = domain.collect_live_members_from_snapshot(
+            true,
+            false,
+            &processes,
+            false,
+            false,
+            false,
+            |_, _| false,
+        );
         let found: Vec<u32> = scan.members.iter().map(|(pid, _)| *pid).collect();
         assert!(
             !found.contains(&unrelated_pid),
@@ -3563,18 +3732,265 @@ mod tests {
                 pgid_only_pid,
                 ProcInfo {
                     ppid: 1,
-                    started: "2001".to_string(),
+                    started: test_started_ts(2001),
                     is_zombie: false,
                 },
             );
-            let linux_scan = domain
-                .collect_live_members_from_snapshot(true, false, &processes, false, true, false);
+            let linux_scan = domain.collect_live_members_from_snapshot(
+                true,
+                false,
+                &processes,
+                false,
+                true,
+                false,
+                |pid, started| pid == root_pid && started == test_started_ts(1000),
+            );
             let linux_found: Vec<u32> = linux_scan.members.iter().map(|(pid, _)| *pid).collect();
             assert!(
                 !linux_found.contains(&pgid_only_pid),
                 "Linux must never seed unrelated processes outside verified subreaper/cgroup/known_members: {linux_found:?}"
             );
         }
+    }
+
+    #[test]
+    fn mid_scan_intermediate_parent_pid_reuse_never_classifies_unrelated_child() {
+        let root_pid = 43_001u32;
+        let mid_pid = 43_050u32;
+        let unrelated_child_pid = 43_099u32;
+        let earlier_child_pid = 43_098u32;
+        let valid_child_pid = 43_060u32;
+
+        // Snapshot:
+        // - `root_pid` (ts 1000) is still alive and verified post-scan.
+        // - `mid_pid` (ts 1500) was a real child of `root_pid` when read early in the scan,
+        //   then exited and its PID was reused BEFORE `unrelated_child_pid` (ts 2000,
+        //   `ppid = mid_pid`) was read.
+        // - `earlier_child_pid` (ts 900, `ppid = root_pid`) has a start timestamp earlier
+        //   than `root_pid` (impossible for a genuine child).
+        // Use a non-self UID on macOS so Step 5 (`sandbox_check`) does not probe synthetic PIDs.
+        #[cfg(target_os = "macos")]
+        let synthetic_uid = unsafe { libc::getuid() }.wrapping_add(1);
+        let mut processes = BTreeMap::new();
+        processes.insert(
+            root_pid,
+            ProcInfo {
+                ppid: 1,
+                #[cfg(not(target_os = "linux"))]
+                pgid: root_pid,
+                #[cfg(target_os = "macos")]
+                uid: synthetic_uid,
+                started: test_started_ts(1000),
+                is_zombie: false,
+            },
+        );
+        processes.insert(
+            mid_pid,
+            ProcInfo {
+                ppid: root_pid,
+                #[cfg(not(target_os = "linux"))]
+                pgid: root_pid + 10,
+                #[cfg(target_os = "macos")]
+                uid: synthetic_uid,
+                started: test_started_ts(1500),
+                is_zombie: false,
+            },
+        );
+        processes.insert(
+            unrelated_child_pid,
+            ProcInfo {
+                ppid: mid_pid,
+                #[cfg(not(target_os = "linux"))]
+                pgid: unrelated_child_pid,
+                #[cfg(target_os = "macos")]
+                uid: synthetic_uid,
+                started: test_started_ts(2000),
+                is_zombie: false,
+            },
+        );
+        processes.insert(
+            earlier_child_pid,
+            ProcInfo {
+                ppid: root_pid,
+                #[cfg(not(target_os = "linux"))]
+                pgid: earlier_child_pid,
+                #[cfg(target_os = "macos")]
+                uid: synthetic_uid,
+                started: test_started_ts(900),
+                is_zombie: false,
+            },
+        );
+
+        let mut known_members = HashMap::new();
+        known_members.insert(mid_pid, test_started_ts(1500));
+
+        let domain = ExecutionDomainHandle {
+            state: Arc::new(Mutex::new(ExecutionDomainState {
+                root_pid: Some(root_pid),
+                #[cfg(not(target_os = "linux"))]
+                root_pgid: Some(root_pid),
+                #[cfg(target_os = "linux")]
+                subreaper_pid: None,
+                #[cfg(target_os = "linux")]
+                subreaper_started: None,
+                #[cfg(target_os = "linux")]
+                cgroup: None,
+                #[cfg(target_os = "macos")]
+                domain_mach_marker: std::ffi::CString::new(format!(
+                    "{}44444444444444444444444444444444",
+                    crate::harnesses::containment::MACOS_DOMAIN_MACH_PREFIX
+                ))
+                .unwrap(),
+                root_started: Some(test_started_ts(1000)),
+                known_members,
+                fail_teardown_for_test: false,
+                #[cfg(target_os = "linux")]
+                false_empty_scan_for_test: false,
+            })),
+        };
+
+        // Post-scan validation: `root_pid` still matches ts 1000, while `mid_pid` no longer
+        // matches ts 1500 (exited & PID reused mid-scan!).
+        let scan = domain.collect_live_members_from_snapshot(
+            true,
+            false,
+            &processes,
+            false,
+            true,
+            false,
+            |pid, started| pid == root_pid && started == test_started_ts(1000),
+        );
+        let found: Vec<u32> = scan.members.iter().map(|(pid, _)| *pid).collect();
+        let stored_members = domain.state.lock().unwrap().known_members.clone();
+        assert!(
+            !found.contains(&unrelated_child_pid),
+            "mid-scan intermediate parent PID reuse must never classify unrelated child {unrelated_child_pid}: {found:?}"
+        );
+        assert!(
+            !stored_members.contains_key(&unrelated_child_pid),
+            "unrelated child {unrelated_child_pid} must never be persisted into known_members: {stored_members:?}"
+        );
+        assert!(
+            !found.contains(&earlier_child_pid),
+            "temporally earlier child {earlier_child_pid} (900 < 1000) must never be classified: {found:?}"
+        );
+        assert!(
+            !stored_members.contains_key(&earlier_child_pid),
+            "temporally earlier child {earlier_child_pid} must never be persisted into known_members"
+        );
+        assert!(
+            scan.unstable,
+            "mid-scan intermediate parent disappearance/reuse must mark scan unstable = true"
+        );
+
+        // Positive case: when `mid_pid` still matches its start identity post-scan, a genuine
+        // child started at or after `mid_pid` (`1600 >= 1500`) IS transitively classified.
+        processes.remove(&unrelated_child_pid);
+        processes.remove(&earlier_child_pid);
+        processes.insert(
+            valid_child_pid,
+            ProcInfo {
+                ppid: mid_pid,
+                #[cfg(not(target_os = "linux"))]
+                pgid: valid_child_pid,
+                #[cfg(target_os = "macos")]
+                uid: synthetic_uid,
+                started: test_started_ts(1600),
+                is_zombie: false,
+            },
+        );
+        let valid_scan = domain.collect_live_members_from_snapshot(
+            true,
+            false,
+            &processes,
+            false,
+            true,
+            false,
+            |pid, started| {
+                (pid == root_pid && started == test_started_ts(1000))
+                    || (pid == mid_pid && started == test_started_ts(1500))
+            },
+        );
+        let valid_found: Vec<u32> = valid_scan.members.iter().map(|(pid, _)| *pid).collect();
+        assert!(
+            valid_found.contains(&valid_child_pid),
+            "verified intermediate parent must transitively classify valid child {valid_child_pid}: {valid_found:?}"
+        );
+        assert!(
+            !valid_scan.unstable,
+            "verified intermediate parent expansion should remain stable"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_dropped_run_with_timed_out_subreaper_is_reaped_by_background_reaper() {
+        // Spawn a real direct child simulating a Linux subreaper that takes ~800ms to exit
+        // (longer than `SUBREAPER_REAP_TIMEOUT` = 500ms) after `ManagedHarnessProcess` is dropped.
+        let fake_sr = unsafe { libc::fork() };
+        assert!(fake_sr >= 0, "fork failed");
+        if fake_sr == 0 {
+            std::thread::sleep(Duration::from_millis(800));
+            unsafe { libc::_exit(0) };
+        }
+
+        let domain = ExecutionDomainHandle {
+            state: Arc::new(Mutex::new(ExecutionDomainState {
+                root_pid: None,
+                subreaper_pid: Some(fake_sr as u32),
+                subreaper_started: None,
+                cgroup: None,
+                root_started: None,
+                known_members: HashMap::new(),
+                fail_teardown_for_test: false,
+                false_empty_scan_for_test: true,
+            })),
+        };
+        let managed = platform::ManagedHarnessProcess::new_for_drop_reaper_test(
+            fake_sr as u32,
+            fake_sr,
+            domain,
+        );
+
+        let drop_start = Instant::now();
+        drop(managed);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(1200),
+            "Drop must remain bounded (~500ms), took {drop_elapsed:?}"
+        );
+        // Right after bounded Drop returns, `fake_sr` should still be alive (proving Drop
+        // actually hit the timeout handoff path rather than reaping synchronously).
+        assert_eq!(
+            unsafe { libc::kill(fake_sr, 0) },
+            0,
+            "simulated slow subreaper should still be alive right after bounded Drop timeout"
+        );
+
+        // Once `fake_sr` finishes its 800ms sleep and exits, the shared background reaper
+        // must reap it promptly so it never remains as a zombie (kill(pid, 0) -> ESRCH).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut reaped_away = false;
+        while Instant::now() < deadline {
+            if unsafe { libc::kill(fake_sr, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                reaped_away = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !reaped_away {
+            unsafe {
+                libc::kill(fake_sr, libc::SIGKILL);
+                let mut st: libc::c_int = 0;
+                libc::waitpid(fake_sr, &mut st, 0);
+            }
+        }
+        assert!(
+            reaped_away,
+            "timed-out Linux subreaper PID {fake_sr} must be reaped by shared background reaper (zero leaked zombie)"
+        );
     }
 
     #[cfg(target_os = "linux")]
