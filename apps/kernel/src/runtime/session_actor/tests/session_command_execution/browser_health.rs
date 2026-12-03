@@ -786,3 +786,122 @@ async fn a_controller_without_the_native_codec_names_it_in_the_room() {
         .unwrap();
     assert_eq!(diagnostic(), None, "the codec loads again: the note goes");
 }
+
+// Row 497 review 6166613290: the kernel's background probe can find the codec missing after the Room is Ready.
+// The periodic health receipt then carries it: the Ready Room names the missing codec.
+#[tokio::test]
+async fn a_ready_room_names_a_codec_failure_found_after_its_start() {
+    use crate::transport::room_browser_controller::RoomBrowserControllerResult;
+    let (state, room, _tool, _) = fixture().await;
+    let before = state.room_environment_snapshot(&room).unwrap();
+    let process = state
+        .ensure_browser_controller_process_started(&room)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(controller_diagnostic(&state, &room), None);
+    let admission = state
+        .admit_room_browser_health_probe(&room, before.runtime_generation)
+        .unwrap();
+    state.observe_room_browser_health_receipt(
+        &room,
+        admission,
+        Ok(RoomBrowserControllerResult::Reconciled {
+            reconciliation: Some(codec_reconciliation(
+                &process,
+                process.runtime_generation,
+                Some("native_codec_unavailable"),
+            )),
+        }),
+    );
+    assert_eq!(
+        controller_diagnostic(&state, &room).as_deref(),
+        Some("native_codec_unavailable")
+    );
+}
+
+// The same late finding on a Room whose controller already recovered: the codec note joins the recovery hint,
+// on the foreground reconcile and on the health receipt alike.
+#[tokio::test]
+async fn a_recovered_room_keeps_its_recovery_hint_and_names_a_late_codec_failure() {
+    use crate::transport::room_browser_controller::RoomBrowserControllerResult;
+    for foreground in [true, false] {
+        let (state, room, _tool, _) = fixture().await;
+        let before = state.room_environment_snapshot(&room).unwrap();
+        let process = state
+            .ensure_browser_controller_process_started(&room)
+            .await
+            .unwrap()
+            .unwrap();
+        let restarted = process.runtime_generation + 1;
+        state
+            .observe_browser_controller_reconciliation(
+                &room,
+                codec_reconciliation(&process, process.runtime_generation, None),
+            )
+            .unwrap();
+        state
+            .observe_browser_controller_reconciliation(
+                &room,
+                codec_reconciliation(&process, restarted, None),
+            )
+            .unwrap();
+        assert_eq!(
+            controller_diagnostic(&state, &room).as_deref(),
+            Some("controller_recovered")
+        );
+        let late = codec_reconciliation(&process, restarted, Some("native_codec_unavailable"));
+        if foreground {
+            state
+                .observe_browser_controller_reconciliation(&room, late)
+                .unwrap();
+        } else {
+            let admission = state
+                .admit_room_browser_health_probe(&room, before.runtime_generation)
+                .unwrap();
+            state.observe_room_browser_health_receipt(
+                &room,
+                admission,
+                Ok(RoomBrowserControllerResult::Reconciled {
+                    reconciliation: Some(late),
+                }),
+            );
+        }
+        assert_eq!(
+            controller_diagnostic(&state, &room).as_deref(),
+            Some("controller_recovered_native_codec_unavailable"),
+            "foreground reconcile: {foreground}"
+        );
+    }
+}
+
+fn codec_reconciliation(
+    process: &crate::runtime::browser_controller_process::BrowserControllerProcessSnapshot,
+    generation: u64,
+    diagnostic: Option<&str>,
+) -> crate::runtime::browser_controller_process::BrowserControllerReconciliation {
+    let mut process = process.clone();
+    process.runtime_generation = generation;
+    process.diagnostic_code = diagnostic.map(str::to_owned);
+    crate::runtime::browser_controller_process::BrowserControllerReconciliation {
+        process,
+        browser: serde_json::from_value(serde_json::json!({
+            "browser_generation": generation, "event_cursor": 1, "tabs": [],
+            "focused_target_id": null,
+            "resource_inventory": {"browser_ids": [], "profile_ids": []},
+            "viewport": {"css_width": 1280, "css_height": 800, "device_scale_factor": 1,
+                "desktop_pixel_width": 1280, "desktop_pixel_height": 800}
+        }))
+        .unwrap(),
+    }
+}
+
+fn controller_diagnostic(state: &KernelRuntimeState, room: &str) -> Option<String> {
+    let environment = state.room_environment_snapshot(room).unwrap();
+    assert_eq!(environment.lifecycle, Lifecycle::Ready);
+    environment
+        .health
+        .iter()
+        .find(|health| health.component == Component::BrowserController)
+        .and_then(|health| health.diagnostic_code.clone())
+}
