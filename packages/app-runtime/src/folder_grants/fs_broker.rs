@@ -69,7 +69,16 @@ pub(super) struct StagedFileWrite {
     tmp_name: CString,
     missing_dirs: Vec<String>,
     leaf: String,
+    staged_hash: [u8; 32],
     cleanup: StageCleanup,
+}
+
+/// Optional deterministic test hooks inside CAS post-exchange / post-quarantine intervals.
+#[derive(Default)]
+pub(super) struct CasPostHooks<'a> {
+    pub after_exchange: Option<&'a mut dyn FnMut()>,
+    pub after_hash_before_unlink: Option<&'a mut dyn FnMut()>,
+    pub before_reverse_swap: Option<&'a mut dyn FnMut()>,
 }
 
 impl Drop for StagedFileWrite {
@@ -156,12 +165,14 @@ impl PinnedRootDir {
             return Err(map_open_nofollow_errno(std::io::Error::last_os_error()));
         }
         let tmp_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let staged_hash: [u8; 32] = Sha256::digest(bytes).into();
         let staged = StagedFileWrite {
             rel_path: rel_path.to_string(),
             stage_dir,
             tmp_name: tmp_c,
             missing_dirs,
             leaf,
+            staged_hash,
             cleanup: StageCleanup::UnlinkStagedTemp,
         };
         let mut file = File::from(tmp_fd);
@@ -176,17 +187,16 @@ impl PinnedRootDir {
     /// after the caller has fenced active grant status and root identity, checks any
     /// CAS precondition, executes `renameat`, and distinguishes post-publication
     /// durability sync failures from pre-publication failures.
-    pub(super) fn publish_staged_write<FPre, FPost>(
+    pub(super) fn publish_staged_write<FPre>(
         &self,
         staged: &mut StagedFileWrite,
         expected_base: ExpectedBase,
         max_file_bytes: u64,
         before_rename_inside_lock: FPre,
-        after_exchange: FPost,
+        post_hooks: CasPostHooks<'_>,
     ) -> Result<()>
     where
         FPre: FnOnce() -> Result<()>,
-        FPost: FnOnce(),
     {
         let leaf_c = cstring_name(&staged.leaf)?;
         let (parent_fd, created_dirs) = if staged.missing_dirs.is_empty() {
@@ -255,7 +265,7 @@ impl PinnedRootDir {
                     &leaf_c,
                     expected_hash,
                     max_file_bytes,
-                    after_exchange,
+                    post_hooks,
                 )?;
             }
         }
@@ -283,24 +293,29 @@ impl PinnedRootDir {
     {
         let mut staged = self.stage_file_write(rel_path, bytes)?;
         before_publish()?;
-        self.publish_staged_write(&mut staged, ExpectedBase::Any, u64::MAX, || Ok(()), || {})
+        self.publish_staged_write(
+            &mut staged,
+            ExpectedBase::Any,
+            u64::MAX,
+            || Ok(()),
+            CasPostHooks::default(),
+        )
     }
 
     /// Unlinks a regular file at `rel_path` strictly through the held parent descriptor,
     /// optionally verifying a CAS base hash via atomic quarantine-rename + post-rename hash
     /// check so a concurrent native host edit is restored (or preserved under a visible
     /// recovery filename if restore cannot clobber a newer host file) instead of ever lost.
-    pub(super) fn remove_file_checked<FPre, FPost>(
+    pub(super) fn remove_file_checked<FPre>(
         &self,
         rel_path: &str,
         expected_base: ExpectedBase,
         max_file_bytes: u64,
         before_unlink_inside_lock: FPre,
-        after_quarantine: FPost,
+        mut post_hooks: CasPostHooks<'_>,
     ) -> Result<()>
     where
         FPre: FnOnce() -> Result<()>,
-        FPost: FnOnce(),
     {
         let (parent_parts, leaf) = parse_file_components(rel_path)?;
         let parent_fd = self.open_subdir(&parent_parts)?;
@@ -322,8 +337,9 @@ impl PinnedRootDir {
         match expected_base {
             ExpectedBase::PresentHash(expected_hash) => {
                 // Quarantine `leaf` via atomic `renameat` before unlinking so if a native
-                // host editor modified `leaf` between the pre-check and this syscall, we
-                // detect the hash mismatch on the quarantined file and restore or preserve it.
+                // host editor modified `leaf` between the pre-check and this syscall — or
+                // still holds an open write FD on the quarantined inode — we never lose the
+                // editor's saved bytes.
                 let quarantine = temp_stage_name();
                 let quarantine_c = cstring_name(&quarantine)?;
                 if unsafe {
@@ -337,55 +353,82 @@ impl PinnedRootDir {
                 {
                     return Err(map_errno(std::io::Error::last_os_error()));
                 }
-                after_quarantine();
-                let hash_matches =
-                    match read_file_at(parent_fd.as_raw_fd(), &quarantine, max_file_bytes) {
-                        Ok(bytes) => {
-                            let actual: [u8; 32] = Sha256::digest(&bytes).into();
-                            actual == expected_hash
+                if let Some(hook) = post_hooks.after_exchange.as_mut() {
+                    hook();
+                }
+                match verify_displaced_safe_to_unlink(
+                    parent_fd.as_raw_fd(),
+                    &quarantine_c,
+                    expected_hash,
+                    max_file_bytes,
+                    post_hooks.after_hash_before_unlink.take(),
+                ) {
+                    DisplacedCheck::SafeToUnlink { _guard_fd } => {
+                        if unsafe {
+                            libc::unlinkat(parent_fd.as_raw_fd(), quarantine_c.as_ptr(), 0)
+                        } != 0
+                        {
+                            return Err(map_errno(std::io::Error::last_os_error()));
                         }
-                        Err(_) => false,
-                    };
-                if !hash_matches {
-                    // Restore host's concurrently modified file using no-replace `linkat` so
-                    // we never clobber an even newer file recreated at `leaf`.
-                    if unsafe {
-                        libc::linkat(
+                        drop(_guard_fd);
+                    }
+                    DisplacedCheck::PreserveForActiveWriter => {
+                        // A native editor still holds an open write FD on the quarantined inode
+                        // (or wrote to it after the hash read), or safe removal could not be
+                        // established. NEVER unlink — preserve under a visible recovery path so
+                        // any in-place save remains intact and discoverable.
+                        let recovery_path = preserve_displaced_host_file(
                             parent_fd.as_raw_fd(),
-                            quarantine_c.as_ptr(),
+                            &quarantine_c,
                             parent_fd.as_raw_fd(),
-                            leaf_c.as_ptr(),
-                            0,
-                        )
-                    } == 0
-                    {
-                        unsafe {
-                            libc::unlinkat(parent_fd.as_raw_fd(), quarantine_c.as_ptr(), 0);
-                        }
-                        return Err(FolderGrantError::Conflict {
+                            &leaf,
+                            rel_path,
+                        );
+                        let _ = fsync_fd(parent_fd.as_raw_fd());
+                        return Err(FolderGrantError::PublishedRecoveryPreserved {
                             path: rel_path.to_string(),
-                            reason: "file was modified concurrently on host before removal; host edit preserved".to_string(),
+                            recovery_path,
+                            reason: "quarantined host file has an active writer or changed before unlink; displaced host file preserved".to_string(),
                         });
                     }
-                    // Restore could not re-link at `leaf` (e.g., a newer host file appeared at
-                    // `leaf`). NEVER unlink the quarantined host inode — preserve it under a
-                    // visible recovery filename and surface `PublishedRecoveryPreserved`.
-                    let recovery_path = preserve_displaced_host_file(
-                        parent_fd.as_raw_fd(),
-                        &quarantine_c,
-                        parent_fd.as_raw_fd(),
-                        &leaf,
-                        rel_path,
-                    );
-                    let _ = fsync_fd(parent_fd.as_raw_fd());
-                    return Err(FolderGrantError::PublishedRecoveryPreserved {
-                        path: rel_path.to_string(),
-                        recovery_path,
-                        reason: "file was modified and replaced concurrently on host during removal; displaced host edit preserved".to_string(),
-                    });
-                }
-                if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), quarantine_c.as_ptr(), 0) } != 0 {
-                    return Err(map_errno(std::io::Error::last_os_error()));
+                    DisplacedCheck::HashMismatch => {
+                        // Restore host's concurrently modified file using no-replace `linkat` so
+                        // we never clobber an even newer file recreated at `leaf`.
+                        if unsafe {
+                            libc::linkat(
+                                parent_fd.as_raw_fd(),
+                                quarantine_c.as_ptr(),
+                                parent_fd.as_raw_fd(),
+                                leaf_c.as_ptr(),
+                                0,
+                            )
+                        } == 0
+                        {
+                            unsafe {
+                                libc::unlinkat(parent_fd.as_raw_fd(), quarantine_c.as_ptr(), 0);
+                            }
+                            return Err(FolderGrantError::Conflict {
+                                path: rel_path.to_string(),
+                                reason: "file was modified concurrently on host before removal; host edit preserved".to_string(),
+                            });
+                        }
+                        // Restore could not re-link at `leaf` (e.g., a newer host file appeared at
+                        // `leaf`). NEVER unlink the quarantined host inode — preserve it under a
+                        // visible recovery filename and surface `PublishedRecoveryPreserved`.
+                        let recovery_path = preserve_displaced_host_file(
+                            parent_fd.as_raw_fd(),
+                            &quarantine_c,
+                            parent_fd.as_raw_fd(),
+                            &leaf,
+                            rel_path,
+                        );
+                        let _ = fsync_fd(parent_fd.as_raw_fd());
+                        return Err(FolderGrantError::PublishedRecoveryPreserved {
+                            path: rel_path.to_string(),
+                            recovery_path,
+                            reason: "file was modified and replaced concurrently on host during removal; displaced host edit preserved".to_string(),
+                        });
+                    }
                 }
             }
             ExpectedBase::Any | ExpectedBase::Absent => {
@@ -400,7 +443,13 @@ impl PinnedRootDir {
 
     /// Unlinks a regular file at `rel_path` strictly through the held parent descriptor.
     pub fn remove_file(&self, rel_path: &str) -> Result<()> {
-        self.remove_file_checked(rel_path, ExpectedBase::Any, u64::MAX, || Ok(()), || {})
+        self.remove_file_checked(
+            rel_path,
+            ExpectedBase::Any,
+            u64::MAX,
+            || Ok(()),
+            CasPostHooks::default(),
+        )
     }
 
     fn open_subdir(&self, parts: &[String]) -> Result<OwnedFd> {
@@ -615,69 +664,109 @@ fn is_exchange_unsupported_errno(errno: Option<i32>) -> bool {
 ///
 /// Fails cleanly with `FolderGrantError::UnsupportedAtomicCas` if the filesystem does not
 /// support atomic exchange (no racy backup-rename fallback).
-fn publish_swap_verified<FPost>(
+fn publish_swap_verified(
     staged: &mut StagedFileWrite,
     parent_fd: RawFd,
     leaf_c: &CStr,
     expected_hash: [u8; 32],
     max_file_bytes: u64,
-    after_exchange: FPost,
-) -> Result<()>
-where
-    FPost: FnOnce(),
-{
+    mut post_hooks: CasPostHooks<'_>,
+) -> Result<()> {
     let stage_dir = staged.stage_dir.as_raw_fd();
-    let staged_ino = fstatat_nofollow(stage_dir, &staged.tmp_name)?.st_ino;
+    let staged_stat = fstatat_nofollow(stage_dir, &staged.tmp_name)?;
+    let (staged_dev, staged_ino) = (staged_stat.st_dev, staged_stat.st_ino);
     match atomic_swap_entries(stage_dir, &staged.tmp_name, parent_fd, leaf_c) {
         Ok(()) => {
             // CRITICAL: `stage_dir/tmp_name` now holds the displaced LIVE HOST FILE!
             // Disarm temp-file drop cleanup immediately so no error/panic/early-return can
             // ever unlink the host's file.
             staged.cleanup = StageCleanup::Disarmed;
-            after_exchange();
+            if let Some(hook) = post_hooks.after_exchange.as_mut() {
+                hook();
+            }
 
-            let hash_matches = match read_file_at_cstr(stage_dir, &staged.tmp_name, max_file_bytes)
-            {
-                Ok(old_bytes) => {
-                    let actual: [u8; 32] = Sha256::digest(&old_bytes).into();
-                    actual == expected_hash
+            match verify_displaced_safe_to_unlink(
+                stage_dir,
+                &staged.tmp_name,
+                expected_hash,
+                max_file_bytes,
+                post_hooks.after_hash_before_unlink.take(),
+            ) {
+                DisplacedCheck::SafeToUnlink { _guard_fd } => {
+                    // Displaced file matched the exact expected base hash with zero active
+                    // writers on its inode; safe to remove the old copy while guard is held.
+                    unsafe {
+                        libc::unlinkat(stage_dir, staged.tmp_name.as_ptr(), 0);
+                    }
+                    drop(_guard_fd);
+                    return Ok(());
                 }
-                Err(_) => false,
-            };
-            if hash_matches {
-                // Displaced file matched the exact expected base hash; safe to remove old copy.
-                unsafe {
-                    libc::unlinkat(stage_dir, staged.tmp_name.as_ptr(), 0);
+                DisplacedCheck::PreserveForActiveWriter => {
+                    // A native editor holds an open write FD on the displaced inode (or wrote
+                    // to it between hash read and unlink), or safe removal could not be
+                    // established. NEVER unlink — preserve under a visible recovery filename so
+                    // any in-place save remains intact and discoverable.
+                    let recovery_path = preserve_displaced_host_file(
+                        stage_dir,
+                        &staged.tmp_name,
+                        parent_fd,
+                        &staged.leaf,
+                        &staged.rel_path,
+                    );
+                    let _ = fsync_fd(parent_fd);
+                    if !staged.missing_dirs.is_empty() {
+                        let _ = fsync_fd(stage_dir);
+                    }
+                    return Err(FolderGrantError::PublishedRecoveryPreserved {
+                        path: staged.rel_path.clone(),
+                        recovery_path,
+                        reason: "displaced host inode has an active writer or changed before unlink; displaced host file preserved".to_string(),
+                    });
                 }
-                return Ok(());
+                DisplacedCheck::HashMismatch => {}
             }
 
             // Concurrent host edit detected! Restore host's exact file to `leaf_c` ONLY if
-            // `leaf_c` still holds our `staged_ino` (never clobbering an even newer host file).
-            let restored = match fstatat_nofollow(parent_fd, leaf_c) {
-                Ok(cur_leaf) if cur_leaf.st_ino == staged_ino => {
+            // `leaf_c` still holds our `(staged_dev, staged_ino)` (never clobbering an even
+            // newer host file).
+            let attempted_reverse_swap = match fstatat_nofollow(parent_fd, leaf_c) {
+                Ok(cur_leaf) if cur_leaf.st_dev == staged_dev && cur_leaf.st_ino == staged_ino => {
+                    if let Some(hook) = post_hooks.before_reverse_swap.as_mut() {
+                        hook();
+                    }
                     atomic_swap_entries(stage_dir, &staged.tmp_name, parent_fd, leaf_c).is_ok()
                 }
                 _ => false,
             };
-            if restored {
-                // Verify `stage_dir/tmp_name` once again refers to our own staged temp inode
-                // before re-arming Drop cleanup.
-                if fstatat_nofollow(stage_dir, &staged.tmp_name)
-                    .is_ok_and(|st| st.st_ino == staged_ino)
-                {
+            if attempted_reverse_swap {
+                // Verify `stage_dir/tmp_name` STILL refers to our exact untouched staged temp
+                // inode (matching dev, ino, and staged_hash). If a newer host save replaced
+                // `leaf_c` between the identity check and the reverse swap, `stage_dir/tmp_name`
+                // now holds that newer host file — NEVER leave it hidden or report ordinary
+                // Conflict; preserve it under a visible recovery path!
+                let reverse_returned_our_staged_file =
+                    fstatat_nofollow(stage_dir, &staged.tmp_name)
+                        .is_ok_and(|st| st.st_dev == staged_dev && st.st_ino == staged_ino)
+                        && read_file_at_cstr(stage_dir, &staged.tmp_name, max_file_bytes)
+                            .is_ok_and(|bytes| {
+                                let actual: [u8; 32] = Sha256::digest(&bytes).into();
+                                actual == staged.staged_hash
+                            });
+                if reverse_returned_our_staged_file {
                     staged.cleanup = StageCleanup::UnlinkStagedTemp;
+                    return Err(FolderGrantError::Conflict {
+                        path: staged.rel_path.clone(),
+                        reason: "file was modified concurrently on host; host edit preserved"
+                            .to_string(),
+                    });
                 }
-                return Err(FolderGrantError::Conflict {
-                    path: staged.rel_path.clone(),
-                    reason: "file was modified concurrently on host; host edit preserved"
-                        .to_string(),
-                });
             }
 
-            // Restore could not safely swap back (e.g., another concurrent host edit replaced
-            // `leaf_c` in the post-exchange window). NEVER unlink `stage_dir/tmp_name` — move
-            // the displaced host inode to a visible recovery path and keep cleanup disarmed.
+            // Restore could not safely swap back our exact untouched staged file (either another
+            // host edit already replaced `leaf_c` before the identity check, OR replaced/edited
+            // `leaf_c` between the identity check and the reverse swap). NEVER unlink or hide
+            // `stage_dir/tmp_name` — move the displaced host inode to a visible recovery path
+            // and keep cleanup disarmed.
             let recovery_path = preserve_displaced_host_file(
                 stage_dir,
                 &staged.tmp_name,
@@ -706,6 +795,321 @@ where
         }
         Err(err) => Err(map_errno(err)),
     }
+}
+
+enum DisplacedCheck {
+    SafeToUnlink { _guard_fd: OwnedFd },
+    HashMismatch,
+    PreserveForActiveWriter,
+}
+
+fn verify_displaced_safe_to_unlink(
+    dir_fd: RawFd,
+    name_c: &CStr,
+    expected_hash: [u8; 32],
+    max_file_bytes: u64,
+    after_hash_before_unlink: Option<&mut dyn FnMut()>,
+) -> DisplacedCheck {
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let raw = unsafe { libc::openat(dir_fd, name_c.as_ptr(), flags) };
+    if raw < 0 {
+        return DisplacedCheck::PreserveForActiveWriter;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let Ok(st0) = fstat_fd(fd.as_raw_fd()) else {
+        return DisplacedCheck::PreserveForActiveWriter;
+    };
+    if (st0.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return DisplacedCheck::PreserveForActiveWriter;
+    }
+
+    let Ok(bytes1) = read_fd_from_start(fd.as_raw_fd(), max_file_bytes) else {
+        return DisplacedCheck::HashMismatch;
+    };
+    let hash1: [u8; 32] = Sha256::digest(&bytes1).into();
+    if hash1 != expected_hash {
+        return DisplacedCheck::HashMismatch;
+    }
+
+    // Hash matched expected_hash. Before unlinking, prove no native editor holds an open
+    // write FD on this displaced inode and that no write occurs in the pre-unlink gap.
+    let writer_guard = match acquire_no_open_writer_guard(fd.as_raw_fd(), &st0) {
+        Ok(guard) => guard,
+        Err(()) => {
+            if let Some(hook) = after_hash_before_unlink {
+                hook();
+            }
+            return DisplacedCheck::PreserveForActiveWriter;
+        }
+    };
+
+    if let Some(hook) = after_hash_before_unlink {
+        hook();
+    }
+
+    if !writer_guard.still_safe(fd.as_raw_fd(), &st0) {
+        return DisplacedCheck::PreserveForActiveWriter;
+    }
+    let Ok(bytes2) = read_fd_from_start(fd.as_raw_fd(), max_file_bytes) else {
+        return DisplacedCheck::PreserveForActiveWriter;
+    };
+    let hash2: [u8; 32] = Sha256::digest(&bytes2).into();
+    if hash2 != expected_hash {
+        return DisplacedCheck::PreserveForActiveWriter;
+    }
+
+    DisplacedCheck::SafeToUnlink { _guard_fd: fd }
+}
+
+fn read_fd_from_start(fd: RawFd, max_bytes: u64) -> Result<Vec<u8>> {
+    if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } < 0 {
+        return Err(map_errno(std::io::Error::last_os_error()));
+    }
+    let stat = fstat_fd(fd)?;
+    let size = stat.st_size.max(0) as u64;
+    if size > max_bytes {
+        return Err(FolderGrantError::QuotaExceeded(format!(
+            "file size {size} exceeds max_file_bytes ({max_bytes})"
+        )));
+    }
+    let mut buf = Vec::with_capacity((size as usize).min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n > 0 {
+            let count = n as usize;
+            if (buf.len() as u64).saturating_add(count as u64) > max_bytes {
+                return Err(FolderGrantError::QuotaExceeded(format!(
+                    "file exceeded max_file_bytes ({max_bytes}) during read"
+                )));
+            }
+            buf.extend_from_slice(&chunk[..count]);
+        } else if n == 0 {
+            break;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(map_errno(err));
+        }
+    }
+    Ok(buf)
+}
+
+enum NoOpenWriterGuard {
+    #[cfg(target_os = "linux")]
+    LinuxLease,
+    ScanVerified,
+}
+
+impl NoOpenWriterGuard {
+    fn still_safe(&self, fd: RawFd, st: &libc::stat) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::LinuxLease => unsafe { libc::fcntl(fd, libc::F_GETLEASE) == libc::F_RDLCK },
+            Self::ScanVerified => !inode_has_open_writer(st.st_dev, st.st_ino, fd).unwrap_or(true),
+        }
+    }
+}
+
+fn acquire_no_open_writer_guard(
+    fd: RawFd,
+    st: &libc::stat,
+) -> std::result::Result<NoOpenWriterGuard, ()> {
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux, `F_SETLEASE(F_RDLCK)` atomically verifies kernel-global
+        // `inode->i_writecount == 0` across all processes and UIDs.
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) };
+        if rc == 0 {
+            return Ok(NoOpenWriterGuard::LinuxLease);
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if errno == Some(libc::EAGAIN) {
+            return Err(());
+        }
+        // Filesystem does not support leases (e.g. EINVAL/EOPNOTSUPP/EACCES): fall back to
+        // scanning `/proc/*/fd` for open write descriptors on `(st_dev, st_ino)`.
+        match inode_has_open_writer(st.st_dev, st.st_ino, fd) {
+            Ok(false) => Ok(NoOpenWriterGuard::ScanVerified),
+            Ok(true) | Err(()) => Err(()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        match inode_has_open_writer(st.st_dev, st.st_ino, fd) {
+            Ok(false) => Ok(NoOpenWriterGuard::ScanVerified),
+            Ok(true) | Err(()) => Err(()),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (fd, st);
+        Err(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inode_has_open_writer(
+    target_dev: libc::dev_t,
+    target_ino: libc::ino_t,
+    ignore_self_fd: RawFd,
+) -> std::result::Result<bool, ()> {
+    let self_pid = std::process::id();
+    let entries = std::fs::read_dir("/proc").map_err(|_| ())?;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(fd_dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for fd_entry in fd_dir.flatten() {
+            let Some(fd_num) = fd_entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<RawFd>().ok())
+            else {
+                continue;
+            };
+            if pid == self_pid && fd_num == ignore_self_fd {
+                continue;
+            }
+            let fd_path = fd_entry.path();
+            let Ok(meta) = std::fs::metadata(&fd_path) else {
+                continue;
+            };
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != target_dev || meta.ino() != target_ino {
+                continue;
+            }
+            let Ok(info) = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd_num}")) else {
+                return Err(());
+            };
+            if let Some(flags_line) = info.lines().find_map(|l| l.strip_prefix("flags:")) {
+                if let Ok(flags) = i32::from_str_radix(flags_line.trim(), 8) {
+                    if (flags & libc::O_ACCMODE) != libc::O_RDONLY {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MacosProcFileInfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: libc::off_t,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MacosVnodeFdInfo {
+    pfi: MacosProcFileInfo,
+    pvi: libc::vnode_info,
+}
+
+#[cfg(target_os = "macos")]
+fn inode_has_open_writer(
+    target_dev: libc::dev_t,
+    target_ino: libc::ino_t,
+    ignore_self_fd: RawFd,
+) -> std::result::Result<bool, ()> {
+    const PROC_UID_ONLY: u32 = 4;
+    const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+    const FWRITE_FLAG: u32 = 0x2;
+    let uid = unsafe { libc::geteuid() };
+    let nbytes = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
+    if nbytes <= 0 {
+        return Err(());
+    }
+    let cap = (nbytes as usize / std::mem::size_of::<libc::pid_t>()) + 64;
+    let mut pids = vec![0 as libc::pid_t; cap];
+    let actual_bytes = unsafe {
+        libc::proc_listpids(
+            PROC_UID_ONLY,
+            uid,
+            pids.as_mut_ptr().cast(),
+            (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+        )
+    };
+    if actual_bytes <= 0 {
+        return Err(());
+    }
+    let count = actual_bytes as usize / std::mem::size_of::<libc::pid_t>();
+    let self_pid = std::process::id() as libc::pid_t;
+    let fd_entry_size = std::mem::size_of::<libc::proc_fdinfo>();
+
+    for &pid in &pids[..count] {
+        if pid <= 0 {
+            continue;
+        }
+        let fd_bytes =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if fd_bytes <= 0 {
+            continue;
+        }
+        let fd_cap = ((fd_bytes as usize) / fd_entry_size).min(4096) + 8;
+        let mut fds = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0,
+            };
+            fd_cap
+        ];
+        let actual_fd_bytes = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                (fds.len() * fd_entry_size) as libc::c_int,
+            )
+        };
+        if actual_fd_bytes <= 0 {
+            continue;
+        }
+        let actual_fds = (actual_fd_bytes as usize) / fd_entry_size;
+        for fd_info in &fds[..actual_fds] {
+            if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                continue;
+            }
+            if pid == self_pid && fd_info.proc_fd == ignore_self_fd {
+                continue;
+            }
+            let mut vinfo: MacosVnodeFdInfo = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::proc_pidfdinfo(
+                    pid,
+                    fd_info.proc_fd,
+                    PROC_PIDFDVNODEINFO,
+                    (&mut vinfo as *mut MacosVnodeFdInfo).cast(),
+                    std::mem::size_of::<MacosVnodeFdInfo>() as libc::c_int,
+                )
+            };
+            if rc > 0
+                && (vinfo.pfi.fi_openflags & FWRITE_FLAG) != 0
+                && vinfo.pvi.vi_stat.vst_dev == target_dev as u32
+                && vinfo.pvi.vi_stat.vst_ino == target_ino
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Moves a displaced host inode at `src_dir/src_name` non-clobberingly to a visible sibling

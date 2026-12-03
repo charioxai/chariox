@@ -50,10 +50,12 @@ pub enum HarnessError {
     GrantIdentityMismatch,
     #[error("READ_ONLY_GRANT: folder grant is read-only")]
     ReadOnlyGrant,
-    #[error("SYNC_BACK_CONFLICT: concurrent host edits detected on {conflicted_paths:?}; staging preserved at {}", preserved_staging_dir.display())]
+    #[error("SYNC_BACK_CONFLICT: concurrent host edits detected on {conflicted_paths:?}; published={published}, host_recovery_path={host_recovery_path:?}, staging preserved at {}", preserved_staging_dir.display())]
     SyncBackConflict {
         conflicted_paths: Vec<String>,
         preserved_staging_dir: PathBuf,
+        host_recovery_path: Option<String>,
+        published: bool,
     },
     #[error("MACOS_CONTAINMENT_UNAVAILABLE: {0}")]
     MacosContainmentUnavailable(String),
@@ -85,6 +87,16 @@ impl HarnessError {
             Self::InvalidRequest(_) => "INVALID_REQUEST",
             Self::FolderGrant(err) => err.code(),
             Self::Io(_) => "IO_ERROR",
+        }
+    }
+
+    /// Returns true when a sync-back or folder mutation may have already published
+    /// effects on the host (e.g. a displaced host edit preserved at a recovery path).
+    pub fn is_post_publish_uncertain(&self) -> bool {
+        match self {
+            Self::SyncBackConflict { published, .. } => *published,
+            Self::FolderGrant(err) => err.is_post_publish_uncertain(),
+            _ => false,
         }
     }
 }
@@ -146,6 +158,7 @@ struct GrantBarrierState {
     pending_launches: usize,
     aborted_launches: usize,
     active_run_ids: Vec<String>,
+    teardown_error: Option<String>,
 }
 
 struct GrantSlot {
@@ -161,6 +174,7 @@ impl GrantSlot {
                 pending_launches: 0,
                 aborted_launches: 0,
                 active_run_ids: Vec::new(),
+                teardown_error: None,
             }),
             changed: Condvar::new(),
         }
@@ -202,6 +216,8 @@ enum TerminalOutcome {
     SyncConflict {
         conflicted_paths: Vec<String>,
         preserved_staging_dir: PathBuf,
+        host_recovery_path: Option<String>,
+        published: bool,
     },
     GrantRevoked,
     Failed(String),
@@ -214,9 +230,13 @@ impl TerminalOutcome {
             Self::SyncConflict {
                 conflicted_paths,
                 preserved_staging_dir,
+                host_recovery_path,
+                published,
             } => Err(HarnessError::SyncBackConflict {
                 conflicted_paths: conflicted_paths.clone(),
                 preserved_staging_dir: preserved_staging_dir.clone(),
+                host_recovery_path: host_recovery_path.clone(),
+                published: *published,
             }),
             Self::GrantRevoked => Err(HarnessError::GrantRevoked),
             Self::Failed(msg) => Err(HarnessError::Io(std::io::Error::other(msg.clone()))),
@@ -418,7 +438,8 @@ impl ActiveRunState {
 
     /// Deterministically aborts a parked launch before `execve` OR terminates a running
     /// harness and its entire descendant tree, waiting until completely reaped.
-    fn force_terminate_and_await_reap(&self, by_revocation: bool) -> TeardownOutcome {
+    /// Propagates any teardown failure instead of acknowledging that the run stopped.
+    fn force_terminate_and_await_reap(&self, by_revocation: bool) -> Result<TeardownOutcome> {
         let mut lc = self.lifecycle.lock().expect("lifecycle lock poisoned");
         if by_revocation {
             self.terminated_by_revocation.store(true, Ordering::SeqCst);
@@ -445,38 +466,37 @@ impl ActiveRunState {
                             workspace_synced: false,
                         })
                     }));
-                    return TeardownOutcome::AbortedBeforeExec;
+                    return Ok(TeardownOutcome::AbortedBeforeExec);
                 }
                 RunLifecycle::Running {
                     mut process,
                     workspace,
                 } => {
                     drop(lc);
-                    let proc_out = process.terminate_and_wait().ok();
-                    workspace.cleanup();
-                    self.mark_reaped(Some(if by_revocation {
-                        TerminalOutcome::GrantRevoked
-                    } else {
-                        TerminalOutcome::Output(HarnessRunOutput {
-                            run_id: self.run_id.clone(),
-                            exit_code: proc_out.as_ref().and_then(|o| o.exit_code),
-                            signal: proc_out
-                                .as_ref()
-                                .and_then(|o| o.signal)
-                                .or(Some(libc::SIGTERM)),
-                            stdout: proc_out
-                                .as_ref()
-                                .map(|o| o.stdout.clone())
-                                .unwrap_or_default(),
-                            stderr: proc_out
-                                .as_ref()
-                                .map(|o| o.stderr.clone())
-                                .unwrap_or_default(),
-                            terminated_by_revocation: false,
-                            workspace_synced: false,
-                        })
-                    }));
-                    return TeardownOutcome::TerminatedRunning;
+                    match process.terminate_and_wait() {
+                        Ok(proc_out) => {
+                            workspace.cleanup();
+                            self.mark_reaped(Some(if by_revocation {
+                                TerminalOutcome::GrantRevoked
+                            } else {
+                                TerminalOutcome::Output(HarnessRunOutput {
+                                    run_id: self.run_id.clone(),
+                                    exit_code: proc_out.exit_code,
+                                    signal: proc_out.signal.or(Some(libc::SIGTERM)),
+                                    stdout: proc_out.stdout,
+                                    stderr: proc_out.stderr,
+                                    terminated_by_revocation: false,
+                                    workspace_synced: false,
+                                })
+                            }));
+                            return Ok(TeardownOutcome::TerminatedRunning);
+                        }
+                        Err(err) => {
+                            workspace.cleanup();
+                            self.mark_reaped(Some(TerminalOutcome::Failed(err.to_string())));
+                            return Err(err);
+                        }
+                    }
                 }
                 RunLifecycle::WaitingForReap { domain } => {
                     *lc = RunLifecycle::WaitingForReap {
@@ -485,7 +505,7 @@ impl ActiveRunState {
                     drop(lc);
                     // Terminate the entire execution domain (root + all descendants) while
                     // `wait_run` holds the unreaped Child, then wait until `wait_run` reaps it.
-                    domain.terminate_all();
+                    let term_err = domain.terminate_all().err();
                     let mut lc_wait = self.lifecycle.lock().expect("lifecycle lock poisoned");
                     while !matches!(*lc_wait, RunLifecycle::Reaped { .. }) {
                         lc_wait = self
@@ -493,7 +513,16 @@ impl ActiveRunState {
                             .wait(lc_wait)
                             .expect("lifecycle lock poisoned");
                     }
-                    return TeardownOutcome::TerminatedRunning;
+                    if let RunLifecycle::Reaped {
+                        outcome: Some(TerminalOutcome::Failed(msg)),
+                    } = &*lc_wait
+                    {
+                        return Err(HarnessError::Io(std::io::Error::other(msg.clone())));
+                    }
+                    if let Some(err) = term_err {
+                        return Err(err);
+                    }
+                    return Ok(TeardownOutcome::TerminatedRunning);
                 }
                 RunLifecycle::Publishing => {
                     *lc = RunLifecycle::Publishing;
@@ -504,8 +533,15 @@ impl ActiveRunState {
                     lc = self.lifecycle_cv.wait(lc).expect("lifecycle lock poisoned");
                 }
                 RunLifecycle::Reaped { outcome } => {
+                    let failed_msg = match &outcome {
+                        Some(TerminalOutcome::Failed(msg)) => Some(msg.clone()),
+                        _ => None,
+                    };
                     *lc = RunLifecycle::Reaped { outcome };
-                    return TeardownOutcome::AlreadyReaped;
+                    if let Some(msg) = failed_msg {
+                        return Err(HarnessError::Io(std::io::Error::other(msg)));
+                    }
+                    return Ok(TeardownOutcome::AlreadyReaped);
                 }
             }
         }
@@ -857,9 +893,13 @@ impl HarnessSupervisor {
             Err(HarnessError::SyncBackConflict {
                 conflicted_paths,
                 preserved_staging_dir,
+                host_recovery_path,
+                published,
             }) => TerminalOutcome::SyncConflict {
                 conflicted_paths: conflicted_paths.clone(),
                 preserved_staging_dir: preserved_staging_dir.clone(),
+                host_recovery_path: host_recovery_path.clone(),
+                published: *published,
             },
             Err(HarnessError::GrantRevoked) => TerminalOutcome::GrantRevoked,
             Err(err) => TerminalOutcome::Failed(err.to_string()),
@@ -958,24 +998,35 @@ impl HarnessSupervisor {
                 Ok(out)
             }
             CancelAction::TerminateRunning(mut process, workspace) => {
-                let proc_out = process.terminate_and_wait()?;
-                workspace.cleanup();
-                let out = HarnessRunOutput {
-                    run_id: run_state.run_id.clone(),
-                    exit_code: proc_out.exit_code,
-                    signal: proc_out.signal,
-                    stdout: proc_out.stdout,
-                    stderr: proc_out.stderr,
-                    terminated_by_revocation: false,
-                    workspace_synced: false,
-                };
-                run_state.mark_reaped(Some(TerminalOutcome::Output(out.clone())));
-                Ok(out)
+                match process.terminate_and_wait() {
+                    Ok(proc_out) => {
+                        workspace.cleanup();
+                        let out = HarnessRunOutput {
+                            run_id: run_state.run_id.clone(),
+                            exit_code: proc_out.exit_code,
+                            signal: proc_out.signal,
+                            stdout: proc_out.stdout,
+                            stderr: proc_out.stderr,
+                            terminated_by_revocation: false,
+                            workspace_synced: false,
+                        };
+                        run_state.mark_reaped(Some(TerminalOutcome::Output(out.clone())));
+                        Ok(out)
+                    }
+                    Err(err) => {
+                        // NEVER leave the run stranded in `Terminating`: clean up staging,
+                        // record the terminal teardown failure, wake all waiters, and let
+                        // `remove_run_registration` below remove the entry.
+                        workspace.cleanup();
+                        run_state.mark_reaped(Some(TerminalOutcome::Failed(err.to_string())));
+                        Err(err)
+                    }
+                }
             }
             CancelAction::SignalWaitingAndAwait(domain) => {
-                domain.terminate_all();
+                let term_err = domain.terminate_all().err();
                 let mut lc = run_state.lifecycle.lock().expect("lifecycle lock poisoned");
-                loop {
+                let awaited = loop {
                     if let RunLifecycle::Reaped { outcome } = &*lc {
                         break match outcome {
                             Some(t) => t.to_result(),
@@ -994,6 +1045,11 @@ impl HarnessSupervisor {
                         .lifecycle_cv
                         .wait(lc)
                         .expect("lifecycle lock poisoned");
+                };
+                match (awaited, term_err) {
+                    (Err(err), _) => Err(err),
+                    (Ok(_), Some(err)) => Err(err),
+                    (Ok(out), None) => Ok(out),
                 }
             }
             CancelAction::AwaitTerminal => {
@@ -1066,6 +1122,9 @@ impl HarnessSupervisor {
                 while guard.lifecycle != GrantLifecycle::Revoked {
                     guard = slot.changed.wait(guard).expect("grant slot poisoned");
                 }
+                if let Some(msg) = &guard.teardown_error {
+                    return Err(HarnessError::Io(std::io::Error::other(msg.clone())));
+                }
                 return Ok(RevocationReceipt {
                     grant_id: grant_id.to_string(),
                     terminated_runs: 0,
@@ -1073,6 +1132,9 @@ impl HarnessSupervisor {
                 });
             }
             if guard.lifecycle == GrantLifecycle::Revoked {
+                if let Some(msg) = &guard.teardown_error {
+                    return Err(HarnessError::Io(std::io::Error::other(msg.clone())));
+                }
                 return Ok(RevocationReceipt {
                     grant_id: grant_id.to_string(),
                     terminated_runs: 0,
@@ -1105,6 +1167,7 @@ impl HarnessSupervisor {
         }
 
         let mut terminated_runs = 0;
+        let mut first_teardown_error: Option<HarnessError> = None;
         for run_id in run_ids_to_kill {
             let run_state = self
                 .runs
@@ -1114,13 +1177,18 @@ impl HarnessSupervisor {
                 .cloned();
             if let Some(run_state) = run_state {
                 match run_state.force_terminate_and_await_reap(true) {
-                    TeardownOutcome::AbortedBeforeExec => {
+                    Ok(TeardownOutcome::AbortedBeforeExec) => {
                         aborted_launches += 1;
                     }
-                    TeardownOutcome::TerminatedRunning => {
+                    Ok(TeardownOutcome::TerminatedRunning) => {
                         terminated_runs += 1;
                     }
-                    TeardownOutcome::AlreadyReaped => {}
+                    Ok(TeardownOutcome::AlreadyReaped) => {}
+                    Err(err) => {
+                        if first_teardown_error.is_none() {
+                            first_teardown_error = Some(err);
+                        }
+                    }
                 }
                 self.runs
                     .lock()
@@ -1132,7 +1200,14 @@ impl HarnessSupervisor {
         {
             let mut guard = slot.state.lock().expect("grant slot poisoned");
             guard.lifecycle = GrantLifecycle::Revoked;
+            if let Some(err) = &first_teardown_error {
+                guard.teardown_error = Some(err.to_string());
+            }
             slot.changed.notify_all();
+        }
+
+        if let Some(err) = first_teardown_error {
+            return Err(err);
         }
 
         Ok(RevocationReceipt {
@@ -1153,14 +1228,23 @@ impl HarnessSupervisor {
                 .collect()
         };
         let mut terminated = 0;
+        let mut first_error: Option<HarnessError> = None;
         for run_state in matching {
-            if !matches!(
-                run_state.force_terminate_and_await_reap(false),
-                TeardownOutcome::AlreadyReaped
-            ) {
-                terminated += 1;
+            match run_state.force_terminate_and_await_reap(false) {
+                Ok(TeardownOutcome::AlreadyReaped) => {}
+                Ok(_) => {
+                    terminated += 1;
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
             }
             self.remove_run_registration(&run_state.run_id, run_state.grant_id.as_deref());
+        }
+        if let Some(err) = first_error {
+            return Err(err);
         }
         Ok(terminated)
     }
@@ -1208,4 +1292,209 @@ fn generate_run_id() -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod teardown_failure_tests {
+    use super::*;
+    use crate::folder_grants::CreateFolderGrant;
+    use std::time::{Duration, Instant};
+
+    struct ScopedTmp(PathBuf);
+    impl ScopedTmp {
+        fn new(label: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "chariox-harness-unit-{label}-{}-{}",
+                std::process::id(),
+                generate_run_id()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for ScopedTmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn inject_teardown_failure(supervisor: &HarnessSupervisor, run_id: &str) {
+        let run_state = supervisor
+            .runs
+            .lock()
+            .unwrap()
+            .get(run_id)
+            .cloned()
+            .expect("active run present");
+        let lc = run_state.lifecycle.lock().unwrap();
+        match &*lc {
+            RunLifecycle::Running { process, .. } => {
+                process.domain().set_fail_teardown_for_test(true);
+            }
+            other => panic!(
+                "expected Running lifecycle, got {}",
+                match other {
+                    RunLifecycle::Parked { .. } => "Parked",
+                    RunLifecycle::Running { .. } => "Running",
+                    RunLifecycle::WaitingForReap { .. } => "WaitingForReap",
+                    RunLifecycle::Publishing => "Publishing",
+                    RunLifecycle::Terminating => "Terminating",
+                    RunLifecycle::Reaped { .. } => "Reaped",
+                }
+            ),
+        }
+    }
+
+    #[test]
+    fn cancellation_teardown_failure_finalizes_run_and_unblocks_subsequent_callers() {
+        let tmp = ScopedTmp::new("cancel-fail");
+        let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+        let workspace = tmp.path().join("workspace");
+        let staging_root = tmp.path().join("staging");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let grant = grants
+            .create_grant(CreateFolderGrant {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                label: "Cancel Fail".to_string(),
+                root_path: workspace,
+                access_mode: FolderAccessMode::ReadWrite,
+            })
+            .unwrap();
+        let supervisor = HarnessSupervisor::new(grants, staging_root.clone()).unwrap();
+        let handle = supervisor
+            .launch(HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(grant.grant_id.clone()),
+                requires_write: false,
+                app_data_dir: None,
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_string(), "exec sleep 30".to_string()],
+                env: vec![],
+            })
+            .unwrap();
+
+        let run_state = supervisor
+            .runs
+            .lock()
+            .unwrap()
+            .get(&handle.run_id)
+            .cloned()
+            .unwrap();
+        inject_teardown_failure(&supervisor, &handle.run_id);
+
+        let err = supervisor.cancel_run(&handle.run_id).unwrap_err();
+        assert_eq!(err.code(), "IO_ERROR");
+        assert!(
+            err.to_string()
+                .contains("injected harness teardown failure"),
+            "unexpected error: {err}"
+        );
+
+        // Run MUST NOT be stranded in `Terminating`: lifecycle must be Reaped with Failed
+        // outcome, staging cleaned up, and registration removed so later cancel/revoke/teardown
+        // complete immediately.
+        {
+            let lc = run_state.lifecycle.lock().unwrap();
+            assert!(
+                matches!(
+                    &*lc,
+                    RunLifecycle::Reaped {
+                        outcome: Some(TerminalOutcome::Failed(_))
+                    }
+                ),
+                "run must transition to Reaped(Failed) after cancel teardown failure"
+            );
+        }
+        assert!(
+            !staging_root.join(&handle.run_id).exists(),
+            "staging directory must be cleaned up on cancel teardown failure"
+        );
+        assert!(
+            !supervisor.runs.lock().unwrap().contains_key(&handle.run_id),
+            "failed run registration must be removed"
+        );
+
+        let started = Instant::now();
+        assert!(matches!(
+            supervisor.cancel_run(&handle.run_id),
+            Err(HarnessError::RunNotFound)
+        ));
+        assert_eq!(
+            supervisor
+                .terminate_installation("owner-1", "inst-1")
+                .unwrap(),
+            0
+        );
+        let _ = supervisor.revoke_grant("owner-1", &grant.grant_id).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "subsequent cancel/revoke/terminate must not hang on a failed run"
+        );
+    }
+
+    #[test]
+    fn revocation_propagates_teardown_failure_instead_of_acknowledging_success() {
+        let tmp = ScopedTmp::new("revoke-fail");
+        let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+        let workspace = tmp.path().join("workspace");
+        let staging_root = tmp.path().join("staging");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let grant = grants
+            .create_grant(CreateFolderGrant {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                label: "Revoke Fail".to_string(),
+                root_path: workspace,
+                access_mode: FolderAccessMode::ReadWrite,
+            })
+            .unwrap();
+        let supervisor = HarnessSupervisor::new(grants, staging_root.clone()).unwrap();
+        let handle = supervisor
+            .launch(HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(grant.grant_id.clone()),
+                requires_write: false,
+                app_data_dir: None,
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_string(), "exec sleep 30".to_string()],
+                env: vec![],
+            })
+            .unwrap();
+
+        inject_teardown_failure(&supervisor, &handle.run_id);
+
+        let err = supervisor
+            .revoke_grant("owner-1", &grant.grant_id)
+            .unwrap_err();
+        assert_eq!(err.code(), "IO_ERROR");
+        assert!(
+            err.to_string()
+                .contains("injected harness teardown failure"),
+            "revoke_grant must propagate teardown failure instead of returning Ok: {err}"
+        );
+        assert!(
+            !staging_root.join(&handle.run_id).exists(),
+            "staging directory must be cleaned up on failed revocation teardown"
+        );
+
+        // A second/follow-up revoke_grant call must NOT silently return Ok either.
+        let err2 = supervisor
+            .revoke_grant("owner-1", &grant.grant_id)
+            .unwrap_err();
+        assert!(
+            err2.to_string()
+                .contains("injected harness teardown failure"),
+            "subsequent revoke_grant must surface recorded teardown failure: {err2}"
+        );
+    }
 }

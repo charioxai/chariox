@@ -962,11 +962,15 @@ fn macos_sync_back_detects_concurrent_host_edit_and_preserves_staging_for_recove
     let HarnessError::SyncBackConflict {
         conflicted_paths,
         preserved_staging_dir,
+        host_recovery_path,
+        published,
     } = err
     else {
         panic!("expected SyncBackConflict, got {err:?}");
     };
     assert_eq!(conflicted_paths, vec!["doc.md".to_string()]);
+    assert!(host_recovery_path.is_none());
+    assert!(!published);
     // Host user's concurrent edit MUST NOT be overwritten!
     assert_eq!(
         fs::read(workspace.join("doc.md")).unwrap(),
@@ -1759,9 +1763,20 @@ fn overlapping_concurrent_launches_do_not_deadlock_on_inherited_pipes() {
         }
     }
 
-    // Spawn long-lived Launch B while Launch A is parked. On Linux, Launch B's subreaper
-    // MUST close Launch A's inherited `exec_err_w` FD immediately after fork, otherwise
-    // Launch A's `release_exec()` would deadlock waiting for EOF until Launch B exits!
+    // Also open a real parent-owned O_CLOEXEC pipe writer BEFORE spawning Launch B so it is
+    // open in the parent process across Launch B's `fork()` window (matching an overlapping
+    // launch's `exec_err_w` before the parent closes its copy at `process.rs:1099`). On Linux,
+    // Launch B's subreaper does not call `execve()`, so it MUST scrub this inherited writer;
+    // dropping `inherited_probe_w` in the parent while Launch B is still running must yield
+    // immediate EOF on `inherited_probe_r`.
+    let mut probe_fds = [0 as libc::c_int; 2];
+    assert_eq!(unsafe { libc::pipe(probe_fds.as_mut_ptr()) }, 0);
+    unsafe {
+        libc::fcntl(probe_fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(probe_fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+
+    // Spawn long-lived Launch B while Launch A is parked and `probe_fds[1]` is open in parent.
     let handle_b = supervisor
         .launch(HarnessRunRequest {
             owner_id: "owner-1".to_string(),
@@ -1775,6 +1790,30 @@ fn overlapping_concurrent_launches_do_not_deadlock_on_inherited_pipes() {
             env: vec![],
         })
         .unwrap();
+
+    // Close the parent's copy of the probe pipe writer while Launch B is still running.
+    unsafe {
+        libc::close(probe_fds[1]);
+    }
+    let mut pfd = libc::pollfd {
+        fd: probe_fds[0],
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let poll_rc = unsafe { libc::poll(&mut pfd, 1, 1500) };
+    let mut probe_byte = [0u8; 1];
+    let probe_read = if poll_rc > 0 {
+        unsafe { libc::read(probe_fds[0], probe_byte.as_mut_ptr().cast(), 1) }
+    } else {
+        -1
+    };
+    unsafe {
+        libc::close(probe_fds[0]);
+    }
+    assert!(
+        poll_rc > 0 && probe_read == 0,
+        "parent-held O_CLOEXEC pipe writer inherited across Launch B's fork() was not scrubbed (poll_rc={poll_rc}, probe_read={probe_read})"
+    );
 
     // Release Launch A while Launch B is still running!
     let started = Instant::now();
@@ -1847,4 +1886,298 @@ fn continuous_stdout_writer_descendant_does_not_stall_teardown() {
         live_descendant_pids_in_group(handle.pid).is_empty(),
         "continuous stdout writer descendant must be terminated before wait_run returns"
     );
+}
+
+#[test]
+fn detached_descendant_closing_all_fds_and_scrubbing_env_is_terminated_on_wait_and_revoke() {
+    let perl = PathBuf::from("/usr/bin/perl");
+    if !perl.exists() {
+        return;
+    }
+
+    let tmp = TempDir::new("stripped-detached-descendant");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("workspace");
+    let staging_root = tmp.path().join("staging");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Stripped Detached".to_string(),
+            root_path: workspace.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, staging_root).unwrap();
+
+    // Part 1: Direct harness spawns a double-forked `setsid()` grandchild that closes EVERY
+    // FD (0..64, dropping stdout, stderr, and any domain pipe), `chdir("/")`, wipes `%ENV = ()`
+    // (scrubbing `CHARIOX_HARNESS_DOMAIN`), and execs `/bin/sleep 30`, then exits immediately.
+    // `wait_run` MUST still identify and terminate that stripped detached descendant via the
+    // kernel-enforced domain boundary (macOS Seatbelt `sandbox_check` / Linux subreaper) BEFORE
+    // returning or syncing staging!
+    let wait_script = r#"
+use POSIX qw(setsid _exit);
+my $p1 = fork();
+if ($p1 == 0) {
+    setsid();
+    my $p2 = fork();
+    if ($p2 > 0) {
+        open(my $fh, ">", "detached-wait.pid") or _exit(2);
+        print $fh "$p2\n";
+        close($fh);
+        _exit(0);
+    }
+    chdir("/");
+    for my $fd (0..64) { POSIX::close($fd); }
+    %ENV = ();
+    exec("/bin/sleep", "30");
+    _exit(127);
+}
+waitpid($p1, 0);
+for (1..100) {
+    last if -s "detached-wait.pid";
+    select(undef, undef, undef, 0.01);
+}
+"#;
+    let handle1 = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id.clone()),
+            requires_write: true,
+            app_data_dir: None,
+            program: perl.clone(),
+            args: vec!["-e".to_string(), wait_script.to_string()],
+            env: vec![],
+        })
+        .unwrap();
+    let out1 = supervisor.wait_run(&handle1.run_id).unwrap();
+    assert_eq!(out1.exit_code, Some(0));
+    let detached_wait_pid: u32 = fs::read_to_string(workspace.join("detached-wait.pid"))
+        .expect("detached-wait.pid written before exit")
+        .trim()
+        .parse()
+        .expect("valid pid");
+    assert!(
+        !process_exists(detached_wait_pid),
+        "fully stripped detached descendant PID {detached_wait_pid} (closed FDs + cleared env + setsid + chdir(/)) must NOT outlive wait_run!"
+    );
+
+    // Part 2: Direct harness spawns the same fully stripped detached descendant and stays alive;
+    // `revoke_grant` MUST terminate BOTH the harness and the stripped detached descendant!
+    let revoke_script = r#"
+use POSIX qw(setsid _exit);
+my $p1 = fork();
+if ($p1 == 0) {
+    setsid();
+    my $p2 = fork();
+    if ($p2 > 0) {
+        POSIX::write(1, "$p2\n", length("$p2\n"));
+        _exit(0);
+    }
+    chdir("/");
+    for my $fd (0..64) { POSIX::close($fd); }
+    %ENV = ();
+    exec("/bin/sleep", "30");
+    _exit(127);
+}
+waitpid($p1, 0);
+sleep 30;
+"#;
+    // Write PID to a file inside the harness's workspace so we can read it before revocation
+    // even while the harness stays alive (works on both Linux and macOS staging).
+    let revoke_script_file = revoke_script.replace(
+        r#"POSIX::write(1, "$p2\n", length("$p2\n"));"#,
+        r#"open(my $fh, ">", "detached-revoke.pid"); print $fh "$p2\n"; close($fh);"#,
+    );
+    let handle2 = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id.clone()),
+            requires_write: true,
+            app_data_dir: None,
+            program: perl,
+            args: vec!["-e".to_string(), revoke_script_file],
+            env: vec![],
+        })
+        .unwrap();
+
+    let pid_file_path = if tmp.path().join("staging").join(&handle2.run_id).is_dir() {
+        tmp.path()
+            .join("staging")
+            .join(&handle2.run_id)
+            .join("detached-revoke.pid")
+    } else {
+        workspace.join("detached-revoke.pid")
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let detached_revoke_pid: u32 = loop {
+        if let Ok(text) = fs::read_to_string(&pid_file_path) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                break pid;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for detached-revoke.pid at {}",
+            pid_file_path.display()
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        process_exists(detached_revoke_pid),
+        "stripped detached descendant PID {detached_revoke_pid} must be alive before revoke_grant"
+    );
+
+    let receipt = supervisor.revoke_grant("owner-1", &grant.grant_id).unwrap();
+    assert_eq!(receipt.terminated_runs, 1);
+    assert!(!process_exists(handle2.pid));
+    assert!(
+        !process_exists(detached_revoke_pid),
+        "fully stripped detached descendant PID {detached_revoke_pid} survived revoke_grant!"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sync_back_recovery_preserved_exposes_host_recovery_path_on_wait_and_cancel() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let tmp = TempDir::new("sync-back-recovery-path");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("notes");
+    let staging_root = tmp.path().join("staging");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("note.txt"), b"v1-initial").unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Recovery Path Propagation".to_string(),
+            root_path: workspace.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, staging_root.clone()).unwrap();
+    let handle = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id),
+            requires_write: true,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec![
+                "-c".to_string(),
+                "printf 'harness-v2' > ./note.txt".to_string(),
+            ],
+            env: vec![],
+        })
+        .unwrap();
+
+    let entered_publishing = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_publishing = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_t = Arc::clone(&entered_publishing);
+    let release_t = Arc::clone(&release_publishing);
+    let sup_waiter = supervisor.clone();
+    let run_id_waiter = handle.run_id.clone();
+
+    // Open `note.txt` with O_RDWR inside the publish window so CAS swap detects an active
+    // native editor writer on the displaced inode and returns `PublishedRecoveryPreserved`.
+    let waiter = std::thread::spawn(move || {
+        sup_waiter.wait_run_with_publish_hook(&run_id_waiter, move || {
+            {
+                let (lock, cv) = &*entered_t;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (lock, cv) = &*release_t;
+            let mut go = lock.lock().unwrap();
+            while !*go {
+                go = cv.wait(go).unwrap();
+            }
+        })
+    });
+
+    {
+        let (lock, cv) = &*entered_publishing;
+        let mut entered = lock.lock().unwrap();
+        while !*entered {
+            entered = cv.wait(entered).unwrap();
+        }
+    }
+
+    // Hold a native editor O_RDWR descriptor open on `note.txt` across sync-back!
+    let mut editor_fd = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(workspace.join("note.txt"))
+        .unwrap();
+
+    // Start a concurrent `cancel_run` racing against `Publishing`.
+    let sup_canceller = supervisor.clone();
+    let run_id_canceller = handle.run_id.clone();
+    let canceller = std::thread::spawn(move || sup_canceller.cancel_run(&run_id_canceller));
+    std::thread::sleep(Duration::from_millis(60));
+
+    // Release publication; broker preserves displaced inode under a visible recovery filename.
+    {
+        let (lock, cv) = &*release_publishing;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let wait_err = waiter.join().unwrap().unwrap_err();
+    let cancel_err = canceller.join().unwrap().unwrap_err();
+
+    // Even AFTER sync-back returned, the native editor writes to its open FD — those bytes
+    // must land intact at the reported `host_recovery_path`!
+    editor_fd.set_len(0).unwrap();
+    editor_fd.seek(SeekFrom::Start(0)).unwrap();
+    editor_fd.write_all(b"editor-late-in-place-save").unwrap();
+    editor_fd.sync_all().unwrap();
+    drop(editor_fd);
+
+    for (label, err) in [("wait_run", wait_err), ("cancel_run", cancel_err)] {
+        assert_eq!(err.code(), "SYNC_BACK_CONFLICT", "{label} error code");
+        assert!(
+            err.is_post_publish_uncertain(),
+            "{label} must classify recovery-preserved conflict as post-publish uncertain"
+        );
+        match err {
+            HarnessError::SyncBackConflict {
+                conflicted_paths,
+                preserved_staging_dir,
+                host_recovery_path,
+                published,
+            } => {
+                assert_eq!(conflicted_paths, vec!["note.txt".to_string()], "{label}");
+                assert!(published, "{label} must report published == true");
+                assert!(
+                    preserved_staging_dir.exists(),
+                    "{label} must preserve staging dir"
+                );
+                let recovery = host_recovery_path
+                    .unwrap_or_else(|| panic!("{label} dropped host_recovery_path!"));
+                assert_eq!(
+                    fs::read(workspace.join(&recovery)).unwrap(),
+                    b"editor-late-in-place-save",
+                    "{label}: reported host_recovery_path '{recovery}' must contain editor's saved bytes"
+                );
+            }
+            other => panic!("{label}: expected SyncBackConflict, got {other:?}"),
+        }
+    }
+    assert_eq!(fs::read(workspace.join("note.txt")).unwrap(), b"harness-v2");
 }

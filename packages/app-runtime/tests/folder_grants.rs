@@ -1191,3 +1191,205 @@ fn cas_post_exchange_and_post_quarantine_preserve_displaced_host_files_without_u
         "unexpected hidden temp files left behind: {hidden_leftovers:?}"
     );
 }
+
+#[test]
+fn cas_write_and_remove_preserve_displaced_inode_when_native_editor_writes_after_hash_before_unlink(
+) {
+    use sha2::{Digest, Sha256};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let tmp = TempDir::new("cas-pre-unlink-editor");
+    let granted = tmp.path().join("workspace");
+    fs::create_dir_all(&granted).unwrap();
+    fs::write(granted.join("doc.md"), b"v1-base").unwrap();
+    fs::write(granted.join("del.md"), b"v1-base").unwrap();
+    let v1_hash: [u8; 32] = Sha256::digest(b"v1-base").into();
+
+    let store = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let grant = store
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-1".to_string(),
+            label: "Pre-Unlink Editor".to_string(),
+            root_path: granted.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    // Case 1 (Write): Native editor holds an open O_RDWR handle on `doc.md` (the displaced
+    // inode) and saves new bytes AFTER the broker's hash check matched `v1_hash` and BEFORE
+    // `unlinkat`. Broker MUST NOT unlink the displaced inode or report Ok; it must preserve
+    // the displaced inode under a visible recovery path so the editor's saved bytes survive.
+    let mut editor_write_fd = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(granted.join("doc.md"))
+        .unwrap();
+    let err = store
+        .write_file_if_base_matches_with_pre_unlink_hook(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "doc.md",
+            b"harness-v2",
+            v1_hash,
+            move || {
+                editor_write_fd.set_len(0).unwrap();
+                editor_write_fd.seek(SeekFrom::Start(0)).unwrap();
+                editor_write_fd
+                    .write_all(b"native-editor-in-place-save")
+                    .unwrap();
+                editor_write_fd.sync_all().unwrap();
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "PUBLISHED_RECOVERY_PRESERVED");
+    assert!(err.is_post_publish_uncertain());
+    let recovery_path = match err {
+        FolderGrantError::PublishedRecoveryPreserved {
+            path,
+            recovery_path,
+            ..
+        } => {
+            assert_eq!(path, "doc.md");
+            recovery_path
+        }
+        other => panic!("expected PublishedRecoveryPreserved, got {other:?}"),
+    };
+    assert_eq!(fs::read(granted.join("doc.md")).unwrap(), b"harness-v2");
+    assert_eq!(
+        fs::read(granted.join(&recovery_path)).unwrap(),
+        b"native-editor-in-place-save",
+        "native editor's post-hash in-place save must be preserved at reported recovery path"
+    );
+
+    // Case 2 (Remove): Native editor holds an open O_RDWR handle on `del.md` and saves bytes
+    // AFTER quarantine hash match and BEFORE `unlinkat`. Broker MUST preserve the quarantined
+    // inode under a visible recovery path instead of unlinking it.
+    let mut editor_del_fd = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(granted.join("del.md"))
+        .unwrap();
+    let err = store
+        .remove_file_if_base_matches_with_pre_unlink_hook(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "del.md",
+            v1_hash,
+            move || {
+                editor_del_fd.set_len(0).unwrap();
+                editor_del_fd.seek(SeekFrom::Start(0)).unwrap();
+                editor_del_fd
+                    .write_all(b"native-editor-saved-before-remove-unlink")
+                    .unwrap();
+                editor_del_fd.sync_all().unwrap();
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "PUBLISHED_RECOVERY_PRESERVED");
+    let del_recovery = match err {
+        FolderGrantError::PublishedRecoveryPreserved {
+            path,
+            recovery_path,
+            ..
+        } => {
+            assert_eq!(path, "del.md");
+            recovery_path
+        }
+        other => panic!("expected PublishedRecoveryPreserved, got {other:?}"),
+    };
+    assert_eq!(
+        fs::read(granted.join(&del_recovery)).unwrap(),
+        b"native-editor-saved-before-remove-unlink",
+        "native editor's post-hash save during removal must be preserved at reported recovery path"
+    );
+}
+
+#[test]
+fn cas_reverse_swap_gap_preserves_newer_host_file_under_visible_recovery_path() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new("cas-reverse-swap-gap");
+    let granted = tmp.path().join("workspace");
+    fs::create_dir_all(&granted).unwrap();
+    fs::write(granted.join("gap.md"), b"v1-base").unwrap();
+    let v1_hash: [u8; 32] = Sha256::digest(b"v1-base").into();
+
+    let store = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let grant = store
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-1".to_string(),
+            label: "Reverse Swap Gap".to_string(),
+            root_path: granted.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    // 1. Host edits `gap.md` to v2 before exchange (triggering hash mismatch -> restore path).
+    // 2. Right BETWEEN the destination inode identity check and the reverse atomic swap,
+    //    host replaces `gap.md` with v3! The reverse swap moves v2 back to `gap.md` and moves
+    //    v3 into the hidden temp name. Broker MUST detect that the hidden temp no longer holds
+    //    `staged_ino`, move v3 to a visible recovery path, and return `PublishedRecoveryPreserved`
+    //    (NOT an ordinary `Conflict` with no recovery path!).
+    let target_pre = granted.join("gap.md");
+    let target_gap = granted.join("gap.md");
+    let tmp_v3 = granted.join("host-v3-gap.tmp");
+    let err = store
+        .write_file_if_base_matches_with_reverse_swap_gap_hook(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "gap.md",
+            b"harness-v2",
+            v1_hash,
+            move || {
+                fs::write(&target_pre, b"host-v2-displaced").unwrap();
+                Ok(())
+            },
+            move || {
+                fs::write(&tmp_v3, b"host-v3-in-reverse-swap-gap").unwrap();
+                fs::rename(&tmp_v3, &target_gap).unwrap();
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "PUBLISHED_RECOVERY_PRESERVED");
+    assert!(err.is_post_publish_uncertain());
+    let recovery_path = match err {
+        FolderGrantError::PublishedRecoveryPreserved {
+            path,
+            recovery_path,
+            ..
+        } => {
+            assert_eq!(path, "gap.md");
+            recovery_path
+        }
+        other => panic!("expected PublishedRecoveryPreserved, got {other:?}"),
+    };
+    assert!(
+        !recovery_path.contains(".chariox-stage-"),
+        "recovery path must be a visible sibling filename, not hidden temp: {recovery_path}"
+    );
+    assert_eq!(
+        fs::read(granted.join("gap.md")).unwrap(),
+        b"host-v2-displaced"
+    );
+    assert_eq!(
+        fs::read(granted.join(&recovery_path)).unwrap(),
+        b"host-v3-in-reverse-swap-gap",
+        "newer host edit displaced during reverse swap gap must be preserved at reported recovery path"
+    );
+
+    let hidden_leftovers: Vec<String> = fs::read_dir(&granted)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(".chariox-stage-"))
+        .collect();
+    assert!(
+        hidden_leftovers.is_empty(),
+        "unexpected hidden temp files left behind after reverse-swap gap recovery: {hidden_leftovers:?}"
+    );
+}

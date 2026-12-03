@@ -25,7 +25,7 @@ pub use store::{
     create_table_sql, FolderAccessMode, FolderGrantRecord, FolderGrantStatus, FolderGrantSummary,
 };
 
-use fs_broker::ExpectedBase;
+use fs_broker::{CasPostHooks, ExpectedBase};
 
 /// Typed errors returned by the folder grants store and broker.
 #[derive(Debug, thiserror::Error)]
@@ -431,7 +431,7 @@ impl FolderGrantStore {
             ExpectedBase::Any,
             || Ok(()),
             || Ok(()),
-            || {},
+            CasPostHooks::default(),
         )
     }
 
@@ -460,7 +460,7 @@ impl FolderGrantStore {
             expected,
             || Ok(()),
             || Ok(()),
-            || {},
+            CasPostHooks::default(),
         )
     }
 
@@ -487,7 +487,7 @@ impl FolderGrantStore {
             ExpectedBase::Any,
             before_publish,
             || Ok(()),
-            || {},
+            CasPostHooks::default(),
         )
     }
 
@@ -515,7 +515,7 @@ impl FolderGrantStore {
             ExpectedBase::Any,
             || Ok(()),
             inside_boundary_before_rename,
-            || {},
+            CasPostHooks::default(),
         )
     }
 
@@ -549,7 +549,7 @@ impl FolderGrantStore {
             expected,
             || Ok(()),
             inside_boundary_before_publish,
-            || {},
+            CasPostHooks::default(),
         )
     }
 
@@ -572,6 +572,12 @@ impl FolderGrantStore {
         FPre: FnOnce() -> Result<()>,
         FPost: FnOnce(),
     {
+        let mut after_opt = Some(after_exchange);
+        let mut after_fn = move || {
+            if let Some(f) = after_opt.take() {
+                f();
+            }
+        };
         self.write_file_internal(
             owner_id,
             installation_id,
@@ -581,12 +587,99 @@ impl FolderGrantStore {
             ExpectedBase::PresentHash(expected_base_sha256),
             || Ok(()),
             before_exchange,
-            after_exchange,
+            CasPostHooks {
+                after_exchange: Some(&mut after_fn),
+                after_hash_before_unlink: None,
+                before_reverse_swap: None,
+            },
+        )
+    }
+
+    /// Testable CAS variant exposing a hook right AFTER the displaced inode's hash matches
+    /// `expected_base_sha256` and right BEFORE `unlinkat`, to prove a native editor holding an
+    /// open write FD (or writing in the pre-unlink gap) never loses saved bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_file_if_base_matches_with_pre_unlink_hook<FHook>(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        bytes: &[u8],
+        expected_base_sha256: [u8; 32],
+        after_hash_before_unlink: FHook,
+    ) -> Result<()>
+    where
+        FHook: FnOnce(),
+    {
+        let mut hook_opt = Some(after_hash_before_unlink);
+        let mut hook_fn = move || {
+            if let Some(f) = hook_opt.take() {
+                f();
+            }
+        };
+        self.write_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            bytes,
+            ExpectedBase::PresentHash(expected_base_sha256),
+            || Ok(()),
+            || Ok(()),
+            CasPostHooks {
+                after_exchange: None,
+                after_hash_before_unlink: Some(&mut hook_fn),
+                before_reverse_swap: None,
+            },
+        )
+    }
+
+    /// Testable CAS variant exposing a pre-exchange hook and a hook strictly BETWEEN the
+    /// destination inode identity check and the reverse `RENAME_EXCHANGE`/`RENAME_SWAP` to
+    /// prove a newer host file replacing the destination in that gap is preserved under a
+    /// reported recovery name instead of hidden behind an ordinary `Conflict`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_file_if_base_matches_with_reverse_swap_gap_hook<FPre, FGap>(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        bytes: &[u8],
+        expected_base_sha256: [u8; 32],
+        before_exchange: FPre,
+        before_reverse_swap: FGap,
+    ) -> Result<()>
+    where
+        FPre: FnOnce() -> Result<()>,
+        FGap: FnOnce(),
+    {
+        let mut gap_opt = Some(before_reverse_swap);
+        let mut gap_fn = move || {
+            if let Some(f) = gap_opt.take() {
+                f();
+            }
+        };
+        self.write_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            bytes,
+            ExpectedBase::PresentHash(expected_base_sha256),
+            || Ok(()),
+            before_exchange,
+            CasPostHooks {
+                after_exchange: None,
+                after_hash_before_unlink: None,
+                before_reverse_swap: Some(&mut gap_fn),
+            },
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_file_internal<FPre, FBoundary, FPostExchange>(
+    fn write_file_internal<FPre, FBoundary>(
         &self,
         owner_id: &str,
         installation_id: &str,
@@ -596,12 +689,11 @@ impl FolderGrantStore {
         expected_base: ExpectedBase,
         before_publish: FPre,
         inside_boundary_before_rename: FBoundary,
-        after_exchange: FPostExchange,
+        post_hooks: CasPostHooks<'_>,
     ) -> Result<()>
     where
         FPre: FnOnce() -> Result<()>,
         FBoundary: FnOnce() -> Result<()>,
-        FPostExchange: FnOnce(),
     {
         let record = self.require_active(owner_id, installation_id, grant_id)?;
         if record.access_mode != FolderAccessMode::ReadWrite {
@@ -660,7 +752,7 @@ impl FolderGrantStore {
                 expected_base,
                 self.quotas.max_file_bytes,
                 inside_boundary_before_rename,
-                after_exchange,
+                post_hooks,
             )
         })();
 
@@ -696,7 +788,7 @@ impl FolderGrantStore {
             rel_path,
             ExpectedBase::Any,
             || Ok(()),
-            || {},
+            CasPostHooks::default(),
         )
     }
 
@@ -717,7 +809,7 @@ impl FolderGrantStore {
             rel_path,
             ExpectedBase::PresentHash(expected_base_sha256),
             || Ok(()),
-            || {},
+            CasPostHooks::default(),
         )
     }
 
@@ -742,7 +834,7 @@ impl FolderGrantStore {
             rel_path,
             ExpectedBase::PresentHash(expected_base_sha256),
             inside_boundary_before_unlink,
-            || {},
+            CasPostHooks::default(),
         )
     }
 
@@ -765,6 +857,12 @@ impl FolderGrantStore {
         FPre: FnOnce() -> Result<()>,
         FPost: FnOnce(),
     {
+        let mut after_opt = Some(after_quarantine);
+        let mut after_fn = move || {
+            if let Some(f) = after_opt.take() {
+                f();
+            }
+        };
         self.remove_file_internal(
             owner_id,
             installation_id,
@@ -772,7 +870,46 @@ impl FolderGrantStore {
             rel_path,
             ExpectedBase::PresentHash(expected_base_sha256),
             before_quarantine,
-            after_quarantine,
+            CasPostHooks {
+                after_exchange: Some(&mut after_fn),
+                after_hash_before_unlink: None,
+                before_reverse_swap: None,
+            },
+        )
+    }
+
+    /// Testable CAS removal variant exposing a hook right AFTER the quarantined inode's hash
+    /// matches `expected_base_sha256` and right BEFORE `unlinkat`.
+    pub fn remove_file_if_base_matches_with_pre_unlink_hook<FHook>(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        expected_base_sha256: [u8; 32],
+        after_hash_before_unlink: FHook,
+    ) -> Result<()>
+    where
+        FHook: FnOnce(),
+    {
+        let mut hook_opt = Some(after_hash_before_unlink);
+        let mut hook_fn = move || {
+            if let Some(f) = hook_opt.take() {
+                f();
+            }
+        };
+        self.remove_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            ExpectedBase::PresentHash(expected_base_sha256),
+            || Ok(()),
+            CasPostHooks {
+                after_exchange: None,
+                after_hash_before_unlink: Some(&mut hook_fn),
+                before_reverse_swap: None,
+            },
         )
     }
 
@@ -796,12 +933,12 @@ impl FolderGrantStore {
             rel_path,
             ExpectedBase::Any,
             inside_boundary_before_unlink,
-            || {},
+            CasPostHooks::default(),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn remove_file_internal<FPre, FPost>(
+    fn remove_file_internal<FPre>(
         &self,
         owner_id: &str,
         installation_id: &str,
@@ -809,11 +946,10 @@ impl FolderGrantStore {
         rel_path: &str,
         expected_base: ExpectedBase,
         inside_boundary_before_unlink: FPre,
-        after_quarantine: FPost,
+        post_hooks: CasPostHooks<'_>,
     ) -> Result<()>
     where
         FPre: FnOnce() -> Result<()>,
-        FPost: FnOnce(),
     {
         let _inst_guard = self
             .fence
@@ -836,7 +972,7 @@ impl FolderGrantStore {
             expected_base,
             self.quotas.max_file_bytes,
             inside_boundary_before_unlink,
-            after_quarantine,
+            post_hooks,
         )
     }
 }

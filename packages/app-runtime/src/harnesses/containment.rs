@@ -286,8 +286,12 @@ fn sync_back_staging_via_broker(
         return Err(HarnessError::SyncBackConflict {
             conflicted_paths,
             preserved_staging_dir: staging_root.to_path_buf(),
+            host_recovery_path: None,
+            published: false,
         });
     }
+
+    let mut published_any = false;
 
     // Publish created or modified files through the verified CAS broker boundary.
     for rel in writes {
@@ -301,14 +305,27 @@ fn sync_back_staging_via_broker(
             bytes,
             expected_base,
         ) {
-            Ok(()) => {}
-            Err(
-                FolderGrantError::Conflict { path, .. }
-                | FolderGrantError::PublishedRecoveryPreserved { path, .. },
-            ) => {
+            Ok(()) => {
+                published_any = true;
+            }
+            Err(FolderGrantError::Conflict { path, .. }) => {
                 return Err(HarnessError::SyncBackConflict {
                     conflicted_paths: vec![path],
                     preserved_staging_dir: staging_root.to_path_buf(),
+                    host_recovery_path: None,
+                    published: published_any,
+                });
+            }
+            Err(FolderGrantError::PublishedRecoveryPreserved {
+                path,
+                recovery_path,
+                ..
+            }) => {
+                return Err(HarnessError::SyncBackConflict {
+                    conflicted_paths: vec![path],
+                    preserved_staging_dir: staging_root.to_path_buf(),
+                    host_recovery_path: Some(recovery_path),
+                    published: true,
                 });
             }
             Err(err) => return Err(map_sync_error(err)),
@@ -326,14 +343,28 @@ fn sync_back_staging_via_broker(
             rel,
             expected_base,
         ) {
-            Ok(()) | Err(FolderGrantError::FileNotFound) => {}
-            Err(
-                FolderGrantError::Conflict { path, .. }
-                | FolderGrantError::PublishedRecoveryPreserved { path, .. },
-            ) => {
+            Ok(()) => {
+                published_any = true;
+            }
+            Err(FolderGrantError::FileNotFound) => {}
+            Err(FolderGrantError::Conflict { path, .. }) => {
                 return Err(HarnessError::SyncBackConflict {
                     conflicted_paths: vec![path],
                     preserved_staging_dir: staging_root.to_path_buf(),
+                    host_recovery_path: None,
+                    published: published_any,
+                });
+            }
+            Err(FolderGrantError::PublishedRecoveryPreserved {
+                path,
+                recovery_path,
+                ..
+            }) => {
+                return Err(HarnessError::SyncBackConflict {
+                    conflicted_paths: vec![path],
+                    preserved_staging_dir: staging_root.to_path_buf(),
+                    host_recovery_path: Some(recovery_path),
+                    published: true,
                 });
             }
             Err(err) => return Err(map_sync_error(err)),
@@ -418,6 +449,12 @@ fn dup_cloexec(fd: RawFd) -> Result<OwnedFd> {
 pub(super) const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
 
 #[cfg(target_os = "macos")]
+pub(super) const MACOS_DOMAIN_MACH_PREFIX: &str = "com.chariox.harness-domain.";
+
+#[cfg(target_os = "macos")]
+pub(super) const MACOS_DOMAIN_MACH_DENY_PROBE: &str = "com.chariox.harness-domain.deny-probe";
+
+#[cfg(target_os = "macos")]
 pub(super) fn ensure_macos_seatbelt_available() -> Result<()> {
     let path = Path::new(SANDBOX_EXEC_PATH);
     let meta = fs::metadata(path).map_err(|err| {
@@ -436,6 +473,7 @@ pub(super) fn ensure_macos_seatbelt_available() -> Result<()> {
 pub(super) fn build_macos_seatbelt_profile(
     workspace: &PreparedWorkspace,
     program: &Path,
+    domain_mach_marker: &str,
 ) -> Result<String> {
     ensure_macos_seatbelt_available()?;
     let canonical_ws = workspace.canonical_path();
@@ -489,6 +527,14 @@ pub(super) fn build_macos_seatbelt_profile(
     if workspace.access_mode() == FolderAccessMode::ReadWrite {
         profile.push_str(&format!("(allow file-write* (subpath \"{ws_escaped}\"))\n"));
     }
+
+    // Kernel-enforced, unforgeable per-run Seatbelt domain marker inherited across fork(),
+    // setsid(), double-fork, FD closure, chdir("/"), and env_clear()/execve(). Because
+    // `(deny default)` denies `mach-register` for all other names, `sandbox_check` uniquely
+    // and verifiably proves domain membership for every descendant of this run.
+    profile.push_str(&format!(
+        "(allow mach-register (global-name \"{domain_mach_marker}\"))\n"
+    ));
     Ok(profile)
 }
 
