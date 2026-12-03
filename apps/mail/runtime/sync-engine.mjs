@@ -44,13 +44,22 @@ export class MailSyncEngine {
   }
 
   async syncAccount(accountId, onlyFolder = null) {
-    if (this.syncLocks.get(accountId)) {
-      return { accountId, skipped: true, reason: 'sync_in_progress' };
+    const previous = this.syncLocks.get(accountId);
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    this.syncLocks.set(accountId, gate);
+    if (previous) {
+      await previous;
     }
     const account = this.db.getAccount(accountId);
-    if (!account) throw new Error(`Unknown account ${accountId}`);
+    if (!account) {
+      if (this.syncLocks.get(accountId) === gate) this.syncLocks.delete(accountId);
+      release();
+      throw new Error(`Unknown account ${accountId}`);
+    }
     const startBindingId = account.vaultBindingId || '';
-    this.syncLocks.set(accountId, true);
     this.db.setAccountStatus(accountId, 'syncing', null);
 
     const client = this.createImapClient(account, { expectedBindingId: startBindingId || null });
@@ -105,7 +114,10 @@ export class MailSyncEngine {
       } catch {
         client.close?.();
       }
-      this.syncLocks.delete(accountId);
+      if (this.syncLocks.get(accountId) === gate) {
+        this.syncLocks.delete(accountId);
+      }
+      release();
     }
   }
 

@@ -268,6 +268,47 @@ async fn tls_transport_echo_and_secret_substitution_end_to_end() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn tls_transport_chunks_large_writes_past_rustls_buffer_limit() {
+    let dir = std::env::temp_dir().join(format!("chariox-tcp-large-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (server_cfg, client_cfg) = generate_localhost_tls(&dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+    let payload = vec![b'A'; 262_144]; // 256 KiB > rustls 64 KiB internal send buffer
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut received = Vec::with_capacity(262_144);
+        let mut buf = [0u8; 16_384];
+        while received.len() < 262_144 {
+            let n = tls.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+        }
+        received.len()
+    });
+
+    let io = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut tls = TlsTransport::handshake(
+        io,
+        client_cfg,
+        ServerName::try_from("localhost".to_owned()).unwrap(),
+    )
+    .await
+    .unwrap();
+    tls.write_all(&payload).await.unwrap();
+    tls.shutdown().await;
+    assert_eq!(server.await.unwrap(), 262_144);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[allow(dead_code)]
 struct UnusedVault(AtomicUsize);
 impl TcpAccountVault for UnusedVault {

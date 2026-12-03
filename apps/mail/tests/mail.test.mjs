@@ -1390,6 +1390,43 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     assert.equal(discovered.source, 'autodiscover');
     assert.ok(postedUrl?.endsWith('/autodiscover/autodiscover.xml'));
 
+    // Serialized syncAccount coalescing: concurrent mail_sync waits for in-flight sync instead of skipping.
+    db.upsertAccount({
+      id: 'sync-race',
+      email: 'race@example.test',
+      vaultAccountLabel: 'race',
+      vaultBindingId: 'vb-race',
+      imap: { host: 'localhost', port: 993, tls: true, starttls: false },
+      smtp: { host: 'localhost', port: 465, tls: true, starttls: false },
+    });
+    let syncConnects = 0;
+    let releaseFirst;
+    const firstHold = new Promise((r) => {
+      releaseFirst = r;
+    });
+    const raceSync = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: null,
+      createImapClient: () => ({
+        connect: async () => {
+          syncConnects += 1;
+          if (syncConnects === 1) await firstHold;
+        },
+        list: async () => [],
+        logout: async () => {},
+        close: () => {},
+      }),
+    });
+    const firstPromise = raceSync.syncAccount('sync-race');
+    const secondPromise = raceSync.syncAccount('sync-race');
+    releaseFirst();
+    const [r1, r2] = await Promise.all([firstPromise, secondPromise]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(r2.skipped, undefined);
+    assert.equal(syncConnects, 2);
+
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });

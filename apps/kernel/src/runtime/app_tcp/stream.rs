@@ -201,8 +201,14 @@ impl TlsTransport {
     }
 
     pub(crate) async fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        self.conn.writer().write_all(data)?;
-        self.flush_tls_out().await
+        // Chunk writes into 16 KiB TLS records and flush each chunk to the socket
+        // so rustls's internal 64 KiB send buffer never hits `ErrorKind::WriteZero`
+        // on large (> 64 KiB / multi-MiB) payloads such as mail attachments.
+        for chunk in data.chunks(16 * 1024) {
+            self.conn.writer().write_all(chunk)?;
+            self.flush_tls_out().await?;
+        }
+        Ok(())
     }
 
     /// Cancel-safe read: returns immediately if buffered plaintext exists; otherwise
