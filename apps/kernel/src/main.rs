@@ -77,6 +77,10 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
             println!("chariox-kernel {version}");
             return Ok(());
         }
+        kernel_arguments::Command::SourceCommit => {
+            println!("{}", env!("CHARIOX_BUILD_SOURCE_COMMIT"));
+            return Ok(());
+        }
         kernel_arguments::Command::ProtocolVersion => {
             println!("{}", chariox_kernel::local::LOCAL_DAEMON_PROTOCOL_VERSION);
             return Ok(());

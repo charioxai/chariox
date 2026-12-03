@@ -59,6 +59,7 @@ pub enum StandingClass {
     Close,
     DeleteBranch,
     Review,
+    SendMessage,
 }
 
 impl StandingClass {
@@ -68,29 +69,43 @@ impl StandingClass {
             Self::Close => "close",
             Self::DeleteBranch => "delete_branch",
             Self::Review => "review",
+            Self::SendMessage => "send_message",
         }
     }
 
     pub fn from_word(word: &str) -> Option<Self> {
-        [Self::Merge, Self::Close, Self::DeleteBranch, Self::Review]
-            .into_iter()
-            .find(|class| class.word() == word)
+        [
+            Self::Merge,
+            Self::Close,
+            Self::DeleteBranch,
+            Self::Review,
+            Self::SendMessage,
+        ]
+        .into_iter()
+        .find(|class| class.word() == word)
+    }
+
+    pub fn is_account_scoped(self) -> bool {
+        matches!(self, Self::SendMessage)
     }
 }
 
 /// Which standing permission covers an action: its class, the input property that names the
-/// repository (`owner/name`) and the one that may name the account the call runs as. The kernel
-/// reads both from the validated input, never from anything the App says afterwards.
+/// repository (`owner/name`, omitted for account-scoped classes such as `send_message`) and
+/// the one that names the account the call runs as. The kernel reads both from the validated
+/// input, never from anything the App says afterwards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StandingDeclaration {
     pub class: StandingClass,
-    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub account: String,
 }
 
-/// What a stand-grantable call is about: its class and repository, and the account it names
-/// (`None` when the call leaves the account to the App's own choice).
+/// What a stand-grantable call is about: its class and repository (or `"*"` for account-scoped
+/// classes), and the account it names (`None` when the call leaves the account to the App's own
+/// choice).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StandingUse {
     pub class: StandingClass,
@@ -102,10 +117,14 @@ impl UiActionDeclaration {
     /// The class, repository and account this call is about, when the action is stand-grantable.
     pub fn standing_use(&self, input: &Value) -> Option<StandingUse> {
         let standing = self.standing.as_ref()?;
-        let repo = input.get(&standing.repo)?.as_str()?;
+        let repo = match &standing.repo {
+            Some(field) => input.get(field)?.as_str()?.to_ascii_lowercase(),
+            None if standing.class.is_account_scoped() => "*".to_owned(),
+            None => return None,
+        };
         Some(StandingUse {
             class: standing.class,
-            repo: repo.to_ascii_lowercase(),
+            repo,
             account: input
                 .get(&standing.account)
                 .and_then(Value::as_str)
@@ -164,21 +183,31 @@ pub(crate) fn read_ui_actions(bytes: &[u8], limits: &Limits) -> Result<Vec<UiAct
         }
         validate_schema(&action.input_schema, true, limits)?;
         if let Some(standing) = &action.standing {
-            let names_a_text_property = action.input_schema["properties"][&standing.repo]["type"]
-                == "string"
-                && action.input_schema["required"]
-                    .as_array()
-                    .is_some_and(|required| required.iter().any(|name| *name == standing.repo));
+            let names_a_text_repo = match &standing.repo {
+                Some(repo_field) => {
+                    action.input_schema["properties"][repo_field]["type"] == "string"
+                        && action.input_schema["required"]
+                            .as_array()
+                            .is_some_and(|required| required.iter().any(|name| name == repo_field))
+                }
+                None => standing.class.is_account_scoped(),
+            };
             let names_a_text_account =
-                action.input_schema["properties"][&standing.account]["type"] == "string";
+                action.input_schema["properties"][&standing.account]["type"] == "string"
+                    && (!standing.class.is_account_scoped()
+                        || action.input_schema["required"]
+                            .as_array()
+                            .is_some_and(|required| {
+                                required.iter().any(|name| *name == standing.account)
+                            }));
             if !matches!(
                 action.effect,
                 UiActionEffect::Approval | UiActionEffect::PersonConfirmed
-            ) || !names_a_text_property
+            ) || !names_a_text_repo
                 || !names_a_text_account
             {
                 return invalid(
-                    "standing is for approval or person-confirmed actions whose required text input property names the repository and whose text input property names the account",
+                    "standing is for approval or person-confirmed actions whose required text input property names the scope and whose text input property names the account",
                 );
             }
         }

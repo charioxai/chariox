@@ -1,0 +1,524 @@
+import { createBrokerImapClient } from './broker-transport.mjs';
+import { computeOccurrenceId } from './canonical.mjs';
+import { parseMimeWithMailparser, resolveThreadId } from './html-sanitize.mjs';
+
+const SPECIAL_USE_MAP = {
+  '\\Inbox': 'inbox',
+  '\\Archive': 'archive',
+  '\\All': 'all',
+  '\\Drafts': 'drafts',
+  '\\Sent': 'sent',
+  '\\Junk': 'spam',
+  '\\Trash': 'trash',
+};
+
+export class MailSyncEngine {
+  constructor({ db, tcp, events, log, onChange, createImapClient = null }) {
+    this.db = db;
+    this.tcp = tcp;
+    this.events = events;
+    this.log = log;
+    this.onChange = onChange ?? (() => {});
+    this.createImapClient = createImapClient ?? ((account, opts) => createBrokerImapClient(this.tcp, account, opts));
+    this.syncLocks = new Map();
+    this.idleWatchers = new Map(); // accountId -> { stopped, client, timer }
+  }
+
+  async syncAllAccounts() {
+    const accounts = this.db.listAccounts();
+    const results = [];
+    for (const acc of accounts) {
+      try {
+        results.push(await this.syncAccount(acc.id));
+      } catch (err) {
+        results.push({ accountId: acc.id, ok: false, error: err?.message ?? String(err) });
+      }
+    }
+    return results;
+  }
+
+  #isBindingCurrent(accountId, startBindingId) {
+    if (!startBindingId) return true;
+    const latest = this.db.getAccount(accountId);
+    return Boolean(latest && latest.vaultBindingId === startBindingId);
+  }
+
+  async syncAccount(accountId, onlyFolder = null) {
+    if (this.syncLocks.get(accountId)) {
+      return { accountId, skipped: true, reason: 'sync_in_progress' };
+    }
+    const account = this.db.getAccount(accountId);
+    if (!account) throw new Error(`Unknown account ${accountId}`);
+    const startBindingId = account.vaultBindingId || '';
+    this.syncLocks.set(accountId, true);
+    this.db.setAccountStatus(accountId, 'syncing', null);
+
+    const client = this.createImapClient(account, { expectedBindingId: startBindingId || null });
+    try {
+      await client.connect();
+
+      // 1. Replay offline pending ops first so local state converges cleanly.
+      await this.flushPendingOps(accountId, client);
+
+      // 2. Discover folders & SPECIAL-USE attributes via ImapFlow.list().
+      const remoteFolders = await client.list();
+      if (!this.#isBindingCurrent(accountId, startBindingId)) {
+        return { accountId, skipped: true, reason: 'rebound_during_sync' };
+      }
+      for (const rf of remoteFolders) {
+        if (rf.flags?.has?.('\\Noselect')) continue;
+        const specialUse = rf.specialUse
+          ? SPECIAL_USE_MAP[rf.specialUse] ?? null
+          : rf.path.toUpperCase() === 'INBOX'
+            ? 'inbox'
+            : null;
+        this.db.upsertFolder({
+          accountId,
+          path: rf.path,
+          delimiter: rf.delimiter || '/',
+          specialUse,
+        });
+      }
+
+      const foldersToSync = this.db
+        .listFolders(accountId)
+        .filter((f) => f.syncEnabled && (!onlyFolder || f.path === onlyFolder || f.specialUse === onlyFolder));
+
+      let totalNew = 0;
+      let totalPurged = 0;
+      for (const folder of foldersToSync) {
+        const res = await this.syncFolder(account, folder, client);
+        totalNew += res.newMessages;
+        totalPurged += res.purged;
+      }
+
+      this.db.setAccountStatus(accountId, 'connected', null);
+      this.onChange('sync_completed', { accountId, newMessages: totalNew, purged: totalPurged });
+      return { accountId, ok: true, newMessages: totalNew, purged: totalPurged };
+    } catch (err) {
+      this.db.setAccountStatus(accountId, 'error', err?.code || 'SYNC_FAILED');
+      this.log?.write?.('warn', 'mail sync failed', JSON.stringify({ accountId, error: err?.message ?? String(err) }));
+      throw err;
+    } finally {
+      try {
+        await client.logout();
+      } catch {
+        client.close?.();
+      }
+      this.syncLocks.delete(accountId);
+    }
+  }
+
+  async syncFolder(account, folder, client) {
+    const isInitialBackfill = folder.uidValidity === 0;
+    const prevUidValidity = folder.uidValidity;
+    const prevUidNext = folder.uidNext;
+    const prevHighestModseq = folder.highestModseq;
+
+    const lock = await client.getMailboxLock(folder.path);
+    try {
+      const mb = client.mailbox;
+      const uidValidity = Number(mb?.uidValidity ?? 0);
+      const uidNext = Number(mb?.uidNext ?? 1);
+      const highestModseq = mb?.highestModseq ? String(mb.highestModseq) : '0';
+
+      // UIDVALIDITY changed -> purge cached folder rows and resync cleanly.
+      let resetDone = false;
+      if (!isInitialBackfill && uidValidity > 0 && uidValidity !== prevUidValidity) {
+        this.db.purgeFolderMessages(folder.id);
+        resetDone = true;
+      }
+
+      let purged = 0;
+      // Offline expunge reconciliation using explicit RFC 3501 UID search-key.
+      if (!isInitialBackfill && !resetDone) {
+        const cachedUids = this.db.listFolderCachedUids(folder.id);
+        if (cachedUids.length > 0) {
+          const minUid = cachedUids[0];
+          const maxUid = cachedUids[cachedUids.length - 1];
+          const found = await client.search({ uid: `${minUid}:${maxUid}` }, { uid: true });
+          const serverUids = new Set(Array.isArray(found) ? found : []);
+          const expunged = cachedUids.filter((u) => !serverUids.has(u));
+          if (expunged.length > 0) {
+            purged += this.db.purgeExpungedUids(folder.id, expunged);
+          }
+        }
+      }
+
+      // Incremental flag deltas on surviving cached messages.
+      if (!isInitialBackfill && !resetDone) {
+        const remainingUids = this.db.listFolderCachedUids(folder.id);
+        if (remainingUids.length > 0) {
+          const range = `${remainingUids[0]}:${remainingUids[remainingUids.length - 1]}`;
+          const fetchOpts = { uid: true };
+          if (
+            client.capabilities?.has?.('CONDSTORE') &&
+            !mb?.noModseq &&
+            highestModseq !== '0' &&
+            prevHighestModseq &&
+            prevHighestModseq !== '0'
+          ) {
+            fetchOpts.changedSince = BigInt(prevHighestModseq);
+          }
+          for await (const upd of client.fetch(range, { uid: true, flags: true, modseq: true }, fetchOpts)) {
+            const row = this.db.db
+              .prepare('SELECT id FROM messages WHERE folder_id = ? AND uid = ?')
+              .get(folder.id, upd.uid);
+            if (row) {
+              this.db.updateMessageFlags(row.id, [...(upd.flags ?? [])]);
+            }
+          }
+        }
+      }
+
+      // Fetch new UIDs (initial backfill capped at localFolderSize, incremental from prevUidNext:*).
+      const maxCount = account.syncSettings?.localFolderSize ?? 250;
+      let uidsToFetch = [];
+      if (isInitialBackfill || resetDone) {
+        const all = await client.search({ all: true }, { uid: true });
+        const sorted = (Array.isArray(all) ? all : []).sort((a, b) => a - b);
+        uidsToFetch = sorted.slice(-maxCount);
+      } else if (uidNext > prevUidNext) {
+        const found = await client.search({ uid: `${prevUidNext}:*` }, { uid: true });
+        uidsToFetch = (Array.isArray(found) ? found : [])
+          .filter((u) => u >= prevUidNext)
+          .sort((a, b) => a - b);
+      }
+
+      let newMessages = 0;
+      const batchSize = 25;
+      for (let i = 0; i < uidsToFetch.length; i += batchSize) {
+        const slice = uidsToFetch.slice(i, i + batchSize);
+        if (slice.length === 0) continue;
+        for await (const item of client.fetch(
+          slice.join(','),
+          { uid: true, flags: true, size: true, modseq: true, source: true },
+          { uid: true },
+        )) {
+          if (!item.source) continue;
+          const startBindingId = account.vaultBindingId || '';
+          if (!this.#isBindingCurrent(account.id, startBindingId)) {
+            return { newMessages, purged };
+          }
+          const parsed = await parseMimeWithMailparser(item.source);
+          if (!this.#isBindingCurrent(account.id, startBindingId)) {
+            return { newMessages, purged };
+          }
+          const occurredAtMs = Date.now();
+          const occurrenceId = computeOccurrenceId(
+            account.id,
+            folder.id,
+            uidValidity,
+            item.uid,
+            account.vaultBindingId || '',
+            occurredAtMs,
+          );
+          const digestTail = occurrenceId.split('.')[2] || occurrenceId;
+          const msgId = `msg-${digestTail.slice(0, 24)}`;
+          const threadId = resolveThreadId(this.db, account.id, parsed);
+          const flags = [...(item.flags ?? [])];
+
+          this.db.upsertMessage(
+            {
+              id: msgId,
+              occurrenceId,
+              accountId: account.id,
+              folderId: folder.id,
+              uid: item.uid,
+              modseq: item.modseq ? String(item.modseq) : '0',
+              messageId: parsed.messageId,
+              inReplyTo: parsed.inReplyTo,
+              references: parsed.references,
+              threadId,
+              subject: parsed.subject,
+              from: parsed.from,
+              to: parsed.to,
+              cc: parsed.cc,
+              bcc: parsed.bcc,
+              dateMs: parsed.dateMs,
+              arrivalMs: occurredAtMs,
+              snippet: parsed.snippet,
+              flags,
+              labels: [],
+              hasAttachments: parsed.attachments.some((a) => !a.isInline),
+              sizeBytes: item.size || item.source.length,
+              listUnsubscribe: parsed.listUnsubscribe,
+            },
+            {
+              textBody: parsed.textBody,
+              htmlBody: parsed.htmlBody,
+              rawHeaders: parsed.rawHeaders,
+            },
+            parsed.attachments,
+          );
+          newMessages += 1;
+
+          // Emit `mail_received` for newly arrived messages (suppressed during initial backfill).
+          if (!isInitialBackfill && !resetDone && folder.notifyEnabled) {
+            await this.emitMailReceived(account, folder, {
+              id: msgId,
+              occurrenceId,
+              occurredAtMs,
+              threadId,
+              parsed,
+            });
+          }
+        }
+      }
+
+      this.db.updateFolderSyncCursor(folder.id, {
+        uidValidity,
+        uidNext,
+        highestModseq,
+      });
+      return { newMessages, purged };
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * Maintains a background `ImapFlow` IDLE session on the account's INBOX so
+   * incoming messages trigger an immediate incremental sync (`mail/M1-SYNC-PUSH`).
+   */
+  startIdle(accountId, folderPath = 'INBOX') {
+    if (this.idleWatchers.has(accountId)) return;
+    const state = { stopped: false, client: null, timer: null, backoffMs: 2_000 };
+    this.idleWatchers.set(accountId, state);
+
+    const runLoop = async () => {
+      while (!state.stopped) {
+        const account = this.db.getAccount(accountId);
+        if (!account) break;
+        const client = this.createImapClient(account);
+        state.client = client;
+        try {
+          client.on('error', () => {
+            // Reconnect handled by loop catch/finally.
+          });
+          await client.connect();
+          state.backoffMs = 2_000;
+          const lock = await client.getMailboxLock(folderPath);
+          try {
+            const onChange = () => {
+              if (!state.stopped) {
+                this.syncAccount(accountId, folderPath).catch(() => {});
+              }
+            };
+            client.on('exists', onChange);
+            client.on('expunge', onChange);
+            client.on('flags', onChange);
+            while (!state.stopped && client.usable) {
+              await client.idle();
+            }
+          } finally {
+            lock.release();
+          }
+        } catch (err) {
+          if (!state.stopped) {
+            this.log?.write?.(
+              'debug',
+              'IMAP IDLE reconnect',
+              JSON.stringify({ accountId, error: err?.message ?? String(err) }),
+            );
+          }
+        } finally {
+          state.client = null;
+          try {
+            client.close();
+          } catch {
+            // ignore
+          }
+        }
+        if (state.stopped) break;
+        const delay = state.backoffMs;
+        state.backoffMs = Math.min(state.backoffMs * 2, 60_000);
+        await new Promise((resolve) => {
+          state.timer = setTimeout(resolve, delay);
+          state.timer.unref?.();
+        });
+        state.timer = null;
+      }
+    };
+
+    runLoop().catch(() => {});
+  }
+
+  stopIdle(accountId) {
+    const state = this.idleWatchers.get(accountId);
+    if (!state) return;
+    state.stopped = true;
+    this.idleWatchers.delete(accountId);
+    if (state.timer) clearTimeout(state.timer);
+    try {
+      state.client?.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  stopAllIdle() {
+    for (const id of [...this.idleWatchers.keys()]) {
+      this.stopIdle(id);
+    }
+  }
+
+  async emitMailReceived(account, folder, { id, occurrenceId, occurredAtMs, threadId, parsed }) {
+    if (!this.events?.emit) return;
+    const fromAddr = parsed.from?.address || '';
+    const fromDisplay = parsed.from?.name ? `${parsed.from.name} <${fromAddr}>` : fromAddr;
+    const fromDomain = fromAddr.includes('@') ? fromAddr.split('@')[1].toLowerCase() : '';
+    const hasAttachment = parsed.attachments.some((a) => !a.isInline);
+    const text = `${fromDisplay || 'Unknown'}: ${parsed.subject || '(no subject)'}\nmessage_id=${id} account=${account.id} folder=${folder.path}`;
+    const payload = {
+      account: account.id,
+      folder: folder.path,
+      messageId: id,
+      threadId,
+      from: fromDisplay,
+      fromDomain,
+      from_domain: fromDomain,
+      is_important: false,
+      subject: parsed.subject || '',
+      snippet: parsed.snippet || '',
+      dateMs: parsed.dateMs,
+      hasAttachment,
+      text,
+    };
+    const payloadJson = JSON.stringify(payload);
+    try {
+      // 1. Publish to Notification Center for person-only subscribers (option-filtered, deduped by occurrenceId).
+      if (typeof this.events.publish === 'function') {
+        await this.events.publish({
+          eventName: 'mail_received',
+          eventVersion: 1,
+          occurrenceId,
+          occurredAtMs,
+          payload: payloadJson,
+        });
+      }
+      // 2. Fan out to subscribed Agent/Workflow automations with the exact same occurrenceId.
+      const automations = typeof this.events.automations === 'function'
+        ? await this.events.automations()
+        : [];
+      const matching = (Array.isArray(automations) ? automations : []).filter(
+        (a) => (a.eventName === 'mail_received' || a.event === 'mail_received') && a.status !== 'paused',
+      );
+      for (const target of matching) {
+        const automationId = target.automationId || target.id;
+        if (!automationId) continue;
+        await this.events.emit({
+          automationId,
+          occurrenceId,
+          eventVersion: 1,
+          occurredAtMs,
+          payload: payloadJson,
+          invocation: { prompt: text, artifacts: [] },
+        });
+      }
+    } catch (err) {
+      this.log?.write?.(
+        'warn',
+        'failed to emit mail_received',
+        JSON.stringify({ occurrenceId, error: err?.message ?? String(err) }),
+      );
+    }
+  }
+
+  async flushPendingOps(accountId, _sharedClient = null) {
+    const account = this.db.getAccount(accountId);
+    if (!account) return;
+    const ops = this.db.listPendingOps(accountId);
+    for (const op of ops) {
+      const sourceBindingId = op.payload?.sourceBindingId || '';
+      if (sourceBindingId && account.vaultBindingId && sourceBindingId !== account.vaultBindingId) {
+        this.db.markPendingOpStale(op.id, 'stale_binding');
+        this.onChange('pending_op_dropped_binding', { opId: op.id, opType: op.opType });
+        continue;
+      }
+      // Dedicated binding-pinned IMAP connection per queued mutation batch so even
+      // a same-endpoint rebind during TLS handshake fails cleanly with `BINDING_MISMATCH`.
+      const opClient = this.createImapClient(account, {
+        expectedBindingId: sourceBindingId || account.vaultBindingId || null,
+      });
+      try {
+        await opClient.connect();
+        if (op.opType === 'flag') {
+          const { folderPath, sourceUidValidity, uids, addFlags, removeFlags } = op.payload;
+          if (!uids?.length) {
+            this.db.markPendingOpDone(op.id);
+            continue;
+          }
+          const lock = await opClient.getMailboxLock(folderPath);
+          try {
+            const currentUidValidity = Number(opClient.mailbox?.uidValidity ?? 0);
+            if (sourceUidValidity && currentUidValidity && currentUidValidity !== sourceUidValidity) {
+              this.db.markPendingOpStale(op.id, 'stale_uid_validity');
+              this.onChange('pending_op_dropped_uid_validity', { opId: op.id, folderPath });
+              continue;
+            }
+            const seq = uids.join(',');
+            if (addFlags?.length) await opClient.messageFlagsAdd(seq, addFlags, { uid: true });
+            if (removeFlags?.length) await opClient.messageFlagsRemove(seq, removeFlags, { uid: true });
+          } finally {
+            lock.release();
+          }
+        } else if (op.opType === 'move') {
+          const { sourceFolder, sourceUidValidity, targetFolder, uids } = op.payload;
+          if (!uids?.length) {
+            this.db.markPendingOpDone(op.id);
+            continue;
+          }
+          const lock = await opClient.getMailboxLock(sourceFolder);
+          try {
+            const currentUidValidity = Number(opClient.mailbox?.uidValidity ?? 0);
+            if (sourceUidValidity && currentUidValidity && currentUidValidity !== sourceUidValidity) {
+              this.db.markPendingOpStale(op.id, 'stale_uid_validity');
+              this.onChange('pending_op_dropped_uid_validity', { opId: op.id, folderPath: sourceFolder });
+              continue;
+            }
+            await opClient.messageMove(uids.join(','), targetFolder, { uid: true });
+          } finally {
+            lock.release();
+          }
+        } else if (op.opType === 'delete_permanent') {
+          const { folderPath, sourceUidValidity, uids } = op.payload;
+          if (!uids?.length) {
+            this.db.markPendingOpDone(op.id);
+            continue;
+          }
+          const lock = await opClient.getMailboxLock(folderPath);
+          try {
+            const currentUidValidity = Number(opClient.mailbox?.uidValidity ?? 0);
+            if (sourceUidValidity && currentUidValidity && currentUidValidity !== sourceUidValidity) {
+              this.db.markPendingOpStale(op.id, 'stale_uid_validity');
+              this.onChange('pending_op_dropped_uid_validity', { opId: op.id, folderPath });
+              continue;
+            }
+            await opClient.messageDelete(uids.join(','), { uid: true });
+          } finally {
+            lock.release();
+          }
+        }
+        this.db.markPendingOpDone(op.id);
+      } catch (err) {
+        if (String(err?.code ?? '').toUpperCase() === 'BINDING_MISMATCH') {
+          this.db.markPendingOpStale(op.id, 'stale_binding');
+          this.onChange('pending_op_dropped_binding', { opId: op.id, opType: op.opType });
+        } else {
+          this.log?.write?.(
+            'warn',
+            'pending op replay failed',
+            JSON.stringify({ opId: op.id, opType: op.opType, error: err?.message ?? String(err) }),
+          );
+        }
+      } finally {
+        try {
+          await opClient.logout();
+        } catch {
+          opClient.close?.();
+        }
+      }
+    }
+  }
+}

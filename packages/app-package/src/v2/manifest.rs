@@ -8,6 +8,7 @@ use crate::{
 
 pub const BROKER_CONTRACT_1_0: &str = "1.0.0";
 pub const BROKER_CONTRACT_1_1: &str = "1.1.0";
+pub const BROKER_CONTRACT_1_2: &str = "1.2.0";
 
 /// Kernel features a package needs. The kernel states the set it supports; a
 /// package whose set is not covered is refused with the missing names, never by
@@ -24,6 +25,7 @@ pub enum RequiredFeature {
     CredentialedHttp,
     EventRouting,
     Workspace,
+    TcpTls,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +172,9 @@ impl ManifestV2 {
         if self.capabilities.workspace.is_some() {
             features.push(RequiredFeature::Workspace);
         }
+        if self.capabilities.tcp.is_some() {
+            features.push(RequiredFeature::TcpTls);
+        }
         features.sort_unstable();
         features
     }
@@ -207,10 +212,14 @@ impl ManifestV2 {
         }
         let needs_1_1 =
             self.capabilities.event_routing.is_some() || self.capabilities.workspace.is_some();
+        let needs_1_2 = self.capabilities.tcp.is_some();
         match &self.runtime {
             RuntimeV2::Wasm { component } => {
                 if self.broker_contract.is_some() {
                     return Err(invalid("wasm runtime must not specify brokerContract"));
+                }
+                if needs_1_2 {
+                    return Err(invalid("tcp capability requires runtime.engine = \"node\""));
                 }
                 let world = self
                     .world
@@ -237,12 +246,17 @@ impl ManifestV2 {
                     .broker_contract
                     .as_deref()
                     .ok_or_else(|| invalid("node runtime requires brokerContract"))?;
-                if ![BROKER_CONTRACT_1_0, BROKER_CONTRACT_1_1].contains(&contract) {
-                    return Err(invalid("brokerContract must be 1.0.0 or 1.1.0"));
+                if ![BROKER_CONTRACT_1_0, BROKER_CONTRACT_1_1, BROKER_CONTRACT_1_2]
+                    .contains(&contract)
+                {
+                    return Err(invalid("brokerContract must be 1.0.0, 1.1.0, or 1.2.0"));
                 }
-                if needs_1_1 && contract != BROKER_CONTRACT_1_1 {
+                if needs_1_2 && contract != BROKER_CONTRACT_1_2 {
+                    return Err(invalid("tcp capability needs brokerContract 1.2.0"));
+                }
+                if needs_1_1 && ![BROKER_CONTRACT_1_1, BROKER_CONTRACT_1_2].contains(&contract) {
                     return Err(invalid(
-                        "eventRouting and workspace need brokerContract 1.1.0",
+                        "eventRouting and workspace need brokerContract 1.1.0 or newer",
                     ));
                 }
                 validate_path(entry, limits)?;

@@ -42,7 +42,8 @@ pub(crate) mod app_publisher_control;
 pub(crate) mod app_snapshot_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_snapshot_restore;
-mod app_state_broker;
+pub(crate) mod app_state_broker;
+pub(crate) mod app_tcp;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_validation_broker;
 pub(crate) mod app_view_authority;
@@ -52,6 +53,8 @@ pub(crate) mod app_wake_pump;
 pub(crate) mod app_worker;
 mod app_workspace_broker;
 pub(crate) mod bounded_process;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub(crate) mod builtin_apps;
 pub(crate) mod browser_artifact;
 pub(crate) mod browser_controller_action;
 pub(crate) mod browser_controller_app_view;

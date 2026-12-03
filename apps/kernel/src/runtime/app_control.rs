@@ -81,6 +81,7 @@ pub(crate) struct AppControlService {
         Arc<std::sync::Mutex<std::collections::BTreeMap<String, (String, Option<String>)>>>,
     publishers: super::app_publisher_control::AppPublisherControl,
     approved_operations: super::app_approved_operations::ApprovedOperations,
+    confirmation_inputs: super::app_tcp::fence::AppConfirmationInputStore,
     /// Agents with a delayed App catalog refresh pending (at most one each).
     catalog_refreshes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -124,6 +125,7 @@ impl AppControlService {
             store.clone(),
             admission.clone(),
         );
+        let confirmation_inputs = super::app_tcp::fence::AppConfirmationInputStore::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let workers = workers::ActiveWorkers::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -173,6 +175,7 @@ impl AppControlService {
             validation_prompts: Default::default(),
             publishers,
             approved_operations: Default::default(),
+            confirmation_inputs,
             catalog_refreshes: Default::default(),
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             workers,
@@ -241,6 +244,10 @@ impl AppControlService {
 
     pub(crate) fn event_pump(&self) -> &super::app_event_pump::AppEventPump {
         &self.event_pump
+    }
+
+    pub(crate) fn confirmation_inputs(&self) -> &super::app_tcp::fence::AppConfirmationInputStore {
+        &self.confirmation_inputs
     }
 
     /// Shared across runtime clones: only one wake scheduler may run.

@@ -22,7 +22,7 @@ pub use identity::{
 };
 pub use manifest::{
     Build, ManifestV2, RequiredFeature, RuntimeEngineV2, RuntimeV2, BROKER_CONTRACT_1_0,
-    BROKER_CONTRACT_1_1,
+    BROKER_CONTRACT_1_1, BROKER_CONTRACT_1_2,
 };
 pub use package::{
     pack, verify, PackageDigests, PolicyV2, ReviewEntry, SignedViewControls, UnverifiedReview,

@@ -145,6 +145,31 @@ impl DurableKernelStateStore {
         Ok((release.generation(), catalog))
     }
 
+    /// Declared outgoing events and their `x-chariox-options` for an active
+    /// installation, used to expose outgoing App events to Notification Center.
+    pub(crate) fn active_app_outgoing_events(
+        &self,
+        owner: &str,
+        installation: &str,
+    ) -> Result<Vec<(String, Vec<crate::local::NotificationSourceOption>)>, ActiveReleaseError>
+    {
+        let release = self.active_app_release(owner, installation)?;
+        let verified = release.verify()?;
+        let mut events = Vec::new();
+        for decl in &verified.declarations().events {
+            if matches!(
+                decl.direction,
+                chariox_app_package::EventDirection::Outgoing
+                    | chariox_app_package::EventDirection::Both
+            ) {
+                let options = chariox_app_package::event_options(&decl.payload_schema)
+                    .map_err(|_| ActiveReleaseError::Invalid)?;
+                events.push((decl.name.clone(), options));
+            }
+        }
+        Ok(events)
+    }
+
     /// The active release's package digest and signed capabilities (protocol
     /// 361 App sets).
     pub(crate) fn active_app_capabilities(

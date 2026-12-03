@@ -57,5 +57,6 @@ export function runtimeCardClass(type: string): string | undefined {
 }
 
 export const runtimeCardCopy = Object.freeze({
+  "app_view_confirmation": Object.freeze({"inspect_full_input":"Inspect full input"}),
   "popup_browser_region": Object.freeze({"show_page":"Show page"})
 })

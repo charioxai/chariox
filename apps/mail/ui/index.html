@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Chariox Mail</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="mail-root" class="mail-shell">
+    <aside class="mail-sidebar">
+      <div class="mail-brand">
+        <span class="mail-title">Mail</span>
+        <button id="btn-compose" type="button" class="btn-primary">Compose</button>
+      </div>
+      <div class="sidebar-section">
+        <div class="section-header">
+          <span>Accounts</span>
+          <button id="btn-sync" type="button" class="btn-ghost" title="Sync all accounts">Sync</button>
+        </div>
+        <ul id="account-list" class="nav-list"></ul>
+      </div>
+      <div class="sidebar-section">
+        <div class="section-header"><span>Folders</span></div>
+        <ul id="folder-list" class="nav-list"></ul>
+      </div>
+      <div class="sidebar-footer">
+        <button id="btn-add-account" type="button" class="btn-secondary">Add account</button>
+      </div>
+    </aside>
+
+    <section class="mail-list-pane">
+      <div class="list-toolbar">
+        <input id="search-input" type="search" placeholder="Search mail…" aria-label="Search mail" />
+        <span id="status-pill" class="status-pill" role="status">Ready</span>
+      </div>
+      <div id="outbox-banner" class="alert-banner hidden"></div>
+      <ul id="message-list" class="message-list"></ul>
+    </section>
+
+    <main class="mail-reader-pane">
+      <div id="reader-empty" class="empty-state">Select a message to read</div>
+      <article id="reader-view" class="reader-view hidden">
+        <header class="reader-header">
+          <div class="reader-subject-row">
+            <h1 id="reader-subject"></h1>
+            <div class="reader-actions">
+              <button id="btn-reply" type="button" class="btn-ghost">Reply</button>
+              <button id="btn-archive" type="button" class="btn-ghost">Archive</button>
+              <button id="btn-toggle-read" type="button" class="btn-ghost">Unread</button>
+              <button id="btn-star" type="button" class="btn-ghost">Star</button>
+              <button id="btn-delete" type="button" class="btn-danger-ghost">Delete</button>
+            </div>
+          </div>
+          <div id="reader-meta" class="reader-meta"></div>
+          <div id="remote-image-banner" class="info-banner hidden"></div>
+        </header>
+        <div id="reader-body" class="reader-body"></div>
+        <div id="reader-attachments" class="reader-attachments"></div>
+      </article>
+    </main>
+  </div>
+
+  <!-- Compose drawer (no <form> submit per sandbox without allow-forms) -->
+  <div id="compose-modal" class="modal-backdrop hidden" role="dialog" aria-label="Compose message">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>New Message</h2>
+        <button id="btn-compose-close" type="button" class="btn-ghost">Close</button>
+      </div>
+      <div class="modal-body">
+        <label class="field"><span>From account</span><select id="cmp-account"></select></label>
+        <label class="field"><span>To</span><input id="cmp-to" type="text" placeholder="recipient@example.com" /></label>
+        <label class="field"><span>Cc</span><input id="cmp-cc" type="text" placeholder="Optional" /></label>
+        <label class="field"><span>Bcc</span><input id="cmp-bcc" type="text" placeholder="Optional" /></label>
+        <label class="field"><span>Subject</span><input id="cmp-subject" type="text" /></label>
+        <label class="field"><span>Message</span><textarea id="cmp-body" rows="10"></textarea></label>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-save-draft" type="button" class="btn-secondary">Save draft</button>
+        <button id="btn-send-mail" type="button" class="btn-primary">Send</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Autoconfig / Add Account dialog -->
+  <div id="setup-modal" class="modal-backdrop hidden" role="dialog" aria-label="Discover mail server">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>Check Mail Server Settings</h2>
+        <button id="btn-setup-close" type="button" class="btn-ghost">Close</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>Email address</span>
+          <input id="setup-email" type="email" placeholder="you@example.com" />
+        </label>
+        <pre id="setup-result" class="code-box">Enter an email address and click Discover.</pre>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-setup-discover" type="button" class="btn-primary">Discover</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

@@ -291,7 +291,8 @@ pub use api::{
     SKILLS_REPOSITORY_UPDATE_CAPABILITY, SKILLS_V2_RUNTIME_CAPABILITY,
 };
 pub use api::{
-    AcceptAppHostActionRequest, AnswerUserDomainInteractionRequest, AppAccountSummary,
+    AcceptAppHostActionRequest, AnswerUserDomainInteractionRequest, AppAccountAuthKind,
+    AppAccountEndpoint, AppAccountSummary,
     AppAutomationStatus, AppAutomationSummary, AppCapabilityDecisionStatus,
     AppConfirmationPreviewRow, AppConnectionSummary, AppCredentialSummary, AppEventRoutingSummary,
     AppEventSummary, AppFileContents, AppFrontendAsset, AppFrontendBundle, AppHostAction,
@@ -303,7 +304,8 @@ pub use api::{
     ConfigureAppAutomationRequest, ControlAppWorkerRequest, CreateAppInboxRouteRequest,
     DeploymentAppsConsent, DeploymentAppsConsentStatus, DisableAppAutomationRequest,
     GetAppLogsRequest, GetAppSetRequest, GrantAppAccountRequest, GrantAppConnectionRequest,
-    GrantAppFileRequest, GrantAppStandingRequest, InspectAppViewRequest, ListAppAutomationsRequest,
+    GrantAppFileRequest, GrantAppStandingRequest, InspectAppConfirmationInputRequest,
+    InspectAppViewRequest, ListAppAutomationsRequest,
     ListAppInstallationsRequest, ListUserAppViewsRequest, OpenAppViewRequest,
     OpenUserAppViewRequest, PauseAppAutomationRequest, PrepareDeploymentAppsRequest,
     PreviewDeploymentAppsRequest, RestoreAppDataSnapshotRequest, RevokeAppAccountRequest,

@@ -1,0 +1,306 @@
+{
+  "uiActions": [
+    {
+      "name": "mail_accounts",
+      "description": "List configured mail accounts and their sync status",
+      "effect": "read",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "name": "mail_search",
+      "description": "Search cached mail locally (FTS5) and optionally on IMAP server",
+      "effect": "read",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "query": { "type": "string", "maxLength": 512 },
+          "accountId": { "type": "string", "maxLength": 64 },
+          "folder": { "type": "string", "maxLength": 256 },
+          "from": { "type": "string", "maxLength": 256 },
+          "to": { "type": "string", "maxLength": 256 },
+          "unreadOnly": { "type": "boolean" },
+          "starredOnly": { "type": "boolean" },
+          "hasAttachment": { "type": "boolean" },
+          "sinceMs": { "type": "integer" },
+          "beforeMs": { "type": "integer" },
+          "includeServer": { "type": "boolean" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+        }
+      }
+    },
+    {
+      "name": "mail_read",
+      "description": "Read a message or thread by occurrenceId, messageId, or threadId",
+      "effect": "read",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "occurrenceId": { "type": "string", "maxLength": 128 },
+          "messageId": { "type": "string", "maxLength": 128 },
+          "threadId": { "type": "string", "maxLength": 128 },
+          "markRead": { "type": "boolean" },
+          "includeRawHeaders": { "type": "boolean" },
+          "messageCursor": { "type": "integer", "minimum": 0 },
+          "messageLimit": { "type": "integer", "minimum": 1, "maximum": 50 },
+          "bodyOffset": { "type": "integer", "minimum": 0 },
+          "bodyLimit": { "type": "integer", "minimum": 1, "maximum": 131072 },
+          "toOffset": { "type": "integer", "minimum": 0 },
+          "toLimit": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "ccOffset": { "type": "integer", "minimum": 0 },
+          "ccLimit": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "attachmentOffset": { "type": "integer", "minimum": 0 },
+          "attachmentLimit": { "type": "integer", "minimum": 1, "maximum": 100 }
+        }
+      }
+    },
+    {
+      "name": "mail_attachment_stage",
+      "description": "Stage a large attachment in bounded <= 256 KiB chunks into Mail data/blobs/ before mail_draft",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["filename", "contentType", "disposition", "offset", "dataBase64", "final"],
+        "properties": {
+          "uploadId": { "type": "string", "maxLength": 64 },
+          "filename": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "contentType": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "disposition": { "type": "string", "enum": ["attachment", "inline"] },
+          "contentId": { "type": "string", "maxLength": 255 },
+          "offset": { "type": "integer", "minimum": 0 },
+          "dataBase64": { "type": "string", "maxLength": 360000 },
+          "final": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "name": "mail_draft",
+      "description": "Create or update a draft and return its canonical sendSnapshot and messageDigest",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accountId", "to", "subject"],
+        "properties": {
+          "draftId": { "type": "string", "maxLength": 128 },
+          "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "identityId": { "type": "string", "maxLength": 64 },
+          "replyTo": { "type": "string", "maxLength": 256 },
+          "to": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
+          "cc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
+          "bcc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
+          "subject": { "type": "string", "maxLength": 998 },
+          "inReplyTo": { "type": "string", "maxLength": 256 },
+          "references": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 64 },
+          "dispositionNotificationTo": { "type": "string", "maxLength": 256 },
+          "hideUserAgent": { "type": "boolean" },
+          "hideTimezone": { "type": "boolean" },
+          "textBody": { "type": "string" },
+          "htmlBody": { "type": "string" },
+          "replyToMessageId": { "type": "string", "maxLength": 128 },
+          "replyAll": { "type": "boolean" },
+          "parts": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "required": ["stagedPartId", "filename", "contentType", "disposition"],
+              "additionalProperties": false,
+              "properties": {
+                "stagedPartId": { "type": "string", "minLength": 4, "maxLength": 64 },
+                "filename": { "type": "string", "maxLength": 255 },
+                "contentType": { "type": "string", "maxLength": 128 },
+                "disposition": { "type": "string", "enum": ["attachment", "inline"] },
+                "contentId": { "type": "string", "maxLength": 255 }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "mail_send",
+      "description": "Send an email using the complete pinned canonical message snapshot and messageDigest",
+      "effect": "person_confirmed",
+      "confirmationView": "mail_send_preview",
+      "standing": {
+        "class": "send_message",
+        "account": "accountId"
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "accountId",
+          "identityId",
+          "from",
+          "to",
+          "cc",
+          "bcc",
+          "subject",
+          "hideUserAgent",
+          "hideTimezone",
+          "textBody",
+          "parts",
+          "messageDigest"
+        ],
+        "properties": {
+          "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "identityId": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "vaultBindingId": { "type": "string", "maxLength": 64 },
+          "from": { "type": "string", "minLength": 3, "maxLength": 256 },
+          "replyTo": { "type": "string", "maxLength": 256 },
+          "to": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
+          "cc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
+          "bcc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
+          "subject": { "type": "string", "maxLength": 998 },
+          "inReplyTo": { "type": "string", "maxLength": 256 },
+          "references": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 64 },
+          "dispositionNotificationTo": { "type": "string", "maxLength": 256 },
+          "hideUserAgent": { "type": "boolean" },
+          "hideTimezone": { "type": "boolean" },
+          "textBody": { "type": "string" },
+          "htmlBody": { "type": "string" },
+          "parts": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "required": ["id", "filename", "contentType", "disposition", "sizeBytes", "sha256"],
+              "additionalProperties": false,
+              "properties": {
+                "id": { "type": "string", "maxLength": 64 },
+                "filename": { "type": "string", "maxLength": 255 },
+                "contentType": { "type": "string", "maxLength": 128 },
+                "disposition": { "type": "string", "enum": ["attachment", "inline"] },
+                "contentId": { "type": "string", "maxLength": 255 },
+                "sizeBytes": { "type": "integer", "minimum": 0 },
+                "sha256": { "type": "string", "maxLength": 80 }
+              }
+            }
+          },
+          "draftId": { "type": "string", "maxLength": 128 },
+          "draftVersion": { "type": "integer", "minimum": 1 },
+          "messageDigest": { "type": "string", "minLength": 10, "maxLength": 80 }
+        }
+      }
+    },
+    {
+      "name": "mail_move",
+      "description": "Move one or more messages to another folder",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["messageIds", "targetFolder"],
+        "properties": {
+          "messageIds": { "type": "array", "minItems": 1, "maxItems": 200, "items": { "type": "string" } },
+          "targetFolder": { "type": "string", "minLength": 1, "maxLength": 256 }
+        }
+      }
+    },
+    {
+      "name": "mail_flag",
+      "description": "Mark messages as read/unread or starred/unstarred",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["messageIds"],
+        "properties": {
+          "messageIds": { "type": "array", "minItems": 1, "maxItems": 200, "items": { "type": "string" } },
+          "read": { "type": "boolean" },
+          "starred": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "name": "mail_label",
+      "description": "Add or remove IMAP keywords or labels on messages",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["messageIds"],
+        "properties": {
+          "messageIds": { "type": "array", "minItems": 1, "maxItems": 200, "items": { "type": "string" } },
+          "add": { "type": "array", "items": { "type": "string", "maxLength": 128 }, "maxItems": 32 },
+          "remove": { "type": "array", "items": { "type": "string", "maxLength": 128 }, "maxItems": 32 }
+        }
+      }
+    },
+    {
+      "name": "mail_archive",
+      "description": "Move messages to the account Archive folder",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["messageIds"],
+        "properties": {
+          "messageIds": { "type": "array", "minItems": 1, "maxItems": 200, "items": { "type": "string" } }
+        }
+      }
+    },
+    {
+      "name": "mail_delete",
+      "description": "Move messages to Trash (recoverable; Undo restores)",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["messageIds"],
+        "properties": {
+          "messageIds": { "type": "array", "minItems": 1, "maxItems": 200, "items": { "type": "string" } }
+        }
+      }
+    },
+    {
+      "name": "mail_delete_permanent",
+      "description": "Permanently expunge messages from Trash or server (irreversible)",
+      "effect": "person_confirmed",
+      "confirmationView": "mail_delete_permanent_preview",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["messageIds"],
+        "properties": {
+          "messageIds": { "type": "array", "minItems": 1, "maxItems": 200, "items": { "type": "string" } }
+        }
+      }
+    },
+    {
+      "name": "mail_unsubscribe",
+      "description": "Execute RFC 8058 one-click unsubscribe for a mailing list message",
+      "effect": "approval",
+      "approvalReason": "Sends an unsubscribe request to the mailing list sender",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["messageId"],
+        "properties": {
+          "messageId": { "type": "string", "minLength": 1, "maxLength": 128 }
+        }
+      }
+    },
+    {
+      "name": "mail_setup_discover",
+      "description": "Auto-discover IMAP/SMTP server settings and auth route for an email address",
+      "effect": "read",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email"],
+        "properties": {
+          "email": { "type": "string", "minLength": 3, "maxLength": 256 }
+        }
+      }
+    }
+  ]
+}

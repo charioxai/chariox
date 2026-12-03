@@ -7,7 +7,9 @@ use serde_json::Value;
 
 use super::{
     display,
-    manifest::{ManifestV2, RuntimeV2, BROKER_CONTRACT_1_0, BROKER_CONTRACT_1_1},
+    manifest::{
+        ManifestV2, RuntimeV2, BROKER_CONTRACT_1_0, BROKER_CONTRACT_1_1, BROKER_CONTRACT_1_2,
+    },
     ui_actions::{read_ui_actions, UiActionDeclaration},
     world::{check_world, SupportedWorld, WorldId},
     RequiredFeature, APP_CONTRACT_VERSION_V2, INTEGRITY_SCHEMA_V2, SIGNATURE_SCHEMA_V2,
@@ -81,6 +83,7 @@ impl PolicyV2 {
             broker_contracts: vec![
                 BROKER_CONTRACT_1_0.to_owned(),
                 BROKER_CONTRACT_1_1.to_owned(),
+                BROKER_CONTRACT_1_2.to_owned(),
             ],
             resource_policies: vec![RESOURCE_POLICY.to_owned()],
             trusted_publishers,

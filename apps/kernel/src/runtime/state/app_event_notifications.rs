@@ -89,6 +89,59 @@ impl KernelRuntimeOwnedState {
             live.insert(source.source_id.clone());
             self.register_notification_source_if_changed(stored, source)?;
         }
+        // Also expose every active installation's declared outgoing events as
+        // Notification Center sources (`workflow_id = "outgoing"`) so person-only
+        // subscribers can subscribe with option filters without needing an agent.
+        if let Ok(list) = self
+            .durable_state_store
+            .list_app_installations(owner, None, 200)
+        {
+            for inst in list.installations {
+                if inst.active.is_none() {
+                    continue;
+                }
+                let Ok(outgoing) = self
+                    .durable_state_store
+                    .active_app_outgoing_events(owner, &inst.installation_id)
+                else {
+                    continue;
+                };
+                for (event_name, options) in outgoing {
+                    use sha2::Digest;
+                    let route_id = crate::durable_state::workflow_notifications::app_event::OUTGOING_ROUTE_ID;
+                    let (name, display_name) = naming::app_event_names(&event_name, Some(&inst.app_id));
+                    let source = WorkflowNotificationSource {
+                        kind: NotificationSourceKind::AppEvent,
+                        source_id: format!(
+                            "app_event_out_{:x}",
+                            sha2::Sha256::digest(
+                                serde_json::to_vec(&(
+                                    "outgoing",
+                                    &kernel,
+                                    owner,
+                                    &inst.installation_id,
+                                    &event_name,
+                                ))
+                                .expect("identities serialize")
+                            )
+                        ),
+                        owner_user_id: owner.to_owned(),
+                        kernel_id: kernel.clone(),
+                        session_id: inst.installation_id.clone(),
+                        workflow_id: route_id.to_owned(),
+                        exit_node_id: event_name,
+                        enabled: true,
+                        available: true,
+                        name,
+                        exit_ordinal: 0,
+                        display_name,
+                        options,
+                    };
+                    live.insert(source.source_id.clone());
+                    self.register_notification_source_if_changed(stored, source)?;
+                }
+            }
+        }
         for gone in stored.iter().filter(|source| {
             source.kind == NotificationSourceKind::AppEvent
                 && source.enabled

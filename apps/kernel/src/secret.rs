@@ -19,7 +19,7 @@ use crate::credential::CharioxCredentialRegistry;
 use crate::error::DaemonError;
 
 mod backup_codes;
-mod http_boundary;
+pub(crate) mod http_boundary;
 mod totp;
 mod vault_activity;
 pub(crate) use http_boundary::HttpSecretBoundary;
@@ -418,6 +418,64 @@ impl RuntimeSecretService {
     ) -> Result<Zeroizing<String>, DaemonError> {
         let credential = self.validate_app_account(credential_id, origin)?;
         Ok(Zeroizing::new(self.resolve_secret(credential)?))
+    }
+
+    /// Validates that a Vault entry may be bound to a brokered TCP/TLS App
+    /// account (such as IMAP/SMTP app passwords or OAuth2 tokens) for the given
+    /// `(host, port)` endpoints. Does not read or unlock the secret.
+    pub(crate) fn validate_app_tcp_account(
+        &self,
+        credential_id: &str,
+        endpoints: &[(String, u16)],
+    ) -> Result<&UserCredentialConfig, DaemonError> {
+        if endpoints.is_empty() {
+            return Err(secret_error(
+                "app_tcp_account",
+                "TCP/TLS account binding requires at least one endpoint".to_string(),
+            ));
+        }
+        let credential = self.credential(credential_id)?;
+        self.ensure_use_allowed(credential, UserCredentialUse::Connector)?;
+        if !credential.allowed_hosts.is_empty() {
+            for (host, _) in endpoints {
+                let normalized = host.trim().to_ascii_lowercase();
+                let allowed = credential.allowed_hosts.iter().any(|pattern| {
+                    let pattern = pattern.trim().to_ascii_lowercase();
+                    if let Some(suffix) = pattern.strip_prefix("*.") {
+                        normalized.ends_with(&format!(".{suffix}")) && normalized.len() > suffix.len() + 1
+                    } else {
+                        normalized == pattern
+                    }
+                });
+                if !allowed {
+                    return Err(secret_error(
+                        "app_tcp_account",
+                        format!("credential `{credential_id}` is not allowed for host `{host}`"),
+                    ));
+                }
+            }
+        }
+        Ok(credential)
+    }
+
+    /// Reads the secret (and optional Basic username) for a brokered TCP/TLS
+    /// App account after verifying exact host eligibility.
+    pub(crate) fn app_tcp_account_secret(
+        &self,
+        credential_id: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<(Option<String>, Zeroizing<String>), DaemonError> {
+        let credential =
+            self.validate_app_tcp_account(credential_id, &[(host.to_owned(), port)])?;
+        let username = match &credential.injection {
+            UserCredentialInjectionConfig::Basic { username } if !username.is_empty() => {
+                Some(username.clone())
+            }
+            _ => None,
+        };
+        let secret = Zeroizing::new(self.resolve_secret(credential)?);
+        Ok((username, secret))
     }
 
     pub(crate) fn prepare_http_request_with_credential(

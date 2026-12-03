@@ -1,0 +1,67 @@
+{
+  "schema": "chariox.app.v2",
+  "appId": "com.chariox.mail",
+  "version": "0.1.0",
+  "displayName": "Mail",
+  "icon": "ui/icon.svg",
+  "publisher": {
+    "id": "com.chariox",
+    "keyId": "builtin-1",
+    "name": "Chariox"
+  },
+  "appContractVersion": 2,
+  "resourcePolicy": "chariox.app.resources.v1",
+  "brokerContract": "1.2.0",
+  "requiredFeatures": [
+    "directed-events",
+    "node-v8",
+    "tcp-tls",
+    "ui-actions"
+  ],
+  "runtime": {
+    "engine": "node",
+    "entry": "runtime/index.mjs"
+  },
+  "build": {
+    "language": "javascript",
+    "toolchain": "node-lts@24",
+    "sdkVersion": "0.1.0"
+  },
+  "ui": {
+    "entry": "ui/index.html"
+  },
+  "tools": "schemas/tools.json",
+  "events": "schemas/events.json",
+  "uiActions": "schemas/ui-actions.json",
+  "capabilities": {
+    "tcp": {
+      "allowedPorts": [143, 443, 465, 587, 993, 2525],
+      "allowDynamicHosts": true,
+      "dnsSrvPrefixes": [
+        "_imaps._tcp.",
+        "_imap._tcp.",
+        "_submissions._tcp.",
+        "_submission._tcp."
+      ],
+      "requireTls": true,
+      "allowStartTls": true
+    },
+    "schedules": {
+      "maxActive": 16,
+      "minIntervalSeconds": 60
+    }
+  },
+  "idempotentTools": [
+    "view_actions",
+    "view_state",
+    "view_changes",
+    "view_account",
+    "mail_accounts",
+    "mail_folders",
+    "mail_search",
+    "mail_read",
+    "mail_setup_discover",
+    "mail_send_preview",
+    "mail_delete_permanent_preview"
+  ]
+}

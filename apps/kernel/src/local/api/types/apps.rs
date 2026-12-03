@@ -434,10 +434,28 @@ pub struct RevokeAppConnectionRequest {
     pub connection_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAccountAuthKind {
+    HttpBearer,
+    Secret,
+    Oauth2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppAccountEndpoint {
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starttls: bool,
+}
+
 /// Lets one installation call a credentialed destination of its signed
 /// manifest as the owner's account: `credential` is the manifest's label, the
-/// Vault entry must be bound to that destination's origin, and `allow` bounds
-/// the routes the App may use (a route needing more is refused).
+/// Vault entry must be bound to that destination's origin (or, for TCP/TLS
+/// accounts, its bound endpoints), and `allow` bounds the routes the App may
+/// use (a route needing more is refused).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantAppAccountRequest {
@@ -447,6 +465,10 @@ pub struct GrantAppAccountRequest {
     pub credential: String,
     pub vault_credential_id: String,
     pub allow: chariox_app_package::RouteSafety,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<AppAccountAuthKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_endpoints: Vec<AppAccountEndpoint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -464,6 +486,25 @@ pub struct AppAccountSummary {
     pub vault_credential_id: String,
     pub allow: chariox_app_package::RouteSafety,
     pub bound_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_binding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<AppAccountAuthKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_endpoints: Vec<AppAccountEndpoint>,
+}
+
+/// Read-only paginated inspection of the exact kernel-held confirmed input JSON
+/// for a live `app_view_confirmation` interaction whose inline summary was
+/// truncated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectAppConfirmationInputRequest {
+    pub interaction_id: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 /// Lets one action class run without its card in one repository, for an account the owner

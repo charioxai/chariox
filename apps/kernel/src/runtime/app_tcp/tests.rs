@@ -1,0 +1,283 @@
+use super::fence::AppConfirmationInputStore;
+use super::policy::AppTcpPolicy;
+use super::stream::{ManagedStream, ReadOutcome, StreamTransport, TlsTransport};
+use super::TcpAccountVault;
+use base64::Engine;
+use chariox_app_package::TcpAccess;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use zeroize::Zeroizing;
+
+#[test]
+fn confirmation_input_pagination_preserves_multibyte_utf8_boundaries() {
+    let store = AppConfirmationInputStore::default();
+    let payload = "héllo 🌍 — ".repeat(200);
+    let _guard = store.insert("int-1".into(), "alice".into(), "sess-1".into(), payload.clone());
+    let stored = store.get("int-1").unwrap();
+    let mut rebuilt = String::new();
+    let mut offset = 0u64;
+    loop {
+        let page = AppConfirmationInputStore::read_page(&stored.bytes, offset, Some(37));
+        assert_eq!(page.total_bytes, payload.len() as u64);
+        rebuilt.push_str(&page.chunk);
+        match page.next_offset {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert_eq!(rebuilt, payload);
+}
+
+#[test]
+fn tcp_policy_blocks_ssrf_and_unlisted_ports() {
+    let access = TcpAccess {
+        allowed_ports: vec![993, 465, 587],
+        allow_dynamic_hosts: true,
+        dns_srv_prefixes: vec!["_imaps._tcp.".into()],
+        require_tls: true,
+        allow_start_tls: true,
+    };
+    let policy = AppTcpPolicy::with_test_tls(
+        access,
+        super::policy::build_tls_config().unwrap(),
+        false,
+    );
+    assert!(policy.check_port(993).is_ok());
+    assert_eq!(policy.check_port(22).unwrap_err().0, "PORT_NOT_ALLOWED");
+    assert_eq!(
+        policy.check_ip("127.0.0.1".parse::<IpAddr>().unwrap()).unwrap_err().0,
+        "HOST_BLOCKED"
+    );
+    assert_eq!(
+        policy
+            .check_ip("169.254.169.254".parse::<IpAddr>().unwrap())
+            .unwrap_err()
+            .0,
+        "HOST_BLOCKED"
+    );
+    assert_eq!(
+        policy.check_ip("10.0.0.1".parse::<IpAddr>().unwrap()).unwrap_err().0,
+        "HOST_BLOCKED"
+    );
+    assert_eq!(
+        policy.check_ip("fc00::1".parse::<IpAddr>().unwrap()).unwrap_err().0,
+        "HOST_BLOCKED"
+    );
+    assert!(policy.check_ip("93.184.216.34".parse::<IpAddr>().unwrap()).is_ok());
+    assert!(policy.check_srv_prefix("_imaps._tcp.example.com").is_ok());
+    assert_eq!(
+        policy.check_srv_prefix("_ldap._tcp.example.com").unwrap_err().0,
+        "DNS_SRV_FORBIDDEN"
+    );
+}
+
+#[tokio::test]
+async fn generic_secret_placeholder_substitution_and_read_scrubbing() {
+    let stream = ManagedStream::spawn(
+        &tokio::runtime::Handle::current(),
+        "mail.example.test".into(),
+        993,
+        StreamTransport::Closed,
+    );
+    let placeholder = "__CHARIOX_VAULT_SECRET_0011223344556677__";
+    let secret = "SuperSecretAppPassword!99";
+    let user = "alice@example.test";
+
+    stream.bind_account_secret(placeholder, secret, Some(user));
+
+    // 1. Raw secret substitution
+    let raw_cmd = format!("A001 LOGIN \"{user}\" \"{placeholder}\"\r\n");
+    let sub_raw = stream.substitute_outbound(raw_cmd.as_bytes());
+    assert_eq!(
+        String::from_utf8_lossy(&sub_raw),
+        format!("A001 LOGIN \"{user}\" \"{secret}\"\r\n")
+    );
+
+    // 2. SASL PLAIN base64 substitution
+    let ph_plain = base64::engine::general_purpose::STANDARD
+        .encode(format!("\0{user}\0{placeholder}").as_bytes());
+    let expected_plain = base64::engine::general_purpose::STANDARD
+        .encode(format!("\0{user}\0{secret}").as_bytes());
+    let sub_plain = stream.substitute_outbound(format!("AUTH PLAIN {ph_plain}\r\n").as_bytes());
+    assert_eq!(
+        String::from_utf8_lossy(&sub_plain),
+        format!("AUTH PLAIN {expected_plain}\r\n")
+    );
+
+    // 3. XOAUTH2 base64 substitution
+    let ph_oauth = base64::engine::general_purpose::STANDARD
+        .encode(format!("user={user}\x01auth=Bearer {placeholder}\x01\x01").as_bytes());
+    let expected_oauth = base64::engine::general_purpose::STANDARD
+        .encode(format!("user={user}\x01auth=Bearer {secret}\x01\x01").as_bytes());
+    let sub_oauth = stream.substitute_outbound(format!("AUTH XOAUTH2 {ph_oauth}\r\n").as_bytes());
+    assert_eq!(
+        String::from_utf8_lossy(&sub_oauth),
+        format!("AUTH XOAUTH2 {expected_oauth}\r\n")
+    );
+
+    // 4. Inbound read scrubbing removes echoed secret and encoded SASL payloads.
+    let echoed = format!("* BAD echoed {secret} and {expected_plain}\r\n");
+    let scrubbed = String::from_utf8(stream.scrub_inbound(echoed.into_bytes())).unwrap();
+    assert!(!scrubbed.contains(secret));
+    assert!(!scrubbed.contains(&expected_plain));
+    assert!(scrubbed.contains("[redacted]"));
+}
+
+fn generate_localhost_tls(dir: &Path) -> (Arc<ServerConfig>, Arc<ClientConfig>) {
+    let ca_key = dir.join("ca-key.pem");
+    let ca_cert = dir.join("ca-cert.pem");
+    let leaf_key = dir.join("leaf-key.pem");
+    let leaf_csr = dir.join("leaf.csr");
+    let leaf_cert = dir.join("leaf-cert.pem");
+    let leaf_ext = dir.join("leaf.ext");
+    std::fs::write(
+        &leaf_ext,
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+    let run_openssl = |args: &[&str]| {
+        let status = std::process::Command::new("openssl")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl required for TLS tests");
+        assert!(status.success(), "openssl failed for args: {args:?}");
+    };
+    run_openssl(&[
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", ca_key.to_str().unwrap(),
+        "-out", ca_cert.to_str().unwrap(),
+        "-days", "1", "-subj", "/CN=Chariox Test CA",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+    ]);
+    run_openssl(&[
+        "req", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", leaf_key.to_str().unwrap(),
+        "-out", leaf_csr.to_str().unwrap(),
+        "-subj", "/CN=localhost",
+    ]);
+    run_openssl(&[
+        "x509", "-req", "-in", leaf_csr.to_str().unwrap(),
+        "-CA", ca_cert.to_str().unwrap(),
+        "-CAkey", ca_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-out", leaf_cert.to_str().unwrap(),
+        "-days", "1",
+        "-extfile", leaf_ext.to_str().unwrap(),
+    ]);
+
+    let ca_pem = std::fs::read_to_string(&ca_cert).unwrap();
+    let cert_pem = std::fs::read_to_string(&leaf_cert).unwrap();
+    let key_pem = std::fs::read_to_string(&leaf_key).unwrap();
+    let ca_der = decode_pem_block(&ca_pem, "CERTIFICATE");
+    let cert_der = decode_pem_block(&cert_pem, "CERTIFICATE");
+    let key_der = decode_pem_block(&key_pem, "PRIVATE KEY");
+
+    let server_cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der), CertificateDer::from(ca_der.clone())],
+            PrivateKeyDer::Pkcs8(key_der.into()),
+        )
+        .unwrap();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(ca_der)).unwrap();
+    let client_cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+    (Arc::new(server_cfg), Arc::new(client_cfg))
+}
+
+fn decode_pem_block(pem: &str, label: &str) -> Vec<u8> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = pem.find(&begin).unwrap() + begin.len();
+    let finish = pem[start..].find(&end).unwrap() + start;
+    let body: String = pem[start..finish]
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(body.as_bytes())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn tls_transport_echo_and_secret_substitution_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("chariox-tls-echo-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (server_cfg, client_cfg) = generate_localhost_tls(&dir);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = TlsAcceptor::from(server_cfg);
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut buf = [0u8; 256];
+        let n = tls.read(&mut buf).await.unwrap();
+        let received = String::from_utf8_lossy(&buf[..n]).to_string();
+        tls.write_all(format!("ECHO:{received}").as_bytes())
+            .await
+            .unwrap();
+        received
+    });
+
+    let io = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let tls = TlsTransport::handshake(
+        io,
+        client_cfg,
+        ServerName::try_from("localhost".to_owned()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let stream = ManagedStream::spawn(
+        &tokio::runtime::Handle::current(),
+        "localhost".into(),
+        port,
+        StreamTransport::Tls(Box::new(tls)),
+    );
+    stream.bind_account_secret("__PH__", "VaultPass42", Some("alice"));
+
+    stream.write_all(b"HELLO __PH__").await.unwrap();
+    let reply = match stream
+        .read_some(256, std::time::Duration::from_secs(5))
+        .await
+        .unwrap()
+    {
+        ReadOutcome::Data(bytes) => String::from_utf8(bytes).unwrap(),
+        _ => panic!("expected echo bytes"),
+    };
+    assert_eq!(reply, "ECHO:HELLO [redacted]");
+    stream.close().await;
+    let saw = server.await.unwrap();
+    assert_eq!(saw, "HELLO VaultPass42");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[allow(dead_code)]
+struct UnusedVault(AtomicUsize);
+impl TcpAccountVault for UnusedVault {
+    fn secret(
+        &self,
+        _: &str,
+        _: &str,
+        _: u16,
+    ) -> Result<(Option<String>, Zeroizing<String>), (&'static str, String)> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok((None, Zeroizing::new(String::new())))
+    }
+}
