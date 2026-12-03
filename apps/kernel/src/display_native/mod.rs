@@ -22,7 +22,7 @@ pub fn probe_codec() -> Result<(), String> {
 /// `--display-native-codec-probe`: loads the codec in a child of this same kernel (`--display-native-codec-load`) with
 /// the browser worker's environment and stops it at its deadline; returns the exit status for the probe's caller.
 pub fn probe_codec_bounded() -> i32 {
-    use crate::runtime::browser_controller_process::{
+    use crate::runtime::browser_controller_process::native_codec::{
         run_native_codec_probe, NATIVE_CODEC_PROBE_DEADLINE,
     };
     use std::io::Write as _;

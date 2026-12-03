@@ -189,6 +189,9 @@ impl DaemonApp {
     }
 
     async fn run_with_listener(self, listener: Option<TcpListener>) -> Result<(), DaemonError> {
+        // Row 497: once per kernel process, off every controller's start path.
+        #[cfg(all(feature = "native-display", target_os = "linux"))]
+        crate::runtime::browser_controller_process::native_codec::start_native_codec_probe();
         let startup_probe = self
             .managed_kernel_registration()
             .map(|registration| (self.config().clone(), registration));

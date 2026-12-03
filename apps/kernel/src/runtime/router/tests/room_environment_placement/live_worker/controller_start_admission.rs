@@ -1,5 +1,7 @@
+use super::controller_worker_mcp::prepare_cross_worker_room_display;
 use super::*;
 use crate::session::EnvironmentLifecycle;
+use base64::Engine as _;
 use futures_util::FutureExt;
 
 #[test]
@@ -335,6 +337,99 @@ async fn start_admission_timeout_recovers() {
     fixture.stop().await;
     cleanup.unwrap();
     if let Err(panic) = assertions {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+// Row 497 review: the worker ran the kernel's codec probe before it spawned the controller, and a codec load that
+// never ends held it there for the probe's whole 15 s deadline, the home's whole Acquire budget, so cold Room
+// Browser startup failed at the home. The probe runs once per kernel process in the background; controller start
+// never runs or waits for it. (The probe is compiled into native-display kernels, where this test bites.)
+#[test]
+fn room_browser_starts_through_the_home_while_a_codec_load_never_ends() {
+    crate::test_support::isolated_env_test!();
+    run_test(starts_while_a_codec_load_never_ends);
+}
+
+async fn starts_while_a_codec_load_never_ends() {
+    let mut fixture = LiveWorker::start_configured(false, true).await;
+    // The kernel's own `--display-native-codec-probe` answers 75 once its load reaches the 15 s deadline.
+    let probe = fixture._worker_state.root.join("codec-load-never-ends");
+    let probed = fixture._worker_state.root.join("codec-probe-ran");
+    std::fs::write(
+        &probe,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nsleep 15\necho 'MD-DISPLAY: native codec probe timed out: the codec library did not load within 15 s' >&2\nexit 75\n",
+            probed.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::env::set_var("CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER", &probe);
+    let check = std::panic::AssertUnwindSafe(async {
+        let (room, attachment_id, _) = prepare_cross_worker_room_display(&fixture).await;
+        let started = std::time::Instant::now();
+        let environment = timeout(
+            Duration::from_secs(40),
+            dispatch_json(
+                &fixture.home,
+                json!({"StartRoomEnvironment": {"session_id": room, "viewport": {
+                    "css_width": 1280, "css_height": 800, "device_scale_factor": 1,
+                    "desktop_pixel_width": 1280, "desktop_pixel_height": 800
+                }}}),
+            ),
+        )
+        .await
+        .expect("the start ends")
+        .expect(
+            "cold Room Browser startup through the home succeeds while the codec load never ends",
+        );
+        let environment = &environment["RoomEnvironmentUpdated"]["environment"];
+        assert_eq!(environment["lifecycle"], "ready");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "controller start waited {:?} inside the home's Acquire budget",
+            started.elapsed()
+        );
+        assert!(
+            !probed.exists(),
+            "controller start never runs the codec probe"
+        );
+        // The controller serves the Room's stills.
+        let tab = environment["focused_tab_id"].as_str().unwrap();
+        let capture = dispatch_json(
+            &fixture.home,
+            json!({"RoomBrowserArtifact": {
+                "session_id": room, "attachment_id": attachment_id, "tab_id": tab,
+                "operation": {"action": "capture", "kind": "image", "browser_generation": 1,
+                    "return_image_base64": true}
+            }}),
+        )
+        .await
+        .expect("the Room Browser serves a still");
+        let still = base64::engine::general_purpose::STANDARD
+            .decode(
+                capture["RoomBrowserArtifact"]["result"]["payload"]["image_base64"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(still.starts_with(b"\x89PNG\r\n\x1a\n"));
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = fixture
+        .worker
+        .runtime_state
+        .shutdown_browser_controller_process()
+        .await;
+    fixture.stop().await;
+    cleanup.unwrap();
+    if let Err(panic) = check {
         std::panic::resume_unwind(panic);
     }
 }

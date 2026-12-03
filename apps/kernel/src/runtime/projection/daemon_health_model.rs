@@ -751,7 +751,8 @@ pub struct DaemonHealthProjection {
     /// Sizes of the collections the wire budget truncated, by path. One more key, not a collection:
     /// `browser_native_frame_channel_unavailable` = the browser controllers running right now without
     /// the native frame channel (video is slower); absent when every controller has it. Likewise
-    /// `browser_native_codec_unavailable` = controllers whose native video codec does not load on this host (row 497).
+    /// `browser_native_codec_unavailable` = 1 once this kernel's native video codec is known not to load on its host
+    /// (row 497).
     pub sample_counts: std::collections::BTreeMap<String, usize>,
     #[serde(default)]
     pub app_lock: crate::runtime::app_lock::AppLockHealthSnapshot,
