@@ -460,16 +460,21 @@ fn a_late_call_of_a_stopped_turn_is_withdrawn_and_the_next_turn_acts_for_its_sen
         world.person_request("relay-client-7", world.stop()).await;
         world.drain_stopped_turn().await;
 
-        // The stopped desktop turn's late call: the phone's prompt waits, not adopted yet.
-        let (ok, payload) = world.tool("chariox.ui_invoke", json!({"action": "app.open", "input": {"app": "vault"}})).await;
+        // The stopped desktop turn's late call, while the kernel adopts the phone's prompt about 200 ms later, as it
+        // does once the stopped turn settled.
+        let state = world.router.runtime_state();
+        let session = state.owned.session_store.get_session(&world.room).unwrap();
+        let late = world.tool("chariox.ui_invoke", json!({"action": "app.open", "input": {"app": "vault"}}));
+        let adopt = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            state.owned.prompt_state_owner.activate_next_queued_prompt(&session, &world.agent, None).unwrap().unwrap();
+        };
+        let ((ok, payload), ()) = tokio::join!(late, adopt);
         assert!(!ok);
         assert_eq!(payload["code"], "CANCELLED", "{payload}");
         assert!(mine.events.try_recv().is_err() && phone.events.try_recv().is_err(), "the late call was never pushed");
 
-        // The kernel adopts the phone's prompt as the next turn: its calls act for the phone.
-        let state = world.router.runtime_state();
-        let session = state.owned.session_store.get_session(&world.room).unwrap();
-        state.owned.prompt_state_owner.activate_next_queued_prompt(&session, &world.agent, None).unwrap().unwrap();
+        // The next turn's own call acts for its sender, the phone.
         let invoke = world.tool("chariox.ui_invoke", json!({"action": "app.open", "input": {"app": "files"}}));
         let screen = async {
             let (call_id, _, _) = pushed_call(&mut phone).await;
