@@ -153,6 +153,8 @@ try {
     ]
     relay.restart()
     results.B = { ...(await endsOnce("B", marker, 300000)), cloudFailuresLeft: cloudFailures?.length ?? 0 }
+    // Faults the lookup did not use belong to this cell only.
+    cloudFailures = null
     results.B.pass = results.B.cloudFailuresLeft === 0 && settledOnceWith(results.B, 1)
     save("cell-B.json", results.B)
   }
@@ -168,8 +170,11 @@ try {
     const ended = await endsOnce("C", marker, 600000)
     const reason = settlementReason(ended.promptId)
     results.C = { ...ended, runningAtRestart, reason }
-    // The reply arrived once, or the turn's own settlement carries the worker-lost reason.
-    results.C.pass = runningAtRestart && (settledOnceWith(ended, 1) || (settledOnceWith(ended, 0) && reason.includes("lost this turn after accepting it")))
+    // The answer arrived once, or the turn's own settlement carries the worker-lost reason. A lost turn may
+    // have partly run, so a note before its tool call can be there; it gave no answer after it.
+    const lostWithoutAnswer = ended.settlements === 1 && ended.finalReplies === 0 && ended.markerReplies === 0
+    results.C.pass = runningAtRestart &&
+      (settledOnceWith(ended, 1) || (lostWithoutAnswer && reason.includes("lost this turn after accepting it")))
     save("cell-C.json", results.C)
   }
   if (cells.includes("F")) {
