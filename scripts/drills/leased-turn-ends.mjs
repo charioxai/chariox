@@ -54,11 +54,17 @@ const workerSeen = marker => workerHistory(`SELECT kind FROM public_history WHER
 // The exact prompt a marker was sent in, its replies, and its terminal events at home.
 const turnRecord = marker => {
   const [prompt] = homeHistory(`SELECT json_extract(document_json,'$.turn_id') AS turn_id FROM public_history WHERE kind='user_prompt' AND text LIKE '%${marker}%'`)
-  if (!prompt) return { promptId: null, replies: 0, settlements: 0 }
+  if (!prompt) return { promptId: null, replies: 0, finalReplies: 0, markerReplies: 0, settlements: 0 }
   const promptId = prompt.turn_id
-  const [{ replies }] = homeHistory(`SELECT COUNT(*) AS replies FROM public_history WHERE kind='provider_output' AND json_extract(document_json,'$.turn_id')='${promptId}' AND text LIKE '%${marker}%'`)
+  const ofTurn = `json_extract(document_json,'$.turn_id')='${promptId}'`
+  // Every reply of the exact turn counts. A note the agent writes before a tool call is a reply too, so the
+  // answer is what it says after its last tool call: exactly one reply there, and it carries the marker.
+  const [{ replies }] = homeHistory(`SELECT COUNT(*) AS replies FROM public_history WHERE kind='provider_output' AND ${ofTurn}`)
+  const [{ lastTool }] = homeHistory(`SELECT COALESCE(MAX(rowid), 0) AS lastTool FROM public_history WHERE kind='provider_tool' AND ${ofTurn}`)
+  const [{ finalReplies }] = homeHistory(`SELECT COUNT(*) AS finalReplies FROM public_history WHERE kind='provider_output' AND ${ofTurn} AND rowid > ${lastTool}`)
+  const [{ markerReplies }] = homeHistory(`SELECT COUNT(*) AS markerReplies FROM public_history WHERE kind='provider_output' AND ${ofTurn} AND rowid > ${lastTool} AND text LIKE '%${marker}%'`)
   const [{ settlements }] = homeHistory(`SELECT COUNT(*) AS settlements FROM history_events WHERE prompt_id='${promptId}' AND json_extract(event_json,'$.metadata.prompt_settled_at_ms') IS NOT NULL`)
-  return { promptId, replies, settlements }
+  return { promptId, replies, finalReplies, markerReplies, settlements }
 }
 // The reason on the exact prompt's settlement event, not on any other turn of the agent.
 const settlementReason = promptId => homeHistory(`SELECT json_extract(event_json,'$.metadata.turn_outcome.reason') AS reason FROM history_events WHERE prompt_id='${promptId}' AND json_extract(event_json,'$.metadata.prompt_settled_at_ms') IS NOT NULL`)
@@ -93,7 +99,10 @@ async function endsOnce(label, marker, timeout) {
   record(`${label}-ended`, { ms, ...turn })
   return { ms, ...turn }
 }
-const settledOnceWith = (turn, replies) => turn.settlements === 1 && turn.replies === replies
+// A turn that must say nothing has no reply at all; one that answers has exactly one answer, the marker.
+const settledOnceWith = (turn, replies) =>
+  turn.settlements === 1 &&
+  (replies === 0 ? turn.replies === 0 : turn.finalReplies === 1 && turn.markerReplies === 1)
 
 try {
   if (cells.includes("D")) {
@@ -144,6 +153,8 @@ try {
     ]
     relay.restart()
     results.B = { ...(await endsOnce("B", marker, 300000)), cloudFailuresLeft: cloudFailures?.length ?? 0 }
+    // Faults the lookup did not use belong to this cell only.
+    cloudFailures = null
     results.B.pass = results.B.cloudFailuresLeft === 0 && settledOnceWith(results.B, 1)
     save("cell-B.json", results.B)
   }
@@ -159,8 +170,11 @@ try {
     const ended = await endsOnce("C", marker, 600000)
     const reason = settlementReason(ended.promptId)
     results.C = { ...ended, runningAtRestart, reason }
-    // The reply arrived once, or the turn's own settlement carries the worker-lost reason.
-    results.C.pass = runningAtRestart && (settledOnceWith(ended, 1) || (settledOnceWith(ended, 0) && reason.includes("lost this turn after accepting it")))
+    // The answer arrived once, or the turn's own settlement carries the worker-lost reason. A lost turn may
+    // have partly run, so a note before its tool call can be there; it gave no answer after it.
+    const lostWithoutAnswer = ended.settlements === 1 && ended.finalReplies === 0 && ended.markerReplies === 0
+    results.C.pass = runningAtRestart &&
+      (settledOnceWith(ended, 1) || (lostWithoutAnswer && reason.includes("lost this turn after accepting it")))
     save("cell-C.json", results.C)
   }
   if (cells.includes("F")) {
