@@ -190,6 +190,7 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
             if let StartKind::First {
                 request_id,
                 replace: true,
+                ..
             } = &context.kind
             {
                 context.publisher.abort_handoff_precommit(
@@ -302,6 +303,7 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
         } else if let StartKind::First {
             request_id,
             replace: true,
+            ..
         } = &context.kind
         {
             context.publisher.abort_handoff_precommit(
@@ -314,6 +316,7 @@ pub(super) fn run(context: Context, live: OwnedSemaphorePermit) {
     } else if let StartKind::First {
         request_id,
         replace: true,
+        ..
     } = &context.kind
     {
         context.publisher.abort_handoff_precommit(

@@ -209,6 +209,19 @@ pub enum OpenGate {
     },
 }
 
+/// Outcome of atomically verifying pre-quiescence and claiming sole lifecycle ownership
+/// of an update handoff barrier under the coordinator's lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleHandoffClaim {
+    /// Ownership transferred (or freshly armed with zero open views) under `owner_token`.
+    Claimed(u64),
+    /// The target generation is already active in the coordinator with no barrier active.
+    AlreadyCommitted,
+    /// Barrier is missing while views are open, belongs to another request/generation,
+    /// still has unready views, or still has unsettled `Pending` receipts.
+    Busy,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrepareUpdateNotice {
     pub handoff_id: String,
@@ -1082,32 +1095,109 @@ impl ClientAppViewHandoffCoordinator {
             .map(Some)
     }
 
-    /// Transfers sole ownership of the active `PreparingUpdate` barrier for `request_id`
-    /// into the lifecycle start operation that holds the per-installation start guard.
-    /// Once claimed, a competing install job that hits `Busy` cannot abort the barrier.
-    pub fn claim_handoff_for_lifecycle(
+    /// Atomically verifies pre-quiescence AND transfers sole lifecycle ownership of the
+    /// update barrier for `(owner_id, installation_id, request_id, expected_generation)`
+    /// under one coordinator lock acquisition.
+    ///
+    /// - If a `PreparingUpdate` barrier is active, it must match `request_id` and
+    ///   `expected_generation`, have all snapshotted participants ready, and have zero
+    ///   pending receipts; if so, ownership is atomically recorded (`lifecycle_owned = true`).
+    /// - If no barrier is active and `open_views` is empty with zero pending receipts on
+    ///   `base_generation`, atomically arms and claims a fresh quiescent barrier so a racing
+    ///   `abort_handoff_if_unclaimed` can never let `start_kind` proceed without a barrier.
+    /// - If no barrier is active and `open_views` is non-empty (for example an `Open` mounted
+    ///   after a racing abort), returns `LifecycleHandoffClaim::Busy`.
+    pub fn claim_quiescent_handoff_for_lifecycle(
         &self,
         owner_id: &str,
         installation_id: &str,
         request_id: &str,
-    ) -> Result<Option<u64>, HandoffError> {
+        base_generation: u64,
+        expected_generation: u64,
+    ) -> Result<LifecycleHandoffClaim, HandoffError> {
         let mut map = self
             .installations
             .lock()
             .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
-        let Some(state) = map.get_mut(&(owner_id.to_owned(), installation_id.to_owned())) else {
-            return Ok(None);
-        };
-        let Some(prep) = state.preparing.as_mut() else {
-            return Ok(None);
-        };
-        if prep.owner_request_id.as_deref() != Some(request_id) {
-            return Ok(None);
+        let state = map
+            .entry((owner_id.to_owned(), installation_id.to_owned()))
+            .or_insert_with(|| InstallationBarrier {
+                active_generation: base_generation,
+                fenced_generations: BTreeSet::new(),
+                fenced_storage_error: None,
+                open_views: BTreeSet::new(),
+                preparing: None,
+            });
+        if let Some(reason) = &state.fenced_storage_error {
+            return Err(HandoffError::Storage(reason.clone()));
         }
+        if let Some(prep) = state.preparing.as_mut() {
+            if prep.owner_request_id.as_deref() != Some(request_id)
+                || prep.next_generation != expected_generation
+            {
+                return Ok(LifecycleHandoffClaim::Busy);
+            }
+            let all_ready = prep
+                .participants
+                .iter()
+                .all(|view_id| prep.ready_views.contains_key(view_id));
+            if !all_ready {
+                return Ok(LifecycleHandoffClaim::Busy);
+            }
+            if self
+                .store
+                .pending_count(owner_id, installation_id, prep.from_generation)?
+                > 0
+            {
+                return Ok(LifecycleHandoffClaim::Busy);
+            }
+            let token = next_handoff_owner_token();
+            prep.owner_token = token;
+            prep.lifecycle_owned = true;
+            return Ok(LifecycleHandoffClaim::Claimed(token));
+        }
+        if state.active_generation >= expected_generation {
+            return Ok(LifecycleHandoffClaim::AlreadyCommitted);
+        }
+        if !state.open_views.is_empty() {
+            return Ok(LifecycleHandoffClaim::Busy);
+        }
+        let from_generation = state.active_generation.max(base_generation);
+        if self
+            .store
+            .pending_count(owner_id, installation_id, from_generation)?
+            > 0
+        {
+            return Ok(LifecycleHandoffClaim::Busy);
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
         let token = next_handoff_owner_token();
-        prep.owner_token = token;
-        prep.lifecycle_owned = true;
-        Ok(Some(token))
+        let handoff_id = format!("handoff-{:032x}", rand::random::<u128>());
+        let (open_done_tx, open_done_rx) = watch::channel(OpenWaitState::Pending);
+        let (progress_tx, _) = watch::channel(0u64);
+        #[cfg(test)]
+        let (held_waiters_tx, _) = watch::channel(0usize);
+        state.active_generation = from_generation;
+        state.preparing = Some(PreparingState {
+            handoff_id,
+            owner_request_id: Some(request_id.to_owned()),
+            owner_token: token,
+            lifecycle_owned: true,
+            from_generation,
+            next_generation: expected_generation,
+            deadline_ms: now_ms.saturating_add(PREPARE_DEADLINE_MS),
+            participants: BTreeSet::new(),
+            ready_views: BTreeMap::new(),
+            prepare_saves_open: false,
+            open_done_tx,
+            open_done_rx,
+            progress_tx,
+            #[cfg(test)]
+            held_waiters_tx,
+        });
+        Ok(LifecycleHandoffClaim::Claimed(token))
     }
 
     /// Aborts the barrier for `handoff_id` ONLY if ownership has NOT yet been transferred

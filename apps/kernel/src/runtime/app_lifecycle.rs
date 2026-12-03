@@ -145,6 +145,8 @@ enum StartKind {
     First {
         request_id: String,
         replace: bool,
+        base_generation: u64,
+        generation: u64,
     },
 }
 type Result<T> = std::result::Result<T, LifecycleError>;

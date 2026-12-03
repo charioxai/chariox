@@ -909,4 +909,82 @@ async fn recovery_and_direct_start_cannot_bypass_prequiescence_barrier() {
     assert!(!handoff
         .is_direct_update_blocked("alice", "installed", "req-recovery-update", 2)
         .unwrap());
+
+    // 4. Atomic claim-plus-quiescence check: if a racing abort fires before claim
+    //    while a view is open, claiming returns Busy and start_first_blocking refuses
+    //    to proceed without a barrier; once re-armed and ready, claiming atomically
+    //    records lifecycle ownership so a subsequent abort_handoff_if_unclaimed cannot
+    //    clear the barrier.
+    let aborted = handoff
+        .abort_handoff_if_unclaimed("alice", "installed", &notice.handoff_id, "racing_abort")
+        .unwrap();
+    assert!(aborted.is_some());
+    assert_eq!(
+        handoff
+            .claim_quiescent_handoff_for_lifecycle(
+                "alice",
+                "installed",
+                "req-recovery-update",
+                1,
+                2
+            )
+            .unwrap(),
+        crate::runtime::client_app_view_handoff::LifecycleHandoffClaim::Busy
+    );
+    assert_eq!(
+        control.lifecycle().start_first_blocking(
+            "alice",
+            "req-recovery-update",
+            tokio::runtime::Handle::current(),
+        ),
+        Err(LifecycleError::Busy)
+    );
+
+    let (rearmed, _) = handoff
+        .begin_prepare_update_for_request(
+            "alice",
+            "installed",
+            2,
+            Some("req-recovery-update"),
+            6_000,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        handoff
+            .claim_quiescent_handoff_for_lifecycle(
+                "alice",
+                "installed",
+                "req-recovery-update",
+                1,
+                2
+            )
+            .unwrap(),
+        crate::runtime::client_app_view_handoff::LifecycleHandoffClaim::Busy
+    );
+    handoff
+        .mark_prepare_ready(
+            "alice",
+            "installed",
+            &rearmed.handoff_id,
+            &mounted.view_id,
+            None,
+            6_010,
+        )
+        .unwrap();
+    let claimed = handoff
+        .claim_quiescent_handoff_for_lifecycle("alice", "installed", "req-recovery-update", 1, 2)
+        .unwrap();
+    let crate::runtime::client_app_view_handoff::LifecycleHandoffClaim::Claimed(token) = claimed
+    else {
+        panic!("expected atomic lifecycle handoff claim once quiescent: {claimed:?}");
+    };
+    assert!(handoff
+        .abort_handoff_if_unclaimed("alice", "installed", &rearmed.handoff_id, "late_busy")
+        .unwrap()
+        .is_none());
+    assert!(handoff
+        .abort_handoff_for_token("alice", "installed", token, "test_cleanup")
+        .unwrap()
+        .is_some());
 }

@@ -73,11 +73,17 @@ impl AppLifecycleService {
         let mut handoff_claim = if let StartKind::First {
             request_id,
             replace: true,
+            base_generation,
+            generation,
         } = &kind
         {
-            self.0
-                .publisher
-                .claim_handoff_for_lifecycle(owner, installation, request_id)
+            self.0.publisher.claim_quiescent_handoff_for_lifecycle(
+                owner,
+                installation,
+                request_id,
+                *base_generation,
+                *generation,
+            )?
         } else {
             None
         };
@@ -107,6 +113,7 @@ impl AppLifecycleService {
                 StartKind::First {
                     request_id,
                     replace,
+                    ..
                 } => *replace && entry.control.first_request.as_ref() != Some(request_id),
                 StartKind::Active { .. } => false,
             };
