@@ -19,6 +19,18 @@ impl AppLifecycleService {
                 self.start(owner, &operation.token.installation_id, true, runtime)
             }
             InstallPhase::AwaitingApproval | InstallPhase::Starting => {
+                if operation.token.base_generation > 0 {
+                    match self.0.publisher.check_update_prequiescence(
+                        owner,
+                        &operation.token.installation_id,
+                        request_id,
+                        operation.token.generation,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => return Err(LifecycleError::Busy),
+                        Err(()) => return Err(LifecycleError::Storage),
+                    }
+                }
                 let result = self.start_kind(
                     owner,
                     &operation.token.installation_id,

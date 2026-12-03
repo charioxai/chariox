@@ -230,6 +230,8 @@ struct PreparingState {
     open_done_tx: watch::Sender<bool>,
     open_done_rx: watch::Receiver<bool>,
     progress_tx: watch::Sender<u64>,
+    #[cfg(test)]
+    held_waiters_tx: watch::Sender<usize>,
 }
 
 #[derive(Debug)]
@@ -301,6 +303,8 @@ impl ClientAppViewHandoffCoordinator {
             return Err(HandoffError::NotFound("installation not registered".into()));
         };
         if let Some(prep) = &state.preparing {
+            #[cfg(test)]
+            let _ = prep.held_waiters_tx.send_modify(|count| *count += 1);
             return Ok(OpenGate::Held {
                 handoff_id: prep.handoff_id.clone(),
                 waiter: OpenWaiter(prep.open_done_rx.clone()),
@@ -309,6 +313,101 @@ impl ClientAppViewHandoffCoordinator {
         Ok(OpenGate::Allowed {
             generation: state.active_generation,
         })
+    }
+
+    #[cfg(test)]
+    pub fn subscribe_held_open_waiters(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+    ) -> watch::Receiver<usize> {
+        self.installations
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(&(owner_id.to_owned(), installation_id.to_owned()))
+                    .and_then(|state| state.preparing.as_ref())
+                    .map(|prep| prep.held_waiters_tx.subscribe())
+            })
+            .expect("active PreparingUpdate barrier for held-open waiter subscription")
+    }
+
+    /// Returns `true` ONLY when `(owner_id, installation_id)` has an active
+    /// `PreparingUpdate` barrier owned by `request_id` for `expected_generation`
+    /// whose snapshotted participants are all ready and whose pending receipts
+    /// have drained to zero.
+    pub fn is_request_quiescent(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        request_id: &str,
+        expected_generation: u64,
+    ) -> Result<bool, HandoffError> {
+        let map = self
+            .installations
+            .lock()
+            .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+        let Some(state) = map.get(&(owner_id.to_owned(), installation_id.to_owned())) else {
+            return Ok(false);
+        };
+        let Some(prep) = &state.preparing else {
+            return Ok(false);
+        };
+        if prep.owner_request_id.as_deref() != Some(request_id)
+            || prep.next_generation != expected_generation
+        {
+            return Ok(false);
+        }
+        let all_ready = prep
+            .participants
+            .iter()
+            .all(|view_id| prep.ready_views.contains_key(view_id));
+        if !all_ready {
+            return Ok(false);
+        }
+        Ok(self
+            .store
+            .pending_count(owner_id, installation_id, prep.from_generation)?
+            == 0)
+    }
+
+    /// Returns `true` when starting a replacement for `(owner_id, installation_id)`
+    /// would violate an active pre-quiescence barrier or bypass mounted open views
+    /// that have not completed a matching `PreparingUpdate` handoff.
+    pub fn is_direct_update_blocked(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        request_id: &str,
+        expected_generation: u64,
+    ) -> Result<bool, HandoffError> {
+        let map = self
+            .installations
+            .lock()
+            .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+        let Some(state) = map.get(&(owner_id.to_owned(), installation_id.to_owned())) else {
+            return Ok(false);
+        };
+        if let Some(prep) = &state.preparing {
+            if prep.owner_request_id.as_deref() != Some(request_id)
+                || prep.next_generation != expected_generation
+            {
+                return Ok(true);
+            }
+            let all_ready = prep
+                .participants
+                .iter()
+                .all(|view_id| prep.ready_views.contains_key(view_id));
+            if !all_ready {
+                return Ok(true);
+            }
+            return Ok(self.store.pending_count(
+                owner_id,
+                installation_id,
+                prep.from_generation,
+            )? > 0);
+        }
+        Ok(!state.open_views.is_empty())
     }
 
     /// Records an admitted open view so it is included in the next `PreparingUpdate`
@@ -441,6 +540,8 @@ impl ClientAppViewHandoffCoordinator {
         let from_generation = state.active_generation;
         let (open_done_tx, open_done_rx) = watch::channel(false);
         let (progress_tx, _) = watch::channel(0u64);
+        #[cfg(test)]
+        let (held_waiters_tx, _) = watch::channel(0usize);
         state.preparing = Some(PreparingState {
             handoff_id: handoff_id.clone(),
             owner_request_id: owner_request_id.map(str::to_owned),
@@ -453,6 +554,8 @@ impl ClientAppViewHandoffCoordinator {
             open_done_tx,
             open_done_rx,
             progress_tx,
+            #[cfg(test)]
+            held_waiters_tx,
         });
         Ok((
             PrepareUpdateNotice {

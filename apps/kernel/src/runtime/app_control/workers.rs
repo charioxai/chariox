@@ -231,6 +231,37 @@ impl AppWorkerPublisher {
             let _ = handoff.abort_handoff_for_request(owner, installation, request_id, reason);
         }
     }
+    pub(crate) fn require_quiescent_handoff_for_recovery(
+        &self,
+        owner: &str,
+        installation: &str,
+        request_id: &str,
+        expected_generation: u64,
+    ) -> Result<bool, ()> {
+        let Some(slot) = &self.handoff else {
+            return Ok(true);
+        };
+        let handoff = slot.get_or_reopen().map_err(|_| ())?;
+        handoff
+            .is_request_quiescent(owner, installation, request_id, expected_generation)
+            .map_err(|_| ())
+    }
+    pub(crate) fn check_update_prequiescence(
+        &self,
+        owner: &str,
+        installation: &str,
+        request_id: &str,
+        expected_generation: u64,
+    ) -> Result<bool, ()> {
+        let Some(slot) = &self.handoff else {
+            return Ok(true);
+        };
+        let handoff = slot.get_or_reopen().map_err(|_| ())?;
+        handoff
+            .is_direct_update_blocked(owner, installation, request_id, expected_generation)
+            .map(|blocked| !blocked)
+            .map_err(|_| ())
+    }
     pub(crate) fn publish(&self, owner: &str, worker: ActivatedApp) -> Result<(), AppWorkerError> {
         let lease = worker.lease(owner)?;
         let key = (

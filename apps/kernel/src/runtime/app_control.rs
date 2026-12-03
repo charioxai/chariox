@@ -249,14 +249,10 @@ impl AppControlService {
         request: crate::local::ClientAppViewRequest,
     ) -> Result<crate::local::ClientAppViewResponse, crate::local::AppRequestErrorCode> {
         if let crate::local::ClientAppViewRequest::Open { installation_id } = request {
-            // Align held-Open wait budget with the supervisor update budget plus
-            // the 5 s client prepare window so slow successful updates do not fail
-            // with premature Conflict while legitimately preparing or starting.
-            let wait_budget = super::app_operation_budget::SUPERVISOR_LIMIT
-                + std::time::Duration::from_millis(
-                    super::client_app_view_handoff::PREPARE_DEADLINE_MS,
-                );
-            let deadline = tokio::time::Instant::now() + wait_budget;
+            // Keep held Open alive across the actual handoff and replacement
+            // lifetime (prepare callback, old-worker drain, preparation/admission
+            // queuing, and commit) with no App permit held while awaiting; caller
+            // request cancellation drops the waiter cleanly.
             loop {
                 let permit = self.try_admit()?;
                 let (views, store, owner_owned, inst_owned) = (
@@ -275,12 +271,7 @@ impl AppControlService {
                     Ok(response) => return Ok(response),
                     Err(waiter) => {
                         // Blocking permit is already released before awaiting the handoff barrier.
-                        if tokio::time::timeout_at(deadline, waiter.wait())
-                            .await
-                            .is_err()
-                        {
-                            return Err(crate::local::AppRequestErrorCode::Conflict);
-                        }
+                        waiter.wait().await;
                     }
                 }
             }

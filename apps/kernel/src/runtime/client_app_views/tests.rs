@@ -672,8 +672,69 @@ async fn staged_generation_skip_recovery_join_request_scoped_abort_and_store_reo
         .unwrap());
 }
 
+fn commit_generation_two(store: &DurableKernelStateStore) {
+    let (bytes, publisher) = crate::runtime::app_package_preparation::test_package::package();
+    let trust = store
+        .trusted_app_publisher("alice", "com.example", "developer-1")
+        .unwrap();
+    let verified = chariox_app_package::verify_app(
+        &bytes,
+        &chariox_app_package::VerificationPolicy::new(
+            crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+            vec![publisher],
+        ),
+    )
+    .unwrap();
+    let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).unwrap();
+    let AppRegistryOutcome::Update(update) = store
+        .mutate_verified_app_installation(
+            "alice",
+            Install::Stage {
+                installation_id: "installed".into(),
+                expected_generation: 1,
+                candidate,
+                now_ms: 10,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("staged gen 2")
+    };
+    for mutation in [
+        AppRegistryMutation::Decide {
+            token: update.token.clone(),
+            decision: CapabilityDecision::Approved {
+                approval: CapabilityApproval {
+                    decision_id: "approve-gen-2".into(),
+                    authority_ref: "kernel-test".into(),
+                },
+            },
+            now_ms: 11,
+        },
+        AppRegistryMutation::Quiesce {
+            token: update.token.clone(),
+            now_ms: 12,
+        },
+        AppRegistryMutation::MarkPrepared {
+            token: update.token.clone(),
+            now_ms: 13,
+        },
+    ] {
+        store.mutate_app_installation("alice", mutation).unwrap();
+    }
+    store
+        .mutate_verified_app_installation(
+            "alice",
+            Install::Commit {
+                token: update.token,
+                now_ms: 14,
+            },
+        )
+        .unwrap();
+}
+
 #[tokio::test(start_paused = true)]
-async fn held_open_through_app_control_survives_slow_update_past_ten_seconds() {
+async fn held_open_through_app_control_survives_full_replacement_commit() {
     let (_scratch, store) = setup();
     let control = crate::runtime::app_control::AppControlService::new(store.clone());
     let handoff = control.client_views().handoff();
@@ -684,6 +745,7 @@ async fn held_open_through_app_control_survives_slow_update_past_ten_seconds() {
         .begin_prepare_update_for_request("alice", "installed", 2, Some("req-slow"), 1_000, None)
         .unwrap();
 
+    let mut held_rx = handoff.subscribe_held_open_waiters("alice", "installed");
     let control_for_open = control.clone();
     let open_task = tokio::spawn(async move {
         control_for_open
@@ -696,20 +758,154 @@ async fn held_open_through_app_control_survives_slow_update_past_ten_seconds() {
             .await
     });
 
-    // Advance virtual time 15s (past the former 10s premature Conflict timeout, well within the
-    // 35s supervisor+prepare budget), then release the barrier as the update completes.
-    tokio::time::sleep(Duration::from_secs(15)).await;
+    // Synchronize deterministically on Open actually reaching the held waiter
+    // (including spawn_blocking completion) before advancing virtual time.
+    let held_count = *held_rx
+        .wait_for(|count| *count >= 1)
+        .await
+        .expect("Open request must reach the handoff barrier before advancing time");
+    assert_eq!(held_count, 1);
+    tokio::task::yield_now().await;
+
+    // Advance virtual time 65s (well past both the former 10s and 35s cutoffs)
+    // to prove held Open survives a full slow replacement without premature Conflict.
+    tokio::time::sleep(Duration::from_secs(65)).await;
     assert!(
         !open_task.is_finished(),
-        "held Open must stay alive while a legitimate slow update runs past 10s"
+        "held Open must stay alive across the entire replacement lifetime"
     );
-    handoff
-        .abort_handoff_for_request("alice", "installed", "req-slow", "slow_update_finished")
-        .unwrap();
+
+    // Commit generation 2 in durable state and finalize the handoff barrier.
+    commit_generation_two(&store);
+    let committed = handoff
+        .commit_handoff_for_request("alice", "installed", 2, Some("req-slow"))
+        .unwrap()
+        .expect("matching generation 2 handoff commits");
+    assert_eq!(committed.active_generation, 2);
 
     let result = open_task.await.unwrap();
-    assert!(
-        matches!(result, Ok(Response::Opened(_))),
-        "held Open should succeed after slow update releases barrier: {result:?}"
+    let Ok(Response::Opened(opened)) = result else {
+        panic!("held Open should wake and return generation 2 descriptor: {result:?}");
+    };
+    assert_eq!(opened.generation, "2");
+}
+
+#[tokio::test]
+async fn recovery_and_direct_start_cannot_bypass_prequiescence_barrier() {
+    use crate::durable_state::app_installation_operations::{InstallInput, UpdateTarget};
+    use crate::runtime::{app_lifecycle::LifecycleError, app_operation_budget::AppOperationBudget};
+
+    let (_scratch, store) = setup();
+    let control = crate::runtime::app_control::AppControlService::new(store.clone());
+
+    // Mount a live generation-1 client view.
+    let Response::Opened(mounted) = control
+        .client_view_request(
+            "alice",
+            Request::Open {
+                installation_id: "installed".into(),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected mounted gen-1 view");
+    };
+
+    // Stage and approve an update operation (base_generation = 1, generation = 2).
+    let (bytes, publisher) = crate::runtime::app_package_preparation::test_package::package();
+    let trust = store
+        .trusted_app_publisher("alice", "com.example", "developer-1")
+        .unwrap();
+    let verified = chariox_app_package::verify_app(
+        &bytes,
+        &chariox_app_package::VerificationPolicy::new(
+            crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+            vec![publisher],
+        ),
+    )
+    .unwrap();
+    let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).unwrap();
+    let digest = candidate.release_metadata().package_digest.clone();
+    let budget = || AppOperationBudget::from_supervisor(|| false);
+    store
+        .reserve_app_install(
+            "alice",
+            "req-recovery-update",
+            InstallInput {
+                source: Default::default(),
+                expected_upload_digest: None,
+                session_id: "session".into(),
+                upload_handle: format!("upload_{}", "c".repeat(64)),
+                update: Some(UpdateTarget {
+                    installation_id: "installed".into(),
+                    expected_generation: 1,
+                }),
+                deployment: None,
+            },
+            &digest,
+            budget(),
+        )
+        .unwrap();
+    let op = store
+        .complete_app_install_preparation("alice", "req-recovery-update", candidate, budget())
+        .unwrap();
+    assert_eq!(op.token.base_generation, 1);
+    assert_eq!(op.token.generation, 2);
+
+    let handoff = control.client_views().handoff();
+
+    // 1. Before any PreparingUpdate barrier is armed, neither recovery nor direct
+    //    start_first_blocking may bypass the mounted view.
+    assert!(!handoff
+        .is_request_quiescent("alice", "installed", "req-recovery-update", 2)
+        .unwrap());
+    let before_barrier = control.lifecycle().start_first_blocking(
+        "alice",
+        "req-recovery-update",
+        tokio::runtime::Handle::current(),
     );
+    assert_eq!(before_barrier, Err(LifecycleError::Busy));
+
+    // 2. While PreparingUpdate is armed and waiting for the mounted view's
+    //    prepareReady, both recovery and direct start remain blocked.
+    let (notice, joined) = handoff
+        .begin_prepare_update_for_request(
+            "alice",
+            "installed",
+            2,
+            Some("req-recovery-update"),
+            5_000,
+            None,
+        )
+        .unwrap();
+    assert!(!joined);
+    assert!(!handoff
+        .is_request_quiescent("alice", "installed", "req-recovery-update", 2)
+        .unwrap());
+    let during_prepare = control.lifecycle().start_first_blocking(
+        "alice",
+        "req-recovery-update",
+        tokio::runtime::Handle::current(),
+    );
+    assert_eq!(during_prepare, Err(LifecycleError::Busy));
+
+    // 3. Once the mounted view acknowledges prepareReady and pending writes are 0,
+    //    the pre-quiescence gate opens for the matching request and generation.
+    handoff
+        .mark_prepare_ready(
+            "alice",
+            "installed",
+            &notice.handoff_id,
+            &mounted.view_id,
+            None,
+            5_010,
+        )
+        .unwrap();
+    assert!(handoff
+        .is_request_quiescent("alice", "installed", "req-recovery-update", 2)
+        .unwrap());
+    assert!(!handoff
+        .is_direct_update_blocked("alice", "installed", "req-recovery-update", 2)
+        .unwrap());
 }
