@@ -370,6 +370,9 @@ struct LeasedRun {
     run: crate::provider::RuntimeProviderRun,
     process: Option<ProviderHandover>,
 }
+// Handed-over processes whose stop failed (a failed stop may leave one frozen): no launch adopts
+// them and no swap hands them over; each next stop goes on from the tree recorded for them.
+static RETIRING: Mutex<Vec<ProviderHandover>> = Mutex::new(Vec::new());
 // Claimed by a new run of the same agent, until its runtime adopts the process.
 static ADOPTING: Mutex<BTreeMap<String, HandedOverProcess>> = Mutex::new(BTreeMap::new());
 
@@ -1088,37 +1091,82 @@ pub(crate) fn claim_leased_run(
     Some(run_id)
 }
 
-/// The lease went: the process the lease held ends with it, and then its run is no one's. A stop
-/// that fails keeps the run and the process, descriptors included, for the lease's next release.
+/// The lease went: its run is no one's, and the process the lease held ends with it. A process
+/// that does not stop stays retiring; the lease's next release stops it again.
 pub(crate) fn release_leased_run(session_id: &str, agent_id: &str) -> std::io::Result<()> {
-    let mut leased = lock(&LEASED_RUNS);
-    let run_ids: Vec<String> = leased
-        .iter()
-        .filter(|(_, held)| {
-            held.run.session_id() == session_id && held.run.agent_instance_id() == Some(agent_id)
-        })
-        .map(|(run_id, _)| run_id.clone())
-        .collect();
-    for run_id in run_ids {
-        if let Some(provider) = leased
-            .get_mut(&run_id)
-            .and_then(|held| held.process.as_mut())
-        {
-            end_handed_over(
-                provider,
-                "a released lease's handed-over agent turn ends with it",
-            )?;
+    let is_agents =
+        |session: &str, agent: Option<&str>| session == session_id && agent == Some(agent_id);
+    let processes: Vec<_> = {
+        let mut leased = lock(&LEASED_RUNS);
+        let run_ids: Vec<String> = leased
+            .iter()
+            .filter(|(_, held)| is_agents(held.run.session_id(), held.run.agent_instance_id()))
+            .map(|(run_id, _)| run_id.clone())
+            .collect();
+        run_ids
+            .iter()
+            .filter_map(|run_id| leased.remove(run_id)?.process)
+            .collect()
+    };
+    lock(&RETIRING).extend(processes.into_iter().inspect(|provider| {
+        release_retained_goal_approval(&provider.run_id);
+    }));
+    end_retiring(
+        |provider| is_agents(&provider.session_id, provider.agent_id.as_deref()),
+        "a released lease's handed-over agent turn ends with it",
+    )
+}
+
+/// Stops the retiring processes `which` picks once more; the ones that end are gone. Err: one did
+/// not end, and it stays retiring.
+fn end_retiring(
+    which: impl Fn(&ProviderHandover) -> bool,
+    reason: &'static str,
+) -> std::io::Result<()> {
+    let mut retiring = lock(&RETIRING);
+    let mut failed = Ok(());
+    for mut provider in std::mem::take(&mut *retiring) {
+        if !which(&provider) {
+            retiring.push(provider);
+            continue;
         }
-        if let Some(provider) = leased.remove(&run_id).and_then(|held| held.process) {
-            forget_handed_over(provider);
+        match end_handed_over(&mut provider, reason) {
+            Ok(()) => close_handed_over_fds(&provider),
+            Err(error) => {
+                warn_child_left_running(provider.pid(), &error);
+                if failed.is_ok() {
+                    failed = Err(error);
+                }
+                retiring.push(provider);
+            }
         }
     }
-    Ok(())
+    failed
+}
+
+/// A handed-over process whose stop failed retires: it is no run's provider any more.
+fn retire(provider: ProviderHandover, error: &std::io::Error) {
+    warn_child_left_running(provider.pid(), error);
+    release_retained_goal_approval(&provider.run_id);
+    lock(&RETIRING).push(provider);
+}
+
+/// Before `exec`: one more stop for every retiring process. One that still does not end is left
+/// running, as any child the stop could not end; its descriptors close here.
+fn end_retiring_before_exec() {
+    let _ = end_retiring(
+        |_| true,
+        "a retiring handed-over process is stopped before the swap",
+    );
+    for provider in std::mem::take(&mut *lock(&RETIRING)) {
+        close_handed_over_fds(&provider);
+    }
 }
 
 /// New runs must not take a handed-over run's id.
 pub(crate) fn is_handed_over_run(run_id: &str) -> bool {
     lock(&RECEIVED_PROVIDERS).iter().any(|p| p.run_id == run_id)
+        || lock(&RETIRING).iter().any(|p| p.run_id == run_id)
         || lock(&ADOPTING).contains_key(run_id)
         || lock(&LEASED_RUNS).contains_key(run_id)
 }
@@ -1147,19 +1195,20 @@ pub(crate) fn end_unclaimed_providers() {
     let unclaimed = std::mem::take(&mut *lock(&RECEIVED_PROVIDERS));
     lock(&UNCLAIMED_RUNS).clear();
     for mut provider in unclaimed {
-        if let Err(error) = end_handed_over(&mut provider, NOT_RESUMED) {
-            warn_child_left_running(provider.pid(), &error);
+        match end_handed_over(&mut provider, NOT_RESUMED) {
+            Ok(()) => forget_handed_over(provider),
+            Err(error) => retire(provider, &error),
         }
-        forget_handed_over(provider);
     }
-    // A lease's process that does not stop stays the lease's: its release stops it again.
+    // A lease's process that does not stop retires: the lease keeps its run for the agent's next
+    // provider, and its release stops the process again.
     for held in lock(&LEASED_RUNS).values_mut() {
-        let Some(provider) = &mut held.process else {
+        let Some(mut provider) = held.process.take() else {
             continue;
         };
-        match end_handed_over(provider, NOT_RESUMED) {
-            Ok(()) => held.process.take().into_iter().for_each(forget_handed_over),
-            Err(error) => warn_child_left_running(provider.pid(), &error),
+        match end_handed_over(&mut provider, NOT_RESUMED) {
+            Ok(()) => forget_handed_over(provider),
+            Err(error) => retire(provider, &error),
         }
     }
 }
@@ -1177,6 +1226,10 @@ fn end_handed_over(provider: &mut ProviderHandover, reason: &'static str) -> std
 
 fn forget_handed_over(provider: ProviderHandover) {
     release_retained_goal_approval(&provider.run_id);
+    close_handed_over_fds(&provider);
+}
+
+fn close_handed_over_fds(provider: &ProviderHandover) {
     for fd in provider.fds() {
         unsafe { libc::close(fd) };
     }
@@ -1279,6 +1332,7 @@ pub(crate) fn pass_prepared_document_to_next_program_for_tests(
     edit(&mut document);
     let body = serde_json::to_vec(&document).expect("the handover is written");
     lock(&LEASED_RUNS).clear();
+    end_retiring_before_exec();
     let mut read = read_handover(&body).expect("the next program reads the handover");
     *lock(&UNCLAIMED_RUNS) = read
         .handover
@@ -2050,6 +2104,7 @@ fn replace_program() -> Option<String> {
             "provider_runs": prepared.handover.providers.len(),
         }),
     );
+    end_retiring_before_exec();
     let kept: Vec<u32> = prepared
         .handover
         .terminals

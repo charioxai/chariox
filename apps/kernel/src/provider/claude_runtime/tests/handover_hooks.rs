@@ -627,9 +627,9 @@ fn a_lease_released_before_its_claim_ends_its_handed_over_claude_turn() {
     );
 }
 
-/// Row 832 review: a release whose stop fails reports the failure and keeps the lease's run, its
-/// process and the process's descriptors in the provider cleanup phase: the home's retry of the
-/// release ends the process, and only then the release succeeds.
+/// Row 832 review: a release whose stop fails reports the failure and keeps the cleanup in its
+/// provider phase; the process retires with its descriptors (no launch adopts it): the home's retry
+/// of the release ends the process, and only then the release succeeds.
 #[test]
 fn a_lease_release_whose_stop_fails_keeps_its_handed_over_claude_turn_for_the_retry() {
     crate::test_support::isolated_env_test!();
@@ -641,7 +641,7 @@ fn a_lease_release_whose_stop_fails_keeps_its_handed_over_claude_turn_for_the_re
         crate::app::RemoteLeaseRuntime::new(&mut turn.app).destroy_execution_lease(&turn.lease_id);
     crate::runtime::owned_process_signals::refuse_kill_for_tests(turn.pid, false);
     let alive_after_failure = process_exists(turn.pid);
-    let kept = crate::hot_reload::provider_handed_over(&turn.session_id, &turn.agent_id);
+    let adoptable = crate::hot_reload::provider_handed_over(&turn.session_id, &turn.agent_id);
     // SAFETY: F_GETFD only asks whether the descriptor is open.
     let fds_open = turn
         .fds
@@ -664,9 +664,9 @@ fn a_lease_release_whose_stop_fails_keeps_its_handed_over_claude_turn_for_the_re
         "a release whose stop fails reports the failure"
     );
     assert!(
-        alive_after_failure && kept && fds_open,
-        "the lease keeps its process, run and descriptors for the retry \
-         (alive {alive_after_failure}, kept {kept}, descriptors open {fds_open})"
+        alive_after_failure && !adoptable && fds_open,
+        "the process retires with its descriptors for the retry, and no launch adopts it \
+         (alive {alive_after_failure}, adoptable {adoptable}, descriptors open {fds_open})"
     );
     retried.expect("the home's retry releases the lease");
     assert!(
@@ -754,4 +754,67 @@ fn a_lease_release_whose_wait_for_the_root_fails_still_ends_the_rest_of_its_tree
         !descendant_running,
         "a failed wait for the root does not end the release before the rest of its tree"
     );
+}
+
+/// Row 832 review (r9): recovery ends the restored lease's process it did not resume, and that
+/// stop fails after it froze the process (its kill is refused). The process retires: the agent's
+/// next prompt gets a fresh provider under the lease's run, not the frozen process, and completes;
+/// the lease's release ends the retiring process once its kill goes through.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_whose_end_of_recovery_stop_fails_retires_and_the_next_prompt_gets_a_fresh_provider() {
+    crate::test_support::isolated_env_test!();
+    let mut turn = a_leased_claude_turn_across_a_swap("lease-claude-retire-worker");
+    crate::runtime::owned_process_signals::refuse_kill_for_tests(turn.pid, true);
+    crate::hot_reload::end_unclaimed_providers();
+    let frozen = process_state(turn.pid).is_some_and(|(state, _)| state == 'T');
+
+    let next = ProviderProcessService::new()
+        .start_run_provider_only(turn.request.clone())
+        .expect("the agent's next prompt gets a provider")
+        .run()
+        .clone();
+    let mut binding = initialize_claude_runtime(&next).unwrap();
+    let provider_pid = binding.state.child.id();
+    let fresh = provider_pid != turn.pid;
+    if fresh {
+        submit_claude_prompt(&next, &mut binding.state, &envelope("the next prompt")).unwrap();
+        drain_until(
+            &next,
+            &mut binding.state,
+            "the next prompt's turn",
+            |batch| prints(batch, "STARTED"),
+        );
+        write_json_line(&mut binding.state.stdin, &json!({ "release": true })).unwrap();
+        drain_until(
+            &next,
+            &mut binding.state,
+            "the end of the next prompt's turn",
+            |batch| batch.prompt_completed,
+        );
+    }
+    crate::runtime::owned_process_signals::refuse_kill_for_tests(turn.pid, false);
+    binding.state.child.stop();
+
+    let released =
+        crate::app::RemoteLeaseRuntime::new(&mut turn.app).destroy_execution_lease(&turn.lease_id);
+    let retiring_running = running(turn.pid);
+    if retiring_running {
+        // SAFETY: the test's own child, by the pid the handover recorded.
+        unsafe { libc::kill(turn.pid as libc::pid_t, libc::SIGKILL) };
+    }
+    crate::hot_reload::end_unclaimed_providers();
+
+    assert!(frozen, "the failed stop left the process frozen");
+    assert_eq!(
+        next.id(),
+        turn.run.id(),
+        "the next provider runs under the lease's run"
+    );
+    assert!(
+        fresh,
+        "the next prompt gets a fresh provider, not the retiring process {provider_pid}"
+    );
+    released.expect("the release ends the retiring process");
+    assert!(!retiring_running, "the release ends the retiring process");
 }
