@@ -153,7 +153,9 @@ pub(crate) fn failed_provider_resume_state_replacement_from_message(
         "thread/resume"
     } else if provider_message.contains("codex_thread_resume") {
         "codex_thread_resume"
-    } else if codex_thread_gone(run, provider_message) {
+    } else if codex_thread_gone(run, provider_message)
+        || codex_thread_gone_while_polling(run, provider_message)
+    {
         // Row 361: a resume deferred to the first prompt fails with Codex's own words. Kept,
         // the thread is resumed again on every turn and the agent never answers.
         "thread/resume"
@@ -184,6 +186,22 @@ fn codex_thread_gone(run: &RuntimeProviderRun, provider_message: &str) -> bool {
                     == format!("invalid paginated history lineage for {id}: missing source rollout")
                 || provider_message == format!("thread not loaded: {id}")
         })
+}
+
+/// The same refusal as the turn's failure when its output polling keeps failing
+/// (`settle_repeated_structured_poll_failure_if_matches`): an app-server still running when the
+/// thread's rollout went away refuses listing the thread's turns, not a resume.
+fn codex_thread_gone_while_polling(run: &RuntimeProviderRun, provider_message: &str) -> bool {
+    let listing = DaemonError::ProviderProtocol {
+        provider_run_id: run.id().to_string(),
+        operation: "thread/turns/list",
+        message: String::new(),
+    }
+    .to_string();
+    provider_message
+        .strip_prefix("Structured provider output polling failed after repeated failures: ")
+        .and_then(|failure| failure.strip_prefix(listing.as_str()))
+        .is_some_and(|refusal| codex_thread_gone(run, refusal))
 }
 
 pub(crate) fn generate_runtime_mcp_auth_token() -> String {

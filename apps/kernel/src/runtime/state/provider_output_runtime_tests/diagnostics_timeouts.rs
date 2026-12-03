@@ -916,6 +916,83 @@ async fn stale_codex_dispatch(label: &str) -> StaleCodexDispatch {
     }
 }
 
+/// Live drill on #1849: the thread's rollout goes away while Codex keeps running, so its refusal
+/// reaches the kernel through turn-output polling (`thread/turns/list`), not a resume. The turn
+/// ends failed with Codex's reason and the thread is retired, so the next prompt starts a new one.
+#[tokio::test]
+async fn a_thread_whose_rollout_went_away_under_a_running_codex_is_retired_by_output_polling() {
+    let StaleCodexDispatch {
+        runtime,
+        session_id,
+        agent_id,
+        run_id,
+        prompt_id,
+        _worktree,
+    } = stale_codex_dispatch("diagnostics-poll-missing-rollout").await;
+    let refusal = "invalid paginated history lineage for stale-thread: missing source rollout";
+    assert!(
+        runtime
+            .settle_repeated_structured_poll_failure_if_matches(
+                &session_id,
+                &run_id,
+                Some(&prompt_id),
+                &crate::error::DaemonError::ProviderProtocol {
+                    provider_run_id: run_id.clone(),
+                    operation: "thread/turns/list",
+                    message: refusal.to_string(),
+                },
+            )
+            .await
+            .expect("the polling failure settles"),
+        "the polling failure ends the turn"
+    );
+    assert_eq!(
+        runtime
+            .owned
+            .agent_store
+            .get_agent(&agent_id)
+            .expect("agent should exist")
+            .provider_resume_state()
+            .codex_thread_id(),
+        None,
+        "the thread is retired, so the next prompt starts a new one"
+    );
+    assert!(runtime
+        .owned
+        .session_snapshot(&session_id)
+        .unwrap()
+        .active_prompt_for_agent(&agent_id)
+        .is_none());
+    let settlement = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(event) = runtime
+                .owned
+                .operational_history_store
+                .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+                .unwrap()
+            {
+                break event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn's settlement is recorded");
+    assert_eq!(
+        settlement
+            .metadata
+            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            .and_then(serde_json::Value::as_str),
+        Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str())
+    );
+    assert!(
+        serde_json::to_string(&settlement.metadata)
+            .unwrap()
+            .contains(refusal),
+        "the turn ends with Codex's reason: {settlement:?}"
+    );
+}
+
 #[tokio::test]
 async fn structured_submit_resume_failure_clears_agent_and_session_state() {
     let StaleCodexDispatch {
