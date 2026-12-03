@@ -766,17 +766,26 @@ impl KernelRuntimeState {
         if !internal_recovery {
             self.observe_git_before_prompt_dispatch(dispatch, &provider_run)
                 .await;
-            owned.terminal_stream.record_input(
-                &dispatch.session_id,
-                &dispatch.provider_run_id,
-                &dispatch.source_attachment_id,
-                if uses_claude_native_bridge {
-                    provider_prompt.as_bytes()
-                } else {
-                    &provider_pty_input
-                },
-            );
         }
+        // The terminal shows what the provider is sent: recorded once the send boundary let
+        // this dispatch through, never for one it withdrew or cut (row 619).
+        let terminal_input = (!internal_recovery).then(|| {
+            if uses_claude_native_bridge {
+                provider_prompt.as_bytes().to_vec()
+            } else {
+                provider_pty_input.clone()
+            }
+        });
+        let record_terminal_input = |owned: &KernelRuntimeOwnedState| {
+            if let Some(input) = &terminal_input {
+                owned.terminal_stream.record_input(
+                    &dispatch.session_id,
+                    &dispatch.provider_run_id,
+                    &dispatch.source_attachment_id,
+                    input,
+                );
+            }
+        };
         let mut has_managed_process = owned
             .provider_process_tracking
             .read()
@@ -825,6 +834,7 @@ impl KernelRuntimeState {
                 if !owned.bind_agent_event_submission(dispatch)? {
                     return Ok(PromptDispatchAcceptance::Dropped);
                 }
+                record_terminal_input(owned);
                 owned.note_prompt_started(&dispatch.provider_run_id);
                 owned.mark_active_prompt_delivery(
                     &dispatch.session_id,
@@ -869,6 +879,7 @@ impl KernelRuntimeState {
             // acknowledgement timeout. A person's card holds the start for as long as it is open.
             let mut prompt_written = false;
             let mut injection_attempted = false;
+            let mut input_recorded = false;
             let mut deadline =
                 tokio::time::Instant::now() + prompt_timer(crate::provider::CLAUDE_START_BUDGET);
             loop {
@@ -915,6 +926,10 @@ impl KernelRuntimeState {
                         context_handoff = protected_handoff;
                         if !owned.bind_agent_event_submission(dispatch)? {
                             return Ok(None);
+                        }
+                        if !input_recorded {
+                            input_recorded = true;
+                            record_terminal_input(owned);
                         }
                         app.process_claude_native_prompt_dispatch_attempt_for_runtime(
                             &dispatch.session_id,
@@ -1037,12 +1052,21 @@ impl KernelRuntimeState {
         let provider_run_id = dispatch.provider_run_id.clone();
         let owned_for_write = owned.clone();
         let dispatch_for_write = dispatch.clone();
+        let terminal_input_for_write = terminal_input.clone();
         let write_task = tokio::task::spawn_blocking(move || {
             if !owned_for_write.ensure_prompt_dispatch_matches_active_prompt(&dispatch_for_write)? {
                 return Ok(PromptDispatchAcceptance::Dropped);
             }
             if !owned_for_write.bind_agent_event_submission(&dispatch_for_write)? {
                 return Ok(PromptDispatchAcceptance::Dropped);
+            }
+            if let Some(input) = &terminal_input_for_write {
+                owned_for_write.terminal_stream.record_input(
+                    &dispatch_for_write.session_id,
+                    &dispatch_for_write.provider_run_id,
+                    &dispatch_for_write.source_attachment_id,
+                    input,
+                );
             }
             writer
                 .write_input(&provider_pty_input)

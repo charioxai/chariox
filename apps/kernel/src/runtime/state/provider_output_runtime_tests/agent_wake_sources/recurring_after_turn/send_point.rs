@@ -740,3 +740,43 @@ async fn a_message_the_cut_lets_into_a_leased_prompt_counts_as_shown() {
         .await;
     assert_rebuilt_prompt_shows_both(&team, first, second, &sent);
 }
+
+/// Finding 3: the terminal shows only the input the provider was sent, the rebuilt prompt,
+/// never the unsent original that still carried the cancelled fire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_terminal_records_only_the_rebuilt_prompt_it_sent() {
+    let team = team_with("recurring-cut-terminal", None, false).await;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_end_turn(&team, now, &[]).await;
+    let lanes = &team.runtime.provider_runtime_lanes;
+    let held = lanes.acquire(&team.child_run).await;
+    let waiting = lanes.notify_on_next_acquire_for_tests(&team.child_run);
+    let (message, fire) = deliver_message_and_fire(&team, &wake, now, Cancelled::Lead).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+        .await
+        .expect("the batch's dispatch waits for the provider lane");
+    let prompt = message_prompt(&team, message);
+    cancel_schedule(&team, &wake);
+    drop(held);
+    let sent = wait_for_local_send(&prompt).await;
+    assert_sent_without_the_fire(&team, message, fire, &prompt, &sent);
+    let inputs: Vec<String> = team
+        .runtime
+        .owned
+        .terminal_stream
+        .input_records()
+        .into_iter()
+        .filter(|record| record.session_id == team.room)
+        .map(|record| String::from_utf8_lossy(&record.bytes).into_owned())
+        .filter(|input| input.contains("please also check the build"))
+        .collect();
+    assert_eq!(
+        inputs.len(),
+        1,
+        "the terminal records the sent prompt once: {inputs:?}"
+    );
+    assert!(
+        !inputs[0].contains(&format!("Event {fire} (")) && !inputs[0].contains("heartbeat"),
+        "the terminal input carries no cancelled fire: {inputs:?}"
+    );
+}
