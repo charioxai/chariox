@@ -41,11 +41,31 @@ impl KernelRuntimeState {
                     .is_some_and(|task| task.prompt_id == prompt)
             })
         };
+        self.end_waits(room, &wakes, |wake| {
+            (is_declared(wake) && !of_this_turn(wake))
+                || (prompt.is_none() && provider_reported_end(wake))
+        });
+    }
+
+    /// A turn the provider started itself goes on. The waits before it ended when it began, and
+    /// a wait it declared since is its own; a command the provider reports itself may end during
+    /// the turn, and the provider reports that end in it.
+    pub(super) fn end_provider_reported_waits(&self, room: &str, agent: &str) {
+        let Ok(wakes) = self
+            .owned
+            .durable_state_store
+            .agent_wakes(Some(room), Some(agent))
+        else {
+            return;
+        };
+        self.end_waits(room, &wakes, provider_reported_end);
+    }
+
+    fn end_waits(&self, room: &str, wakes: &[AgentWake], ends: impl Fn(&AgentWake) -> bool) {
+        let store = &self.owned.durable_state_store;
         let mut ended = false;
         for wake in wakes.iter().filter(|wake| {
-            matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
-                && ((is_declared(wake) && !of_this_turn(wake))
-                    || (prompt.is_none() && provider_reported_end(wake)))
+            matches!(wake.state.as_str(), "scheduled" | "starting" | "running") && ends(wake)
         }) {
             if wake.kind == adopted::KIND {
                 if let Some(driver) = self.adopted_process_wake_driver.as_ref() {

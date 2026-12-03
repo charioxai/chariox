@@ -122,7 +122,22 @@ impl KernelRuntimeState {
                 return self.end_provider_own_turn(session_id, agent_id, provider_run_id);
             }
             ProviderOwnTurnSignal::Running | ProviderOwnTurnSignal::StartedAndEnded => {
-                self.end_waits_at_turn_start(session_id, agent_id, None);
+                // Claude reports a running turn on every batch: only the batch that first reports
+                // it starts a turn, so a wait that turn declares is kept for the rest of it.
+                let started = owned
+                    .prompt_state_owner
+                    .adopted_provider_turn(&session, agent_id, provider_run_id)
+                    .is_none()
+                    && !owned.prompt_state_owner.provider_turn_pending(
+                        &session,
+                        agent_id,
+                        provider_run_id,
+                    );
+                if started {
+                    self.end_waits_at_turn_start(session_id, agent_id, None);
+                } else {
+                    self.end_provider_reported_waits(session_id, agent_id);
+                }
             }
         }
         let mut ended_now = crate::app::ended_background_call_ids(&batch.chunks);
