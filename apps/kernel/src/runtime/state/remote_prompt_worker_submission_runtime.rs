@@ -1,5 +1,6 @@
 //! Relay worker submission and stale remote-agent binding refresh for remote prompts.
 
+use super::agent_inbox_delivery::RelaySendBoundary;
 use super::*;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -910,6 +911,8 @@ impl KernelRuntimeState {
         let send_dispatch = dispatch.clone();
         let transport_started = std::sync::Arc::new(AtomicBool::new(false));
         let mark_transport_started = std::sync::Arc::clone(&transport_started);
+        let decided_send_boundary =
+            std::sync::Arc::new(std::sync::Mutex::new(RelaySendBoundary::Send));
         #[cfg(test)]
         super::remote_prompt_dispatch_execution_runtime::record_remote_prompt_dispatch_test_stage(
             &prompt_id,
@@ -1031,12 +1034,6 @@ impl KernelRuntimeState {
                     }
                     None => (hidden_system_context, Default::default()),
                 };
-                // The send boundary: a timer's cancel that retired every fire this prompt
-                // carries is read before the request leaves (row 619). A request already sent
-                // is settled by the worker's receipt.
-                if callback_state.owned.withdraw_retired_relay(&send_dispatch)? {
-                    return Ok(None);
-                }
                 let request = RelayPeerRequest::SubmitLeasedPrompt {
                     leased_agent_id: remote_execution.leased_agent_id,
                     expected_profile:
@@ -1057,9 +1054,44 @@ impl KernelRuntimeState {
                     &closure_prompt_id,
                     "worker_request_enqueue_started",
                 );
-                let waiter = callback_state
-                    .enqueue_leased_worker_request(&config, target, request, response_timeout)
-                    .await?;
+                // The send boundary (row 619) is the relay's last check, after every wait for the
+                // relay's state or a connection: a timer's cancel decided by then keeps its
+                // retired fires from the worker. A request already sent is settled by the
+                // worker's receipt.
+                let boundary = || {
+                    let decided = callback_state.owned.relay_send_boundary(&send_dispatch)?;
+                    if decided == RelaySendBoundary::Send {
+                        return Ok(());
+                    }
+                    *decided_send_boundary
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = decided;
+                    Err(DaemonError::LocalTransport {
+                        operation: "relay leased prompt",
+                        message: "a timer's cancel kept the prompt from the worker".into(),
+                    })
+                };
+                let waiter = match callback_state
+                    .enqueue_leased_worker_request_authorized(
+                        &config,
+                        target,
+                        request,
+                        response_timeout,
+                        boundary,
+                    )
+                    .await
+                {
+                    Ok(waiter) => waiter,
+                    Err(_)
+                        if *decided_send_boundary
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            != RelaySendBoundary::Send =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                };
                 #[cfg(test)]
                 super::remote_prompt_dispatch_execution_runtime::record_remote_prompt_dispatch_test_stage(
                     &closure_prompt_id,

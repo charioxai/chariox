@@ -602,7 +602,7 @@ impl KernelRuntimeState {
         Ok(true)
     }
 
-    /// The leased send boundary withdrew this prompt (`withdraw_retired_relay`): its timers'
+    /// The leased send boundary withdrew this prompt (`relay_send_boundary`): its timers'
     /// cancels retired every fire it carried before the home relayed it, so the worker never got
     /// it. The prompt ends here: the task its admission opened is withdrawn, the prompt ends
     /// cancelled (also when a cancel already waits for an acknowledgement that will never come)

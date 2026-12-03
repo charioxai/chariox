@@ -3,6 +3,8 @@
 use super::super::child_finished::{team_with, Team};
 use super::*;
 
+mod send_point;
+
 /// Arms a recurring check-in every minute in the child's turn; `before_end` fires it at those
 /// times while the turn still runs. Then the turn ends normally.
 async fn arm_and_end_turn(team: &Team, now: u64, before_end: &[u64]) -> AgentWake {

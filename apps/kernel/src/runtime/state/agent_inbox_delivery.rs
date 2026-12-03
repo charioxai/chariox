@@ -1363,13 +1363,13 @@ impl KernelRuntimeOwnedState {
                 .all(|e| e.state == "expired" && e.is_retired_fire()))
     }
 
-    /// The leased send boundary, immediately before the home relays the prompt to the worker:
-    /// returns whether the prompt was withdrawn because it carries only fires their timers'
-    /// cancels retired (row 619). The worker then gets nothing; the caller ends the prompt.
-    pub(super) fn withdraw_retired_relay(
+    /// The leased send boundary, the relay's last check before the request leaves for the worker
+    /// (row 619): a prompt that carries only fires their timers' cancels retired is withdrawn,
+    /// and the caller ends it.
+    pub(super) fn relay_send_boundary(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
-    ) -> Result<bool, DaemonError> {
+    ) -> Result<RelaySendBoundary, DaemonError> {
         let (room, agent, prompt) = (
             &dispatch.session_id,
             &dispatch.agent_id,
@@ -1379,7 +1379,7 @@ impl KernelRuntimeOwnedState {
             .durable_state_store
             .agent_event_for_prompt(room, agent, prompt)?
         else {
-            return Ok(false);
+            return Ok(RelaySendBoundary::Send);
         };
         self.durable_state_store
             .agent_lifecycle(Operation::WithdrawRetiredSend {
@@ -1388,9 +1388,21 @@ impl KernelRuntimeOwnedState {
                 sequence: event.sequence,
                 prompt: prompt.clone(),
             })?;
-        self.prompt_withdrawn(room, agent, prompt)
+        Ok(if self.prompt_withdrawn(room, agent, prompt)? {
+            RelaySendBoundary::Withdrawn
+        } else {
+            RelaySendBoundary::Send
+        })
     }
 }
+
+/// What the leased send boundary decided for a prompt (`relay_send_boundary`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelaySendBoundary {
+    Send,
+    Withdrawn,
+}
+
 #[cfg(test)]
 impl KernelRuntimeState {
     /// The leased turn's public answer as its projection records it at home:
