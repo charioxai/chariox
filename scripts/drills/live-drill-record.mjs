@@ -22,7 +22,8 @@ import { pathToFileURL } from "node:url"
 
 const VERDICTS = new Set(["PASS", "FAIL", "BLOCKED"])
 export const ATTESTATION = "kernel-attestation.json"
-export const RECORDED = "kernel-attestation.recorded"
+// A used attestation is claimed in the records store (<root>/.attestations/<run id>), outside the hashed evidence.
+const CLAIMS = ".attestations"
 // A harness writes its first logs shortly before it starts the kernel.
 const HARNESS_LEAD_MS = 5 * 60_000
 
@@ -97,8 +98,18 @@ export function evidenceDigest(path) {
 }
 
 // The binary a running process executes: /proc/<pid>/exe, which still reads the original file after it was replaced on disk.
-// started_ms: when the process was created (its /proc entry's change time).
-export const procExe = pid => ({ link: readlinkSync(`/proc/${pid}/exe`), exe: `/proc/${pid}/exe`, started_ms: statSync(`/proc/${pid}`).ctimeMs })
+// When a process started: field 22 of /proc/<pid>/stat (clock ticks after boot) plus the boot time from /proc/stat.
+// (The /proc/<pid> entry's own times are set when procfs first looks the entry up, not when the process started.)
+export function procStartMs(pid) {
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+  const ticks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19])
+  const boot = Number(/^btime (\d+)$/m.exec(readFileSync("/proc/stat", "utf8"))?.[1])
+  const hz = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }).trim())
+  if (!Number.isFinite(ticks) || !Number.isFinite(boot) || !(hz > 0)) throw new Error(`cannot read the start time of process ${pid}`)
+  return (boot + ticks / hz) * 1000
+}
+
+export const procExe = pid => ({ link: readlinkSync(`/proc/${pid}/exe`), exe: `/proc/${pid}/exe`, started_ms: procStartMs(pid) })
 
 export function inspectKernel(pid, { exeOf = procExe } = {}) {
   let found
@@ -171,7 +182,6 @@ function drilledKernel(options, exeOf) {
   if (saved.type !== "kernel-attestation" || !saved.kernel?.source_commit || !saved.run_id) throw new Error(`${attestation} is not a kernel attestation`)
   if (options.run !== saved.run_id) throw new Error(`${attestation} belongs to another run: pass --run with the run id its attest step printed, or attest this run into a new directory`)
   if (saved.head !== options.head || saved.cell !== options.cell) throw new Error(`${attestation} attests ${saved.cell} on ${saved.head}, not ${options.cell} on ${options.head}`)
-  if (existsSync(join(options.evidence, RECORDED))) throw new Error(`${attestation} already recorded a run: attest the next run into a new directory`)
   const stale = staleEvidence(options.evidence, saved.kernel)
   if (stale) throw new Error(`${stale} predates the attested kernel process: the evidence must come from the attested run`)
   return { kernel: saved.kernel, attestation }
@@ -197,13 +207,24 @@ export function record(options, { root = process.env.CHARIOX_LIVE_DRILLS_DIR || 
     evidence: { path: realpathSync(options.evidence), sha256: evidenceDigest(options.evidence) },
   }
   mkdirSync(dir, { recursive: true })
+  // Claim the attestation before publishing and give the claim back if publishing fails, so the two never disagree.
+  const claim = attestation && join(root, CLAIMS, JSON.parse(readFileSync(attestation, "utf8")).run_id)
+  if (claim) {
+    mkdirSync(join(root, CLAIMS), { recursive: true })
+    try {
+      writeFileSync(claim, `${target}\n`, { mode: 0o444, flag: "wx" })
+    } catch (error) {
+      if (error.code === "EEXIST") throw new Error(`${attestation} already recorded a run: attest the next run into a new directory`)
+      throw error
+    }
+  }
   try {
     writeOnce(target, body)
   } catch (error) {
+    if (claim) unlinkSync(claim)
     if (error.code === "EEXIST") throw new Error(`${target} already exists: a cell records once per head; push a new head or ask the coordinator for an override`)
     throw error
   }
-  if (attestation) writeFileSync(join(options.evidence, RECORDED), `${target}\n`, { mode: 0o444, flag: "wx" })
   return { path: target, body }
 }
 

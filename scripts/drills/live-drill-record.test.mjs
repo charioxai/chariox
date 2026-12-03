@@ -1,12 +1,12 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import test from "node:test"
 
-import { ATTESTATION, RECORDED, attest, evidenceDigest, parseArgs, parseAttestArgs, record } from "./live-drill-record.mjs"
+import { ATTESTATION, attest, evidenceDigest, parseArgs, parseAttestArgs, procStartMs, record } from "./live-drill-record.mjs"
 
 const HEAD = "a".repeat(40)
 const OTHER = "b".repeat(40)
@@ -78,11 +78,29 @@ test("a drill that stops its kernel attests it at start and records once from th
   const r = rig(t, HEAD)
   const { body: attested } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf })
   assert.equal(statSync(join(r.evidence, ATTESTATION)).mode & 0o777, 0o444)
-  const { body } = record(parseArgs(args(r, ["--run", attested.run_id])), { root: r.store })
+  const { path, body } = record(parseArgs(args(r, ["--run", attested.run_id])), { root: r.store })
   assert.equal(body.kernel.pid, PID)
   assert.equal(body.kernel.source_commit, HEAD)
-  assert.match(readFileSync(join(r.evidence, RECORDED), "utf8"), /ft01\.json/)
-  assert.throws(() => record(parseArgs(args(r, ["--run", attested.run_id])), { root: join(r.root, "other-store") }), /already recorded a run/)
+  // Recording leaves the evidence as hashed: the record's digest still matches it afterwards.
+  assert.equal(evidenceDigest(r.evidence), body.evidence.sha256)
+  unlinkSync(path)
+  assert.throws(() => record(parseArgs(args(r, ["--run", attested.run_id])), { root: r.store }), /already recorded a run/)
+})
+
+test("a publish that fails gives the attestation back, so the same run can record once it is fixed", t => {
+  const r = rig(t, HEAD)
+  const { body: attested } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf })
+  const blocked = join(r.store, "chariox", "1904", HEAD, "ft01.json")
+  mkdirSync(join(r.store, "chariox", "1904", HEAD), { recursive: true })
+  writeFileSync(blocked, "{}")
+  assert.throws(() => record(parseArgs(args(r, ["--run", attested.run_id])), { root: r.store }), /already exists: a cell records once per head/)
+  unlinkSync(blocked)
+  assert.equal(record(parseArgs(args(r, ["--run", attested.run_id])), { root: r.store }).body.verdict, "PASS")
+})
+
+test("the start time comes from the kernel's own process record", { skip: process.platform !== "linux" }, () => {
+  const started = Date.now() - process.uptime() * 1000
+  assert.ok(Math.abs(procStartMs(process.pid) - started) < 5000, "procStartMs matches this process's start")
 })
 
 test("reusing an evidence directory for a later run with another kernel is refused", t => {
