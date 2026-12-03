@@ -998,8 +998,10 @@ export class MailActions {
     if (!ops.length) return { undone: false, reason: 'not_found' };
 
     let undoneCount = 0;
-    for (const op of ops) {
-      if (op.status === 'cancelled') continue;
+    let deferred = false;
+    for (const snap of ops) {
+      const op = this.db.getPendingOp(snap.id) ?? snap;
+      if (op.status === 'cancelled' || op.status === 'undo_requested') continue;
 
       if (op.inverse?.opType === 'move') {
         if (op.status === 'pending' && this.db.cancelPendingOp(op.id)) {
@@ -1023,9 +1025,18 @@ export class MailActions {
           undoneCount += 1;
           continue;
         }
-        if (op.status === 'done') {
-          const movedUids = op.inverse.movedUids || {};
-          const reversibleIds = (op.inverse.messageIds || []).filter((mid) => Number(movedUids[mid]) > 0);
+        const curOp = this.db.getPendingOp(op.id) ?? op;
+        if (curOp.status === 'running' && this.db.markPendingOpUndoRequested(curOp.id)) {
+          // Move is currently executing on the server: mark undo_requested so
+          // flushPendingOps queues the real inverse move immediately upon completion
+          // without corrupting the local row's folder/UID mid-flight.
+          undoneCount += 1;
+          deferred = true;
+          continue;
+        }
+        if (curOp.status === 'done') {
+          const movedUids = curOp.inverse.movedUids || {};
+          const reversibleIds = (curOp.inverse.messageIds || []).filter((mid) => Number(movedUids[mid]) > 0);
           if (reversibleIds.length === 0) {
             return { undone: false, reason: 'UNDO_UID_UNAVAILABLE' };
           }
@@ -1038,7 +1049,7 @@ export class MailActions {
           }
           this.mailMove({
             messageIds: reversibleIds,
-            targetFolder: op.inverse.sourceFolder,
+            targetFolder: curOp.inverse.sourceFolder,
           });
           undoneCount += 1;
           continue;
@@ -1055,9 +1066,15 @@ export class MailActions {
           undoneCount += 1;
           continue;
         }
-        if (op.status === 'done') {
+        const curOp = this.db.getPendingOp(op.id) ?? op;
+        if (curOp.status === 'running' && this.db.markPendingOpUndoRequested(curOp.id)) {
+          undoneCount += 1;
+          deferred = true;
+          continue;
+        }
+        if (curOp.status === 'done') {
           // Already applied on server: restore SQLite flags AND queue inverse server flag op(s).
-          const srcAccount = this.db.getAccount(op.accountId);
+          const srcAccount = this.db.getAccount(curOp.accountId);
           for (const item of items) {
             const cur = this.db.getMessageById(item.messageId);
             if (!cur) continue;
@@ -1092,7 +1109,7 @@ export class MailActions {
       }
     }
 
-    return undoneCount > 0 ? { undone: true } : { undone: false };
+    return undoneCount > 0 ? { undone: true, ...(deferred ? { deferred: true } : {}) } : { undone: false };
   }
 
   async mailOutboxReconcile({ resolveOutboxId = null, resolution = null } = {}) {

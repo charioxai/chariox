@@ -173,7 +173,12 @@ async fn install_one_builtin_app(
                         expected_generation: inst.generation,
                     });
                 }
-                saw_uninstalled = true;
+                if inst.retained.is_some() {
+                    // Only treat an explicit owner uninstall (which moves the active
+                    // release into `retained`) as uninstalled; a failed first install
+                    // leaves `active == None && retained == None` and must be retried.
+                    saw_uninstalled = true;
+                }
             }
             match page.next_cursor {
                 Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),

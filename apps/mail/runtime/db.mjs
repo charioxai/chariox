@@ -1127,6 +1127,41 @@ export class MailDatabase {
       }));
   }
 
+  getPendingOp(id) {
+    const r = this.db.prepare('SELECT * FROM pending_ops WHERE id = ?').get(id);
+    if (!r) return null;
+    return {
+      id: r.id,
+      accountId: r.account_id,
+      opType: r.op_type,
+      payload: JSON.parse(r.payload_json),
+      inverse: JSON.parse(r.inverse_json),
+      undoToken: r.undo_token,
+      status: r.status,
+      createdAtMs: Number(r.created_at_ms),
+    };
+  }
+
+  claimPendingOpForRun(id) {
+    const res = this.db
+      .prepare("UPDATE pending_ops SET status = 'running' WHERE id = ? AND status = 'pending'")
+      .run(id);
+    return Number(res.changes ?? 0) === 1;
+  }
+
+  requeueRunningPendingOp(id) {
+    this.db
+      .prepare("UPDATE pending_ops SET status = 'pending' WHERE id = ? AND status = 'running'")
+      .run(id);
+  }
+
+  markPendingOpUndoRequested(id) {
+    const res = this.db
+      .prepare("UPDATE pending_ops SET status = 'undo_requested' WHERE id = ? AND status = 'running'")
+      .run(id);
+    return Number(res.changes ?? 0) === 1;
+  }
+
   cancelPendingOp(id) {
     const res = this.db
       .prepare("UPDATE pending_ops SET status = 'cancelled' WHERE id = ? AND status = 'pending'")
@@ -1139,7 +1174,9 @@ export class MailDatabase {
   }
 
   markPendingOpDone(id) {
-    this.db.prepare("UPDATE pending_ops SET status = 'done' WHERE id = ?").run(id);
+    this.db
+      .prepare("UPDATE pending_ops SET status = 'done' WHERE id = ? AND status IN ('pending', 'running', 'undo_requested')")
+      .run(id);
   }
 
   markPendingOpStale(id, reason = 'stale_uid_validity') {

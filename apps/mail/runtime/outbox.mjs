@@ -190,7 +190,7 @@ export class MailOutboxService {
    * - Absent from `\Sent` -> `uncertain` (`INTERRUPTED_UNCERTAIN`), never blindly retried.
    * - Durably `queued` rows retry automatically.
    */
-  async reconcileOutbox({ retryQueued = true, ignoreBackoff = false } = {}) {
+  async #withOutboxLock(fn) {
     const prev = this._reconcileLock || Promise.resolve();
     let release;
     const gate = new Promise((r) => {
@@ -199,10 +199,14 @@ export class MailOutboxService {
     this._reconcileLock = prev.then(() => gate);
     await prev;
     try {
-      return await this.#reconcileOutboxSerialized({ retryQueued, ignoreBackoff });
+      return await fn();
     } finally {
       release();
     }
+  }
+
+  async reconcileOutbox({ retryQueued = true, ignoreBackoff = false } = {}) {
+    return this.#withOutboxLock(() => this.#reconcileOutboxSerialized({ retryQueued, ignoreBackoff }));
   }
 
   async #reconcileOutboxSerialized({ retryQueued = true, ignoreBackoff = false } = {}) {
@@ -258,7 +262,7 @@ export class MailOutboxService {
       }
 
       if (retryQueued && row.status === 'queued' && (ignoreBackoff || Date.now() >= row.sendAfterMs)) {
-        report.push(await this.dispatchOutboxRow(row.id));
+        report.push(await this.#dispatchOutboxRowUnlocked(row.id));
       } else {
         report.push({ outboxId: row.id, status: row.status });
       }
@@ -273,7 +277,11 @@ export class MailOutboxService {
    * Merges per-recipient outcomes across attempts so permanent `5xx` rejects
    * remain visible even after a retryable `4xx` subset retry succeeds.
    */
-  async dispatchOutboxRow(outboxId, { partBlobs = null, retryRejectedOnly = false, confirmRebind = false } = {}) {
+  async dispatchOutboxRow(outboxId, opts = {}) {
+    return this.#withOutboxLock(() => this.#dispatchOutboxRowUnlocked(outboxId, opts));
+  }
+
+  async #dispatchOutboxRowUnlocked(outboxId, { partBlobs = null, retryRejectedOnly = false, confirmRebind = false } = {}) {
     const row = this.db.getOutboxRow(outboxId);
     if (!row) throw new Error(`Unknown outbox row ${outboxId}`);
     const account = this.db.getAccount(row.accountId);

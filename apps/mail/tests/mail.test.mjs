@@ -1674,6 +1674,87 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     const chunked = Buffer.from('5\r\nHello\r\n7\r\n, world\r\n0\r\n\r\n');
     assert.equal(decodeChunkedBody(chunked).toString('utf8'), 'Hello, world');
 
+    // R3 P2 #2: mailUndo racing an in-flight flushPendingOps move must NOT corrupt INBOX UID
+    // and must defer & enqueue the real inverse server move (Trash -> INBOX) using uidMap!
+    await sync.flushPendingOps('r2'); // drain earlier archive test op first
+    seedMsg('race-msg-777', inbox.id, 777, 'Race Msg 777');
+    let releaseMove;
+    const moveStarted = new Promise((r) => {
+      releaseMove = r;
+    });
+    let allowMoveComplete;
+    const moveGate = new Promise((r) => {
+      allowMoveComplete = r;
+    });
+    const raceMoves = [];
+    const raceSync = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: {},
+      createImapClient: () => ({
+        mailbox: { uidValidity: 100, uidNext: 800 },
+        async connect() {},
+        async logout() {},
+        async getMailboxLock(fp) {
+          this.mailbox = { uidValidity: fp === 'INBOX' ? 100 : 200, uidNext: 800 };
+          return { release() {} };
+        },
+        async messageMove(seq, target) {
+          raceMoves.push({ seq, target });
+          if (seq === '777' && target === 'Trash') {
+            releaseMove();
+            await moveGate;
+            return { uidMap: new Map([[777, 990]]) };
+          }
+          return { uidMap: new Map([[990, 1077]]) };
+        },
+      }),
+    });
+    const raceMove = actions.mailMove({ messageIds: ['race-msg-777'], targetFolder: 'Trash' });
+    const flushPromise = raceSync.flushPendingOps('r2');
+    await moveStarted;
+    // Now the move op is `running` on the server; call mailUndo mid-flight!
+    const midUndo = actions.mailUndo({ undoToken: raceMove.undoToken });
+    assert.equal(midUndo.undone, true);
+    assert.equal(midUndo.deferred, true, 'undo during running move must defer instead of corrupting local row');
+    allowMoveComplete();
+    await flushPromise;
+    // Deferred inverse move should now be queued from Trash (UID 990) -> INBOX!
+    const pendingAfterRace = db.listPendingOps('r2');
+    assert.equal(pendingAfterRace.length, 1);
+    assert.equal(pendingAfterRace[0].opType, 'move');
+    assert.equal(pendingAfterRace[0].payload.sourceFolder, 'Trash');
+    assert.equal(pendingAfterRace[0].payload.targetFolder, 'INBOX');
+    assert.deepEqual(pendingAfterRace[0].payload.uids, [990]);
+    // Flush the deferred inverse move -> message returns to INBOX with its real server UID 1077!
+    await raceSync.flushPendingOps('r2');
+    const restoredRow = db.getMessageById('race-msg-777');
+    assert.equal(restoredRow.folderId, inbox.id);
+    assert.equal(restoredRow.uid, 1077, 'row must carry real INBOX UID, never Trash UID 990');
+
+    // R3 P3: Concurrent mailSend (dispatchOutboxRow) + reconcileOutbox must stay serialized
+    // so reconcileOutbox never falsely marks an active send as INTERRUPTED_UNCERTAIN.
+    const obRaceId = 'ob-send-reconcile-race';
+    db.enqueueOutbox({
+      id: obRaceId,
+      accountId: 'r2',
+      identityId: 'id-r2-default',
+      vaultBindingId: 'vb-r2',
+      snapshot: { ...snap, messageDigest: digest },
+      messageDigest: digest,
+      recipientOutcomes: { 'x@example.com': { status: 'pending' } },
+      status: 'queued',
+    });
+    const beforeSendCalls = sendCalls;
+    const [sendRes, reconcileRes] = await Promise.all([
+      outbox.dispatchOutboxRow(obRaceId),
+      outbox.reconcileOutbox({ retryQueued: true, ignoreBackoff: true }),
+    ]);
+    assert.equal(sendRes.status, 'sent');
+    assert.equal(sendCalls - beforeSendCalls, 1, 'serialized dispatch + reconcile must send exactly once');
+    assert.equal(db.getOutboxRow(obRaceId).status, 'sent');
+    assert.ok(!reconcileRes.some((r) => r.outboxId === obRaceId && r.status === 'uncertain'));
+
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });

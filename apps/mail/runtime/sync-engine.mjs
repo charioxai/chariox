@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createBrokerImapClient } from './broker-transport.mjs';
 import { computeOccurrenceId } from './canonical.mjs';
 import { parseMimeWithMailparser, resolveThreadId } from './html-sanitize.mjs';
@@ -471,6 +472,11 @@ export class MailSyncEngine {
         this.onChange('pending_op_dropped_binding', { opId: op.id, opType: op.opType });
         continue;
       }
+      // Atomically claim pending -> running before any async network call so a concurrent
+      // mailUndo cannot cancel-and-restore locally while the server mutation still runs.
+      if (!this.db.claimPendingOpForRun(op.id)) {
+        continue;
+      }
       // Dedicated binding-pinned IMAP connection per queued mutation batch so even
       // a same-endpoint rebind during TLS handshake fails cleanly with `BINDING_MISMATCH`.
       const opClient = this.createImapClient(account, {
@@ -498,8 +504,12 @@ export class MailSyncEngine {
           } finally {
             lock.release();
           }
+          const freshAfterFlag = this.db.getPendingOp(op.id);
+          if (freshAfterFlag?.status === 'undo_requested' && op.inverse?.opType === 'restore_flags') {
+            this.#enqueueDeferredInverseFlag(accountId, op);
+          }
         } else if (op.opType === 'move') {
-          const { sourceFolder, sourceUidValidity, targetFolder, uids, items = [] } = op.payload;
+          const { sourceFolder, sourceUidValidity, targetFolder, targetFolderId, uids, items = [] } = op.payload;
           if (!uids?.length) {
             this.db.markPendingOpDone(op.id);
             continue;
@@ -517,9 +527,8 @@ export class MailSyncEngine {
           } finally {
             lock.release();
           }
-          // Reconcile destination UIDs from IMAP COPYUID/MOVE uidMap so moved rows carry
-          // their real server UID (or drop temp placeholder row so next sync fetches real UID
-          // cleanly with zero duplicates and zero stale-UID collision).
+          // Reconcile destination UIDs from IMAP COPYUID/MOVE uidMap ONLY when the local row
+          // still holds `(targetFolderId, tempUid)` — never overwrite a row moved elsewhere.
           const uidMap = moveRes?.uidMap;
           const lookupNewUid = (oldUid) => {
             if (!uidMap) return null;
@@ -535,14 +544,24 @@ export class MailSyncEngine {
           for (const item of items) {
             const newUid = lookupNewUid(item.sourceUid);
             if (newUid) {
-              this.db.db.prepare('UPDATE messages SET uid = ? WHERE id = ?').run(newUid, item.messageId);
+              if (targetFolderId && typeof item.tempUid === 'number') {
+                this.db.db
+                  .prepare('UPDATE messages SET uid = ? WHERE id = ? AND folder_id = ? AND uid = ?')
+                  .run(newUid, item.messageId, targetFolderId, item.tempUid);
+              } else {
+                this.db.db
+                  .prepare('UPDATE messages SET uid = ? WHERE id = ? AND uid <= 0')
+                  .run(newUid, item.messageId);
+              }
               movedUids[item.messageId] = newUid;
             } else {
               // Server did not return COPYUID: delete temporary negative-UID row so next sync
               // populates the real destination row without creating a duplicate.
               const row = this.db.getMessageById(item.messageId);
-              if (row && Number(row.uid) <= 0) {
-                this.db.db.prepare('DELETE FROM messages WHERE id = ? AND uid <= 0').run(item.messageId);
+              if (row && Number(row.uid) <= 0 && (!targetFolderId || row.folderId === targetFolderId)) {
+                this.db.db
+                  .prepare('DELETE FROM messages WHERE id = ? AND folder_id = ? AND uid <= 0')
+                  .run(item.messageId, row.folderId);
                 touched.add(row.folderId);
               }
             }
@@ -550,6 +569,11 @@ export class MailSyncEngine {
           for (const fid of touched) this.db.recomputeFolderCounts(fid);
           if (op.inverse && Object.keys(movedUids).length > 0) {
             this.db.updatePendingOpInverse(op.id, { ...op.inverse, movedUids });
+          }
+          // If mailUndo arrived while this move was running, enqueue the inverse server move now.
+          const freshAfterMove = this.db.getPendingOp(op.id);
+          if (freshAfterMove?.status === 'undo_requested') {
+            this.#enqueueDeferredInverseMove(accountId, op, movedUids);
           }
         } else if (op.opType === 'delete_permanent') {
           const { folderPath, sourceUidValidity, uids } = op.payload;
@@ -576,6 +600,8 @@ export class MailSyncEngine {
           this.db.markPendingOpStale(op.id, 'stale_binding');
           this.onChange('pending_op_dropped_binding', { opId: op.id, opType: op.opType });
         } else {
+          // Return running op to pending so next sync retries (unless undo_requested was set).
+          this.db.requeueRunningPendingOp(op.id);
           this.log?.write?.(
             'warn',
             'pending op replay failed',
@@ -588,6 +614,98 @@ export class MailSyncEngine {
         } catch {
           opClient.close?.();
         }
+      }
+    }
+  }
+
+  #enqueueDeferredInverseMove(accountId, op, movedUids) {
+    const account = this.db.getAccount(accountId);
+    const sourceFolderPath = op.inverse?.sourceFolder;
+    const sourceFolderId = op.inverse?.sourceFolderId;
+    const targetFolderPath = op.inverse?.targetFolder;
+    const targetFolderId = op.inverse?.targetFolderId;
+    if (!sourceFolderPath || !sourceFolderId || !targetFolderPath) return;
+    const targetFolderRow = this.db.getFolderByPath(accountId, targetFolderPath);
+    const uids = [];
+    const messageIds = [];
+    const items = [];
+    const touched = new Set([sourceFolderId]);
+    if (targetFolderId) touched.add(targetFolderId);
+    this.db.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const mid of op.inverse?.messageIds ?? []) {
+        const destUid = Number(movedUids?.[mid]);
+        if (!(destUid > 0)) continue;
+        const tempUid = this.db.nextLocalTempUid(sourceFolderId);
+        this.db.db
+          .prepare('UPDATE messages SET folder_id = ?, uid = ? WHERE id = ?')
+          .run(sourceFolderId, tempUid, mid);
+        uids.push(destUid);
+        messageIds.push(mid);
+        items.push({
+          messageId: mid,
+          sourceFolderId: targetFolderId,
+          sourceUid: destUid,
+          tempUid,
+        });
+      }
+      if (uids.length > 0) {
+        this.db.recordPendingOp({
+          id: `op-${randomUUID().slice(0, 12)}`,
+          accountId,
+          opType: 'move',
+          payload: {
+            accountId,
+            sourceBindingId: account?.vaultBindingId ?? '',
+            sourceFolderId: targetFolderId,
+            sourceFolder: targetFolderPath,
+            sourceUidValidity: targetFolderRow?.uid_validity ? Number(targetFolderRow.uid_validity) : 0,
+            targetFolderId: sourceFolderId,
+            targetFolder: sourceFolderPath,
+            uids,
+            messageIds,
+            items,
+          },
+          inverse: {},
+          undoToken: null,
+        });
+      }
+      for (const fid of touched) this.db.recomputeFolderCounts(fid);
+      this.db.db.exec('COMMIT');
+    } catch (err) {
+      this.db.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  #enqueueDeferredInverseFlag(accountId, op) {
+    const account = this.db.getAccount(accountId);
+    for (const item of op.inverse?.items ?? []) {
+      const cur = this.db.getMessageById(item.messageId);
+      if (!cur) continue;
+      const prevSet = new Set(item.flags ?? []);
+      const curSet = new Set(cur.flags ?? []);
+      const addFlags = [...prevSet].filter((f) => !curSet.has(f));
+      const removeFlags = [...curSet].filter((f) => !prevSet.has(f));
+      this.db.updateMessageFlags(item.messageId, item.flags ?? []);
+      if ((addFlags.length || removeFlags.length) && Number(cur.uid) > 0) {
+        const folderRow = this.db.getFolderByPath(cur.accountId, cur.folder);
+        this.db.recordPendingOp({
+          id: `op-${randomUUID().slice(0, 12)}`,
+          accountId: cur.accountId,
+          opType: 'flag',
+          payload: {
+            accountId: cur.accountId,
+            sourceBindingId: account?.vaultBindingId ?? '',
+            folderPath: cur.folder,
+            sourceUidValidity: folderRow?.uid_validity ? Number(folderRow.uid_validity) : 0,
+            uids: [cur.uid],
+            addFlags,
+            removeFlags,
+          },
+          inverse: {},
+          undoToken: null,
+        });
       }
     }
   }

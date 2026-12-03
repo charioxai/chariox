@@ -436,6 +436,16 @@ impl AppTcpBroker {
             ));
         }
 
+        // Register the live stream BEFORE reading the binding or Vault so any
+        // concurrent RevokeAppAccount / GrantAppAccount fences this stream
+        // instead of racing past between lookup and registration.
+        register_account_stream(
+            &self.inner.owner,
+            &self.inner.installation,
+            &params.account_label,
+            &stream,
+        );
+
         // Verify exact (peer_host, peer_port) match and optional expected_binding_id
         // against active GrantAppAccount BEFORE reading Vault.
         let store = self.inner.store.clone();
@@ -488,12 +498,28 @@ impl AppTcpBroker {
             rand::random::<u64>()
         );
         stream.bind_account_secret(&placeholder, &secret, effective_user.as_deref());
-        register_account_stream(
-            &self.inner.owner,
-            &self.inner.installation,
-            &binding.account,
-            &stream,
-        );
+        // If a revocation raced while we were reading the Vault, clear the
+        // substitution immediately and reject the bind.
+        let recheck_store = self.inner.store.clone();
+        let recheck_owner = self.inner.owner.clone();
+        let recheck_inst = self.inner.installation.clone();
+        let recheck_label = binding.account.clone();
+        let still_active = tokio::task::spawn_blocking(move || {
+            recheck_store.app_account(&recheck_owner, &recheck_inst, &recheck_label)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+        if still_active.as_ref().map(|b| b.vault_binding_id.as_str())
+            != Some(binding.vault_binding_id.as_str())
+        {
+            stream.fence_account_revocation();
+            return Err(remote(
+                "BINDING_MISMATCH",
+                format!("Account `{}` was revoked or rebound during bind", binding.account),
+            ));
+        }
         Ok(json!({
             "placeholder": placeholder,
             "username": effective_user,

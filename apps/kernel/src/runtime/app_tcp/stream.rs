@@ -369,24 +369,26 @@ impl ManagedStream {
         server_name: ServerName<'static>,
         timeout: Duration,
     ) -> Result<(), (&'static str, String)> {
-        // Hold both read locks across the upgrade so no unread pre-TLS plaintext
-        // can ever be handed to the App after STARTTLS completes (response-injection guard).
+        // Hold both read locks in canonical order (`read_rx` -> `read_buffer`,
+        // matching `read_some_cancellable`) across the upgrade so no unread
+        // pre-TLS plaintext can ever be handed to the App after STARTTLS completes.
+        let mut rx = self.read_rx.lock().await;
         let mut buf = self.read_buffer.lock().await;
         if !buf.is_empty() {
             buf.clear();
             drop(buf);
+            drop(rx);
             self.trigger_abort();
             return Err((
                 "STARTTLS_BUFFER_NOT_EMPTY",
                 "Refusing STARTTLS with unread buffered plaintext".to_string(),
             ));
         }
-        let mut rx = self.read_rx.lock().await;
         while let Ok(item) = rx.try_recv() {
             match item {
                 ReadItem::Data(d) if !d.is_empty() => {
-                    drop(rx);
                     drop(buf);
+                    drop(rx);
                     self.trigger_abort();
                     return Err((
                         "STARTTLS_BUFFER_NOT_EMPTY",
@@ -421,8 +423,8 @@ impl ManagedStream {
             match item {
                 ReadItem::TlsBoundary => return Ok(()),
                 ReadItem::Data(d) if !d.is_empty() => {
-                    drop(rx);
                     drop(buf);
+                    drop(rx);
                     self.trigger_abort();
                     return Err((
                         "STARTTLS_BUFFER_NOT_EMPTY",
