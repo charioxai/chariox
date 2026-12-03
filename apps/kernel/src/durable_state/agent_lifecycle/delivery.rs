@@ -417,14 +417,18 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             {
                 return Err(error("submission does not match the admitted event prompt"));
             }
-            // Provider I/O consumes the wait that Begin kept for this wake;
-            // a reconciled submission cannot consume a newer wait.
+            // Provider I/O consumes the wait that Begin kept for this wake, and with it the
+            // goal's next check-in on that wait: a send boundary that gives the task its wait
+            // back finds both. A reconciled submission cannot consume a newer wait.
             if e.submit_epoch.is_none() && e.state == "submitting" {
                 if let Some(mut task) = for_turn(tx, &room, &agent, &prompt)? {
                     if task.state == ExecutionState::Working
                         && !super::goals::is_check(&task, &prompt)
                         && task.wait.take().is_some()
                     {
+                        if let Some(g) = &mut task.goal {
+                            g.next_check_in_ms = None;
+                        }
                         task.revision += 1;
                         save(tx, &task)?;
                     }
@@ -1078,7 +1082,7 @@ pub(super) fn admit_promoted_wakes(
 }
 
 /// Admits one pending row to the attempt: it takes the prompt, and the task
-/// whose wait it wakes keeps that wait until provider I/O.
+/// whose wait it wakes keeps that wait, with its goal's next check-in, until provider I/O.
 fn admit(
     tx: &Transaction<'_>,
     e: &mut InboxEvent,
@@ -1104,7 +1108,6 @@ fn admit(
     super::goals::clock(&mut t, now);
     if let Some(g) = &mut t.goal {
         g.continuation_sequence += 1;
-        g.next_check_in_ms = None;
     }
     t.pending_prompt_id = Some(prompt.into());
     t.state = ExecutionState::Working;
