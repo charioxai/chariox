@@ -434,16 +434,8 @@ impl KernelRuntimeState {
         else {
             return Ok(());
         };
-        let (active_prompt, queued_prompts) = self
-            .owned
-            .prompt_state_owner
-            .state_parts(&session, agent_id);
-        self.owned.mirror_prompt_owner_agent_state(
-            session_id,
-            agent_id,
-            active_prompt,
-            queued_prompts,
-        )?;
+        self.owned
+            .mirror_prompt_owner_agent_state(session_id, agent_id)?;
         let provider_run_id = self
             .owned
             .provider_store
@@ -532,16 +524,8 @@ impl KernelRuntimeState {
                 else {
                     return Ok(false);
                 };
-                let (active_prompt, queued_prompts) = self
-                    .owned
-                    .prompt_state_owner
-                    .state_parts(&session, &agent_id);
-                self.owned.mirror_prompt_owner_agent_state(
-                    &session_id,
-                    &agent_id,
-                    active_prompt,
-                    queued_prompts,
-                )?;
+                self.owned
+                    .mirror_prompt_owner_agent_state(&session_id, &agent_id)?;
                 self.finalize_cancelled_local_prompt_after_restart(
                     &session_id,
                     &agent_id,
@@ -4273,13 +4257,9 @@ mod tests {
             .prompt_state_owner
             .begin_cancelling_active_prompt(&session, &agent_id)
             .expect("prompt should begin cancelling");
-        let (active_prompt, queued_prompts) = runtime
-            .owned
-            .prompt_state_owner
-            .state_parts(&session, &agent_id);
         runtime
             .owned
-            .mirror_prompt_owner_agent_state(&session_id, &agent_id, active_prompt, queued_prompts)
+            .mirror_prompt_owner_agent_state(&session_id, &agent_id)
             .expect("cancelling state should persist");
 
         let summary = runtime.recover_durable_runtime_after_restart().await;

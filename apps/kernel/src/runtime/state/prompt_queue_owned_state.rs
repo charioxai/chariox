@@ -265,19 +265,18 @@ impl KernelRuntimeOwnedState {
         Ok(source_attachment_id.to_string())
     }
 
+    /// Mirrors the owner's prompt state for the agent onto the Room and stores it. The state is
+    /// read under the writes every mirror takes (`commit_prompt_owner_agent_state`), so no mirror
+    /// stores a copy older than one already stored.
     pub(super) fn mirror_prompt_owner_agent_state(
         &self,
         session_id: &str,
         agent_id: &str,
-        active_prompt: Option<crate::session::PromptQueueItem>,
-        queued_prompts: std::collections::VecDeque<crate::session::PromptQueueItem>,
     ) -> Result<(), DaemonError> {
         let activity_mutation = self.begin_managed_activity_mutation();
         self.mirror_prompt_owner_agent_state_with_activity_mutation(
             session_id,
             agent_id,
-            active_prompt,
-            queued_prompts,
             activity_mutation,
         )
     }
@@ -286,18 +285,9 @@ impl KernelRuntimeOwnedState {
         &self,
         session_id: &str,
         agent_id: &str,
-        active_prompt: Option<crate::session::PromptQueueItem>,
-        queued_prompts: std::collections::VecDeque<crate::session::PromptQueueItem>,
         activity_mutation: super::managed_activity_runtime_state::ManagedActivityMutation<'_>,
     ) -> Result<(), DaemonError> {
-        self.mirror_prompt_owner_agent_state_inner(
-            session_id,
-            agent_id,
-            active_prompt,
-            queued_prompts,
-            activity_mutation,
-            true,
-        )
+        self.mirror_prompt_owner_agent_state_inner(session_id, agent_id, activity_mutation, true)
     }
 
     /// For a caller that already holds the interaction mutation guard: the same mirror, without
@@ -307,35 +297,19 @@ impl KernelRuntimeOwnedState {
         &self,
         session_id: &str,
         agent_id: &str,
-        active_prompt: Option<crate::session::PromptQueueItem>,
-        queued_prompts: std::collections::VecDeque<crate::session::PromptQueueItem>,
     ) -> Result<(), DaemonError> {
         let activity_mutation = self.begin_managed_activity_mutation();
-        self.mirror_prompt_owner_agent_state_inner(
-            session_id,
-            agent_id,
-            active_prompt,
-            queued_prompts,
-            activity_mutation,
-            false,
-        )
+        self.mirror_prompt_owner_agent_state_inner(session_id, agent_id, activity_mutation, false)
     }
 
     fn mirror_prompt_owner_agent_state_inner(
         &self,
         session_id: &str,
         agent_id: &str,
-        active_prompt: Option<crate::session::PromptQueueItem>,
-        queued_prompts: std::collections::VecDeque<crate::session::PromptQueueItem>,
         activity_mutation: super::managed_activity_runtime_state::ManagedActivityMutation<'_>,
         sweep_stale_interactions: bool,
     ) -> Result<(), DaemonError> {
-        let (session, finished) = self.commit_prompt_owner_agent_state(
-            session_id,
-            agent_id,
-            active_prompt,
-            queued_prompts,
-        )?;
+        let (session, finished) = self.commit_prompt_owner_agent_state(session_id, agent_id)?;
         self.finish_prompt_owner_agent_state_commit(
             &session,
             agent_id,
@@ -345,10 +319,26 @@ impl KernelRuntimeOwnedState {
         )
     }
 
-    /// The durable commit of a mirror: the Room takes the owner's state and one append stores
-    /// it. Returns the mirrored Room and whether the agent's prompt work finished.
+    /// The durable commit of a mirror: under `prompt_state_writes` the owner's state is read, the
+    /// Room takes it and one append stores it. Returns the mirrored Room and whether the agent's
+    /// prompt work finished.
     pub(super) fn commit_prompt_owner_agent_state(
         &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<(crate::session::RuntimeSession, bool), DaemonError> {
+        let writes = self.prompt_state_owner.lock_prompt_state_writes();
+        let session = self.session_store.get_session(session_id)?;
+        let (active_prompt, queued_prompts) =
+            self.prompt_state_owner.state_parts(&session, agent_id);
+        self.commit_prompt_state_copy(&writes, session_id, agent_id, active_prompt, queued_prompts)
+    }
+
+    /// The same commit of a state its caller read under `writes`, which it still holds: a turn's
+    /// removal, or an agent's removal that stores no prompts.
+    pub(super) fn commit_prompt_state_copy(
+        &self,
+        _writes: &std::sync::MutexGuard<'_, ()>,
         session_id: &str,
         agent_id: &str,
         active_prompt: Option<crate::session::PromptQueueItem>,
@@ -458,14 +448,7 @@ impl KernelRuntimeOwnedState {
             provider_run_id,
             provider_session_id,
         )?;
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        if let Err(error) = self.mirror_prompt_owner_agent_state(
-            session_id,
-            agent_id,
-            active_prompt,
-            queued_prompts,
-        ) {
+        if let Err(error) = self.mirror_prompt_owner_agent_state(session_id, agent_id) {
             let _ = self
                 .prompt_state_owner
                 .replace_active_prompt_if_matches(&session, agent_id, &prompt, previous);
@@ -534,14 +517,7 @@ impl KernelRuntimeOwnedState {
         if prompt.is_none() {
             return Ok(None);
         }
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        if let Err(error) = self.mirror_prompt_owner_agent_state(
-            session_id,
-            agent_id,
-            active_prompt,
-            queued_prompts,
-        ) {
+        if let Err(error) = self.mirror_prompt_owner_agent_state(session_id, agent_id) {
             let _ = self
                 .prompt_state_owner
                 .compare_and_mark_active_prompt_delivery_failure(
@@ -589,14 +565,7 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(None);
         };
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        if let Err(error) = self.mirror_prompt_owner_agent_state(
-            session_id,
-            agent_id,
-            active_prompt,
-            queued_prompts,
-        ) {
+        if let Err(error) = self.mirror_prompt_owner_agent_state(session_id, agent_id) {
             let _ = self
                 .prompt_state_owner
                 .replace_active_prompt_if_matches(&session, agent_id, &restored, previous);
@@ -623,9 +592,7 @@ impl KernelRuntimeOwnedState {
         let prompt = self
             .prompt_state_owner
             .begin_active_prompt_recovery(&session, agent_id, prompt_id)?;
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         Ok(prompt)
     }
 
@@ -645,9 +612,7 @@ impl KernelRuntimeOwnedState {
             operation_id,
             phase,
         )?;
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         Ok(prompt)
     }
 
@@ -660,9 +625,7 @@ impl KernelRuntimeOwnedState {
         let removed = self
             .prompt_state_owner
             .remove_queued_prompts_for_agent(&session, agent_id);
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         Ok(removed)
     }
 
@@ -685,9 +648,7 @@ impl KernelRuntimeOwnedState {
                 .prompt_state_owner
                 .remove_queued_prompt(&session, agent_id, prompt.id());
         }
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         Ok(workflow_prompts)
     }
 
@@ -705,9 +666,7 @@ impl KernelRuntimeOwnedState {
                 agent_id,
                 source_attachment_id,
             );
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         Ok(removed)
     }
 
@@ -752,13 +711,9 @@ impl KernelRuntimeOwnedState {
         let prompt = self
             .prompt_state_owner
             .activate_next_queued_prompt_for_dispatch(&session, agent_id, expected_prompt_id)?;
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
         self.mirror_prompt_owner_agent_state_with_activity_mutation(
             session_id,
             agent_id,
-            active_prompt,
-            queued_prompts,
             activity_mutation,
         )?;
         Ok(prompt)
@@ -840,14 +795,7 @@ impl KernelRuntimeOwnedState {
             if removed.is_none() {
                 continue;
             }
-            let (active_prompt, queued_prompts) =
-                self.prompt_state_owner.state_parts(&session, agent_id);
-            self.mirror_prompt_owner_agent_state(
-                session_id,
-                agent_id,
-                active_prompt,
-                queued_prompts,
-            )?;
+            self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         };
         let agent = self.agent_store.get_agent(agent_id)?;
         if !self.provider_account_allows_queued_prompt_advance(
@@ -923,13 +871,9 @@ impl KernelRuntimeOwnedState {
         let started_next =
             self.add_pending_wakes_to_notification(&session, agent_id, started_next)?;
         let waiting = self.waits_before_promotion(session_id, agent_id, &started_next);
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
         self.mirror_prompt_owner_agent_state_with_activity_mutation(
             session_id,
             agent_id,
-            active_prompt,
-            queued_prompts,
             activity_mutation,
         )?;
         self.close_waits_after_promotion(session_id, agent_id, &started_next, &waiting)?;
@@ -1198,8 +1142,7 @@ impl KernelRuntimeOwnedState {
         leased_agent_id: String,
     ) -> Result<(), DaemonError> {
         let session = self.session_store.get_session(session_id)?;
-        let (active_prompt, mut queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
+        let (_, mut queued_prompts) = self.prompt_state_owner.state_parts(&session, agent_id);
         let Some(current_prompt) = queued_prompts
             .iter_mut()
             .find(|prompt| prompt.id() == expected_prompt.id())
@@ -1232,7 +1175,7 @@ impl KernelRuntimeOwnedState {
                 ),
             });
         }
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)
     }
 
     pub(super) fn clear_remote_queued_prompt_steer_uncertainty(
@@ -1244,8 +1187,7 @@ impl KernelRuntimeOwnedState {
     ) -> Result<(), DaemonError> {
         let prompt_id = expected_prompt.id();
         let session = self.session_store.get_session(session_id)?;
-        let (active_prompt, mut queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
+        let (_, mut queued_prompts) = self.prompt_state_owner.state_parts(&session, agent_id);
         let Some(current_prompt) = queued_prompts
             .iter_mut()
             .find(|prompt| prompt.id() == prompt_id)
@@ -1275,12 +1217,7 @@ impl KernelRuntimeOwnedState {
                 ),
             });
         };
-        let persisted = self.mirror_prompt_owner_agent_state(
-            session_id,
-            agent_id,
-            active_prompt,
-            queued_prompts,
-        );
+        let persisted = self.mirror_prompt_owner_agent_state(session_id, agent_id);
         if persisted.is_err() {
             let _ = restore_prompt.mark_remote_steer_outcome_uncertain(
                 reservation,
@@ -1365,10 +1302,7 @@ impl KernelRuntimeOwnedState {
                     "queued prompt `{prompt_id}` was not found for agent `{agent_id}`"
                 ),
             })?;
-        let (active_prompt, queued_prompts) = self
-            .prompt_state_owner
-            .state_parts(&context.session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         self.echo_steering_prompt_to_other_attachments(
             session_id,
             &context.provider_run_id,
@@ -1456,9 +1390,7 @@ impl KernelRuntimeOwnedState {
                 ),
             });
         }
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)
     }
 
     /// The firing counts as sent, and an unconfirmed delivery is remembered
@@ -1588,14 +1520,7 @@ impl KernelRuntimeOwnedState {
                     ) else {
                         continue;
                     };
-                    let (active_prompt, queued_prompts) =
-                        self.prompt_state_owner.state_parts(&session, agent_id);
-                    match self.mirror_prompt_owner_agent_state(
-                        session.id(),
-                        agent_id,
-                        active_prompt,
-                        queued_prompts,
-                    ) {
+                    match self.mirror_prompt_owner_agent_state(session.id(), agent_id) {
                         Ok(()) => {
                             crate::logging::warn_with_fields(
                                 "durable_state.recovery",
@@ -1858,9 +1783,7 @@ impl KernelRuntimeOwnedState {
                 ),
             })?;
         let _ = prompt.release_remote_steer(reservation);
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         let projected_provider_run_id = crate::provider::projected_leased_provider_run_id(
             &prepared.remote_execution.leased_agent_id,
             provider_run_id,
@@ -2019,14 +1942,7 @@ impl KernelRuntimeOwnedState {
                             "queued prompt `{queued_prompt_id}` disappeared before receipt settlement"
                         ),
                     })?;
-                let (active_prompt, queued_prompts) =
-                    self.prompt_state_owner.state_parts(&session, agent_id);
-                self.mirror_prompt_owner_agent_state(
-                    session_id,
-                    agent_id,
-                    active_prompt,
-                    queued_prompts,
-                )?;
+                self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
                 self.record_notice(
                     session_id,
                     Some(&projected_provider_run_id),
@@ -2038,7 +1954,7 @@ impl KernelRuntimeOwnedState {
                 Ok(RemoteQueuedPromptSteerReceiptSettlement::Accepted)
             }
             crate::transport::relay_peer::LeasedPromptReceiptPhase::SteerRejected => {
-                let (active_prompt, mut queued_prompts) =
+                let (_, mut queued_prompts) =
                     self.prompt_state_owner.state_parts(&session, agent_id);
                 let Some(current_prompt) = queued_prompts
                     .iter_mut()
@@ -2062,12 +1978,7 @@ impl KernelRuntimeOwnedState {
                             .to_string(),
                     });
                 }
-                self.mirror_prompt_owner_agent_state(
-                    session_id,
-                    agent_id,
-                    active_prompt,
-                    queued_prompts,
-                )?;
+                self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
                 Ok(RemoteQueuedPromptSteerReceiptSettlement::Rejected)
             }
             _ => Err(DaemonError::LocalTransport {
@@ -2111,9 +2022,7 @@ impl KernelRuntimeOwnedState {
                 ),
             })?;
         prompt.set_status(crate::session::PromptStatus::Cancelled);
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         self.record_notice(
             session_id,
             None,
@@ -2148,9 +2057,7 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         };
         prompt.set_status(crate::session::PromptStatus::Cancelled);
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         self.record_notice(
             session_id,
             None,
@@ -2200,14 +2107,7 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         };
         if changed {
-            let (active_prompt, queued_prompts) =
-                self.prompt_state_owner.state_parts(&session, agent_id);
-            self.mirror_prompt_owner_agent_state(
-                session_id,
-                agent_id,
-                active_prompt,
-                queued_prompts,
-            )?;
+            self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
             crate::logging::info_with_fields(
                 "daemon.agent_notifications",
                 "notification joined the agent's queued notification prompt",
@@ -2256,9 +2156,7 @@ impl KernelRuntimeOwnedState {
                     "queued prompt `{prompt_id}` was not found for agent `{agent_id}`"
                 ),
             })?;
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         self.record_notice(
             session_id,
             None,

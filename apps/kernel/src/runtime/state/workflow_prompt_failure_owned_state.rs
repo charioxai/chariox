@@ -1187,9 +1187,8 @@ mod tests {
             .prompt_state_owner
             .begin_cancelling_prompt_if_matches(&session, &agent_id, Some(fixture.prompt.id()))
             .expect("the owner's Stop marks the turn");
-        let (active, queued) = owned.prompt_state_owner.state_parts(&session, &agent_id);
         owned
-            .mirror_prompt_owner_agent_state(&fixture.session_id, &agent_id, active, queued)
+            .mirror_prompt_owner_agent_state(&fixture.session_id, &agent_id)
             .expect("the Room records the cancelling turn");
         let connection = install_workflow_append_failure(&fixture, "workflow_prompt_cancelled");
         let dispatch = crate::app::KernelPromptAbortDispatch {
@@ -1989,40 +1988,25 @@ mod tests {
         );
     }
 
-    /// Ends the step's turn (a refusal) while a prompt is accepted through the ordinary
-    /// submission path in the middle of that removal: the removal waits on the activity lock it
-    /// takes once its turn is chosen, the prompt is submitted and stored, then the removal goes
-    /// on. Returns the removal's result, the accepted prompt's id and the step's prompt id.
-    async fn turn_removal_racing_a_submission(
+    /// Runs `work` while a prompt is accepted through the ordinary submission path in its middle:
+    /// `work` waits on the activity lock it takes, the prompt is submitted and stored, then `work`
+    /// goes on. Returns `work`'s result and the accepted prompt's id.
+    async fn accepted_during<R: Send + 'static>(
         fixture: &WorkflowFailureFixture,
-    ) -> (Result<PromptQueueItem, DaemonError>, String, String) {
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> (R, String) {
         let owned = fixture.runtime.owned.clone();
         let agent_id = fixture.prompt.target_agent_id().to_string();
-        let (prompt_id, _, run_id) = step_dispatched_onto_gone_codex_thread(fixture, false).await;
         let activity = owned.begin_managed_activity_mutation();
-        let (attempted, removal_waits) = std::sync::mpsc::sync_channel(1);
+        let (attempted, work_waits) = std::sync::mpsc::sync_channel(1);
         let (acquired, _acquisitions) = std::sync::mpsc::sync_channel(1);
         fixture
             .runtime
             .probe_next_managed_activity_lock_for_test(attempted, acquired);
-        let removal = {
-            let owned = owned.clone();
-            let (session_id, agent_id) = (fixture.session_id.clone(), agent_id.clone());
-            std::thread::spawn(move || {
-                owned.end_active_prompt_only_for_provider_run(
-                    &session_id,
-                    &agent_id,
-                    Some(&run_id),
-                    Some(crate::provider::TurnOutcome::settled(
-                        crate::git_observer::CompletedTurnSettlementStatus::Failed,
-                        None,
-                    )),
-                )
-            })
-        };
-        removal_waits
+        let worker = std::thread::spawn(work);
+        work_waits
             .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the removal reaches the activity lock");
+            .expect("the work reaches the activity lock");
         let accepted = fixture
             .runtime
             .app
@@ -2034,7 +2018,7 @@ mod tests {
                     format!("accepted-{}", fixture.prompt.id()),
                     &fixture.attachment_id,
                     &agent_id,
-                    "accepted during the removal",
+                    "accepted meanwhile",
                     PromptStatus::Queued,
                 ),
                 false,
@@ -2047,11 +2031,73 @@ mod tests {
         };
         drop(activity);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !removal.is_finished() {
-            assert!(std::time::Instant::now() < deadline, "the removal finishes");
+        while !worker.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "the work finishes");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        (removal.join().unwrap(), accepted_id, prompt_id)
+        (worker.join().unwrap(), accepted_id)
+    }
+
+    /// Ends the step's turn (a refusal) while a prompt is accepted in the middle of that removal
+    /// (`accepted_during`). Returns the removal's result, the accepted prompt's id and the step's
+    /// prompt id.
+    async fn turn_removal_racing_a_submission(
+        fixture: &WorkflowFailureFixture,
+    ) -> (Result<PromptQueueItem, DaemonError>, String, String) {
+        let owned = fixture.runtime.owned.clone();
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, _, run_id) = step_dispatched_onto_gone_codex_thread(fixture, false).await;
+        let session_id = fixture.session_id.clone();
+        let (removed, accepted_id) = accepted_during(fixture, move || {
+            owned.end_active_prompt_only_for_provider_run(
+                &session_id,
+                &agent_id,
+                Some(&run_id),
+                Some(crate::provider::TurnOutcome::settled(
+                    crate::git_observer::CompletedTurnSettlementStatus::Failed,
+                    None,
+                )),
+            )
+        })
+        .await;
+        (removed, accepted_id, prompt_id)
+    }
+
+    // Review r10d sibling on #1849: a mirror reads the agent's state where it stores it, so a
+    // prompt accepted while a delivery mark waits to be stored is in what that mark stores.
+    #[tokio::test]
+    async fn a_prompt_accepted_while_a_delivery_mark_is_stored_stays_queued() {
+        let fixture = running_workflow_fixture("mark-races-submission").await;
+        let owned = fixture.runtime.owned.clone();
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, _, run_id) = step_dispatched_onto_gone_codex_thread(&fixture, false).await;
+        let (session_id, agent, marked_id) = (
+            fixture.session_id.clone(),
+            agent_id.clone(),
+            prompt_id.clone(),
+        );
+        let (marked, accepted_id) = accepted_during(&fixture, move || {
+            owned.mark_active_prompt_delivery(
+                &session_id,
+                &agent,
+                &marked_id,
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(run_id),
+                Some("stale-thread".to_string()),
+            )
+        })
+        .await;
+        marked.expect("the delivery mark is stored");
+        let stored = stored_prompt_state(&fixture, &agent_id);
+        assert_eq!(
+            stored["active_prompt"]["id"].as_str(),
+            Some(prompt_id.as_str())
+        );
+        assert_eq!(
+            stored["queued_prompts"][0]["id"].as_str(),
+            Some(accepted_id.as_str()),
+            "the last stored state keeps the prompt accepted meanwhile"
+        );
     }
 
     // Review P1 on #1849 (r10d): a prompt accepted and stored while a refused turn's removal is
@@ -3119,20 +3165,10 @@ mod tests {
             .prompt_state_owner
             .begin_cancelling_active_prompt(&session, fixture.prompt.target_agent_id())
             .unwrap();
-        let (active, queued) = fixture
-            .runtime
-            .owned
-            .prompt_state_owner
-            .state_parts(&session, fixture.prompt.target_agent_id());
         fixture
             .runtime
             .owned
-            .mirror_prompt_owner_agent_state(
-                &fixture.session_id,
-                fixture.prompt.target_agent_id(),
-                active,
-                queued,
-            )
+            .mirror_prompt_owner_agent_state(&fixture.session_id, fixture.prompt.target_agent_id())
             .unwrap();
         let projection_sequence = fixture.runtime.owned.session_projection.change_sequence();
         let activity_sequence = fixture.runtime.managed_activity_change_sequence();

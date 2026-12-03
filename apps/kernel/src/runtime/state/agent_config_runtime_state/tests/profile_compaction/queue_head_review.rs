@@ -51,7 +51,7 @@ async fn cancelling_preparing_head_promotes_the_surviving_prompt_without_new_sub
             )
             .unwrap();
     }
-    let (active, queued) = runtime
+    let (_, queued) = runtime
         .owned
         .prompt_state_owner
         .state_parts(&snapshot, &agent);
@@ -62,7 +62,7 @@ async fn cancelling_preparing_head_promotes_the_surviving_prompt_without_new_sub
         .to_string();
     runtime
         .owned
-        .mirror_prompt_owner_agent_state(&session, &agent, active, queued)
+        .mirror_prompt_owner_agent_state(&session, &agent)
         .unwrap();
     let probe = Arc::new(tokio::sync::Notify::new());
     runtime.observe_app_lock_wait_for_test(probe.clone());

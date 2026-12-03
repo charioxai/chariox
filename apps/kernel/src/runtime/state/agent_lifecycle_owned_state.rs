@@ -438,11 +438,23 @@ impl KernelRuntimeOwnedState {
         self.withdraw_agent_interactions(&session_id, Some(agent_id))?;
         self.clear_agent_prompt_runtime_state(&session_id, agent_id);
         self.prompt_state_owner.remove_agent(&session_id, agent_id);
-        self.mirror_prompt_owner_agent_state(
+        // The owner holds nothing for the agent any more: its Room and stored state are emptied.
+        let activity_mutation = self.begin_managed_activity_mutation();
+        let writes = self.prompt_state_owner.lock_prompt_state_writes();
+        let (session, finished) = self.commit_prompt_state_copy(
+            &writes,
             &session_id,
             agent_id,
             None,
             std::collections::VecDeque::new(),
+        )?;
+        drop(writes);
+        self.finish_prompt_owner_agent_state_commit(
+            &session,
+            agent_id,
+            finished,
+            activity_mutation,
+            true,
         )?;
         let mut sessions = self.session_store.write();
         let destroyed = self.agent_store.destroy_agent(agent_id, &mut sessions)?;

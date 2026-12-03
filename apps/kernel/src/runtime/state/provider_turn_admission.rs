@@ -38,8 +38,7 @@ impl KernelRuntimeOwnedState {
             .prompt_state_owner
             .note_provider_launch_wait(session, agent_id, head.id(), &reason)
         {
-            let (active, queued) = self.prompt_state_owner.state_parts(session, agent_id);
-            self.mirror_prompt_owner_agent_state(session.id(), agent_id, active, queued)?;
+            self.mirror_prompt_owner_agent_state(session.id(), agent_id)?;
         }
         Ok(true)
     }

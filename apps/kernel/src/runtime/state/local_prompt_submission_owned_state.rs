@@ -238,16 +238,8 @@ impl KernelRuntimeOwnedState {
         if let crate::session::PromptSubmissionOutcome::Started { .. } = &outcome {
             self.note_started_prompt_sent_at(&session_id, &outcome_agent_id, started_at_ms)?;
         }
-        let (active_prompt, queued_prompts) = self
-            .prompt_state_owner
-            .state_parts(&session, &outcome_agent_id);
         timing.mark("validate_and_mutate");
-        self.mirror_prompt_owner_agent_state(
-            &session_id,
-            &outcome_agent_id,
-            active_prompt,
-            queued_prompts,
-        )?;
+        self.mirror_prompt_owner_agent_state(&session_id, &outcome_agent_id)?;
 
         timing.mark("durable_commit");
         let prompt_sent_at_ms =

@@ -194,7 +194,8 @@ impl KernelRuntimeOwnedState {
         }
         let (active_prompt, queued_prompts) =
             self.prompt_state_owner.state_parts(&session, agent_id);
-        let (committed, finished) = match self.commit_prompt_owner_agent_state(
+        let (committed, finished) = match self.commit_prompt_state_copy(
+            &writes,
             session_id,
             agent_id,
             active_prompt,
@@ -664,13 +665,9 @@ impl KernelRuntimeOwnedState {
                                 Some(next_prompt.id()),
                             )?;
                         if let Some(started_next) = started_next.as_ref() {
-                            let (active_prompt, queued_prompts) =
-                                self.prompt_state_owner.state_parts(&session, agent_id);
                             self.mirror_prompt_owner_agent_state_with_activity_mutation(
                                 session_id,
                                 agent_id,
-                                active_prompt,
-                                queued_prompts,
                                 activity_mutation,
                             )?;
                             let source_attachment_id = self.promoted_prompt_source_attachment_id(
@@ -720,10 +717,7 @@ impl KernelRuntimeOwnedState {
         if let Some(started_next) = started_next.as_ref() {
             self.workflow_mark_prompt_started(session_id, started_next)?;
         }
-        let (active_prompt, queued_prompts) = self
-            .prompt_state_owner
-            .state_parts(&self.session_store.get_session(session_id)?, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         if started_next.is_none() {
             self.sync_focused_provider_run_if_idle(session_id)?;
         }
@@ -1045,15 +1039,7 @@ impl KernelRuntimeOwnedState {
             attachment_id,
             true,
         );
-        let (active_prompt, queued_prompts) = self
-            .prompt_state_owner
-            .state_parts(&session, target_agent_id);
-        self.mirror_prompt_owner_agent_state(
-            session_id,
-            target_agent_id,
-            active_prompt,
-            queued_prompts,
-        )?;
+        self.mirror_prompt_owner_agent_state(session_id, target_agent_id)?;
         self.note_prompt_settlement_requested(provider_run.id());
         let recipients = self.other_attachment_ids(session_id, attachment_id);
         self.record_notice(
@@ -1108,15 +1094,7 @@ impl KernelRuntimeState {
             })?;
         // The Stop is written before its task is cancelled: a restart in between finds the turn
         // Cancelling by its person and finishes the stop, not a settled task to hand off.
-        let (active_prompt, queued_prompts) = owned
-            .prompt_state_owner
-            .state_parts(&session, target_agent_id);
-        owned.mirror_prompt_owner_agent_state(
-            session_id,
-            target_agent_id,
-            active_prompt,
-            queued_prompts,
-        )?;
+        owned.mirror_prompt_owner_agent_state(session_id, target_agent_id)?;
         use crate::durable_state::agent_lifecycle::Outcome;
         let mut provider_run_id = prompt
             .durable_delivery_provider_run_id()

@@ -1642,14 +1642,14 @@ mod tests {
                 false,
             )
             .unwrap();
-        let (active, queued) = state
+        let (active, _) = state
             .owned
             .prompt_state_owner
             .state_parts(&room, agent.id());
         assert!(active.is_some(), "the agent is in a turn");
         state
             .owned
-            .mirror_prompt_owner_agent_state(session.id(), agent.id(), active, queued)
+            .mirror_prompt_owner_agent_state(session.id(), agent.id())
             .unwrap();
         let call = {
             let (state, session_id, agent_id) = (

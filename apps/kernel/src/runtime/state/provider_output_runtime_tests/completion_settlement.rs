@@ -1360,13 +1360,9 @@ async fn duplicate_completion_before_promoted_workflow_dispatch_is_ignored() {
         .expect(
             "promoted prompt should be representable as running before provider acknowledgement",
         );
-    let (active_prompt, queued_prompts) = runtime
-        .owned
-        .prompt_state_owner
-        .state_parts(&current_session, agent.id());
     runtime
         .owned
-        .mirror_prompt_owner_agent_state(session.id(), agent.id(), active_prompt, queued_prompts)
+        .mirror_prompt_owner_agent_state(session.id(), agent.id())
         .expect("running prompt state should persist");
     let promoted = runtime
         .owned

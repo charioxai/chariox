@@ -381,9 +381,7 @@ impl KernelRuntimeOwnedState {
             self.agent_store
                 .set_agent_state(agent_id, crate::agent::AgentState::Error)?;
         }
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         let completion_record_key = provider_run_id.unwrap_or(agent_id);
         if !self.prompt_completion_recorded(completion_record_key) {
             let provider_run_id = completion_provider_run_id
@@ -595,14 +593,7 @@ impl KernelRuntimeOwnedState {
                         .unwrap_or_default(),
                 );
             }
-            let (active_prompt, queued_prompts) =
-                self.prompt_state_owner.state_parts(&session, agent_id);
-            self.mirror_prompt_owner_agent_state(
-                session_id,
-                agent_id,
-                active_prompt,
-                queued_prompts,
-            )?;
+            self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
             let released_claim =
                 self.clear_prompt_activity(&provider_run_id) || released_workflow_claim;
             let _ = self.session_snapshot(session_id)?;
@@ -618,13 +609,9 @@ impl KernelRuntimeOwnedState {
         let started_next =
             self.add_pending_wakes_to_notification(&session, agent_id, started_next)?;
         let waiting = self.waits_before_promotion(session_id, agent_id, &started_next);
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
         self.mirror_prompt_owner_agent_state_with_activity_mutation(
             session_id,
             agent_id,
-            active_prompt,
-            queued_prompts,
             activity_mutation,
         )?;
         self.close_waits_after_promotion(session_id, agent_id, &started_next, &waiting)?;
@@ -803,10 +790,7 @@ impl KernelRuntimeOwnedState {
                 "cause": held.cause,
             }),
         );
-        let session = self.session_store.get_session(session_id)?;
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         let released_claim = self.clear_prompt_activity(provider_run_id) || released_workflow_claim;
         let _ = self.session_snapshot(session_id)?;
         Ok(Some(OwnedPromptCompletion {

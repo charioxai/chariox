@@ -16,8 +16,7 @@ impl KernelRuntimeOwnedState {
         {
             return Ok(());
         }
-        let (active, queued) = self.prompt_state_owner.state_parts(&session, agent_id);
         // The ordinary durable prompt transition also settles the associated App receipt.
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active, queued)
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)
     }
 }

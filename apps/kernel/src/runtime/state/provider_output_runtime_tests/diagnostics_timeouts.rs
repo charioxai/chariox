@@ -1839,13 +1839,9 @@ async fn structured_output_resume_retries_without_losing_the_finished_batch() {
         .prompt_state_owner
         .mark_active_prompt_running(&current_session, agent.id())
         .expect("acknowledged prompt should be running");
-    let (active_prompt, queued_prompts) = runtime
-        .owned
-        .prompt_state_owner
-        .state_parts(&current_session, agent.id());
     runtime
         .owned
-        .mirror_prompt_owner_agent_state(session.id(), agent.id(), active_prompt, queued_prompts)
+        .mirror_prompt_owner_agent_state(session.id(), agent.id())
         .expect("running prompt state should persist");
     runtime
         .owned

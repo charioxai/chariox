@@ -2373,13 +2373,9 @@ pub(super) mod tests {
                 .prompt_state_owner
                 .remove_queued_prompt(&session, &agent_id, queued.front().unwrap().id())
                 .unwrap();
-            let (active, queued) = runtime
-                .owned
-                .prompt_state_owner
-                .state_parts(&session, &agent_id);
             runtime
                 .owned
-                .mirror_prompt_owner_agent_state(&session_id, &agent_id, active, queued)
+                .mirror_prompt_owner_agent_state(&session_id, &agent_id)
                 .unwrap();
             // A projection captured before the admission update must not
             // override the durable receipt, even without a queued replacement.
@@ -2448,13 +2444,9 @@ pub(super) mod tests {
                     .prompt_state_owner
                     .complete_active_prompt_only(&session, &agent_id)
                     .unwrap();
-                let (active, queued) = runtime
-                    .owned
-                    .prompt_state_owner
-                    .state_parts(&session, &agent_id);
                 runtime
                     .owned
-                    .mirror_prompt_owner_agent_state(&session_id, &agent_id, active, queued)
+                    .mirror_prompt_owner_agent_state(&session_id, &agent_id)
                     .unwrap();
                 install_slow_structured_run(&runtime, &session_id, &agent_id, &run_id, "slow-ack");
             }

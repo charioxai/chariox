@@ -216,13 +216,9 @@ impl KernelRuntimeOwnedState {
         let waiting = self.waits_before_promotion(session_id, agent_id, &started);
         let _ =
             self.record_started_user_prompt(session_id, started.source_attachment_id(), &started)?;
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
         self.mirror_prompt_owner_agent_state_with_activity_mutation(
             session_id,
             agent_id,
-            active_prompt,
-            queued_prompts,
             activity_mutation,
         )?;
         self.close_waits_after_promotion(session_id, agent_id, &started, &waiting)?;
@@ -343,15 +339,7 @@ impl KernelRuntimeOwnedState {
         if let crate::session::PromptSubmissionOutcome::Started { .. } = &outcome {
             self.note_started_prompt_sent_at(&session_id, &outcome_agent_id, prompt_sent_at_ms)?;
         }
-        let (active_prompt, queued_prompts) = self
-            .prompt_state_owner
-            .state_parts(&session, &outcome_agent_id);
-        self.mirror_prompt_owner_agent_state(
-            &session_id,
-            &outcome_agent_id,
-            active_prompt,
-            queued_prompts,
-        )?;
+        self.mirror_prompt_owner_agent_state(&session_id, &outcome_agent_id)?;
         let remote_dispatch = match &outcome {
             crate::session::PromptSubmissionOutcome::Started { prompt } => {
                 self.append_started_user_prompt_history(
@@ -559,13 +547,9 @@ impl KernelRuntimeOwnedState {
                         self.waits_before_promotion(session_id, agent_id, prompt)
                     });
                     if active.is_some() {
-                        let (active_prompt, queued_prompts) =
-                            self.prompt_state_owner.state_parts(&session, agent_id);
                         self.mirror_prompt_owner_agent_state_with_activity_mutation(
                             session_id,
                             agent_id,
-                            active_prompt,
-                            queued_prompts,
                             activity_mutation,
                         )?;
                     }
@@ -585,9 +569,7 @@ impl KernelRuntimeOwnedState {
         } else {
             None
         };
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         let _ = self.session_snapshot(session_id)?;
         Ok(crate::session::PromptCompletion {
             completed,
@@ -712,15 +694,7 @@ impl KernelRuntimeOwnedState {
                 true,
             );
         }
-        let (active_prompt, queued_prompts) = self
-            .prompt_state_owner
-            .state_parts(&session, target_agent_id);
-        self.mirror_prompt_owner_agent_state(
-            session_id,
-            target_agent_id,
-            active_prompt,
-            queued_prompts,
-        )?;
+        self.mirror_prompt_owner_agent_state(session_id, target_agent_id)?;
         let worker_kernel_id = target_agent
             .remote_execution()
             .map(|remote| remote.worker_kernel_id.clone())

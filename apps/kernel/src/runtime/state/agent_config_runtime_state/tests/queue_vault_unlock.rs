@@ -63,13 +63,9 @@ fn queue_prompts(
             .submit_prepared_prompt(&session, prompt, true)
             .unwrap();
     }
-    let (active, queued) = runtime
-        .owned
-        .prompt_state_owner
-        .state_parts(&session, agent_id);
     runtime
         .owned
-        .mirror_prompt_owner_agent_state(session_id, agent_id, active, queued)
+        .mirror_prompt_owner_agent_state(session_id, agent_id)
         .unwrap();
 }
 

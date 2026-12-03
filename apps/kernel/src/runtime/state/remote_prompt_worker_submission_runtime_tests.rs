@@ -1621,13 +1621,9 @@ async fn trigger_resend_idle_remote_admission_failure_retries_one_peer_submissio
         .prompt_state_owner
         .complete_active_prompt_only(&session, &agent_id)
         .unwrap();
-    let (active, queued) = runtime
-        .owned
-        .prompt_state_owner
-        .state_parts(&session, &agent_id);
     runtime
         .owned
-        .mirror_prompt_owner_agent_state(&session_id, &agent_id, active, queued)
+        .mirror_prompt_owner_agent_state(&session_id, &agent_id)
         .unwrap();
     runtime
         .owned
