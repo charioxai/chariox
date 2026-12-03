@@ -297,6 +297,7 @@ impl KernelRuntimeOwnedState {
             queued_prompts,
             activity_mutation,
             true,
+            None,
         )
     }
 
@@ -318,6 +319,7 @@ impl KernelRuntimeOwnedState {
             queued_prompts,
             activity_mutation,
             false,
+            None,
         )
     }
 
@@ -329,6 +331,7 @@ impl KernelRuntimeOwnedState {
         queued_prompts: std::collections::VecDeque<crate::session::PromptQueueItem>,
         activity_mutation: super::managed_activity_runtime_state::ManagedActivityMutation<'_>,
         sweep_stale_interactions: bool,
+        agent_state: Option<crate::agent::AgentState>,
     ) -> Result<(), DaemonError> {
         let before = self.session_store.get_session(session_id)?;
         let had_prompt_work = before.active_prompt_for_agent(agent_id).is_some()
@@ -355,7 +358,15 @@ impl KernelRuntimeOwnedState {
             active_prompt,
             queued_prompts,
         )?;
-        self.persist_prompt_session_state(&session, agent_id)?;
+        crate::durable_prompt_state::append_durable_prompt_state_event_leaving_agent_state(
+            &self.durable_state_store,
+            &session,
+            agent_id,
+            agent_state,
+        )?;
+        if let Some(state) = agent_state {
+            self.agent_store.set_agent_state(agent_id, state)?;
+        }
         self.finish_prompt_owner_mirror(
             &session,
             agent_id,
@@ -425,6 +436,32 @@ impl KernelRuntimeOwnedState {
         provider_run_id: Option<String>,
         provider_session_id: Option<String>,
     ) -> Result<crate::session::PromptQueueItem, DaemonError> {
+        self.mark_active_prompt_delivery_leaving_agent_state(
+            session_id,
+            agent_id,
+            prompt_id,
+            phase,
+            provider_run_id,
+            provider_session_id,
+            None,
+        )
+    }
+
+    /// The same, and the agent state this delivery leaves, in its durable commit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The delivery mark plus the agent state its commit leaves"
+    )]
+    pub(super) fn mark_active_prompt_delivery_leaving_agent_state(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        phase: crate::session::DurablePromptDeliveryPhase,
+        provider_run_id: Option<String>,
+        provider_session_id: Option<String>,
+        agent_state: Option<crate::agent::AgentState>,
+    ) -> Result<crate::session::PromptQueueItem, DaemonError> {
         let session = self.session_store.get_session(session_id)?;
         let previous = self
             .prompt_state_owner
@@ -442,11 +479,14 @@ impl KernelRuntimeOwnedState {
         )?;
         let (active_prompt, queued_prompts) =
             self.prompt_state_owner.state_parts(&session, agent_id);
-        if let Err(error) = self.mirror_prompt_owner_agent_state(
+        if let Err(error) = self.mirror_prompt_owner_agent_state_inner(
             session_id,
             agent_id,
             active_prompt,
             queued_prompts,
+            self.begin_managed_activity_mutation(),
+            true,
+            agent_state,
         ) {
             let _ = self
                 .prompt_state_owner

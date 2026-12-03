@@ -24,6 +24,10 @@ pub(crate) struct DurablePromptStateEventPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) remote_settlement:
         Option<crate::durable_state::remote_prompt_settlements::RemotePromptSettlement>,
+    /// The agent state this commit leaves, when it changes it: replay applies it in this
+    /// event's place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_state: Option<crate::agent::AgentState>,
 }
 
 impl DurablePromptStateEventPayload {
@@ -57,6 +61,7 @@ impl DurablePromptStateEventPayload {
                 .find(|agent| agent.id() == agent_id)
                 .and_then(|agent| agent.last_prompt_sent_at_ms()),
             remote_settlement: None,
+            agent_state: None,
         }
     }
 
@@ -83,22 +88,32 @@ pub(crate) fn append_durable_prompt_state_event(
     session: &RuntimeSession,
     agent_id: &str,
 ) -> Result<(), DaemonError> {
-    append_prompt_state_payload(
-        store,
-        session,
-        DurablePromptStateEventPayload::capture(session, agent_id),
-    )
+    append_durable_prompt_state_event_leaving_agent_state(store, session, agent_id, None)
 }
 
-/// The prompt state of `agent_id` without its ended leased prompt, and that prompt's settlement,
-/// in one commit.
+/// The prompt state of `agent_id` and the agent state its commit leaves, in one commit.
+pub(crate) fn append_durable_prompt_state_event_leaving_agent_state(
+    store: &DurableKernelStateStore,
+    session: &RuntimeSession,
+    agent_id: &str,
+    agent_state: Option<crate::agent::AgentState>,
+) -> Result<(), DaemonError> {
+    let mut payload = DurablePromptStateEventPayload::capture(session, agent_id);
+    payload.agent_state = agent_state;
+    append_prompt_state_payload(store, session, payload)
+}
+
+/// The prompt state of `agent_id` without its ended leased prompt, that prompt's settlement and
+/// the agent state the ending leaves, in one commit.
 pub(crate) fn append_durable_prompt_state_event_with_remote_settlement(
     store: &DurableKernelStateStore,
     session: &RuntimeSession,
     settlement: crate::durable_state::remote_prompt_settlements::RemotePromptSettlement,
+    agent_state: Option<crate::agent::AgentState>,
 ) -> Result<(), DaemonError> {
     let mut payload = DurablePromptStateEventPayload::capture(session, &settlement.agent_id);
     payload.remote_settlement = Some(settlement);
+    payload.agent_state = agent_state;
     append_prompt_state_payload(store, session, payload)
 }
 

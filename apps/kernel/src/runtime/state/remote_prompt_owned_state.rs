@@ -108,6 +108,16 @@ impl KernelRuntimeOwnedState {
                             error.to_string(),
                         )
                     });
+                    // The agent state this commit leaves: a refusal puts the agent in Error,
+                    // and an acknowledged turn takes it out of a failed predecessor's Error.
+                    let agent_state = if delivered_run_id.is_some() {
+                        (agent.state() == crate::agent::AgentState::Error)
+                            .then_some(crate::agent::AgentState::Idle)
+                    } else if waiting_for_memory {
+                        None
+                    } else {
+                        Some(crate::agent::AgentState::Error)
+                    };
                     // Persist under the ownership locks so a successor cannot
                     // race the durable commit. This briefly blocks readers.
                     let persisted = match record.clone() {
@@ -115,8 +125,14 @@ impl KernelRuntimeOwnedState {
                             &self.durable_state_store,
                             &mirrored,
                             record,
+                            agent_state,
                         ),
-                        None => self.persist_prompt_session_state(&mirrored, &dispatch.agent_id),
+                        None => crate::durable_prompt_state::append_durable_prompt_state_event_leaving_agent_state(
+                            &self.durable_state_store,
+                            &mirrored,
+                            &dispatch.agent_id,
+                            agent_state,
+                        ),
                     };
                     if let Err(error) = persisted {
                         sessions.mirror_agent_prompt_state(
@@ -127,44 +143,28 @@ impl KernelRuntimeOwnedState {
                         )?;
                         return Err(error);
                     }
+                    if let Some(state) = agent_state {
+                        agents.set_agent_state(&dispatch.agent_id, state)?;
+                    }
                     if record.is_some() {
                         // Under the lock a successor's acknowledgement takes: the refused turn's
                         // worker run leaves the binding in memory, and its ending event
                         // records that.
                         agents.clear_ended_remote_worker_run(&dispatch.agent_id);
                     } else {
-                        // The binding's durable write carries the whole agent, so the acknowledged
-                        // turn clears a failed predecessor's Error first: a replay of this write
-                        // then shows the running successor, not the old Error.
-                        let clears_error = delivered_run_id.is_some()
-                            && agent.state() == crate::agent::AgentState::Error;
-                        if clears_error {
+                        agents.set_remote_execution_active_worker_provider_run_id(
+                            &dispatch.agent_id,
+                            delivered_run_id.map(str::to_string),
+                        )?;
+                    }
+                    if delivered_run_id.is_none() {
+                        agents.set_agent_processing(&dispatch.agent_id, false)?;
+                        if waiting_for_memory {
                             agents.set_agent_state(
                                 &dispatch.agent_id,
                                 crate::agent::AgentState::Idle,
                             )?;
                         }
-                        if let Err(error) = agents.set_remote_execution_active_worker_provider_run_id(
-                            &dispatch.agent_id,
-                            delivered_run_id.map(str::to_string),
-                        ) {
-                            if clears_error {
-                                agents.set_agent_state(
-                                    &dispatch.agent_id,
-                                    crate::agent::AgentState::Error,
-                                )?;
-                            }
-                            return Err(error);
-                        }
-                    }
-                    if delivered_run_id.is_none() {
-                        agents.set_agent_processing(&dispatch.agent_id, false)?;
-                        let state = if waiting_for_memory {
-                            crate::agent::AgentState::Idle
-                        } else {
-                            crate::agent::AgentState::Error
-                        };
-                        agents.set_agent_state(&dispatch.agent_id, state)?;
                     }
                     rejected = record;
                     Ok(true)
@@ -671,11 +671,13 @@ impl KernelRuntimeOwnedState {
                         None,
                         queued.clone(),
                     )?;
+                    let agent_state = record.failed().then_some(crate::agent::AgentState::Error);
                     if let Err(error) =
                         crate::durable_prompt_state::append_durable_prompt_state_event_with_remote_settlement(
                             &self.durable_state_store,
                             &mirrored,
                             record.clone(),
+                            agent_state,
                         )
                     {
                         sessions.mirror_agent_prompt_state(
@@ -687,11 +689,11 @@ impl KernelRuntimeOwnedState {
                         return Err(error);
                     }
                     // Under the lock a successor's acknowledgement takes, so none is admitted
-                    // in between: the ended worker run leaves the binding (the ending event
-                    // records that) and a failed turn puts its agent in Error, in memory.
+                    // in between: the ended worker run leaves the binding and a failed turn
+                    // puts its agent in Error, as the ending event records.
                     agents.clear_ended_remote_worker_run(agent_id);
-                    if record.failed() {
-                        agents.set_agent_state(agent_id, crate::agent::AgentState::Error)?;
+                    if let Some(state) = agent_state {
+                        agents.set_agent_state(agent_id, state)?;
                     }
                     settlement = Some(record);
                     Ok(())

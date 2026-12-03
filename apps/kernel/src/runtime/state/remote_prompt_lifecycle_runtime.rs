@@ -1130,17 +1130,18 @@ impl KernelRuntimeState {
                     Some(provider_run_id.clone()),
                 )?;
             // As on an ordinary acknowledgement: the worker took the successor, so the failed
-            // turn no longer holds the agent in Error.
-            owned
-                .agent_store
-                .clear_local_prompt_error(target_agent_id)?;
-            owned.mark_active_prompt_delivery(
+            // turn no longer holds the agent in Error, as its delivery commit records.
+            let leaves_error = (owned.agent_store.get_agent(target_agent_id)?.state()
+                == crate::agent::AgentState::Error)
+                .then_some(crate::agent::AgentState::Idle);
+            owned.mark_active_prompt_delivery_leaving_agent_state(
                 session_id,
                 target_agent_id,
                 started_next.id(),
                 crate::session::DurablePromptDeliveryPhase::Delivered,
                 Some(provider_run_id.clone()),
                 None,
+                leaves_error,
             )?;
             let _ = owned.session_snapshot(session_id)?;
             let projected_provider_run_id = crate::provider::projected_leased_provider_run_id(

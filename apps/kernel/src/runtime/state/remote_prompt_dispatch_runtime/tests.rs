@@ -7889,6 +7889,7 @@ mod lost_worker_run {
         let relay_url = format!("ws://{}", listener.local_addr().unwrap());
         let lost_run = "worker-run-lost";
         let fixture = delivered_fixture(&relay_url, "lost-run", lost_run).await;
+        let config = fixture.app.lock().await.config().clone();
         lose_the_accepted_turn(listener, &fixture, lost_run).await;
         let successor_prompt_id = fixture.successor_prompt_id.clone();
 
@@ -7936,6 +7937,40 @@ mod lost_worker_run {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        // Review P2 (#1850 r9): the home restarts after the successor reached Delivered. The
+        // replayed log keeps the successor bound and the agent out of the lost turn's Error.
+        let agent_id = fixture.agent_id.clone();
+        drop(fixture);
+        let restarted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match crate::test_support::bootstrap_authenticated_app(config.clone()) {
+                    Ok(app) => return app,
+                    Err(DaemonError::LocalTransport {
+                        operation: "durable_state.acquire_owner",
+                        ..
+                    }) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                    Err(error) => panic!("the home should restart: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the stopped home's owners should exit");
+        let agent = restarted
+            .agents()
+            .get_agent(&agent_id)
+            .expect("the home agent is restored");
+        assert_eq!(
+            agent
+                .remote_execution()
+                .and_then(|binding| binding.active_worker_provider_run_id.as_deref()),
+            Some("worker-run-successor"),
+            "the restarted home keeps the successor bound to its run"
+        );
+        assert_ne!(
+            agent.state(),
+            crate::agent::AgentState::Error,
+            "the restarted home does not put the lost turn's Error over its delivered successor"
+        );
     }
 
     // MP-08 / MP-10 / MP-11 A10-S02: a check replayed onto a refreshed lease is
