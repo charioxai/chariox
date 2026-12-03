@@ -165,6 +165,19 @@ impl KernelRuntimeState {
             LocalDaemonRequest::ListAppAccounts(_) => None,
             _ => return Err(AppRequestErrorCode::InvalidRequest),
         };
+        let fence_target = match &command {
+            Some(AccountCommand::Revoke {
+                owner,
+                installation,
+                account,
+            }) => Some((owner.clone(), installation.clone(), account.clone())),
+            Some(AccountCommand::Bind {
+                owner,
+                installation,
+                binding,
+            }) => Some((owner.clone(), installation.clone(), binding.account.clone())),
+            None => None,
+        };
         let store = self.owned.durable_state_store.clone();
         let permit = self.app_control().try_admit()?;
         let (list_owner, list_installation) = (owner.clone(), installation.clone());
@@ -182,6 +195,13 @@ impl KernelRuntimeState {
             "LIMIT_EXCEEDED" => AppRequestErrorCode::LimitExceeded,
             _ => AppRequestErrorCode::StorageUnavailable,
         })?;
+        if let Some((fence_owner, fence_installation, fence_account)) = fence_target {
+            crate::runtime::app_tcp::fence_account_streams(
+                &fence_owner,
+                &fence_installation,
+                &fence_account,
+            );
+        }
         Ok(LocalDaemonResponse::AppAccounts {
             installation_id: installation,
             credentials: destinations

@@ -132,37 +132,74 @@ async fn install_one_builtin_app(
     let package_digest = verified.package_digest().to_owned();
     let archive_sha256 = format!("sha256:{:x}", Sha256::digest(&bytes));
 
-    // Skip if already installed and active for this owner (never duplicate a
-    // preinstalled built-in installation across kernel restarts). Paginate with
-    // `limit = 100` (the registry max page size) instead of passing >100.
+    // Inspect existing installations for `(owner, app_id)` using registry max
+    // page size 100:
+    // - No row: perform first install.
+    // - Existing row with `active == None`: owner explicitly uninstalled it;
+    //   never silently reinstall on reboot.
+    // - Existing row with matching `package_digest`: already up to date.
+    // - Existing row with older/different `package_digest`: stage & activate
+    //   an in-place upgrade targeting `(installation_id, expected_generation)`.
+    enum BuiltinState {
+        NotInstalled,
+        UninstalledByOwner,
+        UpToDate,
+        NeedsUpgrade {
+            installation_id: String,
+            expected_generation: u64,
+        },
+    }
     let check_store = store.clone();
     let check_owner = owner.to_owned();
     let check_app_id = app_id.clone();
-    let already_active = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+    let check_digest = package_digest.clone();
+    let builtin_state = tokio::task::spawn_blocking(move || -> Result<BuiltinState, String> {
         let mut cursor: Option<String> = None;
+        let mut saw_uninstalled = false;
         loop {
             let page = check_store
                 .list_app_installations(&check_owner, cursor.as_deref(), 100)
                 .map_err(|error| format!("list_app_installations failed: {error:?}"))?;
-            if page
-                .installations
-                .iter()
-                .any(|inst| inst.app_id == check_app_id && inst.active.is_some())
-            {
-                return Ok(true);
+            for inst in page.installations {
+                if inst.app_id != check_app_id {
+                    continue;
+                }
+                if let Some(active) = inst.active {
+                    if active.release.package_digest == check_digest {
+                        return Ok(BuiltinState::UpToDate);
+                    }
+                    return Ok(BuiltinState::NeedsUpgrade {
+                        installation_id: inst.installation_id,
+                        expected_generation: inst.generation,
+                    });
+                }
+                saw_uninstalled = true;
             }
             match page.next_cursor {
                 Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
-                _ => return Ok(false),
+                _ => {
+                    return Ok(if saw_uninstalled {
+                        BuiltinState::UninstalledByOwner
+                    } else {
+                        BuiltinState::NotInstalled
+                    });
+                }
             }
         }
     })
     .await
     .map_err(|_| "builtin check task panicked".to_owned())??;
-    let _ = package_digest;
-    if already_active {
-        return Ok(());
-    }
+    let update_target = match builtin_state {
+        BuiltinState::UpToDate | BuiltinState::UninstalledByOwner => return Ok(()),
+        BuiltinState::NotInstalled => None,
+        BuiltinState::NeedsUpgrade {
+            installation_id,
+            expected_generation,
+        } => Some(crate::durable_state::app_installation_operations::UpdateTarget {
+            installation_id,
+            expected_generation,
+        }),
+    };
 
     // Enroll built-in publisher trust for this owner if not yet enrolled.
     let enroll_store = store.clone();
@@ -235,6 +272,7 @@ async fn install_one_builtin_app(
         offset += chunk.len() as u64;
     }
 
+    let upload_handle = upload.handle.clone();
     let permit = control
         .try_admit()
         .map_err(|_| "app control busy during builtin install".to_owned())?;
@@ -257,14 +295,33 @@ async fn install_one_builtin_app(
             .candidate(&install_owner)
             .map_err(|error| format!("candidate failed: {error:?}"))?
             .clone();
-        install_store
-            .begin_first_app_install(
-                &install_owner,
-                &install_req_id,
-                candidate,
-                AppOperationBudget::from_supervisor(|| false),
-            )
-            .map_err(|error| format!("begin_first_app_install failed: {error:?}"))
+        let budget = || AppOperationBudget::from_supervisor(|| false);
+        if let Some(target) = update_target {
+            let digest = candidate.release_metadata().package_digest.clone();
+            install_store
+                .reserve_app_install(
+                    &install_owner,
+                    &install_req_id,
+                    crate::durable_state::app_installation_operations::InstallInput {
+                        source: Default::default(),
+                        expected_upload_digest: None,
+                        session_id: "builtin".into(),
+                        upload_handle,
+                        update: Some(target),
+                        deployment: None,
+                    },
+                    &digest,
+                    budget(),
+                )
+                .map_err(|error| format!("reserve_app_install upgrade failed: {error:?}"))?;
+            install_store
+                .complete_app_install_preparation(&install_owner, &install_req_id, candidate, budget())
+                .map_err(|error| format!("complete_app_install_preparation failed: {error:?}"))
+        } else {
+            install_store
+                .begin_first_app_install(&install_owner, &install_req_id, candidate, budget())
+                .map_err(|error| format!("begin_first_app_install failed: {error:?}"))
+        }
     })
     .await
     .map_err(|_| "builtin install task panicked".to_owned())??;

@@ -17,17 +17,59 @@ use crate::runtime::app_lifecycle::EventConfig;
 use base64::Engine;
 use chariox_app_package::VerifiedApp;
 use chariox_app_runtime::wire::RemoteError;
-use chariox_app_runtime::worker_peer::BrokerRequest;
+use chariox_app_runtime::worker_peer::{BrokerCancellation, BrokerRequest};
 use chariox_app_runtime::worker_process::PrivateData;
 use policy::AppTcpPolicy;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use stream::{ManagedStream, ReadOutcome, StreamTransport, TlsTransport};
 use tokio::net::TcpStream;
 use zeroize::Zeroizing;
+
+/// Process-wide registry mapping `(owner, installation, account_label)` to live
+/// bound `ManagedStream` instances so revoking or replacing an account binding
+/// immediately clears secret substitutions and aborts live streams.
+fn account_stream_registry(
+) -> &'static Mutex<BTreeMap<(String, String, String), Vec<Weak<ManagedStream>>>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<(String, String, String), Vec<Weak<ManagedStream>>>>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub(crate) fn register_account_stream(
+    owner: &str,
+    installation: &str,
+    account: &str,
+    stream: &Arc<ManagedStream>,
+) {
+    let mut guard = account_stream_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = guard
+        .entry((owner.to_owned(), installation.to_owned(), account.to_owned()))
+        .or_default();
+    entry.retain(|weak| weak.strong_count() > 0);
+    entry.push(Arc::downgrade(stream));
+}
+
+pub(crate) fn fence_account_streams(owner: &str, installation: &str, account: &str) {
+    let streams = {
+        let mut guard = account_stream_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&(owner.to_owned(), installation.to_owned(), account.to_owned()))
+    };
+    if let Some(list) = streams {
+        for weak in list {
+            if let Some(stream) = weak.upgrade() {
+                stream.fence_account_revocation();
+            }
+        }
+    }
+}
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -88,7 +130,18 @@ struct AppTcpBrokerInner {
     policy: Option<Arc<AppTcpPolicy>>,
     vault: Arc<dyn TcpAccountVault>,
     streams: Mutex<BTreeMap<String, Arc<ManagedStream>>>,
+    inflight_connects: std::sync::atomic::AtomicUsize,
     draining: std::sync::atomic::AtomicBool,
+}
+
+struct InflightConnectGuard(Arc<AppTcpBrokerInner>);
+
+impl Drop for InflightConnectGuard {
+    fn drop(&mut self) {
+        self.0
+            .inflight_connects
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl AppTcpBroker {
@@ -112,6 +165,7 @@ impl AppTcpBroker {
             policy,
             vault: context.vault,
             streams: Mutex::new(BTreeMap::new()),
+            inflight_connects: std::sync::atomic::AtomicUsize::new(0),
             draining: std::sync::atomic::AtomicBool::new(false),
         });
         Ok(Self { inner })
@@ -167,7 +221,7 @@ impl AppTcpBroker {
             "tcp.upgrade_tls" => self.handle_upgrade_tls(&policy, request.params).await,
             "tcp.bind_account" => self.handle_bind_account(request.params).await,
             "tcp.write" => self.handle_write(request.params).await,
-            "tcp.read" => self.handle_read(request.params).await,
+            "tcp.read" => self.handle_read(request.params, request.cancellation).await,
             "tcp.close" => self.handle_close(request.params).await,
             _ => Err(remote("METHOD_UNAVAILABLE", "TCP/DNS method is unavailable")),
         }
@@ -229,19 +283,25 @@ impl AppTcpBroker {
         policy
             .check_tls_mode(params.tls)
             .map_err(|(c, m)| remote(c, m))?;
-        {
+        let _connect_guard = {
             let streams = self
                 .inner
                 .streams
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if streams.len() >= MAX_STREAMS_PER_WORKER {
+            let inflight = self
+                .inner
+                .inflight_connects
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let guard = InflightConnectGuard(Arc::clone(&self.inner));
+            if streams.len() + inflight + 1 > MAX_STREAMS_PER_WORKER {
                 return Err(remote(
                     "STREAM_LIMIT_EXCEEDED",
                     "Too many concurrent TCP streams",
                 ));
             }
-        }
+            guard
+        };
         let connect_timeout = params
             .timeout_ms
             .map(|ms| Duration::from_millis(ms.clamp(500, 60_000)))
@@ -428,6 +488,12 @@ impl AppTcpBroker {
             rand::random::<u64>()
         );
         stream.bind_account_secret(&placeholder, &secret, effective_user.as_deref());
+        register_account_stream(
+            &self.inner.owner,
+            &self.inner.installation,
+            &binding.account,
+            &stream,
+        );
         Ok(json!({
             "placeholder": placeholder,
             "username": effective_user,
@@ -454,7 +520,11 @@ impl AppTcpBroker {
         Ok(json!({ "written": raw_bytes.len() }))
     }
 
-    async fn handle_read(&self, params: Value) -> Result<Value, RemoteError> {
+    async fn handle_read(
+        &self,
+        params: Value,
+        mut cancellation: BrokerCancellation,
+    ) -> Result<Value, RemoteError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
@@ -465,10 +535,17 @@ impl AppTcpBroker {
             timeout_ms: u64,
         }
         let params: Params = parse_params(params)?;
+        if cancellation.is_cancelled() {
+            return Err(remote("CANCELLED", "tcp.read cancelled"));
+        }
         let stream = self.get_stream(&params.stream_id)?;
         let timeout = Duration::from_millis(params.timeout_ms.clamp(50, READ_MAX_TIMEOUT_MS));
         match stream
-            .read_some(params.max_bytes.clamp(1, 65_536), timeout)
+            .read_some_cancellable(
+                params.max_bytes.clamp(1, 65_536),
+                timeout,
+                cancellation.cancelled(),
+            )
             .await
             .map_err(|(c, m)| remote(c, m))?
         {

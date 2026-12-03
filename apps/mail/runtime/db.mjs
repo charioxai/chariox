@@ -526,9 +526,17 @@ export class MailDatabase {
 
   listFolderCachedUids(folderId) {
     return this.db
-      .prepare('SELECT uid FROM messages WHERE folder_id = ? ORDER BY uid ASC')
+      .prepare('SELECT uid FROM messages WHERE folder_id = ? AND uid > 0 ORDER BY uid ASC')
       .all(folderId)
       .map((r) => Number(r.uid));
+  }
+
+  nextLocalTempUid(folderId) {
+    const row = this.db
+      .prepare('SELECT MIN(uid) AS min_uid FROM messages WHERE folder_id = ?')
+      .get(folderId);
+    const min = row?.min_uid != null ? Number(row.min_uid) : 0;
+    return Math.min(0, min) - 1;
   }
 
   upsertMessage(msg, body = null, attachments = []) {
@@ -931,7 +939,7 @@ export class MailDatabase {
       .run(
         entry.id,
         entry.accountId,
-        entry.identityId,
+        entry.identityId ?? '',
         entry.vaultBindingId ?? '',
         entry.draftId ?? null,
         entry.draftVersion ?? null,
@@ -1064,6 +1072,32 @@ export class MailDatabase {
     }));
   }
 
+  claimOutboxRowForSend(
+    id,
+    { allowedStatuses = ['queued'], rfc822MessageId = null, recipientOutcomes = null, vaultBindingId = null } = {},
+  ) {
+    const placeholders = allowedStatuses.map(() => '?').join(',');
+    const sets = ["status = 'sending'", 'attempts = attempts + 1'];
+    const params = [];
+    if (rfc822MessageId !== null) {
+      sets.push('rfc822_message_id = ?');
+      params.push(rfc822MessageId);
+    }
+    if (recipientOutcomes !== null) {
+      sets.push('recipient_outcomes_json = ?');
+      params.push(JSON.stringify(recipientOutcomes));
+    }
+    if (vaultBindingId !== null) {
+      sets.push('vault_binding_id = ?');
+      params.push(vaultBindingId);
+    }
+    params.push(id, ...allowedStatuses);
+    const res = this.db
+      .prepare(`UPDATE outbox SET ${sets.join(', ')} WHERE id = ? AND status IN (${placeholders})`)
+      .run(...params);
+    return Number(res.changes ?? 0) === 1;
+  }
+
   getPendingOpByUndoToken(undoToken) {
     const r = this.db.prepare('SELECT * FROM pending_ops WHERE undo_token = ?').get(undoToken);
     if (!r) return null;
@@ -1076,6 +1110,32 @@ export class MailDatabase {
       undoToken: r.undo_token,
       status: r.status,
     };
+  }
+
+  listPendingOpsByUndoToken(undoToken) {
+    return this.db
+      .prepare('SELECT * FROM pending_ops WHERE undo_token = ? ORDER BY created_at_ms ASC')
+      .all(undoToken)
+      .map((r) => ({
+        id: r.id,
+        accountId: r.account_id,
+        opType: r.op_type,
+        payload: JSON.parse(r.payload_json),
+        inverse: JSON.parse(r.inverse_json),
+        undoToken: r.undo_token,
+        status: r.status,
+      }));
+  }
+
+  cancelPendingOp(id) {
+    const res = this.db
+      .prepare("UPDATE pending_ops SET status = 'cancelled' WHERE id = ? AND status = 'pending'")
+      .run(id);
+    return Number(res.changes ?? 0) === 1;
+  }
+
+  updatePendingOpInverse(id, inverse) {
+    this.db.prepare('UPDATE pending_ops SET inverse_json = ? WHERE id = ?').run(JSON.stringify(inverse), id);
   }
 
   markPendingOpDone(id) {

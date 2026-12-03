@@ -191,10 +191,27 @@ export class MailOutboxService {
    * - Durably `queued` rows retry automatically.
    */
   async reconcileOutbox({ retryQueued = true, ignoreBackoff = false } = {}) {
+    const prev = this._reconcileLock || Promise.resolve();
+    let release;
+    const gate = new Promise((r) => {
+      release = r;
+    });
+    this._reconcileLock = prev.then(() => gate);
+    await prev;
+    try {
+      return await this.#reconcileOutboxSerialized({ retryQueued, ignoreBackoff });
+    } finally {
+      release();
+    }
+  }
+
+  async #reconcileOutboxSerialized({ retryQueued = true, ignoreBackoff = false } = {}) {
     const rows = this.db.listOutbox(['sending', 'queued']);
     const report = [];
 
-    for (const row of rows) {
+    for (const snap of rows) {
+      const row = this.db.getOutboxRow(snap.id);
+      if (!row) continue;
       if (row.status === 'sending') {
         const alreadySent = await this.#checkAlreadyInSent(row);
         const outcomes = Object.keys(row.recipientOutcomes || {}).length > 0
@@ -296,35 +313,46 @@ export class MailOutboxService {
       : initRecipientOutcomes(row.snapshot);
     const before = summarizeOutcomes(outcomes);
 
-    let attemptRecipients;
-    if (retryRejectedOnly || row.status === 'partial_failure') {
-      attemptRecipients = [...before.retryable, ...before.pending];
-      if (attemptRecipients.length === 0) {
-        // Nothing retryable remains; keep exact state without duplicate send.
-        return {
-          outboxId,
-          sent: before.permanent.length === 0 && before.accepted.length > 0,
-          partial: before.accepted.length > 0 && before.permanent.length > 0,
-          queuedOffline: false,
-          status: row.status,
-          accepted: before.accepted,
-          rejected: before.rejected,
-          recipientOutcomes: outcomes,
-          messageId: row.rfc822MessageId,
-        };
-      }
-    } else {
-      attemptRecipients = before.pending.length > 0
-        ? [...before.pending, ...before.retryable]
-        : Object.keys(outcomes);
+    // Never re-send to already-accepted or permanently-rejected recipients.
+    const attemptRecipients = [...before.pending, ...before.retryable];
+    if (attemptRecipients.length === 0) {
+      return {
+        outboxId,
+        sent: before.permanent.length === 0 && before.accepted.length > 0,
+        partial: before.accepted.length > 0 && before.permanent.length > 0,
+        queuedOffline: false,
+        status: row.status,
+        accepted: before.accepted,
+        rejected: before.rejected,
+        recipientOutcomes: outcomes,
+        messageId: row.rfc822MessageId,
+      };
     }
 
     const rfc822MessageId = row.rfc822MessageId || generateRfc822MessageId(row.snapshot.from);
-    this.db.updateOutboxStatus(outboxId, 'sending', {
+    const allowedStatuses = confirmRebind
+      ? ['queued', 'paused_rebind', 'partial_failure', 'uncertain']
+      : retryRejectedOnly
+        ? ['queued', 'partial_failure']
+        : ['queued', 'partial_failure'];
+    const claimed = this.db.claimOutboxRowForSend(outboxId, {
+      allowedStatuses,
       rfc822MessageId,
       recipientOutcomes: outcomes,
-      incrementAttempts: true,
+      vaultBindingId: confirmRebind && account.vaultBindingId ? account.vaultBindingId : null,
     });
+    if (!claimed) {
+      const latest = this.db.getOutboxRow(outboxId);
+      return {
+        outboxId,
+        sent: latest?.status === 'sent',
+        partial: latest?.status === 'partial_failure',
+        queuedOffline: latest?.status === 'queued',
+        status: latest?.status ?? row.status,
+        skippedConcurrent: true,
+        messageId: latest?.rfc822MessageId ?? rfc822MessageId,
+      };
+    }
 
     const isSubsetRetry = attemptRecipients.length < Object.keys(outcomes).length;
     const mailOptions = buildNodemailerOptions(row.snapshot, {

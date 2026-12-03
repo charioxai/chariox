@@ -299,6 +299,7 @@ enum StreamCmd {
 
 enum ReadItem {
     Data(Vec<u8>),
+    TlsBoundary,
     Eof,
     Error(String),
     Fenced,
@@ -368,7 +369,40 @@ impl ManagedStream {
         server_name: ServerName<'static>,
         timeout: Duration,
     ) -> Result<(), (&'static str, String)> {
-        let (tx, rx) = oneshot::channel();
+        // Hold both read locks across the upgrade so no unread pre-TLS plaintext
+        // can ever be handed to the App after STARTTLS completes (response-injection guard).
+        let mut buf = self.read_buffer.lock().await;
+        if !buf.is_empty() {
+            buf.clear();
+            drop(buf);
+            self.trigger_abort();
+            return Err((
+                "STARTTLS_BUFFER_NOT_EMPTY",
+                "Refusing STARTTLS with unread buffered plaintext".to_string(),
+            ));
+        }
+        let mut rx = self.read_rx.lock().await;
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                ReadItem::Data(d) if !d.is_empty() => {
+                    drop(rx);
+                    drop(buf);
+                    self.trigger_abort();
+                    return Err((
+                        "STARTTLS_BUFFER_NOT_EMPTY",
+                        "Refusing STARTTLS with unread queued plaintext".to_string(),
+                    ));
+                }
+                ReadItem::Data(_) | ReadItem::TlsBoundary => {}
+                ReadItem::Eof | ReadItem::Fenced => {
+                    return Err(("STREAM_CLOSED", "TCP stream closed before STARTTLS".to_string()));
+                }
+                ReadItem::Error(err) => {
+                    return Err(("IO_ERROR", format!("TCP error before STARTTLS: {err}")));
+                }
+            }
+        }
+        let (tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(StreamCmd::UpgradeTls {
                 config,
@@ -377,16 +411,61 @@ impl ManagedStream {
                 reply: tx,
             })
             .map_err(|_| ("STREAM_CLOSED", "TCP stream is closed".to_string()))?;
-        rx.await
-            .map_err(|_| ("STREAM_CLOSED", "TCP stream closed during STARTTLS".to_string()))?
+        reply_rx
+            .await
+            .map_err(|_| ("STREAM_CLOSED", "TCP stream closed during STARTTLS".to_string()))??;
+        // Drain up to the FIFO TlsBoundary emitted by the actor right after
+        // handshake completion (and before reading any TLS bytes). Any Data
+        // item preceding TlsBoundary was pre-TLS plaintext -> fail closed.
+        while let Some(item) = rx.recv().await {
+            match item {
+                ReadItem::TlsBoundary => return Ok(()),
+                ReadItem::Data(d) if !d.is_empty() => {
+                    drop(rx);
+                    drop(buf);
+                    self.trigger_abort();
+                    return Err((
+                        "STARTTLS_BUFFER_NOT_EMPTY",
+                        "Refusing STARTTLS with plaintext buffered during upgrade".to_string(),
+                    ));
+                }
+                ReadItem::Data(_) => {}
+                ReadItem::Eof | ReadItem::Fenced => {
+                    return Err(("STREAM_CLOSED", "TCP stream closed during STARTTLS".to_string()));
+                }
+                ReadItem::Error(err) => {
+                    return Err(("IO_ERROR", format!("TCP error during STARTTLS: {err}")));
+                }
+            }
+        }
+        Err(("STREAM_CLOSED", "TCP stream closed during STARTTLS".to_string()))
     }
 
+    #[cfg(test)]
     pub(crate) async fn read_some(
         &self,
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<ReadOutcome, (&'static str, String)> {
-        let mut buf = self.read_buffer.lock().await;
+        self.read_some_cancellable(max_bytes, timeout, std::future::pending::<()>())
+            .await
+    }
+
+    pub(crate) async fn read_some_cancellable<F>(
+        &self,
+        max_bytes: usize,
+        timeout: Duration,
+        cancel: F,
+    ) -> Result<ReadOutcome, (&'static str, String)>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        tokio::pin!(cancel);
+        let mut buf = tokio::select! {
+            biased;
+            _ = &mut cancel => return Err(("CANCELLED", "tcp.read cancelled".to_string())),
+            guard = self.read_buffer.lock() => guard,
+        };
         if !buf.is_empty() {
             let take = max_bytes.min(buf.len());
             let chunk: Vec<u8> = buf.drain(..take).collect();
@@ -394,22 +473,38 @@ impl ManagedStream {
         }
         drop(buf);
 
-        let mut rx = self.read_rx.lock().await;
-        match tokio::time::timeout(timeout, rx.recv()).await {
-            Ok(Some(ReadItem::Data(mut data))) => {
-                if data.len() > max_bytes {
-                    let rest = data.split_off(max_bytes);
-                    self.read_buffer.lock().await.extend_from_slice(&rest);
+        let mut rx = tokio::select! {
+            biased;
+            _ = &mut cancel => return Err(("CANCELLED", "tcp.read cancelled".to_string())),
+            guard = self.read_rx.lock() => guard,
+        };
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = &mut cancel => return Err(("CANCELLED", "tcp.read cancelled".to_string())),
+                res = tokio::time::timeout(timeout, rx.recv()) => res,
+            };
+            match next {
+                Ok(Some(ReadItem::TlsBoundary)) => continue,
+                Ok(Some(ReadItem::Data(mut data))) => {
+                    if data.len() > max_bytes {
+                        let rest = data.split_off(max_bytes);
+                        self.read_buffer.lock().await.extend_from_slice(&rest);
+                    }
+                    return Ok(ReadOutcome::Data(self.scrub_inbound(data)));
                 }
-                Ok(ReadOutcome::Data(self.scrub_inbound(data)))
+                Ok(Some(ReadItem::Eof)) | Ok(None) => return Ok(ReadOutcome::Eof),
+                Ok(Some(ReadItem::Fenced)) => {
+                    return Err((
+                        "STREAM_CLOSED",
+                        "Stream was closed by kernel revocation fence".to_string(),
+                    ));
+                }
+                Ok(Some(ReadItem::Error(err))) => {
+                    return Err(("IO_ERROR", format!("tcp.read failed: {err}")));
+                }
+                Err(_) => return Ok(ReadOutcome::TimedOut),
             }
-            Ok(Some(ReadItem::Eof)) | Ok(None) => Ok(ReadOutcome::Eof),
-            Ok(Some(ReadItem::Fenced)) => Err((
-                "STREAM_CLOSED",
-                "Stream was closed by kernel revocation fence".to_string(),
-            )),
-            Ok(Some(ReadItem::Error(err))) => Err(("IO_ERROR", format!("tcp.read failed: {err}"))),
-            Err(_) => Ok(ReadOutcome::TimedOut),
         }
     }
 
@@ -473,8 +568,20 @@ impl ManagedStream {
     pub(crate) fn trigger_abort(&self) {
         let _ = self.abort_tx.send(true);
     }
+
+    /// Immediately clears all Vault secret substitution pairs and aborts the
+    /// live TCP/TLS stream when an account binding is revoked or replaced.
+    pub(crate) fn fence_account_revocation(&self) {
+        self.substitutions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pairs
+            .clear();
+        self.trigger_abort();
+    }
 }
 
+#[derive(Debug)]
 pub(crate) enum ReadOutcome {
     Data(Vec<u8>),
     Eof,
@@ -518,6 +625,7 @@ async fn run_stream_actor(
                             StreamTransport::Tls(tls) => {
                                 transport = StreamTransport::Tls(tls);
                                 is_tls.store(true, Ordering::SeqCst);
+                                let _ = read_tx.send(ReadItem::TlsBoundary).await;
                                 let _ = reply.send(Ok(()));
                                 continue;
                             }
@@ -530,6 +638,7 @@ async fn run_stream_actor(
                             Ok(Ok(tls)) => {
                                 transport = StreamTransport::Tls(Box::new(tls));
                                 is_tls.store(true, Ordering::SeqCst);
+                                let _ = read_tx.send(ReadItem::TlsBoundary).await;
                                 let _ = reply.send(Ok(()));
                             }
                             Ok(Err(err)) => {
@@ -580,6 +689,7 @@ async fn run_stream_actor(
                                     StreamTransport::Tls(tls) => {
                                         transport = StreamTransport::Tls(tls);
                                         is_tls.store(true, Ordering::SeqCst);
+                                        let _ = read_tx.send(ReadItem::TlsBoundary).await;
                                         let _ = reply.send(Ok(()));
                                         continue;
                                     }
@@ -592,6 +702,7 @@ async fn run_stream_actor(
                                     Ok(Ok(tls)) => {
                                         transport = StreamTransport::Tls(Box::new(tls));
                                         is_tls.store(true, Ordering::SeqCst);
+                                        let _ = read_tx.send(ReadItem::TlsBoundary).await;
                                         let _ = reply.send(Ok(()));
                                     }
                                     Ok(Err(err)) => {

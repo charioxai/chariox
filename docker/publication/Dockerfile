@@ -123,8 +123,8 @@ COPY --from=rust-builder /opt/chariox/target/release/chariox-kernel /usr/local/b
 COPY docker/publication/entrypoint.sh /usr/local/bin/chariox-publication-container
 COPY docker/publication/wait-for-tcp.mjs /usr/local/bin/chariox-wait-for-tcp.mjs
 RUN chmod +x /usr/local/bin/chariox-publication-container /usr/local/bin/chariox-wait-for-tcp.mjs \
-  && mkdir -p /var/lib/chariox \
-  && chmod 755 /var/lib/chariox \
+  && mkdir -p /var/lib/chariox /usr/local/share/chariox/apps \
+  && chmod 755 /var/lib/chariox /usr/local/share/chariox/apps \
   && chown -R root:root /opt/chariox \
   && chmod -R go-w /opt/chariox \
   && chown -R chariox:chariox /home/chariox \

@@ -96,9 +96,23 @@ export class MailSyncEngine {
       let totalNew = 0;
       let totalPurged = 0;
       for (const folder of foldersToSync) {
-        const res = await this.syncFolder(account, folder, client);
-        totalNew += res.newMessages;
-        totalPurged += res.purged;
+        try {
+          const res = await this.syncFolder(account, folder, client);
+          totalNew += res.newMessages;
+          totalPurged += res.purged;
+        } catch (folderErr) {
+          const msg = String(folderErr?.responseText || folderErr?.message || '');
+          const isMissingMailbox = /NONEXISTENT|TRYCREATE|doesn't exist|no such mailbox/i.test(msg);
+          if (isMissingMailbox && folder.specialUse !== 'inbox' && folder.path.toUpperCase() !== 'INBOX') {
+            this.log?.write?.(
+              'warn',
+              'skipping missing non-inbox folder during sync',
+              JSON.stringify({ accountId, folder: folder.path, error: msg }),
+            );
+            continue;
+          }
+          throw folderErr;
+        }
       }
 
       this.db.setAccountStatus(accountId, 'connected', null);
@@ -143,16 +157,25 @@ export class MailSyncEngine {
 
       let purged = 0;
       // Offline expunge reconciliation using explicit RFC 3501 UID search-key.
+      // Never purge cached messages when `client.search` returns a non-array (e.g. `false` on NO/BAD).
       if (!isInitialBackfill && !resetDone) {
         const cachedUids = this.db.listFolderCachedUids(folder.id);
         if (cachedUids.length > 0) {
           const minUid = cachedUids[0];
           const maxUid = cachedUids[cachedUids.length - 1];
           const found = await client.search({ uid: `${minUid}:${maxUid}` }, { uid: true });
-          const serverUids = new Set(Array.isArray(found) ? found : []);
-          const expunged = cachedUids.filter((u) => !serverUids.has(u));
-          if (expunged.length > 0) {
-            purged += this.db.purgeExpungedUids(folder.id, expunged);
+          if (Array.isArray(found)) {
+            const serverUids = new Set(found);
+            const expunged = cachedUids.filter((u) => !serverUids.has(u));
+            if (expunged.length > 0) {
+              purged += this.db.purgeExpungedUids(folder.id, expunged);
+            }
+          } else {
+            this.log?.write?.(
+              'warn',
+              'skipping expunge reconciliation after non-array IMAP SEARCH response',
+              JSON.stringify({ accountId: account.id, folder: folder.path }),
+            );
           }
         }
       }
@@ -476,12 +499,13 @@ export class MailSyncEngine {
             lock.release();
           }
         } else if (op.opType === 'move') {
-          const { sourceFolder, sourceUidValidity, targetFolder, uids } = op.payload;
+          const { sourceFolder, sourceUidValidity, targetFolder, uids, items = [] } = op.payload;
           if (!uids?.length) {
             this.db.markPendingOpDone(op.id);
             continue;
           }
           const lock = await opClient.getMailboxLock(sourceFolder);
+          let moveRes = null;
           try {
             const currentUidValidity = Number(opClient.mailbox?.uidValidity ?? 0);
             if (sourceUidValidity && currentUidValidity && currentUidValidity !== sourceUidValidity) {
@@ -489,9 +513,43 @@ export class MailSyncEngine {
               this.onChange('pending_op_dropped_uid_validity', { opId: op.id, folderPath: sourceFolder });
               continue;
             }
-            await opClient.messageMove(uids.join(','), targetFolder, { uid: true });
+            moveRes = await opClient.messageMove(uids.join(','), targetFolder, { uid: true });
           } finally {
             lock.release();
+          }
+          // Reconcile destination UIDs from IMAP COPYUID/MOVE uidMap so moved rows carry
+          // their real server UID (or drop temp placeholder row so next sync fetches real UID
+          // cleanly with zero duplicates and zero stale-UID collision).
+          const uidMap = moveRes?.uidMap;
+          const lookupNewUid = (oldUid) => {
+            if (!uidMap) return null;
+            if (uidMap instanceof Map) {
+              const v = uidMap.get(oldUid) ?? uidMap.get(String(oldUid));
+              return Number(v) > 0 ? Number(v) : null;
+            }
+            const v = uidMap[oldUid] ?? uidMap[String(oldUid)];
+            return Number(v) > 0 ? Number(v) : null;
+          };
+          const movedUids = {};
+          const touched = new Set();
+          for (const item of items) {
+            const newUid = lookupNewUid(item.sourceUid);
+            if (newUid) {
+              this.db.db.prepare('UPDATE messages SET uid = ? WHERE id = ?').run(newUid, item.messageId);
+              movedUids[item.messageId] = newUid;
+            } else {
+              // Server did not return COPYUID: delete temporary negative-UID row so next sync
+              // populates the real destination row without creating a duplicate.
+              const row = this.db.getMessageById(item.messageId);
+              if (row && Number(row.uid) <= 0) {
+                this.db.db.prepare('DELETE FROM messages WHERE id = ? AND uid <= 0').run(item.messageId);
+                touched.add(row.folderId);
+              }
+            }
+          }
+          for (const fid of touched) this.db.recomputeFolderCounts(fid);
+          if (op.inverse && Object.keys(movedUids).length > 0) {
+            this.db.updatePendingOpInverse(op.id, { ...op.inverse, movedUids });
           }
         } else if (op.opType === 'delete_permanent') {
           const { folderPath, sourceUidValidity, uids } = op.payload;

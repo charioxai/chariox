@@ -328,7 +328,7 @@ fn apply(connection: &mut Connection, command: AccountCommand) -> Result<(), &'s
                             rand::random::<u64>()
                         );
                     }
-                } else if next_binding_id.is_empty() {
+                } else {
                     next_binding_id = prev_binding_id;
                 }
             }
@@ -398,36 +398,79 @@ mod tests {
     }
 
     #[test]
-    fn bindings_are_scoped_to_owner_and_installation_and_replace_cleanly() {
-        let root =
-            std::env::temp_dir().join(format!("chariox-acc-{:016x}", rand::random::<u64>()));
+    fn bindings_are_per_installation_replaceable_bounded_and_revocable() {
+        let root = std::env::temp_dir().join(format!(
+            "chariox-app-accounts-{:016x}",
+            rand::random::<u64>()
+        ));
         std::fs::create_dir(&root).unwrap();
         let store = DurableKernelStateStore::open_owned(root.join("kernel.sqlite")).unwrap();
-        store
-            .app_account_command(AccountCommand::Bind {
+        let bind = |installation: &str, account: &str, allow| {
+            store.app_account_command(AccountCommand::Bind {
                 owner: "alice".into(),
-                installation: "github".into(),
-                binding: binding("work", RouteSafety::Read),
+                installation: installation.into(),
+                binding: binding(account, allow),
             })
-            .unwrap();
-        store
-            .app_account_command(AccountCommand::Bind {
-                owner: "alice".into(),
-                installation: "github".into(),
-                binding: binding("work", RouteSafety::Destructive),
-            })
-            .unwrap();
-        let list = store.app_accounts("alice", "github").unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].allow, RouteSafety::Destructive);
+        };
+        bind("github", "work", RouteSafety::Read).unwrap();
+        let first_list = store.app_accounts("alice", "github").unwrap();
+        assert_eq!(first_list.len(), 1);
+        let initial_binding_id = first_list[0].vault_binding_id.clone();
+        assert!(!initial_binding_id.is_empty());
+
+        // Identical credential + endpoints re-grant preserves vault_binding_id.
+        bind("github", "work", RouteSafety::Write).unwrap();
+        let mut expected = binding("work", RouteSafety::Write);
+        expected.vault_binding_id = initial_binding_id.clone();
+        assert_eq!(store.app_accounts("alice", "github").unwrap(), vec![expected]);
+        assert!(store.app_accounts("alice", "todo").unwrap().is_empty());
         assert!(store.app_accounts("bob", "github").unwrap().is_empty());
+
+        // Changing credential rotates vault_binding_id.
+        let mut rotated = binding("work", RouteSafety::Write);
+        rotated.vault_credential_id = "entry-work-v2".into();
         store
-            .app_account_command(AccountCommand::Revoke {
+            .app_account_command(AccountCommand::Bind {
                 owner: "alice".into(),
                 installation: "github".into(),
-                account: "work".into(),
+                binding: rotated,
             })
             .unwrap();
+        let after_rotate = store.app_accounts("alice", "github").unwrap();
+        assert_ne!(after_rotate[0].vault_binding_id, initial_binding_id);
+
+        for index in 1..MAX_ACCOUNTS {
+            bind("github", &format!("extra-{index}"), RouteSafety::Read).unwrap();
+        }
+        assert_eq!(
+            bind("github", "one-too-many", RouteSafety::Read),
+            Err("LIMIT_EXCEEDED")
+        );
+        // Changing an existing account is not a new one.
+        bind("github", "work", RouteSafety::Destructive).unwrap();
+        let revoke = |account: &str| {
+            store.app_account_command(AccountCommand::Revoke {
+                owner: "alice".into(),
+                installation: "github".into(),
+                account: account.into(),
+            })
+        };
+        revoke("work").unwrap();
+        assert_eq!(revoke("work"), Err("NOT_FOUND"));
+        // Bindings end with the active release.
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO app_installations(installation_id,app_id,owner_id,generation,allocated_generation,active_json)
+                 VALUES('github','com.chariox.github','alice',1,1,'{}')",
+            )
+            .unwrap();
+        forget_inactive(&connection, "alice", "github").unwrap();
+        assert!(!store.app_accounts("alice", "github").unwrap().is_empty());
+        connection
+            .execute_batch("UPDATE app_installations SET active_json=NULL")
+            .unwrap();
+        forget_inactive(&connection, "alice", "github").unwrap();
         assert!(store.app_accounts("alice", "github").unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);
     }

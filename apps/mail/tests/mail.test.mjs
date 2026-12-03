@@ -9,7 +9,11 @@ import {
   parseAutoconfigXml,
   parseExchangeAutodiscoverXml,
 } from '../runtime/autoconfig.mjs';
-import { createBrokerImapClient, createBrokerSmtpTransport } from '../runtime/broker-transport.mjs';
+import {
+  createBrokerImapClient,
+  createBrokerSmtpTransport,
+  decodeChunkedBody,
+} from '../runtime/broker-transport.mjs';
 import {
   canonicalJson,
   computeMessageDigest,
@@ -1480,6 +1484,195 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     const loadedAtt = db.getMessageAttachments('msg-att-bind');
     assert.equal(loadedAtt.length, 1);
     assert.equal(loadedAtt[0].filename, 'note.txt');
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('prevents stale UID collision on move, rejects fake archive/trash folders, serializes concurrent outbox sends, guards failed SEARCH, and undoes on server', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-mail-r2-'));
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'r2',
+      email: 'r2@example.com',
+      vaultAccountLabel: 'r2',
+      vaultBindingId: 'vb-r2',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    const inbox = db.upsertFolder({ accountId: 'r2', path: 'INBOX', specialUse: 'inbox', uidValidity: 100, uidNext: 50 });
+    const trash = db.upsertFolder({ accountId: 'r2', path: 'Trash', specialUse: 'trash', uidValidity: 200, uidNext: 50 });
+    const allMail = db.upsertFolder({ accountId: 'r2', path: '[Gmail]/All Mail', specialUse: 'all', uidValidity: 300, uidNext: 50 });
+
+    const seedMsg = (id, folderId, uid, subject, flags = []) => {
+      db.upsertMessage(
+        {
+          id,
+          occurrenceId: `evt1.1.${id}`,
+          accountId: 'r2',
+          folderId,
+          uid,
+          threadId: `thr-${id}`,
+          subject,
+          from: { name: 'A', address: 'a@example.com' },
+          to: [{ name: 'R2', address: 'r2@example.com' }],
+          dateMs: Date.now(),
+          snippet: subject,
+          flags,
+        },
+        { textBody: subject },
+      );
+    };
+    seedMsg('inbox-42', inbox.id, 42, 'Inbox 42');
+    seedMsg('trash-42', trash.id, 42, 'Unrelated Trash 42');
+
+    let sendCalls = 0;
+    const outbox = new MailOutboxService({
+      db,
+      tcp: null,
+      createSmtpTransport: () => ({
+        authState: { user: 'r2@example.com', pass: 'ph' },
+        transporter: {
+          async sendMail(opts) {
+            sendCalls += 1;
+            await new Promise((r) => setTimeout(r, 35));
+            return { messageId: opts.messageId, accepted: ['x@example.com'], rejected: [] };
+          },
+        },
+      }),
+    });
+    const syncCalls = { moves: [], flags: [] };
+    const sync = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: {},
+      createImapClient: () => ({
+        mailbox: { uidValidity: 100, uidNext: 50, highestModseq: '0' },
+        async connect() {},
+        async logout() {},
+        async getMailboxLock(fp) {
+          this.mailbox = { uidValidity: fp === 'INBOX' ? 100 : fp === 'Trash' ? 200 : 300, uidNext: 50 };
+          return { release() {} };
+        },
+        async messageMove(seq, target) {
+          syncCalls.moves.push({ seq, target });
+          return { uidMap: new Map([[42, 901]]) };
+        },
+        async messageFlagsAdd(seq, flags) {
+          syncCalls.flags.push({ op: 'add', seq, flags });
+        },
+        async messageFlagsRemove(seq, flags) {
+          syncCalls.flags.push({ op: 'remove', seq, flags });
+        },
+        async search() {
+          return false; // Simulate NO/BAD IMAP SEARCH response!
+        },
+        async *fetch() {},
+      }),
+    });
+    const actions = new MailActions({
+      db,
+      sync,
+      outbox,
+      uiActions: loadUiActionsFromDisk(path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')),
+    });
+
+    // P1 #5: Moving INBOX UID 42 to Trash assigns negative temp UID (no UNIQUE collision with Trash UID 42).
+    const delRes = actions.mailDelete({ messageIds: ['inbox-42'] });
+    const movedLocal = db.getMessageById('inbox-42');
+    assert.equal(movedLocal.folder, 'Trash');
+    assert.ok(movedLocal.uid < 0, `expected negative temp UID, got ${movedLocal.uid}`);
+    // Permanent delete before server UID confirmation is refused (never expunges unrelated Trash UID 42!).
+    assert.throws(
+      () => actions.mailDeletePermanent({ messageIds: ['inbox-42'] }),
+      (e) => e.code === 'PENDING_MOVE_UID_UNKNOWN',
+    );
+    // Flushing pending move updates row to real destination UID 901 from uidMap.
+    await sync.flushPendingOps('r2');
+    assert.equal(db.getMessageById('inbox-42').uid, 901);
+    assert.equal(db.getMessageById('trash-42').uid, 42);
+
+    // P2 #12: Undoing an already-flushed move enqueues inverse move using real destination UID 901!
+    const undoMoved = actions.mailUndo({ undoToken: delRes.undoToken });
+    assert.equal(undoMoved.undone, true);
+    const pendingAfterUndo = db.listPendingOps('r2');
+    assert.equal(pendingAfterUndo.length, 1);
+    assert.equal(pendingAfterUndo[0].payload.sourceFolder, 'Trash');
+    assert.equal(pendingAfterUndo[0].payload.targetFolder, 'INBOX');
+    assert.deepEqual(pendingAfterUndo[0].payload.uids, [901]);
+
+    // P2 #12: Undoing a flushed flag change queues inverse server flag op!
+    seedMsg('flag-msg', inbox.id, 77, 'Flag Me', []);
+    const flagRes = actions.mailFlag({ messageIds: ['flag-msg'], read: true });
+    await sync.flushPendingOps('r2');
+    const undoFlag = actions.mailUndo({ undoToken: flagRes.undoToken });
+    assert.equal(undoFlag.undone, true);
+    await sync.flushPendingOps('r2');
+    assert.ok(
+      syncCalls.flags.some((f) => f.op === 'remove' && f.seq === '77' && f.flags.includes('\\Seen')),
+      'Undo of flushed flag must replay inverse flag removal on server',
+    );
+
+    // P1 #6: Archive falls back to Gmail \All when \Archive does not exist; missing folder throws FOLDER_NOT_FOUND without creating fake folder.
+    seedMsg('arch-msg', inbox.id, 88, 'Archive Me');
+    const archRes = actions.mailArchive({ messageIds: ['arch-msg'] });
+    assert.equal(archRes.moved, 1);
+    assert.equal(db.getMessageById('arch-msg').folder, '[Gmail]/All Mail');
+    const folderCountBefore = db.listFolders('r2').length;
+    assert.throws(
+      () => actions.mailMove({ messageIds: ['flag-msg'], targetFolder: 'NonExistentFolder' }),
+      (e) => e.code === 'FOLDER_NOT_FOUND',
+    );
+    assert.equal(db.listFolders('r2').length, folderCountBefore, 'must never invent a fake sync folder');
+
+    // P2 #8: Failed IMAP SEARCH (`false`) must NOT wipe cached folder messages.
+    const fakeClient = {
+      mailbox: { uidValidity: 100, uidNext: 90, highestModseq: '0' },
+      capabilities: new Set(),
+      async getMailboxLock() { return { release() {} }; },
+      async search() { return false; },
+      async *fetch() {},
+    };
+    const hydratedInbox = db.listFolders('r2').find((f) => f.path === 'INBOX');
+    await sync.syncFolder(db.getAccount('r2'), hydratedInbox, fakeClient);
+    assert.ok(db.getMessageById('flag-msg'), 'failed SEARCH must not purge cached messages');
+
+    // P2 #7: Concurrent reconcileOutbox calls send queued row EXACTLY ONCE!
+    const snap = {
+      accountId: 'r2',
+      identityId: 'id-r2-default',
+      vaultBindingId: 'vb-r2',
+      from: 'r2@example.com',
+      to: ['x@example.com'],
+      cc: [],
+      bcc: [],
+      subject: 'Single send',
+      hideUserAgent: true,
+      hideTimezone: false,
+      textBody: 'Once only',
+      parts: [],
+    };
+    const digest = computeMessageDigest(snap);
+    db.enqueueOutbox({
+      id: 'ob-concurrent-1',
+      accountId: 'r2',
+      identityId: 'id-r2-default',
+      vaultBindingId: 'vb-r2',
+      snapshot: { ...snap, messageDigest: digest },
+      messageDigest: digest,
+      recipientOutcomes: { 'x@example.com': { status: 'pending' } },
+      status: 'queued',
+    });
+    await Promise.all([
+      outbox.reconcileOutbox({ retryQueued: true, ignoreBackoff: true }),
+      outbox.reconcileOutbox({ retryQueued: true, ignoreBackoff: true }),
+    ]);
+    assert.equal(sendCalls, 1, 'concurrent outbox reconciles must never send twice');
+    assert.equal(db.getOutboxRow('ob-concurrent-1').status, 'sent');
+
+    // P3: Transfer-Encoding: chunked decoder.
+    const chunked = Buffer.from('5\r\nHello\r\n7\r\n, world\r\n0\r\n\r\n');
+    assert.equal(decodeChunkedBody(chunked).toString('utf8'), 'Hello, world');
 
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });

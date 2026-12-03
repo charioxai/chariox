@@ -90,12 +90,17 @@ impl KernelRuntimeOwnedState {
             self.register_notification_source_if_changed(stored, source)?;
         }
         // Also expose every active installation's declared outgoing events as
-        // Notification Center sources (`workflow_id = "outgoing"`) so person-only
+        // Notification Center sources (`workflow_id = ""`) so person-only
         // subscribers can subscribe with option filters without needing an agent.
-        if let Ok(list) = self
-            .durable_state_store
-            .list_app_installations(owner, None, 200)
-        {
+        // Paginate with limit 100 (the registry max page size).
+        let mut cursor: Option<String> = None;
+        loop {
+            let Ok(list) = self
+                .durable_state_store
+                .list_app_installations(owner, cursor.as_deref(), 100)
+            else {
+                break;
+            };
             for inst in list.installations {
                 if inst.active.is_none() {
                     continue;
@@ -140,6 +145,10 @@ impl KernelRuntimeOwnedState {
                     live.insert(source.source_id.clone());
                     self.register_notification_source_if_changed(stored, source)?;
                 }
+            }
+            match list.next_cursor {
+                Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+                _ => break,
             }
         }
         for gone in stored.iter().filter(|source| {

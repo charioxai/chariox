@@ -62,6 +62,23 @@ fn tcp_policy_blocks_ssrf_and_unlisted_ports() {
             .0,
         "HOST_BLOCKED"
     );
+    for blocked in [
+        "64:ff9b::127.0.0.1",
+        "64:ff9b:1::1",
+        "2002:7f00:1::1",
+        "::127.0.0.1",
+        "198.18.0.1",
+        "240.0.0.1",
+    ] {
+        assert_eq!(
+            policy
+                .check_ip(blocked.parse::<IpAddr>().unwrap())
+                .unwrap_err()
+                .0,
+            "HOST_BLOCKED",
+            "expected SSRF range {blocked} to be blocked"
+        );
+    }
     assert_eq!(
         policy.check_ip("10.0.0.1".parse::<IpAddr>().unwrap()).unwrap_err().0,
         "HOST_BLOCKED"
@@ -307,6 +324,154 @@ async fn tls_transport_chunks_large_writes_past_rustls_buffer_limit() {
     tls.shutdown().await;
     assert_eq!(server.await.unwrap(), 262_144);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cancelled_tcp_read_releases_lock_and_does_not_swallow_post_starttls_reply() {
+    let dir = std::env::temp_dir().join(format!("chariox-tcp-cancel-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (server_cfg, client_cfg) = generate_localhost_tls(&dir);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = TlsAcceptor::from(server_cfg);
+
+    let server = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        tcp.write_all(b"220 ready\r\n").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tcp.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"STARTTLS\r\n");
+        tcp.write_all(b"220 go\r\n").await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let n2 = tls.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], b"EHLO test\r\n");
+        tls.write_all(b"250-OK-POST-TLS\r\n").await.unwrap();
+    });
+
+    let io = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let stream = ManagedStream::spawn(
+        &tokio::runtime::Handle::current(),
+        "localhost".into(),
+        port,
+        StreamTransport::Plain(io),
+    );
+    // Read banner, send STARTTLS, read 220 go.
+    let _ = stream.read_some(128, std::time::Duration::from_secs(3)).await.unwrap();
+    stream.write_all(b"STARTTLS\r\n").await.unwrap();
+    let _ = stream.read_some(128, std::time::Duration::from_secs(3)).await.unwrap();
+
+    // Start an in-flight read (20 s timeout) just like BrokerSocket, then cancel it before upgrade_tls.
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let read_stream = Arc::clone(&stream);
+    let inflight = tokio::spawn(async move {
+        read_stream
+            .read_some_cancellable(
+                128,
+                std::time::Duration::from_secs(20),
+                async move {
+                    let _ = cancel_rx.await;
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let _ = cancel_tx.send(());
+    let err = inflight.await.unwrap().unwrap_err();
+    assert_eq!(err.0, "CANCELLED");
+
+    stream
+        .upgrade_tls(
+            client_cfg,
+            ServerName::try_from("localhost".to_owned()).unwrap(),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    stream.write_all(b"EHLO test\r\n").await.unwrap();
+    let reply = match stream
+        .read_some(128, std::time::Duration::from_secs(3))
+        .await
+        .unwrap()
+    {
+        ReadOutcome::Data(b) => String::from_utf8(b).unwrap(),
+        _ => panic!("expected post-STARTTLS reply"),
+    };
+    assert_eq!(reply, "250-OK-POST-TLS\r\n");
+    stream.close().await;
+    server.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn starttls_fails_closed_when_plaintext_is_buffered_before_upgrade() {
+    let dir = std::env::temp_dir().join(format!("chariox-tcp-inject-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_server_cfg, client_cfg) = generate_localhost_tls(&dir);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let _server = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        // Attacker injects extra plaintext bytes right after 220 go.
+        tcp.write_all(b"220 go\r\n250 INJECTED\r\n").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    });
+
+    let io = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let stream = ManagedStream::spawn(
+        &tokio::runtime::Handle::current(),
+        "localhost".into(),
+        port,
+        StreamTransport::Plain(io),
+    );
+    // Read only the first 8 bytes ("220 go\r\n"), leaving "250 INJECTED\r\n" buffered.
+    let _ = stream.read_some(8, std::time::Duration::from_secs(3)).await.unwrap();
+    let err = stream
+        .upgrade_tls(
+            client_cfg,
+            ServerName::try_from("localhost".to_owned()).unwrap(),
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "STARTTLS_BUFFER_NOT_EMPTY");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn fence_account_streams_clears_substitutions_and_aborts_live_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _server = tokio::spawn(async move {
+        let (_tcp, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    });
+    let io = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let stream = ManagedStream::spawn(
+        &tokio::runtime::Handle::current(),
+        "localhost".into(),
+        port,
+        StreamTransport::Plain(io),
+    );
+    stream.bind_account_secret("__PH_FENCE__", "TopSecret99", Some("alice"));
+    assert_eq!(stream.substitute_outbound(b"__PH_FENCE__").as_slice(), b"TopSecret99");
+    super::register_account_stream("alice-owner", "inst-mail", "work", &stream);
+
+    super::fence_account_streams("alice-owner", "inst-mail", "work");
+    // Substitution pairs cleared immediately: placeholder is no longer substituted.
+    assert_eq!(stream.substitute_outbound(b"__PH_FENCE__").as_slice(), b"__PH_FENCE__");
+    // Live read fails closed with STREAM_CLOSED.
+    let err = stream
+        .read_some(64, std::time::Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "STREAM_CLOSED");
 }
 
 #[allow(dead_code)]

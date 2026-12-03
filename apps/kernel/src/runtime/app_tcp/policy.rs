@@ -145,11 +145,42 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_blocked_v4(mapped);
             }
+            let seg = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (::a.b.c.d)
+            if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0
+            {
+                return true;
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+            if seg[0] == 0x0064 && seg[1] == 0xff9b {
+                if seg[2] == 0x0001 {
+                    return true;
+                }
+                if seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+                    let embedded = Ipv4Addr::new(
+                        (seg[6] >> 8) as u8,
+                        (seg[6] & 0xff) as u8,
+                        (seg[7] >> 8) as u8,
+                        (seg[7] & 0xff) as u8,
+                    );
+                    return is_blocked_v4(embedded);
+                }
+            }
+            // 6to4 2002::/16 (embeds IPv4 in segments[1..=2])
+            if seg[0] == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (seg[1] >> 8) as u8,
+                    (seg[1] & 0xff) as u8,
+                    (seg[2] >> 8) as u8,
+                    (seg[2] & 0xff) as u8,
+                );
+                return is_blocked_v4(embedded);
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
         }
     }
 }
@@ -164,6 +195,8 @@ fn is_blocked_v4(v4: Ipv4Addr) -> bool {
         || v4.is_unspecified()
         || v4.is_multicast()
         || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT 100.64.0.0/10
+        || (a == 198 && (18..=19).contains(&b)) // RFC 2544 benchmarking 198.18.0.0/15
+        || a >= 240 // RFC 1112 reserved 240.0.0.0/4
         || a == 0
 }
 

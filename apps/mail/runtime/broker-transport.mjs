@@ -298,7 +298,9 @@ export async function brokerHttpsFetch(tcp, rawUrl, { method = 'GET', headers = 
       const headText = raw.subarray(0, split).toString('latin1');
       const statusMatch = headText.match(/^HTTP\/\d\.\d\s+(\d{3})/);
       const status = statusMatch ? Number(statusMatch[1]) : 0;
-      const bodyRaw = raw.subarray(split + 4).toString('utf8');
+      const isChunked = /^transfer-encoding:\s*.*chunked/im.test(headText);
+      const rawBodyBuf = raw.subarray(split + 4);
+      const bodyRaw = (isChunked ? decodeChunkedBody(rawBodyBuf) : rawBodyBuf).toString('utf8');
       finish(null, {
         ok: status >= 200 && status < 300,
         status,
@@ -306,4 +308,21 @@ export async function brokerHttpsFetch(tcp, rawUrl, { method = 'GET', headers = 
       });
     });
   });
+}
+
+export function decodeChunkedBody(buf) {
+  const parts = [];
+  let offset = 0;
+  while (offset < buf.length) {
+    const crlf = buf.indexOf('\r\n', offset);
+    if (crlf < 0) break;
+    const sizeHex = buf.subarray(offset, crlf).toString('ascii').split(';')[0].trim();
+    const size = Number.parseInt(sizeHex, 16);
+    if (!Number.isFinite(size) || size <= 0) break;
+    const start = crlf + 2;
+    const end = Math.min(buf.length, start + size);
+    parts.push(buf.subarray(start, end));
+    offset = end + 2;
+  }
+  return Buffer.concat(parts);
 }

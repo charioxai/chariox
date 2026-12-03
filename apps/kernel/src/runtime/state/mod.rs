@@ -1546,12 +1546,13 @@ impl KernelRuntimeState {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let builtin_store = runtime.owned.durable_state_store.clone();
                 let builtin_control = runtime.app_control().clone();
+                let builtin_owner = runtime.owned.config_projection.local_owner_user_id();
                 let builtin_rt = handle.clone();
                 handle.spawn(async move {
                     crate::runtime::builtin_apps::ensure_builtin_apps_installed(
                         builtin_store,
                         builtin_control,
-                        crate::session::DEFAULT_LOCAL_USER_ID.to_owned(),
+                        builtin_owner,
                         builtin_rt,
                     )
                     .await;
