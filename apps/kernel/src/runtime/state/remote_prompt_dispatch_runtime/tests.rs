@@ -2414,6 +2414,17 @@ mod receipt_reconciliation {
                 Some(worker_run),
                 "the restarted home keeps B bound to its run"
             );
+            // A failed and B was acknowledged after it: the replayed acknowledgement shows B,
+            // not A's Error.
+            assert_ne!(
+                restarted
+                    .agents()
+                    .get_agent(&agent_id)
+                    .expect("the home agent is restored")
+                    .state(),
+                crate::agent::AgentState::Error,
+                "the restarted home does not put A's Error over the acknowledged B"
+            );
             return;
         }
         assert_eq!(
@@ -2456,6 +2467,89 @@ mod receipt_reconciliation {
                 },
             )
             .expect("B's forwarded tool is admitted on its run");
+    }
+
+    // Review P2 (#1869 r9): the failed ending's Error lives in memory and in its own durable
+    // event. A home that stops right after the failed ending committed, before any successor,
+    // replays that event and shows the agent in Error again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_home_restarted_right_after_a_failed_ending_shows_its_agent_in_error() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture =
+            make_receipt_reconciliation_fixture(&relay_url, "failed-ending-restart").await;
+        let config = fixture.app.lock().await.config().clone();
+        let session_id = fixture.session_id.clone();
+        let agent_id = fixture.agent_id.clone();
+        let prompt_id = fixture.dispatch.prompt_id.clone();
+        let worker_run = "worker-run-failed";
+        let owned = &fixture.runtime.owned;
+        owned
+            .agent_store
+            .set_remote_execution_active_worker_provider_run_id(
+                &agent_id,
+                Some(worker_run.to_string()),
+            )
+            .expect("the worker run should bind");
+        let binding = owned
+            .agent_store
+            .get_agent(&agent_id)
+            .expect("home agent should exist")
+            .remote_execution()
+            .cloned()
+            .expect("home agent should be leased");
+        let _ = fixture
+            .runtime
+            .settle_remote_prompt_receipt(
+                &session_id,
+                &agent_id,
+                super::super::super::remote_prompt_lifecycle_runtime::RemotePromptReceipt {
+                    prompt_id: &prompt_id,
+                    binding: &binding,
+                    provider_run_id: worker_run,
+                    termination: Some(lost_worker_termination(
+                        "The worker restarted while starting this turn, so it may have partly run.",
+                    )),
+                    diagnostic: None,
+                },
+                None,
+            )
+            .await;
+        assert_eq!(
+            owned
+                .agent_store
+                .get_agent(&agent_id)
+                .expect("home agent should exist")
+                .state(),
+            crate::agent::AgentState::Error,
+            "the failed ending puts its agent in Error"
+        );
+        drop(fixture);
+        let restarted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match crate::test_support::bootstrap_authenticated_app(config.clone()) {
+                    Ok(app) => return app,
+                    Err(DaemonError::LocalTransport {
+                        operation: "durable_state.acquire_owner",
+                        ..
+                    }) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                    Err(error) => panic!("the home should restart: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the stopped home's owners should exit");
+        assert_eq!(
+            restarted
+                .agents()
+                .get_agent(&agent_id)
+                .expect("the home agent is restored")
+                .state(),
+            crate::agent::AgentState::Error,
+            "the restarted home shows the failed turn's agent in Error"
+        );
     }
 
     // Review P2 (#1850 r9): a failed turn puts its agent in Error in the commit that ends it,
