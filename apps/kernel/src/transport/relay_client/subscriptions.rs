@@ -211,6 +211,23 @@ pub(super) async fn handle_relay_subscribe(
         )
         .await;
     }
+    if subscription_scope.as_deref()
+        == Some(crate::runtime::ui_surface::UI_SURFACE_SUBSCRIPTION_SCOPE)
+    {
+        return super::ui_surface::handle_subscribe(
+            router,
+            outgoing_tx,
+            subscription_tasks,
+            event_runtime,
+            super::ui_surface::UiSurfaceSubscription {
+                relay_request_id,
+                relay_subscription_id,
+                client_public_key,
+                heartbeat_interval,
+            },
+        )
+        .await;
+    }
     let terminal_scope = match subscription_scope.as_deref() {
         Some(super::room_terminal_stream::ROOM_TERMINAL_SCOPE) => Some(
             crate::room_terminal::TerminalScope::room(session_id.clone()),

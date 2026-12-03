@@ -2964,6 +2964,34 @@ Protocol v295 clients may render Actor colors and pointer presence and may publi
 
 No minimum version changes for clients that do not use these Environment controls. A released client that invokes `environment.start`, `environment.stop`, or `environment.retry` must require protocol v270 or newer; one that updates the canonical viewport must require v271 or newer; one that requests or depends on human takeover state must require v272 or newer; one that releases input must require v273 or newer; one that renders Action ordering or queue state must require v274 or newer; one that replays Environment events must require v275 or newer; one that renders active cancellation state must require v276 or newer; one that cancels Actions must require v277 or newer; one that renders Action timing or terminal outcomes must require v278 or newer; one that lists Action history must require v279 or newer; one that submits human pointer clicks must require v294 or newer; one that renders or publishes pointer presence must require v295 or newer; one that captures a Room screenshot or reads its chunks must require v296 or newer; one that submits human pointer movement, drag, scroll, text, or key input must require v302 or newer; one that writes or reads the human clipboard contract must require v303 or newer.
 
+## 4.1.0 UI Surfaces (protocol 1025)
+
+A person's shell tab offers its UI to agents (Apps v2 view actions, carried to the person's client). The relay peer
+protocol is unchanged: a leased agent's UI call runs on its home kernel, which holds the person's links.
+
+```
+Subscribe { session_id: "__ui_surface__", attachment_id: "__ui_surface__", subscription_scope: "ui_surface", heartbeat_interval_ms? }
+Request  RegisterUiSurface { subscription_request_id, name, kind: "desktop"|"phone"|"tablet",
+                             registrations: [UiActionDeclaration], state: Object }   -> UiSurfaceRegistered { surface_id }
+Request  UpdateUiState { surface_id, revision: u64, state: Object }                  -> UiStateUpdated { revision }
+Request  AnswerUiAction { call_id, ok: bool, value?, code?, message? }               -> UiActionAnswered { call_id }
+Request  UnregisterUiSurface { surface_id }                                          -> UiSurfaceUnregistered { surface_id }
+Event    ui_action_requested { surface_id, call_id, agent: { id, name, colour }, action, input, deadline_ms }
+Event    ui_action_cancelled { surface_id, call_id, code }                           // CANCELLED | deadline
+```
+
+- Relay only, like `kernel_resources`: a direct socket refuses the scope and the four requests with `ui_surface_relay_only`.
+- The surface is bound to the named subscription and lives exactly as long as it; a new registration on it replaces the
+  surface. A call in flight on a surface that ends fails `UI_CLIENT_GONE` and is never sent again.
+- Registrations are checked against the compiled `apps/kernel/src/runtime/ui_surface/shell-ui-actions.json` with
+  `check_registration` (`ui_action_mismatch`). State is at most 64 KiB, an answer at most 256 KiB.
+- The surface's client is the requester's authenticated identity (`KernelCaller.client_id`). A person connection's
+  `SubmitPrompt`/`SubmitPrompts` records that identity for the prompt's attachment, which is the origin the turn's UI tools use.
+- Runtime tools `chariox.ui_clients`, `ui_state`, `ui_catalog`, `ui_invoke`, `ui_point`, `ui_highlight`. Target: named
+  (`client`, `name`, `kind`), else the origin client, else the only open client; `UI_CLIENT_NOT_OPEN`, `AMBIGUOUS_CLIENT`.
+  One queue per surface, 20 s deadline, the agent's Stop withdraws the call (`CANCELLED`). Focused check:
+  `cargo test -p chariox-kernel --lib -- ui_surface ui_agent`.
+
 ## 4.1.1 Kernel Resource Subscription
 
 Status: protocol 1015 adds `pane_feed` (section 3.3.2.1). Protocol 1006 serves `vault_status`, `vault_entries`, `provider_accounts`

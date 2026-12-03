@@ -178,6 +178,7 @@ pub(crate) mod state;
 pub(crate) mod terminal_command_catalog;
 pub mod terminal_output_executor;
 pub(crate) mod terminal_pairings;
+pub(crate) mod ui_surface;
 pub(crate) mod user_config_executor;
 pub(crate) mod user_config_policy;
 pub mod workflow_actor;
