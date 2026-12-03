@@ -20,7 +20,8 @@ def strip_comments(t):
     return t
 
 def expand_tree(prefix, s, i):
-    """parse use-tree starting at s[i] ('{' or ident); return (paths, new_i)"""
+    """parse use-tree starting at s[i] ('{' or ident); return ([(path, binding)], new_i). The binding is the name the
+    import is known by where it is declared: its `as` name, else its last segment."""
     paths = []
     def skip_ws(j):
         while j < len(s) and s[j] in ' \t\n\r':
@@ -49,13 +50,13 @@ def expand_tree(prefix, s, i):
         j = skip_ws(j + 2)
         sub, i = expand_tree(prefix + [seg], s, j)
         return sub, i
+    path = prefix if seg == 'self' else prefix + [seg]
+    binding = path[-1] if path else seg
     # optional `as name`
-    m2 = re.compile(r'\s+as\s+[A-Za-z_][A-Za-z0-9_]*').match(s, i)
+    m2 = re.compile(r'\s+as\s+([A-Za-z_][A-Za-z0-9_]*)').match(s, i)
     if m2:
-        i = m2.end()
-    if seg == 'self':
-        return [prefix], i
-    return [prefix + [seg]], i
+        i, binding = m2.end(), m2.group(1)
+    return [(path, binding)], i
 
 MODS = set(i['mod'] for i in mg['files'].values())
 CRATES = mg.get('crates', {})
@@ -86,19 +87,26 @@ def block_end(text, brace):
 
 
 def part_end(text, j):
-    """End of a field, initializer or argument starting at j: its own comma or semicolon at depth 0, or the bracket that
-    closes the list it is in. Generic arguments count as depth (`HashMap<K, V>`, `Weak<()>>`); `->`, `=>`, `<=` and `>=` do not."""
+    """End of a field, initializer or argument starting at j: its own comma or semicolon outside brackets and generic
+    arguments, or the bracket that closes the list it is in. A generic argument list opens with a `<` written right after a
+    name (`Vec<`, `::<`, as rustfmt writes generics) and closes with the matching `>`; a spaced `a < b` or `a > b` is a
+    comparison, and `->`, `=>`, `<=`, `>=` are never brackets."""
     depth = 0
+    angle = 0
     k = j
     while k < len(text):
         c = text[k]
-        if c in '([{' or (c == '<' and text[k + 1:k + 2] != '='):
+        if c in '([{':
             depth += 1
-        elif c in ')]}' or (c == '>' and text[k - 1:k] not in ('-', '=') and text[k + 1:k + 2] != '='):
+        elif c in ')]}':
             depth -= 1
             if depth < 0:
                 return k
-        elif c in ',;' and depth == 0:
+        elif c == '<' and k > 0 and (text[k - 1].isalnum() or text[k - 1] in '_:') and text[k + 1:k + 2] != '=':
+            angle += 1
+        elif c == '>' and angle > 0 and text[k - 1:k] not in ('-', '='):
+            angle -= 1
+        elif c in ',;' and depth == 0 and angle == 0:
             return k + 1
         k += 1
     return len(text)
@@ -156,12 +164,13 @@ for f, info in mg['files'].items():
         here, test = at(m.start())
         base, j = base_of(m.group(1), here, m.end())
         try:
-            paths, _ = expand_tree(base, text, j)
+            pairs, _ = expand_tree(base, text, j)
         except IndexError:
             continue
-        found.update(('::'.join(p), test) for p in paths)
+        found.update(('::'.join(p), test) for p, _ in pairs)
         if m.group(1) in CRATES and PUB_USE_RE.search(text, max(0, m.start() - 40), m.start() + len('use')):
-            ALIASES.update(('::'.join(here + [p[-1]]), '::'.join(p)) for p in paths if p and p[-1] != '*')
+            # keyed by the exported binding (`as worker`), so only that name redirects into the owning crate
+            ALIASES.update(('::'.join(here + [name]), '::'.join(p)) for p, name in pairs if p and name != '*')
     for m in REL_USE_RE.finditer(text):
         here, test = at(m.start())
         ident = m.group(1)
@@ -169,10 +178,10 @@ for f, info in mg['files'].items():
             continue
         if '::'.join(here + [ident]) in MODS:
             try:
-                paths, _ = expand_tree(list(here), text, m.start(1))
+                pairs, _ = expand_tree(list(here), text, m.start(1))
             except IndexError:
                 continue
-            found.update(('::'.join(p), test) for p in paths)
+            found.update(('::'.join(p), test) for p, _ in pairs)
     for m in INLINE_RE.finditer(text):
         here, test = at(m.start())
         root = m.group(1)

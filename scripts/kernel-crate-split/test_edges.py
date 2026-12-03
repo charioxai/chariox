@@ -110,6 +110,35 @@ class MixedFile(Fixture):
         self.assertIn(('app', 'slice::SliceStore::open', False), edges)
 
 
+    def test_comparisons_are_not_generics(self):
+        k = self.kernel({
+            'src/lib.rs': '''
+                pub mod app;
+                pub mod slice;
+                #[cfg(test)]
+                pub(crate) mod test_support;
+                ''',
+            'src/app.rs': '''
+                pub fn new(a: u32, b: u32) -> App {
+                    App {
+                        #[cfg(test)]
+                        enabled: a < b,
+                        slices: crate::slice::SliceStore::default(),
+                        #[cfg(test)]
+                        ready: a > b && crate::test_support::ready(),
+                    }
+                }
+                ''',
+            'src/slice.rs': 'pub struct SliceStore;\n',
+            'src/test_support.rs': 'pub fn ready() -> bool { true }\n',
+        })
+        edges = graph(k)
+        self.assertIn(('app', 'slice::SliceStore::default', False), edges)
+        self.assertNotIn(('app', 'slice::SliceStore::default', True), edges)
+        self.assertIn(('app', 'test_support::ready', True), edges)
+        self.assertNotIn(('app', 'test_support::ready', False), edges)
+
+
 class TwoCrates(Fixture):
     def test_a_workspace_crate_import_survives_a_module_move(self):
         k = self.kernel({
@@ -167,6 +196,35 @@ class TwoCrates(Fixture):
         edges = graph(k)
         self.assertIn(('<bin:chariox-kernel>', '@chariox_kernel_display::display_native::probe_codec', False), edges)
         self.assertIn(('runtime', '@chariox_kernel_display::display_native::run', False), edges)
+
+    def test_a_renamed_re_export_resolves_by_its_binding_and_leaves_local_names_alone(self):
+        k = self.kernel({
+            'src/lib.rs': '''
+                pub mod runtime;
+                pub mod display_native;
+                pub use chariox_kernel_display::display_native as worker;
+                ''',
+            'src/runtime.rs': '''
+                pub fn start() {
+                    crate::worker::run();
+                    crate::display_native::local_fn();
+                }
+                ''',
+            'src/display_native.rs': 'pub fn local_fn() {}\n',
+            'src/kernel_display.rs': '#[path = "worker_impl.rs"]\npub mod display_native;\n',
+            'src/worker_impl.rs': 'pub fn run() {}\n',
+            'display/Cargo.toml': '''
+                [package]
+                name = "chariox-kernel-display"
+                [lib]
+                name = "chariox_kernel_display"
+                path = "../src/kernel_display.rs"
+                ''',
+        })
+        edges = graph(k)
+        self.assertIn(('runtime', '@chariox_kernel_display::display_native::run', False), edges)
+        self.assertIn(('runtime', 'display_native::local_fn', False), edges)
+        self.assertNotIn(('runtime', '@chariox_kernel_display::display_native::local_fn', False), edges)
 
 
 if __name__ == '__main__':
