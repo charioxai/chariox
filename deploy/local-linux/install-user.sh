@@ -28,14 +28,16 @@ INSTALL_LOCK=$LOCK_DIR/.install.lock
 SERVICE=chariox-kernel.service
 
 say() { printf '[chariox-install] %s\n' "$*"; }
+warn() { printf '[chariox-install] rollback warning: %s\n' "$*" >&2; }
 die() { printf '[chariox-install] error: %s\n' "$*" >&2; exit 1; }
 usage() { echo "usage: install-user.sh install --kernel PATH [--node PATH] | install-user.sh uninstall"; }
 
 TX_ACTIVE=0
 TX_COUNT=0
 TX_TARGETS=()
-TX_EXISTED=()
+TX_KIND=()
 TX_MODES=()
+TX_LINK_TARGETS=()
 BACKUP_DIR=
 STAGED_TEMP_FILE=
 STAGED_NODE_ENV=
@@ -48,16 +50,24 @@ backup_target() {
   fi
   local idx=$TX_COUNT
   TX_TARGETS+=("$dest")
-  if [[ -f "$dest" && ! -L "$dest" ]]; then
+  if [[ -L "$dest" ]]; then
+    local link_target
+    link_target=$(readlink -- "$dest") || die "failed to read symlink target for $dest"
+    TX_KIND+=(symlink)
+    TX_MODES+=("")
+    TX_LINK_TARGETS+=("$link_target")
+  elif [[ -f "$dest" ]]; then
     local orig_mode
     orig_mode=$(stat -c %a -- "$dest" 2>/dev/null || true)
     [[ -n "$orig_mode" ]] || die "failed to stat $dest for backup"
     cp -p -- "$dest" "$BACKUP_DIR/$idx.bin" || die "failed to back up $dest"
-    TX_EXISTED+=(1)
+    TX_KIND+=(file)
     TX_MODES+=("$orig_mode")
+    TX_LINK_TARGETS+=("")
   else
-    TX_EXISTED+=(0)
+    TX_KIND+=(absent)
     TX_MODES+=("")
+    TX_LINK_TARGETS+=("")
   fi
   TX_COUNT=$((TX_COUNT + 1))
 }
@@ -67,21 +77,32 @@ rollback_install() {
   while (( i > 0 )); do
     i=$((i - 1))
     local dest=${TX_TARGETS[$i]}
-    if [[ "${TX_EXISTED[$i]}" == "1" ]]; then
-      local orig_mode=${TX_MODES[$i]}
-      local dest_dir restore_tmp
-      dest_dir=$(dirname -- "$dest")
-      restore_tmp=$(mktemp "$dest_dir/.$(basename -- "$dest").chariox-restore.XXXXXX" 2>/dev/null || true)
-      if [[ -n "$restore_tmp" ]]; then
-        if install -m "$orig_mode" -- "$BACKUP_DIR/$i.bin" "$restore_tmp" 2>/dev/null && mv -f -- "$restore_tmp" "$dest" 2>/dev/null; then
-          :
-        else
-          rm -f -- "$restore_tmp" 2>/dev/null || true
+    case "${TX_KIND[$i]}" in
+      file)
+        local orig_mode=${TX_MODES[$i]}
+        local dest_dir restore_tmp
+        dest_dir=$(dirname -- "$dest")
+        restore_tmp=$(mktemp "$dest_dir/.$(basename -- "$dest").chariox-restore.XXXXXX") || {
+          warn "failed to create restore temp file for $dest"
+          continue
+        }
+        if ! install -m "$orig_mode" -- "$BACKUP_DIR/$i.bin" "$restore_tmp" || ! mv -f -- "$restore_tmp" "$dest"; then
+          rm -f -- "$restore_tmp" || warn "failed to remove temporary restore file $restore_tmp"
+          warn "failed to restore $dest"
         fi
-      fi
-    else
-      rm -f -- "$dest" 2>/dev/null || true
-    fi
+        ;;
+      symlink)
+        local link_target=${TX_LINK_TARGETS[$i]}
+        if ! ln -sfn -- "$link_target" "$dest"; then
+          warn "failed to restore symlink $dest -> $link_target"
+        fi
+        ;;
+      absent)
+        if ! rm -f -- "$dest"; then
+          warn "failed to remove $dest during rollback"
+        fi
+        ;;
+    esac
   done
 }
 

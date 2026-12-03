@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -262,4 +262,82 @@ exec /usr/bin/env PATH="${process.env.PATH}" mv "$@"
   for (const name of installedNames) {
     assert.equal(await readFile(join(binDir, name), "utf8"), `#!/bin/sh\necho upgraded-v2-${name}\n`)
   }
+})
+
+test("rollback preserves pre-existing symlinks and reports restore errors to stderr", async t => {
+  const { base, stubs, home, bundle, run } = await harness(t)
+  const kernel = join(bundle, "chariox-kernel")
+  const configDir = join(home, ".config/chariox")
+  const nodeEnvFile = join(configDir, "node-runtime.env")
+  const binDir = join(home, ".local/bin")
+  const cliPath = join(binDir, "chariox")
+  const kernelInstalled = join(binDir, "chariox-kernel")
+
+  // 1. Pre-existing symlink at ~/.local/bin/chariox must be restored via ln -sfn on rollback, not deleted.
+  await mkdir(binDir, { recursive: true })
+  const customCliTarget = join(base, "custom-cli")
+  await writeFile(customCliTarget, "#!/bin/sh\necho custom-cli\n")
+  await chmod(customCliTarget, 0o755)
+  await symlink(customCliTarget, cliPath)
+
+  const mvStub = join(stubs, "mv")
+  await writeFile(
+    mvStub,
+    `#!/bin/sh
+for last; do :; done
+if [ "$last" = "${nodeEnvFile}" ]; then
+  echo "simulated final publish failure" >&2
+  exit 1
+fi
+exec /usr/bin/env PATH="${process.env.PATH}" mv "$@"
+`,
+  )
+  await chmod(mvStub, 0o755)
+
+  const failedFirst = run("install", "--kernel", kernel)
+  assert.notEqual(failedFirst.status, 0)
+  assert.equal((await lstat(cliPath)).isSymbolicLink(), true, "pre-existing symlink must be restored on rollback")
+  assert.equal(await readlink(cliPath), customCliTarget)
+  assert.equal(existsSync(kernelInstalled), false, "newly installed kernel must be removed on rollback")
+
+  // 2. Complete a normal v1 install, then fail both final publish and restoring chariox-kernel:
+  //    rollback must emit an explicit warning to stderr instead of swallowing the restore error.
+  await rm(mvStub)
+  const v1 = run("install", "--kernel", kernel)
+  assert.equal(v1.status, 0, v1.stderr)
+
+  await writeFile(kernel, "#!/bin/sh\necho upgraded-v2-kernel\n")
+  await chmod(kernel, 0o755)
+  const nodeV2 = join(stubs, "node-v2")
+  await writeFile(nodeV2, '#!/bin/sh\ncase "$1" in --version|-v) echo v24.12.0 ;; esac\n')
+  await chmod(nodeV2, 0o755)
+
+  await writeFile(
+    mvStub,
+    `#!/bin/sh
+prev=""
+for arg; do
+  prev="$last"
+  last="$arg"
+done
+if [ "$last" = "${nodeEnvFile}" ]; then
+  echo "simulated final publish failure" >&2
+  exit 1
+fi
+case "$prev" in
+  *.chariox-restore.*)
+    if [ "$last" = "${kernelInstalled}" ]; then
+      echo "simulated restore mv failure" >&2
+      exit 1
+    fi
+    ;;
+esac
+exec /usr/bin/env PATH="${process.env.PATH}" mv "$@"
+`,
+  )
+  await chmod(mvStub, 0o755)
+
+  const failedRestore = run("install", "--kernel", kernel, "--node", nodeV2)
+  assert.notEqual(failedRestore.status, 0)
+  assert.match(failedRestore.stderr, /rollback warning: failed to restore .*chariox-kernel/)
 })
