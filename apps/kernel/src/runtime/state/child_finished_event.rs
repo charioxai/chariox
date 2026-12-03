@@ -1,10 +1,12 @@
 //! A parent always follows its children: when a child's work ends, the parent
 //! gets one urgent inbox event that steers it if it runs and wakes it if it is parked.
+use super::task_work_flight::TaskWorkClaim;
 use super::*;
 use crate::durable_state::agent_lifecycle::{
     self as ledger, AgentTaskExecution, ExecutionState, InboxEvent, Operation, PublicationDelivery,
 };
 use crate::provider::{TurnOutcome, TurnOutcomeKind};
+use std::sync::Arc;
 
 impl KernelRuntimeState {
     /// Records `child_finished` for the parent of the agent whose task just ended and
@@ -15,23 +17,26 @@ impl KernelRuntimeState {
         failure: Option<&TurnOutcome>,
         public_answer: Option<&serde_json::Value>,
     ) -> Result<(), DaemonError> {
-        self.announce_child_end(task, failure, public_answer, false)
+        self.announce_child_end(task, failure, public_answer, None)
             .await
     }
 
-    /// `announce_child_finished` for the path that claimed the task's publication: the claim is
-    /// marked told in the step that hands the end over, so a telling cut short before that step
-    /// is told again from the claim, and one cut short after it never is.
+    /// `announce_child_finished` for the path that claimed the task's publication, under `hold`,
+    /// its hold on telling the parent: the claim is marked told in the step that puts the end in
+    /// the parent's inbox, or by the blocking call's receipt when the call took the end, so a
+    /// telling cut short before that step is told again from the claim, and one cut short after
+    /// it never is.
     pub(super) async fn announce_claimed_child_finished(
         &self,
         task: &AgentTaskExecution,
         delivery: &PublicationDelivery,
+        hold: &Arc<TaskWorkClaim>,
     ) -> Result<(), DaemonError> {
         self.announce_child_end(
             task,
             delivery.failure.as_ref(),
             delivery.public_answer.as_ref(),
-            true,
+            Some(hold),
         )
         .await
     }
@@ -41,7 +46,7 @@ impl KernelRuntimeState {
         task: &AgentTaskExecution,
         failure: Option<&TurnOutcome>,
         public_answer: Option<&serde_json::Value>,
-        claimed: bool,
+        claimed: Option<&Arc<TaskWorkClaim>>,
     ) -> Result<(), DaemonError> {
         if let Some((room, parent)) = self
             .record_child_finished(task, failure, public_answer, claimed)
@@ -57,8 +62,9 @@ impl KernelRuntimeState {
         task: &AgentTaskExecution,
         failure: Option<&TurnOutcome>,
         public_answer: Option<&serde_json::Value>,
-        claimed: bool,
+        claimed: Option<&Arc<TaskWorkClaim>>,
     ) -> Result<Option<(String, String)>, DaemonError> {
+        let told_claim = claimed.is_some();
         // The agent no longer holds decisions: they move up before anyone is told it finished.
         self.move_decisions_up(&task.room_id, &task.agent_id, Some(&task.task_id))
             .await?;
@@ -66,19 +72,19 @@ impl KernelRuntimeState {
             Ok(child) => child,
             // A deleted child has nobody left to tell.
             Err(DaemonError::AgentNotFound { .. }) => {
-                self.child_end_told(task, claimed, None)?;
+                self.child_end_told(task, told_claim, None)?;
                 return Ok(None);
             }
             Err(error) => return Err(error),
         };
         let Some(parent_id) = child.parent_agent_id() else {
-            self.child_end_told(task, claimed, None)?;
+            self.child_end_told(task, told_claim, None)?;
             return Ok(None);
         };
         let parent = match self.owned.agent_store.get_agent(parent_id) {
             Ok(parent) if !parent.archived() => parent,
             _ => {
-                self.child_end_told(task, claimed, None)?;
+                self.child_end_told(task, told_claim, None)?;
                 return Ok(None);
             }
         };
@@ -88,7 +94,10 @@ impl KernelRuntimeState {
             .agent_deadline(&task.room_id, &task.agent_id)?
             .is_some_and(|deadline| deadline.state == crate::local::AgentDeadlineState::Reached);
         let outcome = self.owned.finished_task_outcome(task, failure);
-        // A blocked `chariox.agents.run` call takes the end in place of the inbox event.
+        // A blocked `chariox.agents.run` call takes the end in place of the inbox event. A claim
+        // stays pending until the call's receipt marks it told, and the call keeps the hold on
+        // telling the parent meanwhile: a kernel stop before that receipt leaves the end to be
+        // told again, and a live call keeps the publisher and startup recovery off it.
         if self
             .owned
             .agent_run_waiters
@@ -99,11 +108,11 @@ impl KernelRuntimeState {
                     outcome: outcome.clone(),
                     deadline_reached,
                     public_answer: public_answer.cloned(),
+                    telling: claimed.cloned(),
                 },
             )
             .await
         {
-            self.child_end_told(task, claimed, None)?;
             return Ok(None);
         }
         let finished_at_ms = self
@@ -143,7 +152,7 @@ impl KernelRuntimeState {
             }),
         );
         event.urgent = true;
-        self.child_end_told(task, claimed, Some(event))?;
+        self.child_end_told(task, told_claim, Some(event))?;
         if parent.session_id() != task.room_id {
             // The delegate registration belongs to the parent Room. Its original receipt stays
             // with the child's task in its own Room.
@@ -229,9 +238,8 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// The end of `task` reached its parent: `event` enters the parent's inbox (none when the
-    /// blocking call took the end or nobody is left to tell), and a claimed publication is
-    /// marked told in the same step.
+    /// The end of `task` reached its parent: `event` enters the parent's inbox (none when nobody
+    /// is left to tell), and a claimed publication is marked told in the same step.
     fn child_end_told(
         &self,
         task: &AgentTaskExecution,

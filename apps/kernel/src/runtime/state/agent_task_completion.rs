@@ -272,14 +272,28 @@ impl KernelRuntimeState {
 
     /// The hold on telling the parent of `task`; none while another path tells it.
     fn hold_telling(&self, task: &AgentTaskExecution) -> Option<Telling> {
-        Some(Telling {
-            hold: Some(
-                self.task_work
-                    .hold(&format!("{TELL_PARENT}{}", task.task_id))?,
-            ),
+        let hold = self
+            .task_work
+            .hold(&format!("{TELL_PARENT}{}", task.task_id))?;
+        Some(self.telling_under(Arc::new(hold)))
+    }
+
+    fn telling_under(&self, hold: Arc<super::task_work_flight::TaskWorkClaim>) -> Telling {
+        Telling {
+            hold: Some(hold),
             store: self.owned.durable_state_store.clone(),
             ended: false,
-        })
+        }
+    }
+
+    /// A worker's end a blocking call took under the hold on telling its parent and never
+    /// returned: the call's hold tells the claim, which the call left pending, to the inbox.
+    pub(super) async fn tell_returned_worker_end(
+        &self,
+        task: &AgentTaskExecution,
+        hold: Arc<super::task_work_flight::TaskWorkClaim>,
+    ) -> Result<bool, DaemonError> {
+        self.tell_claimed(task, self.telling_under(hold)).await
     }
 
     /// Under the hold on telling the task's parent, tells it what the claim still has to tell,
@@ -289,15 +303,17 @@ impl KernelRuntimeState {
         task: &AgentTaskExecution,
         mut telling: Telling,
     ) -> Result<bool, DaemonError> {
+        let hold = telling.hold.clone();
         let told = async {
-            let Some(delivery) = self
-                .owned
-                .durable_state_store
-                .agent_task_publication_pending(task)?
-            else {
+            let (Some(hold), Some(delivery)) = (
+                hold,
+                self.owned
+                    .durable_state_store
+                    .agent_task_publication_pending(task)?,
+            ) else {
                 return Ok(false);
             };
-            self.announce_claimed_child_finished(task, &delivery)
+            self.announce_claimed_child_finished(task, &delivery, &hold)
                 .await?;
             Ok::<_, DaemonError>(true)
         }
@@ -311,7 +327,8 @@ impl KernelRuntimeState {
 /// cut short, as a deadline's cleanup is by its time limit), it wakes the finished-task
 /// publisher, which tells the claim again without waiting for another committed step.
 struct Telling {
-    hold: Option<super::task_work_flight::TaskWorkClaim>,
+    /// Shared with a blocking call that took the end, which keeps it until its receipt.
+    hold: Option<Arc<super::task_work_flight::TaskWorkClaim>>,
     store: crate::durable_state::DurableKernelStateStore,
     ended: bool,
 }

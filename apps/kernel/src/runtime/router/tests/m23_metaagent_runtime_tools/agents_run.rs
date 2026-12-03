@@ -541,6 +541,89 @@ async fn recovers_committed_worker_end() {
 }
 
 #[test]
+fn cold_restart_tells_a_worker_end_its_call_took_and_never_returned() {
+    run_large_stack_async_test("agents-run-stop-after-handoff", recovers_taken_worker_end);
+}
+
+/// Row 816 review: the kernel stops after the first worker's end was sent to the blocking call
+/// and before the call returned its aggregate (the second worker still runs). The restarted
+/// kernel tells the caller of the first worker's end once.
+async fn recovers_taken_worker_end() {
+    let world = world("agents-run-stop-after-handoff").await;
+    let caller = world.ids["a"].clone();
+    let prompt = running_turn_of(&world, &caller).await;
+    let mut call = Box::pin(world.router.dispatch_agents_run(
+        &world.tokens["a"],
+        serde_json::json!({
+            "workers": [
+                {"name": "first", "brief": "answer now"},
+                {"name": "second", "brief": "answer later"},
+            ],
+            "origin_prompt_id": prompt,
+        }),
+    ));
+    let workers = tokio::select! {
+        outcome = &mut call => panic!("the call returned before its workers ended: {outcome:?}"),
+        workers = started_workers(&world, &["first", "second"]) => workers,
+    };
+    let worker = &workers[0].1;
+    let worker_prompt = running_turn_of(&world, worker).await;
+    let runtime = &world.router.runtime_state;
+    // The first end is sent to the call, which waits for the second worker: it never returns
+    // the first.
+    tokio::select! {
+        outcome = &mut call => panic!("the call returned before its second worker ended: {outcome:?}"),
+        ended = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            runtime.end_agent_turn_for_test(&world.room, worker, "original answer"),
+        ) => ended.expect("the first worker's turn ends").unwrap(),
+    }
+    tokio::select! {
+        outcome = &mut call => panic!("the call returned before its second worker ended: {outcome:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+    }
+    runtime.stop_with_worker_calls_for_test();
+    drop(call);
+
+    let config = world.app.lock().await.config().clone();
+    let World {
+        room,
+        app,
+        router,
+        _env,
+        ..
+    } = world;
+    drop(router);
+    drop(app);
+    let app = Arc::new(Mutex::new(
+        crate::test_support::bootstrap_after_test_owner_exit(config).await,
+    ));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let runtime = &router.runtime_state;
+    runtime.recover_durable_runtime_after_restart().await;
+    runtime.sweep_agent_lifecycle_for_test().await.unwrap();
+    runtime.sweep_agent_lifecycle_for_test().await.unwrap();
+
+    let store = app.lock().await.durable_state_store();
+    let inbox = store.agent_inbox(&room, &caller, 0).unwrap();
+    let ends = inbox
+        .iter()
+        .filter(|event| {
+            event.kind == "child_finished" && event.payload["child_task_id"] == worker_prompt
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ends.len(),
+        1,
+        "the caller is told once of the end its call never returned: {inbox:?}"
+    );
+    assert_eq!(
+        ends[0].payload["public_answer"]["excerpt"],
+        "original answer"
+    );
+}
+
+#[test]
 fn startup_recovery_leaves_a_worker_end_in_flight_to_its_call() {
     run_large_stack_async_test("agents-run-recovery-race", recovery_beside_a_live_end);
 }

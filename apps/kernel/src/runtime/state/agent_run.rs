@@ -65,15 +65,31 @@ impl KernelRuntimeState {
 
     /// A worker's end that no call took to its caller: the caller hears of it as of any child's
     /// end, so a call that ended before its answer was returned loses nothing.
-    /// Outside the publication claim: the claimer already published this end and a dropped call
-    /// lost it, so this is its one delivery to the parent's inbox.
-    pub(crate) fn announce_undelivered_worker(&self, end: WorkerEnd) {
+    /// An end of a claimed publication is told from its claim, which the call left pending, under
+    /// the hold the call kept; any other is this end's one delivery to the parent's inbox.
+    pub(crate) fn announce_undelivered_worker(&self, mut end: WorkerEnd) {
+        #[cfg(test)]
+        if self.owned.agent_run_waiters.stopped_with_calls() {
+            return;
+        }
         let state = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = state
-                .announce_child_finished(&end.task, Some(&end.outcome), end.public_answer.as_ref())
-                .await
-            {
+            let told = match end.telling.take() {
+                Some(hold) => state
+                    .tell_returned_worker_end(&end.task, hold)
+                    .await
+                    .map(drop),
+                None => {
+                    state
+                        .announce_child_finished(
+                            &end.task,
+                            Some(&end.outcome),
+                            end.public_answer.as_ref(),
+                        )
+                        .await
+                }
+            };
+            if let Err(error) = told {
                 tracing::warn!(%error, agent_id=%end.task.agent_id,
                     "child_finished of a worker no call answered was not delivered");
             }
@@ -117,7 +133,7 @@ impl KernelRuntimeState {
                 now: crate::session::unix_epoch_ms(),
             })?;
         }
-        store.record_agent_worker_result_returned(room, caller, &end.task.task_id)
+        store.record_agent_worker_result_returned(room, caller, &end.task)
     }
 
     /// One worker of a finished call: its status and, for a worker that finished, its answer.

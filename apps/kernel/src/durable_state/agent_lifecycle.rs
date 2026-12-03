@@ -347,12 +347,13 @@ impl DurableKernelStateStore {
         &self,
         room: &str,
         parent: &str,
-        task: &str,
+        task: &AgentTaskExecution,
     ) -> Result<(), DaemonError> {
         self.agent_lifecycle(Operation::WorkerResultReturned {
             room: room.into(),
             parent: parent.into(),
-            task: task.into(),
+            task: task.task_id.clone(),
+            task_room: task.room_id.clone(),
         })?;
         Ok(())
     }

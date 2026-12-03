@@ -711,10 +711,13 @@ pub(crate) enum Operation {
         room: String,
         source: String,
     },
+    /// A blocking call returned a worker's end to its caller. The worker task's claimed
+    /// publication, left pending when the call took the end, is marked told in the same step.
     WorkerResultReturned {
         room: String,
         parent: String,
         task: String,
+        task_room: String,
     },
     /// A path publishing a finished task claims the telling of its parent; the first claim stays.
     /// The claim keeps what the parent is told until it reached the parent (`TaskPublished`),
