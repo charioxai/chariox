@@ -405,52 +405,48 @@ export function bootstrap() {
     };
   };
 
-  const addFormFieldValue = (fields, name, value) => {
-    if (Object.prototype.hasOwnProperty.call(fields, name)) {
-      if (Array.isArray(fields[name])) fields[name].push(value);
-      else fields[name] = [fields[name], value];
-    } else {
-      fields[name] = value;
-    }
-  };
-
   const captureUnsubmittedForms = generation => {
     if (typeof document === 'undefined' || !document?.forms?.length) return null;
     const forms = [];
     for (let i = 0; i < document.forms.length; i++) {
       const form = document.forms[i];
-      const fields = Object.create(null);
-      let count = 0;
+      const entries = [];
+      const countsByName = new Map();
+      let hasData = false;
       const elements = form.elements ?? [];
       for (let j = 0; j < elements.length; j++) {
         const el = elements[j];
-        if (!el || !el.name || el.disabled) continue;
-        if (el.name === '__proto__' || el.name === 'constructor' || el.name === 'prototype') continue;
+        if (!el || typeof el.name !== 'string' || !el.name || el.disabled) continue;
         const type = typeof el.type === 'string' ? el.type.toLowerCase() : '';
-        if (type === 'password' || type === 'file' || type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset') continue;
+        if (type === 'password' || type === 'file' || type === 'hidden' || type === 'submit'
+            || type === 'button' || type === 'reset' || type === 'image' || type === 'fieldset' || type === 'output') continue;
         if (el.__charioxVaultFilled === true || el.dataset?.charioxVaultFilled !== undefined
             || el.hasAttribute?.('data-chariox-vault-filled') || el.hasAttribute?.('data-vault-handle')) continue;
+        const name = el.name;
         if (type === 'checkbox' || type === 'radio') {
-          if (el.checked) {
-            addFormFieldValue(fields, el.name, el.value ?? true);
-            count++;
-          }
+          const index = countsByName.get(name) ?? 0;
+          countsByName.set(name, index + 1);
+          const checked = Boolean(el.checked);
+          if (checked) hasData = true;
+          entries.push({ name, index, kind: type, value: typeof el.value === 'string' ? el.value : '', checked });
         } else if (type === 'select-multiple') {
-          const selected = el.selectedOptions
+          const index = countsByName.get(name) ?? 0;
+          countsByName.set(name, index + 1);
+          const values = el.selectedOptions
             ? Array.from(el.selectedOptions, opt => opt.value)
             : (el.options !== undefined && el.options !== null
                 ? Array.from(el.options).filter(opt => opt.selected).map(opt => opt.value)
                 : (typeof el.value === 'string' && el.value.length > 0 ? [el.value] : []));
-          for (const val of selected) {
-            addFormFieldValue(fields, el.name, val);
-            count++;
-          }
-        } else if (typeof el.value === 'string' && el.value.length > 0) {
-          addFormFieldValue(fields, el.name, el.value);
-          count++;
+          if (values.length > 0) hasData = true;
+          entries.push({ name, index, kind: 'select-multiple', values });
+        } else if (typeof el.value === 'string') {
+          const index = countsByName.get(name) ?? 0;
+          countsByName.set(name, index + 1);
+          if (el.value.length > 0) hasData = true;
+          entries.push({ name, index, kind: 'value', value: el.value });
         }
       }
-      if (count > 0) forms.push({ id: form.id || String(i), fields: { ...fields } });
+      if (hasData) forms.push({ id: form.id || String(i), entries });
     }
     if (!forms.length) return null;
     return { entityId: '__chariox_forms__', baseRevision: generation, draft: { forms } };

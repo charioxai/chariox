@@ -429,3 +429,280 @@ run().catch(async error => {
   assert.deepEqual(report.ackSeqs, [-1, 0]);
   assert.equal(report.exactDraftMatch, true);
 });
+
+test('real Chrome automatic form capture preserves positional repeated slots and prototype-named fields without pollution', async t => {
+  const chromePath = findChrome();
+  if (!chromePath) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const hostHtml = await buildHostHtml();
+  const hostPolicy = /<meta http-equiv="Content-Security-Policy" content="([^"]+)">/.exec(hostHtml)?.[1];
+  assert.ok(hostPolicy, 'host document carries enforced AV1 CSP');
+
+  const clientSrc = await readFile(join(pkgRoot, 'client.mjs'), 'utf8');
+  const bridgeSrc = await readFile(join(pkgRoot, 'call-bridge.mjs'), 'utf8');
+
+  const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+  const manifest = {
+    schema: 'chariox.app.v2',
+    appContractVersion: 2,
+    publisher: { id: 'com.chariox.test', keyId: 'k1' },
+    ui: { entry: 'ui/index.html', windowMode: 'single', agentPane: { placement: 'hidden' } },
+  };
+
+  // Gen 1 builds a real DOM form with NO beforeUpdate handler registered so automatic capture runs.
+  const gen1Script = `
+const form = document.createElement('form');
+form.id = 'auto-form';
+const addInput = (name, value, type = 'text', extra = {}) => {
+  const el = document.createElement('input');
+  el.type = type;
+  el.name = name;
+  el.value = value;
+  if (extra.checked) el.checked = true;
+  if (extra.vaultAttr) el.setAttribute('data-chariox-vault-filled', 'true');
+  form.append(el);
+};
+addInput('tag', 'alpha');
+addInput('tag', '');
+addInput('tag', 'gamma');
+addInput('flag', 'urgent', 'checkbox', { checked: true });
+addInput('flag', 'ignored', 'checkbox', { checked: false });
+addInput('flag', 'backend', 'checkbox', { checked: true });
+addInput('constructor', 'ctor-val');
+addInput('prototype', 'proto-val');
+addInput('__proto__', 'dunder-val');
+addInput('secret', 'do-not-leak', 'password');
+addInput('vaulted', 'vault-secret', 'text', { vaultAttr: true });
+document.getElementById('app').append(form);
+await window.chariox.call('gen1_forms_ready', { formCount: document.forms.length });
+`;
+
+  // Gen 2 starts with pre-populated defaults (including a non-empty middle tag slot) and restores
+  // each captured entry back into the exact positional (name, index) DOM control.
+  const gen2Script = `
+const form = document.createElement('form');
+form.id = 'auto-form';
+const addInput = (name, value, type = 'text', checked = false) => {
+  const el = document.createElement('input');
+  el.type = type;
+  el.name = name;
+  el.value = value;
+  if (checked) el.checked = true;
+  form.append(el);
+};
+addInput('tag', 'stale-0');
+addInput('tag', 'stale-middle');
+addInput('tag', 'stale-2');
+addInput('flag', 'urgent', 'checkbox', false);
+addInput('flag', 'ignored', 'checkbox', true);
+addInput('flag', 'backend', 'checkbox', false);
+addInput('constructor', '');
+addInput('prototype', '');
+addInput('__proto__', '');
+document.getElementById('app').append(form);
+
+window.chariox.view.onHandoff(async restore => {
+  const parsed = JSON.parse(restore.draft);
+  const byName = new Map();
+  for (const el of Array.from(form.elements)) {
+    if (!byName.has(el.name)) byName.set(el.name, []);
+    byName.get(el.name).push(el);
+  }
+  for (const entry of parsed.forms[0].entries) {
+    const target = byName.get(entry.name)?.[entry.index];
+    if (!target) continue;
+    if (entry.kind === 'checkbox' || entry.kind === 'radio') target.checked = entry.checked;
+    else if (entry.kind === 'value') target.value = entry.value;
+  }
+  const tagValues = byName.get('tag').map(el => el.value);
+  const flagStates = byName.get('flag').map(el => el.checked);
+  const protoValues = {
+    ctor: byName.get('constructor')[0].value,
+    proto: byName.get('prototype')[0].value,
+    dunder: byName.get('__proto__')[0].value,
+  };
+  await window.chariox.call('gen2_forms_restored', {
+    entityId: restore.entityId,
+    tagValues,
+    flagStates,
+    protoValues,
+    prototypeIntact: Object.getPrototypeOf(parsed) === Object.prototype && Object.prototype.polluted === undefined,
+  });
+});
+`;
+
+  const gen1Packed = await packView(manifest, { schema: 'chariox.app-view-source.v1', rootId: 'app', script: gen1Script, style: '' }, keyPair);
+  const gen2Packed = await packView(manifest, { schema: 'chariox.app-view-source.v1', rootId: 'app', script: gen2Script, style: '' }, keyPair);
+
+  let resolveReport, rejectReport;
+  const reportPromise = new Promise((resolve, reject) => { resolveReport = resolve; rejectReport = reject; });
+
+  const harnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Form Bridge Harness</title></head><body>
+<div id="mount1"></div><div id="mount2"></div>
+<script type="module">
+import { mountAppView } from '/assets/app-view-host/client.mjs';
+const gen1 = ${JSON.stringify(gen1Packed)};
+const gen2 = ${JSON.stringify(gen2Packed)};
+const waitFor = async (cond, label) => {
+  const end = Date.now() + 8000;
+  while (Date.now() < end) {
+    if (cond()) return;
+    await new Promise(r => setTimeout(r, 15));
+  }
+  throw new Error('Timed out: ' + label);
+};
+async function run() {
+  let gen1Ready = false;
+  let captured = null;
+  let gen2Restored = null;
+  const mounted1 = mountAppView(document.getElementById('mount1'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: gen1.bundle,
+    trust: gen1.trust,
+    call: async (method, input) => {
+      if (method === 'gen1_forms_ready') { gen1Ready = true; return { ok: true }; }
+      if (method === 'chariox.view.prepareReady') { captured = input; return { ok: true }; }
+      throw Object.assign(new Error('unknown ' + method), { code: 'UNKNOWN' });
+    },
+  });
+  await mounted1.ready;
+  await waitFor(() => gen1Ready, 'gen1_forms_ready');
+  await mounted1.requestBeforeUpdate({ handoffId: 'live-forms-1', generation: '1', nextGeneration: '2', deadlineMs: 5000 });
+  await waitFor(() => captured !== null, 'automatic form prepareReady');
+
+  const mounted2 = mountAppView(document.getElementById('mount2'), {
+    hostUrl: '/assets/app-view-host/host.html',
+    bundle: gen2.bundle,
+    trust: gen2.trust,
+    call: async (method, input) => {
+      if (method === 'gen2_forms_restored') { gen2Restored = input; return { ok: true }; }
+      throw Object.assign(new Error('unknown ' + method), { code: 'UNKNOWN' });
+    },
+  });
+  await mounted2.ready;
+  await mounted2.restoreHandoff({
+    handoffId: 'live-forms-1',
+    entityId: captured.draft.entity_id,
+    baseRevision: captured.draft.base_revision,
+    draft: captured.draft.draft,
+    sha256: captured.draft.sha256,
+  });
+  await waitFor(() => gen2Restored !== null, 'gen2_forms_restored');
+  mounted1.close();
+  mounted2.close();
+  await fetch('/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ok: true,
+      capturedDraft: captured.draft.draft,
+      capturedOk: captured.ok,
+      gen2Restored,
+    }),
+  });
+}
+run().catch(async error => {
+  await fetch('/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ok: false, error: String(error?.stack ?? error) }),
+  });
+});
+</script></body></html>`;
+
+  const appServer = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (path === '/report' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        res.end('ok');
+        try { resolveReport(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch (err) { rejectReport(err); }
+      });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    if (path === '/assets/app-view-host/host.html') {
+      res.setHeader('Content-Type', 'text/html');
+      res.setHeader('Content-Security-Policy', hostPolicy + "; frame-ancestors 'self'");
+      res.end(hostHtml);
+      return;
+    }
+    if (path === '/assets/app-view-host/client.mjs') {
+      res.setHeader('Content-Type', 'text/javascript');
+      res.end(clientSrc);
+      return;
+    }
+    if (path === '/assets/app-view-host/call-bridge.mjs') {
+      res.setHeader('Content-Type', 'text/javascript');
+      res.end(bridgeSrc);
+      return;
+    }
+    if (path === '/harness.html') {
+      res.setHeader('Content-Type', 'text/html');
+      res.end(harnessHtml);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => appServer.listen(0, '127.0.0.1', resolve));
+  const harnessUrl = `http://127.0.0.1:${appServer.address().port}/harness.html`;
+  t.after(() => new Promise(resolve => { appServer.closeAllConnections?.(); appServer.close(resolve); }));
+
+  const profileDir = await mkdtemp(join(tmpdir(), 'chariox-avh-forms-'));
+  let chrome = null;
+  const stderrLines = [];
+  t.after(async () => {
+    if (chrome && chrome.exitCode === null) {
+      chrome.kill('SIGTERM');
+      await new Promise(resolve => {
+        const timer = setTimeout(() => { if (chrome.exitCode === null) chrome.kill('SIGKILL'); resolve(); }, 2000);
+        chrome.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+    }
+    await rm(profileDir, { recursive: true, force: true }).catch(() => { /* best-effort temp cleanup */ });
+  });
+
+  const args = [
+    '--headless=new',
+    `--user-data-dir=${profileDir}`,
+    '--disable-gpu',
+    ...(process.getuid?.() === 0 ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+    ...clientViewChromiumArgs,
+    harnessUrl,
+  ];
+  chrome = spawn(chromePath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  chrome.stderr.on('data', chunk => {
+    if (stderrLines.length < 40) stderrLines.push(chunk.toString('utf8'));
+  });
+
+  let timeoutId;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(`Chrome form harness timed out. stderr:\n${stderrLines.join('')}`)), 15000);
+  });
+  let report;
+  try {
+    report = await Promise.race([reportPromise, timeout]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+  assert.equal(report.ok, true, `Browser form harness failed: ${report.error ?? 'unknown'}`);
+  assert.equal(report.capturedOk, true);
+  assert.ok(!report.capturedDraft.includes('do-not-leak'), 'password field must never be captured');
+  assert.ok(!report.capturedDraft.includes('vault-secret'), 'Vault-filled field must never be captured');
+  assert.equal(report.gen2Restored.entityId, '__chariox_forms__');
+  assert.deepEqual(report.gen2Restored.tagValues, ['alpha', '', 'gamma']);
+  assert.deepEqual(report.gen2Restored.flagStates, [true, false, true]);
+  assert.deepEqual(report.gen2Restored.protoValues, {
+    ctor: 'ctor-val',
+    proto: 'proto-val',
+    dunder: 'dunder-val',
+  });
+  assert.equal(report.gen2Restored.prototypeIntact, true);
+});
