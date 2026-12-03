@@ -43,6 +43,20 @@ pub(crate) struct EndedTurnSettlement {
     /// keeps that evidence (a leased worker's home reads it from the completion).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) provider_termination: Option<crate::provider::ProviderRunTermination>,
+    /// What the turn's end does to the workflow step it ran, written with the removal so the
+    /// step's end is never lost between two writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workflow_step: Option<EndedWorkflowStep>,
+}
+
+/// How a turn's end ends the workflow step it ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub(crate) enum EndedWorkflowStep {
+    /// A person's Stop owns the turn: the step stops.
+    Stopped,
+    /// The step fails with `reason`.
+    Failed { reason: String },
 }
 
 /// A provider thread a turn's settlement retires: the agent's resume state still naming it.
@@ -68,18 +82,33 @@ impl DurablePromptStateEventPayload {
     }
 
     /// The agent's stored prompt state: the Room's turns and the ended turn `prompts` holds until
-    /// its settlement is published, or whose removal is being written. Every prompt-state append is built here, so no writer drops a
-    /// held settlement and replay clears one only from a state written after its publication.
+    /// its settlement is published. Every other prompt-state append is built here, so no writer
+    /// drops a held settlement and replay clears one only from a state written after its
+    /// publication. A turn's removal builds its own (`TurnRemoval::payload`).
     pub(crate) fn capture(
         session: &RuntimeSession,
         agent_id: &str,
         prompts: &crate::runtime::prompt_state::PromptStateOwner,
     ) -> Self {
-        let active_prompt = session.active_prompt_for_agent(agent_id).cloned();
-        let queued_prompts = session
-            .queued_prompts_for_agent(agent_id)
-            .cloned()
-            .unwrap_or_default();
+        Self::capture_parts(
+            session,
+            agent_id,
+            session.active_prompt_for_agent(agent_id).cloned(),
+            session
+                .queued_prompts_for_agent(agent_id)
+                .cloned()
+                .unwrap_or_default(),
+            prompts.stored_ended_turn(session.id(), agent_id),
+        )
+    }
+
+    pub(crate) fn capture_parts(
+        session: &RuntimeSession,
+        agent_id: &str,
+        active_prompt: Option<PromptQueueItem>,
+        queued_prompts: VecDeque<PromptQueueItem>,
+        ended_turn: Option<EndedTurnSettlement>,
+    ) -> Self {
         let private_states = active_prompt
             .iter()
             .chain(queued_prompts.iter())
@@ -97,7 +126,7 @@ impl DurablePromptStateEventPayload {
                 .iter()
                 .find(|agent| agent.id() == agent_id)
                 .and_then(|agent| agent.last_prompt_sent_at_ms()),
-            ended_turn: prompts.stored_ended_turn(session.id(), agent_id),
+            ended_turn,
         }
     }
 
@@ -125,18 +154,22 @@ pub(crate) fn append_durable_prompt_state_event(
     session: &RuntimeSession,
     agent_id: &str,
 ) -> Result<(), DaemonError> {
-    let payload = serde_json::to_value(DurablePromptStateEventPayload::capture(
-        session, agent_id, prompts,
-    ))
-    .map_err(|error| DaemonError::LocalTransport {
+    append_prompt_state_payload(
+        store,
+        DurablePromptStateEventPayload::capture(session, agent_id, prompts),
+    )
+}
+
+pub(crate) fn append_prompt_state_payload(
+    store: &DurableKernelStateStore,
+    state: DurablePromptStateEventPayload,
+) -> Result<(), DaemonError> {
+    let session_id = state.session_id.clone();
+    let payload = serde_json::to_value(state).map_err(|error| DaemonError::LocalTransport {
         operation: "durable_state.encode_prompt_state_event",
         message: error.to_string(),
     })?;
-    store.append_event(
-        DURABLE_PROMPT_STATE_EVENT_KIND,
-        Some(session.id().to_string()),
-        payload,
-    )?;
+    store.append_event(DURABLE_PROMPT_STATE_EVENT_KIND, Some(session_id), payload)?;
     Ok(())
 }
 

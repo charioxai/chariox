@@ -153,18 +153,6 @@ impl KernelRuntimeOwnedState {
         if active_prompt.id() != prompt_id {
             return Ok(None);
         }
-        // The owner's cancellation reached this delivery before its failure was marked: the
-        // workflow step stops as cancelled, as the abort path stops it, before the failure
-        // blocks the step's task; the turn then ends cancelled below.
-        let owner_cancelled_first = owner_cancelled_before_delivery_failure(&active_prompt);
-        if owner_cancelled_first {
-            self.settle_workflow_step_before_ending_turn(
-                session_id,
-                agent_id,
-                Some(prompt_id),
-                None,
-            )?;
-        }
         // The step and the turn settle even when the task's block cannot be written: the task
         // is not part of either, and holding them would leave the turn with nothing to end it.
         if let Err(error) = self.block_failed_prompt_task(
@@ -176,69 +164,37 @@ impl KernelRuntimeOwnedState {
         ) {
             tracing::warn!(%error, "the task of a failed delivery was not blocked");
         }
-        let workflow_prompt_settled = if active_prompt.workflow_run_id().is_none()
-            || owner_cancelled_first
-        {
-            false
-        } else {
-            match self.workflow_fail_provider_prompt_without_queue_advance(
-                session_id,
-                &active_prompt,
-                Some(provider_run_id),
-                message,
-            ) {
-                Ok(released_claim) => {
-                    if let Err(error) =
-                        self.end_blocked_task_of_failed_step(session_id, agent_id, prompt_id)
-                    {
-                        tracing::warn!(%error, "blocked task of a failed workflow step was not ended");
-                    }
-                    released_claim
-                }
-                Err(error) => {
-                    crate::logging::warn_with_fields(
-                        "daemon.prompt_delivery",
-                        "failed to settle workflow after prompt dispatch failure",
-                        serde_json::json!({
-                            "session_id": session_id,
-                            "agent_id": agent_id,
-                            "prompt_id": active_prompt.id(),
-                            "provider_run_id": provider_run_id,
-                            "error": error.to_string(),
-                        }),
-                    );
-                    false
-                }
-            }
-        };
         // MP-08 / MP-10 / MP-11: cancellation owns completion fan-out even
         // before dispatch creates prompt activity. Preserve this dispatch's
         // run identity if the failed provider was already retired.
-        // A delivery that failed while clearing its stale provider thread is already Cancelling
-        // under this settlement. The failure path leaves Cancelling turns to their physical
-        // cancellation, so this one ends here: failed with the provider's reason, or cancelled
+        // The turn's removal carries its step's end: stopped when the owner's cancellation
+        // reached this delivery before its failure was marked, else failed with `message`. A
+        // delivery that failed while clearing its stale provider thread is already Cancelling
+        // under this settlement and ends here: failed with the provider's reason, or cancelled
         // when the owner's cancellation reached it first and the caller passes no failure.
-        let failed_delivery_pending = active_prompt.status()
-            == crate::session::PromptStatus::Cancelling
-            && active_prompt.durable_delivery_failure_pending();
-        match failure {
-            Some(failure) if !failed_delivery_pending => {
-                self.fail_local_prompt_without_advance_with_termination_if_matches(
-                    session_id,
-                    agent_id,
-                    Some(provider_run_id),
-                    Some(prompt_id),
-                    None,
-                    failure,
-                )?;
-            }
-            failure => {
-                self.end_active_prompt_only_for_provider_run(
-                    session_id,
-                    agent_id,
-                    Some(provider_run_id),
-                    failure,
-                )?;
+        let owner_cancelled_first = owner_cancelled_before_delivery_failure(&active_prompt);
+        let stopped_by_person = active_prompt.status() == crate::session::PromptStatus::Cancelling
+            && !active_prompt.cancelling_for_delivery_failure();
+        self.end_turn(
+            session_id,
+            agent_id,
+            Some(prompt_id),
+            crate::runtime::prompt_state::TurnTake::Any,
+            super::prompt_cancellation_owned_state::TurnEnding {
+                provider_run_id: Some(provider_run_id.to_string()),
+                // A person's Stop that reached the turn first owns its end.
+                failure: failure.filter(|_| !stopped_by_person),
+                step_failure: Some(message.to_string()),
+                ..Default::default()
+            },
+        )?;
+        let workflow_prompt_settled =
+            active_prompt.workflow_run_id().is_some() && !owner_cancelled_first;
+        if workflow_prompt_settled {
+            if let Err(error) =
+                self.end_blocked_task_of_failed_step(session_id, agent_id, prompt_id)
+            {
+                tracing::warn!(%error, "blocked task of a failed workflow step was not ended");
             }
         }
         self.agent_store

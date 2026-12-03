@@ -112,7 +112,14 @@ impl KernelRuntimeOwnedState {
                 let _ = self.session_snapshot(session_id)?;
                 return Ok(());
             }
-            if !prompts.iter().any(|current| current.id() == prompt.id()) {
+            // The turn is still its agent's, or its ended record (held until this step's end and
+            // its settlement are written) names it.
+            if !prompts.iter().any(|current| current.id() == prompt.id())
+                && self
+                    .prompt_state_owner
+                    .held_ended_turn(session_id, prompt.target_agent_id())
+                    .is_none_or(|ended_turn| ended_turn.prompt.id() != prompt.id())
+            {
                 return Ok(());
             }
             let workflow_run = run.clone();

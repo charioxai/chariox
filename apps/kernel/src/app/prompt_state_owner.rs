@@ -222,37 +222,67 @@ impl DaemonApp {
         session_id: &str,
         agent_id: &str,
     ) -> Result<PromptQueueItem, DaemonError> {
+        self.prompt_owner_end_turn(
+            session_id,
+            agent_id,
+            crate::runtime::prompt_state::TurnTake::Any,
+        )
+    }
+
+    /// The person's Stop through the app: the same turn-ending transition as the kernel's
+    /// (`PromptStateOwner::begin_turn_removal`). The removal's append carries the turn's ended
+    /// record, so the turn's end is announced only once that append commits, and a restart
+    /// before the announcement finishes it from the record. A rejected append puts the turn back
+    /// and announces nothing. The caller ends the turn's workflow step.
+    fn prompt_owner_end_turn(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        take: crate::runtime::prompt_state::TurnTake,
+    ) -> Result<PromptQueueItem, DaemonError> {
         let session = self.sessions.get_session(session_id)?;
-        let held = self
+        let provider_run_id = self
+            .providers
+            .get_run_for_agent(session_id, agent_id)
+            .map(|run| run.id().to_string());
+        let removal = self
             .prompt_state_owner
-            .active_prompt_for_agent(&session, agent_id)
+            .begin_turn_removal(&session, agent_id, None, take, |taken| {
+                let mut prompt = taken.clone();
+                prompt.set_status(PromptStatus::Cancelled);
+                crate::durable_prompt_state::EndedTurnSettlement {
+                    prompt,
+                    provider_run_id,
+                    failure: None,
+                    failed_thread: None,
+                    provider_termination: None,
+                    workflow_step: None,
+                }
+            })
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
-        let cancelled = self
-            .prompt_state_owner
-            .cancel_active_prompt_if_matches(&session, agent_id, held.id())
-            .ok_or_else(|| DaemonError::NoActivePrompt {
-                session_id: session_id.to_string(),
-            })?;
-        // The turn's end is announced only once its removal is stored. A removal that cannot be
-        // stored puts the turn back, on the Room too, so nothing has ended it.
-        if let Err(error) = self.mirror_prompt_owner_agent_state(session_id, agent_id) {
-            let _writes = self.prompt_state_owner.lock_prompt_state_writes();
-            self.prompt_state_owner
-                .restore_removed_turn(&session, agent_id, held);
-            let (active_prompt, queued_prompts) =
-                self.prompt_state_owner.state_parts(&session, agent_id);
-            self.sessions.mirror_agent_prompt_state(
-                session_id,
-                agent_id,
-                active_prompt,
-                queued_prompts,
+        if !self.sessions.is_ephemeral_session(session_id) {
+            crate::durable_prompt_state::append_prompt_state_payload(
+                &self.durable_state,
+                removal.payload(&session),
             )?;
-            return Err(error);
         }
-        self.record_cancelled_prompt_settlement(session_id, agent_id, &cancelled);
-        Ok(cancelled)
+        let (active_prompt, queued_prompts) = removal.parts();
+        let mirrored = self.sessions.mirror_agent_prompt_state(
+            session_id,
+            agent_id,
+            active_prompt,
+            queued_prompts,
+        );
+        let ended_turn = removal.commit();
+        mirrored?;
+        self.provider_process_projection.invalidate();
+        self.refresh_prompt_owner_session_projection(session_id)?;
+        self.record_cancelled_prompt_settlement(session_id, agent_id, &ended_turn.prompt);
+        self.prompt_state_owner
+            .release_ended_turn(session_id, agent_id, ended_turn.prompt.id());
+        Ok(ended_turn.prompt)
     }
 
     pub(crate) fn mark_active_prompt_delivery(
@@ -346,16 +376,11 @@ impl DaemonApp {
         session_id: &str,
         agent_id: &str,
     ) -> Result<PromptQueueItem, DaemonError> {
-        let session = self.sessions.get_session(session_id)?;
-        let prompt = self
-            .prompt_state_owner
-            .finalize_active_prompt_cancellation(&session, agent_id)
-            .ok_or_else(|| DaemonError::NoActivePrompt {
-                session_id: session_id.to_string(),
-            })?;
-        self.record_cancelled_prompt_settlement(session_id, agent_id, &prompt);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
-        Ok(prompt)
+        self.prompt_owner_end_turn(
+            session_id,
+            agent_id,
+            crate::runtime::prompt_state::TurnTake::Cancelling,
+        )
     }
 
     fn record_cancelled_prompt_settlement(

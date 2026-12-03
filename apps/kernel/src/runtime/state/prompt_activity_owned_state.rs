@@ -581,7 +581,11 @@ impl KernelRuntimeOwnedState {
         follow_ups
             .project_queue_promotions
             .push((finished.session_id.clone(), finished.agent_id.clone()));
-        if released_claim {
+        if ended_turn.workflow_step.is_some() {
+            // Its step's end released the step's claim and may let its workflow go on.
+            follow_ups.extend(self.workflow_maybe_start_next_queued_prompt(&finished.session_id));
+            follow_ups.extend(self.workflow_retry_blocked_claims());
+        } else if released_claim {
             follow_ups.extend(self.workflow_retry_blocked_claims());
         }
         follow_ups
