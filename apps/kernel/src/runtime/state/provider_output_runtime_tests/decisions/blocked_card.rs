@@ -1487,3 +1487,93 @@ async fn resume_refusal_gives_each_agent_a_route_it_may_run() {
     );
     assert!(answered(&task).await, "the peer's answer reached g's task");
 }
+
+// Review of #1903 (round 2): a route is offered only when the card-answer authorization admits
+// the caller. A parent at Required permission controls its child but may not answer its card, so
+// it gets no command (the `--room` answer it would have run is refused); a card that is not open
+// yet gets no card command at all.
+#[tokio::test]
+async fn resume_refusal_offers_no_answer_route_the_card_authorization_refuses() {
+    use crate::durable_state::agent_lifecycle::{Operation, Outcome};
+    let t = tree(
+        "blocked-question-refused-routes",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Required,
+    )
+    .await;
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity(t.app.clone(), 4);
+    let runtime = router.runtime_state();
+    let store = &runtime.owned.durable_state_store;
+    let run = |who: String, command: String| {
+        let (router, app) = (&router, t.app.clone());
+        let room = t.room.clone();
+        async move {
+            let token = app
+                .lock()
+                .await
+                .providers()
+                .get_run_for_agent(&room, &who)
+                .unwrap()
+                .runtime_mcp_auth_token()
+                .unwrap()
+                .to_owned();
+            router
+                .dispatch_authenticated_runtime_tool_call(
+                    &token,
+                    "chariox.room.run_command",
+                    serde_json::json!({ "command": command }),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let task = t.working_task_of(&t.c);
+    let Outcome::Task(task) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: task.task_id,
+            prompt: task.prompt_id,
+            reason: "Which branch should I use?".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a blocked task");
+    };
+    let id = Tree::blocked_card_id(&task);
+
+    // Not open yet: no card command, and the Room it opens in.
+    let early = run(t.p.clone(), format!("agent resume {}", t.c)).await;
+    let early = early.payload.to_string();
+    assert!(
+        early.contains("not open yet") && !early.contains("agent answer"),
+        "{early}"
+    );
+
+    runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+    let refused = run(t.p.clone(), format!("agent resume {}", t.c)).await;
+    assert!(!refused.ok, "{refused:?}");
+    let refused = refused.payload.to_string();
+    assert!(
+        refused.contains("You may not answer this card")
+            && !refused.contains("agent answer")
+            && !refused.contains("room cards"),
+        "{refused}"
+    );
+    // The route it was not given would have been refused.
+    let denied = run(
+        t.p.clone(),
+        format!("agent answer {id} main --room {}", t.room),
+    )
+    .await;
+    assert_ne!(
+        denied.payload["response"]["status"], "answered",
+        "{denied:?}"
+    );
+    assert_eq!(
+        store.agent_task(&task.task_id).unwrap().unwrap().state,
+        ExecutionState::Blocked
+    );
+}

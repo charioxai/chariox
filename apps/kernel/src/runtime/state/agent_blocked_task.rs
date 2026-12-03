@@ -90,13 +90,66 @@ impl KernelRuntimeOwnedState {
     }
 }
 
+impl KernelRuntimeOwnedState {
+    /// The answer route `caller` may run for `agent`'s open question, decided by the same checks
+    /// the answer itself meets: the card's holder, then the owner-card authorization.
+    fn question_answerer(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        question: &AgentTaskExecution,
+        caller_agent_id: Option<&str>,
+    ) -> Result<QuestionAnswerer, DaemonError> {
+        let card = super::agent_task_owner_interactions::question_card_id(question);
+        let target = self.session_store.get_session(agent.session_id())?;
+        let Some(interaction) = target
+            .active_interactions()
+            .iter()
+            .find(|interaction| interaction.id() == card)
+            .cloned()
+        else {
+            return Ok(QuestionAnswerer::NotOpenYet);
+        };
+        let Some(caller_id) = caller_agent_id else {
+            return Ok(QuestionAnswerer::Person);
+        };
+        let caller = self.agent_store.get_agent(caller_id)?;
+        let source = self.session_store.get_session(caller.session_id())?;
+        let rooms = self.session_store.read();
+        let pending = self.pending_interactions.write();
+        let Some(pending) = pending.get(&card) else {
+            return Ok(QuestionAnswerer::NotOpenYet);
+        };
+        if pending.holder == super::DecisionHolder::Agent(caller_id.to_owned()) {
+            return Ok(QuestionAnswerer::Holder);
+        }
+        Ok(
+            match self.authorize_owner_card(
+                &rooms,
+                &source,
+                &caller,
+                &target,
+                pending,
+                &interaction,
+            ) {
+                Ok(()) => QuestionAnswerer::RoomAgent,
+                Err(_) => QuestionAnswerer::PersonOnly,
+            },
+        )
+    }
+}
+
 /// Who asks `agent resume` of an agent waiting on its question, and so which route answers it.
 enum QuestionAnswerer {
     Person,
     /// The agent that holds the card answers it in its own Room.
     Holder,
-    /// Another agent the control check admitted answers through owner room reach.
+    /// Another agent the card-answer authorization admits answers through owner room reach.
     RoomAgent,
+    /// An agent the card-answer authorization refuses: only the person answers this card.
+    PersonOnly,
+    /// The card is not open yet (its projection is deferred, e.g. while the person controls the
+    /// computer): there is nothing to answer until it opens.
+    NotOpenYet,
 }
 
 /// A question is answered, not resumed: the refusal names the card and the commands that answer
@@ -124,6 +177,16 @@ fn question_refusal(
             "You do not hold the card: read it with `room cards {room}` and answer it with \
              `agent answer {card} <text> --room {room}`. To end its task instead: \
              `agent answer {card} stop --room {room}`."
+        ),
+        QuestionAnswerer::PersonOnly => {
+            "You may not answer this card: the person, or the agent that holds it, answers it in \
+             the Room."
+                .to_string()
+        }
+        QuestionAnswerer::NotOpenYet => format!(
+            "Its card is not open yet (for example while the person controls the computer); it \
+             opens in Room {room} and is answered there. Run this command again then for how to \
+             answer it."
         ),
     };
     format!(
@@ -201,20 +264,7 @@ impl KernelRuntimeState {
         };
         let Some(task) = owned.blocked_task_for_command(agent.session_id(), agent.id())? else {
             if let Some(question) = owned.open_question_task(agent.session_id(), agent.id())? {
-                let card = super::agent_task_owner_interactions::question_card_id(&question);
-                let answerer = match caller_agent_id {
-                    None => QuestionAnswerer::Person,
-                    Some(caller)
-                        if owned.pending_interactions.write().get(&card).is_some_and(
-                            |pending| {
-                                pending.holder == super::DecisionHolder::Agent(caller.to_owned())
-                            },
-                        ) =>
-                    {
-                        QuestionAnswerer::Holder
-                    }
-                    Some(_) => QuestionAnswerer::RoomAgent,
-                };
+                let answerer = owned.question_answerer(agent, &question, caller_agent_id)?;
                 return Err(refused(question_refusal(agent, &question, answerer)));
             }
             return Err(refused(
