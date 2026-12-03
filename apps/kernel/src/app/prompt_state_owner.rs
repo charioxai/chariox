@@ -223,14 +223,35 @@ impl DaemonApp {
         agent_id: &str,
     ) -> Result<PromptQueueItem, DaemonError> {
         let session = self.sessions.get_session(session_id)?;
-        let cancelled = self
+        let held = self
             .prompt_state_owner
-            .cancel_active_prompt_only(&session, agent_id)
+            .active_prompt_for_agent(&session, agent_id)
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
+        let cancelled = self
+            .prompt_state_owner
+            .cancel_active_prompt_if_matches(&session, agent_id, held.id())
+            .ok_or_else(|| DaemonError::NoActivePrompt {
+                session_id: session_id.to_string(),
+            })?;
+        // The turn's end is announced only once its removal is stored. A removal that cannot be
+        // stored puts the turn back, on the Room too, so nothing has ended it.
+        if let Err(error) = self.mirror_prompt_owner_agent_state(session_id, agent_id) {
+            let _writes = self.prompt_state_owner.lock_prompt_state_writes();
+            self.prompt_state_owner
+                .restore_removed_turn(&session, agent_id, held);
+            let (active_prompt, queued_prompts) =
+                self.prompt_state_owner.state_parts(&session, agent_id);
+            self.sessions.mirror_agent_prompt_state(
+                session_id,
+                agent_id,
+                active_prompt,
+                queued_prompts,
+            )?;
+            return Err(error);
+        }
         self.record_cancelled_prompt_settlement(session_id, agent_id, &cancelled);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
         Ok(cancelled)
     }
 

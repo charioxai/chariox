@@ -2133,6 +2133,51 @@ mod tests {
         );
     }
 
+    // Review r10d sibling on #1849: a person's Stop whose removal cannot be stored leaves the
+    // turn with its agent and on the Room, and announces no end for it.
+    #[tokio::test]
+    async fn a_stop_whose_removal_cannot_be_stored_keeps_the_turn_and_announces_nothing() {
+        let fixture = running_workflow_fixture("app-stop-removal-rejected").await;
+        let owned = fixture.runtime.owned.clone();
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, _, _) = step_dispatched_onto_gone_codex_thread(&fixture, false).await;
+        let _rejection = install_turn_removal_failure(&fixture, &agent_id);
+        let stopped = fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .prompt_owner_cancel_active_prompt_only(&fixture.session_id, &agent_id);
+        assert!(stopped.is_err(), "the Stop's removal is rejected");
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert_eq!(
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            Some(prompt_id.clone()),
+            "the turn is still the agent's"
+        );
+        assert_eq!(
+            session
+                .active_prompt_for_agent(&agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            Some(prompt_id.clone()),
+            "the Room shows it"
+        );
+        assert!(
+            owned
+                .operational_history_store
+                .load_prompt_settlement_event(&fixture.session_id, &agent_id, &prompt_id)
+                .unwrap()
+                .is_none(),
+            "nothing announced the turn's end"
+        );
+    }
+
     // Review P1 on #1849 (r10c): with history capture off nothing stores the refused turn's
     // outcome, so it is let go once its removal is durable. Its successor starts, and after a
     // restart the refused prompt is neither run again nor shown queued or active, and its step
