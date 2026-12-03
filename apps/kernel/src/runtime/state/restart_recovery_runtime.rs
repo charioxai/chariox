@@ -1281,7 +1281,7 @@ impl KernelRuntimeState {
         {
             let agent = self.owned.agent_store.get_agent(agent_id)?;
             let adapter_key = crate::provider::adapter_key_for_provider(agent.provider());
-            match self.clear_provider_resume_state_for_identity(
+            match self.owned.clear_provider_resume_state_for_identity(
                 session_id,
                 agent_id,
                 adapter_key,

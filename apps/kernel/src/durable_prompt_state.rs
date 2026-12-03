@@ -35,6 +35,17 @@ pub(crate) struct EndedTurnSettlement {
     pub(crate) provider_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) failure: Option<crate::provider::TurnOutcome>,
+    /// The provider thread the turn failed on, when that failure retires it. The settlement
+    /// clears it from the agent before it publishes, so the agent's next turn starts a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failed_thread: Option<FailedProviderThread>,
+}
+
+/// A provider thread a turn's settlement retires: the agent's resume state still naming it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FailedProviderThread {
+    pub(crate) provider: String,
+    pub(crate) provider_session_id: String,
 }
 
 /// A held ended turn in a durable checkpoint.

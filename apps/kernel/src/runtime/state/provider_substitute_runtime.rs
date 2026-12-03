@@ -63,6 +63,7 @@ impl KernelRuntimeState {
             None,
             None,
         )?;
+        self.clear_failed_provider_resume_state_from_message(failed_run, attempt.message)?;
         self.record_failed_provider_attempt(attempt).await?;
         loop {
             let substitute = &agent.substitutes()[index];

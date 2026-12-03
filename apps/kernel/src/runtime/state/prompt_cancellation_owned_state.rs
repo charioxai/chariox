@@ -123,6 +123,20 @@ impl KernelRuntimeOwnedState {
         provider_run_id: Option<&str>,
         failure: Option<crate::provider::TurnOutcome>,
     ) -> Result<crate::session::PromptQueueItem, DaemonError> {
+        self.end_active_prompt_retiring_thread(session_id, agent_id, provider_run_id, failure, None)
+    }
+
+    /// The same removal for a turn whose failure retires the provider thread it ran on: the turn
+    /// is held with that thread until the thread is cleared from the agent and the turn's end is
+    /// published, so a failure in between leaves both to the settlement's retry.
+    pub(super) fn end_active_prompt_retiring_thread(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider_run_id: Option<&str>,
+        failure: Option<crate::provider::TurnOutcome>,
+        failed_thread: Option<crate::durable_prompt_state::FailedProviderThread>,
+    ) -> Result<crate::session::PromptQueueItem, DaemonError> {
         let agent = self.agent_store.get_agent(agent_id)?;
         if agent.session_id() != session_id {
             return Err(DaemonError::AgentNotInSession {
@@ -148,6 +162,7 @@ impl KernelRuntimeOwnedState {
                     .map(|run| run.id().to_string())
             }),
             failure,
+            failed_thread,
         };
         let activity_mutation = self.begin_managed_activity_mutation();
         // Begun before the turn leaves its slot, so nothing starts in it until the removal commits
@@ -300,6 +315,17 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(None);
         };
+        if let Some(thread) = ended_turn.failed_thread.as_ref() {
+            // Retired before the turn's end is announced, so no later turn resumes it.
+            self.clear_provider_resume_state_for_identity(
+                session_id,
+                agent_id,
+                &thread.provider,
+                &thread.provider_session_id,
+                ended_turn.provider_run_id.as_deref().unwrap_or_default(),
+                "failed_provider_resume_state_cleared",
+            )?;
+        }
         if self
             .operational_history_store
             .load_prompt_settlement_event(session_id, agent_id, prompt_id)?

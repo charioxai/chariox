@@ -993,6 +993,171 @@ async fn a_thread_whose_rollout_went_away_under_a_running_codex_is_retired_by_ou
     );
 }
 
+/// Review P1 on #1849 (r10d): the same polling refusal while the write that retires the thread
+/// fails. The turn waits, held with its thread, and nothing announces its end; once storage
+/// recovers the settlement's retry retires the thread, ends the turn failed once and moves the
+/// queue on, so the prompt accepted behind it starts on a new thread.
+#[tokio::test]
+async fn a_polling_refusal_whose_thread_retirement_fails_is_finished_by_its_retry() {
+    let StaleCodexDispatch {
+        runtime,
+        session_id,
+        agent_id,
+        run_id,
+        prompt_id,
+        _worktree,
+    } = stale_codex_dispatch("diagnostics-poll-retire-fault").await;
+    let owned = runtime.owned.clone();
+    let source_attachment_id = owned
+        .session_snapshot(&session_id)
+        .unwrap()
+        .active_prompt_for_agent(&agent_id)
+        .expect("the turn is active")
+        .source_attachment_id()
+        .to_string();
+    let next = runtime
+        .app
+        .lock()
+        .await
+        .prompt_owner_submit_prepared_prompt(
+            &session_id,
+            crate::session::PromptQueueItem::new(
+                "next-after-gone-thread",
+                source_attachment_id,
+                &agent_id,
+                "the next accepted prompt\n",
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+        )
+        .expect("the next prompt is accepted");
+    // A queued prompt takes the id the Room gives it.
+    let next_id = match next {
+        crate::session::PromptSubmissionOutcome::Started { prompt }
+        | crate::session::PromptSubmissionOutcome::Queued { prompt } => prompt.id().to_string(),
+    };
+    let connection = rusqlite::Connection::open(owned.durable_state_store.path())
+        .expect("durable database should open for failure injection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_thread_retirement
+             BEFORE INSERT ON durable_state_events
+             WHEN NEW.kind = 'agent.runtime_profile_updated'
+             BEGIN
+               SELECT RAISE(FAIL, 'injected thread retirement failure');
+             END;",
+        )
+        .expect("thread retirement failure trigger should install");
+    let refusal = "invalid paginated history lineage for stale-thread: missing source rollout";
+    let _ = runtime
+        .settle_repeated_structured_poll_failure_if_matches(
+            &session_id,
+            &run_id,
+            Some(&prompt_id),
+            &crate::error::DaemonError::ProviderProtocol {
+                provider_run_id: run_id.clone(),
+                operation: "thread/turns/list",
+                message: refusal.to_string(),
+            },
+        )
+        .await;
+    let thread = || {
+        owned
+            .agent_store
+            .get_agent(&agent_id)
+            .unwrap()
+            .provider_resume_state()
+            .codex_thread_id()
+            .map(str::to_string)
+    };
+    assert_eq!(thread(), Some("stale-thread".to_string()));
+    assert!(
+        owned
+            .operational_history_store
+            .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+            .unwrap()
+            .is_none(),
+        "the turn's end waits for its thread's retirement"
+    );
+    let session = owned.session_store.get_session(&session_id).unwrap();
+    assert!(
+        session.active_prompt_for_agent(&agent_id).is_none(),
+        "the turn's removal is durable"
+    );
+    assert_eq!(
+        owned
+            .prompt_state_owner
+            .held_ended_turn(&session_id, &agent_id)
+            .and_then(|held| held.failed_thread)
+            .map(|failed| failed.provider_session_id),
+        Some("stale-thread".to_string()),
+        "the turn is held with the thread it failed on"
+    );
+
+    connection
+        .execute_batch("DROP TRIGGER fail_thread_retirement;")
+        .expect("thread retirement failure trigger should be removed");
+    let mut promotions = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while owned
+            .prompt_state_owner
+            .held_ended_turn(&session_id, &agent_id)
+            .is_some()
+        {
+            promotions.extend(owned.reap_structured_prompt_jobs().project_queue_promotions);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the settlement's retry ends the turn");
+    assert_eq!(thread(), None, "the thread is retired");
+    let settlement = owned
+        .operational_history_store
+        .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+        .unwrap()
+        .expect("the turn's end is stored");
+    assert_eq!(
+        settlement
+            .metadata
+            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            .and_then(serde_json::Value::as_str),
+        Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str())
+    );
+    let (events, _) = owned
+        .operational_history_store
+        .load_newest_agent_events(&session_id, &agent_id, 16 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(
+                |event| event.prompt_id.as_deref() == Some(prompt_id.as_str())
+                    && event
+                        .metadata
+                        .contains_key(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            )
+            .count(),
+        1,
+        "the turn ends once"
+    );
+    assert_eq!(
+        promotions,
+        vec![(session_id.clone(), agent_id.clone())],
+        "the queue moves on once"
+    );
+    let session = owned.session_store.get_session(&session_id).unwrap();
+    assert_eq!(
+        owned
+            .prompt_state_owner
+            .activate_next_queued_prompt_for_dispatch(&session, &agent_id, None)
+            .unwrap()
+            .map(|prompt| prompt.id().to_string()),
+        Some(next_id),
+        "the accepted prompt starts"
+    );
+    assert_eq!(thread(), None, "on a new thread");
+}
+
 #[tokio::test]
 async fn structured_submit_resume_failure_clears_agent_and_session_state() {
     let StaleCodexDispatch {

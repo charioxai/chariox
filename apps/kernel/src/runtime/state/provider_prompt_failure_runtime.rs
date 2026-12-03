@@ -1,5 +1,6 @@
 //! Provider prompt failure forwarding, local settlement, and substitute reruns.
 
+use super::owned::OwnedPromptCompletion;
 use super::*;
 
 impl KernelRuntimeState {
@@ -226,15 +227,15 @@ impl KernelRuntimeState {
                 SubstituteRerun::Exhausted => attempt_recorded = true,
                 SubstituteRerun::NotApplicable => {}
             }
-            let completion = match owned
-                .fail_local_prompt_without_advance_with_termination_if_matches(
-                    session_id,
-                    &agent_id,
-                    Some(provider_run_id),
-                    Some(expected_prompt_id),
-                    provider_termination.clone(),
-                    failure.clone(),
-                ) {
+            let completion = match self.fail_turn_of_provider_run(
+                session_id,
+                &agent_id,
+                &provider_run,
+                expected_prompt_id,
+                message,
+                provider_termination.clone(),
+                failure.clone(),
+            ) {
                 Ok(completion) => completion,
                 Err(DaemonError::NoActivePrompt { .. }) => return Ok(false),
                 Err(error) => return Err(error),
@@ -297,11 +298,12 @@ impl KernelRuntimeState {
         // Win the failure transition before retiring the run. A concurrent Stop
         // can otherwise become the owner while retirement is being awaited.
         if expected_completion.is_none() {
-            let completion = owned.fail_local_prompt_without_advance_with_termination_if_matches(
+            let completion = self.fail_turn_of_provider_run(
                 session_id,
                 &agent_id,
-                Some(provider_run_id),
-                Some(active_prompt.id()),
+                &provider_run,
+                active_prompt.id(),
+                message,
                 provider_termination.clone(),
                 failure.clone(),
             )?;
@@ -421,10 +423,16 @@ impl KernelRuntimeState {
         {
             self.spawn_workflow_prompt_dispatches(owned.workflow_retry_blocked_claims());
         }
+        // A turn still held for its settlement moves the queue on from its retry, after its
+        // thread is retired; no provider run is made ready for the queue before that.
         let queued_prompt_pending = owned
             .prompt_state_owner
-            .peek_next_queued_prompt(&owned.session_store.get_session(session_id)?, &agent_id)
-            .is_some();
+            .held_ended_turn(session_id, &agent_id)
+            .is_none()
+            && owned
+                .prompt_state_owner
+                .peek_next_queued_prompt(&owned.session_store.get_session(session_id)?, &agent_id)
+                .is_some();
         if queued_prompt_pending {
             let started_next = self
                 .with_app_side_effect(|app| {
@@ -448,14 +456,123 @@ impl KernelRuntimeState {
         Ok(true)
     }
 
-    /// Keeps a failed provider attempt visible and retires its run.
+    /// Takes the failed turn `prompt_id` off the Room. A failure that retires the provider
+    /// thread holds the turn with that thread (`end_active_prompt_retiring_thread`): the thread is
+    /// cleared before the turn's end is published, and a write failing in between leaves both to
+    /// the settlement's retry, which also moves the agent's queue on.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The same failure evidence as the local settlement it chooses between"
+    )]
+    fn fail_turn_of_provider_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider_run: &crate::provider::RuntimeProviderRun,
+        prompt_id: &str,
+        message: &str,
+        provider_termination: Option<crate::provider::ProviderRunTermination>,
+        failure: crate::provider::TurnOutcome,
+    ) -> Result<Option<OwnedPromptCompletion>, DaemonError> {
+        let owned = &self.owned;
+        let failed_thread = crate::app::failed_provider_resume_state_replacement_from_message(
+            provider_run,
+            message,
+        )
+        .and_then(|_| {
+            provider_run
+                .resume_state()
+                .provider_session_id(provider_run.adapter_key())
+        })
+        .map(
+            |provider_session_id| crate::durable_prompt_state::FailedProviderThread {
+                provider: provider_run.adapter_key().to_string(),
+                provider_session_id: provider_session_id.to_string(),
+            },
+        );
+        let Some(failed_thread) = failed_thread else {
+            return owned.fail_local_prompt_without_advance_with_termination_if_matches(
+                session_id,
+                agent_id,
+                Some(provider_run.id()),
+                Some(prompt_id),
+                provider_termination,
+                failure,
+            );
+        };
+        let session = owned.session_store.get_session(session_id)?;
+        // As the local settlement: a physical cancellation owns its turn's settlement.
+        if owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .is_none_or(|prompt| {
+                prompt.id() != prompt_id
+                    || prompt.status() == crate::session::PromptStatus::Cancelling
+            })
+        {
+            return Ok(None);
+        }
+        let (completed, released_claim) = match owned.end_active_prompt_retiring_thread(
+            session_id,
+            agent_id,
+            Some(provider_run.id()),
+            Some(failure),
+            Some(failed_thread),
+        ) {
+            Ok(completed) => {
+                owned
+                    .agent_store
+                    .set_agent_state(agent_id, crate::agent::AgentState::Error)?;
+                (completed, owned.clear_prompt_activity(provider_run.id()))
+            }
+            Err(error) => {
+                let Some(held) = owned
+                    .prompt_state_owner
+                    .held_ended_turn(session_id, agent_id)
+                    .filter(|held| held.prompt.id() == prompt_id)
+                else {
+                    return Err(error);
+                };
+                crate::logging::warn_with_fields(
+                    "daemon.prompt_delivery",
+                    "a failed turn's thread or outcome is not stored yet; its retry finishes it",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "prompt_id": prompt_id,
+                        "provider_run_id": provider_run.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+                owned.retry_held_turn_settlement(
+                    session_id,
+                    agent_id,
+                    prompt_id,
+                    provider_run.id(),
+                    0,
+                );
+                (held.prompt, false)
+            }
+        };
+        Ok(Some(OwnedPromptCompletion {
+            completion: crate::session::PromptCompletion {
+                completed,
+                started_next: None,
+            },
+            released_claim,
+            dispatch: None,
+        }))
+    }
+
+    /// Keeps a failed provider attempt visible and retires its run. The thread a failure retires
+    /// goes with the turn's settlement (`fail_turn_of_provider_run`), or before a substitute
+    /// reruns the turn.
     pub(super) async fn record_failed_provider_attempt(
         &self,
         attempt: &FailedProviderAttempt<'_>,
     ) -> Result<(), DaemonError> {
         let provider_run = attempt.provider_run;
         let session_id = provider_run.session_id();
-        self.clear_failed_provider_resume_state_from_message(provider_run, attempt.message)?;
         if attempt.record_diagnostic {
             let diagnosed = self
                 .owned
@@ -479,7 +596,7 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    fn clear_failed_provider_resume_state_from_message(
+    pub(super) fn clear_failed_provider_resume_state_from_message(
         &self,
         provider_run: &crate::provider::RuntimeProviderRun,
         message: &str,
@@ -512,7 +629,7 @@ impl KernelRuntimeState {
         let Some(agent_id) = provider_run.agent_instance_id() else {
             return Ok(crate::agent::ProviderResumeClearOutcome::AlreadyAbsent);
         };
-        self.clear_provider_resume_state_for_identity(
+        self.owned.clear_provider_resume_state_for_identity(
             provider_run.session_id(),
             agent_id,
             provider_run.adapter_key(),
@@ -520,47 +637,6 @@ impl KernelRuntimeState {
             provider_run.id(),
             "unresponsive_provider_resume_state_cleared",
         )
-    }
-
-    pub(super) fn clear_provider_resume_state_for_identity(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        provider: &str,
-        expected_provider_session_id: &str,
-        provider_run_id: &str,
-        reason: &'static str,
-    ) -> Result<crate::agent::ProviderResumeClearOutcome, DaemonError> {
-        let outcome = self
-            .owned
-            .agent_store
-            .clear_provider_resume_state_durably_if_matches(
-                &self.owned.durable_state_store,
-                agent_id,
-                provider,
-                expected_provider_session_id,
-                provider_run_id,
-                reason,
-            )?;
-        if matches!(outcome, crate::agent::ProviderResumeClearOutcome::Cleared) {
-            self.owned.record_notice(
-                session_id,
-                Some(provider_run_id),
-                self.owned
-                    .attachment_store
-                    .list_session_attachment_ids(session_id),
-                crate::provider::provider_resume_failure_notice(
-                    provider,
-                    expected_provider_session_id,
-                )
-                .unwrap_or_else(|| {
-                    format!(
-                        "Provider session `{expected_provider_session_id}` is no longer available. Chariox cleared it from the agent profile so the next prompt can start a new durable provider session."
-                    )
-                }),
-            );
-        }
-        Ok(outcome)
     }
 
     fn apply_provider_resume_state_replacement(
@@ -572,7 +648,7 @@ impl KernelRuntimeState {
         let Some(agent_id) = provider_run.agent_instance_id() else {
             return Ok(crate::agent::ProviderResumeClearOutcome::AlreadyAbsent);
         };
-        self.clear_provider_resume_state_for_identity(
+        self.owned.clear_provider_resume_state_for_identity(
             provider_run.session_id(),
             agent_id,
             provider_run.adapter_key(),
@@ -756,6 +832,46 @@ impl KernelRuntimeState {
 }
 
 impl KernelRuntimeOwnedState {
+    pub(super) fn clear_provider_resume_state_for_identity(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider: &str,
+        expected_provider_session_id: &str,
+        provider_run_id: &str,
+        reason: &'static str,
+    ) -> Result<crate::agent::ProviderResumeClearOutcome, DaemonError> {
+        let outcome = self
+            .agent_store
+            .clear_provider_resume_state_durably_if_matches(
+                &self.durable_state_store,
+                agent_id,
+                provider,
+                expected_provider_session_id,
+                provider_run_id,
+                reason,
+            )?;
+        if matches!(outcome, crate::agent::ProviderResumeClearOutcome::Cleared) {
+            self.record_notice(
+                session_id,
+                Some(provider_run_id),
+                self
+                    .attachment_store
+                    .list_session_attachment_ids(session_id),
+                crate::provider::provider_resume_failure_notice(
+                    provider,
+                    expected_provider_session_id,
+                )
+                .unwrap_or_else(|| {
+                    format!(
+                        "Provider session `{expected_provider_session_id}` is no longer available. Chariox cleared it from the agent profile so the next prompt can start a new durable provider session."
+                    )
+                }),
+            );
+        }
+        Ok(outcome)
+    }
+
     pub(super) fn scrub_room_provider_diagnostic(&self, room: &str, diagnostic: String) -> String {
         self.room_secret_observations
             .scrub_runtime_result(room, diagnostic)
