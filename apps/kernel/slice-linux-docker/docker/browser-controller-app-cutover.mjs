@@ -325,33 +325,55 @@ function extractRevisionFromPayload(value, depth = 0) {
   return null;
 }
 
-const UNIVER_ENVELOPE_META_KEYS = new Set([
+const UNIVER_DRAFT_META_KEYS = new Set([
   "workbook",
-  "format",
   "base",
   "baseVersion",
   "baseRevision",
   "base_revision",
-  "version",
-  "revision",
-  "updatedAt",
-  "savedAt",
 ]);
 
-function extractSemanticDigestsFromJsonValue(parsed, out) {
+const UNIVER_SAVE_FILE_KEYS = new Set([
+  "format",
+  "version",
+  "workbook",
+]);
+
+function isUniverDraftStorageKey(key) {
+  return key === "chariox.univer.draft"
+    || (typeof key === "string" && key.startsWith("chariox.univer.draft."));
+}
+
+function extractSemanticDigestsFromJsonValue(
+  parsed,
+  out,
+  { allowUniverDraftProjection = false, allowUniverSaveProjection = false } = {},
+) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
   out.add(sha256CanonicalJson(parsed));
-  // Require whole-record equivalence for generic drafts; only unwrap known Univer
-  // `{ format: "chariox-univer-workbook", base/baseVersion/version, workbook }` envelopes
-  // whose sibling keys are strictly Univer envelope metadata.
+  // Require whole-record equivalence for generic drafts and saves; only project `workbook`
+  // under a tagged digest when BOTH sides match the shipped Univer format:
+  // - draft side: Univer's `chariox.univer.draft*` key with `{ base/baseVersion/baseRevision, workbook }`
+  // - save side: `save_workbook` committing `{ format: "chariox-univer-workbook", version: 1, workbook }`
   if (
-    parsed.workbook
+    allowUniverDraftProjection
+    && parsed.workbook
     && typeof parsed.workbook === "object"
     && !Array.isArray(parsed.workbook)
-    && (!Object.hasOwn(parsed, "format") || parsed.format === "chariox-univer-workbook")
-    && Object.keys(parsed).every((k) => UNIVER_ENVELOPE_META_KEYS.has(k))
+    && Object.keys(parsed).every((k) => UNIVER_DRAFT_META_KEYS.has(k))
   ) {
-    out.add(sha256CanonicalJson(parsed.workbook));
+    out.add(`univer-workbook:${sha256CanonicalJson(parsed.workbook)}`);
+  }
+  if (
+    allowUniverSaveProjection
+    && parsed.format === "chariox-univer-workbook"
+    && parsed.version === 1
+    && parsed.workbook
+    && typeof parsed.workbook === "object"
+    && !Array.isArray(parsed.workbook)
+    && Object.keys(parsed).every((k) => UNIVER_SAVE_FILE_KEYS.has(k))
+  ) {
+    out.add(`univer-workbook:${sha256CanonicalJson(parsed.workbook)}`);
   }
 }
 
@@ -367,7 +389,7 @@ function extractSemanticDigestsFromDraftPayload(payload) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return [];
   // Live-Tab capture wraps { localStorage, formDrafts, indexedDB? }. Only derive a single-document
   // semantic digest when there are no separate dirty formDrafts or App-owned indexedDB drafts and
-  // exactly one non-empty localStorage draft entry, so a workbook-only save cannot attest unrelated
+  // exactly one localStorage draft entry, so a workbook-only save cannot attest unrelated
   // form or IndexedDB edits.
   if (Object.hasOwn(payload, "localStorage") || Object.hasOwn(payload, "formDrafts") || Object.hasOwn(payload, "indexedDB")) {
     const formDrafts = payload.formDrafts && typeof payload.formDrafts === "object" ? payload.formDrafts : {};
@@ -382,10 +404,12 @@ function extractSemanticDigestsFromDraftPayload(payload) {
     const ls = payload.localStorage && typeof payload.localStorage === "object" ? payload.localStorage : {};
     const lsEntries = Object.entries(ls).filter(([, v]) => typeof v === "string");
     if (lsEntries.length === 1) {
-      const [, raw] = lsEntries[0];
+      const [storageKey, raw] = lsEntries[0];
       digests.add(sha256Hex(Buffer.from(raw, "utf8")));
       try {
-        extractSemanticDigestsFromJsonValue(JSON.parse(raw), digests);
+        extractSemanticDigestsFromJsonValue(JSON.parse(raw), digests, {
+          allowUniverDraftProjection: isUniverDraftStorageKey(storageKey),
+        });
       } catch {}
     }
     return [...digests];
@@ -394,20 +418,24 @@ function extractSemanticDigestsFromDraftPayload(payload) {
   // When there is exactly one string value, unwrap it identically to live localStorage.
   const entries = Object.entries(payload);
   if (entries.length === 1 && typeof entries[0][1] === "string") {
-    const [, raw] = entries[0];
+    const [storageKey, raw] = entries[0];
     digests.add(sha256Hex(Buffer.from(raw, "utf8")));
     try {
-      extractSemanticDigestsFromJsonValue(JSON.parse(raw), digests);
+      extractSemanticDigestsFromJsonValue(JSON.parse(raw), digests, {
+        allowUniverDraftProjection: isUniverDraftStorageKey(storageKey),
+      });
     } catch {}
   }
   extractSemanticDigestsFromJsonValue(payload, digests);
   return [...digests];
 }
 
-function extractSemanticDigestsFromCommittedBytes(bytes) {
+function extractSemanticDigestsFromCommittedBytes(bytes, { method = null } = {}) {
   const digests = new Set([sha256Hex(bytes)]);
   try {
-    extractSemanticDigestsFromJsonValue(JSON.parse(bytes.toString("utf8")), digests);
+    extractSemanticDigestsFromJsonValue(JSON.parse(bytes.toString("utf8")), digests, {
+      allowUniverSaveProjection: method === "save_workbook",
+    });
   } catch {}
   return [...digests];
 }
@@ -1444,16 +1472,10 @@ export async function readProfileDraftsFromDisk(profileDir) {
             rawBase64: value.toString("base64"),
           });
         } else {
-          if (decodedCustom === null || decodedCustom === undefined || decodedCustom === "") continue;
-          if (decodedCustom instanceof Map) {
-            if (decodedCustom.size === 0) continue;
-          } else if (
-            typeof decodedCustom === "object"
-            && !Array.isArray(decodedCustom)
-            && Object.keys(decodedCustom).length === 0
-          ) {
-            continue;
-          }
+          // Preserve all explicit records in App-owned IndexedDB stores (including cleared
+          // empty-string drafts like `""` and standalone binary `ArrayBuffer`/`DataView` values,
+          // which have no enumerable own keys). Only the built-in `chariox-form-drafts` store
+          // above defines an empty `{}` tombstone.
           customIdbRecords.push({
             dbId: String(parsedKey.dbId),
             storeId: String(parsedKey.osId),
@@ -1702,7 +1724,7 @@ export class AppCutoverBarrier {
     }
     if (!bytes || bytes.byteLength === 0) return null;
     const rawSha = sha256Hex(bytes);
-    const semanticDigests = extractSemanticDigestsFromCommittedBytes(bytes);
+    const semanticDigests = extractSemanticDigestsFromCommittedBytes(bytes, { method });
     const documentKey = extractDocumentKeyFromCommittedBytes(bytes, params, method);
     const candidates = [];
     const trackedTab = this.active?.trackedTabs.get(targetId);

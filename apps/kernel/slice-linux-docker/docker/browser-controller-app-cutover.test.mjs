@@ -2555,6 +2555,12 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   let clearedNavDone;
   const clearedNavPromise = new Promise((r) => { clearedNavDone = r; });
   let clearedSessionId = null;
+  let clearedIdbNavDone;
+  const clearedIdbNavPromise = new Promise((r) => { clearedIdbNavDone = r; });
+  let clearedIdbSessionId = null;
+  let standaloneBinNavDone;
+  const standaloneBinNavPromise = new Promise((r) => { standaloneBinNavDone = r; });
+  let standaloneBinSessionId = null;
   ws.addEventListener("message", (ev) => {
     const msg = JSON.parse(ev.data.toString());
     if (msg.id && pending.has(msg.id)) {
@@ -2574,6 +2580,41 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
             window.chariox.view.beforeUpdate(() => {
               localStorage.setItem("editorBody", "");
             });
+          </script>`
+        : reqUrl.startsWith("https://app.cleared-idb.invalid/")
+        ? `<!doctype html><p>Cleared-Editor IDB App</p><script>
+            window.chariox.view.beforeUpdate(() => new Promise((resolve, reject) => {
+              const req = indexedDB.open("cleared-editor-db", 1);
+              req.onupgradeneeded = () => { req.result.createObjectStore("drafts"); };
+              req.onerror = () => reject(req.error);
+              req.onsuccess = () => {
+                const db = req.result;
+                const tx = db.transaction("drafts", "readwrite");
+                tx.objectStore("drafts").put("", "editorBody");
+                tx.oncomplete = () => { db.close(); resolve(); };
+                tx.onerror = () => { db.close(); reject(tx.error); };
+              };
+            }));
+          </script>`
+        : reqUrl.startsWith("https://app.standalone-bin.invalid/")
+        ? `<!doctype html><p>Standalone Binary IDB App</p><script>
+            window.chariox.view.beforeUpdate(() => new Promise((resolve, reject) => {
+              const req = indexedDB.open("binary-drafts-db", 1);
+              req.onupgradeneeded = () => { req.result.createObjectStore("blobs"); };
+              req.onerror = () => reject(req.error);
+              req.onsuccess = () => {
+                const db = req.result;
+                const tx = db.transaction("blobs", "readwrite");
+                const rawAb = new ArrayBuffer(6);
+                new Uint8Array(rawAb).set([1, 2, 3, 4, 5, 6]);
+                const dvBacking = new ArrayBuffer(10);
+                new Uint8Array(dvBacking).set([11, 22, 33, 44, 55, 66, 77, 88, 99, 110]);
+                tx.objectStore("blobs").put(rawAb, "standalone-ab");
+                tx.objectStore("blobs").put(new DataView(dvBacking, 2, 4), "standalone-dv");
+                tx.oncomplete = () => { db.close(); resolve(); };
+                tx.onerror = () => { db.close(); reject(tx.error); };
+              };
+            }));
           </script>`
         : `<!doctype html><p>Custom IDB App</p><script>
         const writeDb = (name, storeName, fn) => new Promise((resolve, reject) => {
@@ -2647,6 +2688,8 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     } else if (msg.method === "Page.loadEventFired") {
       if (emptySessionId && msg.sessionId === emptySessionId) emptyNavDone();
       else if (clearedSessionId && msg.sessionId === clearedSessionId) clearedNavDone();
+      else if (clearedIdbSessionId && msg.sessionId === clearedIdbSessionId) clearedIdbNavDone();
+      else if (standaloneBinSessionId && msg.sessionId === standaloneBinSessionId) standaloneBinNavDone();
       else navDone();
     }
   });
@@ -2910,6 +2953,65 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   const clearedRtPayload = JSON.parse(Buffer.from(clearedRtEnvelope.payloadBase64, "base64").toString("utf8"));
   assert.strictEqual(clearedRtPayload.localStorage?.editorBody, "", "outgoing recovery copy MUST preserve '' draft");
 
+  // Review 6163999406 Finding 3: Dedicated real Chromium origin whose ONLY draft is an
+  // intentional empty string "" stored in an App-owned IndexedDB store (`store.put("", "editorBody")`).
+  const { targetId: clearedIdbTargetId } = await send("Target.createTarget", { url: "about:blank" });
+  const attachedClearedIdb = await send("Target.attachToTarget", { targetId: clearedIdbTargetId, flatten: true });
+  clearedIdbSessionId = attachedClearedIdb.sessionId;
+  await send("Page.enable", {}, clearedIdbSessionId);
+  await send("Runtime.enable", {}, clearedIdbSessionId);
+  await send("Runtime.addBinding", { name: "__charioxAppCall" }, clearedIdbSessionId);
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: bridgeSrc }, clearedIdbSessionId);
+  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.cleared-idb.invalid/*" }] }, clearedIdbSessionId);
+  await send("Page.navigate", { url: "https://app.cleared-idb.invalid/" }, clearedIdbSessionId);
+  await clearedIdbNavPromise;
+  const clearedIdbEval = await send("Runtime.evaluate", {
+    expression: `globalThis.__charioxCutoverProtectOutgoing("cutover", 5000, "op-real-cleared-idb")`,
+    awaitPromise: true,
+    returnByValue: true,
+  }, clearedIdbSessionId);
+  const capturedClearedIdbLive = clearedIdbEval?.result?.value;
+  assert.equal(capturedClearedIdbLive?.ok, true, `real Chrome cleared-IDB capture failed: ${JSON.stringify(clearedIdbEval)}`);
+  assert.equal(capturedClearedIdbLive?.dirty, true, "intentional '' record in App-owned IndexedDB store MUST be captured as dirty");
+  assert.strictEqual(
+    capturedClearedIdbLive?.payload?.indexedDB?.["cleared-editor-db"]?.drafts?.['str:"editorBody"'],
+    "",
+    "live IndexedDB capture MUST preserve explicit empty-string draft ''",
+  );
+
+  // Review 6163999406 Finding 2: Dedicated real Chromium origin whose ONLY drafts are standalone
+  // ArrayBuffer and DataView records stored directly in an App-owned IndexedDB store!
+  const { targetId: standaloneBinTargetId } = await send("Target.createTarget", { url: "about:blank" });
+  const attachedStandaloneBin = await send("Target.attachToTarget", { targetId: standaloneBinTargetId, flatten: true });
+  standaloneBinSessionId = attachedStandaloneBin.sessionId;
+  await send("Page.enable", {}, standaloneBinSessionId);
+  await send("Runtime.enable", {}, standaloneBinSessionId);
+  await send("Runtime.addBinding", { name: "__charioxAppCall" }, standaloneBinSessionId);
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: bridgeSrc }, standaloneBinSessionId);
+  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.standalone-bin.invalid/*" }] }, standaloneBinSessionId);
+  await send("Page.navigate", { url: "https://app.standalone-bin.invalid/" }, standaloneBinSessionId);
+  await standaloneBinNavPromise;
+  const standaloneBinEval = await send("Runtime.evaluate", {
+    expression: `globalThis.__charioxCutoverProtectOutgoing("cutover", 5000, "op-real-standalone-bin")`,
+    awaitPromise: true,
+    returnByValue: true,
+  }, standaloneBinSessionId);
+  const capturedStandaloneBinLive = standaloneBinEval?.result?.value;
+  assert.equal(capturedStandaloneBinLive?.ok, true, `real Chrome standalone-bin capture failed: ${JSON.stringify(standaloneBinEval)}`);
+  assert.equal(capturedStandaloneBinLive?.dirty, true, "standalone ArrayBuffer/DataView IndexedDB records MUST be captured as dirty");
+  const liveStandaloneAb = decodeStructuredRecoveryValue(
+    capturedStandaloneBinLive?.payload?.indexedDB?.["binary-drafts-db"]?.blobs?.['str:"standalone-ab"'],
+  );
+  const liveStandaloneDv = decodeStructuredRecoveryValue(
+    capturedStandaloneBinLive?.payload?.indexedDB?.["binary-drafts-db"]?.blobs?.['str:"standalone-dv"'],
+  );
+  assert.ok(liveStandaloneAb instanceof ArrayBuffer);
+  assert.deepEqual([...new Uint8Array(liveStandaloneAb)], [1, 2, 3, 4, 5, 6]);
+  assert.ok(liveStandaloneDv instanceof DataView);
+  assert.equal(liveStandaloneDv.byteOffset, 2);
+  assert.equal(liveStandaloneDv.byteLength, 4);
+  assert.deepEqual([...new Uint8Array(liveStandaloneDv.buffer)], [11, 22, 33, 44, 55, 66, 77, 88, 99, 110]);
+
   // 2. Closed Tab (cold on-disk profile after Chrome exits): readProfileDraftsFromDisk MUST
   //    preserve nested undefined/NaN and Map contents, keep own "__proto__" non-empty, AND
   //    join BlobEntry metadata strictly by raw encoded key bytes so numeric 1 vs string "num:1"
@@ -3090,8 +3192,52 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   const coldClearedPayload = JSON.parse(coldClearedLs.payloadBytes.toString("utf8"));
   assert.strictEqual(coldClearedPayload.editorBody, "", "cold LocalStorage recovery JSON MUST preserve '' value");
 
-  // Review 6163708047 Finding 2: A save receipt matching only a nested `content` field MUST NOT
-  // mark a generic draft with a changed sibling `title` field as Saved!
+  // Review 6163999406 Finding 3: closed-profile App-owned IndexedDB record with explicit '' MUST be inventoried!
+  const coldClearedIdb = coldDrafts.find(
+    (d) => d.origin === "https://app.cleared-idb.invalid" && d.storageKey === "indexeddb:app-custom",
+  );
+  assert.ok(
+    coldClearedIdb,
+    `cold profile scan MUST inventory explicit '' record in App-owned IndexedDB store; found: ${JSON.stringify(coldDrafts.map((d) => [d.origin, d.storageKey]))}`,
+  );
+  const coldClearedIdbPayload = JSON.parse(coldClearedIdb.payloadBytes.toString("utf8"));
+  const coldClearedIdbRec = coldClearedIdbPayload.indexedDB.find((rec) => rec.key === 'str:"editorBody"');
+  assert.ok(coldClearedIdbRec, `cold IndexedDB payload missing editorBody record: ${JSON.stringify(coldClearedIdbPayload)}`);
+  assert.strictEqual(coldClearedIdbRec.value, "", "cold App-owned IndexedDB recovery MUST preserve explicit '' value");
+
+  // Review 6163999406 Finding 2: closed-profile standalone ArrayBuffer & DataView records in App-owned
+  // IndexedDB store MUST be inventoried with full backing bytes and offsets preserved!
+  const coldStandaloneBin = coldDrafts.find(
+    (d) => d.origin === "https://app.standalone-bin.invalid" && d.storageKey === "indexeddb:app-custom",
+  );
+  assert.ok(
+    coldStandaloneBin,
+    `cold profile scan MUST inventory standalone ArrayBuffer/DataView IndexedDB records; found: ${JSON.stringify(coldDrafts.map((d) => [d.origin, d.storageKey]))}`,
+  );
+  const coldStandalonePayload = JSON.parse(coldStandaloneBin.payloadBytes.toString("utf8"));
+  const coldAbRec = coldStandalonePayload.indexedDB.find((rec) => rec.key === 'str:"standalone-ab"');
+  const coldDvRec = coldStandalonePayload.indexedDB.find((rec) => rec.key === 'str:"standalone-dv"');
+  assert.ok(coldAbRec, `cold IndexedDB missing standalone ArrayBuffer record: ${JSON.stringify(coldStandalonePayload)}`);
+  assert.ok(coldDvRec, `cold IndexedDB missing standalone DataView record: ${JSON.stringify(coldStandalonePayload)}`);
+  const decodedColdAb = decodeStructuredRecoveryValue(coldAbRec.value);
+  const decodedColdDv = decodeStructuredRecoveryValue(coldDvRec.value);
+  assert.ok(decodedColdAb instanceof ArrayBuffer, "standalone ArrayBuffer MUST decode as ArrayBuffer");
+  assert.deepEqual([...new Uint8Array(decodedColdAb)], [1, 2, 3, 4, 5, 6]);
+  assert.ok(decodedColdDv instanceof DataView, "standalone DataView MUST decode as DataView");
+  assert.equal(decodedColdDv.byteOffset, 2, "standalone DataView MUST preserve byteOffset");
+  assert.equal(decodedColdDv.byteLength, 4, "standalone DataView MUST preserve byteLength");
+  assert.equal(decodedColdDv.getUint8(0), 33);
+  assert.equal(decodedColdDv.getUint8(3), 66);
+  assert.deepEqual(
+    [...new Uint8Array(decodedColdDv.buffer)],
+    [11, 22, 33, 44, 55, 66, 77, 88, 99, 110],
+    "standalone DataView MUST preserve full backing ArrayBuffer bytes",
+  );
+
+  // Review 6163708047 Finding 2 & Review 6163999406 Finding 1: A save receipt matching only a nested
+  // `content` field OR a formatless generic `{ workbook, version }` record with a changed sibling
+  // MUST NOT mark the draft as Saved! Workbook-only projection is strictly bound to Univer's
+  // `chariox.univer.draft*` key + `save_workbook` committing `{ format: "chariox-univer-workbook", version: 1, workbook }`.
   const { browser: bSib, pageState: psSib } = fakeCutoverBrowser();
   const tabsSib = new AppTabs(bSib, { cutover: { recoveryDir: join(dir, "rec-sibling") } });
   const sibOpen = await tabsSib.open({ origin_label: "sib-app", installation_id: "inst-sib", assets: [asset("index.html", "<p>s</p>")] });
@@ -3148,6 +3294,66 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
       }),
       /app_cutover_save_unverified|does not match/i,
       `matching only 'content' MUST NOT attest changed sibling 'title' (receipt=${rec.saveReceiptId})`,
+    );
+  }
+  // Formatless generic record with `{ workbook: { cells: [] }, version: "unsaved label" }` MUST NOT
+  // match a receipt with `{ workbook: { cells: [] }, version: "old label" }` (even on save_workbook)
+  // OR a Univer-formatted `save_workbook` receipt when stored under a non-Univer draft key!
+  const { browser: bWbGen, pageState: psWbGen } = fakeCutoverBrowser();
+  const tabsWbGen = new AppTabs(bWbGen, { cutover: { recoveryDir: join(dir, "rec-wb-generic") } });
+  const wbGenOpen = await tabsWbGen.open({ origin_label: "wb-gen", installation_id: "inst-wb-gen", assets: [asset("index.html", "<p>w</p>")] });
+  const wbGenSession = [...tabsWbGen.apps.keys()][0];
+  psWbGen.set(wbGenSession, {
+    fenced: false,
+    draft: {
+      ok: true,
+      hookInstalled: true,
+      dirty: true,
+      entityId: "my.generic.draft",
+      storageKey: "my.generic.draft",
+      payload: {
+        localStorage: {
+          "my.generic.draft": JSON.stringify({ workbook: { cells: [] }, version: "unsaved label" }),
+        },
+        formDrafts: {},
+      },
+    },
+  });
+  const wbOldVerReceipt = tabsWbGen.cutover.recordCommittedSave({
+    targetId: wbGenOpen.target_id,
+    origin: "https://app.wb-gen.invalid",
+    installation: "inst-wb-gen",
+    callId: "c-wb-old-ver",
+    method: "save_workbook",
+    params: { name: "generic.json" },
+    committedBytes: Buffer.from(JSON.stringify({ workbook: { cells: [] }, version: "old label" }), "utf8"),
+    savedRevision: "5",
+  });
+  const wbUniverFmtReceipt = tabsWbGen.cutover.recordCommittedSave({
+    targetId: wbGenOpen.target_id,
+    origin: "https://app.wb-gen.invalid",
+    installation: "inst-wb-gen",
+    callId: "c-wb-univer-fmt",
+    method: "save_workbook",
+    params: { name: "sheet.univer.json" },
+    committedBytes: Buffer.from(JSON.stringify({ format: "chariox-univer-workbook", version: 1, workbook: { cells: [] } }), "utf8"),
+    savedRevision: "6",
+  });
+  const wbGenBegin = await tabsWbGen.beginCutover({ operationId: "op-wb-generic-formatless" });
+  assert.equal(wbGenBegin.status, "holding", "formatless generic workbook draft with changed sibling MUST NOT auto-clear as Saved");
+  const wbGenBlocker = wbGenBegin.blockers.find((b) => b.kind === "dirty_tab");
+  assert.ok(wbGenBlocker);
+  for (const rec of [wbOldVerReceipt, wbUniverFmtReceipt]) {
+    await assert.rejects(
+      tabsWbGen.resolveCutoverItem({
+        itemId: wbGenBlocker.itemId,
+        kind: "saved",
+        sha256: wbGenBlocker.sha256,
+        savedRevision: rec.savedRevision,
+        saveReceiptId: rec.saveReceiptId,
+      }),
+      /app_cutover_save_unverified|does not match/i,
+      `formatless generic { workbook, version } draft MUST NOT match receipt ${rec.saveReceiptId}`,
     );
   }
 

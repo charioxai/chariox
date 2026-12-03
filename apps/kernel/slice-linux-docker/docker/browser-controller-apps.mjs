@@ -470,21 +470,6 @@ const BRIDGE_SOURCE = `(() => {
             if (key instanceof ArrayBuffer) return "bin:" + bytesToBase64(new Uint8Array(key));
             throw new Error("unsupported IndexedDB key type: " + Object.prototype.toString.call(key));
           };
-          const isTopLevelEmpty = (val) => {
-            if (val === null || val === undefined || val === "") return true;
-            if (typeof val !== "object") return false;
-            if (typeof Blob !== "undefined" && val instanceof Blob) {
-              const isFile = typeof File !== "undefined" && val instanceof File;
-              return val.size === 0 && !val.type && !isFile;
-            }
-            if (val instanceof Map || val instanceof Set) return val.size === 0;
-            if (Array.isArray(val)) return val.length === 0 && Object.keys(val).length === 0;
-            if (ArrayBuffer.isView(val)) return val.byteLength === 0 && val.buffer.byteLength === 0;
-            if (val instanceof ArrayBuffer) return val.byteLength === 0;
-            const proto = Object.getPrototypeOf(val);
-            if (proto === Object.prototype || proto === null) return Object.keys(val).length === 0;
-            return false;
-          };
           const collectIdbRefCounts = (root) => {
             const counts = new Map();
             const walk = (val) => {
@@ -671,7 +656,8 @@ const BRIDGE_SOURCE = `(() => {
             for (const [storeName, pairs] of rawStores.entries()) {
               const records = {};
               for (const [rawKey, rawVal] of pairs) {
-                if (isTopLevelEmpty(rawVal)) continue;
+                // Preserve every explicit record in App-owned IndexedDB stores (including
+                // cleared empty-string drafts like "" and standalone binary buffers/views).
                 const encoded = await encodeIdbRecord(rawVal);
                 defineOwn(records, encodeIdbKey(rawKey), encoded);
               }
