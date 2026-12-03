@@ -1,6 +1,7 @@
 //! Machine events the connected service reports (a failed copy, a hard stop, a failed machine)
 //! become Inbox notices written by the kernel, so every client and every agent reads them without
-//! a web tab open. The service sends an opaque reason code; the sentence is written here.
+//! a web tab open. The service sends an opaque reason code; the sentence is the registered copy
+//! of the card type these notices carry (`docs/runtime-card-types.json`).
 use super::*;
 use crate::durable_state::{CLOUD_MACHINE_NOTICE_PREFIX, RETENTION_MS};
 use crate::local::{ControlPlaneMachineRow, MachineEventReason};
@@ -47,22 +48,30 @@ fn one_line(name: &str) -> String {
         .to_owned()
 }
 
-fn sentence(reason: MachineEventReason, name: &str) -> (String, String) {
+/// The Inbox card type of these notices; their wording is that type's registered copy.
+pub(super) const CARD_TYPE: &str = "notify_person_notice_origin_agent";
+
+/// The registered title and body for `reason`, the machine's name in place of `{name}`.
+fn sentence(reason: MachineEventReason, name: &str) -> Option<(String, String)> {
+    let key = match reason {
+        MachineEventReason::CopyFailed => "machine_copy_failed",
+        MachineEventReason::HardStop => "machine_hard_stop",
+        MachineEventReason::Failed => "machine_failed",
+    };
     let name = one_line(name);
-    match reason {
-        MachineEventReason::CopyFailed => (
-            format!("Copying to {name} failed"),
-            format!("{name} is stopped. Open Machines to retry the copy, start fresh or delete it."),
-        ),
-        MachineEventReason::HardStop => (
-            format!("{name} was stopped at its time limit"),
-            format!("Chariox stopped {name} at the limit set when it was acquired. Open Machines to start it again."),
-        ),
-        MachineEventReason::Failed => (
-            format!("{name} failed"),
-            format!("{name} is not usable. Open Machines to see why, try again or delete it."),
-        ),
-    }
+    let worded = |part: &str| {
+        crate::session::runtime_card_copy(CARD_TYPE, &format!("{key}_{part}"))
+            .map(|copy| copy.replace("{name}", &name))
+    };
+    let (Some(title), Some(body)) = (worded("title"), worded("body")) else {
+        tracing::error!(
+            card_type = CARD_TYPE,
+            key,
+            "card refused: unregistered wording"
+        );
+        return None;
+    };
+    Some((title, body))
 }
 
 /// Rows whose event still stands: a reason inside the notice retention.
@@ -93,7 +102,9 @@ pub(crate) fn plan(
         if existing_card_ids.contains(&id) {
             continue;
         }
-        let (title, body) = sentence(reason, &row.name);
+        let Some((title, body)) = sentence(reason, &row.name) else {
+            continue;
+        };
         raise.push(StoredNotice {
             card_id: id,
             owner_user_id: owner_user_id.to_owned(),
@@ -219,6 +230,46 @@ mod tests {
             assert!(notice.is_cloud_machine());
             assert!(plan.clear.is_empty());
         }
+    }
+
+    #[test]
+    fn the_card_words_are_its_registered_copy() {
+        let registry: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../../docs/runtime-card-types.json"))
+                .unwrap();
+        let copy = registry
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["type"] == "notify_person_notice_origin_agent")
+            .map(|entry| &entry["copy"])
+            .expect("the card type is registered");
+        let worded = |key: String| {
+            copy[&key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key} is registered copy"))
+                .replace("{name}", "Build box")
+        };
+        for (reason, key) in [
+            (MachineEventReason::CopyFailed, "machine_copy_failed"),
+            (MachineEventReason::HardStop, "machine_hard_stop"),
+            (MachineEventReason::Failed, "machine_failed"),
+        ] {
+            let plan = plan(
+                "owner",
+                &[row("m1", "failed", Some(reason), 1_000)],
+                &BTreeSet::new(),
+                NOW,
+            );
+            let notice = &plan.raise[0];
+            assert_eq!(notice_card_type(notice), Some(CARD_TYPE));
+            assert_eq!(notice.title, worded(format!("{key}_title")));
+            assert_eq!(notice.body, Some(worded(format!("{key}_body"))));
+        }
+        assert_eq!(
+            worded("machine_hard_stop_body".into()),
+            "Chariox stopped Build box at the limit set when it was acquired. Open Machines to start it again."
+        );
     }
 
     #[test]

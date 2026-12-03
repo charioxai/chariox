@@ -19,7 +19,7 @@ mod room_setup_store;
 mod runtime_card_types;
 mod runtime_interactions;
 pub use runtime_card_types::runtime_card_class;
-pub(crate) use runtime_card_types::runtime_card_type;
+pub(crate) use runtime_card_types::{runtime_card_copy, runtime_card_type};
 pub(crate) use runtime_interactions::{
     bounded_display_text, is_blocked_task_decision, native_permission_card_type,
     question_cancel_label, rename_stored_blocked_task_notice, task_question_card_type,

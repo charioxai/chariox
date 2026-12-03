@@ -334,6 +334,8 @@ fn notice_card_type(notice: &StoredNotice) -> Option<&'static str> {
     }
     let card_type = if provider_account::is_sign_in_notice(notice) {
         "provider_sign_in_notice_origin_kernel"
+    } else if notice.is_cloud_machine() {
+        cloud_machine::CARD_TYPE
     } else {
         "notify_person_notice_origin_agent"
     };
