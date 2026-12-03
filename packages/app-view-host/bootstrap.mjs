@@ -405,6 +405,11 @@ export function bootstrap() {
     };
   };
 
+  // Shared positional indexing rule: within each form, every element in `form.elements`
+  // with a non-empty string `name` advances its per-name index in DOM order (0, 1, 2, ...),
+  // INCLUDING skipped controls (disabled, password, file, hidden, button/submit/reset/image/
+  // fieldset/output, and Vault-marked controls). Restorers group `form.elements` by `el.name`
+  // in DOM order the same way so `entry.index` always targets the exact control slot.
   const captureUnsubmittedForms = generation => {
     if (typeof document === 'undefined' || !document?.forms?.length) return null;
     const forms = [];
@@ -416,33 +421,38 @@ export function bootstrap() {
       const elements = form.elements ?? [];
       for (let j = 0; j < elements.length; j++) {
         const el = elements[j];
-        if (!el || typeof el.name !== 'string' || !el.name || el.disabled) continue;
+        if (!el || typeof el.name !== 'string' || !el.name) continue;
+        const name = el.name;
+        const index = countsByName.get(name) ?? 0;
+        countsByName.set(name, index + 1);
+        if (el.disabled) continue;
         const type = typeof el.type === 'string' ? el.type.toLowerCase() : '';
         if (type === 'password' || type === 'file' || type === 'hidden' || type === 'submit'
             || type === 'button' || type === 'reset' || type === 'image' || type === 'fieldset' || type === 'output') continue;
         if (el.__charioxVaultFilled === true || el.dataset?.charioxVaultFilled !== undefined
             || el.hasAttribute?.('data-chariox-vault-filled') || el.hasAttribute?.('data-vault-handle')) continue;
-        const name = el.name;
         if (type === 'checkbox' || type === 'radio') {
-          const index = countsByName.get(name) ?? 0;
-          countsByName.set(name, index + 1);
           const checked = Boolean(el.checked);
-          if (checked) hasData = true;
+          const defaultChecked = typeof el.defaultChecked === 'boolean' ? el.defaultChecked : false;
+          if (checked || checked !== defaultChecked) hasData = true;
           entries.push({ name, index, kind: type, value: typeof el.value === 'string' ? el.value : '', checked });
         } else if (type === 'select-multiple') {
-          const index = countsByName.get(name) ?? 0;
-          countsByName.set(name, index + 1);
+          const optionList = el.options !== undefined && el.options !== null ? Array.from(el.options) : null;
           const values = el.selectedOptions
             ? Array.from(el.selectedOptions, opt => opt.value)
-            : (el.options !== undefined && el.options !== null
-                ? Array.from(el.options).filter(opt => opt.selected).map(opt => opt.value)
+            : (optionList
+                ? optionList.filter(opt => opt.selected).map(opt => opt.value)
                 : (typeof el.value === 'string' && el.value.length > 0 ? [el.value] : []));
-          if (values.length > 0) hasData = true;
+          const changedDefault = optionList
+            ? optionList.some(opt => typeof opt.defaultSelected === 'boolean' && Boolean(opt.selected) !== opt.defaultSelected)
+            : false;
+          if (values.length > 0 || changedDefault) hasData = true;
           entries.push({ name, index, kind: 'select-multiple', values });
         } else if (typeof el.value === 'string') {
-          const index = countsByName.get(name) ?? 0;
-          countsByName.set(name, index + 1);
-          if (el.value.length > 0) hasData = true;
+          const defaultValue = typeof el.defaultValue === 'string' ? el.defaultValue : '';
+          const selectChanged = type === 'select-one' && el.options !== undefined && el.options !== null
+            && Array.from(el.options).some(opt => typeof opt.defaultSelected === 'boolean' && Boolean(opt.selected) !== opt.defaultSelected);
+          if (el.value.length > 0 || el.value !== defaultValue || selectChanged) hasData = true;
           entries.push({ name, index, kind: 'value', value: el.value });
         }
       }

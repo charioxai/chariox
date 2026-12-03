@@ -452,71 +452,105 @@ test('real Chrome automatic form capture preserves positional repeated slots and
     ui: { entry: 'ui/index.html', windowMode: 'single', agentPane: { placement: 'hidden' } },
   };
 
-  // Gen 1 builds a real DOM form with NO beforeUpdate handler registered so automatic capture runs.
+  // Gen 1 builds two real DOM forms with NO beforeUpdate handler registered so automatic capture runs:
+  // 1) `auto-form` places a disabled same-name `tag` control at index 0 before 3 editable `tag` controls,
+  //    plus checkboxes, prototype-named fields, password, and Vault-marked fields.
+  // 2) `cleared-form` starts with prefilled defaults (`defaultValue`, `defaultChecked`) and clears EVERY field.
   const gen1Script = `
 const form = document.createElement('form');
 form.id = 'auto-form';
-const addInput = (name, value, type = 'text', extra = {}) => {
+const addInput = (parentForm, name, value, type = 'text', extra = {}) => {
   const el = document.createElement('input');
   el.type = type;
   el.name = name;
+  if (extra.defaultValue !== undefined) el.defaultValue = extra.defaultValue;
   el.value = value;
-  if (extra.checked) el.checked = true;
+  if (extra.defaultChecked) el.defaultChecked = true;
+  if (extra.checked !== undefined) el.checked = extra.checked;
+  if (extra.disabled) el.disabled = true;
   if (extra.vaultAttr) el.setAttribute('data-chariox-vault-filled', 'true');
-  form.append(el);
+  parentForm.append(el);
 };
-addInput('tag', 'alpha');
-addInput('tag', '');
-addInput('tag', 'gamma');
-addInput('flag', 'urgent', 'checkbox', { checked: true });
-addInput('flag', 'ignored', 'checkbox', { checked: false });
-addInput('flag', 'backend', 'checkbox', { checked: true });
-addInput('constructor', 'ctor-val');
-addInput('prototype', 'proto-val');
-addInput('__proto__', 'dunder-val');
-addInput('secret', 'do-not-leak', 'password');
-addInput('vaulted', 'vault-secret', 'text', { vaultAttr: true });
+addInput(form, 'tag', 'locked', 'text', { disabled: true });
+addInput(form, 'tag', 'alpha');
+addInput(form, 'tag', '');
+addInput(form, 'tag', 'gamma');
+addInput(form, 'flag', 'urgent', 'checkbox', { checked: true });
+addInput(form, 'flag', 'ignored', 'checkbox', { checked: false });
+addInput(form, 'flag', 'backend', 'checkbox', { checked: true });
+addInput(form, 'constructor', 'ctor-val');
+addInput(form, 'prototype', 'proto-val');
+addInput(form, '__proto__', 'dunder-val');
+addInput(form, 'secret', 'do-not-leak', 'password');
+addInput(form, 'vaulted', 'vault-secret', 'text', { vaultAttr: true });
 document.getElementById('app').append(form);
+
+const clearedForm = document.createElement('form');
+clearedForm.id = 'cleared-form';
+addInput(clearedForm, 'note', '', 'text', { defaultValue: 'prefilled-default' });
+addInput(clearedForm, 'opt', 'on', 'checkbox', { defaultChecked: true, checked: false });
+document.getElementById('app').append(clearedForm);
+
 await window.chariox.call('gen1_forms_ready', { formCount: document.forms.length });
 `;
 
-  // Gen 2 starts with pre-populated defaults (including a non-empty middle tag slot) and restores
-  // each captured entry back into the exact positional (name, index) DOM control.
+  // Gen 2 starts with pre-populated defaults (including disabled index 0, non-empty middle tag slot,
+  // and prefilled/checked defaults in `cleared-form`) and restores each captured entry back into
+  // the exact positional (name, index) DOM control under the shared indexing rule.
   const gen2Script = `
-const form = document.createElement('form');
-form.id = 'auto-form';
-const addInput = (name, value, type = 'text', checked = false) => {
+const addInput = (parentForm, name, value, type = 'text', extra = {}) => {
   const el = document.createElement('input');
   el.type = type;
   el.name = name;
+  if (extra.defaultValue !== undefined) el.defaultValue = extra.defaultValue;
   el.value = value;
-  if (checked) el.checked = true;
-  form.append(el);
+  if (extra.defaultChecked) el.defaultChecked = true;
+  if (extra.checked !== undefined) el.checked = extra.checked;
+  if (extra.disabled) el.disabled = true;
+  parentForm.append(el);
 };
-addInput('tag', 'stale-0');
-addInput('tag', 'stale-middle');
-addInput('tag', 'stale-2');
-addInput('flag', 'urgent', 'checkbox', false);
-addInput('flag', 'ignored', 'checkbox', true);
-addInput('flag', 'backend', 'checkbox', false);
-addInput('constructor', '');
-addInput('prototype', '');
-addInput('__proto__', '');
+const form = document.createElement('form');
+form.id = 'auto-form';
+addInput(form, 'tag', 'locked', 'text', { disabled: true });
+addInput(form, 'tag', 'stale-1');
+addInput(form, 'tag', 'stale-middle');
+addInput(form, 'tag', 'stale-3');
+addInput(form, 'flag', 'urgent', 'checkbox', { checked: false });
+addInput(form, 'flag', 'ignored', 'checkbox', { checked: true });
+addInput(form, 'flag', 'backend', 'checkbox', { checked: false });
+addInput(form, 'constructor', '');
+addInput(form, 'prototype', '');
+addInput(form, '__proto__', '');
 document.getElementById('app').append(form);
 
-window.chariox.view.onHandoff(async restore => {
-  const parsed = JSON.parse(restore.draft);
+const clearedForm = document.createElement('form');
+clearedForm.id = 'cleared-form';
+addInput(clearedForm, 'note', 'prefilled-default', 'text', { defaultValue: 'prefilled-default' });
+addInput(clearedForm, 'opt', 'on', 'checkbox', { defaultChecked: true, checked: true });
+document.getElementById('app').append(clearedForm);
+
+const restoreForm = (targetForm, capturedForm) => {
   const byName = new Map();
-  for (const el of Array.from(form.elements)) {
+  for (const el of Array.from(targetForm.elements)) {
+    if (typeof el.name !== 'string' || !el.name) continue;
     if (!byName.has(el.name)) byName.set(el.name, []);
     byName.get(el.name).push(el);
   }
-  for (const entry of parsed.forms[0].entries) {
+  for (const entry of capturedForm.entries) {
     const target = byName.get(entry.name)?.[entry.index];
     if (!target) continue;
     if (entry.kind === 'checkbox' || entry.kind === 'radio') target.checked = entry.checked;
     else if (entry.kind === 'value') target.value = entry.value;
   }
+  return byName;
+};
+
+window.chariox.view.onHandoff(async restore => {
+  const parsed = JSON.parse(restore.draft);
+  const autoCaptured = parsed.forms.find(f => f.id === 'auto-form');
+  const clearedCaptured = parsed.forms.find(f => f.id === 'cleared-form');
+  const byName = restoreForm(form, autoCaptured);
+  const clearedByName = restoreForm(clearedForm, clearedCaptured);
   const tagValues = byName.get('tag').map(el => el.value);
   const flagStates = byName.get('flag').map(el => el.checked);
   const protoValues = {
@@ -529,6 +563,8 @@ window.chariox.view.onHandoff(async restore => {
     tagValues,
     flagStates,
     protoValues,
+    clearedNote: clearedByName.get('note')[0].value,
+    clearedOpt: clearedByName.get('opt')[0].checked,
     prototypeIntact: Object.getPrototypeOf(parsed) === Object.prototype && Object.prototype.polluted === undefined,
   });
 });
@@ -697,12 +733,14 @@ run().catch(async error => {
   assert.ok(!report.capturedDraft.includes('do-not-leak'), 'password field must never be captured');
   assert.ok(!report.capturedDraft.includes('vault-secret'), 'Vault-filled field must never be captured');
   assert.equal(report.gen2Restored.entityId, '__chariox_forms__');
-  assert.deepEqual(report.gen2Restored.tagValues, ['alpha', '', 'gamma']);
+  assert.deepEqual(report.gen2Restored.tagValues, ['locked', 'alpha', '', 'gamma']);
   assert.deepEqual(report.gen2Restored.flagStates, [true, false, true]);
   assert.deepEqual(report.gen2Restored.protoValues, {
     ctor: 'ctor-val',
     proto: 'proto-val',
     dunder: 'dunder-val',
   });
+  assert.equal(report.gen2Restored.clearedNote, '');
+  assert.equal(report.gen2Restored.clearedOpt, false);
   assert.equal(report.gen2Restored.prototypeIntact, true);
 });

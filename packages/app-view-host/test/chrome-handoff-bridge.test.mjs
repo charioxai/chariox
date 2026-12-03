@@ -733,6 +733,7 @@ test('automatic form capture preserves positional repeated slots and prototype-n
         id: 'issue-form',
         elements: [
           { name: 'title', type: 'text', value: 'Fix handoff' },
+          { name: 'tag', type: 'text', value: 'locked', disabled: true },
           { name: 'tag', type: 'text', value: 'alpha' },
           { name: 'tag', type: 'text', value: '' },
           { name: 'tag', type: 'text', value: 'gamma' },
@@ -752,10 +753,17 @@ test('automatic form capture preserves positional repeated slots and prototype-n
         ],
       },
       {
+        id: 'cleared-form',
+        elements: [
+          { name: 'note', type: 'text', value: '', defaultValue: 'Prefilled note' },
+          { name: 'agree', type: 'checkbox', value: 'on', checked: false, defaultChecked: true },
+        ],
+      },
+      {
         id: 'empty-form',
         elements: [
-          { name: 'untouched', type: 'text', value: '' },
-          { name: 'opt', type: 'checkbox', value: 'yes', checked: false },
+          { name: 'untouched', type: 'text', value: '', defaultValue: '' },
+          { name: 'opt', type: 'checkbox', value: 'yes', checked: false, defaultChecked: false },
         ],
       },
     ],
@@ -784,9 +792,9 @@ test('automatic form capture preserves positional repeated slots and prototype-n
         id: 'issue-form',
         entries: [
           { name: 'title', index: 0, kind: 'value', value: 'Fix handoff' },
-          { name: 'tag', index: 0, kind: 'value', value: 'alpha' },
-          { name: 'tag', index: 1, kind: 'value', value: '' },
-          { name: 'tag', index: 2, kind: 'value', value: 'gamma' },
+          { name: 'tag', index: 1, kind: 'value', value: 'alpha' },
+          { name: 'tag', index: 2, kind: 'value', value: '' },
+          { name: 'tag', index: 3, kind: 'value', value: 'gamma' },
           { name: 'flag', index: 0, kind: 'checkbox', value: 'urgent', checked: true },
           { name: 'flag', index: 1, kind: 'checkbox', value: 'ignored', checked: false },
           { name: 'flag', index: 2, kind: 'checkbox', value: 'backend', checked: true },
@@ -796,11 +804,18 @@ test('automatic form capture preserves positional repeated slots and prototype-n
           { name: '__proto__', index: 0, kind: 'value', value: 'dunder-value' },
         ],
       },
+      {
+        id: 'cleared-form',
+        entries: [
+          { name: 'note', index: 0, kind: 'value', value: '' },
+          { name: 'agree', index: 0, kind: 'checkbox', value: 'on', checked: false },
+        ],
+      },
     ],
   });
   oldFrame.close();
 
-  // Verify positional repeated slots and prototype-named fields restore intact without prototype pollution.
+  // Verify positional repeated slots, cleared defaults, and prototype-named fields restore intact without prototype pollution.
   const newFrame = createWiredPage(t, async () => ({ ok: true }));
   await newFrame.send({
     type: HANDOFF_RESTORE,
@@ -818,12 +833,19 @@ test('automatic form capture preserves positional repeated slots and prototype-n
   assert.equal(Object.getPrototypeOf(restored.forms[0]), Object.prototype);
   assert.deepEqual(
     restored.forms[0].entries.filter(e => e.name === 'tag').map(e => [e.index, e.value]),
-    [[0, 'alpha'], [1, ''], [2, 'gamma']],
+    [[1, 'alpha'], [2, ''], [3, 'gamma']],
   );
   assert.deepEqual(
     restored.forms[0].entries.filter(e => e.name === 'constructor' || e.name === 'prototype' || e.name === '__proto__').map(e => [e.name, e.value]),
     [['constructor', 'ctor-value'], ['prototype', 'proto-value'], ['__proto__', 'dunder-value']],
   );
+  assert.deepEqual(restored.forms[1], {
+    id: 'cleared-form',
+    entries: [
+      { name: 'note', index: 0, kind: 'value', value: '' },
+      { name: 'agree', index: 0, kind: 'checkbox', value: 'on', checked: false },
+    ],
+  });
 });
 
 test('reserved chrome calls forward canonical method names and sanitized payloads even via raw chariox.call or direct serveCalls', async t => {
