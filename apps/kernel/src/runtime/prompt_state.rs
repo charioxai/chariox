@@ -1610,6 +1610,7 @@ impl PromptStateOwner {
     /// Opportunistic queue dispatch claims only the head it observed, while idle.
     /// Preparation runs only for the eligible head, under this lock; it must
     /// not reenter the prompt owner. This keeps workspace claims with the winner.
+    /// Preparation answers `false` to leave the head queued for whoever ends it.
     /// Another admission or completion may win between the caller's peek and
     /// this lock; that is deferred work, not a provider initialization failure.
     pub(crate) fn try_activate_next_queued_prompt_for_dispatch(
@@ -1617,7 +1618,7 @@ impl PromptStateOwner {
         session: &RuntimeSession,
         agent_id: &str,
         expected_prompt_id: &str,
-        prepare: impl FnOnce(&PromptQueueItem) -> Result<(), DaemonError>,
+        prepare: impl FnOnce(&PromptQueueItem) -> Result<bool, DaemonError>,
     ) -> Result<Option<PromptQueueItem>, DaemonError> {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
@@ -1642,7 +1643,9 @@ impl PromptStateOwner {
             .front()
             .expect("eligible head checked above");
         validate_prompt_target_agent("activate queued prompt", agent_id, front)?;
-        prepare(front)?;
+        if !prepare(front)? {
+            return Ok(None);
+        }
         Self::activate_owned_queued_prompt(state, agent_id, Some(expected_prompt_id))
     }
 
@@ -2920,7 +2923,7 @@ mod tests {
                 &session,
                 "agent-1",
                 &queued_ids[0],
-                |_| Ok(()),
+                |_| Ok(true),
             )
             .expect("busy is ordinary contention")
             .is_none());
@@ -2945,7 +2948,7 @@ mod tests {
                 &session,
                 "agent-1",
                 &queued_ids[0],
-                |_| Ok(()),
+                |_| Ok(true),
             )
             .expect("consumed head is ordinary contention")
             .is_none());
@@ -2961,7 +2964,7 @@ mod tests {
                 &session,
                 "agent-1",
                 &queued_ids[1],
-                |_| Ok(()),
+                |_| Ok(true),
             )
             .expect("current idle head can progress")
             .expect("second queued turn");

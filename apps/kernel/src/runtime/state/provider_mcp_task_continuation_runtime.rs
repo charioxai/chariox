@@ -396,6 +396,21 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// Whether the task the queued `prompt_id` runs or continues is durably Cancelled.
+    pub(super) fn queued_turn_task_is_cancelled(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt_id: &str,
+    ) -> Result<bool, DaemonError> {
+        Ok(self
+            .durable_state_store
+            .agent_turn_or_continuation_task(room, agent, prompt_id)?
+            .is_some_and(|task| {
+                task.state == crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+            }))
+    }
+
     /// Cancels the task of `room`'s `agent` whose owed continuation `owes` matches, as a
     /// compare-and-set on the revision read here, by whom its turn's cancellation was noted from.
     fn cancel_task_owing_catalog_continuation(

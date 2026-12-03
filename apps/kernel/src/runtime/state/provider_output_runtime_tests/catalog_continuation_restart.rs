@@ -1801,6 +1801,149 @@ async fn row664_a_stop_of_a_queued_workflow_continuation_removes_it_before_the_p
     runtime.shutdown_cleanup().await.unwrap();
 }
 
+/// Review 1882 r9d P2 (agent_task_cancellation.rs:214): the provider becomes ready after Stop
+/// cancelled the parked task and before it removed the task's queued workflow continuation.
+/// The continuation never starts: no start in the Room, no echo; the Stop removes it and stops
+/// the workflow node once.
+#[tokio::test]
+async fn row664_readiness_inside_a_stop_never_starts_the_cancelled_workflow_continuation() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = workflow_loader_turn_before_a_restart(
+        "row664-workflow-stop-ready",
+        &config,
+        StoppedAt::TaskBound,
+    )
+    .await;
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    runtime.recover_durable_runtime_after_restart().await;
+    await_the_continuation_in_the_room(&runtime, &turn).await;
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let queued = session
+        .queued_prompts_for_agent(&turn.agent_id)
+        .and_then(|queued| queued.iter().find(|prompt| prompt.id() == continuation_id))
+        .expect("the workflow continuation waits for the starting provider")
+        .clone();
+    assert_the_workflow_run_goes_on(&runtime, &turn, &queued);
+    let attachment_id = runtime
+        .owned
+        .attachment_store
+        .list_session_attachment_ids(&turn.session_id)
+        .remove(0);
+    let _ = runtime
+        .owned
+        .terminal_stream
+        .drain_output_records(&turn.session_id, &attachment_id);
+    // The node's turn launches an inert provider, which becomes ready on its own.
+    runtime
+        .with_app_side_effect(|app| {
+            app.agents_mut()
+                .set_agent_runtime_profile_with_account_profile(
+                    &turn.agent_id,
+                    "dev-stub",
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                )
+        })
+        .await
+        .unwrap();
+    // Stop's first write: the parked task is Cancelled.
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_turn_or_continuation_task(&turn.session_id, &turn.agent_id, &continuation_id)
+        .unwrap()
+        .expect("the continuation's task");
+    let crate::durable_state::agent_lifecycle::Outcome::Task(cancelled) = runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(runtime.owned.cancel_initiator(&attachment_id).cancel_task(
+            task.task_id,
+            session.owner_user_id().into(),
+            task.revision,
+        ))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    // The restarted provider becomes ready; the node's turn needs a fresh workflow provider,
+    // whose readiness promotes the queue again.
+    runtime.finish_provider_launch(&started, None).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&turn.session_id, &turn.agent_id)
+            .is_some_and(|run| {
+                run.workflow_tools_enabled()
+                    && run.state() == crate::provider::ProviderRunState::Running
+            })
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the node's workflow provider becomes ready");
+    runtime
+        .advance_project_queued_prompt_after_settlement(&turn.session_id, &turn.agent_id)
+        .await;
+    // Stop goes on with the task's resources.
+    runtime
+        .cancel_agent_task_resources(&cancelled)
+        .await
+        .expect("the Stop ends the task's queued continuation");
+    let history = runtime
+        .owned
+        .operational_history_store
+        .load_session_events(&turn.session_id, None)
+        .unwrap();
+    let started_in_room = history
+        .iter()
+        .filter(|event| event.prompt_id.as_deref() == Some(continuation_id.as_str()))
+        .map(|event| format!("{:?}: {:?}", event.kind, event.content))
+        .collect::<Vec<_>>();
+    assert!(
+        started_in_room.is_empty(),
+        "the cancelled continuation never starts in the Room: {started_in_room:?}"
+    );
+    let echoes = runtime
+        .owned
+        .terminal_stream
+        .drain_output_records(&turn.session_id, &attachment_id)
+        .into_iter()
+        .filter(|record| record.kind == crate::terminal::TerminalOutputKind::PromptEcho)
+        .count();
+    assert_eq!(echoes, 0, "the cancelled continuation is never echoed");
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let copies = session
+        .active_prompt_for_agent(&turn.agent_id)
+        .into_iter()
+        .chain(
+            session
+                .queued_prompts_for_agent(&turn.agent_id)
+                .into_iter()
+                .flatten(),
+        )
+        .filter(|prompt| prompt.id() == continuation_id)
+        .count();
+    assert_eq!(copies, 0, "the Stop removed the continuation");
+    assert_the_workflow_node_was_stopped_once(&runtime, &turn, &queued);
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
 /// The workflow run `continuation` continues is still Running: the loader turn was active
 /// when the kernel stopped, so the restart kept its run.
 fn assert_the_workflow_run_goes_on(

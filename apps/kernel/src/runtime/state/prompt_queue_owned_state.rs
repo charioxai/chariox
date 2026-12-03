@@ -857,9 +857,14 @@ impl KernelRuntimeOwnedState {
                 agent_id,
                 next_prompt.id(),
                 |prompt| {
+                    // Stop cancels the task before it removes the task's queued turn; a
+                    // promotion in between leaves the turn for the Stop to end.
+                    if self.queued_turn_task_is_cancelled(session_id, agent_id, prompt.id())? {
+                        return Ok(false);
+                    }
                     acquired_workflow_claim =
                         self.ensure_workflow_prompt_workspace_claim(session_id, prompt)?;
-                    Ok(())
+                    Ok(true)
                 },
             );
         let started_next = match started_next {
