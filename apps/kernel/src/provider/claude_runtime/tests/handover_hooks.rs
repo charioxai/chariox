@@ -456,6 +456,7 @@ fn a_handed_over_claude_turn_goes_over_a_second_swap_before_its_claim() {
 /// the lease, and the process went over with it.
 struct LeasedTurnAcrossASwap {
     app: crate::app::DaemonApp,
+    config: crate::config::DaemonConfig,
     lease_id: String,
     session_id: String,
     agent_id: String,
@@ -522,7 +523,7 @@ fn a_leased_claude_turn_across_a_swap_with(
         .expect("the worker stops for the hot reload");
     drop(app);
     crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
-    let app = crate::app::DaemonApp::bootstrap(config).expect("the next program starts");
+    let app = crate::app::DaemonApp::bootstrap(config.clone()).expect("the next program starts");
     app.adopt_handed_over_clients();
     assert!(
         crate::hot_reload::provider_handed_over(
@@ -533,6 +534,7 @@ fn a_leased_claude_turn_across_a_swap_with(
     );
     LeasedTurnAcrossASwap {
         app,
+        config,
         lease_id: lease.id,
         session_id: leased.backing_session_id,
         agent_id: leased.backing_agent_id,
@@ -543,6 +545,21 @@ fn a_leased_claude_turn_across_a_swap_with(
         stub,
         _first_program_watch: first_program_watch,
     }
+}
+
+/// The worker is replaced again before its recovery ran: what it holds for the lease goes over
+/// through the handover document alone, and the next program restores the lease.
+fn swap_again(turn: LeasedTurnAcrossASwap) -> LeasedTurnAcrossASwap {
+    let prepared = crate::hot_reload::PreparedForTests::new();
+    let mut app = turn.app;
+    app.shutdown_cleanup()
+        .expect("the worker stops for the next hot reload");
+    drop(app);
+    crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
+    let app =
+        crate::app::DaemonApp::bootstrap(turn.config.clone()).expect("the next program starts");
+    app.adopt_handed_over_clients();
+    LeasedTurnAcrossASwap { app, ..turn }
 }
 
 /// The pid a stub's child wrote to `name` in `dir`, once it is there.
@@ -675,14 +692,67 @@ fn a_lease_release_whose_stop_fails_keeps_its_handed_over_claude_turn_for_the_re
     );
 }
 
+/// Row 832 review (r9): a release whose stop fails, then a swap before the home retries it. The
+/// retiring process goes over as a retirement: after the swap no launch adopts it (the agent's next
+/// provider is a fresh one), and the home's retry of the release ends it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lease_release_whose_stop_fails_is_retried_after_a_swap_and_ends_the_process() {
+    crate::test_support::isolated_env_test!();
+    let mut turn = a_leased_claude_turn_across_a_swap("lease-claude-stop-swap-worker");
+
+    // The process refuses its kill, as one another user owns does, until after the swap.
+    crate::runtime::owned_process_signals::refuse_kill_for_tests(turn.pid, true);
+    let failed =
+        crate::app::RemoteLeaseRuntime::new(&mut turn.app).destroy_execution_lease(&turn.lease_id);
+    let mut turn = swap_again(turn);
+    crate::hot_reload::end_unclaimed_providers();
+    let adoptable = crate::hot_reload::provider_handed_over(&turn.session_id, &turn.agent_id);
+    let next = ProviderProcessService::new()
+        .start_run_provider_only(turn.request.clone())
+        .expect("the agent's next prompt gets a provider")
+        .run()
+        .clone();
+    let binding = initialize_claude_runtime(&next).unwrap();
+    let provider_pid = binding.state.child.id();
+    binding.state.child.stop();
+    crate::runtime::owned_process_signals::refuse_kill_for_tests(turn.pid, false);
+
+    let retried =
+        crate::app::RemoteLeaseRuntime::new(&mut turn.app).destroy_execution_lease(&turn.lease_id);
+    let alive_after_retry = running(turn.pid);
+    if alive_after_retry {
+        // SAFETY: the test's own child, by the pid the handover recorded.
+        unsafe { libc::kill(turn.pid as libc::pid_t, libc::SIGKILL) };
+    }
+    crate::hot_reload::end_unclaimed_providers();
+
+    assert!(
+        failed.is_err(),
+        "a release whose stop fails reports the failure"
+    );
+    assert!(
+        !adoptable && provider_pid != turn.pid,
+        "no launch adopts the retiring process after the swap (adoptable {adoptable}, \
+         next provider {provider_pid}, retiring {})",
+        turn.pid
+    );
+    retried.expect("the home's retry releases the lease");
+    assert!(
+        !alive_after_retry,
+        "the retry after the swap ends the retiring process"
+    );
+}
+
 /// Row 832 review (r9): a process of the lease's handed-over tree leaves the tree after the swap:
-/// it runs in a session of its own and its parent, a shell, exits, so init adopts it. The lease's
-/// release still ends it: the next program recorded the tree when it took the process in.
+/// it runs in a session of its own and its parent, a shell, exits, so init adopts it. The worker
+/// is replaced once more before the release. The release still ends it: the program that took the
+/// process in recorded the tree, and the next one received that record with the process.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_lease_release_ends_a_handed_over_process_that_left_its_tree() {
     crate::test_support::isolated_env_test!();
-    let mut turn = a_leased_claude_turn_across_a_swap_with(
+    let turn = a_leased_claude_turn_across_a_swap_with(
         "lease-claude-reparent-worker",
         Some(
             "setsid sleep 600 & echo $! > {dir}/descendant; echo $$ > {dir}/parent; \
@@ -701,6 +771,7 @@ fn a_lease_release_ends_a_handed_over_process_that_left_its_tree() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    let mut turn = swap_again(turn);
 
     let released =
         crate::app::RemoteLeaseRuntime::new(&mut turn.app).destroy_execution_lease(&turn.lease_id);

@@ -74,6 +74,9 @@ struct Handover {
     // The agents this worker runs for other kernels: their leases and backing Rooms live in
     // memory only, and the home goes on with the same lease.
     leases: Vec<crate::app::LeaseHandover>,
+    // Handed-over processes whose stop failed, each with the tree recorded for it: the next
+    // program keeps stopping them and never adopts one (`RETIRING`).
+    retiring: Vec<ProviderHandover>,
     // A pipe holding the providers' launch credentials: they stay in memory.
     credentials_fd: Option<i32>,
     // A memory file holding the unlocked Vault keys, so a program update does
@@ -96,6 +99,7 @@ impl Handover {
             user_domain: Default::default(),
             revoked_reach_runs: Vec::new(),
             leases: Vec::new(),
+            retiring: Vec::new(),
             credentials_fd: None,
             vault_fd: None,
             listeners: lock(&LISTENERS).clone(),
@@ -108,6 +112,7 @@ impl Handover {
             .iter()
             .map(TerminalHandover::master_fd)
             .chain(self.providers.iter().flat_map(ProviderHandover::fds))
+            .chain(self.retiring.iter().flat_map(ProviderHandover::fds))
             .chain(
                 self.watched
                     .iter()
@@ -148,8 +153,10 @@ pub(crate) struct ProviderHandover {
     #[serde(default)]
     identity: Option<RunIdentity>,
     process: HandedOverProcess,
-    // The process tree as this program first read it, kept from one stop attempt to the next.
-    #[serde(skip)]
+    // The process tree as the first program that took the process in read it, kept from one stop
+    // attempt to the next and across swaps: a process that left the tree since is found by it
+    // alone. A program older than this field hands none over; the next one reads it at receive.
+    #[serde(default)]
     tree: Option<TreeStop>,
 }
 
@@ -289,6 +296,40 @@ impl TreeStop {
     }
 }
 
+/// A `TreeStop` as a swap carries it: every process recorded with its birth (the identity each
+/// signal checks) and whether the root was reaped. The handover is the kernel's own document.
+#[derive(Serialize, Deserialize)]
+struct RecordedTree {
+    processes: crate::runtime::owned_process_signals::ProcessWitness,
+    root_waited: bool,
+}
+
+impl Serialize for TreeStop {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RecordedTree {
+            processes: self.tree.witness(),
+            root_waited: self.root_waited,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TreeStop {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let recorded = RecordedTree::deserialize(deserializer)?;
+        if recorded.processes.pids().any(|pid| pid <= 1) {
+            return Err(serde::de::Error::custom(
+                "a recorded process tree names a process that is no child",
+            ));
+        }
+        Ok(Self {
+            root: recorded.processes.pid(),
+            tree: recorded.processes.into_signals(),
+            root_waited: recorded.root_waited,
+        })
+    }
+}
+
 /// A handed-over run as its tool calls read it. The run's own serialization leaves out what is
 /// kept in memory only; the runtime state tool calls read is carried beside it: whether workflow
 /// actions are offered (`workflow_tools_enabled`) and the workflow node whose fresh context the run
@@ -371,7 +412,8 @@ struct LeasedRun {
     process: Option<ProviderHandover>,
 }
 // Handed-over processes whose stop failed (a failed stop may leave one frozen): no launch adopts
-// them and no swap hands them over; each next stop goes on from the tree recorded for them.
+// them; a swap hands them over as retirements (`Handover::retiring`), and each next stop, in this
+// program or the next, goes on from the tree recorded for them.
 static RETIRING: Mutex<Vec<ProviderHandover>> = Mutex::new(Vec::new());
 // Claimed by a new run of the same agent, until its runtime adopts the process.
 static ADOPTING: Mutex<BTreeMap<String, HandedOverProcess>> = Mutex::new(BTreeMap::new());
@@ -442,7 +484,7 @@ pub fn receive() {
     for terminal in &handover.terminals {
         set_close_on_exec(terminal.master_fd(), true);
     }
-    for provider in &handover.providers {
+    for provider in handover.providers.iter().chain(&handover.retiring) {
         for fd in provider.fds() {
             set_close_on_exec(fd, true);
         }
@@ -480,6 +522,7 @@ pub fn receive() {
             "provider_runs": handover.providers.iter().map(|p| &p.run_id).collect::<Vec<_>>(),
             "attachments": handover.attachments.len(),
             "leased_agents": handover.leases.len(),
+            "retiring_runs": handover.retiring.iter().map(|p| &p.run_id).collect::<Vec<_>>(),
         }),
     );
     *lock(&UNCLAIMED_RUNS) = handover
@@ -507,6 +550,8 @@ pub fn receive() {
         .collect();
     record_received_trees(&mut handover.providers);
     *lock(&RECEIVED_PROVIDERS) = handover.providers;
+    record_received_trees(&mut handover.retiring);
+    *lock(&RETIRING) = handover.retiring;
     *lock(&RECEIVED_ATTACHMENTS) = handover.attachments;
     *lock(&RECEIVED_USER_DOMAIN) = Some(handover.user_domain);
     *lock(&RECEIVED_REVOKED_REACH_RUNS) = handover.revoked_reach_runs;
@@ -1151,16 +1196,9 @@ fn retire(provider: ProviderHandover, error: &std::io::Error) {
     lock(&RETIRING).push(provider);
 }
 
-/// Before `exec`: one more stop for every retiring process. One that still does not end is left
-/// running, as any child the stop could not end; its descriptors close here.
-fn end_retiring_before_exec() {
-    let _ = end_retiring(
-        |_| true,
-        "a retiring handed-over process is stopped before the swap",
-    );
-    for provider in std::mem::take(&mut *lock(&RETIRING)) {
-        close_handed_over_fds(&provider);
-    }
+/// The retiring processes go over to the next program, which keeps stopping them.
+fn hand_over_retiring(handover: &mut Handover) {
+    handover.retiring.append(&mut lock(&RETIRING));
 }
 
 /// New runs must not take a handed-over run's id.
@@ -1187,11 +1225,14 @@ fn hand_over_unclaimed_providers(handover: &mut Handover) {
     }
 }
 
-/// Ends handed-over turns no recovered prompt claimed, as a restart would have. A restored lease
-/// keeps its run for the agent's next turn.
+/// Ends handed-over turns no recovered prompt claimed, as a restart would have, and stops the
+/// retiring processes once more. A restored lease keeps its run for the agent's next turn.
 pub(crate) fn end_unclaimed_providers() {
     const NOT_RESUMED: &str =
         "a handed-over agent turn was not resumed; ending it as after a restart";
+    // One that still does not end is logged where its stop fails and stays retiring, for its
+    // lease's release or the next program.
+    let _ = end_retiring(|_| true, "a retiring handed-over process is stopped again");
     let unclaimed = std::mem::take(&mut *lock(&RECEIVED_PROVIDERS));
     lock(&UNCLAIMED_RUNS).clear();
     for mut provider in unclaimed {
@@ -1324,6 +1365,7 @@ pub(crate) fn pass_prepared_document_to_next_program_for_tests(
         std::mem::take(&mut lock(&PREPARED).as_mut().expect("a prepared swap").handover);
     drop(prepared);
     hand_over_unclaimed_providers(&mut handover);
+    hand_over_retiring(&mut handover);
     let mut document = serde_json::to_value(Handover {
         format: HANDOVER_FORMAT,
         ..handover
@@ -1332,7 +1374,6 @@ pub(crate) fn pass_prepared_document_to_next_program_for_tests(
     edit(&mut document);
     let body = serde_json::to_vec(&document).expect("the handover is written");
     lock(&LEASED_RUNS).clear();
-    end_retiring_before_exec();
     let mut read = read_handover(&body).expect("the next program reads the handover");
     *lock(&UNCLAIMED_RUNS) = read
         .handover
@@ -1346,6 +1387,8 @@ pub(crate) fn pass_prepared_document_to_next_program_for_tests(
         .collect();
     record_received_trees(&mut read.handover.providers);
     *lock(&RECEIVED_PROVIDERS) = read.handover.providers;
+    record_received_trees(&mut read.handover.retiring);
+    *lock(&RETIRING) = read.handover.retiring;
     *lock(&RECEIVED_ATTACHMENTS) = read.handover.attachments;
     *lock(&RECEIVED_USER_DOMAIN) = Some(read.handover.user_domain);
     *lock(&RECEIVED_LEASES) = read.handover.leases;
@@ -2055,6 +2098,7 @@ fn replace_program() -> Option<String> {
     let start = START.get()?;
     // Read last: everything has stopped, so no workload ends after this.
     hand_over_unclaimed_providers(&mut prepared.handover);
+    hand_over_retiring(&mut prepared.handover);
     prepared.handover.released_jobs = crate::runtime::process_resources::hand_over_released();
     prepared.handover.admission = crate::runtime::process_resources::hand_over_admission();
     match send_credentials(&prepared.handover.providers) {
@@ -2104,7 +2148,6 @@ fn replace_program() -> Option<String> {
             "provider_runs": prepared.handover.providers.len(),
         }),
     );
-    end_retiring_before_exec();
     let kept: Vec<u32> = prepared
         .handover
         .terminals
@@ -2115,6 +2158,7 @@ fn replace_program() -> Option<String> {
                 .handover
                 .providers
                 .iter()
+                .chain(&prepared.handover.retiring)
                 .map(ProviderHandover::pid),
         )
         .chain(

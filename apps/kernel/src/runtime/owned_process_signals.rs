@@ -39,6 +39,11 @@ impl ProcessWitness {
         self.root
     }
 
+    /// Every process the witness names: the root and each member.
+    pub(crate) fn pids(&self) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(self.root).chain(self.owned.keys().copied())
+    }
+
     pub(crate) fn into_signals(self) -> OwnedProcessSignals {
         OwnedProcessSignals {
             root: self.root,
