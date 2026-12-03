@@ -534,18 +534,25 @@ test("exec never retries an uncertain open to recover output", async () => {
   assert.equal(requests, 1)
 })
 
-test("exec stops output recovery at the remaining command deadline", async () => {
+test("exec stops output recovery at the remaining command deadline", { timeout: 5_000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
   let reads = 0
-  const began = Date.now()
-  await assert.rejects(runExec({ ...options, timeoutSeconds: 0.03 }, async body => {
+  let failed!: () => void
+  const firstFailure = new Promise<void>(resolve => { failed = resolve })
+  const running = assert.rejects(runExec({ ...options, timeoutSeconds: 1 }, async body => {
     const op = (body.RunCommand as { operation: Record<string, unknown> }).operation
     if (op.operation === "exec_open") return result({ result: "exec_opened", exec_id: "expires" })
     if (op.operation === "exec_stdin_close") return result({ result: "exec_input", next_offset: 0 })
     reads++
+    failed()
     throw new CommandFailure("kernel_connection_lost", "connection remains down")
   }, { stdin: undefined, stdout: sink([]), stderr: sink([]) }))
-  assert.equal(reads, 1)
-  assert.ok(Date.now() - began < 1000, "the retry cadence does not extend the original deadline")
+  await firstFailure
+  // The read loop is now waiting to retry; the 1 s deadline comes before the 2 s retry cadence.
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(1_000)
+  await running
+  assert.equal(reads, 1, "the retry cadence does not extend the original deadline")
 })
 
 test("exec stops output recovery at its last confirmed reader lease", async t => {
