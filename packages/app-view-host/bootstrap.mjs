@@ -25,22 +25,301 @@ export function bootstrap() {
     });
     Object.defineProperty(globalThis, name, { value: storage, writable: false, configurable: false });
   }
-  // Calls travel over one private port that the trusted host transfers after the document loads; the page
-  // never holds the client's connection. Calls made before the port arrives wait for it.
+
+  const MAX_FOOTER_ITEMS = 12;
+  const MAX_FOOTER_LABEL_CHARS = 48;
+  const MAX_FOOTER_STATUS_CHARS = 120;
+  const FOOTER_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+  const FOOTER_ICONS = new Set([
+    'agent', 'bolt', 'branch', 'check', 'code', 'copy', 'download', 'edit',
+    'eye', 'eye-closed', 'folder', 'grid', 'info', 'pause', 'pin', 'play',
+    'plus', 'search', 'settings', 'star', 'stop', 'trash', 'upload',
+  ]);
+  const AGENT_PANE_MIN_SIZE = 120;
+  const AGENT_PANE_MAX_SIZE = 1200;
+  const MAX_INLINE_DRAFT_BYTES = 192 * 1024;
+  const MAX_DRAFT_CHUNK_RAW_BYTES = 144 * 1024;
+  const MAX_DRAFT_CHUNK_BYTES = 192 * 1024;
+  const MAX_HOST_DRAFT_BYTES = 2 * 1024 * 1024;
+  const MAX_DRAFT_CHUNKS = 32;
+  const MAX_BEFORE_UPDATE_HANDLERS = 8;
+  const DEFAULT_PREPARE_DEADLINE_MS = 5000;
+  const MAX_BUFFERED_EVENTS = 16;
+  const SHA256_RE = /^sha256:[a-f0-9]{64}$/;
+  const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+  const VAULT_KEYS = new Set(['__charioxVaultFilled', 'vaultHandle', 'vault_handle', 'vaultFilled', 'vault_filled']);
+
+  const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const coded = (code, message) => Object.assign(new Error(message), { code });
+  const utf8Encode = text => new TextEncoder().encode(text);
+  const utf8Decode = bytes => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  const toBase64 = bytes => {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return btoa(binary);
+  };
+  const fromBase64 = (text, maxBytes) => {
+    if (typeof text !== 'string' || !text || text.length > MAX_DRAFT_CHUNK_BYTES || text.length % 4 !== 0
+        || !/^[A-Za-z0-9+/]*={0,2}$/.test(text)) return null;
+    let bytes;
+    try { bytes = Uint8Array.from(atob(text), c => c.charCodeAt(0)); } catch { return null; }
+    if (!bytes.length || bytes.length > maxBytes || toBase64(bytes) !== text) return null;
+    return bytes;
+  };
+  const sha256Fallback = bytes => {
+    const K = new Uint32Array([
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]);
+    const H = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    const len = bytes.length;
+    const total = ((len + 9 + 63) >> 6) << 6;
+    const buf = new Uint8Array(total);
+    buf.set(bytes);
+    buf[len] = 0x80;
+    const bitLenHi = Math.floor(len / 0x20000000);
+    const bitLenLo = (len << 3) >>> 0;
+    const view = new DataView(buf.buffer);
+    view.setUint32(total - 8, bitLenHi, false);
+    view.setUint32(total - 4, bitLenLo, false);
+    const W = new Uint32Array(64);
+    for (let offset = 0; offset < total; offset += 64) {
+      for (let i = 0; i < 16; i++) W[i] = view.getUint32(offset + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((W[i - 15] >>> 7) | (W[i - 15] << 25)) ^ ((W[i - 15] >>> 18) | (W[i - 15] << 14)) ^ (W[i - 15] >>> 3);
+        const s1 = ((W[i - 2] >>> 17) | (W[i - 2] << 15)) ^ ((W[i - 2] >>> 19) | (W[i - 2] << 13)) ^ (W[i - 2] >>> 10);
+        W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+      }
+      let [a, b, c, d, e, f, g, h] = H;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + K[i] + W[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+      H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+    }
+    let hex = '';
+    for (let i = 0; i < 8; i++) hex += H[i].toString(16).padStart(8, '0');
+    return 'sha256:' + hex;
+  };
+  const sha256 = async bytes => {
+    if (globalThis.crypto?.subtle?.digest) {
+      const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
+      return 'sha256:' + Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+    }
+    return sha256Fallback(bytes);
+  };
+  const scrubVault = value => {
+    if (Array.isArray(value)) return value.map(scrubVault);
+    if (!plain(value)) return value;
+    if (value.__charioxVaultFilled === true || value.vaultFilled === true || value.vault_filled === true
+        || typeof value.vaultHandle === 'string' || typeof value.vault_handle === 'string') return null;
+    const clean = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (VAULT_KEYS.has(key)) continue;
+      clean[key] = scrubVault(entry);
+    }
+    return clean;
+  };
+
+  const cleanText = (value, maxLength, field) => {
+    if (typeof value !== 'string') throw coded('INVALID_FOOTER', `Footer ${field} must be a string`);
+    const trimmed = value.replace(/[\u0000-\u001F\u007F]/g, ' ').trim();
+    if (!trimmed) throw coded('INVALID_FOOTER', `Footer ${field} must not be empty`);
+    if (trimmed.length > maxLength) throw coded('INVALID_FOOTER', `Footer ${field} exceeds ${maxLength} characters`);
+    return trimmed;
+  };
+  const readFooterId = (value, required) => {
+    if (value === undefined) {
+      if (required) throw coded('INVALID_FOOTER', 'Footer action items require an id');
+      return undefined;
+    }
+    if (typeof value !== 'string' || !FOOTER_ID_RE.test(value)) {
+      throw coded('INVALID_FOOTER', 'Footer item id must be 1 to 64 safe characters');
+    }
+    return value;
+  };
+  const readFooterIcon = value => {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'string' || !FOOTER_ICONS.has(value)) {
+      throw coded('INVALID_FOOTER', 'Footer icon is not in the Chariox icon set');
+    }
+    return value;
+  };
+  const parseFooter = input => {
+    const rawItems = Array.isArray(input) ? input : (plain(input) && Array.isArray(input.items) ? input.items : null);
+    if (!rawItems) throw coded('INVALID_FOOTER', 'setFooter requires an items array or { items }');
+    if (rawItems.length > MAX_FOOTER_ITEMS) throw coded('INVALID_FOOTER', `Footer may declare at most ${MAX_FOOTER_ITEMS} items`);
+    const seenIds = new Set();
+    return rawItems.map(raw => {
+      if (!plain(raw)) throw coded('INVALID_FOOTER', 'Footer item must be an object');
+      const { kind } = raw;
+      if (kind === 'separator') {
+        const id = readFooterId(raw.id, false);
+        return id ? { kind: 'separator', id } : { kind: 'separator' };
+      }
+      if (kind === 'status') {
+        const id = readFooterId(raw.id, false);
+        const text = cleanText(raw.text, MAX_FOOTER_STATUS_CHARS, 'status text');
+        const icon = readFooterIcon(raw.icon);
+        const tone = raw.tone === undefined ? undefined : (raw.tone === 'muted' || raw.tone === 'accent' || raw.tone === 'danger' ? raw.tone : null);
+        if (tone === null) throw coded('INVALID_FOOTER', 'Footer status tone must be muted, accent, or danger');
+        return { kind: 'status', text, ...(id ? { id } : {}), ...(tone ? { tone } : {}), ...(icon ? { icon } : {}) };
+      }
+      if (kind === 'button') {
+        const id = readFooterId(raw.id, true);
+        if (seenIds.has(id)) throw coded('INVALID_FOOTER', `Duplicate footer action id: ${id}`);
+        seenIds.add(id);
+        const label = cleanText(raw.label, MAX_FOOTER_LABEL_CHARS, 'button label');
+        const icon = readFooterIcon(raw.icon);
+        const variant = raw.variant === undefined ? undefined : (raw.variant === 'default' || raw.variant === 'primary' || raw.variant === 'danger' ? raw.variant : null);
+        if (variant === null) throw coded('INVALID_FOOTER', 'Footer button variant must be default, primary, or danger');
+        if (raw.disabled !== undefined && typeof raw.disabled !== 'boolean') throw coded('INVALID_FOOTER', 'Footer button disabled must be a boolean');
+        return { kind: 'button', id, label, ...(icon ? { icon } : {}), ...(variant ? { variant } : {}), ...(raw.disabled ? { disabled: true } : {}) };
+      }
+      if (kind === 'toggle') {
+        const id = readFooterId(raw.id, true);
+        if (seenIds.has(id)) throw coded('INVALID_FOOTER', `Duplicate footer action id: ${id}`);
+        seenIds.add(id);
+        const label = cleanText(raw.label, MAX_FOOTER_LABEL_CHARS, 'toggle label');
+        if (typeof raw.pressed !== 'boolean') throw coded('INVALID_FOOTER', 'Footer toggle requires a boolean pressed state');
+        const icon = readFooterIcon(raw.icon);
+        if (raw.disabled !== undefined && typeof raw.disabled !== 'boolean') throw coded('INVALID_FOOTER', 'Footer toggle disabled must be a boolean');
+        return { kind: 'toggle', id, label, pressed: raw.pressed, ...(icon ? { icon } : {}), ...(raw.disabled ? { disabled: true } : {}) };
+      }
+      throw coded('INVALID_FOOTER', 'Unknown footer item kind');
+    });
+  };
+  const parseAgentPane = input => {
+    if (!plain(input)) throw coded('INVALID_AGENT_PANE', 'Agent pane layout must be an object');
+    let placement = null;
+    if (input.placement === 'right' || input.placement === 'left' || input.placement === 'bottom'
+        || input.placement === 'floating' || input.placement === 'inline-prompt' || input.placement === 'hidden') {
+      placement = input.placement;
+    } else if (input.placement === 'none') placement = 'hidden';
+    else if (input.placement === 'drawer') placement = 'floating';
+    else if (input.placement === 'prompt') placement = 'inline-prompt';
+    else if (input.placement === undefined) {
+      if (input.preset === 'transcript') placement = 'right';
+      else if (input.preset === 'drawer') placement = 'floating';
+      else if (input.preset === 'prompt') placement = 'inline-prompt';
+      else if (input.preset === 'hidden') placement = 'hidden';
+    }
+    if (!placement) throw coded('INVALID_AGENT_PANE', 'Agent pane placement must be right, left, bottom, floating, inline-prompt, or hidden');
+    const rawSize = input.size ?? input.width ?? input.height;
+    let size;
+    if (rawSize !== undefined) {
+      if (typeof rawSize !== 'number' || !Number.isFinite(rawSize)) throw coded('INVALID_AGENT_PANE', 'Agent pane size must be a finite number');
+      if (rawSize < AGENT_PANE_MIN_SIZE || rawSize > AGENT_PANE_MAX_SIZE) {
+        throw coded('INVALID_AGENT_PANE', `Agent pane size must be between ${AGENT_PANE_MIN_SIZE} and ${AGENT_PANE_MAX_SIZE} CSS pixels`);
+      }
+      size = Math.round(rawSize);
+    }
+    if (input.open !== undefined && typeof input.open !== 'boolean') throw coded('INVALID_AGENT_PANE', 'Agent pane open must be a boolean');
+    return { placement, ...(size !== undefined ? { size } : {}), ...(input.open !== undefined ? { open: input.open } : {}) };
+  };
+
+  // Calls and trusted-chrome events travel over one private port that the trusted host transfers after
+  // the document loads; the page never holds the client's connection. Messages sent early wait for it.
   const calls = new Map(), waiting = [];
-  let port = null, next = 0;
-  addEventListener('message', event => {
-    if (port || event.source !== parent || event.data?.type !== 'chariox.app-view.port' || event.ports.length !== 1) return;
-    port = event.ports[0];
-    port.onmessage = message => {
-      const { data } = message, call = data?.type === 'chariox.app-view.result' ? calls.get(data.id) : undefined;
-      if (!call) return;
-      calls.delete(data.id);
-      if (data.ok === true) call.resolve(data.result);
-      else call.reject(Object.assign(new Error(String(data.error?.message ?? 'The call did not complete')), { code: String(data.error?.code ?? 'CALL_FAILED') }));
+  let port = null, next = 0, nextDraftSeq = 0;
+
+  const footerListeners = new Set();
+  const navigateListeners = new Set();
+  const bufferedNavigations = [];
+  const beforeUpdateHandlers = new Set();
+  const handoffListeners = new Set();
+  const handoffInputListeners = new Set();
+  const handoffAbortListeners = new Set();
+  const bufferedHandoffInputs = [];
+  let currentInitialDraft = null;
+  let pendingHandoffRestore = null;
+
+  // Bounded guest-side chunk assembler for incoming >192 KiB handoff-restore drafts.
+  const incomingChunks = new Map();
+  let incomingChunkBytes = 0;
+  const dropIncomingDraft = key => {
+    const entry = incomingChunks.get(key);
+    if (!entry) return;
+    incomingChunkBytes -= entry.receivedBytes;
+    incomingChunks.delete(key);
+  };
+  const pushIncomingChunk = data => {
+    if (!plain(data) || typeof data.handoff_id !== 'string' || !SAFE_ID_RE.test(data.handoff_id)
+        || typeof data.draft_id !== 'string' || !SAFE_ID_RE.test(data.draft_id)
+        || !Number.isSafeInteger(data.chunk_count) || data.chunk_count < 1 || data.chunk_count > MAX_DRAFT_CHUNKS
+        || !Number.isSafeInteger(data.index) || data.index < 0 || data.index >= data.chunk_count
+        || !Number.isSafeInteger(data.total_bytes) || data.total_bytes < 1 || data.total_bytes > MAX_HOST_DRAFT_BYTES
+        || typeof data.sha256 !== 'string' || !SHA256_RE.test(data.sha256)) return;
+    const bytes = fromBase64(data.data, MAX_DRAFT_CHUNK_RAW_BYTES);
+    if (!bytes) return;
+    const key = data.handoff_id + '\0' + data.draft_id;
+    let entry = incomingChunks.get(key);
+    if (!entry) {
+      if (incomingChunks.size >= 4 || incomingChunkBytes + bytes.length > MAX_HOST_DRAFT_BYTES * 2) return;
+      entry = {
+        handoffId: data.handoff_id,
+        chunkCount: data.chunk_count,
+        totalBytes: data.total_bytes,
+        sha256: data.sha256,
+        parts: new Array(data.chunk_count).fill(null),
+        receivedCount: 0,
+        receivedBytes: 0,
+      };
+      incomingChunks.set(key, entry);
+    } else if (entry.chunkCount !== data.chunk_count || entry.totalBytes !== data.total_bytes
+        || entry.sha256 !== data.sha256 || entry.parts[data.index] !== null
+        || entry.receivedBytes + bytes.length > entry.totalBytes
+        || incomingChunkBytes + bytes.length > MAX_HOST_DRAFT_BYTES * 2) {
+      dropIncomingDraft(key);
+      return;
+    }
+    entry.parts[data.index] = bytes;
+    entry.receivedCount++;
+    entry.receivedBytes += bytes.length;
+    incomingChunkBytes += bytes.length;
+  };
+  const takeVerifiedIncomingDraft = async (handoffId, draftId, totalBytes, expectedSha, chunkCount) => {
+    const key = handoffId + '\0' + draftId;
+    const entry = incomingChunks.get(key);
+    dropIncomingDraft(key);
+    if (!entry || entry.chunkCount !== chunkCount || entry.totalBytes !== totalBytes
+        || entry.sha256 !== expectedSha || entry.receivedCount !== chunkCount || entry.receivedBytes !== totalBytes) {
+      throw coded('DRAFT_INTEGRITY_ERROR', 'Incomplete or mismatched handoff draft chunks');
+    }
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (let i = 0; i < chunkCount; i++) {
+      const part = entry.parts[i];
+      if (!part || offset + part.length > totalBytes) throw coded('DRAFT_INTEGRITY_ERROR', 'Missing handoff draft chunk');
+      combined.set(part, offset);
+      offset += part.length;
+    }
+    if (offset !== totalBytes) throw coded('DRAFT_INTEGRITY_ERROR', 'Truncated handoff draft');
+    const actualSha = await sha256(combined);
+    if (actualSha !== expectedSha) throw coded('DRAFT_INTEGRITY_ERROR', 'Handoff draft failed SHA-256 verification');
+    return { text: utf8Decode(combined), totalBytes, sha256: actualSha };
+  };
+
+  const postToPort = frame => new Promise((resolve, reject) => {
+    const send = () => {
+      try { port.postMessage(frame); resolve(); }
+      catch (error) { reject(error); }
     };
-    for (const send of waiting.splice(0)) send();
+    if (port) send(); else waiting.push(send);
   });
+
   const call = (method, input = {}) => new Promise((resolve, reject) => {
     const id = next++;
     calls.set(id, { resolve, reject });
@@ -50,6 +329,265 @@ export function bootstrap() {
     };
     if (port) send(); else waiting.push(send);
   });
+
+  const serializeDraftForWire = async (rawDraft, handoffId) => {
+    if (!plain(rawDraft)) throw coded('INVALID_HANDOFF', 'Draft must be an object');
+    const entityId = rawDraft.entity_id ?? rawDraft.entityId;
+    const baseRevision = rawDraft.base_revision ?? rawDraft.baseRevision;
+    if (typeof entityId !== 'string' || !entityId || entityId.length > 256
+        || typeof baseRevision !== 'string' || !baseRevision || baseRevision.length > 256) {
+      throw coded('INVALID_HANDOFF', 'Draft requires non-empty entityId and baseRevision');
+    }
+    const rawRef = plain(rawDraft.draft_ref) ? rawDraft.draft_ref : (plain(rawDraft.draftRef) ? rawDraft.draftRef : null);
+    if (rawDraft.draft === undefined || rawDraft.draft === null) {
+      if (!rawRef) throw coded('INVALID_HANDOFF', 'Draft must provide draft data or draftRef');
+      return {
+        entity_id: entityId,
+        base_revision: baseRevision,
+        draft_ref: {
+          ref_id: rawRef.ref_id ?? rawRef.refId,
+          total_bytes: rawRef.total_bytes ?? rawRef.totalBytes,
+          sha256: rawRef.sha256,
+        },
+      };
+    }
+    const serialized = typeof rawDraft.draft === 'string' ? rawDraft.draft : JSON.stringify(scrubVault(rawDraft.draft));
+    const bytes = utf8Encode(serialized);
+    if (bytes.length > MAX_HOST_DRAFT_BYTES) throw coded('DRAFT_TOO_LARGE', 'Draft exceeds 2 MiB host cap');
+    const digest = await sha256(bytes);
+    if (bytes.length <= MAX_INLINE_DRAFT_BYTES) {
+      return {
+        entity_id: entityId,
+        base_revision: baseRevision,
+        draft: serialized,
+        total_bytes: bytes.length,
+        sha256: digest,
+      };
+    }
+    const draftId = `guest-draft-${++nextDraftSeq}`;
+    const chunkCount = Math.ceil(bytes.length / MAX_DRAFT_CHUNK_RAW_BYTES);
+    if (chunkCount > MAX_DRAFT_CHUNKS) throw coded('DRAFT_TOO_LARGE', 'Draft exceeds chunk limit');
+    for (let index = 0; index < chunkCount; index++) {
+      const start = index * MAX_DRAFT_CHUNK_RAW_BYTES;
+      const slice = bytes.subarray(start, Math.min(bytes.length, start + MAX_DRAFT_CHUNK_RAW_BYTES));
+      await postToPort({
+        type: 'chariox.app-view.handoff-draft-chunk',
+        handoff_id: handoffId,
+        draft_id: draftId,
+        index,
+        chunk_count: chunkCount,
+        total_bytes: bytes.length,
+        sha256: digest,
+        data: toBase64(slice),
+      });
+    }
+    return {
+      entity_id: entityId,
+      base_revision: baseRevision,
+      draft_id: draftId,
+      total_bytes: bytes.length,
+      sha256: digest,
+      chunk_count: chunkCount,
+    };
+  };
+
+  const captureUnsubmittedForms = generation => {
+    if (typeof document === 'undefined' || !document?.forms?.length) return null;
+    const forms = [];
+    for (let i = 0; i < document.forms.length; i++) {
+      const form = document.forms[i];
+      const fields = {};
+      let count = 0;
+      const elements = form.elements ?? [];
+      for (let j = 0; j < elements.length; j++) {
+        const el = elements[j];
+        if (!el || !el.name || el.disabled) continue;
+        const type = typeof el.type === 'string' ? el.type.toLowerCase() : '';
+        if (type === 'password' || type === 'file' || type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset') continue;
+        if (el.__charioxVaultFilled === true || el.dataset?.charioxVaultFilled !== undefined
+            || el.hasAttribute?.('data-chariox-vault-filled') || el.hasAttribute?.('data-vault-handle')) continue;
+        if (type === 'checkbox' || type === 'radio') {
+          if (el.checked) { fields[el.name] = el.value ?? true; count++; }
+        } else if (typeof el.value === 'string' && el.value.length > 0) {
+          fields[el.name] = el.value;
+          count++;
+        }
+      }
+      if (count > 0) forms.push({ id: form.id || String(i), fields });
+    }
+    if (!forms.length) return null;
+    return { entityId: '__chariox_forms__', baseRevision: generation, draft: { forms } };
+  };
+
+  const notifyListeners = (listeners, payload) => {
+    for (const listener of [...listeners]) {
+      try { listener(payload); } catch { /* isolate subscriber errors */ }
+    }
+  };
+
+  const handleBeforeUpdate = async data => {
+    const handoffId = data.handoff_id;
+    const generation = data.generation;
+    const nextGeneration = data.next_generation ?? null;
+    const deadlineMs = Math.min(Math.max(1, Number(data.deadline_ms) || DEFAULT_PREPARE_DEADLINE_MS), DEFAULT_PREPARE_DEADLINE_MS);
+    const context = Object.freeze({ handoffId, generation, nextGeneration, deadlineMs });
+    let timer = null;
+    let timedOut = false;
+    const runHandlers = async () => {
+      let captured = null;
+      for (const handler of [...beforeUpdateHandlers]) {
+        const result = await handler(context);
+        if (result !== undefined && result !== null) captured = result;
+      }
+      if (captured === null) captured = captureUnsubmittedForms(generation);
+      return captured;
+    };
+    try {
+      const captured = await Promise.race([
+        runHandlers(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => { timedOut = true; reject(coded('PREPARE_TIMEOUT', 'beforeUpdate handler exceeded deadline')); }, deadlineMs);
+        }),
+      ]);
+      if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+      const wireDraft = captured !== null ? await serializeDraftForWire(captured, handoffId) : undefined;
+      await call('chariox.view.prepareReady', wireDraft ? { ok: true, handoff_id: handoffId, draft: wireDraft } : { ok: true, handoff_id: handoffId });
+    } catch (error) {
+      if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+      const reason = timedOut ? 'prepare_timeout' : 'prepare_failed';
+      const message = error instanceof Error ? error.message.slice(0, 256) : 'beforeUpdate failed';
+      await call('chariox.view.prepareReady', { ok: false, handoff_id: handoffId, reason, message }).catch(() => {});
+    }
+  };
+
+  const handleHandoffRestore = async data => {
+    const handoffId = data.handoff_id;
+    try {
+      let draftText = data.draft ?? null;
+      let totalBytes = typeof data.total_bytes === 'number' ? data.total_bytes : 0;
+      let digest = typeof data.sha256 === 'string' ? data.sha256 : '';
+      if (typeof data.draft_id === 'string') {
+        const verified = await takeVerifiedIncomingDraft(handoffId, data.draft_id, data.total_bytes, data.sha256, data.chunk_count);
+        draftText = verified.text;
+        totalBytes = verified.totalBytes;
+        digest = verified.sha256;
+      } else if (typeof draftText === 'string') {
+        const bytes = utf8Encode(draftText);
+        if (bytes.length > MAX_INLINE_DRAFT_BYTES) throw coded('DRAFT_INTEGRITY_ERROR', 'Inline restore draft exceeds 192 KiB');
+        totalBytes = bytes.length;
+        const actualSha = await sha256(bytes);
+        if (digest && digest !== actualSha) throw coded('DRAFT_INTEGRITY_ERROR', 'Inline restore draft failed SHA-256 verification');
+        digest = actualSha;
+      }
+      const draftRef = data.draft_ref ? Object.freeze({
+        refId: data.draft_ref.refId ?? data.draft_ref.ref_id,
+        totalBytes: data.draft_ref.totalBytes ?? data.draft_ref.total_bytes,
+        sha256: data.draft_ref.sha256,
+      }) : null;
+      const restore = Object.freeze({
+        handoffId,
+        entityId: data.entity_id,
+        baseRevision: data.base_revision,
+        draft: draftText,
+        draftRef,
+        totalBytes,
+        sha256: digest,
+        ...(data.draft_local_step !== undefined ? { draftLocalStep: data.draft_local_step } : {}),
+        ...(Array.isArray(data.settled_steps) ? { settledSteps: Object.freeze(data.settled_steps.slice()) } : {}),
+        ...(data.terminal_outcome !== undefined ? { terminalOutcome: data.terminal_outcome } : {}),
+      });
+      currentInitialDraft = restore;
+      if (handoffListeners.size === 0) {
+        pendingHandoffRestore = restore;
+      } else {
+        pendingHandoffRestore = null;
+        notifyListeners(handoffListeners, restore);
+      }
+    } catch {
+      await call('chariox.view.handoffApplied', {
+        handoff_id: handoffId,
+        draft_restored: false,
+        applied_through_seq: -1,
+      }).catch(() => {});
+    }
+  };
+
+  addEventListener('message', event => {
+    if (port || event.source !== parent || event.data?.type !== 'chariox.app-view.port' || event.ports.length !== 1) return;
+    port = event.ports[0];
+    port.onmessage = message => {
+      const { data } = message;
+      if (!plain(data) || typeof data.type !== 'string') return;
+      if (data.type === 'chariox.app-view.result') {
+        const pending = calls.get(data.id);
+        if (!pending) return;
+        calls.delete(data.id);
+        if (data.ok === true) pending.resolve(data.result);
+        else pending.reject(Object.assign(new Error(String(data.error?.message ?? 'The call did not complete')), { code: String(data.error?.code ?? 'CALL_FAILED') }));
+        return;
+      }
+      if (data.type === 'chariox.app-view.footer-action') {
+        if (typeof data.id !== 'string' || !FOOTER_ID_RE.test(data.id)) return;
+        const action = Object.freeze(data.pressed !== undefined ? { id: data.id, pressed: Boolean(data.pressed) } : { id: data.id });
+        notifyListeners(footerListeners, action);
+        return;
+      }
+      if (data.type === 'chariox.app-view.navigate') {
+        if (typeof data.route !== 'string' || !data.route) return;
+        const cleanParams = Object.create(null);
+        if (plain(data.params)) {
+          for (const [key, value] of Object.entries(data.params)) {
+            if (typeof value === 'string') cleanParams[key] = value;
+          }
+        }
+        const nav = Object.freeze({ route: data.route, params: Object.freeze({ ...cleanParams }) });
+        if (navigateListeners.size === 0) {
+          if (bufferedNavigations.length >= MAX_BUFFERED_EVENTS) bufferedNavigations.shift();
+          bufferedNavigations.push(nav);
+        } else {
+          notifyListeners(navigateListeners, nav);
+        }
+        return;
+      }
+      if (data.type === 'chariox.app-view.handoff-draft-chunk') {
+        pushIncomingChunk(data);
+        return;
+      }
+      if (data.type === 'chariox.app-view.before-update') {
+        if (typeof data.handoff_id === 'string' && SAFE_ID_RE.test(data.handoff_id)) void handleBeforeUpdate(data);
+        return;
+      }
+      if (data.type === 'chariox.app-view.handoff-restore') {
+        if (typeof data.handoff_id === 'string' && SAFE_ID_RE.test(data.handoff_id)) void handleHandoffRestore(data);
+        return;
+      }
+      if (data.type === 'chariox.app-view.handoff-input') {
+        if (typeof data.handoff_id !== 'string' || !SAFE_ID_RE.test(data.handoff_id)
+            || !Number.isSafeInteger(data.seq) || data.seq < 0) return;
+        const item = Object.freeze({ handoffId: data.handoff_id, seq: data.seq, payload: data.payload });
+        if (handoffInputListeners.size === 0) {
+          if (bufferedHandoffInputs.length >= MAX_BUFFERED_EVENTS) bufferedHandoffInputs.shift();
+          bufferedHandoffInputs.push(item);
+        } else {
+          notifyListeners(handoffInputListeners, item);
+        }
+        return;
+      }
+      if (data.type === 'chariox.app-view.handoff-abort') {
+        if (typeof data.handoff_id !== 'string' || !SAFE_ID_RE.test(data.handoff_id)) return;
+        for (const [key, entry] of [...incomingChunks]) {
+          if (entry.handoffId === data.handoff_id) dropIncomingDraft(key);
+        }
+        if (pendingHandoffRestore?.handoffId === data.handoff_id) pendingHandoffRestore = null;
+        for (let i = bufferedHandoffInputs.length - 1; i >= 0; i--) {
+          if (bufferedHandoffInputs[i].handoffId === data.handoff_id) bufferedHandoffInputs.splice(i, 1);
+        }
+        notifyListeners(handoffAbortListeners, Object.freeze({ handoffId: data.handoff_id }));
+      }
+    };
+    for (const send of waiting.splice(0)) send();
+  });
+
   // The App backend's change feed (`view_changes`): the changes after `since`, asked again each second until one
   // arrives or `waitMs` (at most 30 s) is up. A reader that fell behind (`dropped`) is answered at once.
   const changes = async (since, waitMs = 0) => {
@@ -62,7 +600,124 @@ export function bootstrap() {
       await new Promise(resolve => setTimeout(resolve, Math.min(1000, left)));
     }
   };
-  const chariox = Object.freeze({ call, changes });
+
+  const setFooter = async items => {
+    const normalized = parseFooter(items);
+    return call('chariox.ui.setFooter', { items: normalized });
+  };
+  const onFooterAction = fn => {
+    if (typeof fn !== 'function') throw new TypeError('onFooterAction requires a callback function');
+    footerListeners.add(fn);
+    return () => { footerListeners.delete(fn); };
+  };
+  const setAgentPane = async hint => {
+    const normalized = parseAgentPane(hint);
+    return call('chariox.ui.setAgentPane', normalized);
+  };
+  const ui = Object.freeze({
+    setFooter,
+    onFooterAction,
+    setAgentPane,
+    setAgentPanel: setAgentPane,
+  });
+
+  const onNavigate = fn => {
+    if (typeof fn !== 'function') throw new TypeError('onNavigate requires a callback function');
+    const wasEmpty = navigateListeners.size === 0;
+    navigateListeners.add(fn);
+    if (wasEmpty && bufferedNavigations.length > 0) {
+      for (const nav of bufferedNavigations.splice(0)) {
+        try { fn(nav); } catch { /* isolate subscriber errors */ }
+      }
+    }
+    return () => { navigateListeners.delete(fn); };
+  };
+
+  const beforeUpdate = fn => {
+    if (typeof fn !== 'function') throw new TypeError('beforeUpdate requires a callback function');
+    if (!beforeUpdateHandlers.has(fn) && beforeUpdateHandlers.size >= MAX_BEFORE_UPDATE_HANDLERS) {
+      throw coded('TOO_MANY_HANDLERS', `At most ${MAX_BEFORE_UPDATE_HANDLERS} beforeUpdate handlers may be registered`);
+    }
+    beforeUpdateHandlers.add(fn);
+    return () => { beforeUpdateHandlers.delete(fn); };
+  };
+  const onHandoff = fn => {
+    if (typeof fn !== 'function') throw new TypeError('onHandoff requires a callback function');
+    const wasEmpty = handoffListeners.size === 0;
+    handoffListeners.add(fn);
+    if (wasEmpty && pendingHandoffRestore !== null) {
+      const pending = pendingHandoffRestore;
+      pendingHandoffRestore = null;
+      try { fn(pending); } catch { /* isolate subscriber errors */ }
+    }
+    return () => { handoffListeners.delete(fn); };
+  };
+  const onHandoffInput = fn => {
+    if (typeof fn !== 'function') throw new TypeError('onHandoffInput requires a callback function');
+    const wasEmpty = handoffInputListeners.size === 0;
+    handoffInputListeners.add(fn);
+    if (wasEmpty && bufferedHandoffInputs.length > 0) {
+      for (const item of bufferedHandoffInputs.splice(0)) {
+        try { fn(item); } catch { /* isolate subscriber errors */ }
+      }
+    }
+    return () => { handoffInputListeners.delete(fn); };
+  };
+  const onHandoffAbort = fn => {
+    if (typeof fn !== 'function') throw new TypeError('onHandoffAbort requires a callback function');
+    handoffAbortListeners.add(fn);
+    return () => { handoffAbortListeners.delete(fn); };
+  };
+  const handoffApplied = async ack => {
+    if (!plain(ack)) throw coded('INVALID_HANDOFF_ACK', 'handoffApplied requires an acknowledgement object');
+    const handoffId = ack.handoffId ?? ack.handoff_id;
+    const draftRestored = ack.draftRestored ?? ack.draft_restored;
+    const appliedThroughSeq = ack.appliedThroughSeq ?? ack.applied_through_seq ?? -1;
+    if (typeof handoffId !== 'string' || !SAFE_ID_RE.test(handoffId)) {
+      throw coded('INVALID_HANDOFF_ACK', 'handoffApplied requires a valid handoffId');
+    }
+    if (typeof draftRestored !== 'boolean') {
+      throw coded('INVALID_HANDOFF_ACK', 'handoffApplied requires boolean draftRestored');
+    }
+    if (!Number.isSafeInteger(appliedThroughSeq) || appliedThroughSeq < -1) {
+      throw coded('INVALID_HANDOFF_ACK', 'handoffApplied appliedThroughSeq must be an integer >= -1');
+    }
+    const payload = {
+      handoff_id: handoffId,
+      draft_restored: draftRestored,
+      applied_through_seq: appliedThroughSeq,
+    };
+    const rawSnapshot = ack.draftSnapshot ?? ack.draft_snapshot;
+    if (rawSnapshot !== undefined && rawSnapshot !== null) {
+      payload.draft_snapshot = await serializeDraftForWire(rawSnapshot, handoffId);
+    }
+    const rawRef = ack.draftRef ?? ack.draft_ref;
+    if (rawRef !== undefined && rawRef !== null) {
+      if (!plain(rawRef)) throw coded('INVALID_HANDOFF_ACK', 'handoffApplied draftRef must be an object');
+      payload.draft_ref = {
+        ref_id: rawRef.ref_id ?? rawRef.refId,
+        total_bytes: rawRef.total_bytes ?? rawRef.totalBytes,
+        sha256: rawRef.sha256,
+      };
+    }
+    return call('chariox.view.handoffApplied', payload);
+  };
+  const draftConflict = async (detail = {}) => {
+    if (!plain(detail)) throw coded('INVALID_HANDOFF', 'draftConflict requires an object');
+    return call('chariox.view.draftConflict', detail);
+  };
+  const view = Object.freeze({
+    get initialDraft() { return currentInitialDraft; },
+    beforeUpdate,
+    onHandoff,
+    onHandoffRestore: onHandoff,
+    onHandoffInput,
+    onHandoffAbort,
+    handoffApplied,
+    draftConflict,
+  });
+
+  const chariox = Object.freeze({ call, changes, ui, view, onNavigate });
   Object.defineProperty(globalThis, 'chariox', { value: chariox, writable: false, configurable: false });
 }
 
