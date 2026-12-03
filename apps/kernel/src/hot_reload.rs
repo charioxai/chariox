@@ -65,6 +65,9 @@ struct Handover {
     // Commands whose admission stopped them for room stay stopped, listed and
     // startable: the next program's admission is told which they are.
     admission: Vec<crate::runtime::process_resources::HeldCommand>,
+    // Runs whose end was still not over: the next program finishes them and
+    // reaps their leaders, which stay unreaped through the exec.
+    pending_ends: Vec<crate::runtime::process_resources::PendingHandover>,
     // Focus and grants list agents' user-domain tools: a provider that listed
     // them must not see its tools change.
     user_domain: crate::runtime::kernel_browser_host::LoadedHandover,
@@ -90,6 +93,7 @@ impl Handover {
             watched: Vec::new(),
             local_jobs: Vec::new(),
             admission: Vec::new(),
+            pending_ends: Vec::new(),
             user_domain: Default::default(),
             revoked_reach_runs: Vec::new(),
             credentials_fd: None,
@@ -244,6 +248,8 @@ static RECEIVED_ADMISSION: Mutex<Vec<crate::runtime::process_resources::HeldComm
     Mutex::new(Vec::new());
 static RECEIVED_JOBS: Mutex<Vec<crate::runtime::process_resources::ReleasedJobs>> =
     Mutex::new(Vec::new());
+static RECEIVED_PENDING_ENDS: Mutex<Vec<crate::runtime::process_resources::PendingHandover>> =
+    Mutex::new(Vec::new());
 static RECEIVED_WATCHED: Mutex<Vec<crate::runtime::state::WatchedHandover>> =
     Mutex::new(Vec::new());
 static RECEIVED_JOB_READERS: Mutex<Vec<JobHandover>> = Mutex::new(Vec::new());
@@ -358,6 +364,7 @@ pub fn receive() {
     // Activate these only after startup finishes consuming the environment.
     *lock(&RECEIVED_ADMISSION) = std::mem::take(&mut handover.admission);
     *lock(&RECEIVED_JOBS) = std::mem::take(&mut handover.released_jobs);
+    *lock(&RECEIVED_PENDING_ENDS) = std::mem::take(&mut handover.pending_ends);
     *lock(&RECEIVED_WATCHED) = std::mem::take(&mut handover.watched);
     *lock(&RECEIVED_JOB_READERS) = std::mem::take(&mut handover.local_jobs);
     note_for_log(
@@ -439,6 +446,9 @@ pub fn adopt_received_processes() {
     // Admission must precede the first watch sample.
     crate::runtime::process_resources::adopt_admission(held);
     crate::runtime::process_resources::adopt_released(jobs);
+    crate::runtime::process_resources::adopt_pending(std::mem::take(&mut *lock(
+        &RECEIVED_PENDING_ENDS,
+    )));
 }
 
 /// The watched processes the previous program handed over, once.
@@ -892,14 +902,30 @@ fn end_child(pid: u32) {
     }
 }
 
-/// The reload's end of `children` before the program is replaced, for
-/// children a test knows to be its own and unreaped.
+/// A replacement of the program as `replace_program` makes it, for
+/// `children` a test knows to be its own and unreaped: the pending ends go
+/// into the handover document, the children not kept end, the exec drops
+/// this program's memory, and the next program reads the document and
+/// adopts what it names.
 #[cfg(test)]
-pub(crate) fn end_children_for_test(children: &[u32]) {
-    let kept = crate::runtime::process_resources::end_pending();
+pub(crate) fn replace_program_for_test(children: &[u32]) {
+    let handover = Handover {
+        format: HANDOVER_FORMAT,
+        pending_ends: crate::runtime::process_resources::hand_over_pending(),
+        ..Handover::default()
+    };
+    let kept: Vec<u32> = handover
+        .pending_ends
+        .iter()
+        .map(crate::runtime::process_resources::PendingHandover::leader)
+        .collect();
     for pid in children.iter().filter(|pid| !kept.contains(pid)) {
         end_child(*pid);
     }
+    let body = serde_json::to_vec(&handover).expect("the handover is written");
+    crate::runtime::process_resources::exec_for_test();
+    let read = read_handover(&body).expect("the handover is read");
+    crate::runtime::process_resources::adopt_pending(read.handover.pending_ends);
 }
 
 /// While the kernel stops for a prepared hot reload.
@@ -1629,6 +1655,9 @@ fn replace_program() -> Option<String> {
     // Read last: everything has stopped, so no workload ends after this.
     prepared.handover.released_jobs = crate::runtime::process_resources::hand_over_released();
     prepared.handover.admission = crate::runtime::process_resources::hand_over_admission();
+    // A run whose end its owner left pending ends first, as Stop ends it; one
+    // still not over goes to the next program with its unreaped leader.
+    prepared.handover.pending_ends = crate::runtime::process_resources::hand_over_pending();
     match send_credentials(&prepared.handover.providers) {
         Ok(fd) => prepared.handover.credentials_fd = fd,
         Err(error) => return Some(format!("the credentials could not be handed over: {error}")),
@@ -1709,9 +1738,13 @@ fn replace_program() -> Option<String> {
                 .iter()
                 .filter_map(JobHandover::pid),
         )
-        // A run whose end its owner left pending ends first, as Stop ends
-        // it; a leader whose end is still not over is never reaped here.
-        .chain(crate::runtime::process_resources::end_pending())
+        .chain(
+            prepared
+                .handover
+                .pending_ends
+                .iter()
+                .map(crate::runtime::process_resources::PendingHandover::leader),
+        )
         .collect();
     end_children_except(&kept);
     let mut command = Command::new(&start.program);

@@ -460,6 +460,32 @@ impl Run {
         }
     }
 
+    /// What the next program needs to end the run (hot reload).
+    #[cfg(target_os = "linux")]
+    fn hand_over(&self) -> std::path::PathBuf {
+        self.path().to_path_buf()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hand_over(&self) -> Option<crate::runtime::containment::GroupHandover> {
+        self.0.group.hand_over()
+    }
+
+    /// The run the previous program handed over (`hand_over`); none when
+    /// nothing of it is left to take.
+    #[cfg(target_os = "linux")]
+    fn handed_over(path: std::path::PathBuf) -> Option<Self> {
+        Self::adopt(&path)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handed_over(group: Option<crate::runtime::containment::GroupHandover>) -> Option<Self> {
+        Some(Self(Arc::new(RunRecord::adopted(group.map_or_else(
+            crate::runtime::containment::RunGroup::default,
+            crate::runtime::containment::RunGroup::adopt,
+        )))))
+    }
+
     /// Ends `leader` and what still descends from it, and leaves the jobs it
     /// detached on purpose in the run (a provider restart, not a Stop): one
     /// step, which a caller's retry continues from the chosen members.
@@ -1759,16 +1785,101 @@ pub(crate) fn step_pending_ends() {
     }
 }
 
+/// A run whose end is still not over when a hot reload replaces the
+/// program, as the next program takes it over: its leader, which the exec
+/// keeps unreaped, its owner, and the run (Linux: its cgroup; macOS: its
+/// group as verified while the leader was held).
+#[cfg(unix)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingHandover {
+    leader: u32,
+    listing: Option<projection::Listing>,
+    #[cfg(target_os = "linux")]
+    run: std::path::PathBuf,
+    #[cfg(target_os = "macos")]
+    run: Option<crate::runtime::containment::GroupHandover>,
+}
+
+#[cfg(unix)]
+impl PendingHandover {
+    pub(crate) fn leader(&self) -> u32 {
+        self.leader
+    }
+}
+
 /// Before a hot reload replaces the program: every pending run's whole end,
-/// as Stop asks for it. Returns the leaders whose end is still not over:
-/// they stay unreaped through the replacement.
-pub(crate) fn end_pending() -> Vec<u32> {
+/// as Stop asks for it. The runs whose end is still not over are handed over
+/// with their unreaped leaders, and the next program finishes them
+/// (`adopt_pending`). They stay registered here for a replacement that
+/// fails.
+#[cfg(unix)]
+pub(crate) fn hand_over_pending() -> Vec<PendingHandover> {
     let pending: Vec<_> = pending_ends().clone();
     pending
         .into_iter()
         .filter(|pending| !pending.end_now())
-        .map(|pending| pending.leader)
+        .map(|pending| PendingHandover {
+            leader: pending.leader,
+            listing: pending.listing.clone(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            run: pending
+                .end
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .run
+                .hand_over(),
+        })
         .collect()
+}
+
+/// The pending runs the previous program handed over (`hand_over_pending`),
+/// registered again under their owners with their whole end asked: the
+/// maintenance pass finishes each (`step_pending_ends`) and reaps its
+/// leader, this program's child since the exec kept the PID, once the record
+/// allows.
+#[cfg(unix)]
+pub(crate) fn adopt_pending(handed_over: Vec<PendingHandover>) {
+    for pending in handed_over {
+        let leader = pending.leader;
+        let reap = move || {
+            let mut status = 0;
+            // SAFETY: a non-blocking wait on this process's own child; an
+            // error means it can no longer be reaped.
+            unsafe { libc::waitpid(leader as libc::pid_t, &mut status, libc::WNOHANG) != 0 }
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let run = Run::handed_over(pending.run);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let run: Option<Run> = None;
+        let Some(run) = run else {
+            // Nothing of the run is left to end.
+            reap();
+            continue;
+        };
+        run.request_end(EndKind::Whole);
+        EndHandover {
+            run,
+            listing: pending.listing,
+            watch: None,
+            started: 0,
+        }
+        .give(leader, Box::new(reap));
+    }
+}
+
+/// The exec of a hot reload, as a test makes it: this program's pending
+/// runs are gone with its memory, and none of their drops runs.
+#[cfg(test)]
+pub(crate) fn exec_for_test() {
+    for pending in std::mem::take(&mut *pending_ends()) {
+        let mut left = pending.end.lock().unwrap_or_else(|e| e.into_inner());
+        // A watch still holding the entry finds an empty run, reaped.
+        let gone = Leftover {
+            run: Run::new("exec-for-test").expect("a run"),
+            reap: Box::new(|| true),
+        };
+        std::mem::forget(std::mem::replace(&mut *left, gone));
+    }
 }
 
 /// A pending run's end, with its leader's owner.

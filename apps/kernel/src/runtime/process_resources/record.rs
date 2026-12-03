@@ -89,6 +89,15 @@ impl RunRecord {
         }
     }
 
+    /// The record of a run the previous program handed over (hot reload).
+    #[cfg(target_os = "macos")]
+    pub(super) fn adopted(group: crate::runtime::containment::RunGroup) -> Self {
+        Self {
+            group,
+            end: Mutex::default(),
+        }
+    }
+
     fn end(&self) -> std::sync::MutexGuard<'_, End> {
         self.end.lock().unwrap_or_else(PoisonError::into_inner)
     }

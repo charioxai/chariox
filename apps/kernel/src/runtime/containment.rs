@@ -27,8 +27,8 @@ pub use macos::end_runs;
 pub(crate) use macos::CENSUS_FAILS;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    all_processes, end_everything, group_members, held_leader, process, still_present, Process,
-    RunGroup,
+    all_processes, end_everything, group_members, held_leader, process, still_present,
+    GroupHandover, Process, RunGroup,
 };
 
 /// Why a kernel without its own cgroup starts no provider, and what fixes it.
@@ -383,6 +383,16 @@ mod macos {
     #[derive(Default)]
     pub(crate) struct RunGroup(Arc<Mutex<State>>);
 
+    /// A run's group as a hot reload hands it over: its leader, unreaped
+    /// through the exec, with the start it was verified with (none while its
+    /// read failed), and the members noted while it was held.
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    pub(crate) struct GroupHandover {
+        leader: u32,
+        start: Option<u64>,
+        members: BTreeMap<u32, u64>,
+    }
+
     impl RunGroup {
         fn state(&self) -> std::sync::MutexGuard<'_, State> {
             self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -408,6 +418,41 @@ mod macos {
             if let Some(previous) = previous.filter(|previous| *previous != leader) {
                 forget(previous);
             }
+        }
+
+        /// What the next program needs to end the run (`adopt`); none for
+        /// a run with no leader.
+        pub(crate) fn hand_over(&self) -> Option<GroupHandover> {
+            let state = self.state();
+            let (leader, start) = match (state.leader, state.unread) {
+                (Some(leader), _) => (leader.pid, Some(leader.start)),
+                (None, Some(unread)) => (unread, None),
+                (None, None) => return None,
+            };
+            Some(GroupHandover {
+                leader,
+                start,
+                members: state.members.clone(),
+            })
+        }
+
+        /// The run the previous program handed over (`hand_over`): the exec
+        /// kept its leader this program's unreaped child, so its group's and
+        /// session's IDs still name it.
+        pub(crate) fn adopt(handover: GroupHandover) -> Self {
+            let group = Self(Arc::new(Mutex::new(State {
+                leader: handover.start.map(|start| Leader {
+                    pid: handover.leader,
+                    start,
+                }),
+                unread: handover.start.is_none().then_some(handover.leader),
+                members: handover.members,
+            })));
+            GROUPS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(handover.leader, Arc::downgrade(&group.0));
+            group
         }
 
         /// A run whose leader was recorded with `start`.
