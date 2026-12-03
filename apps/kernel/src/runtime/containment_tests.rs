@@ -408,15 +408,16 @@ fn spawn_at(pid: u32) -> std::io::Result<u32> {
     Ok(made as u32)
 }
 
-/// A retry signals a chosen member through the process it pinned before the
-/// member's check: when the member exits and another process gets its PID
-/// between the check and the signal, that process is never signalled, and
-/// the member counts as gone.
-#[test]
+/// A chosen member exits and is reaped between its check and the retry's
+/// signal; with `reuse`, another process then gets its PID (clone3 with
+/// `set_tid`). Returns the first end, the retry, and whether the process at
+/// the member's PID still runs; none when clone3 may not choose the PID
+/// (it needs CAP_CHECKPOINT_RESTORE or CAP_SYS_ADMIN, which an ordinary
+/// user with cgroup delegation lacks).
 // The member is reaped by hand inside the hook, before its PID is reused.
 #[allow(clippy::zombie_processes)]
-fn a_retry_never_signals_a_process_that_got_a_chosen_members_pid_after_its_check() {
-    let run = Run::new("member-pid-reused").unwrap();
+fn retry_once_the_member_left(name: &str, reuse: bool) -> Option<(EndPoll, EndPoll, bool)> {
+    let run = Run::new(name).unwrap();
     let mut command = std::process::Command::new("/bin/sleep");
     command
         .arg("305")
@@ -433,32 +434,65 @@ fn a_retry_never_signals_a_process_that_got_a_chosen_members_pid_after_its_check
         if checked != pid || made.borrow().is_some() {
             return;
         }
-        // The member exits and is reaped by the test, its parent, and
-        // another process gets its PID.
+        // The member exits and is reaped by the test, its parent.
         // SAFETY: the test's own unreaped child.
         unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGKILL);
             libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0);
         }
         Run::withhold_kill_for_test(pid, false);
-        *made.borrow_mut() = Some(spawn_at(pid));
+        *made.borrow_mut() = Some(if reuse { spawn_at(pid) } else { Ok(0) });
     })));
     let retried = run.poll_end();
     Run::after_member_check_for_test(None);
     let spared = running(pid);
     let other = other.borrow_mut().take();
-    if let Some(Ok(other)) = other {
+    if let Some(Ok(other)) = other.as_ref().filter(|_| reuse) {
         // SAFETY: the test's own child, at the PID clone3 gave it.
         unsafe {
-            libc::kill(other as libc::pid_t, libc::SIGKILL);
-            libc::waitpid(other as libc::pid_t, std::ptr::null_mut(), 0);
+            libc::kill(*other as libc::pid_t, libc::SIGKILL);
+            libc::waitpid(*other as libc::pid_t, std::ptr::null_mut(), 0);
         }
     }
-    assert_eq!(first, EndPoll::Pending, "the withheld member stayed chosen");
     match other {
-        Some(Ok(other)) => assert_eq!(other, pid, "clone3 gave another PID"),
-        failed => panic!("no process got the member's PID: {failed:?}"),
+        Some(Err(error)) if error.raw_os_error() == Some(libc::EPERM) => return None,
+        Some(Ok(other)) if reuse => assert_eq!(other, pid, "clone3 gave another PID"),
+        Some(Ok(_)) => {}
+        failed => panic!("the member's check never ran or clone3 failed: {failed:?}"),
     }
+    Some((first, retried, spared))
+}
+
+/// A retry whose chosen member exited and was reaped after its check
+/// signals nothing and counts it gone: the case every runner can make.
+#[test]
+fn a_retry_counts_a_chosen_member_reaped_after_its_check_gone() {
+    let (first, retried, _) =
+        retry_once_the_member_left("member-reaped", false).expect("no PID is chosen without reuse");
+    assert_eq!(first, EndPoll::Pending, "the withheld member stayed chosen");
+    assert_eq!(
+        retried,
+        EndPoll::Ended,
+        "a chosen member reaped after its check kept the end pending"
+    );
+}
+
+/// A retry signals a chosen member through the process it pinned before the
+/// member's check: when the member exits and another process gets its PID
+/// between the check and the signal, that process is never signalled, and
+/// the member counts as gone. Runs only where clone3 may choose the PID.
+#[test]
+fn a_retry_never_signals_a_process_that_got_a_chosen_members_pid_after_its_check() {
+    let Some((first, retried, spared)) = retry_once_the_member_left("member-pid-reused", true)
+    else {
+        eprintln!(
+            "skipped: clone3 may not choose a PID here (needs CAP_CHECKPOINT_RESTORE or \
+             CAP_SYS_ADMIN); a_retry_counts_a_chosen_member_reaped_after_its_check_gone \
+             covers the retry without PID reuse"
+        );
+        return;
+    };
+    assert_eq!(first, EndPoll::Pending, "the withheld member stayed chosen");
     assert!(
         spared,
         "the retry signalled the process that got its chosen member's PID"
