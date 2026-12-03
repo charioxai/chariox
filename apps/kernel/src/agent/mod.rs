@@ -14,6 +14,8 @@ pub use max_context::{
 };
 pub(crate) use service::new_agent_focus_target;
 pub use service::AgentService;
+#[cfg(test)]
+pub(crate) use service_store::hidden_write_hook;
 pub use service_store::AgentServiceStore;
 pub(crate) use service_store::ProviderResumeClearOutcome;
 pub use store::AgentStore;

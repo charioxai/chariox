@@ -100,7 +100,43 @@ pub(crate) fn append_durable_prompt_state_event_leaving_agent_state(
 ) -> Result<(), DaemonError> {
     let mut payload = DurablePromptStateEventPayload::capture(session, agent_id);
     payload.agent_state = agent_state;
-    append_prompt_state_payload(store, session, payload)
+    append_prompt_state_payload(store, session, payload)?;
+    #[cfg(test)]
+    if agent_state == Some(crate::agent::AgentState::Idle) {
+        idle_commit_hook::run(agent_id);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod idle_commit_hook {
+    //! A test runs one step right after the next prompt-state commit that leaves an agent Idle.
+    use std::sync::Mutex;
+
+    type Hook = (String, Box<dyn FnOnce() + Send>);
+    static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+    pub(crate) fn after_next(agent_id: &str, step: impl FnOnce() + Send + 'static) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((agent_id.to_string(), Box::new(step)));
+    }
+
+    pub(super) fn run(agent_id: &str) {
+        let step = {
+            let mut hooks = HOOKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(hooked, _)| hooked == agent_id)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(step) = step {
+            step();
+        }
+    }
 }
 
 /// The prompt state of `agent_id` without its ended leased prompt, that prompt's settlement and
