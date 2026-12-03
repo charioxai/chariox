@@ -32,7 +32,6 @@ mod thread_stack;
 pub(crate) mod working_agent_ages;
 pub(crate) use crate::test_temp_dir::{TestTempDir, TestTempFile, TestTempPath};
 #[cfg(unix)]
-pub(crate) use environment::end_claimed_descendants;
 pub(crate) use environment::{environment_test_isolated, isolate_environment_test};
 #[cfg(unix)]
 pub(crate) use pre_exec_child::PreExecChild;

@@ -122,6 +122,11 @@ pub(crate) use waits::{
 mod admission_tests;
 #[cfg(target_os = "linux")]
 mod cgroup;
+mod record;
+use record::RunRecord;
+#[cfg(target_os = "macos")]
+pub(crate) use record::Signal;
+pub(crate) use record::{EndKind, EndPoll};
 /// Processes of one domain the memory controller killed, and the limit that
 /// bound it: the smallest `memory.max` from the domain up, else its peak use
 /// (0 when the host reports neither).
@@ -204,13 +209,403 @@ pub(crate) fn validate_executable(
     Ok(())
 }
 
+/// A run's containment (`runtime::containment`): what its processes join
+/// between fork and exec, and its record (`record::RunRecord`), the one owner
+/// of how they end and when its leader may be reaped.
+#[derive(Clone)]
+pub(crate) struct Run(Arc<RunRecord>);
+
+impl Run {
+    /// A run of its own for processes of `unit` that no memory watch follows
+    /// (an account server); refused when the kernel has no cgroup of its own.
+    pub(crate) fn new(unit: &str) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        return Ok(Self(Arc::new(RunRecord::new(cgroup::Domain::create(
+            &pool::Pool::shared().budget()?,
+            unit,
+        )?))));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = unit;
+            Ok(Self(Arc::new(RunRecord::new())))
+        }
+    }
+
+    /// The child joins the run between fork and exec: before it runs any code
+    /// of its own, so all it starts, in any session, is inside (Linux). On
+    /// macOS it leads a session and process group of its own. Keep the run
+    /// until the spawn has returned.
+    #[cfg(unix)]
+    pub(crate) fn join(&self, command: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+        let join = self.joining();
+        // SAFETY: the hook makes only async-signal-safe calls.
+        unsafe { command.pre_exec(join) };
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn join_async(&self, command: &mut tokio::process::Command) {
+        let join = self.joining();
+        // SAFETY: the hook makes only async-signal-safe calls.
+        unsafe { command.pre_exec(join) };
+    }
+
+    #[cfg(target_os = "linux")]
+    fn joining(&self) -> impl Fn() -> std::io::Result<()> + Send + Sync + 'static {
+        let procs = self.0.domain.join_fd();
+        move || {
+            // "0" moves the writing process.
+            // SAFETY: a descriptor the spawning caller keeps open, and a one-byte buffer.
+            if unsafe { libc::write(procs, b"0".as_ptr().cast(), 1) } == 1 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn joining(&self) -> impl Fn() -> std::io::Result<()> + Send + Sync + 'static {
+        || {
+            // SAFETY: getsid, getpid and setsid are async-signal-safe.
+            unsafe {
+                if libc::getsid(0) == libc::getpid() || libc::setsid() >= 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            }
+        }
+    }
+
+    /// What a shell writes "0" to before it execs the workload, for a spawn
+    /// that takes no hook (a PTY).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn procs_path(&self) -> std::path::PathBuf {
+        self.0.domain.path().join("cgroup.procs")
+    }
+
+    /// `leader` was spawned by a join: on macOS it leads the run's group.
+    pub(crate) fn started(&self, leader: u32) {
+        #[cfg(target_os = "macos")]
+        self.0.group.record(leader);
+        #[cfg(not(target_os = "macos"))]
+        let _ = leader;
+    }
+
+    /// The run this kernel started (this program or the one before a hot
+    /// reload) at `path`, as `Run::path` named it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn adopt(path: &std::path::Path) -> Option<Self> {
+        Self::handed_over(path)?.ok()
+    }
+
+    /// Ends the run a record at `path` names, which this kernel life or an
+    /// earlier one started, and whether nothing runs there any more within a
+    /// second. A run this kernel cannot take is not ended here: it counts as
+    /// ended only once it is empty, so whoever keeps the record waits for it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn end_recorded(path: &std::path::Path) -> bool {
+        match Self::recorded(path) {
+            Some(run) => run.end(),
+            None => !cgroup::populated(path),
+        }
+    }
+
+    /// As `end_recorded`, one step that never waits: whoever keeps the record
+    /// asks again on its next read.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_end_recorded(path: &std::path::Path) -> bool {
+        match Self::recorded(path) {
+            Some(run) => {
+                run.request_end(EndKind::Whole);
+                run.poll_end() == EndPoll::Ended
+            }
+            None => !cgroup::populated(path),
+        }
+    }
+
+    /// The run at `path`, this kernel life's or an earlier one's.
+    #[cfg(target_os = "linux")]
+    fn recorded(path: &std::path::Path) -> Option<Self> {
+        Self::adopt(path).or_else(|| {
+            Some(Self(Arc::new(RunRecord::new(
+                cgroup::Domain::adopt_earlier_life(&pool::Pool::shared().budget().ok()?, path)?,
+            ))))
+        })
+    }
+
+    /// The run `pid` runs in, when it is one of this kernel's.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn of_process(pid: u32) -> Option<Self> {
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let relative = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+        Self::adopt(&std::path::Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
+    }
+
+    /// Keeps the run's freeze from completing, as a member the host cannot
+    /// freeze in time would.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn never_frozen_for_test(&self) {
+        self.freezes_fail_for_test(usize::MAX);
+    }
+
+    /// The run's next `times` freezes do not complete.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn freezes_fail_for_test(&self, times: usize) {
+        cgroup::UNFREEZABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.0.domain.path().to_path_buf(), times);
+    }
+
+    /// The run's next `times` member reads fail, as a descriptor shortage
+    /// would.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn reads_fail_for_test(&self, times: usize) {
+        cgroup::UNREADABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.0.domain.path().to_path_buf(), times);
+    }
+
+    /// The run's member reads at `path` fail `times` more times, as a
+    /// descriptor shortage would: for a run a test did not create itself.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn reads_fail_at_for_test(path: &std::path::Path, times: usize) {
+        cgroup::UNREADABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_path_buf(), times);
+    }
+
+    /// The next `times` opens of the run's cgroup at `path` fail, as a
+    /// descriptor shortage would.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn opens_fail_at_for_test(path: &std::path::Path, times: usize) {
+        cgroup::UNOPENABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_path_buf(), times);
+    }
+
+    /// The next `times` pins of member `pid` fail, as a descriptor shortage
+    /// would.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn pins_fail_for_test(pid: u32, times: usize) {
+        cgroup::UNPINNABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pid, times);
+    }
+
+    /// Runs `hook` on this thread between a member's check and its signal.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn after_member_check_for_test(hook: Option<Box<dyn FnMut(u32)>>) {
+        cgroup::AFTER_MEMBER_CHECK.with(|current| *current.borrow_mut() = hook);
+    }
+
+    /// How often the cgroup at `path` waits for a later removal.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn removals_pending_for_test(path: &std::path::Path) -> usize {
+        cgroup::removals_pending(path)
+    }
+
+    /// Where the run is, for a record a later kernel life reads (`Run::adopt`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.0.domain.path()
+    }
+
+    /// A kill of `pid` this run's end sends from here on stays withheld, as
+    /// for a member asleep where no signal is taken.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn withhold_kill_for_test(pid: u32, withheld: bool) {
+        let mut pids = cgroup::WITHHELD.lock().unwrap_or_else(|e| e.into_inner());
+        if withheld {
+            pids.insert(pid);
+        } else {
+            pids.remove(&pid);
+        }
+    }
+
+    /// Asks the record for an end (`RunRecord::request_end`); never blocks.
+    pub(crate) fn request_end(&self, kind: EndKind) {
+        self.0.request_end(kind);
+    }
+
+    /// One bounded step of the end asked for (`RunRecord::poll_end`).
+    pub(crate) fn poll_end(&self) -> EndPoll {
+        self.0.poll_end()
+    }
+
+    /// Whether the leader's owner may reap it (`RunRecord::may_reap`).
+    pub(crate) fn may_reap(&self) -> bool {
+        self.0.may_reap()
+    }
+
+    /// As `ProcessDomain::finish_end_later`, for a run no watch follows (a
+    /// job whose leader exited during a hot reload), listed under `owner`
+    /// of `session_id`. The previous program started it, before any end of
+    /// an owner this one records.
+    pub(crate) fn finish_end_later(
+        &self,
+        session_id: &str,
+        owner: SessionProcessOwner,
+    ) -> EndHandover {
+        EndHandover {
+            run: LeftRun::Run(self.clone()),
+            listing: Some(projection::Listing {
+                session_id: session_id.to_string(),
+                owner,
+                opened_by: None,
+            }),
+            watch: None,
+            started: 0,
+        }
+    }
+
+    /// What the next program needs to end the run (hot reload).
+    #[cfg(target_os = "linux")]
+    fn hand_over(&self) -> std::path::PathBuf {
+        self.path().to_path_buf()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hand_over(&self) -> Option<crate::runtime::containment::GroupHandover> {
+        self.0.group.hand_over()
+    }
+
+    /// The run the previous program handed over (`hand_over`); none when it
+    /// is no run of this kernel's, an error while its cgroup cannot be opened
+    /// (short of descriptors).
+    #[cfg(target_os = "linux")]
+    fn handed_over(path: &std::path::Path) -> Option<std::io::Result<Self>> {
+        let unit = path.parent()?.file_name()?.to_string_lossy().into_owned();
+        let domain = cgroup::Domain::adopt(&pool::Pool::shared().budget().ok()?, &unit, path)?;
+        Some(domain.map(|domain| Self(Arc::new(RunRecord::new(domain)))))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handed_over(group: Option<crate::runtime::containment::GroupHandover>) -> Option<Self> {
+        Some(Self(Arc::new(RunRecord::adopted(group.map_or_else(
+            crate::runtime::containment::RunGroup::default,
+            crate::runtime::containment::RunGroup::adopt,
+        )))))
+    }
+
+    /// Ends `leader` and what still descends from it, and leaves the jobs it
+    /// detached on purpose in the run (a provider restart, not a Stop): one
+    /// step, which a caller's retry continues from the chosen members.
+    pub(crate) fn end_tree_of(&self, leader: u32) -> EndPoll {
+        self.request_end(EndKind::Selective { leader });
+        self.poll_end()
+    }
+
+    /// Ends every process of the run, for a caller with no tick of its own
+    /// to retry on: whether none runs any more within a second.
+    pub(crate) fn end(&self) -> bool {
+        self.request_end(EndKind::Whole);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if self.poll_end() == EndPoll::Ended {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// A command in a run as another kernel left it at
+/// `<root>/runs/unit-*/process-*`, beside this kernel's own cgroup in the one
+/// both were started in: `chariox-<pid>` is an earlier life of this kernel
+/// (a restart), any other name a cgroup that is not this kernel's.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct OtherKernelRun {
+    root: std::path::PathBuf,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) child: std::process::Child,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl OtherKernelRun {
+    pub(crate) fn spawn(root: &str, mut command: std::process::Command) -> Self {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        let root = crate::runtime::containment::root()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(root);
+        let path = root
+            .join("runs")
+            .join(format!("unit-{:x}", rand::random::<u64>()))
+            .join(format!("process-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&path).unwrap();
+        let procs = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path.join("cgroup.procs"))
+            .unwrap();
+        let fd = procs.as_raw_fd();
+        // SAFETY: one write on a descriptor this function keeps open through the spawn.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::write(fd, b"0".as_ptr().cast(), 1) == 1 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            })
+        };
+        let child = command.spawn().unwrap();
+        Self { root, path, child }
+    }
+
+    /// Whether a process of the run still runs.
+    pub(crate) fn populated(&self) -> bool {
+        Self::populated_at(&self.path)
+    }
+
+    /// Whether a process of the run at `path` still runs.
+    pub(crate) fn populated_at(path: &std::path::Path) -> bool {
+        cgroup::populated(path)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for OtherKernelRun {
+    fn drop(&mut self) {
+        // Only this test's own cgroup and child.
+        let _ = std::fs::write(self.path.join("cgroup.kill"), "1");
+        let _ = self.child.wait();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while self.populated() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let unit = self.path.parent().unwrap().to_path_buf();
+        for directory in [&self.path, &unit, &self.root.join("runs"), &self.root] {
+            let _ = std::fs::remove_dir(directory);
+        }
+    }
+}
+
 pub(crate) struct PreparedDomain {
     unit: String,
     /// The owner-set hard cap; without one only the shared ceiling applies.
     cap: Option<u64>,
     pool: Arc<pool::Pool>,
+    /// The run's record and cgroup; none only for a test's watchdog or a
+    /// handed-over process the previous program started outside one.
     #[cfg(target_os = "linux")]
-    cgroup: Option<Arc<cgroup::Domain>>,
+    record: Option<Arc<RunRecord>>,
+    #[cfg(target_os = "macos")]
+    record: Arc<RunRecord>,
+    /// For a process the previous program started (hot reload).
+    #[cfg(target_os = "macos")]
+    adopted: bool,
     /// Without a cgroup, what every process of the workload inherits, so a
     /// job that detached from its parent is still found.
     #[cfg(unix)]
@@ -223,48 +618,42 @@ pub(crate) struct PreparedDomain {
 impl PreparedDomain {
     /// `unit` names whose accounting unit the workload joins: everything one
     /// owner started shares one fair share and any owner-set cap, however
-    /// often it restarted.
+    /// often it restarted. Refused when the kernel has no cgroup of its own.
     pub(crate) fn new(unit: &str) -> std::io::Result<Self> {
-        let cap = configured_cap(
+        Self::in_pool(unit, Self::configured_cap()?, pool::Pool::shared())
+    }
+
+    fn configured_cap() -> std::io::Result<Option<u64>> {
+        configured_cap(
             std::env::var("CHARIOX_PROCESS_MEMORY_LIMIT_MIB")
                 .ok()
                 .as_deref(),
-        )?;
-        Ok(Self::in_pool(unit, cap, pool::Pool::shared()))
+        )
     }
 
-    fn in_pool(unit: &str, cap: Option<u64>, pool: Arc<pool::Pool>) -> Self {
+    fn in_pool(unit: &str, cap: Option<u64>, pool: Arc<pool::Pool>) -> std::io::Result<Self> {
         #[cfg(target_os = "linux")]
-        let cgroup = pool
-            .budget()
-            .and_then(|budget| cgroup::Domain::create(&budget, unit))
-            .map(Arc::new);
-        #[cfg(target_os = "linux")]
-        if cgroup.is_none() {
-            static NOTICE: std::sync::Once = std::sync::Once::new();
-            NOTICE.call_once(|| {
-                crate::logging::warn_with_fields(
-                    "process_resources.watchdog",
-                    "writable cgroup memory delegation unavailable; using resident-memory watchdog",
-                    serde_json::json!({}),
-                )
-            });
-        }
-        #[cfg(target_os = "linux")]
-        let marker = cgroup.is_none().then(sampling::new_marker);
-        // Only Linux has cgroups to tell a workload's processes by.
-        #[cfg(all(unix, not(target_os = "linux")))]
-        let marker = Some(sampling::new_marker());
-        Self {
+        let record = Some(Arc::new(RunRecord::new(cgroup::Domain::create(
+            &pool.budget()?,
+            unit,
+        )?)));
+        Ok(Self {
             unit: unit.to_string(),
             cap,
             pool,
             #[cfg(target_os = "linux")]
-            cgroup,
-            #[cfg(unix)]
-            marker,
+            record,
+            #[cfg(target_os = "macos")]
+            record: Arc::new(RunRecord::new()),
+            #[cfg(target_os = "macos")]
+            adopted: false,
+            // Only Linux has cgroups to tell a workload's processes by.
+            #[cfg(target_os = "linux")]
+            marker: None,
+            #[cfg(all(unix, not(target_os = "linux")))]
+            marker: Some(sampling::new_marker()),
             submissions: Submissions::new(true),
-        }
+        })
     }
 
     /// The portable resident-memory watchdog, whatever the host's cgroups allow.
@@ -275,38 +664,58 @@ impl PreparedDomain {
             cap,
             pool,
             #[cfg(target_os = "linux")]
-            cgroup: None,
+            record: None,
+            #[cfg(target_os = "macos")]
+            record: Arc::new(RunRecord::new()),
+            #[cfg(target_os = "macos")]
+            adopted: false,
             #[cfg(unix)]
             marker: Some(sampling::new_marker()),
             submissions: Submissions::new(true),
         }
     }
 
-    /// For a child the previous kernel program started (hot reload): it joins
-    /// its owner's unit in this program's budget, and the domain it had goes.
-    /// A child that cannot move is watched by resident memory instead.
+    /// For a child the previous kernel program started (hot reload): this
+    /// program owns its run from here, by the run's path, and can stop it. It
+    /// joins its owner's unit. A child the previous program started outside
+    /// this kernel's runs is watched by its resident memory instead.
     pub(crate) fn adopted(unit: &str, previous: Option<&std::path::Path>) -> std::io::Result<Self> {
-        Ok(Self::new(unit)?.taking_over(previous))
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut, unused_variables))]
-    fn taking_over(mut self, previous: Option<&std::path::Path>) -> Self {
         #[cfg(target_os = "linux")]
-        if let Some(group) = self.cgroup.take() {
-            let moved = previous.is_some_and(|previous| group.take_over(previous));
-            if previous.is_some() && !moved {
-                // It may hold what moved before the takeover fell short: that
-                // keeps running where it is, watched by its resident memory.
-                group.leave_members_running();
+        {
+            let pool = pool::Pool::shared();
+            let cgroup = match previous {
+                Some(previous) => {
+                    cgroup::Domain::adopt(&pool.budget()?, unit, previous).and_then(Result::ok)
+                }
+                None => None,
+            };
+            if cgroup.is_none() {
                 crate::logging::warn_with_fields(
                     "process_resources.handover",
-                    "a handed-over process could not join its owner's memory domain; watching its resident memory instead",
-                    serde_json::json!({"unit": self.unit}),
+                    "a handed-over process runs outside this kernel's runs; watching its resident memory instead",
+                    serde_json::json!({"unit": unit}),
                 );
             }
-            self.cgroup = moved.then_some(group);
+            Ok(Self {
+                unit: unit.to_string(),
+                cap: Self::configured_cap()?,
+                pool,
+                record: cgroup.map(|domain| Arc::new(RunRecord::new(domain))),
+                marker: None,
+                submissions: Submissions::new(true),
+            })
         }
-        self
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = previous;
+            #[cfg(target_os = "macos")]
+            return Ok(Self {
+                adopted: true,
+                ..Self::new(unit)?
+            });
+            #[cfg(not(target_os = "macos"))]
+            Self::new(unit)
+        }
     }
 
     /// The commands keep the owners the previous program found for them, from
@@ -323,74 +732,54 @@ impl PreparedDomain {
         Self::watchdog("test", None, pool::Pool::shared())
     }
 
-    /// Join before executing the workload, so even its first fork inherits the
-    /// domain. Positional arguments preserve the original argv without quoting.
+    /// `command`, joined to the workload's run when it has one, as a test
+    /// spawns it.
+    #[cfg(test)]
+    pub(crate) fn joined(&self, mut command: std::process::Command) -> std::process::Command {
+        #[cfg(unix)]
+        if let Ok(run) = self.run() {
+            run.join(&mut command);
+        }
+        command
+    }
+
+    /// The run the workload's processes join at spawn.
+    pub(crate) fn run(&self) -> std::io::Result<Run> {
+        #[cfg(target_os = "linux")]
+        return self
+            .record
+            .clone()
+            .map(Run)
+            .ok_or_else(|| std::io::Error::other(crate::runtime::containment::REFUSAL));
+        #[cfg(target_os = "macos")]
+        return Ok(Run(self.record.clone()));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Ok(Run(Arc::new(RunRecord::new())))
+    }
+
+    /// The run's cgroup, which the memory watch reads and holds.
+    #[cfg(target_os = "linux")]
+    fn cgroup(&self) -> Option<&Arc<cgroup::Domain>> {
+        self.record.as_ref().map(|record| &record.domain)
+    }
+
+    /// The workload's command. A run's cgroup is joined at spawn (`Run`);
+    /// without one, a wrapping shell exports the marker every process of the
+    /// workload inherits. Positional arguments preserve the original argv
+    /// without quoting.
     pub(crate) fn command(&self, program: String, args: Vec<String>) -> (String, Vec<String>) {
         #[cfg(unix)]
-        {
+        if let Some(marker) = &self.marker {
             let mut wrapped = vec![
                 "-c".into(),
-                self.entry_script(),
+                format!("export {}; exec \"$@\"", sampling::marker_entry(marker)),
                 "chariox-resource-domain".into(),
-                self.domain_path(),
                 program,
             ];
             wrapped.extend(args);
-            ("/bin/sh".into(), wrapped)
+            return ("/bin/sh".into(), wrapped);
         }
-        #[cfg(not(unix))]
         (program, args)
-    }
-
-    /// What the wrapping shell runs before executing the workload (`$1` is
-    /// the domain path, which it drops).
-    #[cfg(target_os = "linux")]
-    fn entry_script(&self) -> String {
-        // Kernel services may be OOM-protected. Workloads must be killable
-        // by their own controller; inheriting -1000 makes memory.max loop.
-        let admission = match &self.marker {
-            None => r#"
-                printf '%s\n' "$$" > "$1/cgroup.procs" || {
-                    printf '%s\n' 'The command did not run because its resource group was unavailable. It is safe to retry.' >&2
-                    exit 125
-                }
-                shift
-                exec "$@"
-            "#
-            .to_string(),
-            Some(marker) => format!(
-                "export {}; shift; exec \"$@\"",
-                sampling::marker_entry(marker)
-            ),
-        };
-        format!(
-            "{} {admission}",
-            crate::process_spawn::KILLABLE_SHELL_PREFIX
-        )
-    }
-
-    #[cfg(all(unix, not(target_os = "linux")))]
-    fn entry_script(&self) -> String {
-        let marker = self
-            .marker
-            .as_ref()
-            .expect("a domain without cgroups carries a marker");
-        format!(
-            "export {}; shift; exec \"$@\"",
-            sampling::marker_entry(marker)
-        )
-    }
-
-    #[cfg(unix)]
-    fn domain_path(&self) -> String {
-        #[cfg(target_os = "linux")]
-        return self
-            .cgroup
-            .as_ref()
-            .map(|group| group.path().to_string_lossy().into_owned())
-            .unwrap_or_default();
-        #[cfg(not(target_os = "linux"))]
-        String::new()
     }
 
     pub(crate) fn start(self, pid: u32) -> std::io::Result<ProcessDomain> {
@@ -400,6 +789,13 @@ impl PreparedDomain {
             ));
         }
         sampling::ensure_available(pid)?;
+        // A handed-over leader is still this program's unreaped child, so on
+        // macOS its PID still names its run's group: the run's end, a Stop
+        // and the stop deadline reach that group again.
+        #[cfg(target_os = "macos")]
+        if self.adopted {
+            self.record.group.record(pid);
+        }
         self.watch(sampling::ProcessTree::new(pid), None)
     }
 
@@ -425,7 +821,10 @@ impl PreparedDomain {
     ) -> std::io::Result<ProcessDomain> {
         let root = tree.root();
         #[cfg(target_os = "linux")]
-        if let Some(group) = &self.cgroup {
+        let own_cgroup = self.cgroup().cloned();
+        let run = self.run().ok();
+        #[cfg(target_os = "linux")]
+        if let Some(group) = own_cgroup.as_ref() {
             tree.set_cgroup(group.clone());
         }
         #[cfg(unix)]
@@ -433,11 +832,13 @@ impl PreparedDomain {
             tree.set_marker(marker);
         }
         #[cfg(target_os = "linux")]
-        let in_cgroup = self.cgroup.is_some();
+        let in_cgroup = own_cgroup
+            .as_ref()
+            .is_some_and(|group| group.accounts_memory());
         #[cfg(not(target_os = "linux"))]
         let in_cgroup = false;
         #[cfg(target_os = "linux")]
-        let cgroup = self.cgroup.as_ref().map(|group| group.path().to_path_buf());
+        let cgroup = own_cgroup.as_ref().map(|group| group.path().to_path_buf());
         #[cfg(target_os = "linux")]
         let oom_baseline = cgroup.as_deref().map_or(0, cgroup::oom_kills);
         #[cfg(not(target_os = "linux"))]
@@ -479,6 +880,7 @@ impl PreparedDomain {
         let (stop, stopped) = mpsc::channel();
         state.lock().unwrap_or_else(|e| e.into_inner()).control = Some(stop.clone());
         let mut released = handed_over;
+        let mut leftover: Option<Arc<PendingEnd>> = None;
         // OOM kills of the owner's unit already told, so each is told once.
         #[cfg(target_os = "linux")]
         let mut oom_seen = oom_baseline;
@@ -507,7 +909,7 @@ impl PreparedDomain {
                 #[cfg(target_os = "linux")]
                 let ended = released
                     && samples.is_empty()
-                    && match &self.cgroup {
+                    && match own_cgroup.as_ref() {
                         Some(group) => group.pids().is_ok_and(|pids| pids.is_empty()),
                         None => tree.left_nothing_running(),
                     };
@@ -649,7 +1051,7 @@ impl PreparedDomain {
                     observation.owned = Some(tree.owned());
                 }
                 #[cfg(target_os = "linux")]
-                let unit_charged = self.cgroup.as_ref().and_then(|group| group.unit_charged());
+                let unit_charged = own_cgroup.as_ref().and_then(|group| group.unit_charged());
                 #[cfg(not(target_os = "linux"))]
                 let unit_charged = None;
                 self.pool.enforce(&watched, unit_charged);
@@ -694,7 +1096,12 @@ impl PreparedDomain {
                         break;
                     }
                 };
-                if ended {
+                // An end its owner left unfinished goes one step further on
+                // each tick, and its leader is reaped once the record allows.
+                if leftover.as_ref().is_some_and(PendingEnd::step) {
+                    leftover = None;
+                }
+                if ended && leftover.is_none() {
                     break;
                 }
                 match stopped.recv_timeout(INTERVAL) {
@@ -704,6 +1111,10 @@ impl PreparedDomain {
                         let _ = resume.recv();
                     }
                     Ok(WatchCommand::Release) => released = true,
+                    Ok(WatchCommand::FinishEnd(left)) => {
+                        released = true;
+                        leftover = Some(left);
+                    }
                     Ok(WatchCommand::MemoryStop {
                         pid,
                         limit_bytes,
@@ -722,7 +1133,7 @@ impl PreparedDomain {
                                 notice,
                             });
                             #[cfg(target_os = "linux")]
-                            if let Some(group) = &self.cgroup {
+                            if let Some(group) = own_cgroup.as_ref() {
                                 group.terminate();
                             }
                         } else {
@@ -749,7 +1160,7 @@ impl PreparedDomain {
                             },
                             || {
                                 #[cfg(target_os = "linux")]
-                                if let Some(group) = &self.cgroup {
+                                if let Some(group) = own_cgroup.as_ref() {
                                     group.terminate();
                                 }
                             },
@@ -770,7 +1181,7 @@ impl PreparedDomain {
                         if let Some(pid) = frozen_root {
                             let gate = self.pool.hold_gate();
                             #[cfg(target_os = "linux")]
-                            let by_cgroup = self.cgroup.as_ref().is_some_and(|group| group.freeze(false));
+                            let by_cgroup = own_cgroup.as_ref().is_some_and(|group| group.freeze(false));
                             #[cfg(not(target_os = "linux"))]
                             let by_cgroup = false;
                             if !by_cgroup {
@@ -821,7 +1232,7 @@ impl PreparedDomain {
                         }
                         let held = {
                             #[cfg(target_os = "linux")]
-                            let by_cgroup = self.cgroup.as_ref().is_some_and(|group| group.freeze(freeze));
+                            let by_cgroup = own_cgroup.as_ref().is_some_and(|group| group.freeze(freeze));
                             #[cfg(not(target_os = "linux"))]
                             let by_cgroup = false;
                             by_cgroup || {
@@ -869,6 +1280,7 @@ impl PreparedDomain {
             );
         }
         Ok(ProcessDomain {
+            run,
             state,
             stop,
             worker: Some(worker),
@@ -1254,7 +1666,356 @@ impl Observation {
     }
 }
 
+/// A run whose end its owner could not wait out, on its way to the runs
+/// whose end is pending (`ProcessDomain::finish_end_later`,
+/// `Run::finish_end_later`).
+pub(crate) struct EndHandover {
+    run: LeftRun,
+    listing: Option<projection::Listing>,
+    /// The run's watch, which takes the end one step further on its ticks.
+    watch: Option<mpsc::Sender<WatchCommand>>,
+    /// When the workload started, for its owner's end (`control::owner_ended`).
+    started: u64,
+}
+
+impl EndHandover {
+    /// Registers the run with its unreaped `leader` and the leader's owner:
+    /// `reap` reaps the leader once it has exited and answers whether it is
+    /// reaped (or can no longer be). The run stays registered until its end
+    /// is over and its leader reaped, whatever is left of its watch or its
+    /// owner: the kernel's maintenance pass takes it one step further on
+    /// each pass (`step_pending_ends`), Stop ends it, and on macOS the stop
+    /// deadline still finds its group.
+    pub(crate) fn give(self, leader: u32, reap: Box<dyn FnMut() -> bool + Send>) {
+        let pending = Arc::new(PendingEnd {
+            leader,
+            listing: self.listing,
+            end: Mutex::new(Leftover {
+                run: self.run,
+                reap,
+            }),
+        });
+        let owner_ended = {
+            // As `ProcessDomain::release`: under the registry lock, so an
+            // owner's end either finds the run registered or is found here.
+            let _registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+            pending_ends().push(pending.clone());
+            pending.listing.as_ref().is_some_and(|listing| {
+                control::owner_ended(
+                    self.started,
+                    &listing.session_id,
+                    &listing.owner,
+                    listing.opened_by.as_deref(),
+                )
+            })
+        };
+        if owner_ended {
+            // Its owner is gone already: its whole end, as the owner's
+            // teardown asks it of every run it finds.
+            pending.request_whole_end();
+            pending.step();
+        }
+        if let Some(watch) = self.watch {
+            // A watch already gone leaves it to the registry.
+            let _ = watch.send(WatchCommand::FinishEnd(pending));
+        }
+    }
+}
+
+/// The runs whose end is pending (`EndHandover::give`).
+static PENDING_ENDS: Mutex<Vec<Arc<PendingEnd>>> = Mutex::new(Vec::new());
+
+fn pending_ends() -> std::sync::MutexGuard<'static, Vec<Arc<PendingEnd>>> {
+    PENDING_ENDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A run whose end is pending, under the owner its workload was listed
+/// under.
+pub(super) struct PendingEnd {
+    leader: u32,
+    listing: Option<projection::Listing>,
+    end: Mutex<Leftover>,
+}
+
+impl PendingEnd {
+    /// One step of the end, on a tick of the run's watch or a maintenance
+    /// pass; whether it is over and the leader reaped.
+    fn step(self: &Arc<Self>) -> bool {
+        self.settle(Leftover::settled)
+    }
+
+    fn request_whole_end(&self) {
+        // A run not opened yet has its whole end asked once it opens.
+        if let Some(run) = self.end.lock().unwrap_or_else(|e| e.into_inner()).run() {
+            run.request_end(EndKind::Whole);
+        }
+    }
+
+    /// The run's whole end, waited for as `Run::end` waits, and the
+    /// leader's reap once the record allows; whether both are done.
+    fn end_now(self: &Arc<Self>) -> bool {
+        self.settle(|left| {
+            if let Some(run) = left.run() {
+                run.end();
+            }
+            left.settled()
+        })
+    }
+
+    fn settle(self: &Arc<Self>, step: impl FnOnce(&mut Leftover) -> bool) -> bool {
+        let settled = step(&mut self.end.lock().unwrap_or_else(|e| e.into_inner()));
+        if settled {
+            pending_ends().retain(|pending| !Arc::ptr_eq(pending, self));
+        }
+        settled
+    }
+}
+
+/// Stop: ends the pending runs whose listing `select` names (none: a run
+/// whose owner is not known ends with a Stop of every owner). A run whose
+/// end is still not over stays registered with its whole end asked, and
+/// the maintenance pass takes it further (`step_pending_ends`).
+fn end_pending_of(select: impl Fn(Option<&projection::Listing>) -> bool) {
+    let chosen: Vec<_> = pending_ends()
+        .iter()
+        .filter(|pending| select(pending.listing.as_ref()))
+        .cloned()
+        .collect();
+    for pending in chosen {
+        pending.end_now();
+    }
+}
+
+/// The kernel's maintenance pass (`pump_transport_runtime`): asks the one
+/// pending-end worker for its next step (`step_pending_ends`) and never
+/// waits. A Stop holds a pending run while it waits for its end, and on
+/// macOS a step reads the host's process table: the pass goes on to its
+/// other work meanwhile. A step already asked for covers this one.
+pub(crate) fn nudge_pending_ends() {
+    static WORKER: Mutex<Option<mpsc::SyncSender<()>>> = Mutex::new(None);
+    let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(nudge) = worker.as_ref() {
+        match nudge.try_send(()) {
+            Ok(()) | Err(mpsc::TrySendError::Full(())) => return,
+            // Its worker panicked: a new one takes over.
+            Err(mpsc::TrySendError::Disconnected(())) => {}
+        }
+    }
+    let (nudge, nudged) = mpsc::sync_channel(1);
+    let started = std::thread::Builder::new()
+        .name("pending-ends".into())
+        .spawn(move || {
+            for () in nudged {
+                step_pending_ends();
+            }
+        });
+    match started {
+        Ok(_) => {
+            let _ = nudge.try_send(());
+            *worker = Some(nudge);
+        }
+        Err(error) => crate::logging::warn_with_fields(
+            "process_resources.pending_ends",
+            "the pending-end worker did not start; the next maintenance pass starts it again",
+            serde_json::json!({"error": error.to_string()}),
+        ),
+    }
+}
+
+/// Every pending run's end one bounded step further, whether or not its
+/// watch or its owner is still there, until the end is over and the leader
+/// reaped (`nudge_pending_ends`).
+pub(crate) fn step_pending_ends() {
+    let pending: Vec<_> = pending_ends().clone();
+    for pending in pending {
+        pending.step();
+    }
+}
+
+/// A run whose end is still not over when a hot reload replaces the
+/// program, as the next program takes it over: its leader, which the exec
+/// keeps unreaped, its owner, and the run (Linux: its cgroup; macOS: its
+/// group as verified while the leader was held).
+#[cfg(unix)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingHandover {
+    leader: u32,
+    listing: Option<projection::Listing>,
+    #[cfg(target_os = "linux")]
+    run: std::path::PathBuf,
+    #[cfg(target_os = "macos")]
+    run: Option<crate::runtime::containment::GroupHandover>,
+}
+
+#[cfg(unix)]
+impl PendingHandover {
+    pub(crate) fn leader(&self) -> u32 {
+        self.leader
+    }
+}
+
+/// Before a hot reload replaces the program: every pending run's whole end,
+/// as Stop asks for it. The runs whose end is still not over are handed over
+/// with their unreaped leaders, and the next program finishes them
+/// (`adopt_pending`). They stay registered here for a replacement that
+/// fails.
+#[cfg(unix)]
+pub(crate) fn hand_over_pending() -> Vec<PendingHandover> {
+    let pending: Vec<_> = pending_ends().clone();
+    pending
+        .into_iter()
+        .filter(|pending| !pending.end_now())
+        .map(|pending| PendingHandover {
+            leader: pending.leader,
+            listing: pending.listing.clone(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            run: pending
+                .end
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .run
+                .hand_over(),
+        })
+        .collect()
+}
+
+/// The pending runs the previous program handed over (`hand_over_pending`),
+/// registered again under their owners with their whole end asked: the
+/// maintenance pass finishes each (`step_pending_ends`) and reaps its
+/// leader, this program's child since the exec kept the PID, once the record
+/// allows.
+#[cfg(unix)]
+pub(crate) fn adopt_pending(handed_over: Vec<PendingHandover>) {
+    for pending in handed_over {
+        let leader = pending.leader;
+        let reap = move || {
+            let mut status = 0;
+            // SAFETY: a non-blocking wait on this process's own child; an
+            // error means it can no longer be reaped.
+            unsafe { libc::waitpid(leader as libc::pid_t, &mut status, libc::WNOHANG) != 0 }
+        };
+        #[cfg(target_os = "linux")]
+        let run = match Run::handed_over(&pending.run) {
+            Some(Ok(run)) => Some(LeftRun::Run(run)),
+            // Its cgroup could not be opened (short of descriptors): it may
+            // still hold the run's processes, so the run stays with its
+            // leader and every step opens it again.
+            Some(Err(_)) => Some(LeftRun::Unopened(pending.run)),
+            None => None,
+        };
+        #[cfg(target_os = "macos")]
+        let run = Run::handed_over(pending.run).map(LeftRun::Run);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let run: Option<LeftRun> = None;
+        let Some(run) = run else {
+            // No run of this kernel's: nothing of it is left to end.
+            reap();
+            continue;
+        };
+        if let LeftRun::Run(run) = &run {
+            run.request_end(EndKind::Whole);
+        }
+        EndHandover {
+            run,
+            listing: pending.listing,
+            watch: None,
+            started: 0,
+        }
+        .give(leader, Box::new(reap));
+    }
+}
+
+/// The exec of a hot reload, as a test makes it in a test process of its own
+/// (`hot_reload::replace_program_for_test`): this program's pending runs are
+/// gone with its memory, and none of their drops runs; their descriptors
+/// close with that process.
+#[cfg(test)]
+pub(crate) fn exec_for_test() {
+    for pending in std::mem::take(&mut *pending_ends()) {
+        let mut left = pending.end.lock().unwrap_or_else(|e| e.into_inner());
+        // A watch still holding the entry finds an empty run, reaped.
+        let gone = Leftover {
+            run: LeftRun::Run(Run::new("exec-for-test").expect("a run")),
+            reap: Box::new(|| true),
+        };
+        std::mem::forget(std::mem::replace(&mut *left, gone));
+    }
+}
+
+/// A pending run's end, with its leader's owner.
+struct Leftover {
+    run: LeftRun,
+    reap: Box<dyn FnMut() -> bool + Send>,
+}
+
+impl Leftover {
+    /// The run, opened now if it could not be before (its whole end asked
+    /// from then on); none while it still cannot be.
+    fn run(&mut self) -> Option<&Run> {
+        #[cfg(target_os = "linux")]
+        if let LeftRun::Unopened(path) = &self.run {
+            let run = Run::handed_over(path)?.ok()?;
+            run.request_end(EndKind::Whole);
+            self.run = LeftRun::Run(run);
+        }
+        match &self.run {
+            LeftRun::Run(run) => Some(run),
+            #[cfg(target_os = "linux")]
+            LeftRun::Unopened(_) => None,
+        }
+    }
+
+    /// One step of the end: whether it is over and the leader reaped, which
+    /// the record allows only then.
+    fn settled(&mut self) -> bool {
+        let over = match self.run() {
+            Some(run) => run.poll_end() == EndPoll::Ended && run.may_reap(),
+            None => self.run.found_empty(),
+        };
+        over && (self.reap)()
+    }
+}
+
+/// A pending run as its end finds it.
+enum LeftRun {
+    Run(Run),
+    /// A run the previous program handed over (hot reload) whose cgroup this
+    /// program could not open yet (short of descriptors): never taken for
+    /// an empty one, it is over only once found empty or gone.
+    #[cfg(target_os = "linux")]
+    Unopened(std::path::PathBuf),
+}
+
+impl LeftRun {
+    /// Whether a run not opened yet holds no process any more.
+    fn found_empty(&self) -> bool {
+        match self {
+            Self::Run(_) => false,
+            #[cfg(target_os = "linux")]
+            Self::Unopened(path) => !cgroup::populated(path),
+        }
+    }
+
+    /// What the next program needs to end the run (hot reload).
+    #[cfg(target_os = "linux")]
+    fn hand_over(&self) -> std::path::PathBuf {
+        match self {
+            Self::Run(run) => run.hand_over(),
+            Self::Unopened(path) => path.clone(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hand_over(&self) -> Option<crate::runtime::containment::GroupHandover> {
+        let Self::Run(run) = self;
+        run.hand_over()
+    }
+}
+
 pub(crate) struct ProcessDomain {
+    /// The workload's run; none only where the previous program (hot
+    /// reload) started it outside this kernel's runs.
+    run: Option<Run>,
     state: Arc<Mutex<Observation>>,
     stop: mpsc::Sender<WatchCommand>,
     worker: Option<JoinHandle<()>>,
@@ -1264,6 +2025,52 @@ pub(crate) struct ProcessDomain {
 impl ProcessDomain {
     pub(crate) fn is_released(&self) -> bool {
         self.released
+    }
+
+    /// Ends every process of the workload's run, whatever session or group
+    /// it is in; whether none runs any more. A workload without a run has
+    /// only its own process, which its owner ends.
+    pub(crate) fn end_processes(&self) -> bool {
+        self.run.as_ref().is_none_or(Run::end)
+    }
+
+    pub(crate) fn run(&self) -> Option<Run> {
+        self.run.clone()
+    }
+
+    /// Whether the workload's leader may be reaped (`Run::may_reap`). A
+    /// workload without a run has only its own process.
+    pub(crate) fn may_reap(&self) -> bool {
+        self.run.as_ref().is_none_or(Run::may_reap)
+    }
+
+    /// The run's end was not over when the workload's owner took its result.
+    /// The run is registered from here with the unreaped leader its owner
+    /// gives it (`EndHandover::give`), under the workload's listing. The
+    /// watch takes the end one step on each of its ticks, reaps the leader
+    /// once the record allows, and then ends with the run's last process,
+    /// as a released workload does. None without a run: nothing is left to
+    /// finish.
+    pub(crate) fn finish_end_later(&mut self) -> Option<EndHandover> {
+        let run = self.run.clone()?;
+        let listing = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .listed
+            .clone();
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, state| !state.ptr_eq(&Arc::downgrade(&self.state)));
+        // The watch thread owns itself from here (`Drop`).
+        self.released = true;
+        Some(EndHandover {
+            run: LeftRun::Run(run),
+            listing,
+            watch: Some(self.stop.clone()),
+            started: self.started,
+        })
     }
 
     /// The workload's own process ended and its owner swept what it still
@@ -1402,6 +2209,48 @@ fn registry(
     > = std::sync::OnceLock::new();
     REGISTRY.get_or_init(Mutex::default)
 }
+/// The process table reads of the watch of `root` fail with `errno`, or
+/// work again (none). A failure that is no shortage stops the watch, as a
+/// table it cannot use does.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn table_fails_for_test(root: u32, errno: Option<i32>) {
+    sampling::table_failure::set(root, errno);
+}
+
+/// A pending run's end that another thread holds for `hold`, as a Stop
+/// holds one while it waits for its run; returns once it is held, with that
+/// thread and whether the run is still pending. Its run is empty, so it ends
+/// on the first step that gets it.
+#[cfg(test)]
+pub(crate) fn pending_end_held_for_test(hold: Duration) -> (JoinHandle<()>, impl Fn() -> bool) {
+    let pending = Arc::new(PendingEnd {
+        // No process: the reap below stands for one.
+        leader: 0,
+        listing: None,
+        end: Mutex::new(Leftover {
+            run: LeftRun::Run(Run::new("pending-end-held-for-test").expect("a run")),
+            reap: Box::new(|| true),
+        }),
+    });
+    pending_ends().push(pending.clone());
+    let (held, holding) = mpsc::channel();
+    let holder = {
+        let pending = pending.clone();
+        std::thread::spawn(move || {
+            let _end = pending.end.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = held.send(());
+            std::thread::sleep(hold);
+        })
+    };
+    holding.recv().expect("the end is held");
+    let registered = move || {
+        pending_ends()
+            .iter()
+            .any(|registered| Arc::ptr_eq(registered, &pending))
+    };
+    (holder, registered)
+}
+
 /// Runs `f` while this thread holds the registry lock, as worker cleanup does.
 #[cfg(test)]
 pub(crate) fn with_registry_held<R>(f: impl FnOnce() -> R) -> R {

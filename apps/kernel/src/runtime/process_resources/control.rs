@@ -45,6 +45,10 @@ pub(super) enum WatchCommand {
     },
     /// Admission changed one of its commands: apply it now.
     Apply,
+    /// The owner took its result before its run's end was over: the watch
+    /// takes the registered end further on its ticks
+    /// (`ProcessDomain::finish_end_later`).
+    FinishEnd(Arc<super::PendingEnd>),
     /// Memory exhaustion holds (`freeze`) or lets go of the workload's own
     /// process: a job is its own domain, so its whole cgroup freezes. `message`
     /// is what its stream, its agent and its pane are told.
@@ -212,12 +216,16 @@ pub(crate) fn end_owner(session_id: Option<&str>, owner: Option<&SessionProcessO
 /// gone, through `end_owner`): those processes end too. An agent's work
 /// includes its Room terminals' jobs, even once the terminals are closed.
 pub(crate) fn stop_released(session_id: Option<&str>, owner: Option<&SessionProcessOwner>) {
-    let keys = projection::released_keys(|released| {
+    let select = |released: &projection::Listing| {
         session_id.is_none_or(|id| id == released.session_id)
             && owner.is_none_or(|ended| {
                 belongs_to(ended, &released.owner, released.opened_by.as_deref())
             })
-    });
+    };
+    // A run whose end its owner left pending ends with its owner too,
+    // whether or not its watch is still there.
+    end_pending_of(|listing| listing.map_or(session_id.is_none() && owner.is_none(), select));
+    let keys = projection::released_keys(select);
     for (_, key) in keys {
         if let Err(error) = stop_for_key(&key, None) {
             crate::logging::error_with_fields(

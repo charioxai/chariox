@@ -12,7 +12,7 @@ use crate::local::{
     BatchOperationFailure, LaunchProviderRunRequest, LaunchProviderRunsRequest,
     LocalDaemonResponse, ProviderRunBatchLaunchResult,
 };
-use crate::provider::{ProviderProcessService, ProviderRunState};
+use crate::provider::ProviderRunState;
 use crate::runtime::command::{command_caller_user_id, KernelCommand};
 use crate::runtime::command_latency::{
     log_provider_launch_accepted, log_provider_runtime_binding_failed,
@@ -132,11 +132,9 @@ impl ProviderLaunchCommandExecutor {
             );
             let run = started.run.clone();
             let provider_credential_env = started.provider_credential_env.clone();
+            let binding_state = store.state.clone();
             let binding = tokio::task::spawn_blocking(move || {
-                ProviderProcessService::initialize_runtime_binding_with_credentials(
-                    &run,
-                    &provider_credential_env,
-                )
+                binding_state.initialize_provider_runtime_binding(&run, &provider_credential_env)
             })
             .await
             .map_err(|error| DaemonError::LocalTransport {

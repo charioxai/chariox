@@ -18,9 +18,14 @@ impl DaemonApp {
     }
 
     pub fn shutdown_cleanup(&mut self) -> Result<(), DaemonError> {
+        // The stop closed this when it began; callers that clean up without
+        // that stop need it before the runs are listed: a launch racing the
+        // cleanup either commits first and is ended below, or is refused.
+        self.providers.stop_launches_for_shutdown();
+        // Hidden Rooms (a leased agent's, a move's backing Room) run providers too.
         let session_ids = self
             .sessions
-            .list_sessions()
+            .list_non_ended_sessions_including_hidden()
             .into_iter()
             .map(|session| session.id().to_string())
             .collect::<Vec<_>>();
@@ -340,7 +345,7 @@ impl DaemonApp {
                 crate::shutdown::begin_hot_reload();
             }
             crate::shutdown::begin();
-            runtime_state.finish_outside_waits_on_shutdown().await;
+            runtime_state.begin_shutdown().await;
             let _ = shutdown_tx.send(true);
         };
         let result = match listener {

@@ -697,6 +697,19 @@ impl ProviderProcessServiceStore {
             .reconcile_run_liveness_provider_only(session_id, run_id, process_running)
     }
 
+    /// From here on no provider run or process starts, so the stop's own
+    /// termination of the committed runs, or its deadline exit, ends every
+    /// provider process this kernel launched. Waits for a start in progress.
+    pub(crate) fn stop_launches_for_shutdown(&self) {
+        let gate = self.spawn_gate();
+        gate.close();
+    }
+
+    /// Every provider process start of this kernel goes through it.
+    pub(crate) fn spawn_gate(&self) -> crate::provider::ProviderSpawnGate {
+        self.read().spawn_gate.clone()
+    }
+
     pub(crate) fn terminate_session_runs_provider_only(
         &self,
         session_id: &str,
@@ -719,11 +732,10 @@ impl ProviderProcessServiceStore {
     }
 
     pub fn initialize_runtime(&self, run: &RuntimeProviderRun) -> Result<(), DaemonError> {
-        let binding = ProviderProcessService::initialize_runtime_binding(run)?;
-        if let Some(binding) = binding {
-            self.write().apply_runtime_binding(run.id(), binding)?;
-        }
-        Ok(())
+        self.initialize_runtime_with_credentials(
+            run,
+            &crate::provider::ProviderCredentialEnvironment::default(),
+        )
     }
 
     pub(crate) fn initialize_runtime_with_credentials(
@@ -731,12 +743,23 @@ impl ProviderProcessServiceStore {
         run: &RuntimeProviderRun,
         credentials: &crate::provider::ProviderCredentialEnvironment,
     ) -> Result<(), DaemonError> {
-        let binding =
-            ProviderProcessService::initialize_runtime_binding_with_credentials(run, credentials)?;
-        if let Some(binding) = binding {
+        if let Some(binding) = self.initialize_runtime_binding_with_credentials(run, credentials)? {
             self.write().apply_runtime_binding(run.id(), binding)?;
         }
         Ok(())
+    }
+
+    /// A structured provider's child (Claude's `-p` process) starts here, outside
+    /// the run's retirement, which never sees it: it starts only through the
+    /// spawn gate, so none starts once the kernel stops.
+    pub(crate) fn initialize_runtime_binding_with_credentials(
+        &self,
+        run: &RuntimeProviderRun,
+        credentials: &crate::provider::ProviderCredentialEnvironment,
+    ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
+        let gate = self.spawn_gate();
+        gate.refuse_if_closed()?;
+        ProviderProcessService::initialize_runtime_binding_with_credentials(run, credentials, &gate)
     }
 
     pub(crate) fn apply_runtime_binding(

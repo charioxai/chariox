@@ -63,12 +63,14 @@ pub(crate) fn initialize_claude_runtime(
     initialize_claude_runtime_with_credentials(
         run,
         &crate::provider::ProviderCredentialEnvironment::default(),
+        &Default::default(),
     )
 }
 
 pub(crate) fn initialize_claude_runtime_with_credentials(
     run: &RuntimeProviderRun,
     credentials: &crate::provider::ProviderCredentialEnvironment,
+    spawn_gate: &crate::provider::ProviderSpawnGate,
 ) -> Result<ClaudeRuntimeBinding, DaemonError> {
     let program = run
         .pty_program()
@@ -116,9 +118,16 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
                 operation: "adopt_claude_runtime",
                 message: format!("failed to set up inherited Claude Code output: {error}"),
             })?;
-            (child, stdin, output, resources, Some(adopted))
+            let child = process::ClaudeOwnedChild::new(child, resources.run());
+            (
+                ClaudeRuntimeProcess::new(child),
+                stdin,
+                output,
+                resources,
+                Some(adopted),
+            )
         }
-        None => {
+        None => spawn_gate.start(|| {
             let (child, stdin, output, resources) = spawn_claude_child(
                 run.id(),
                 run.agent_instance_id().unwrap_or(run.id()),
@@ -131,14 +140,15 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
                 "initialize_claude_runtime",
                 &output_notifier,
             )?;
-            (child, stdin, output, resources, None)
-        }
+            Ok((
+                ClaudeRuntimeProcess::new(child),
+                stdin,
+                output,
+                resources,
+                None,
+            ))
+        })?,
     };
-
-    let child = ClaudeRuntimeProcess::new(child).map_err(|error| DaemonError::LocalTransport {
-        operation: "claude_capture_process_ownership",
-        message: error.to_string(),
-    })?;
     let mut binding = ClaudeRuntimeBinding {
         state: ClaudeRuntimeState {
             run_context: run.clone(),
@@ -169,6 +179,7 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
             child_started_at_ms: adopted.is_none().then_some(child_started_at_ms),
             run_process_start: None,
             child,
+            spawn_gate: spawn_gate.clone(),
             resources: Some(resources),
             stdin,
             output,
@@ -356,7 +367,8 @@ pub(crate) fn end_claude_runtime(
     state: &mut ClaudeRuntimeState,
 ) -> Result<(), DaemonError> {
     interrupt_claude_turn(run, state)?;
-    stop_claude_process(run, state, "claude_end_on_terminate")
+    stop_claude_process(run, state);
+    Ok(())
 }
 
 pub(crate) fn drain_claude_events(
@@ -730,27 +742,19 @@ fn release_detached_jobs(
     run: &RuntimeProviderRun,
     state: &mut ClaudeRuntimeState,
     identity: Option<crate::runtime::kernel_access::process::ProcessIdentity>,
-) -> Option<crate::runtime::process_resources::ProcessDomain> {
-    let (Some(mut resources), Some(agent_id), Some(identity)) =
+) {
+    let (Some(mut resources), Some(agent_id), Some(_)) =
         (state.resources.take(), run.agent_instance_id(), identity)
     else {
-        return None;
+        return;
     };
-    // Claude leads its own session (setsid at spawn). Sweep it only while that
-    // exact process still holds its PID, so no other process has the session id.
-    let leader = crate::runtime::kernel_access::process::inspect(identity.pid)
-        .ok()
-        .filter(|(current, _)| current.start == identity.start)
-        .and_then(|_| i32::try_from(identity.pid).ok());
-    if let Some(leader) = leader {
-        crate::runtime::process_resources::SessionSweep::capture(leader).stop_with_descendants();
-    }
+    // The restart's stop ends Claude and what still descends from it; the
+    // jobs it detached stay in its run, which this watch now holds.
     resources.release(
         run.session_id(),
         crate::runtime::process_resources::SessionProcessOwner::Agent(agent_id.to_string()),
         None,
     );
-    resources.is_released().then_some(resources)
 }
 
 /// A restart ends the turn a compaction was running in: its row settles as failed under its own key.
@@ -779,28 +783,15 @@ pub(crate) fn take_closing_compaction_chunks(
 }
 
 /// Ends the current process; the jobs its tools detached stay the agent's.
-fn stop_claude_process(
-    run: &RuntimeProviderRun,
-    state: &mut ClaudeRuntimeState,
-    operation: &'static str,
-) -> Result<(), DaemonError> {
+fn stop_claude_process(run: &RuntimeProviderRun, state: &mut ClaudeRuntimeState) {
     settle_running_compaction(run.id(), state);
     let identity = state
         .process_identity
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if let Some(resources) = release_detached_jobs(run, state, identity) {
-        state
-            .child
-            .release_detached_jobs(&resources)
-            .map_err(|error| DaemonError::LocalTransport {
-                operation,
-                message: format!("failed to transfer detached Claude jobs: {error}"),
-            })?;
-    }
+    release_detached_jobs(run, state, identity);
     state.child.stop();
-    Ok(())
 }
 
 fn restart_claude_runtime(
@@ -808,7 +799,7 @@ fn restart_claude_runtime(
     state: &mut ClaudeRuntimeState,
     operation: &'static str,
 ) -> Result<(), DaemonError> {
-    stop_claude_process(run, state, operation)?;
+    stop_claude_process(run, state);
     state.runtime_tools_unavailable = None;
     state.turn_watchdog.record_process_spawn();
     // A new process may start a new conversation: it needs the run base again.
@@ -830,20 +821,23 @@ fn restart_claude_runtime(
     let working_directory = run.working_directory().cloned();
     let output_notifier = state.output_notifier.clone();
     let child_started_at_ms = crate::session::unix_epoch_ms();
-    let (stdin, output, resources) = state.child.replace_with(|| {
-        let (child, stdin, output, resources) = spawn_claude_child(
-            run.id(),
-            run.agent_instance_id().unwrap_or(run.id()),
-            &state.program,
-            &args,
-            &env,
-            &state.provider_credential_env,
-            &env_remove,
-            working_directory.as_ref(),
-            operation,
-            &output_notifier,
-        )?;
-        Ok((child, (stdin, output, resources)))
+    let spawn_gate = state.spawn_gate.clone();
+    let (stdin, output, resources) = spawn_gate.start(|| {
+        state.child.replace_with(|| {
+            let (child, stdin, output, resources) = spawn_claude_child(
+                run.id(),
+                run.agent_instance_id().unwrap_or(run.id()),
+                &state.program,
+                &args,
+                &env,
+                &state.provider_credential_env,
+                &env_remove,
+                working_directory.as_ref(),
+                operation,
+                &output_notifier,
+            )?;
+            Ok((child, (stdin, output, resources)))
+        })
     })?;
     *state
         .process_identity
@@ -962,6 +956,8 @@ fn write_claude_hidden_context(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod deadline_exit;
     mod hook_receipts;
     mod model_observation;
     mod process_resources;
@@ -1003,7 +999,10 @@ mod tests {
             .spawn()
             .expect("fixture child should spawn");
         let stdin = child.stdin.take().expect("fixture stdin should exist");
-        let child = ClaudeRuntimeProcess::new(super::process::ClaudeChild::Started(child)).unwrap();
+        let child = ClaudeRuntimeProcess::new(super::process::ClaudeOwnedChild::new(
+            super::process::ClaudeChild::started(child),
+            None,
+        ));
         let output = super::process::ClaudeOutput::detached();
         (
             ClaudeRuntimeState {
@@ -1036,6 +1035,7 @@ mod tests {
                 child_started_at_ms: None,
                 run_process_start: None,
                 child,
+                spawn_gate: Default::default(),
                 resources: None,
                 stdin,
                 output,

@@ -132,6 +132,33 @@ async fn the_pump_does_not_wait_for_a_launch_retry_whose_provider_lane_is_held()
     }
 }
 
+/// A Stop holds a pending run's end while it waits for the run (a second a
+/// try): the pump only asks the pending-end worker for its next step and
+/// goes on. Once the Stop lets go, the worker's step finishes the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pump_does_not_wait_for_a_pending_end_a_stop_holds() {
+    let (_worktree, runtime, ..) = runtime_with_active_prompt().await;
+    let (holder, pending) =
+        crate::runtime::process_resources::pending_end_held_for_test(PUMP_BOUND * 2);
+    let started = std::time::Instant::now();
+    runtime.pump_transport_runtime().await;
+    let took = started.elapsed();
+    tokio::task::spawn_blocking(move || holder.join())
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.pump_transport_runtime().await;
+    let finished = until(|| !pending()).await;
+    assert!(
+        took < PUMP_BOUND,
+        "the pump waited {took:?} for a pending end a Stop held"
+    );
+    assert!(
+        finished.is_some(),
+        "the pending-end worker did not finish the run once the Stop let go"
+    );
+}
+
 pub(in crate::runtime::state) fn add_due_trigger(
     runtime: &KernelRuntimeState,
     session_id: &str,

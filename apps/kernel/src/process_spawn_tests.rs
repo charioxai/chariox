@@ -2,6 +2,24 @@ use super::*;
 use std::time::Duration;
 use wait_timeout::ChildExt;
 
+/// A run delegated to `uid` as systemd delegates a unit's cgroup: a probe
+/// started in it is a kernel with a cgroup of its own.
+fn delegated_to(uid: u32) -> Run {
+    let run = Run::new("process-spawn-probe").unwrap();
+    let procs = run.procs_path();
+    let cgroup = procs.parent().unwrap();
+    for path in [
+        cgroup.to_path_buf(),
+        procs.clone(),
+        cgroup.join("cgroup.kill"),
+        cgroup.join("cgroup.subtree_control"),
+        cgroup.join("cgroup.threads"),
+    ] {
+        std::os::unix::fs::chown(path, Some(uid), Some(uid)).unwrap();
+    }
+    run
+}
+
 struct PanickingPty;
 
 impl SlavePty for PanickingPty {
@@ -18,8 +36,14 @@ fn panicking_pty_does_not_disable_future_spawns() {
     const CHILD_ENV: &str = "CHARIOX_SPAWN_PANIC_REGRESSION_CHILD";
     if std::env::var_os(CHILD_ENV).is_some() {
         // Exercise the external PTY backend boundary, not the owner queue.
-        assert!(spawn_pty(Box::new(PanickingPty), CommandBuilder::new("/bin/true")).is_err());
-        let mut child = spawn_command(Command::new("/bin/true"))
+        let run = Run::new("process-spawn-test").unwrap();
+        assert!(spawn_pty(
+            Box::new(PanickingPty),
+            CommandBuilder::new("/bin/true"),
+            &run
+        )
+        .is_err());
+        let mut child = spawn_command(Command::new("/bin/true"), &run)
             .expect("a failed PTY backend must not disable subsequent process launches");
         assert!(child.wait().unwrap().success());
         return;
@@ -60,7 +84,8 @@ fn ordinary_user_spawns_from_a_non_dumpable_kernel() {
             .output()
             .expect("an ordinary user's non-dumpable kernel must be able to spawn");
         assert!(output.status.success());
-        let mut child = spawn_command(Command::new("/bin/true"))
+        let run = Run::new("process-spawn-test").unwrap();
+        let mut child = spawn_command(Command::new("/bin/true"), &run)
             .expect("spawn_command must not depend on /proc/self write access");
         assert!(child.wait().unwrap().success());
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -97,6 +122,8 @@ fn ordinary_user_spawns_from_a_non_dumpable_kernel() {
             Ok(())
         });
     }
+    let kernel = delegated_to(65534);
+    kernel.join(&mut probe);
     let mut child = probe.spawn().unwrap();
     let status = child.wait_timeout(Duration::from_secs(10)).unwrap();
     if status.is_none() {
@@ -140,7 +167,11 @@ fn check_inherited_oom_policy(inherited: i32) {
             "cat /proc/self/oom_score_adj; /bin/sh -c 'cat /proc/self/oom_score_adj'",
         ]);
         command.stdout(std::process::Stdio::piped());
-        let output = spawn_command(command).unwrap().wait_with_output().unwrap();
+        let run = Run::new("process-spawn-test").unwrap();
+        let output = spawn_command(command, &run)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
         assert!(output.status.success());
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
@@ -182,7 +213,7 @@ fn check_inherited_oom_policy(inherited: i32) {
             "-c",
             "cat /proc/self/oom_score_adj; /bin/sh -c 'cat /proc/self/oom_score_adj'",
         ]);
-        let mut child = spawn_pty(pair.slave, cmd).unwrap();
+        let mut child = spawn_pty(pair.slave, cmd, &run).unwrap();
         let mut reader = std::io::BufReader::new(pair.master.try_clone_reader().unwrap());
         for _ in 0..2 {
             let mut line = String::new();
@@ -197,15 +228,6 @@ fn check_inherited_oom_policy(inherited: i32) {
             inherited.to_string(),
             "the kernel retains its own policy"
         );
-        // Exercise the provider/native shell entry itself, without a command
-        // constructor clearing protection before the shell gets to inspect it.
-        let domain =
-            crate::runtime::process_resources::PreparedDomain::new("process-spawn-test").unwrap();
-        let (program, args) =
-            domain.command("/bin/cat".into(), vec!["/proc/self/oom_score_adj".into()]);
-        let output = Command::new(program).args(args).output().unwrap();
-        assert!(output.status.success());
-        assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
         return;
     }
     if inherited >= 0
@@ -258,6 +280,8 @@ fn check_inherited_oom_policy(inherited: i32) {
             Ok(())
         });
     }
+    let kernel = delegated_to(65534);
+    kernel.join(&mut probe);
     let mut child = probe.spawn().unwrap();
     let status = child.wait_timeout(Duration::from_secs(10)).unwrap();
     if status.is_none() {
@@ -323,4 +347,90 @@ fn spawning_a_child_does_not_fork_a_large_kernel() {
         .status()
         .unwrap();
     assert!(status.success(), "spawns forked a large kernel");
+}
+
+/// A spawn queued behind a slow one before the stop began comes up after the
+/// close: it is refused then, so nothing starts once admission has closed.
+#[test]
+fn a_spawn_queued_before_the_stop_never_starts_after_it() {
+    const NAME: &str = "process_spawn::tests::a_spawn_queued_before_the_stop_never_starts_after_it";
+    let Some(pid_file) = crate::shutdown::deadline_exit_test::pid_file() else {
+        crate::shutdown::deadline_exit_test::run_to_completion(NAME);
+        return;
+    };
+    let (entered, busy) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let slow = std::thread::spawn(move || {
+        on_owner(
+            Start::Spawn,
+            move || {
+                entered.send(()).unwrap();
+                released.recv().unwrap();
+                Ok(())
+            },
+            |()| {},
+        )
+    });
+    busy.recv().unwrap();
+    let started = pid_file.with_extension("queued-started");
+    let marker = started.clone();
+    let queued = std::thread::spawn(move || {
+        on_owner(
+            Start::Spawn,
+            move || std::fs::write(&marker, b"started"),
+            |()| {},
+        )
+    });
+    // The queued spawn is handed to the busy owner well within this.
+    std::thread::sleep(Duration::from_millis(500));
+    close();
+    release.send(()).unwrap();
+    slow.join().unwrap().unwrap();
+    let refused = queued.join().unwrap();
+    assert!(
+        !started.exists(),
+        "a spawn queued before the stop ran after the close"
+    );
+    assert!(refused.is_err(), "the queued spawn must be refused");
+}
+
+/// A hot reload execs the next kernel program after its stop began: the
+/// stop's close still refuses every spawn, never that exec in place. A child
+/// of this test closes spawns as the stop does, then execs a shell that exits
+/// 42 in its own place.
+#[test]
+fn the_next_kernel_program_replaces_this_one_after_the_stop_closed_spawns() {
+    const CHILD_ENV: &str = "CHARIOX_EXEC_AFTER_STOP_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        close();
+        let run = Run::new("process-spawn-test").unwrap();
+        assert!(
+            spawn_command(Command::new("/bin/true"), &run).is_err(),
+            "a spawn after the stop's close started"
+        );
+        let mut next = Command::new("/bin/sh");
+        next.args(["-c", "exit 42"]);
+        let error = exec_in_place(next, Vec::new());
+        panic!("the next program did not replace this one: {error}");
+    }
+    // The close is for good: only a child of its own may make it.
+    let mut probe = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "the_next_kernel_program_replaces_this_one_after_the_stop_closed_spawns",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ENV, "1")
+        .spawn()
+        .unwrap();
+    let status = probe.wait_timeout(Duration::from_secs(30)).unwrap();
+    if status.is_none() {
+        let _ = probe.kill();
+        let _ = probe.wait();
+    }
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(42),
+        "the stop's close refused the next kernel program's exec in place"
+    );
 }

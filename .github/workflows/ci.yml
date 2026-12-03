@@ -273,7 +273,8 @@ jobs:
 
       - name: Client protocol conformance gate
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
-        run: cargo test -p chariox-kernel client_protocol_conformance -- --nocapture
+        # The kernel contains provider processes in a cgroup of its own.
+        run: scripts/ci/delegated.sh cargo test -p chariox-kernel client_protocol_conformance -- --nocapture
 
       - name: Release session project assignment regression
         if: matrix.suite == 'workspace' && matrix.part == 'release'
@@ -299,15 +300,17 @@ jobs:
 
       - name: Test workspace packages and kernel integration
         if: matrix.suite == 'workspace' && matrix.part == 'tests'
+        # The kernels these tests start contain provider processes in a cgroup of their own.
         run: >-
-          python3 scripts/ci/run-rust-tests.py workspace
+          scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py workspace
           --workspace-command cargo test --workspace --exclude chariox-kernel --locked --no-fail-fast
         env:
           RUST_MIN_STACK: 16777216
 
       - name: Test kernel library shard
         if: matrix.suite == 'kernel'
-        run: python3 scripts/ci/run-rust-tests.py kernel --shard "$TEST_SHARD" --shards 3
+        # The kernel contains provider processes in a cgroup of its own.
+        run: scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py kernel --shard "$TEST_SHARD" --shards 3
         env:
           TEST_SHARD: ${{ matrix.shard }}
           RUST_MIN_STACK: 16777216
@@ -317,7 +320,7 @@ jobs:
         # MP-08/MP-10/MP-11 (#933 review 8): the Linux kernel's XShm/x264
         # worker (unsafe FFI, sessions, C harnesses on a real Xvfb).
         run: |
-          cargo test -p chariox-kernel --lib --features native-display display_native
+          scripts/ci/delegated.sh cargo test -p chariox-kernel --lib --features native-display display_native
           node --test apps/browser-display/native-capture-*.test.mjs scripts/native-display-runtime.test.mjs scripts/native-codec-runtime.test.mjs
         env:
           CHARIOX_BROWSER_DISPLAY_SOFTWARE: '1'

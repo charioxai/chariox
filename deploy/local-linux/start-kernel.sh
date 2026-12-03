@@ -3,16 +3,16 @@
 #   start-kernel.sh KERNEL
 # Prepares the App cgroup domain, then execs KERNEL in its place, so the domain
 # exists before the kernel can start any App (it starts enabled Apps at once).
-# systemd places this process in the unit supervisor
+# systemd places this process in the unit's kernel
 # subgroup, so the unit cgroup has no processes of its own. Enabling controllers
 # there from an ExecStartPre instead makes systemd 259 fail to spawn the main
 # process (EBUSY).
 set -euo pipefail
 [[ $# -eq 1 ]] || { echo "usage: start-kernel.sh KERNEL" >&2; exit 2; }
 self=$(sed -n 's/^0:://p' /proc/self/cgroup)
-[[ "$self" == */chariox-kernel.service/supervisor ]] \
-  || { echo "start-kernel: expected the unit's supervisor cgroup, got $self" >&2; exit 1; }
-unit=/sys/fs/cgroup${self%/supervisor}
+[[ "$self" == */chariox-kernel.service/kernel ]] \
+  || { echo "start-kernel: expected the unit's kernel cgroup, got $self" >&2; exit 1; }
+unit=/sys/fs/cgroup${self%/kernel}
 [[ -O "$unit/cgroup.subtree_control" ]] || { echo "start-kernel: $unit is not delegated to $(id -un)" >&2; exit 1; }
 echo "+cpu +memory +pids" > "$unit/cgroup.subtree_control"
 if [[ -d "$unit/apps" ]]; then

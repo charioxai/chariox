@@ -264,6 +264,10 @@ if [[ "\${1:-}" == cp ]]; then
 fi
 if [[ "\${1:-}" == exec ]]; then
   command_line=" $* "
+  if [[ "\${@: -2:1}" == id && "\${@: -1}" == -u ]]; then
+    printf '1001\\n'
+    exit 0
+  fi
   if [[ "\${5:-}" == python3 && "\${6:-}" == -c && "$command_line" == *profileProcessCount* ]]; then
     case "$CHARIOX_TEST_BROWSER_DISPOSITION" in
       clear) printf '%s\\n' '{"disposition":"clear","profileProcessCount":0}' ;;

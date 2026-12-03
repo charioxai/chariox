@@ -13,51 +13,103 @@ use serde_json::Value;
 use super::handover::{wake_pair, LineReader};
 use crate::error::DaemonError;
 
-struct ClaudeOwnedChild {
+pub(super) struct ClaudeOwnedChild {
     child: ClaudeChild,
-    #[cfg(unix)]
-    signals: crate::runtime::owned_process_signals::OwnedProcessSignals,
+    /// Holds the child and everything it started, in any session or group.
+    /// None only for a child the previous program started outside a run.
+    run: Option<crate::runtime::process_resources::Run>,
 }
 
 impl ClaudeOwnedChild {
-    fn new(mut child: ClaudeChild) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        let signals = match match &child {
-            ClaudeChild::Started(child) => {
-                crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(child)
-            }
-            ClaudeChild::Adopted { pid, .. } => {
-                crate::runtime::owned_process_signals::OwnedProcessSignals::for_pid(*pid)
-            }
-        } {
-            Ok(signals) => signals,
-            Err(error) => {
-                // The spawn handle still owns this exact unreaped child.
-                child.kill_and_wait();
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            child,
-            #[cfg(unix)]
-            signals,
-        })
+    pub(super) fn new(
+        child: ClaudeChild,
+        run: Option<crate::runtime::process_resources::Run>,
+    ) -> Self {
+        Self { child, run }
     }
 
-    fn poll_stop(&mut self) -> std::io::Result<bool> {
-        // Nothing is killed until the tree is confirmed stopped; pending until it has exited.
-        #[cfg(unix)]
-        let ended = self.signals.retire_owned_processes()?;
-        #[cfg(not(unix))]
-        if self.child.try_wait()?.is_none() {
+    /// `whole_run`: a Stop ends the run with every job the agent detached. A
+    /// restart ends Claude and what still descends from it; the jobs it
+    /// detached stay in the run, which the released watch holds. The run's
+    /// record chooses the members once and waits for exactly those, and says
+    /// when Claude may be reaped: a retry never starts from Claude's PID.
+    fn poll_stop(&mut self, whole_run: bool) -> std::io::Result<bool> {
+        use crate::runtime::process_resources::{EndKind, EndPoll};
+        let Some(run) = &self.run else {
+            if self.child.try_wait()?.is_none() {
+                self.child.kill_and_wait();
+            }
+            return Ok(self.child.try_wait()?.is_some());
+        };
+        run.request_end(match whole_run {
+            true => EndKind::Whole,
+            false => EndKind::Selective {
+                leader: self.child.id(),
+            },
+        });
+        let ended = run.poll_end() == EndPoll::Ended;
+        if !run.may_reap() {
+            return Ok(false);
+        }
+        if ended && self.child.try_wait()?.is_none() {
+            // Its run's end is over, so Claude itself was outside it: still
+            // this program's unreaped child, it is ended by its PID.
             self.child.kill_and_wait();
         }
-        let exited = self.child.try_wait()?.is_some();
-        #[cfg(unix)]
-        return Ok(exited && ended);
-        #[cfg(not(unix))]
-        Ok(exited)
+        Ok(ended && self.child.try_wait()?.is_some())
     }
+}
+
+impl ClaudeOwnedChild {
+    /// Claude's exit, reaped only once its run's record allows
+    /// (`Run::may_reap`): until then the unreaped process is the witness for
+    /// its group and session (macOS), whose members are noted first.
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let Some(run) = &self.run else {
+            return self.child.try_wait();
+        };
+        let observed = self.child.observe()?;
+        #[cfg(test)]
+        tests::after_observation(self.child.id());
+        match observed {
+            ChildExit::Reaped(status) => Ok(Some(status)),
+            // Running when observed: one exiting since then is reaped only
+            // by a later call, which asks the record first.
+            ChildExit::Running => Ok(None),
+            ChildExit::Exited if run.may_reap() => self.child.try_wait(),
+            ChildExit::Exited => Ok(None),
+        }
+    }
+}
+
+/// Claude's process as observed without reaping it.
+enum ChildExit {
+    Running,
+    /// Exited and still unreaped.
+    Exited,
+    /// Reaped already, with the status kept then.
+    Reaped(ExitStatus),
+}
+
+/// Whether this program's unreaped child `pid` exited, observed without
+/// reaping it. A child that is not this program's to wait for (ECHILD) is an
+/// error, never an exit.
+fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    // SAFETY: siginfo_t is plain data the kernel fills.
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    // SAFETY: one child by its PID, observed with WNOWAIT so it stays unreaped.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result == 0 {
+        return Ok(info.si_signo != 0);
+    }
+    Err(std::io::Error::last_os_error())
 }
 
 struct ClaudeProcessOwnership {
@@ -83,9 +135,9 @@ pub(crate) struct ClaudePollLeaseGate {
 }
 
 impl ClaudeRuntimeProcess {
-    pub(super) fn new(child: ClaudeChild) -> std::io::Result<Self> {
-        Ok(Self(Arc::new(Mutex::new(ClaudeProcessOwnership {
-            current: Arc::new(Mutex::new(ClaudeOwnedChild::new(child)?)),
+    pub(super) fn new(child: ClaudeOwnedChild) -> Self {
+        Self(Arc::new(Mutex::new(ClaudeProcessOwnership {
+            current: Arc::new(Mutex::new(child)),
             abort_child: None,
             prompt_abort_context: None,
             retiring: false,
@@ -93,7 +145,7 @@ impl ClaudeRuntimeProcess {
             cleanup_pending: Arc::default(),
             #[cfg(test)]
             poll_lease_gate: None,
-        }))))
+        })))
     }
 
     fn current(&self) -> Arc<Mutex<ClaudeOwnedChild>> {
@@ -135,6 +187,19 @@ impl ClaudeRuntimeProcess {
             .clone()
     }
 
+    /// The current child's run fails its next `times` freezes.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn freezes_fail_for_test(&self, times: usize) {
+        if let Some(run) = &self
+            .current()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .run
+        {
+            run.freezes_fail_for_test(times);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn retiring_for_test(&self) -> bool {
         self.0
@@ -156,22 +221,7 @@ impl ClaudeRuntimeProcess {
         let mut child = child
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        #[cfg(unix)]
-        {
-            let pid = child.child.id();
-            child.signals.refresh().inspect_err(|error| {
-                crate::logging::warn_with_fields(
-                    "daemon.provider.claude_process",
-                    "Claude ownership refresh failed before child status observation",
-                    serde_json::json!({
-                        "claude_pid": pid,
-                        "error_kind": format!("{:?}", error.kind()),
-                        "os_error": error.raw_os_error(),
-                    }),
-                );
-            })?;
-        }
-        child.child.try_wait()
+        child.try_wait()
     }
 
     pub(crate) fn capture_prompt_abort(&self) -> std::io::Result<()> {
@@ -182,15 +232,6 @@ impl ClaudeRuntimeProcess {
         if ownership.abort_child.is_none() {
             ownership.abort_child = Some(ownership.current.clone());
         }
-        #[cfg(unix)]
-        ownership
-            .abort_child
-            .as_ref()
-            .expect("abort child was retained")
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .signals
-            .refresh()?;
         Ok(())
     }
 
@@ -248,13 +289,13 @@ impl ClaudeRuntimeProcess {
         let mut stopped = child
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .poll_stop()?;
+            .poll_stop(true)?;
         if ownership.retiring && !Arc::ptr_eq(&child, &ownership.current) {
             stopped &= ownership
                 .current
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .poll_stop()?;
+                .poll_stop(true)?;
         }
         if !stopped {
             return Err(std::io::Error::new(
@@ -268,7 +309,7 @@ impl ClaudeRuntimeProcess {
 
     pub(super) fn replace_with<T>(
         &self,
-        spawn: impl FnOnce() -> Result<(ClaudeChild, T), DaemonError>,
+        spawn: impl FnOnce() -> Result<(ClaudeOwnedChild, T), DaemonError>,
     ) -> Result<T, DaemonError> {
         // Admission and retirement share this lock: a cancelled leased actor
         // cannot start another child after cancellation releases the turn.
@@ -283,10 +324,6 @@ impl ClaudeRuntimeProcess {
             });
         }
         let (child, result) = spawn()?;
-        let child = ClaudeOwnedChild::new(child).map_err(|error| DaemonError::LocalTransport {
-            operation: "claude_capture_replacement_process",
-            message: error.to_string(),
-        })?;
         ownership.current = Arc::new(Mutex::new(child));
         Ok(result)
     }
@@ -300,7 +337,7 @@ impl ClaudeRuntimeProcess {
                 self.current()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .poll_stop()
+                    .poll_stop(false)
             };
             match result {
                 Ok(true) => return,
@@ -322,36 +359,6 @@ impl ClaudeRuntimeProcess {
         self.stop_until_exited(false);
     }
 
-    pub(super) fn release_detached_jobs(
-        &self,
-        resources: &crate::runtime::process_resources::ProcessDomain,
-    ) -> std::io::Result<()> {
-        if !resources.is_released() {
-            return Err(std::io::Error::other(
-                "the agent has not accepted the detached jobs",
-            ));
-        }
-        let ownership = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if ownership.retiring
-            || ownership.abort_child.is_some()
-            || ownership.prompt_abort_context.is_some()
-        {
-            // Cancellation still owes physical settlement of its captured tree.
-            return Ok(());
-        }
-        #[cfg(unix)]
-        ownership
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .signals
-            .release_detached_jobs()?;
-        Ok(())
-    }
-
     pub(crate) fn begin_retirement(&self) {
         self.0
             .lock()
@@ -368,6 +375,31 @@ pub(super) enum ClaudeRuntimeMessage {
     Stdout(Value),
     StdoutParseError(String),
     Stderr(String),
+}
+
+#[cfg(test)]
+type SpawnPause = (mpsc::Sender<()>, Receiver<()>);
+#[cfg(test)]
+static PAUSE_AFTER_SPAWN: Mutex<Option<SpawnPause>> = Mutex::new(None);
+
+/// The next Claude child stops right after its OS spawn and record, before its
+/// setup, says so, and goes on when released. Only for a test run in a process
+/// of its own: every spawn of the process consults it.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn pause_next_spawn_after_start_for_test() -> (Receiver<()>, mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *PAUSE_AFTER_SPAWN.lock().unwrap() = Some((entered_tx, release_rx));
+    (entered_rx, release_tx)
+}
+
+#[cfg(test)]
+fn pause_after_spawn_for_test() {
+    let pause = PAUSE_AFTER_SPAWN.lock().unwrap().take();
+    if let Some((entered, release)) = pause {
+        let _ = entered.send(());
+        let _ = release.recv();
+    }
 }
 
 #[allow(
@@ -387,7 +419,7 @@ pub(super) fn spawn_claude_child(
     output_notifier: &crate::provider::output_ready::ProviderEventNotifier,
 ) -> Result<
     (
-        ClaudeChild,
+        ClaudeOwnedChild,
         ChildStdin,
         ClaudeOutput,
         crate::runtime::process_resources::ProcessDomain,
@@ -400,6 +432,12 @@ pub(super) fn spawn_claude_child(
                 operation,
                 message: error.to_string(),
             }
+        })?;
+    let run = prepared
+        .run()
+        .map_err(|error| DaemonError::LocalTransport {
+            operation,
+            message: error.to_string(),
         })?;
     #[cfg(unix)]
     let inner_program = program;
@@ -455,7 +493,8 @@ pub(super) fn spawn_claude_child(
             Ok(())
         });
     }
-    let mut child = crate::process_spawn::spawn_command(command).map_err(|error| {
+    // The child joins its run before it execs: whatever it starts is inside.
+    let mut child = crate::process_spawn::spawn_command(command, &run).map_err(|error| {
         DaemonError::LocalTransport {
             operation,
             message: format!("failed to start Claude Code for `{provider_run_id}`: {error}"),
@@ -470,11 +509,14 @@ pub(super) fn spawn_claude_child(
             "operation": operation,
         }),
     );
-    let resources = match prepared.start(child.id()) {
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let mut child = ClaudeOwnedChild::new(ClaudeChild::started(child), Some(run));
+    #[cfg(test)]
+    pause_after_spawn_for_test();
+    let resources = match prepared.start(child.child.id()) {
         Ok(resources) => resources,
         Err(error) => {
-            let _ = child.kill();
-            let _ = child.bounded_wait();
+            child.child.kill_and_wait();
             return Err(DaemonError::LocalTransport {
                 operation,
                 message: error.to_string(),
@@ -482,29 +524,20 @@ pub(super) fn spawn_claude_child(
         }
     };
     resources.bind_key(provider_run_id);
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| DaemonError::LocalTransport {
-            operation,
-            message: "Claude Code did not expose stdin".to_string(),
-        })?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| DaemonError::LocalTransport {
-            operation,
-            message: "Claude Code did not expose stdout".to_string(),
-        })?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| DaemonError::LocalTransport {
-            operation,
-            message: "Claude Code did not expose stderr".to_string(),
-        })?;
-    let mut child = ClaudeChild::Started(child);
+    let stdin = stdin.ok_or_else(|| DaemonError::LocalTransport {
+        operation,
+        message: "Claude Code did not expose stdin".to_string(),
+    })?;
+    let stdout = stdout.ok_or_else(|| DaemonError::LocalTransport {
+        operation,
+        message: "Claude Code did not expose stdout".to_string(),
+    })?;
+    let stderr = stderr.ok_or_else(|| DaemonError::LocalTransport {
+        operation,
+        message: "Claude Code did not expose stderr".to_string(),
+    })?;
     let output = child
+        .child
         .start_output(
             stdout.into(),
             Vec::new(),
@@ -526,7 +559,11 @@ pub(super) fn spawn_claude_child(
 /// The Claude Code process: started by this kernel program, or started by the
 /// previous one and inherited across a hot reload (still this process's child).
 pub(super) enum ClaudeChild {
-    Started(Child),
+    Started {
+        child: Child,
+        /// Kept once reaped: the PID may name another process after that.
+        status: Option<ExitStatus>,
+    },
     Adopted {
         pid: u32,
         status: Option<ExitStatus>,
@@ -534,16 +571,28 @@ pub(super) enum ClaudeChild {
 }
 
 impl ClaudeChild {
+    pub(super) fn started(child: Child) -> Self {
+        Self::Started {
+            child,
+            status: None,
+        }
+    }
+
     pub(super) fn id(&self) -> u32 {
         match self {
-            Self::Started(child) => child.id(),
+            Self::Started { child, .. } => child.id(),
             Self::Adopted { pid, .. } => *pid,
         }
     }
 
     pub(super) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         match self {
-            Self::Started(child) => child.try_wait(),
+            Self::Started { child, status } => {
+                if status.is_none() {
+                    *status = child.try_wait()?;
+                }
+                Ok(*status)
+            }
             Self::Adopted { pid, status } => {
                 if status.is_none() {
                     *status = reap(*pid, libc::WNOHANG)?;
@@ -551,6 +600,18 @@ impl ClaudeChild {
                 Ok(*status)
             }
         }
+    }
+
+    /// The child's state, never reaping it.
+    fn observe(&self) -> std::io::Result<ChildExit> {
+        let (Self::Started { status, .. } | Self::Adopted { status, .. }) = self;
+        if let Some(status) = status {
+            return Ok(ChildExit::Reaped(*status));
+        }
+        Ok(match exited_unreaped(self.id())? {
+            true => ChildExit::Exited,
+            false => ChildExit::Running,
+        })
     }
 
     pub(super) fn start_output(
@@ -575,9 +636,9 @@ impl ClaudeChild {
 
     fn kill_and_wait(&mut self) {
         match self {
-            Self::Started(child) => {
+            Self::Started { child, status } => {
                 let _ = child.kill();
-                let _ = child.bounded_wait();
+                *status = child.bounded_wait().ok();
             }
             Self::Adopted { pid, status } => {
                 unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
@@ -691,4 +752,85 @@ pub(super) fn write_json_line(stdin: &mut ChildStdin, value: &Value) -> Result<(
             operation: "claude_write_stdin",
             message: error.to_string(),
         })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::{ClaudeChild, ClaudeOwnedChild};
+    use crate::runtime::process_resources::{EndKind, Run};
+    use std::cell::RefCell;
+
+    /// What a test runs right after Claude was observed, with its PID.
+    type Hook = Box<dyn FnOnce(u32)>;
+
+    thread_local! {
+        static AFTER_OBSERVATION: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    /// Runs the hook a test set for the moment after Claude was observed.
+    pub(super) fn after_observation(pid: u32) {
+        if let Some(hook) = AFTER_OBSERVATION.with(|hook| hook.borrow_mut().take()) {
+            hook(pid);
+        }
+    }
+
+    /// Whether `pid` exited and is still unreaped.
+    fn unreaped_exit(pid: u32) -> bool {
+        super::exited_unreaped(pid).unwrap_or(false)
+    }
+
+    /// Claude observed running and exiting right after is not reaped by that
+    /// poll: its run's record has not allowed the reap, and the unreaped
+    /// process stays the witness of its group and session.
+    #[test]
+    fn a_claude_exiting_between_its_observation_and_the_reap_stays_unreaped_until_its_record_allows(
+    ) {
+        let run = Run::new("claude-observed-running").unwrap();
+        let mut command = std::process::Command::new("/bin/sleep");
+        command
+            .arg("300")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = crate::process_spawn::spawn_command(command, &run).unwrap();
+        let pid = child.id();
+        let mut owned = ClaudeOwnedChild::new(ClaudeChild::started(child), Some(run.clone()));
+        // An end asked for and not yet over: the record does not allow the reap.
+        run.request_end(EndKind::Whole);
+        assert!(
+            !run.may_reap(),
+            "the record allowed the reap before the end"
+        );
+        AFTER_OBSERVATION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|pid: u32| {
+                // SAFETY: the test's own child, unreaped.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !unreaped_exit(pid) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }))
+        });
+        let polled = owned.try_wait().unwrap();
+        let still_unreaped = unreaped_exit(pid);
+        let next = owned.try_wait().unwrap();
+        run.end();
+        let reaped = owned.try_wait().unwrap();
+        assert!(
+            polled.is_none(),
+            "Claude was reaped before its record allowed it"
+        );
+        assert!(
+            still_unreaped,
+            "Claude exited between the observation and the reap and was reaped"
+        );
+        assert!(
+            next.is_none(),
+            "Claude was reaped while its run's end was still pending"
+        );
+        assert!(
+            reaped.is_some(),
+            "Claude was not reaped once its end was over"
+        );
+    }
 }

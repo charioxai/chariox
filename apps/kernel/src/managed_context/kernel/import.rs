@@ -1369,12 +1369,14 @@ fn probe_runtime_version(
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
-    configure_child_process_group(&mut command);
+    let run = contained(&mut command, "probe target runtime version")?;
     let mut child = command
         .spawn()
         .map_err(|error| import_io_error("probe target runtime version", error))?;
+    run.started(child.id());
     let status = wait_for_child(
         &mut child,
+        &run,
         "probe target runtime version",
         &root,
         RUNTIME_PROBE_TIMEOUT,
@@ -1458,12 +1460,14 @@ fn run_install_command(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    configure_child_process_group(command);
+    let run = contained(command, operation)?;
     let mut child = command
         .spawn()
         .map_err(|error| import_io_error(operation, error))?;
+    run.started(child.id());
     let status = wait_for_child(
         &mut child,
+        &run,
         operation,
         budget_root,
         INSTALL_TIMEOUT,
@@ -1535,6 +1539,7 @@ fn create_private_output_file(path: &Path) -> Result<File, DaemonError> {
 
 fn wait_for_child(
     child: &mut Child,
+    run: &crate::runtime::process_resources::Run,
     operation: &'static str,
     budget_root: &Path,
     timeout: Duration,
@@ -1542,19 +1547,17 @@ fn wait_for_child(
     maximum_entries: u64,
     allow_python_venv_symlink: bool,
 ) -> Result<ExitStatus, DaemonError> {
-    let mut signals =
-        crate::runtime::owned_process_signals::OwnedProcessSignals::for_session_child(child)
-            .map_err(|error| import_io_error(operation, error))?;
     let started = std::time::Instant::now();
     loop {
-        signals
-            .refresh()
-            .map_err(|error| import_io_error(operation, error))?;
         match child_exited_without_reaping(child) {
             Ok(true) => {
-                if let Err(error) = signals.kill_group() {
-                    terminate_child_tree(child, &mut signals);
-                    return Err(import_io_error(operation, error));
+                // What it left running ends with its run before it is reaped.
+                if !run.end() {
+                    terminate_child_tree(child, run);
+                    return Err(import_io_error(
+                        operation,
+                        io::Error::other("its processes have not exited"),
+                    ));
                 }
                 let status = child
                     .bounded_wait()
@@ -1569,7 +1572,7 @@ fn wait_for_child(
             }
             Ok(false) => {}
             Err(error) => {
-                terminate_child_tree(child, &mut signals);
+                terminate_child_tree(child, run);
                 return Err(import_io_error(operation, error));
             }
         }
@@ -1579,11 +1582,11 @@ fn wait_for_child(
             maximum_entries,
             allow_python_venv_symlink,
         ) {
-            terminate_child_tree(child, &mut signals);
+            terminate_child_tree(child, run);
             return Err(error);
         }
         if started.elapsed() >= timeout {
-            terminate_child_tree(child, &mut signals);
+            terminate_child_tree(child, run);
             return Err(import_error(format!("{operation} timed out")));
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1613,10 +1616,16 @@ fn child_exited_without_reaping(child: &mut Child) -> io::Result<bool> {
     child.try_wait().map(|status| status.is_some())
 }
 
+/// Its own run, which the command joins before exec, in a session of its
+/// own: all it starts ends with it.
 #[cfg(unix)]
-fn configure_child_process_group(command: &mut Command) {
+fn contained(
+    command: &mut Command,
+    operation: &'static str,
+) -> Result<crate::runtime::process_resources::Run, DaemonError> {
     use std::os::unix::process::CommandExt;
-    // An exclusive session proves fast reparented descendants while the leader is retained.
+    let run = crate::runtime::process_resources::Run::new("managed-import")
+        .map_err(|error| import_io_error(operation, error))?;
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() < 0 {
@@ -1626,21 +1635,23 @@ fn configure_child_process_group(command: &mut Command) {
             }
         });
     }
+    run.join(command);
+    Ok(run)
 }
 
 #[cfg(not(unix))]
-fn configure_child_process_group(_command: &mut Command) {}
+fn contained(
+    _command: &mut Command,
+    operation: &'static str,
+) -> Result<crate::runtime::process_resources::Run, DaemonError> {
+    crate::runtime::process_resources::Run::new("managed-import")
+        .map_err(|error| import_io_error(operation, error))
+}
 
-fn terminate_child_tree(
-    child: &mut Child,
-    signals: &mut crate::runtime::owned_process_signals::OwnedProcessSignals,
-) {
-    if signals.kill_group().is_err() {
-        let _ = signals.kill_owned_processes();
-    }
-    if signals.kill_child().is_ok() {
-        let _ = child.bounded_wait();
-    }
+fn terminate_child_tree(child: &mut Child, run: &crate::runtime::process_resources::Run) {
+    run.end();
+    let _ = child.kill();
+    let _ = child.bounded_wait();
 }
 
 struct TemporaryDirectoryCleanup(PathBuf);
@@ -2055,7 +2066,6 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn mp11_review_import_retains_exited_session_leader_until_child_cleanup() {
-        use crate::runtime::owned_process_signals::OwnedProcessSignals;
         let root = test_root("exited-parent-descendant");
         fs::create_dir_all(&root).unwrap();
         let release = root.join("release");
@@ -2064,20 +2074,20 @@ mod tests {
         command.arg("-c").arg(
             "sleep 30 & printf '%s' $! > \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.01; done; exit 0",
         ).arg("mp11-fixture").arg(&pid_file).arg(&release);
-        configure_child_process_group(&mut command);
+        let run = contained(&mut command, "test exited parent").unwrap();
         let child = command.spawn().unwrap();
+        run.started(child.id());
         // A separate retained guard cleans the fixture even if the regression fails.
-        struct Cleanup(Child, OwnedProcessSignals, PathBuf);
+        struct Cleanup(Child, crate::runtime::process_resources::Run, PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = self.1.kill_group();
-                let _ = self.1.kill_child();
+                self.1.end();
+                let _ = self.0.kill();
                 let _ = self.0.wait();
                 let _ = fs::remove_dir_all(&self.2);
             }
         }
-        let signals = OwnedProcessSignals::for_child(&child).unwrap();
-        let mut cleanup = Cleanup(child, signals, root.clone());
+        let mut cleanup = Cleanup(child, run, root.clone());
         let started = std::time::Instant::now();
         while !pid_file.exists() || fs::read_to_string(&pid_file).unwrap().is_empty() {
             assert!(started.elapsed() < Duration::from_secs(5));
@@ -2087,15 +2097,16 @@ mod tests {
             .unwrap()
             .parse::<u32>()
             .unwrap();
-        cleanup.1.refresh().unwrap();
         fs::write(&release, "release parent").unwrap();
         while !child_exited_without_reaping(&mut cleanup.0).unwrap() {
             assert!(started.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(1));
         }
         // The import's new guard has never seen the child attached to its parent.
+        let run = cleanup.1.clone();
         let status = wait_for_child(
             &mut cleanup.0,
+            &run,
             "test exited parent",
             &root,
             Duration::from_secs(5),

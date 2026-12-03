@@ -58,6 +58,8 @@ if (args[0] === "inspect") {
   process.exit(0);
 }
 if (args[0] === "ps") { console.log("chariox-download-reserve-fixture"); process.exit(0); }
+if (args[0] === "exec" && args.at(-2) === "id" && args.at(-1) === "-u") { console.log("1001"); process.exit(0); }
+if (args[0] === "run" && args.includes("nsenter")) process.exit(0);
 if (args[0] === "exec" && args.includes("python3")) {
   console.log(JSON.stringify({ disposition: "clear", profileProcessCount: 0 }));
   process.exit(0);

@@ -1,5 +1,5 @@
-//! One run of a watcher's script: its own session with a claim, so a later kernel can end what
-//! it left; bounded time, output and line length; its reports handed over one line at a time.
+//! One run of a watcher's script: its own session and run, whose cgroup path a later kernel
+//! life reads to end what it left; bounded time, output and line length; its reports handed over one line at a time.
 use super::contract::{parse_line, Input, Report};
 use crate::local::WatcherManifest;
 use crate::runtime::bounded_process::AsyncChildOwner;
@@ -20,7 +20,10 @@ pub(crate) struct RunSpec {
     pub dir: PathBuf,
     pub manifest: WatcherManifest,
     pub input: Input,
-    pub claim: String,
+    /// Where the run's cgroup path is kept while it runs, so a later kernel
+    /// life ends what this one left (`end_run_left_by_an_earlier_life`); none
+    /// for a dry run.
+    pub run_record: Option<PathBuf>,
     /// The longest a poll or dry run may take; a stream runs until it ends or is stopped, and
     /// commits at each cursor line.
     pub limit: Option<Duration>,
@@ -40,6 +43,26 @@ pub(crate) enum RunEnd {
     Stopped,
 }
 
+/// What an earlier kernel life left of a watcher's run, by the cgroup path
+/// recorded at `record`, ends before the watcher runs again: whether it is
+/// gone. Until it is, the record stays and the watcher does not run.
+pub(crate) fn end_run_left_by_an_earlier_life(record: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    match std::fs::read_to_string(record) {
+        Ok(path) => {
+            if !crate::runtime::process_resources::Run::end_recorded(std::path::Path::new(
+                path.trim(),
+            )) {
+                return false;
+            }
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return false,
+        Err(_) => {}
+    }
+    let _ = std::fs::remove_file(record);
+    true
+}
+
 /// Runs the script once. `report` gets each line in order; an error it returns fails the run.
 pub(crate) async fn run(
     spec: RunSpec,
@@ -54,10 +77,6 @@ pub(crate) async fn run(
     let mut command = crate::process_spawn::async_command(&spec.manifest.command[0]);
     command
         .args(&spec.manifest.command[1..])
-        .env(
-            crate::runtime::owned_process_signals::CLAIM_VARIABLE,
-            &spec.claim,
-        )
         .current_dir(&spec.dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -73,8 +92,9 @@ pub(crate) async fn run(
             Ok(())
         });
     }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
+    // All the script starts, in any session, is in its run and ends with it.
+    let script_run = match crate::runtime::process_resources::Run::new("watcher") {
+        Ok(run) => run,
         Err(e) => {
             return failed(
                 format!("{} could not start: {e}", spec.manifest.command[0]),
@@ -82,7 +102,37 @@ pub(crate) async fn run(
             )
         }
     };
-    let pid = child.id();
+    #[cfg(unix)]
+    script_run.join_async(&mut command);
+    // Recorded before the script exists: a later kernel life ends what an
+    // earlier one left only by this record.
+    #[cfg(target_os = "linux")]
+    if let Some(record) = &spec.run_record {
+        if let Err(e) = std::fs::write(record, script_run.path().as_os_str().as_encoded_bytes()) {
+            return failed(
+                format!(
+                    "{} could not start: its run could not be recorded: {e}",
+                    spec.manifest.command[0]
+                ),
+                String::new(),
+            );
+        }
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(record) = &spec.run_record {
+                let _ = std::fs::remove_file(record);
+            }
+            return failed(
+                format!("{} could not start: {e}", spec.manifest.command[0]),
+                String::new(),
+            );
+        }
+    };
+    if let Some(pid) = child.id() {
+        script_run.started(pid);
+    }
     if let Some(mut stdin) = child.stdin.take() {
         // A cursor can be larger than a pipe holds; a script that never reads must not stall.
         tokio::spawn(async move {
@@ -120,16 +170,14 @@ pub(crate) async fn run(
         Err(reason) => Err(reason),
     };
     if outcome.is_err() {
-        if let Some(pid) = pid {
-            crate::runtime::process_health::terminate_process_tree(pid);
-        }
+        script_run.end();
         let _ = child.supervised_wait().await;
     }
     // What the script left in the background ends with its run.
-    let _ = crate::runtime::owned_process_signals::OwnedProcessSignals::end_claimed_tree(
-        &spec.claim,
-        None,
-    );
+    script_run.end();
+    if let Some(record) = &spec.run_record {
+        let _ = std::fs::remove_file(record);
+    }
     let output = match stderr {
         Some(reader) => {
             let abort = reader.abort_handle();
