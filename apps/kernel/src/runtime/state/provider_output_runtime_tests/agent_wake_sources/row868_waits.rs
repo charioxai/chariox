@@ -190,6 +190,76 @@ async fn the_persons_cancel_stops_a_handed_over_command_and_tells_the_agent() {
     assert!(status.is_some(), "the person's cancel stopped the command");
 }
 
+/// The person's cancel keeps its hold on the command's tree through the TERM grace: a command that
+/// ends on TERM leaves a child that ignores it re-parented, and the KILL still reaches that child.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_persons_cancel_kills_a_child_the_command_left_behind_on_term() {
+    use crate::runtime::state::adopted_process_wake::identity;
+    let team = team_with("row868-cancel-grace", None, false).await;
+    let scratch = crate::test_support::TestWorktree::new("row868-cancel-grace-pid");
+    let pid_file = scratch.path().join("child.pid");
+    let mut command = command_of_run(
+        &team,
+        &format!(
+            "trap 'exit 0' TERM; sh -c 'trap \"\" TERM; echo $$ > {}; exec sleep 60' & wait",
+            pid_file.display()
+        ),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let child = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+        {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the command started its child"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // The child is `sleep` once it has exec'd.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !identity::arguments(child)
+        .first()
+        .is_some_and(|program| program == "sleep")
+    {
+        assert!(std::time::Instant::now() < deadline, "the child runs sleep");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let child_start = identity::stat(child).unwrap().start_ticks;
+    let answer = team
+        .runtime
+        .adopt_handed_over_process(&team.task, &run(&team), command.id(), "the build".into())
+        .unwrap();
+    let wake = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_wake(answer["wake_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(team
+        .runtime
+        .adopted_process_wake_driver
+        .as_ref()
+        .unwrap()
+        .stop_command(&wake));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while identity::running(child, child_start) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let survived = identity::running(child, child_start);
+    identity::signal(child, child_start, libc::SIGKILL);
+    let _ = command.wait();
+    assert!(
+        !survived,
+        "the KILL after the grace reached the child the command left behind"
+    );
+}
+
 #[tokio::test]
 async fn path_3_a_declared_wait_ends_when_the_next_turn_starts_and_holds_no_message() {
     let team = team_with("row868-declared", None, false).await;

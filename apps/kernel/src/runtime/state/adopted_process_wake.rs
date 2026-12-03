@@ -437,13 +437,22 @@ impl AdoptedProcessDriver {
         let Ok(detail) = Self::detail(wake) else {
             return false;
         };
-        if !identity::signal_tree(detail.pid, detail.start_ticks, libc::SIGTERM) {
+        let members = identity::tree_of(detail.pid, detail.start_ticks);
+        if members.is_empty() {
             return false;
+        }
+        for &(pid, start_ticks) in &members {
+            identity::signal(pid, start_ticks, libc::SIGTERM);
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 tokio::time::sleep(STOP_GRACE).await;
-                identity::signal_tree(detail.pid, detail.start_ticks, libc::SIGKILL);
+                // The command may have ended on TERM and left a child that ignores it re-parented
+                // away from it: the KILL goes to every process the TERM went to, by its identity,
+                // and to what is below each of them now.
+                for (pid, start_ticks) in identity::still_of(&members) {
+                    identity::signal(pid, start_ticks, libc::SIGKILL);
+                }
             });
         }
         true

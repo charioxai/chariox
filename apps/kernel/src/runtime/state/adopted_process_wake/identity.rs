@@ -215,20 +215,47 @@ pub(crate) fn signal(pid: u32, start_ticks: u64, signal: libc::c_int) -> bool {
     }
 }
 
-/// Signals `pid` and every process below it, each by its own identity. False when `pid` is no
-/// longer the process that had `start_ticks`.
-pub(crate) fn signal_tree(pid: u32, start_ticks: u64, sig: libc::c_int) -> bool {
+/// A process by its PID and the start time it had when it was read.
+pub(crate) type Identity = (u32, u64);
+
+/// `pid` and every live process below it, deepest first, each with its identity; empty when `pid`
+/// is no longer the process that had `start_ticks`.
+pub(crate) fn tree_of(pid: u32, start_ticks: u64) -> Vec<Identity> {
     if !running(pid, start_ticks) {
-        return false;
+        return Vec::new();
     }
+    tree_of_with(pid, &parents())
+}
+
+/// Those of `members` that are still the processes they were, with every live process now below
+/// one of them. A member whose parent ended was re-parented, and is still found by its identity.
+pub(crate) fn still_of(members: &[Identity]) -> Vec<Identity> {
     let parents = parents();
-    for member in tree(pid, &parents) {
-        let Some(identity) = stat(member) else {
-            continue;
-        };
-        signal(member, identity.start_ticks, sig);
+    let mut found = BTreeSet::new();
+    for &(pid, start_ticks) in members {
+        if running(pid, start_ticks) {
+            found.extend(tree_of_with(pid, &parents));
+        }
     }
-    true
+    found.into_iter().collect()
+}
+
+fn tree_of_with(pid: u32, parents: &HashMap<u32, u32>) -> Vec<Identity> {
+    tree(pid, parents)
+        .into_iter()
+        .filter_map(|member| Some((member, stat(member).filter(|s| !s.ended)?.start_ticks)))
+        .collect()
+}
+
+/// Signals `pid` and every process below it, each by its own identity. False when `pid` is no
+/// longer the process that had `start_ticks`. Tests end the trees they start with it.
+#[cfg(test)]
+pub(crate) fn signal_tree(pid: u32, start_ticks: u64, sig: libc::c_int) -> bool {
+    let members = tree_of(pid, start_ticks);
+    for &(member, start_ticks) in &members {
+        signal(member, start_ticks, sig);
+    }
+    !members.is_empty()
 }
 
 #[cfg(test)]
