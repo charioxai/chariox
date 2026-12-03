@@ -448,11 +448,33 @@ export function bootstrap() {
             : false;
           if (values.length > 0 || changedDefault) hasData = true;
           entries.push({ name, index, kind: 'select-multiple', values });
+        } else if (type === 'select-one') {
+          const optionList = el.options !== undefined && el.options !== null ? Array.from(el.options) : null;
+          const selectedIndex = typeof el.selectedIndex === 'number' && Number.isInteger(el.selectedIndex)
+            ? el.selectedIndex
+            : (optionList ? optionList.findIndex(opt => Boolean(opt?.selected)) : -1);
+          let defaultSelectedIndex = -1;
+          if (optionList) {
+            for (let k = optionList.length - 1; k >= 0; k--) {
+              if (optionList[k]?.defaultSelected === true) {
+                defaultSelectedIndex = k;
+                break;
+              }
+            }
+            if (defaultSelectedIndex === -1 && !(typeof el.size === 'number' && el.size > 1)) {
+              defaultSelectedIndex = optionList.findIndex(opt =>
+                opt && !opt.disabled && !(opt.parentElement?.tagName === 'OPTGROUP' && opt.parentElement.disabled));
+            }
+          }
+          const value = typeof el.value === 'string' ? el.value : '';
+          const selectChanged = optionList
+            ? selectedIndex !== defaultSelectedIndex
+            : value.length > 0;
+          if (value.length > 0 || selectChanged) hasData = true;
+          entries.push({ name, index, kind: 'select-one', value, selectedIndex });
         } else if (typeof el.value === 'string') {
           const defaultValue = typeof el.defaultValue === 'string' ? el.defaultValue : '';
-          const selectChanged = type === 'select-one' && el.options !== undefined && el.options !== null
-            && Array.from(el.options).some(opt => typeof opt.defaultSelected === 'boolean' && Boolean(opt.selected) !== opt.defaultSelected);
-          if (el.value.length > 0 || el.value !== defaultValue || selectChanged) hasData = true;
+          if (el.value.length > 0 || el.value !== defaultValue) hasData = true;
           entries.push({ name, index, kind: 'value', value: el.value });
         }
       }

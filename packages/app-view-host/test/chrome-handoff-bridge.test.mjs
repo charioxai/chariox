@@ -848,6 +848,111 @@ test('automatic form capture preserves positional repeated slots and prototype-n
   });
 });
 
+test('automatic form capture preserves cleared single-select (-1) as sole control and distinguishes empty-valued option', async t => {
+  // Form 1: sole single-select with NO explicit `selected` attribute; defaults to first enabled option (index 0),
+  // then cleared by app to `selectedIndex = -1`.
+  const clearedSelectDoc = {
+    forms: [
+      {
+        id: 'sole-cleared-select',
+        elements: [
+          {
+            name: 'priority',
+            type: 'select-one',
+            value: '',
+            selectedIndex: -1,
+            options: [
+              { value: 'low', selected: false, defaultSelected: false, disabled: false },
+              { value: 'high', selected: false, defaultSelected: false, disabled: false },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const clearedPrepares = [];
+  const clearedFrame = createWiredPage(
+    t,
+    async (method, input) => {
+      if (method === 'chariox.view.prepareReady') clearedPrepares.push(input);
+      return { ok: true };
+    },
+    { document: clearedSelectDoc },
+  );
+
+  await clearedFrame.send({ type: BEFORE_UPDATE, handoff_id: 'h-sel-clear', generation: '1', next_generation: '2', deadline_ms: 5000 });
+  await waitFor(() => clearedPrepares.length === 1, 'cleared single-select captured');
+  assert.equal(clearedPrepares[0].ok, true);
+  assert.ok(clearedPrepares[0].draft, 'clearing sole single-select to -1 must produce a draft');
+  assert.deepEqual(JSON.parse(clearedPrepares[0].draft.draft), {
+    forms: [
+      {
+        id: 'sole-cleared-select',
+        entries: [{ name: 'priority', index: 0, kind: 'select-one', value: '', selectedIndex: -1 }],
+      },
+    ],
+  });
+  clearedFrame.close();
+
+  // Form 2: compare an explicitly selected empty-valued `<option value="">` (selectedIndex 0)
+  // against a cleared select (`selectedIndex: -1`) in the same form.
+  const emptyVsClearedDoc = {
+    forms: [
+      {
+        id: 'compare-selects',
+        elements: [
+          {
+            name: 'empty_selected',
+            type: 'select-one',
+            value: '',
+            selectedIndex: 0,
+            options: [
+              { value: '', selected: true, defaultSelected: false, disabled: false },
+              { value: 'a', selected: false, defaultSelected: true, disabled: false },
+            ],
+          },
+          {
+            name: 'none_selected',
+            type: 'select-one',
+            value: '',
+            selectedIndex: -1,
+            options: [
+              { value: '', selected: false, defaultSelected: false, disabled: false },
+              { value: 'a', selected: false, defaultSelected: false, disabled: false },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const comparePrepares = [];
+  const compareFrame = createWiredPage(
+    t,
+    async (method, input) => {
+      if (method === 'chariox.view.prepareReady') comparePrepares.push(input);
+      return { ok: true };
+    },
+    { document: emptyVsClearedDoc },
+  );
+
+  await compareFrame.send({ type: BEFORE_UPDATE, handoff_id: 'h-sel-compare', generation: '1', next_generation: '2', deadline_ms: 5000 });
+  await waitFor(() => comparePrepares.length === 1, 'empty vs cleared selects captured');
+  assert.equal(comparePrepares[0].ok, true);
+  assert.deepEqual(JSON.parse(comparePrepares[0].draft.draft), {
+    forms: [
+      {
+        id: 'compare-selects',
+        entries: [
+          { name: 'empty_selected', index: 0, kind: 'select-one', value: '', selectedIndex: 0 },
+          { name: 'none_selected', index: 0, kind: 'select-one', value: '', selectedIndex: -1 },
+        ],
+      },
+    ],
+  });
+});
+
 test('reserved chrome calls forward canonical method names and sanitized payloads even via raw chariox.call or direct serveCalls', async t => {
   const received = [];
   const rig = createWiredPage(t, async (method, input) => {
