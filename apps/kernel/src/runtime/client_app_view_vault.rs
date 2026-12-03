@@ -559,7 +559,9 @@ impl ClientAppViewVaultRegistry {
     }
 
     /// Extracts explicit Vault field provenance for an invocation whose input references
-    /// Vault-filled handles, filled field names, or Vault-marked inputs within `scope`.
+    /// Vault-filled handles, Vault placeholder tokens, exact filled secrets, or trusted
+    /// Vault-fill metadata within `scope`. Ordinary manual inputs (e.g. `{"pin": "9999"}`)
+    /// never activate an earlier Vault fill of the same field name.
     pub fn invocation_provenance_for_input(
         &self,
         scope: &VaultMaskScopeKey,
@@ -588,6 +590,34 @@ impl ClientAppViewVaultRegistry {
             return InvocationVaultProvenance::default();
         }
         invocation_provenance_from_value(&provenance, input)
+    }
+
+    /// Returns active Vault-filled field provenance for `scope` so unstructured `app_view_state`
+    /// error messages on a view holding filled Vault secrets mask value-only echoes without
+    /// affecting unrelated views or non-Vault invocations.
+    pub fn view_error_provenance(&self, scope: &VaultMaskScopeKey) -> InvocationVaultProvenance {
+        let records = {
+            let inner = self.inner.lock().expect("app view vault registry poisoned");
+            inner
+                .mask_provenance
+                .get(scope)
+                .map(|p| p.records.clone())
+                .unwrap_or_default()
+        };
+        InvocationVaultProvenance { records }
+    }
+
+    /// Returns active Vault-filled field provenance across active views of
+    /// `(owner_id, installation_id)` for unstructured `app_view_state` error messages.
+    pub fn installation_error_provenance(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+    ) -> InvocationVaultProvenance {
+        let provenance = self.installation_provenance(owner_id, installation_id);
+        InvocationVaultProvenance {
+            records: provenance.records,
+        }
     }
 
     /// Deterministically masks active non-trivial Vault-filled echoes (exact, JSON-escaped,
@@ -669,8 +699,8 @@ impl ClientAppViewVaultRegistry {
                 .cloned()
                 .unwrap_or_default()
         };
-        let active: Vec<&FilledFieldRecord> = invocation.records.iter().collect();
-        scrub_json_value_scoped(value, &provenance, &active);
+        let invocation_records: Vec<&FilledFieldRecord> = invocation.records.iter().collect();
+        scrub_json_value_scoped(value, &provenance, &[], &invocation_records, true);
     }
 
     /// Provenance-scoped JSON masking across all active Desktop views of `(owner_id, installation_id)`.
@@ -697,8 +727,8 @@ impl ClientAppViewVaultRegistry {
         value: &mut Value,
     ) {
         let provenance = self.installation_provenance(owner_id, installation_id);
-        let active: Vec<&FilledFieldRecord> = invocation.records.iter().collect();
-        scrub_json_value_scoped(value, &provenance, &active);
+        let invocation_records: Vec<&FilledFieldRecord> = invocation.records.iter().collect();
+        scrub_json_value_scoped(value, &provenance, &[], &invocation_records, true);
     }
 
     fn installation_provenance(
@@ -849,6 +879,42 @@ fn replace_bounded_token(text: &str, secret: &str) -> String {
     out
 }
 
+/// Replaces `secret` inside a matched field key/descriptor value even when immediately adjacent
+/// to identifier characters (e.g. `"PIN4829"` -> `"PIN[masked:vault]"`). For all-digit secrets,
+/// enforces non-digit boundaries so numeric superstrings like `"48290"` remain untouched.
+fn replace_matched_field_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    if !secret.bytes().all(|b| b.is_ascii_digit()) {
+        return text.replace(secret, VAULT_MASK_PLACEHOLDER);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find(secret) {
+        let start = cursor + rel;
+        let end = start + secret.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_digit());
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_digit());
+        if before_ok && after_ok {
+            out.push_str(&text[cursor..start]);
+            out.push_str(VAULT_MASK_PLACEHOLDER);
+            cursor = end;
+        } else {
+            out.push_str(&text[cursor..end]);
+            cursor = end;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 fn mask_text_with_provenance(text: &str, provenance: &VaultScopeProvenance) -> String {
     if text.is_empty() || provenance.is_empty() {
         return text.to_string();
@@ -904,6 +970,57 @@ fn push_unique_record(out: &mut Vec<FilledFieldRecord>, record: &FilledFieldReco
     }
 }
 
+fn object_has_explicit_vault_flag(map: &serde_json::Map<String, Value>) -> bool {
+    map.get("__charioxVaultFilled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || map
+            .get("vaultFilled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || map
+            .get("vault_filled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+/// True only when `val` explicitly carries a Vault fill signal for `record` (the canonical
+/// `[masked:vault]` placeholder, `record.field_handle`, the exact filled secret value, or an
+/// object with explicit Vault-fill metadata). Ordinary manual inputs such as `"9999"` return false.
+fn value_carries_vault_fill_for_record(val: &Value, record: &FilledFieldRecord) -> bool {
+    match val {
+        Value::String(text) => {
+            text == VAULT_MASK_PLACEHOLDER
+                || text.contains(&record.field_handle)
+                || text == &record.secret_value
+        }
+        Value::Number(num) => num.to_string() == record.secret_value,
+        Value::Object(child) => {
+            if object_has_explicit_vault_flag(child) {
+                return true;
+            }
+            let has_matching_handle = [
+                "fieldHandle",
+                "field_handle",
+                "handle",
+                "vaultHandle",
+                "vault_handle",
+            ]
+            .iter()
+            .filter_map(|k| child.get(*k).and_then(Value::as_str))
+            .any(|h| h == record.field_handle);
+            if has_matching_handle {
+                return true;
+            }
+            ["value", "text"]
+                .iter()
+                .filter_map(|k| child.get(*k))
+                .any(|v| value_carries_vault_fill_for_record(v, record))
+        }
+        _ => false,
+    }
+}
+
 fn collect_invocation_provenance(
     value: &Value,
     provenance: &VaultScopeProvenance,
@@ -924,6 +1041,7 @@ fn collect_invocation_provenance(
         }
         Value::Object(map) => {
             let mut matched_on_obj = false;
+            // 1. Explicit registered field handle on this object.
             for key in [
                 "fieldHandle",
                 "field_handle",
@@ -940,6 +1058,10 @@ fn collect_invocation_provenance(
                     }
                 }
             }
+            let explicit_flag = object_has_explicit_vault_flag(map);
+            // 2. Field descriptor object (`{"name": "pin", ...}`): associate with `record` ONLY
+            // when the descriptor carries explicit Vault-fill metadata or a Vault placeholder /
+            // matching secret value — never for an ordinary manual value like `{"name":"pin","value":"9999"}`.
             for key in [
                 "name",
                 "field",
@@ -951,24 +1073,19 @@ fn collect_invocation_provenance(
                 if let Some(name) = map.get(key).and_then(Value::as_str) {
                     for record in &provenance.records {
                         if record.field_name == name {
-                            push_unique_record(out, record);
-                            matched_on_obj = true;
+                            let descriptor_vault_filled = explicit_flag
+                                || ["value", "text"]
+                                    .iter()
+                                    .filter_map(|k| map.get(*k))
+                                    .any(|v| value_carries_vault_fill_for_record(v, record));
+                            if descriptor_vault_filled {
+                                push_unique_record(out, record);
+                                matched_on_obj = true;
+                            }
                         }
                     }
                 }
             }
-            let explicit_flag = map
-                .get("__charioxVaultFilled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || map
-                    .get("vaultFilled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                || map
-                    .get("vault_filled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
             if explicit_flag && !matched_on_obj {
                 for record in &provenance.records {
                     push_unique_record(out, record);
@@ -976,11 +1093,14 @@ fn collect_invocation_provenance(
             }
             for (key, val) in map {
                 for record in &provenance.records {
-                    if record.field_handle == *key || record.field_name == *key {
+                    if record.field_handle == *key
+                        || (record.field_name == *key
+                            && value_carries_vault_fill_for_record(val, record))
+                    {
                         push_unique_record(out, record);
                     }
                 }
-                if matches!(key.as_str(), "fields" | "vaultFields" | "vault_fields") {
+                if matches!(key.as_str(), "vaultFields" | "vault_fields") {
                     if let Some(arr) = val.as_array() {
                         for elem in arr {
                             if let Some(name) = elem.as_str() {
@@ -1004,18 +1124,7 @@ fn object_has_explicit_vault_marker_or_handle(
     map: &serde_json::Map<String, Value>,
     provenance: &VaultScopeProvenance,
 ) -> bool {
-    let explicit_marker = map
-        .get("__charioxVaultFilled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || map
-            .get("vaultFilled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        || map
-            .get("vault_filled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
+    let explicit_marker = object_has_explicit_vault_flag(map)
         || map.get("vaultHandle").and_then(Value::as_str).is_some()
         || map.get("vault_handle").and_then(Value::as_str).is_some();
     if explicit_marker {
@@ -1075,15 +1184,44 @@ fn is_descriptor_identity_key(key: &str) -> bool {
     )
 }
 
+/// Keys that carry unstructured validation/diagnostic feedback inside structured JSON results
+/// from a Vault-filled invocation (e.g. `{"detail": "Rejected value: 4829"}`). Ordinary data
+/// keys such as `"order_id"` are excluded so unrelated fields are never blanketed.
+fn is_diagnostic_text_key(key: &str) -> bool {
+    matches!(
+        key,
+        "error"
+            | "errors"
+            | "message"
+            | "detail"
+            | "details"
+            | "reason"
+            | "errorMessage"
+            | "error_message"
+            | "validationError"
+            | "validation_error"
+            | "warning"
+            | "warnings"
+            | "diagnostic"
+            | "diagnostics"
+    )
+}
+
 fn scrub_json_value_scoped(
     value: &mut Value,
     provenance: &VaultScopeProvenance,
-    active_records: &[&FilledFieldRecord],
+    field_records: &[&FilledFieldRecord],
+    invocation_records: &[&FilledFieldRecord],
+    allow_invocation_leaf: bool,
 ) {
     match value {
         Value::String(text) => {
             let mut scrubbed = mask_text_with_provenance(text, provenance);
-            for record in active_records {
+            // Under an explicitly matched field key/descriptor, replace occurrences of that
+            // field's exact filled secret even when immediately adjacent to identifier characters
+            // (e.g. `"PIN4829"` -> `"PIN[masked:vault]"`), while keeping numeric superstrings
+            // like `"48290"` and unrelated values like `"9999"` untouched.
+            for record in field_records {
                 if scrubbed == record.secret_value {
                     scrubbed = VAULT_MASK_PLACEHOLDER.to_string();
                     break;
@@ -1092,21 +1230,40 @@ fn scrub_json_value_scoped(
                     let variants = secret_mask_variants(&record.secret_value);
                     scrubbed = mask_text_with_variants(&scrubbed, &variants);
                 }
-                scrubbed = replace_bounded_token(&scrubbed, &record.secret_value);
+                scrubbed = replace_matched_field_secret(&scrubbed, &record.secret_value);
+            }
+            if allow_invocation_leaf {
+                for record in invocation_records {
+                    if scrubbed == record.secret_value {
+                        scrubbed = VAULT_MASK_PLACEHOLDER.to_string();
+                        break;
+                    }
+                    if record.secret_value.len() >= MIN_RAW_ECHO_MASK_BYTES {
+                        let variants = secret_mask_variants(&record.secret_value);
+                        scrubbed = mask_text_with_variants(&scrubbed, &variants);
+                    }
+                    scrubbed = replace_bounded_token(&scrubbed, &record.secret_value);
+                }
             }
             *text = scrubbed;
         }
         Value::Number(num) => {
-            if !active_records.is_empty() {
+            if !field_records.is_empty() {
                 let rendered = num.to_string();
-                if active_records.iter().any(|r| r.secret_value == rendered) {
+                if field_records.iter().any(|r| r.secret_value == rendered) {
                     *value = Value::String(VAULT_MASK_PLACEHOLDER.to_string());
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                scrub_json_value_scoped(item, provenance, active_records);
+                scrub_json_value_scoped(
+                    item,
+                    provenance,
+                    field_records,
+                    invocation_records,
+                    allow_invocation_leaf,
+                );
             }
         }
         Value::Object(map) => {
@@ -1137,41 +1294,62 @@ fn scrub_json_value_scoped(
                             if let Some(t) = child.get_mut("text") {
                                 *t = Value::String(VAULT_MASK_PLACEHOLDER.to_string());
                             }
-                            let mut child_active = active_records.to_vec();
+                            let mut child_field = field_records.to_vec();
                             for rec in handle_records {
-                                if !child_active.contains(&rec) {
-                                    child_active.push(rec);
+                                if !child_field.contains(&rec) {
+                                    child_field.push(rec);
                                 }
                             }
-                            scrub_json_value_scoped(val, provenance, &child_active);
+                            scrub_json_value_scoped(
+                                val,
+                                provenance,
+                                &child_field,
+                                invocation_records,
+                                false,
+                            );
                         }
                         _ => {
-                            let mut child_active = active_records.to_vec();
+                            let mut child_field = field_records.to_vec();
                             for rec in handle_records {
-                                if !child_active.contains(&rec) {
-                                    child_active.push(rec);
+                                if !child_field.contains(&rec) {
+                                    child_field.push(rec);
                                 }
                             }
-                            scrub_json_value_scoped(val, provenance, &child_active);
+                            scrub_json_value_scoped(
+                                val,
+                                provenance,
+                                &child_field,
+                                invocation_records,
+                                false,
+                            );
                         }
                     }
                     continue;
                 }
 
-                let mut child_active: Vec<&FilledFieldRecord> = active_records.to_vec();
+                let mut child_field: Vec<&FilledFieldRecord> = field_records.to_vec();
                 if !is_descriptor_identity_key(key) {
                     for rec in &descriptor_records {
-                        if !child_active.contains(rec) {
-                            child_active.push(*rec);
+                        if !child_field.contains(rec) {
+                            child_field.push(*rec);
                         }
                     }
                 }
                 for rec in provenance.records.iter().filter(|r| r.field_name == *key) {
-                    if !child_active.contains(&rec) {
-                        child_active.push(rec);
+                    if !child_field.contains(&rec) {
+                        child_field.push(rec);
                     }
                 }
-                scrub_json_value_scoped(val, provenance, &child_active);
+                // Only diagnostic/error text keys inherit invocation-level secret masking;
+                // ordinary sibling fields like `"order_id"` are never blanketed.
+                let child_allow_invocation = is_diagnostic_text_key(key);
+                scrub_json_value_scoped(
+                    val,
+                    provenance,
+                    &child_field,
+                    invocation_records,
+                    child_allow_invocation,
+                );
             }
         }
         _ => {}
@@ -1532,6 +1710,7 @@ mod tests {
         assert!(!key_inv.is_empty());
         let mut value_only_result = json!({
             "detail": "Rejected value: 4829",
+            "order_id": "4829",
             "code": 48290,
             "other": "9999"
         });
@@ -1540,8 +1719,20 @@ mod tests {
             value_only_result["detail"],
             "Rejected value: [masked:vault]"
         );
+        // Unrelated sibling keys such as `"order_id"` are never blanketed.
+        assert_eq!(value_only_result["order_id"], "4829");
         assert_eq!(value_only_result["code"], 48290);
         assert_eq!(value_only_result["other"], "9999");
+
+        // Same-view manual input `{"pin": "9999"}` must NEVER activate the earlier Vault fill
+        // `"4829"` for `"pin"`, leaving both `"order_id": "4829"` and `"pin": "9999"` untouched.
+        let manual_same_field_inv =
+            registry.invocation_provenance_for_input(&scope1, &json!({ "pin": "9999" }));
+        assert!(manual_same_field_inv.is_empty());
+        let mut manual_result = json!({ "order_id": "4829", "pin": "9999" });
+        registry.mask_invocation_json(&scope1, &manual_same_field_inv, &mut manual_result);
+        assert_eq!(manual_result["order_id"], "4829");
+        assert_eq!(manual_result["pin"], "9999");
 
         // Non-Vault invocation on the same view (even with free text mentioning "pin") carries
         // no invocation provenance, leaving `"Order 4829 failed"` untouched.
@@ -1564,21 +1755,49 @@ mod tests {
             "Rejected value: 4829"
         );
 
+        // View-scoped state error provenance masks value-only `app_view_state` errors on `view-1`
+        // without affecting `view-2`.
+        let state_err_prov1 = registry.view_error_provenance(&scope1);
+        assert_eq!(
+            registry.mask_invocation_text(
+                &scope1,
+                &state_err_prov1,
+                "Invalid value: 4829 (code 48290)"
+            ),
+            "Invalid value: [masked:vault] (code 48290)"
+        );
+        let state_err_prov2 = registry.view_error_provenance(&scope2);
+        assert!(state_err_prov2.is_empty());
+        assert_eq!(
+            registry.mask_invocation_text(&scope2, &state_err_prov2, "Order 4829 failed"),
+            "Order 4829 failed"
+        );
+
         // (b) Structured JSON results with formatted text under a matching key or field descriptor
-        // scrub the exact filled PIN token while preserving unrelated values (`9999`, `48290`,
-        // and non-matching field descriptors).
+        // scrub the exact filled PIN token (including adjacent-character formatting `"PIN4829"`)
+        // while preserving unrelated values (`9999`, `48290`, `"order_id": "4829"`, and non-matching
+        // field descriptors).
         let mut formatted = json!({
             "pin": "PIN 4829 rejected (code 48290)",
+            "order_id": "4829",
             "fields": [
                 { "name": "pin", "text": "Entered: 4829" },
+                { "name": "pin", "text": "PIN4829" },
                 { "name": "pin", "text": "Entered: 9999" },
                 { "name": "order", "text": "Order 4829" }
             ]
         });
         registry.mask_json_for_model(&scope1, &mut formatted);
         assert_eq!(formatted["pin"], "PIN [masked:vault] rejected (code 48290)");
+        assert_eq!(formatted["order_id"], "4829");
         assert_eq!(formatted["fields"][0]["text"], "Entered: [masked:vault]");
-        assert_eq!(formatted["fields"][1]["text"], "Entered: 9999");
-        assert_eq!(formatted["fields"][2]["text"], "Order 4829");
+        assert_eq!(formatted["fields"][1]["text"], "PIN[masked:vault]");
+        assert_eq!(formatted["fields"][2]["text"], "Entered: 9999");
+        assert_eq!(formatted["fields"][3]["text"], "Order 4829");
+
+        let mut adjacent_key = json!({ "pin": "PIN4829", "order_id": "4829" });
+        registry.mask_json_for_model(&scope1, &mut adjacent_key);
+        assert_eq!(adjacent_key["pin"], "PIN[masked:vault]");
+        assert_eq!(adjacent_key["order_id"], "4829");
     }
 }

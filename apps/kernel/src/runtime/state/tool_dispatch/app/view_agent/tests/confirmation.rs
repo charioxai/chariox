@@ -1256,6 +1256,29 @@ async fn tabless_desktop_user_view_routes_app_view_invoke_to_signed_confirmation
         format!("Invalid value for pin: {VAULT_MASK_PLACEHOLDER} (code 48290)")
     );
 
+    // Value-only `app_view_state` error on `filled_view` masks the active Vault-filled PIN,
+    // while `other_view` (no Vault fill in scope) keeps `"Order 4829 failed"` untouched.
+    backend::test_backend::serve_error(
+        &rig.session,
+        "view_state",
+        "validation_error",
+        "Invalid value: 4829",
+    );
+    let value_only_state_err = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            "chariox.app_view_state",
+            json!({ "view": filled_view.view_id }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        value_only_state_err.message,
+        format!("Invalid value: {VAULT_MASK_PLACEHOLDER}")
+    );
+
     backend::test_backend::serve_error(
         &rig.session,
         "view_state",
@@ -1268,7 +1291,7 @@ async fn tabless_desktop_user_view_routes_app_view_invoke_to_signed_confirmation
             &rig.run,
             &rig.agent,
             "chariox.app_view_state",
-            json!({ "view": filled_view.view_id }),
+            json!({ "view": other_view.view_id }),
         )
         .await
         .unwrap_err();
@@ -1727,14 +1750,17 @@ async fn tabless_desktop_view_carries_vault_provenance_to_value_only_errors_and_
     assert_eq!(other_view_err.message, "Rejected value: 9999");
 
     // (b) Structured JSON results with formatted text under a matching key or field descriptor
-    // scrub `"4829"` while leaving `"9999"` and unrelated descriptors untouched.
+    // scrub `"4829"` (including adjacent-character formatting `"PIN4829"`) while leaving `"9999"`,
+    // `"order_id": "4829"`, and unrelated descriptors untouched.
     backend::test_backend::serve(
         &rig.session,
         "view_state",
         json!({
-            "pin": "PIN 4829 rejected (code 48290)",
+            "pin": "PIN4829",
+            "order_id": "4829",
             "fields": [
                 { "name": "pin", "text": "Entered: 4829" },
+                { "name": "pin", "text": "PIN4829" },
                 { "name": "pin", "text": "Entered: 9999" },
                 { "name": "order", "text": "Order 4829" }
             ]
@@ -1750,22 +1776,64 @@ async fn tabless_desktop_view_carries_vault_provenance_to_value_only_errors_and_
         )
         .await
         .unwrap();
-    assert_eq!(
-        state["pin"],
-        format!("PIN {VAULT_MASK_PLACEHOLDER} rejected (code 48290)")
-    );
+    assert_eq!(state["pin"], format!("PIN{VAULT_MASK_PLACEHOLDER}"));
+    assert_eq!(state["order_id"], "4829");
     assert_eq!(
         state["fields"][0]["text"],
         format!("Entered: {VAULT_MASK_PLACEHOLDER}")
     );
-    assert_eq!(state["fields"][1]["text"], "Entered: 9999");
-    assert_eq!(state["fields"][2]["text"], "Order 4829");
+    assert_eq!(
+        state["fields"][1]["text"],
+        format!("PIN{VAULT_MASK_PLACEHOLDER}")
+    );
+    assert_eq!(state["fields"][2]["text"], "Entered: 9999");
+    assert_eq!(state["fields"][3]["text"], "Order 4829");
 
-    // Value-only JSON result from an invocation touching the Vault-filled handle also masks `"4829"`.
+    // Value-only `app_view_state` error on `filled_view` masks `"4829"`, while `other_view`
+    // remains untouched.
+    backend::test_backend::serve_error(
+        &rig.session,
+        "view_state",
+        "validation_error",
+        "Invalid value: 4829 (code 48290)",
+    );
+    let state_err = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            STATE,
+            json!({ "view": filled_view.view_id }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        state_err.message,
+        format!("Invalid value: {VAULT_MASK_PLACEHOLDER} (code 48290)")
+    );
+    let other_state_err = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            STATE,
+            json!({ "view": other_view.view_id }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(other_state_err.message, "Invalid value: 4829 (code 48290)");
+
+    // Value-only JSON diagnostic result from an invocation touching the Vault-filled handle masks
+    // `"4829"` in `"detail"` while leaving unrelated sibling keys (`"order_id": "4829"`) untouched.
     backend::test_backend::serve(
         &rig.session,
         "verify_pin",
-        json!({ "detail": "Rejected value: 4829", "code": 48290, "entered": "9999" }),
+        json!({
+            "detail": "Rejected value: 4829",
+            "order_id": "4829",
+            "code": 48290,
+            "entered": "9999"
+        }),
     );
     let inv_result = rig
         .runtime
@@ -1785,6 +1853,32 @@ async fn tabless_desktop_view_carries_vault_provenance_to_value_only_errors_and_
         inv_result["detail"],
         format!("Rejected value: {VAULT_MASK_PLACEHOLDER}")
     );
+    assert_eq!(inv_result["order_id"], "4829");
     assert_eq!(inv_result["code"], 48290);
     assert_eq!(inv_result["entered"], "9999");
+
+    // Same-view regression: after an earlier Vault fill on `"pin"` (`"4829"`), a manual action
+    // input `{"pin": "9999"}` must NOT activate the earlier Vault record, so both `"order_id": "4829"`
+    // and `"pin": "9999"` in the result remain completely unmasked.
+    backend::test_backend::serve(
+        &rig.session,
+        "verify_pin",
+        json!({ "order_id": "4829", "pin": "9999" }),
+    );
+    let manual_result = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            INVOKE,
+            json!({
+                "view": filled_view.view_id,
+                "action": "verify_pin",
+                "input": { "pin": "9999" },
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manual_result["order_id"], "4829");
+    assert_eq!(manual_result["pin"], "9999");
 }

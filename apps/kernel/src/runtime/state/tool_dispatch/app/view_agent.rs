@@ -425,7 +425,12 @@ impl KernelRuntimeState {
                 None,
             )
             .await;
-        let answer = self.scrub_answer_with_provenance(context, &invocation, answer);
+        let answer = self.scrub_answer_with_provenance(
+            context,
+            ViewAgentCallKind::Invoke,
+            &invocation,
+            answer,
+        );
         match answer {
             Ok(answer) => match answer["account"].as_str().filter(|label| !label.is_empty()) {
                 Some(label) => input[&declared.account] = json!(label),
@@ -1051,7 +1056,7 @@ impl KernelRuntimeState {
             self.invocation_vault_provenance(context, invoke.as_ref().map(|(_, input)| input));
         let answer = self.controller_call(context, kind, invoke, changes).await;
         self.ensure_context_current(context).await?;
-        self.scrub_answer_with_provenance(context, &invocation, answer)
+        self.scrub_answer_with_provenance(context, kind, &invocation, answer)
     }
 
     #[cfg(test)]
@@ -1062,6 +1067,7 @@ impl KernelRuntimeState {
     ) -> Result<Value, ViewError> {
         self.scrub_answer_with_provenance(
             context,
+            ViewAgentCallKind::Invoke,
             &crate::runtime::client_app_view_vault::InvocationVaultProvenance::default(),
             answer,
         )
@@ -1070,6 +1076,7 @@ impl KernelRuntimeState {
     fn scrub_answer_with_provenance(
         &self,
         context: &ViewContext,
+        kind: ViewAgentCallKind,
         invocation: &crate::runtime::client_app_view_vault::InvocationVaultProvenance,
         answer: Result<Value, ViewError>,
     ) -> Result<Value, ViewError> {
@@ -1097,7 +1104,7 @@ impl KernelRuntimeState {
                 ..error
             }),
         };
-        self.mask_desktop_vault_answer(context, invocation, scrubbed)
+        self.mask_desktop_vault_answer(context, kind, invocation, scrubbed)
     }
 
     async fn ensure_context_current(&self, context: &ViewContext) -> Result<(), ViewError> {

@@ -62,6 +62,7 @@ impl KernelRuntimeState {
     pub(super) fn mask_desktop_vault_answer(
         &self,
         context: &ViewContext,
+        kind: ViewAgentCallKind,
         invocation: &InvocationVaultProvenance,
         answer: Result<Value, ViewError>,
     ) -> Result<Value, ViewError> {
@@ -89,6 +90,23 @@ impl KernelRuntimeState {
                 Ok(value)
             }
             Err(error) => {
+                let state_error_provenance =
+                    matches!(kind, ViewAgentCallKind::State).then(|| match &context.host {
+                        ViewHost::User { owner, view_id, .. } => {
+                            let scope = VaultMaskScopeKey {
+                                owner_id: owner.clone(),
+                                installation_id: context.binding.installation.clone(),
+                                view_id: view_id.clone(),
+                            };
+                            vault.view_error_provenance(&scope)
+                        }
+                        ViewHost::Backend { .. } | ViewHost::Room => vault
+                            .installation_error_provenance(
+                                &context.binding.owner,
+                                &context.binding.installation,
+                            ),
+                    });
+                let err_provenance = state_error_provenance.as_ref().unwrap_or(invocation);
                 let message = match &context.host {
                     ViewHost::User { owner, view_id, .. } => {
                         let scope = VaultMaskScopeKey {
@@ -96,13 +114,13 @@ impl KernelRuntimeState {
                             installation_id: context.binding.installation.clone(),
                             view_id: view_id.clone(),
                         };
-                        vault.mask_invocation_text(&scope, invocation, &error.message)
+                        vault.mask_invocation_text(&scope, err_provenance, &error.message)
                     }
                     ViewHost::Backend { .. } | ViewHost::Room => vault
                         .mask_invocation_text_for_installation(
                             &context.binding.owner,
                             &context.binding.installation,
-                            invocation,
+                            err_provenance,
                             &error.message,
                         ),
                 };
@@ -264,7 +282,7 @@ impl KernelRuntimeState {
                 .await
             }
         };
-        self.mask_desktop_vault_answer(context, &invocation, result)
+        self.mask_desktop_vault_answer(context, kind, &invocation, result)
     }
 }
 
