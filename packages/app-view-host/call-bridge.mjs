@@ -45,7 +45,7 @@ const SAFE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const VAULT_MARKER_KEYS = new Set(['__charioxVaultFilled', 'vaultHandle', 'vault_handle', 'vaultFilled', 'vault_filled']);
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder('utf-8', { fatal: true });
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const callNumber = value => Number.isSafeInteger(value) && value >= 0;
@@ -85,9 +85,22 @@ export function scrubVaultFields(value) {
   return clean;
 }
 
+function hasAsciiControlChar(value) {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function cleanFooterText(value, maxLength, field) {
   if (typeof value !== 'string') throw coded('INVALID_FOOTER', `Footer ${field} must be a string`);
-  const trimmed = value.replace(/[\u0000-\u001F\u007F]/g, ' ').trim();
+  let cleaned = '';
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    cleaned += (code <= 0x1f || code === 0x7f) ? ' ' : value[i];
+  }
+  const trimmed = cleaned.trim();
   if (!trimmed) throw coded('INVALID_FOOTER', `Footer ${field} must not be empty`);
   if (trimmed.length > maxLength) throw coded('INVALID_FOOTER', `Footer ${field} exceeds ${maxLength} characters`);
   return trimmed;
@@ -244,12 +257,10 @@ function validateDraftPayload(raw, code) {
 
 export function validateReservedCall(method, input) {
   if (method === 'chariox.ui.setFooter') {
-    parseFooterInput(input);
-    return;
+    return { method: 'chariox.ui.setFooter', input: parseFooterInput(input) };
   }
   if (method === 'chariox.ui.setAgentPane' || method === 'chariox.ui.setAgentPanel') {
-    parseAgentPaneInput(input);
-    return;
+    return { method: 'chariox.ui.setAgentPane', input: parseAgentPaneInput(input) };
   }
   if (method === 'chariox.view.prepareReady') {
     if (!plain(input)) throw coded('INVALID_HANDOFF', 'prepareReady requires an object');
@@ -260,7 +271,7 @@ export function validateReservedCall(method, input) {
       throw coded('INVALID_HANDOFF', 'prepareReady ok must be a boolean');
     }
     if (input.draft !== undefined && input.draft !== null) validateDraftPayload(input.draft, 'INVALID_HANDOFF');
-    return;
+    return { method, input };
   }
   if (method === 'chariox.view.handoffApplied') {
     if (!plain(input)) throw coded('INVALID_HANDOFF_ACK', 'handoffApplied requires an object');
@@ -282,11 +293,12 @@ export function validateReservedCall(method, input) {
     if (ref !== undefined && ref !== null && readDraftRef(ref) === undefined) {
       throw coded('INVALID_HANDOFF_ACK', 'handoffApplied draft_ref is invalid');
     }
-    return;
+    return { method, input };
   }
   if (method === 'chariox.view.draftConflict') {
     if (!plain(input)) throw coded('INVALID_HANDOFF', 'draftConflict requires an object');
   }
+  return { method, input };
 }
 
 export function readDraftChunk(data) {
@@ -438,7 +450,7 @@ function readNavigateParams(raw) {
   for (const key of keys) {
     if (!key || key.length > 64 || key === '__proto__' || key === 'constructor' || key === 'prototype') return null;
     const value = raw[key];
-    if (typeof value !== 'string' || value.length > MAX_NAVIGATE_PARAM_CHARS || /[\u0000-\u001F\u007F]/.test(value)) return null;
+    if (typeof value !== 'string' || value.length > MAX_NAVIGATE_PARAM_CHARS || hasAsciiControlChar(value)) return null;
     clean[key] = value;
   }
   return clean;
@@ -457,7 +469,7 @@ export function readHostEvent(data) {
     const keys = Object.keys(data).sort().join();
     if (keys !== 'params,route,type' && keys !== 'route,type') return null;
     if (typeof data.route !== 'string' || !data.route || data.route.length > MAX_NAVIGATE_ROUTE_CHARS
-        || /[\u0000-\u001F\u007F]/.test(data.route)) return null;
+        || hasAsciiControlChar(data.route)) return null;
     const params = readNavigateParams(data.params);
     if (!params) return null;
     return { type: NAVIGATE, route: data.route, params };
@@ -670,9 +682,9 @@ export function serveCalls(port, call) {
     pending++;
     let answer;
     try {
-      validateReservedCall(request.method, request.input);
-      const resolvedInput = await resolveIncomingCallInput(request.method, request.input, assembler);
-      answer = answerOk(request.id, await call(request.method, resolvedInput));
+      const normalized = validateReservedCall(request.method, request.input);
+      const resolvedInput = await resolveIncomingCallInput(normalized.method, normalized.input, assembler);
+      answer = answerOk(request.id, await call(normalized.method, resolvedInput));
     } catch (error) {
       const { code, message } = failure(error);
       answer = answerError(request.id, code, message);
@@ -705,8 +717,9 @@ export function relayCalls(app, client) {
       if (plain(event.data) && event.data.type === CALL && callNumber(id)) app.postMessage(answerError(id, 'INVALID_CALL', 'The call is not a method name and a JSON input'));
       return;
     }
+    let normalized;
     try {
-      validateReservedCall(request.method, request.input);
+      normalized = validateReservedCall(request.method, request.input);
     } catch (error) {
       const { code, message } = failure(error);
       app.postMessage(answerError(request.id, code, message));
@@ -715,7 +728,7 @@ export function relayCalls(app, client) {
     if (waiting.size >= MAX_PENDING_CALLS) { app.postMessage(answerError(request.id, 'TOO_MANY_CALLS', 'The App has too many calls in flight')); return; }
     const hostId = next++;
     waiting.set(hostId, request.id);
-    client.postMessage({ type: CALL, id: hostId, method: request.method, input: request.input });
+    client.postMessage({ type: CALL, id: hostId, method: normalized.method, input: normalized.input });
   };
   client.onmessage = event => {
     if (plain(event.data) && event.data.type === HANDOFF_DRAFT_CHUNK) {

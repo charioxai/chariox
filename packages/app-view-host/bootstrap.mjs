@@ -52,7 +52,7 @@ export function bootstrap() {
   const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   const coded = (code, message) => Object.assign(new Error(message), { code });
   const utf8Encode = text => new TextEncoder().encode(text);
-  const utf8Decode = bytes => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  const utf8Decode = bytes => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   const toBase64 = bytes => {
     let binary = '';
     for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
@@ -135,7 +135,12 @@ export function bootstrap() {
 
   const cleanText = (value, maxLength, field) => {
     if (typeof value !== 'string') throw coded('INVALID_FOOTER', `Footer ${field} must be a string`);
-    const trimmed = value.replace(/[\u0000-\u001F\u007F]/g, ' ').trim();
+    let cleaned = '';
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      cleaned += (code <= 0x1f || code === 0x7f) ? ' ' : value[i];
+    }
+    const trimmed = cleaned.trim();
     if (!trimmed) throw coded('INVALID_FOOTER', `Footer ${field} must not be empty`);
     if (trimmed.length > maxLength) throw coded('INVALID_FOOTER', `Footer ${field} exceeds ${maxLength} characters`);
     return trimmed;
@@ -245,6 +250,15 @@ export function bootstrap() {
   const bufferedHandoffInputs = [];
   let currentInitialDraft = null;
   let pendingHandoffRestore = null;
+  let nextRestoreToken = 0;
+  const inFlightRestores = new Map();
+  const isRestoreActive = (handoffId, token) => inFlightRestores.get(handoffId)?.has(token) === true;
+  const clearRestoreToken = (handoffId, token) => {
+    const tokens = inFlightRestores.get(handoffId);
+    if (!tokens) return;
+    tokens.delete(token);
+    if (tokens.size === 0) inFlightRestores.delete(handoffId);
+  };
 
   // Bounded guest-side chunk assembler for incoming >192 KiB handoff-restore drafts.
   const incomingChunks = new Map();
@@ -391,29 +405,52 @@ export function bootstrap() {
     };
   };
 
+  const addFormFieldValue = (fields, name, value) => {
+    if (Object.prototype.hasOwnProperty.call(fields, name)) {
+      if (Array.isArray(fields[name])) fields[name].push(value);
+      else fields[name] = [fields[name], value];
+    } else {
+      fields[name] = value;
+    }
+  };
+
   const captureUnsubmittedForms = generation => {
     if (typeof document === 'undefined' || !document?.forms?.length) return null;
     const forms = [];
     for (let i = 0; i < document.forms.length; i++) {
       const form = document.forms[i];
-      const fields = {};
+      const fields = Object.create(null);
       let count = 0;
       const elements = form.elements ?? [];
       for (let j = 0; j < elements.length; j++) {
         const el = elements[j];
         if (!el || !el.name || el.disabled) continue;
+        if (el.name === '__proto__' || el.name === 'constructor' || el.name === 'prototype') continue;
         const type = typeof el.type === 'string' ? el.type.toLowerCase() : '';
         if (type === 'password' || type === 'file' || type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset') continue;
         if (el.__charioxVaultFilled === true || el.dataset?.charioxVaultFilled !== undefined
             || el.hasAttribute?.('data-chariox-vault-filled') || el.hasAttribute?.('data-vault-handle')) continue;
         if (type === 'checkbox' || type === 'radio') {
-          if (el.checked) { fields[el.name] = el.value ?? true; count++; }
+          if (el.checked) {
+            addFormFieldValue(fields, el.name, el.value ?? true);
+            count++;
+          }
+        } else if (type === 'select-multiple') {
+          const selected = el.selectedOptions
+            ? Array.from(el.selectedOptions, opt => opt.value)
+            : (el.options !== undefined && el.options !== null
+                ? Array.from(el.options).filter(opt => opt.selected).map(opt => opt.value)
+                : (typeof el.value === 'string' && el.value.length > 0 ? [el.value] : []));
+          for (const val of selected) {
+            addFormFieldValue(fields, el.name, val);
+            count++;
+          }
         } else if (typeof el.value === 'string' && el.value.length > 0) {
-          fields[el.name] = el.value;
+          addFormFieldValue(fields, el.name, el.value);
           count++;
         }
       }
-      if (count > 0) forms.push({ id: form.id || String(i), fields });
+      if (count > 0) forms.push({ id: form.id || String(i), fields: { ...fields } });
     }
     if (!forms.length) return null;
     return { entityId: '__chariox_forms__', baseRevision: generation, draft: { forms } };
@@ -437,7 +474,12 @@ export function bootstrap() {
       let captured = null;
       for (const handler of [...beforeUpdateHandlers]) {
         const result = await handler(context);
-        if (result !== undefined && result !== null) captured = result;
+        if (result !== undefined && result !== null) {
+          if (captured !== null) {
+            throw coded('MULTIPLE_DRAFTS', 'Multiple beforeUpdate handlers returned drafts; only one handler may return a draft');
+          }
+          captured = result;
+        }
       }
       if (captured === null) captured = captureUnsubmittedForms(generation);
       return captured;
@@ -462,6 +504,13 @@ export function bootstrap() {
 
   const handleHandoffRestore = async data => {
     const handoffId = data.handoff_id;
+    const token = ++nextRestoreToken;
+    let tokens = inFlightRestores.get(handoffId);
+    if (!tokens) {
+      tokens = new Set();
+      inFlightRestores.set(handoffId, tokens);
+    }
+    tokens.add(token);
     try {
       let draftText = data.draft ?? null;
       let totalBytes = typeof data.total_bytes === 'number' ? data.total_bytes : 0;
@@ -479,6 +528,7 @@ export function bootstrap() {
         if (digest && digest !== actualSha) throw coded('DRAFT_INTEGRITY_ERROR', 'Inline restore draft failed SHA-256 verification');
         digest = actualSha;
       }
+      if (!isRestoreActive(handoffId, token)) return;
       const draftRef = data.draft_ref ? Object.freeze({
         refId: data.draft_ref.refId ?? data.draft_ref.ref_id,
         totalBytes: data.draft_ref.totalBytes ?? data.draft_ref.total_bytes,
@@ -504,11 +554,14 @@ export function bootstrap() {
         notifyListeners(handoffListeners, restore);
       }
     } catch {
+      if (!isRestoreActive(handoffId, token)) return;
       await call('chariox.view.handoffApplied', {
         handoff_id: handoffId,
         draft_restored: false,
         applied_through_seq: -1,
       }).catch(() => {});
+    } finally {
+      clearRestoreToken(handoffId, token);
     }
   };
 
@@ -575,9 +628,11 @@ export function bootstrap() {
       }
       if (data.type === 'chariox.app-view.handoff-abort') {
         if (typeof data.handoff_id !== 'string' || !SAFE_ID_RE.test(data.handoff_id)) return;
+        inFlightRestores.delete(data.handoff_id);
         for (const [key, entry] of [...incomingChunks]) {
           if (entry.handoffId === data.handoff_id) dropIncomingDraft(key);
         }
+        if (currentInitialDraft?.handoffId === data.handoff_id) currentInitialDraft = null;
         if (pendingHandoffRestore?.handoffId === data.handoff_id) pendingHandoffRestore = null;
         for (let i = bufferedHandoffInputs.length - 1; i >= 0; i--) {
           if (bufferedHandoffInputs[i].handoffId === data.handoff_id) bufferedHandoffInputs.splice(i, 1);
