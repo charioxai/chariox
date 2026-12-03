@@ -270,6 +270,13 @@ impl KernelRuntimeState {
         self.tell_claimed(task, telling).await.map(drop)
     }
 
+    /// Whether a path asked to tell the parent of `task` while another path told it.
+    #[cfg(test)]
+    pub(super) fn telling_refused_for_test(&self, task: &AgentTaskExecution) -> bool {
+        self.task_work
+            .hold_refused(&format!("{TELL_PARENT}{}", task.task_id))
+    }
+
     /// The hold on telling the parent of `task`; none while another path tells it.
     fn hold_telling(&self, task: &AgentTaskExecution) -> Option<Telling> {
         let hold = self

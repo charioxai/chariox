@@ -79,8 +79,9 @@ fn told(t: &Tree, task: &AgentTaskExecution) -> usize {
 }
 
 /// The deadline's cleanup is cut short (as its time limit does) while the decision `p` held
-/// moves up to `g`, after the task's publication was claimed. The publisher tells `g` of the
-/// task from the claim, once, with no later ledger step to wake it.
+/// moves up to `g`, after the task's publication was claimed and the publisher the claim woke
+/// found it held and left it. The publisher tells `g` of the task from the claim, once, woken by
+/// the cut-short telling alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deadline_cut_short_while_a_decision_moves_up_still_tells_the_parent_once() {
     let (t, task, g_run) = deadline_over_a_held_decision("deadline-cut-short").await;
@@ -94,14 +95,18 @@ async fn a_deadline_cut_short_while_a_decision_moves_up_still_tells_the_parent_o
             .runtime
             .tick_agent_deadlines(crate::session::unix_epoch_ms());
         tokio::pin!(cleanup);
-        let claimed = async {
-            while !publication_claimed(&t, &task) {
+        // The claim's own commit woke the publisher, which left the claim the cleanup holds.
+        let left_to_the_cleanup = async {
+            while !(publication_claimed(&t, &task) && t.runtime.telling_refused_for_test(&task)) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
         tokio::select! {
             _ = &mut cleanup => panic!("the cleanup waits while the decision moves up to g"),
-            () = claimed => {}
+            () = left_to_the_cleanup => {}
+            () = tokio::time::sleep(Duration::from_secs(10)) => {
+                panic!("the publisher the claim woke finds the telling held")
+            }
         }
     }
     assert_eq!(told(&t, &task), 0, "cut short before g was told");

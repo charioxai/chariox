@@ -50,6 +50,9 @@ struct Admission {
     children_waiting: VecDeque<(String, Instant)>,
     /// Work its caller does on its own path (`hold`): it takes no place of the pools.
     held: BTreeSet<String>,
+    /// Holds asked for while another holder had them.
+    #[cfg(test)]
+    refused_holds: BTreeSet<String>,
 }
 
 /// Admits `key` to `running` (at most `WORK_AT_ONCE` pieces) in the turn order of `waiting`.
@@ -172,14 +175,16 @@ impl TaskWorkFlight {
             .admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        admission
-            .held
-            .insert(key.to_owned())
-            .then(|| TaskWorkClaim {
-                admission: Arc::clone(&self.admission),
-                child_place_freed: Arc::clone(&self.child_place_freed),
-                key: key.to_owned(),
-            })
+        let held = admission.held.insert(key.to_owned());
+        #[cfg(test)]
+        if !held {
+            admission.refused_holds.insert(key.to_owned());
+        }
+        held.then(|| TaskWorkClaim {
+            admission: Arc::clone(&self.admission),
+            child_place_freed: Arc::clone(&self.child_place_freed),
+            key: key.to_owned(),
+        })
     }
 
     /// Forgets the turns of the children turned away whose key starts with `kind` and that are
@@ -198,6 +203,16 @@ impl TaskWorkFlight {
     /// Returns when a place of the child work freed up while child work waited for one.
     pub(super) async fn child_place_freed(&self) {
         self.child_place_freed.notified().await;
+    }
+
+    /// Whether the hold on `key` was asked for while another holder had it.
+    #[cfg(test)]
+    pub(super) fn hold_refused(&self, key: &str) -> bool {
+        self.admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refused_holds
+            .contains(key)
     }
 
     #[cfg(test)]
