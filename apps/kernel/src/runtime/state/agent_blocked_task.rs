@@ -90,18 +90,45 @@ impl KernelRuntimeOwnedState {
     }
 }
 
+/// Who asks `agent resume` of an agent waiting on its question, and so which route answers it.
+enum QuestionAnswerer {
+    Person,
+    /// The agent that holds the card answers it in its own Room.
+    Holder,
+    /// Another agent the control check admitted answers through owner room reach.
+    RoomAgent,
+}
+
 /// A question is answered, not resumed: the refusal names the card and the commands that answer
-/// or stop it.
-fn question_refusal(agent: &crate::agent::AgentInstance, task: &AgentTaskExecution) -> String {
+/// or stop it, the ones the caller may run.
+fn question_refusal(
+    agent: &crate::agent::AgentInstance,
+    task: &AgentTaskExecution,
+    answerer: QuestionAnswerer,
+) -> String {
     let name = agent.alias().unwrap_or(agent.agent_ref());
     let question = crate::terminal::public_task_failure_reason(&task.reason);
     let card = super::agent_task_owner_interactions::question_card_id(task);
+    let room = agent.session_id();
+    let routes = match answerer {
+        QuestionAnswerer::Person => format!(
+            "Answer the card in the Room or run \
+             `chariox interaction answer {card} reply --reply \"<text>\"`. To end its task \
+             instead, answer `stop`: `chariox interaction answer {card} stop`."
+        ),
+        QuestionAnswerer::Holder => format!(
+            "You hold the card: answer it with `agent answer {card} <text>`. To end its task \
+             instead: `agent answer {card} stop`."
+        ),
+        QuestionAnswerer::RoomAgent => format!(
+            "You do not hold the card: read it with `room cards {room}` and answer it with \
+             `agent answer {card} <text> --room {room}`. To end its task instead: \
+             `agent answer {card} stop --room {room}`."
+        ),
+    };
     format!(
-        "{name} is not blocked: it waits for the answer to its question \
-         \"{question}\" (card {card}). Answer the card in the Room, run \
-         `chariox interaction answer {card} reply --reply \"<text>\"`, or from an agent \
-         `agent answer {card} <text>`. To end its task instead, answer `stop`: \
-         `chariox interaction answer {card} stop` or `agent answer {card} stop`."
+        "{name} is not blocked: it waits for the answer to its question \"{question}\" \
+         (card {card}). {routes}"
     )
 }
 
@@ -174,7 +201,21 @@ impl KernelRuntimeState {
         };
         let Some(task) = owned.blocked_task_for_command(agent.session_id(), agent.id())? else {
             if let Some(question) = owned.open_question_task(agent.session_id(), agent.id())? {
-                return Err(refused(question_refusal(agent, &question)));
+                let card = super::agent_task_owner_interactions::question_card_id(&question);
+                let answerer = match caller_agent_id {
+                    None => QuestionAnswerer::Person,
+                    Some(caller)
+                        if owned.pending_interactions.write().get(&card).is_some_and(
+                            |pending| {
+                                pending.holder == super::DecisionHolder::Agent(caller.to_owned())
+                            },
+                        ) =>
+                    {
+                        QuestionAnswerer::Holder
+                    }
+                    Some(_) => QuestionAnswerer::RoomAgent,
+                };
+                return Err(refused(question_refusal(agent, &question, answerer)));
             }
             return Err(refused(
                 "this agent has no blocked task and is not stopped by a usage limit",

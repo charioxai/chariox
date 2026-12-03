@@ -1251,8 +1251,8 @@ async fn a_recovery_task_raises_no_card_on_any_projection() {
 }
 
 // Row 638: `agent resume` / `agent resume cancel` on an agent whose only blocked task waits on its
-// question names the question card and how to answer it, the same words for the person and an
-// agent; an agent the control check refuses still gets only that refusal.
+// question names the question card and how the caller answers it; an agent the control check
+// refuses still gets only that refusal.
 #[tokio::test]
 async fn resume_of_an_agent_waiting_on_its_question_names_the_card_and_how_to_answer_it() {
     use crate::durable_state::agent_lifecycle::{Operation, Outcome};
@@ -1301,14 +1301,16 @@ async fn resume_of_an_agent_waiting_on_its_question_names_the_card_and_how_to_an
         assert!(
             !person.contains("has no blocked task")
                 && person.contains("Which branch should I use?")
-                && person.contains(&format!("agent answer {id} "))
+                && !person.contains("agent answer")
                 && person.contains(&format!("chariox interaction answer {id} ")),
             "{action:?}: {person}"
         );
-        assert_eq!(
-            refusal(Some(peer.clone()), action.clone()).await,
-            person,
-            "the agent command says what the CLI says"
+        // The person holds the card: the peer answers through owner room reach.
+        let peers = refusal(Some(peer.clone()), action.clone()).await;
+        assert!(
+            peers.contains("Which branch should I use?")
+                && peers.contains(&format!("agent answer {id} <text> --room {}", t.room)),
+            "{action:?}: {peers}"
         );
         let refused = refusal(Some(lower.clone()), action.clone()).await;
         assert!(!refused.contains(&id), "{action:?}: {refused}");
@@ -1329,4 +1331,159 @@ async fn resume_of_an_agent_waiting_on_its_question_names_the_card_and_how_to_an
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     panic!("the answer did not reach the waiting task");
+}
+
+// Review of #1903: the refusal gives each agent a command it may run. The holder of the question
+// card answers with `agent answer`; an agent the control check admits that does not hold the card
+// reads `room cards <room>` and answers with `--room`. Each command runs as printed, through the
+// Room command, as the agent it was given to.
+#[tokio::test]
+async fn resume_refusal_gives_each_agent_a_route_it_may_run() {
+    use crate::durable_state::agent_lifecycle::{Operation, Outcome};
+    let t = tree(
+        "blocked-question-routes",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let peer = t.agent_at("peer", None, AgentPermissionLevel::Yolo).await;
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity(t.app.clone(), 4);
+    let runtime = router.runtime_state();
+    let store = &runtime.owned.durable_state_store;
+    let ask = |agent: String| {
+        let (t, runtime) = (&t, &runtime);
+        async move {
+            let task = t.working_task_of(&agent);
+            let Outcome::Task(task) = store
+                .agent_lifecycle(Operation::BlockForQuestion {
+                    task: task.task_id,
+                    prompt: task.prompt_id,
+                    reason: "Which branch should I use?".into(),
+                    reply: None,
+                })
+                .unwrap()
+            else {
+                panic!("expected a blocked task");
+            };
+            runtime
+                .ensure_task_owner_interaction(task.clone())
+                .await
+                .unwrap();
+            task
+        }
+    };
+    let run = |who: String, command: String| {
+        let (router, app) = (&router, t.app.clone());
+        let room = t.room.clone();
+        async move {
+            let token = app
+                .lock()
+                .await
+                .providers()
+                .get_run_for_agent(&room, &who)
+                .unwrap()
+                .runtime_mcp_auth_token()
+                .unwrap()
+                .to_owned();
+            router
+                .dispatch_authenticated_runtime_tool_call(
+                    &token,
+                    "chariox.room.run_command",
+                    serde_json::json!({ "command": command }),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let refusal = |who: String, target: String| {
+        let run = &run;
+        async move {
+            let result = run(who, format!("agent resume {target}")).await;
+            assert!(
+                !result.ok,
+                "a question is answered, not resumed: {result:?}"
+            );
+            result.payload.to_string()
+        }
+    };
+    // The commands the refusal recommends, with a reply filled in.
+    let recommended = |refusal: &str| -> Vec<String> {
+        refusal
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|command| {
+                command.starts_with("room cards") || command.starts_with("agent answer")
+            })
+            .filter(|command| !command.contains(" stop"))
+            .map(|command| command.replace("<text>", "main"))
+            .collect()
+    };
+    let answered = |task: &AgentTaskExecution| {
+        let task_id = task.task_id.clone();
+        async move {
+            for _ in 0..100 {
+                if store.agent_task(&task_id).unwrap().unwrap().state != ExecutionState::Blocked {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            false
+        }
+    };
+
+    // c's question is held by its parent p: p gets the short command; g above it does not hold it
+    // and gets the --room route.
+    let task = ask(t.c.clone()).await;
+    let id = Tree::blocked_card_id(&task);
+    let above = refusal(t.g.clone(), t.c.clone()).await;
+    assert!(
+        above.contains(&format!("room cards {}", t.room))
+            && above.contains(&format!("agent answer {id} <text> --room {}", t.room)),
+        "{above}"
+    );
+    let holder = refusal(t.p.clone(), t.c.clone()).await;
+    let commands = recommended(&holder);
+    assert_eq!(commands, [format!("agent answer {id} main")], "{holder}");
+    for command in commands {
+        let result = run(t.p.clone(), command.clone()).await;
+        assert_eq!(
+            result.payload["response"]["status"], "answered",
+            "{command}: {result:?}"
+        );
+    }
+    assert!(
+        answered(&task).await,
+        "the holder's answer reached c's task"
+    );
+
+    // g's question is held by the person: the peer the control check admits gets the --room route.
+    let task = ask(t.g.clone()).await;
+    let id = Tree::blocked_card_id(&task);
+    let refused = refusal(peer.clone(), t.g.clone()).await;
+    let commands = recommended(&refused);
+    assert_eq!(
+        commands,
+        [
+            format!("room cards {}", t.room),
+            format!("agent answer {id} main --room {}", t.room)
+        ],
+        "{refused}"
+    );
+    let listed = run(peer.clone(), commands[0].clone()).await;
+    assert!(
+        listed.ok
+            && listed.payload["response"]["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|card| card["id"] == id.as_str() && card["answerable"] == true),
+        "{listed:?}"
+    );
+    let result = run(peer.clone(), commands[1].clone()).await;
+    assert_eq!(
+        result.payload["response"]["status"], "answered",
+        "{result:?}"
+    );
+    assert!(answered(&task).await, "the peer's answer reached g's task");
 }
