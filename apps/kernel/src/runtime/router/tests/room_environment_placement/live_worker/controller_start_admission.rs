@@ -360,13 +360,18 @@ async fn starts_while_a_codec_load_never_ends() {
     let root = tempfile::tempdir().unwrap();
     let began = root.path().join("codec-load-began");
     let load = root.path().join("codec-load-never-ends");
+    // The stand-in load blocks until the test releases it: the probe's detached thread cannot reap it once this test
+    // process has exited, so the test releases it and waits for the probe to reap it, also when an assertion fails.
+    let release = StandInCodecLoad {
+        began: began.clone(),
+        release: root.path().join("codec-load-release"),
+    };
     std::fs::write(
         &load,
         format!(
-            "#!/bin/sh\necho $$ > '{}.tmp' && mv '{}.tmp' '{}'\nexec sleep 600\n",
-            began.display(),
-            began.display(),
-            began.display()
+            "#!/bin/sh\necho $$ > '{began}.tmp' && mv '{began}.tmp' '{began}'\nwhile [ ! -e '{release}' ]; do sleep 0.05; done\n",
+            began = began.display(),
+            release = release.release.display(),
         ),
     )
     .unwrap();
@@ -471,5 +476,41 @@ async fn starts_while_a_codec_load_never_ends() {
     cleanup.unwrap();
     if let Err(panic) = check {
         std::panic::resume_unwind(panic);
+    }
+    assert!(
+        release.release_and_wait(),
+        "the probe reaps its released codec load"
+    );
+}
+
+/// The cross-worker codec test's blocked stand-in load: dropping it releases the load and waits until the kernel's
+/// probe has reaped it.
+#[cfg(all(feature = "native-display", target_os = "linux"))]
+struct StandInCodecLoad {
+    began: std::path::PathBuf,
+    release: std::path::PathBuf,
+}
+
+#[cfg(all(feature = "native-display", target_os = "linux"))]
+impl StandInCodecLoad {
+    /// Whether the load is gone (or never began) once released.
+    fn release_and_wait(&self) -> bool {
+        let _ = std::fs::write(&self.release, "");
+        let Ok(pid) = std::fs::read_to_string(&self.began) else {
+            return true;
+        };
+        let load = std::path::PathBuf::from(format!("/proc/{}", pid.trim()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while load.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !load.exists()
+    }
+}
+
+#[cfg(all(feature = "native-display", target_os = "linux"))]
+impl Drop for StandInCodecLoad {
+    fn drop(&mut self) {
+        self.release_and_wait();
     }
 }
