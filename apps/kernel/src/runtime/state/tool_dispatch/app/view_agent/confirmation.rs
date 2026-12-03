@@ -10,11 +10,12 @@
 use super::*;
 use crate::local::AppConfirmationFrame;
 use crate::runtime::client_app_view_confirm::{
-    build_confirmation_interaction, format_confirmation_input_for_installation,
-    generate_confirmation_id, resolve_confirmation_outcome,
+    build_confirmation_interaction, format_confirmation_input, generate_confirmation_id,
+    resolve_confirmation_outcome, validate_confirmation_preview,
     validate_confirmation_preview_for_installation, ConfirmationAnswer, DesktopConfirmationError,
     CONFIRMATION_TIMEOUT_SEC,
 };
+use crate::runtime::client_app_view_vault::VaultMaskScopeKey;
 use crate::runtime::state::runtime_vault_unlock_state::CloseInteractionOnDrop;
 
 /// The App's own Tab and origin: a preview is shown from there only.
@@ -26,10 +27,12 @@ fn confirmation_tab(context: &ViewContext) -> Result<(String, u64, String), View
         ));
     };
     let view = &retained.1;
-    let browser = view
-        .browser
-        .as_ref()
-        .ok_or_else(|| failure("unknown_view", "The App view closed; reopen it"))?;
+    let browser = view.browser.as_ref().ok_or_else(|| {
+        failure(
+            "confirmation_unavailable",
+            "This action needs a declared confirmationView tool or an App Tab for confirmation.",
+        )
+    })?;
     Ok((
         browser.tab_id.clone(),
         browser.generation,
@@ -133,15 +136,27 @@ impl KernelRuntimeState {
             )
             .await?;
         if uses_preview_rows {
-            frame.preview = Some(
-                validate_confirmation_preview_for_installation(
-                    &prepared,
-                    self.app_control().client_view_vault(),
-                    &context.binding.owner,
-                    &context.binding.installation,
-                )
-                .map_err(|error| failure(error.code(), error.to_string()))?,
-            );
+            let vault = self.app_control().client_view_vault();
+            let validated = match &context.host {
+                ViewHost::User { owner, view_id, .. } => {
+                    let scope = VaultMaskScopeKey {
+                        owner_id: owner.clone(),
+                        installation_id: context.binding.installation.clone(),
+                        view_id: view_id.clone(),
+                    };
+                    validate_confirmation_preview(&prepared, Some(vault), Some(&scope))
+                }
+                ViewHost::Backend { .. } | ViewHost::Room => {
+                    validate_confirmation_preview_for_installation(
+                        &prepared,
+                        vault,
+                        &context.binding.owner,
+                        &context.binding.installation,
+                    )
+                }
+            };
+            frame.preview =
+                Some(validated.map_err(|error| failure(error.code(), error.to_string()))?);
         }
         let mut preview = PreviewCleanup {
             state: self.clone(),
@@ -197,15 +212,11 @@ impl KernelRuntimeState {
             Some(view)
         };
         let action_name = frame.action_name.clone();
-        // The exact input is formatted here once: the card's frame carries it to every client,
-        // and the message below repeats it for one that reads no frame.
+        // The exact input the agent supplied is formatted verbatim for the owner: Confirm runs
+        // this exact payload, so the owner must never see a placeholder for an unrelated value
+        // that the action still receives.
         let frame = AppConfirmationFrame {
-            input: format_confirmation_input_for_installation(
-                input,
-                self.app_control().client_view_vault(),
-                &context.binding.owner,
-                &context.binding.installation,
-            ),
+            input: format_confirmation_input(input, None, None),
             ..frame
         };
         let interaction =

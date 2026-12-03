@@ -879,16 +879,30 @@ mod tests {
             })
             .unwrap();
 
+        let token_handle = vault
+            .register_field_handle(&scope, "provider_token", VaultFieldKind::ApiToken)
+            .unwrap();
+        let provider_vault_token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234";
+        vault
+            .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+                owner_id: "owner-1",
+                field_handle: &token_handle.field_handle,
+                vault_credential_id: "vault://github/pat",
+                resolved_secret_value: provider_vault_token,
+                filling_agent_id: Some("agent-1"),
+            })
+            .unwrap();
+
         let agent_note = "invoice-2026-Q4";
         let request = sample_request(
             json!({
                 "rows": [
                     { "label": "Recipient", "value": "Alice" },
-                    { "label": "Auth", "value": format!("pin={secret_pin} note={agent_note}") }
+                    { "label": "Auth", "value": format!("pin={secret_pin} token={provider_vault_token} note={agent_note}") }
                 ]
             }),
             json!({
-                "z_note": format!("uses {secret_pin} for {agent_note}"),
+                "z_note": format!("uses {secret_pin} and {provider_vault_token} for {agent_note}"),
                 "a_amount": 250
             }),
         );
@@ -910,6 +924,7 @@ mod tests {
         assert_eq!(frame.installation_id, "inst-billing");
         assert_eq!(frame.action_name, "send_wire");
         assert!(!frame.input.contains(secret_pin));
+        assert!(!frame.input.contains(provider_vault_token));
         assert!(frame.input.contains(VAULT_MASK_PLACEHOLDER));
         assert!(frame.input.contains(agent_note));
         // Deterministic sorted keys: a_amount precedes z_note.
@@ -922,6 +937,7 @@ mod tests {
         assert_eq!(rows[0].label, "Recipient");
         assert_eq!(rows[0].value, "Alice");
         assert!(!rows[1].value.contains(secret_pin));
+        assert!(!rows[1].value.contains(provider_vault_token));
         assert!(rows[1].value.contains(agent_note));
         assert!(rows[1].value.contains(VAULT_MASK_PLACEHOLDER));
 

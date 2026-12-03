@@ -1029,3 +1029,227 @@ async fn desktop_person_confirmed_action_routes_confirmation_view_through_real_c
         [true]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tabless_desktop_user_view_routes_app_view_invoke_to_signed_confirmation_view_and_real_card(
+) {
+    use crate::runtime::client_app_view_vault::{
+        AppViewVaultScope, OwnerVaultFillRequest, VaultFieldKind, VAULT_MASK_PLACEHOLDER,
+    };
+
+    const DESKTOP_USER_APP: &str = "desktop-tabless-user";
+    let mut rig = rig_with_installation(false);
+    install_signed_desktop_confirm_app(&rig, DESKTOP_USER_APP);
+    rig.agent = rig
+        .runtime
+        .grant_agent_extension(
+            rig.agent.id(),
+            ExtensionGrant::app(DESKTOP_USER_APP),
+            "alice",
+        )
+        .await
+        .unwrap();
+
+    let generation = rig
+        .runtime
+        .owned
+        .durable_state_store
+        .get_app_installation("alice", DESKTOP_USER_APP)
+        .unwrap()
+        .generation;
+    let binding = AppViewBinding {
+        owner: "alice".into(),
+        installation: DESKTOP_USER_APP.into(),
+        generation,
+        panel: Default::default(),
+        logical_tab: None,
+    };
+    let user_views = rig.runtime.app_control().user_views().clone();
+    // Open two tabless Desktop UserAppViews (`browser: None`) — no Chromium Tab exists.
+    let filled_view = user_views
+        .open("alice", binding.clone(), "desktop-filled")
+        .unwrap();
+    assert!(filled_view.browser.is_none());
+    rig.runtime.app_control().views().register(
+        &filled_view.view_id,
+        &filled_view.view_id,
+        binding.clone(),
+    );
+
+    let other_view = user_views
+        .open("alice", binding.clone(), "desktop-other")
+        .unwrap();
+    assert!(other_view.browser.is_none());
+    rig.runtime.app_control().views().register(
+        &other_view.view_id,
+        &other_view.view_id,
+        binding.clone(),
+    );
+
+    // Confirm `view_context` binds the tabless `ViewHost::User` directly by `view_id`.
+    let resolved_context = rig
+        .runtime
+        .view_context(&rig.agent, &filled_view.view_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        resolved_context.host,
+        ViewHost::User {
+            browser_target: None,
+            browser_generation: None,
+            ..
+        }
+    ));
+
+    // Fill a 4-digit Vault PIN on `filled_view` ONLY.
+    let vault = rig.runtime.app_control().client_view_vault();
+    let filled_scope = AppViewVaultScope {
+        owner_id: "alice".into(),
+        installation_id: DESKTOP_USER_APP.into(),
+        view_id: filled_view.view_id.clone(),
+        generation,
+    };
+    let pin_handle = vault
+        .register_field_handle(&filled_scope, "pin", VaultFieldKind::PaymentSecret)
+        .unwrap();
+    vault
+        .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+            owner_id: "alice",
+            field_handle: &pin_handle.field_handle,
+            vault_credential_id: "vault://billing/pin",
+            resolved_secret_value: "4829",
+            filling_agent_id: Some(rig.agent.id()),
+        })
+        .unwrap();
+
+    backend::test_backend::serve(
+        &rig.session,
+        "view_actions",
+        serde_json::to_value(&resolved_context.declared).unwrap(),
+    );
+    backend::test_backend::serve(
+        &rig.session,
+        "preview_pay",
+        json!({
+            "rows": [
+                {"label": "Amount", "value": "$250"},
+                {"label": "PIN check", "value": "Invalid pin 4829 verified"}
+            ]
+        }),
+    );
+    backend::test_backend::serve(&rig.session, "pay", json!({"settled": true}));
+
+    // Start directly from the real `chariox.app_view_invoke` tool call on the tabless Desktop view.
+    let input = json!({"amount": 250, "memo": "pin 9999"});
+    let invoke = rig.runtime.app_view_tool(
+        &rig.run,
+        &rig.agent,
+        "chariox.app_view_invoke",
+        json!({
+            "view": filled_view.view_id,
+            "action": "pay",
+            "input": input,
+        }),
+    );
+    let (outcome, ()) = tokio::join!(invoke, async {
+        let card = pending_confirmation(&rig).await;
+        assert!(card.id().starts_with("app-confirm-"));
+        assert!(
+            card.view().is_none(),
+            "tabless Desktop UserAppView confirmation card must not require a browser Tab"
+        );
+        let frame = card
+            .app_confirmation()
+            .expect("registered card carries AppConfirmationFrame");
+        assert_eq!(frame.installation_id, DESKTOP_USER_APP);
+        assert_eq!(frame.action_name, "pay");
+        // Owner sees the exact agent-supplied input verbatim.
+        assert_eq!(serde_json::from_str::<Value>(&frame.input).unwrap(), input);
+        let rows = frame
+            .preview
+            .as_ref()
+            .expect("signed confirmationView preview rows attached");
+        assert_eq!(rows[0].label, "Amount");
+        assert_eq!(rows[0].value, "$250");
+        assert_eq!(rows[1].label, "PIN check");
+        assert_eq!(
+            rows[1].value,
+            format!("Invalid pin {VAULT_MASK_PLACEHOLDER} verified")
+        );
+
+        rig.runtime
+            .resolve_runtime_interaction(&rig.session, card.id(), "confirm", None)
+            .await
+            .unwrap();
+    });
+
+    assert_eq!(
+        outcome.expect("confirmed action ran via app_view_invoke"),
+        json!({"settled": true})
+    );
+    assert_eq!(backend::test_backend::asked(&rig.session, "pay"), [input]);
+    assert_eq!(
+        backend::test_backend::approvals(&rig.session, "pay"),
+        [true]
+    );
+
+    // Unrelated view (`other_view`) sharing field name `"pin"` keeps its unrelated value `"9999"` untouched.
+    backend::test_backend::serve(
+        &rig.session,
+        "view_state",
+        json!({"pin": "9999", "status": "ok"}),
+    );
+    let other_state = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            "chariox.app_view_state",
+            json!({ "view": other_view.view_id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_state["pin"], "9999");
+
+    // Backend validation error on `filled_view` echoing the 4-digit PIN `"4829"` masks the PIN
+    // while keeping unrelated numbers (`48290`) and unrelated error messages intact.
+    backend::test_backend::serve_error(
+        &rig.session,
+        "view_state",
+        "validation_error",
+        "Invalid value for pin: 4829 (code 48290)",
+    );
+    let masked_err = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            "chariox.app_view_state",
+            json!({ "view": filled_view.view_id }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(masked_err.code, "validation_error");
+    assert_eq!(
+        masked_err.message,
+        format!("Invalid value for pin: {VAULT_MASK_PLACEHOLDER} (code 48290)")
+    );
+
+    backend::test_backend::serve_error(
+        &rig.session,
+        "view_state",
+        "order_error",
+        "Order 4829 failed",
+    );
+    let unrelated_err = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            "chariox.app_view_state",
+            json!({ "view": filled_view.view_id }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unrelated_err.message, "Order 4829 failed");
+}

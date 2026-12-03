@@ -147,7 +147,7 @@ impl KernelRuntimeState {
         let run = |tool: String, input: Value, approved: bool| async move {
             #[cfg(test)]
             if let Some(answer) = test_backend::answer(&context.session, &tool, &input, approved) {
-                return Ok(answer);
+                return answer;
             }
             let mut call = state.app_control().views().detached_call();
             let caller = if approved {
@@ -215,11 +215,12 @@ impl KernelRuntimeState {
 /// What a rig's backend answers to a tool call: the rig runs no App backend.
 #[cfg(test)]
 pub(super) mod test_backend {
+    use super::ViewError;
     use serde_json::Value;
     use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};
 
-    type Calls = HashMap<(String, String), (Value, Vec<(Value, bool)>)>;
+    type Calls = HashMap<(String, String), (Result<Value, ViewError>, Vec<(Value, bool)>)>;
     static CALLS: LazyLock<Mutex<Calls>> = LazyLock::new(Default::default);
 
     /// The session's backend answers `tool` with `answer` from now on.
@@ -227,7 +228,21 @@ pub(super) mod test_backend {
         CALLS
             .lock()
             .unwrap()
-            .insert((session.into(), tool.into()), (answer, Vec::new()));
+            .insert((session.into(), tool.into()), (Ok(answer), Vec::new()));
+    }
+
+    /// The session's backend fails `tool` with `(code, message)` from now on.
+    pub(crate) fn serve_error(session: &str, tool: &str, code: &str, message: &str) {
+        CALLS.lock().unwrap().insert(
+            (session.into(), tool.into()),
+            (
+                Err(ViewError {
+                    code: code.into(),
+                    message: message.into(),
+                }),
+                Vec::new(),
+            ),
+        );
     }
 
     /// The inputs the session's backend was asked `tool` with.
@@ -260,7 +275,7 @@ pub(super) mod test_backend {
         tool: &str,
         input: &Value,
         approved: bool,
-    ) -> Option<Value> {
+    ) -> Option<Result<Value, ViewError>> {
         let mut calls = CALLS.lock().unwrap();
         let (answer, inputs) = calls.get_mut(&(session.into(), tool.into()))?;
         inputs.push((input.clone(), approved));

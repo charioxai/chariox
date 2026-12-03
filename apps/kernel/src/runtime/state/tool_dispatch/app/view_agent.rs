@@ -135,8 +135,10 @@ enum ViewHost {
     User {
         owner: String,
         view_id: String,
-        browser_target: String,
-        browser_generation: u64,
+        /// `Some` when hosted in a kernel-browser Tab; `None` for a tabless Desktop client view
+        /// whose signed `confirmationView` and actions dispatch to the App backend directly.
+        browser_target: Option<String>,
+        browser_generation: Option<u64>,
         retained: Box<(AppViewBinding, crate::local::UserAppView)>,
     },
 }
@@ -695,13 +697,13 @@ impl KernelRuntimeState {
         let views = self.app_control().user_views().clone();
         for owner in self.user_domain_owner_aliases(&canonical_owner) {
             for listed in views.list(&owner) {
-                let Some(browser) = listed.browser.as_ref() else {
-                    continue;
-                };
-                if listed.installation_id != requested
-                    && listed.view_id != requested
-                    && browser.tab_id != requested
-                {
+                let matches_request = listed.installation_id == requested
+                    || listed.view_id == requested
+                    || listed
+                        .browser
+                        .as_ref()
+                        .is_some_and(|browser| browser.tab_id == requested);
+                if !matches_request {
                     continue;
                 }
                 if !agent.has_extension_grant(ExtensionKind::App, &listed.installation_id) {
@@ -711,9 +713,6 @@ impl KernelRuntimeState {
                     continue;
                 };
                 let (binding, view) = &retained;
-                let Some(browser) = view.browser.as_ref() else {
-                    continue;
-                };
                 if binding.owner != owner
                     || binding.installation != view.installation_id
                     || view.generation.parse::<u64>().ok() != Some(binding.generation)
@@ -723,11 +722,17 @@ impl KernelRuntimeState {
                         "The App view binding changed; reopen it before using App actions",
                     ));
                 }
-                let Some(browser_target) = views.browser_target(&owner, &view.view_id) else {
-                    return Err(failure(
-                        "APP_VIEW_STALE",
-                        "The App view is reloading; retry after opening it",
-                    ));
+                let (browser_target, browser_generation) = match view.browser.as_ref() {
+                    Some(browser) => {
+                        let Some(target) = views.browser_target(&owner, &view.view_id) else {
+                            return Err(failure(
+                                "APP_VIEW_STALE",
+                                "The App view is reloading; retry after opening it",
+                            ));
+                        };
+                        (Some(target), Some(browser.generation))
+                    }
+                    None => (None, None),
                 };
                 let queue_session = view.view_id.clone();
                 let queue_target = view.view_id.clone();
@@ -761,23 +766,45 @@ impl KernelRuntimeState {
                             "The signed App release changed; reopen the view",
                         )
                     })?;
-                let lease = tokio::select! {
-                    result = self.app_lease_on_demand(&binding.owner, &binding.installation) => {
-                        result.map_err(|_| failure("APP_UNAVAILABLE", "The App is not running"))?
+                let declared = if browser_target.is_some() {
+                    let lease = tokio::select! {
+                        result = self.app_lease_on_demand(&binding.owner, &binding.installation) => {
+                            result.map_err(|_| failure("APP_UNAVAILABLE", "The App is not running"))?
+                        }
+                        () = authority.cancelled() => return Err(app_view_authority::not_granted()),
+                    };
+                    let declared = lease.catalog().app_catalog().ui_actions().to_vec();
+                    if lease.catalog().generation() != binding.generation
+                        || declared != signed_actions
+                    {
+                        return Err(failure(
+                            "APP_VIEW_STALE",
+                            "The App release changed; reopen its view",
+                        ));
                     }
-                    () = authority.cancelled() => return Err(app_view_authority::not_granted()),
+                    declared
+                } else {
+                    let store = self.owned.durable_state_store.clone();
+                    let (catalog_owner, catalog_app) =
+                        (binding.owner.clone(), binding.installation.clone());
+                    let catalog = tokio::task::spawn_blocking(move || {
+                        store.active_app_event_catalog(&catalog_owner, &catalog_app)
+                    })
+                    .await
+                    .map_err(|_| failure("APP_UNAVAILABLE", "The App catalog is unavailable"))?
+                    .map_err(|_| failure("APP_UNAVAILABLE", "The App is not installed"))?;
+                    let declared = catalog.app_catalog().ui_actions().to_vec();
+                    if catalog.generation() != binding.generation || declared != signed_actions {
+                        return Err(failure(
+                            "APP_VIEW_STALE",
+                            "The App release changed; reopen its view",
+                        ));
+                    }
+                    declared
                 };
-                let declared = lease.catalog().app_catalog().ui_actions().to_vec();
-                if lease.catalog().generation() != binding.generation || declared != signed_actions
-                {
-                    return Err(failure(
-                        "APP_VIEW_STALE",
-                        "The App release changed; reopen its view",
-                    ));
-                }
                 if views.get(&owner, &view.view_id).as_ref() != Some(&retained)
                     || views.browser_target(&owner, &view.view_id).as_deref()
-                        != Some(browser_target.as_str())
+                        != browser_target.as_deref()
                 {
                     return Err(failure(
                         "APP_VIEW_STALE",
@@ -786,7 +813,6 @@ impl KernelRuntimeState {
                 }
                 authority.check()?;
                 let view_id = view.view_id.clone();
-                let browser_generation = browser.generation;
                 let context_binding = binding.clone();
                 return Ok(Some(ViewContext {
                     agent_id: agent.id().to_owned(),
@@ -923,17 +949,27 @@ impl KernelRuntimeState {
                 let user_views = self.app_control().user_views();
                 if user_views.get(owner, view_id).as_ref() != Some(&**retained)
                     || user_views.browser_target(owner, view_id).as_deref()
-                        != Some(browser_target.as_str())
+                        != browser_target.as_deref()
                 {
                     return Err(failure("unknown_view", "The App view closed; reopen it"));
                 }
                 let (binding, view) = &**retained;
-                let Some(browser) = view.browser.as_ref() else {
-                    return Err(failure("unknown_view", "The App view closed; reopen it"));
+                let browser_stale = match (
+                    browser_target.as_ref(),
+                    browser_generation,
+                    view.browser.as_ref(),
+                ) {
+                    (Some(_), Some(expected_gen), Some(browser)) => {
+                        browser.generation != *expected_gen
+                    }
+                    (None, None, None) => false,
+                    _ => {
+                        return Err(failure("unknown_view", "The App view closed; reopen it"));
+                    }
                 };
                 if binding != &context.binding
                     || view_id != &view.view_id
-                    || browser.generation != *browser_generation
+                    || browser_stale
                     || view.generation.parse::<u64>().ok() != Some(binding.generation)
                 {
                     return Err(failure(
@@ -1059,7 +1095,14 @@ impl KernelRuntimeState {
         changes: Option<(u64, u64)>,
     ) -> Result<Value, ViewError> {
         self.ensure_context_current(context).await?;
-        if matches!(context.host, ViewHost::Backend { .. }) {
+        if matches!(
+            context.host,
+            ViewHost::Backend { .. }
+                | ViewHost::User {
+                    browser_target: None,
+                    ..
+                }
+        ) {
             return self.backend_view_call(context, kind, invoke, changes).await;
         }
         let (name, input) = invoke.map_or((None, None), |(name, input)| {
@@ -1068,9 +1111,16 @@ impl KernelRuntimeState {
         let request = BrowserAppViewRequest::Agent {
             target_id: match &context.host {
                 ViewHost::Room => context.target.clone(),
-                ViewHost::User { browser_target, .. } => browser_target.clone(),
-                ViewHost::Backend { .. } => {
-                    unreachable!("a backend view answers before the controller")
+                ViewHost::User {
+                    browser_target: Some(browser_target),
+                    ..
+                } => browser_target.clone(),
+                ViewHost::Backend { .. }
+                | ViewHost::User {
+                    browser_target: None,
+                    ..
+                } => {
+                    unreachable!("backend and tabless Desktop views answer before the controller")
                 }
             },
             agent: context.agent_id.clone(),
@@ -1084,16 +1134,24 @@ impl KernelRuntimeState {
         let reply = tokio::select! {
             reply = async {
                 match &context.host {
-                    ViewHost::Backend { .. } => unreachable!("a backend view answers before the controller"),
+                    ViewHost::Backend { .. }
+                    | ViewHost::User {
+                        browser_target: None,
+                        ..
+                    } => unreachable!("backend and tabless Desktop views answer before the controller"),
                     ViewHost::Room => self.app_view_command::<Value>(&context.session, request).await,
-                    ViewHost::User { owner, browser_generation, .. } => {
+                    ViewHost::User {
+                        owner,
+                        browser_generation,
+                        ..
+                    } => {
                         use crate::runtime::state::app_view_host::{
                             AppViewHost, KernelBrowserAppViewHost,
                         };
                         KernelBrowserAppViewHost {
                             state: self,
                             owner,
-                            generation: Some(*browser_generation),
+                            generation: *browser_generation,
                         }
                         .command(request)
                         .await
