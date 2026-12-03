@@ -92,6 +92,7 @@ pub(crate) fn spawn_command(mut command: Command, run: &Run) -> io::Result<Child
     #[cfg(unix)]
     run.join(&mut command);
     let child = on_owner(
+        Start::Spawn,
         move || command.spawn(),
         |mut child| {
             let _ = child.kill();
@@ -118,6 +119,19 @@ pub(crate) fn close() {
     CLOSED.store(true, Ordering::Release);
 }
 
+/// What the spawn owner starts. The stop's close refuses every spawn, never
+/// the in-place exec of the next kernel program: a hot reload execs it after
+/// its stop began, as the stop's last step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Spawn,
+    NextProgram,
+}
+
+fn refused(start: Start) -> bool {
+    start == Start::Spawn && CLOSED.load(Ordering::Acquire)
+}
+
 // Keep shell/native entry policies aligned with the standard pre-exec hook.
 #[cfg(target_os = "linux")]
 pub(crate) const KILLABLE_SHELL_PREFIX: &str = concat!(
@@ -133,6 +147,7 @@ pub(crate) const KILLABLE_SHELL_PREFIX: &str = concat!(
 pub(crate) fn exec_in_place(mut command: Command, inherited: Vec<i32>) -> io::Error {
     use std::os::unix::process::CommandExt;
     let result = on_owner(
+        Start::NextProgram,
         move || {
             for fd in &inherited {
                 crate::hot_reload::set_close_on_exec(*fd, false);
@@ -173,6 +188,7 @@ pub(crate) fn spawn_pty(
             .collect();
     }
     let child = on_owner(
+        Start::Spawn,
         move || {
             slave.spawn_command(command).map_err(|error| {
                 // An erased anyhow root hides a direct IO error's errno.
@@ -194,13 +210,14 @@ pub(crate) fn spawn_pty(
 
 #[cfg(not(target_os = "linux"))]
 fn on_owner<T>(
+    start: Start,
     spawn: impl FnOnce() -> io::Result<T> + Send + 'static,
     _cleanup: fn(T),
 ) -> io::Result<T>
 where
     T: Send + 'static,
 {
-    if CLOSED.load(Ordering::Acquire) {
+    if refused(start) {
         return Err(kernel_stopping());
     }
     spawn()
@@ -208,6 +225,7 @@ where
 
 #[cfg(target_os = "linux")]
 fn on_owner<T>(
+    start: Start,
     spawn: impl FnOnce() -> io::Result<T> + Send + 'static,
     cleanup: fn(T),
 ) -> io::Result<T>
@@ -239,7 +257,7 @@ where
         })
         .as_ref()
         .map_err(|error| io::Error::other(error.clone()))?;
-    if CLOSED.load(Ordering::Acquire) {
+    if refused(start) {
         return Err(kernel_stopping());
     }
     // Rendezvous transfers ownership to the waiting caller, never to an
@@ -248,7 +266,7 @@ where
     owner
         .send(Box::new(move || {
             // Queued behind a slow spawn, it may come up after the close.
-            let spawned = if CLOSED.load(Ordering::Acquire) {
+            let spawned = if refused(start) {
                 Err(kernel_stopping())
             } else {
                 spawn()

@@ -362,6 +362,7 @@ fn a_spawn_queued_before_the_stop_never_starts_after_it() {
     let (release, released) = std::sync::mpsc::channel::<()>();
     let slow = std::thread::spawn(move || {
         on_owner(
+            Start::Spawn,
             move || {
                 entered.send(()).unwrap();
                 released.recv().unwrap();
@@ -373,8 +374,13 @@ fn a_spawn_queued_before_the_stop_never_starts_after_it() {
     busy.recv().unwrap();
     let started = pid_file.with_extension("queued-started");
     let marker = started.clone();
-    let queued =
-        std::thread::spawn(move || on_owner(move || std::fs::write(&marker, b"started"), |()| {}));
+    let queued = std::thread::spawn(move || {
+        on_owner(
+            Start::Spawn,
+            move || std::fs::write(&marker, b"started"),
+            |()| {},
+        )
+    });
     // The queued spawn is handed to the busy owner well within this.
     std::thread::sleep(Duration::from_millis(500));
     close();
@@ -386,4 +392,45 @@ fn a_spawn_queued_before_the_stop_never_starts_after_it() {
         "a spawn queued before the stop ran after the close"
     );
     assert!(refused.is_err(), "the queued spawn must be refused");
+}
+
+/// A hot reload execs the next kernel program after its stop began: the
+/// stop's close still refuses every spawn, never that exec in place. A child
+/// of this test closes spawns as the stop does, then execs a shell that exits
+/// 42 in its own place.
+#[test]
+fn the_next_kernel_program_replaces_this_one_after_the_stop_closed_spawns() {
+    const CHILD_ENV: &str = "CHARIOX_EXEC_AFTER_STOP_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        close();
+        let run = Run::new("process-spawn-test").unwrap();
+        assert!(
+            spawn_command(Command::new("/bin/true"), &run).is_err(),
+            "a spawn after the stop's close started"
+        );
+        let mut next = Command::new("/bin/sh");
+        next.args(["-c", "exit 42"]);
+        let error = exec_in_place(next, Vec::new());
+        panic!("the next program did not replace this one: {error}");
+    }
+    // The close is for good: only a child of its own may make it.
+    let mut probe = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "the_next_kernel_program_replaces_this_one_after_the_stop_closed_spawns",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ENV, "1")
+        .spawn()
+        .unwrap();
+    let status = probe.wait_timeout(Duration::from_secs(30)).unwrap();
+    if status.is_none() {
+        let _ = probe.kill();
+        let _ = probe.wait();
+    }
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(42),
+        "the stop's close refused the next kernel program's exec in place"
+    );
 }
