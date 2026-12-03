@@ -39,6 +39,9 @@ TimeoutStopSec=60s
 # A stop past its deadline ends with one write to this unit's cgroup.kill,
 # which kills every run and the kernel itself: that is a completed stop.
 SuccessExitStatus=SIGKILL
+# A stop systemd asked for is never restarted, so any other SIGKILL (the OOM
+# killer, kill -9, the deadline of a stop after a failure) restarts the kernel.
+RestartForceExitStatus=SIGKILL
 # Restart after a crash (owner decision, 2026-09-30); a clean stop stays stopped.
 # Apps and pending work recover through the kernel's own startup recovery.
 Restart=on-failure
