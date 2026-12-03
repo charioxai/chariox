@@ -341,9 +341,39 @@ impl KernelRuntimeOwnedState {
         })
     }
 
-    /// The queued entry `prompt` is a catalog continuation whose task was cancelled: the kernel
-    /// stopped after an owner's cancellation of the entry ended its task and before the entry left
-    /// the queue. It leaves now without starting, as the owner asked.
+    /// The head of `agent`'s queue that a promotion may start. A catalog continuation at the head
+    /// whose task was cancelled leaves first, without starting, as the owner asked: the kernel
+    /// stopped after the owner's cancellation of the entry ended its task and before the entry
+    /// left the queue. Every queue promotion takes its head from here.
+    pub(super) fn promotable_queue_head(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<Option<crate::session::PromptQueueItem>, DaemonError> {
+        loop {
+            let session = self.session_store.get_session(room)?;
+            let Some(head) = self
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, agent)
+            else {
+                return Ok(None);
+            };
+            if !self.catalog_continuation_was_cancelled(room, agent, &head)? {
+                return Ok(Some(head));
+            }
+            if self
+                .prompt_state_owner
+                .remove_queued_prompt(&session, agent, head.id())
+                .is_some()
+            {
+                let (active_prompt, queued_prompts) =
+                    self.prompt_state_owner.state_parts(&session, agent);
+                self.mirror_prompt_owner_agent_state(room, agent, active_prompt, queued_prompts)?;
+            }
+        }
+    }
+
+    /// The queued entry `prompt` is a catalog continuation whose task was cancelled.
     pub(super) fn catalog_continuation_was_cancelled(
         &self,
         room: &str,

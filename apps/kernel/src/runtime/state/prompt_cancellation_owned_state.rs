@@ -258,9 +258,7 @@ impl KernelRuntimeOwnedState {
             None
         };
         let started_next = if _promotion.is_some() {
-            let next_prompt = self
-                .prompt_state_owner
-                .peek_next_queued_prompt(&self.session_store.get_session(session_id)?, agent_id);
+            let next_prompt = self.promotable_queue_head(session_id, agent_id)?;
             if let (Some(provider_run_id), Some(next_prompt)) = (
                 cancellation_provider_run_id.as_deref(),
                 next_prompt.as_ref(),

@@ -1291,6 +1291,248 @@ async fn row664_a_restart_inside_the_queued_continuation_cancellation_never_star
     runtime.shutdown_cleanup().await.unwrap();
 }
 
+/// How the owner's ordinary turn ahead of the cancelled continuation ends.
+#[derive(Clone, Copy)]
+enum AheadTurnEnds {
+    Completed,
+    Cancelled,
+}
+
+/// Review 1882 r8 P2 (prompt_queue_owned_state.rs:794): the owner cancels the queued
+/// continuation while an ordinary turn of theirs runs ahead of it, and the kernel stops between
+/// the cancellation's task write and its queue write. After the restart the ordinary turn goes on
+/// with the cancelled entry still behind it. When that turn ends, the entry leaves without a
+/// start, an echo or a failed dispatch in the Room, and the request queued after it runs.
+async fn a_cancelled_continuation_behind_an_active_turn_never_starts(
+    name: &str,
+    ends: AheadTurnEnds,
+) {
+    let config = room_agent_tools();
+    let turn = loader_turn_before_a_restart(name, &config, StoppedAt::TaskBound).await;
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    {
+        let (router, _started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+        let runtime = router.runtime_state();
+        runtime.recover_durable_runtime_after_restart().await;
+        await_the_continuation_in_the_room(&runtime, &turn).await;
+        // The cancellation's task write, and the kernel stops before its queue write.
+        runtime
+            .owned
+            .withdraw_queued_catalog_continuation(
+                &turn.session_id,
+                &turn.agent_id,
+                &continuation_id,
+            )
+            .unwrap();
+        runtime.shutdown_cleanup().await.unwrap();
+    }
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    runtime.recover_durable_runtime_after_restart().await;
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    assert!(
+        session
+            .queued_prompts_for_agent(&turn.agent_id)
+            .is_some_and(|queued| queued.iter().any(|prompt| prompt.id() == continuation_id)),
+        "the cancelled continuation is still queued after the restart"
+    );
+    let requester = runtime
+        .owned
+        .attach(crate::attachment::AttachRequest::new(
+            &turn.session_id,
+            "row664-owner",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap()
+        .id()
+        .to_string();
+    // The owner's ordinary turn runs ahead of the entry, and another request waits behind it.
+    runtime
+        .owned
+        .prompt_state_owner
+        .activate_prompt(
+            &session,
+            crate::session::PromptQueueItem::new(
+                "row664-ahead",
+                &requester,
+                &turn.agent_id,
+                "an ordinary request",
+                crate::session::PromptStatus::Running,
+            ),
+        )
+        .unwrap();
+    let outcome = runtime
+        .owned
+        .submit_local_prepared_prompt(&crate::app::KernelPreparedPromptSubmission {
+            session_id: turn.session_id.clone(),
+            prompt: crate::session::PromptQueueItem::new(
+                "row664-after",
+                &requester,
+                &turn.agent_id,
+                "the request after it",
+                crate::session::PromptStatus::Queued,
+            ),
+            force_queue: true,
+            refresh_projection: true,
+        })
+        .unwrap()
+        .unwrap()
+        .outcome;
+    let crate::session::PromptSubmissionOutcome::Queued { prompt: after } = outcome else {
+        panic!("the request waits behind the ordinary turn");
+    };
+    let after_id = after.id().to_string();
+    runtime.finish_provider_launch(&started, None).await;
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    assert_eq!(
+        session
+            .active_prompt_for_agent(&turn.agent_id)
+            .map(|prompt| prompt.id().to_string())
+            .as_deref(),
+        Some("row664-ahead"),
+        "the ordinary turn still runs"
+    );
+    match ends {
+        AheadTurnEnds::Completed => {
+            let head = runtime
+                .owned
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, &turn.agent_id)
+                .expect("the queue behind the ordinary turn");
+            runtime
+                .complete_agent_prompt_with_external_authority(
+                    &turn.session_id,
+                    &turn.agent_id,
+                    Some(&head),
+                    None,
+                )
+                .await
+                .expect("the ordinary turn completes");
+        }
+        AheadTurnEnds::Cancelled => {
+            runtime
+                .cancel_agent_prompt_with_external_authority(
+                    &turn.session_id,
+                    &turn.agent_id,
+                    &requester,
+                    None,
+                )
+                .await
+                .expect("the owner cancels the ordinary turn");
+            // The provider acknowledges the abort.
+            runtime
+                .owned
+                .finalize_local_prompt_cancellation_with_queued_advance(
+                    &turn.session_id,
+                    &turn.agent_id,
+                    "row664-ahead",
+                    Some(started.run.id()),
+                )
+                .expect("the ordinary turn ends cancelled");
+        }
+    }
+    let next_ran = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let sequence = runtime
+                .owned
+                .session_projection
+                .session_change_sequence(&turn.session_id);
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(&turn.session_id)
+                .unwrap();
+            if session
+                .active_prompt_for_agent(&turn.agent_id)
+                .is_some_and(|prompt| prompt.id() == after_id)
+            {
+                break;
+            }
+            runtime
+                .owned
+                .session_projection
+                .wait_for_session_change_after(&turn.session_id, sequence)
+                .await;
+        }
+    })
+    .await;
+    let history = runtime
+        .owned
+        .operational_history_store
+        .load_session_events(&turn.session_id, None)
+        .unwrap();
+    let of_the_continuation = history
+        .iter()
+        .filter(|event| {
+            event.prompt_id.as_deref() == Some(continuation_id.as_str())
+                || event
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.contains("dispatch failed"))
+        })
+        .map(|event| format!("{:?}: {:?}", event.kind, event.content))
+        .collect::<Vec<_>>();
+    assert!(
+        of_the_continuation.is_empty(),
+        "the cancelled continuation never starts or fails in the Room: {of_the_continuation:?}"
+    );
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    assert!(
+        next_ran.is_ok(),
+        "the request after the cancelled continuation runs: active {:?}, queued {:?}",
+        session
+            .active_prompt_for_agent(&turn.agent_id)
+            .map(|prompt| prompt.id().to_string()),
+        session
+            .queued_prompts_for_agent(&turn.agent_id)
+            .map(|queued| queued
+                .iter()
+                .map(|prompt| prompt.id().to_string())
+                .collect::<Vec<_>>()),
+    );
+    assert!(
+        !session
+            .queued_prompts_for_agent(&turn.agent_id)
+            .is_some_and(|queued| queued.iter().any(|prompt| prompt.id() == continuation_id)),
+        "the cancelled continuation left the queue"
+    );
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn row664_a_cancelled_continuation_behind_a_completed_turn_never_starts() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    a_cancelled_continuation_behind_an_active_turn_never_starts(
+        "row664-cancelled-behind-completed",
+        AheadTurnEnds::Completed,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn row664_a_cancelled_continuation_behind_a_cancelled_turn_never_starts() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    a_cancelled_continuation_behind_an_active_turn_never_starts(
+        "row664-cancelled-behind-cancelled",
+        AheadTurnEnds::Cancelled,
+    )
+    .await;
+}
+
 /// The loader turn's task is Working under its continuation prompt.
 fn assert_the_task_goes_on_under_the_continuation(runtime: &KernelRuntimeState, turn: &LoaderTurn) {
     let continuation_id = format!("task-catalog:{}", turn.prompt_id);

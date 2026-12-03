@@ -760,13 +760,10 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         }
         let (session, next_prompt) = loop {
-            let session = self.session_store.get_session(session_id)?;
-            let Some(next_prompt) = self
-                .prompt_state_owner
-                .peek_next_queued_prompt(&session, agent_id)
-            else {
+            let Some(next_prompt) = self.promotable_queue_head(session_id, agent_id)? else {
                 return Ok(None);
             };
+            let session = self.session_store.get_session(session_id)?;
             if next_prompt.remote_steer_reserved()
                 || expected_queue_id.is_some_and(|id| id != next_prompt.id())
             {
@@ -790,9 +787,7 @@ impl KernelRuntimeOwnedState {
                             )
                         })
                 });
-            if workflow_is_runnable
-                && !self.catalog_continuation_was_cancelled(session_id, agent_id, &next_prompt)?
-            {
+            if workflow_is_runnable {
                 break (session, next_prompt);
             }
             let removed =
