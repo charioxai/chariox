@@ -1,6 +1,8 @@
+#[cfg(all(feature = "native-display", target_os = "linux"))]
 use super::controller_worker_mcp::prepare_cross_worker_room_display;
 use super::*;
 use crate::session::EnvironmentLifecycle;
+#[cfg(all(feature = "native-display", target_os = "linux"))]
 use base64::Engine as _;
 use futures_util::FutureExt;
 
@@ -343,34 +345,72 @@ async fn start_admission_timeout_recovers() {
 
 // Row 497 review: the worker ran the kernel's codec probe before it spawned the controller, and a codec load that
 // never ends held it there for the probe's whole 15 s deadline, the home's whole Acquire budget, so cold Room
-// Browser startup failed at the home. The probe runs once per kernel process in the background; controller start
-// never runs or waits for it. (The probe is compiled into native-display kernels, where this test bites.)
+// Browser startup failed at the home. The worker kernel now starts through its daemon lifecycle, which probes the
+// codec once in the background: the Room is Ready and serves a still while that load is still blocked. (The probe
+// is compiled into native-display kernels only.)
+#[cfg(all(feature = "native-display", target_os = "linux"))]
 #[test]
 fn room_browser_starts_through_the_home_while_a_codec_load_never_ends() {
     crate::test_support::isolated_env_test!();
     run_test(starts_while_a_codec_load_never_ends);
 }
 
+#[cfg(all(feature = "native-display", target_os = "linux"))]
 async fn starts_while_a_codec_load_never_ends() {
-    let mut fixture = LiveWorker::start_configured(false, true).await;
-    // The kernel's own `--display-native-codec-probe` answers 75 once its load reaches the 15 s deadline.
-    let probe = fixture._worker_state.root.join("codec-load-never-ends");
-    let probed = fixture._worker_state.root.join("codec-probe-ran");
+    let root = tempfile::tempdir().unwrap();
+    let began = root.path().join("codec-load-began");
+    let load = root.path().join("codec-load-never-ends");
     std::fs::write(
-        &probe,
+        &load,
         format!(
-            "#!/bin/sh\ntouch '{}'\nsleep 15\necho 'MD-DISPLAY: native codec probe timed out: the codec library did not load within 15 s' >&2\nexit 75\n",
-            probed.display()
+            "#!/bin/sh\necho $$ > '{}.tmp' && mv '{}.tmp' '{}'\nexec sleep 600\n",
+            began.display(),
+            began.display(),
+            began.display()
         ),
     )
     .unwrap();
-    #[cfg(unix)]
+    // The worker's controller: the fixture controller behind the production stdio supervisor.
+    let kernel = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let controller = root.path().join("controller");
+    std::fs::write(
+        &controller,
+        format!(
+            "#!/bin/sh\nexec node '{}' '{}' '{}'\n",
+            kernel
+                .join("src/runtime/router/tests/room_environment_placement/live_worker/controller.fixture.mjs")
+                .display(),
+            kernel.join("slice-linux-docker/docker").display(),
+            root.path().join("controller.pid").display()
+        ),
+    )
+    .unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for script in [&load, &controller] {
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
-    std::env::set_var("CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER", &probe);
+    std::env::set_var("CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER", &load);
+    std::env::set_var("CHARIOX_BROWSER_CONTROLLER_NODE", &controller);
+    std::env::set_var("CHARIOX_BROWSER_CONTROLLER_SCRIPT", "fixture");
+    std::env::set_var("CHARIOX_BROWSER_CONTROLLER_COMMAND_TIMEOUT_MS", "3000");
+    let mut fixture = LiveWorker::start_through_daemon_lifecycle().await;
     let check = std::panic::AssertUnwindSafe(async {
+        let loading = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&began) {
+                    break pid.trim().parse::<u32>().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the worker's daemon lifecycle starts the background codec load");
+        let still_loading = || {
+            std::fs::read_to_string(format!("/proc/{loading}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        };
         let (room, attachment_id, _) = prepare_cross_worker_room_display(&fixture).await;
         let started = std::time::Instant::now();
         let environment = timeout(
@@ -395,10 +435,6 @@ async fn starts_while_a_codec_load_never_ends() {
             "controller start waited {:?} inside the home's Acquire budget",
             started.elapsed()
         );
-        assert!(
-            !probed.exists(),
-            "controller start never runs the codec probe"
-        );
         // The controller serves the Room's stills.
         let tab = environment["focused_tab_id"].as_str().unwrap();
         let capture = dispatch_json(
@@ -419,6 +455,10 @@ async fn starts_while_a_codec_load_never_ends() {
             )
             .unwrap();
         assert!(still.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(
+            still_loading(),
+            "the Room was Ready and served a still while the codec load was still blocked"
+        );
     })
     .catch_unwind()
     .await;
