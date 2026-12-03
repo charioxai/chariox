@@ -3,7 +3,7 @@
 import { spawn, spawnSync } from "node:child_process"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, normalize } from "node:path"
 import { pathToFileURL } from "node:url"
 import { createInterface } from "node:readline"
 import { isMainReference, requireCurrentOriginMain } from "./lib/ratchet.mjs"
@@ -18,7 +18,8 @@ export function warningFromCompilerEvent(event) {
   return {
     code: event.message.code?.code ?? "warning",
     column: span?.column_start ?? 0,
-    file: span?.file_name ?? "<unknown>",
+    // A split kernel crate reports apps/kernel/<crate>/../src/x.rs for the same file as before the split.
+    file: span?.file_name ? normalize(span.file_name) : "<unknown>",
     line: span?.line_start ?? 0,
     message: event.message.message,
   }

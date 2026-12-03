@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "apps/kernel",
+    "apps/kernel/display",
     "apps/relay",
     "apps/aegs-dummy",
     "packages/aegs-sdk",

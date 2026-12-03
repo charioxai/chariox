@@ -7,7 +7,7 @@ mod inventory;
 mod raster;
 mod sessions;
 mod worker;
-pub(crate) use crate::runtime::browser_controller_process::RASTER_SLOT_NAMES;
+pub(crate) use crate::RASTER_SLOT_NAMES;
 pub fn codec_decoder_library() -> &'static str {
     unsafe { std::ffi::CStr::from_ptr(ffi::cx_codec_decoder_library()) }
         .to_str()
