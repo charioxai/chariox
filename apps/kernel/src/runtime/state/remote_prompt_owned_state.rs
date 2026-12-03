@@ -109,12 +109,13 @@ impl KernelRuntimeOwnedState {
                         )
                     });
                     // The agent state this commit leaves: a refusal puts the agent in Error,
-                    // and an acknowledged turn takes it out of a failed predecessor's Error.
+                    // a memory wait leaves it Idle, and an acknowledged turn takes it out of a
+                    // failed predecessor's Error.
                     let agent_state = if delivered_run_id.is_some() {
                         (agent.state() == crate::agent::AgentState::Error)
                             .then_some(crate::agent::AgentState::Idle)
                     } else if waiting_for_memory {
-                        None
+                        Some(crate::agent::AgentState::Idle)
                     } else {
                         Some(crate::agent::AgentState::Error)
                     };
@@ -159,12 +160,6 @@ impl KernelRuntimeOwnedState {
                     }
                     if delivered_run_id.is_none() {
                         agents.set_agent_processing(&dispatch.agent_id, false)?;
-                        if waiting_for_memory {
-                            agents.set_agent_state(
-                                &dispatch.agent_id,
-                                crate::agent::AgentState::Idle,
-                            )?;
-                        }
                     }
                     rejected = record;
                     Ok(true)
