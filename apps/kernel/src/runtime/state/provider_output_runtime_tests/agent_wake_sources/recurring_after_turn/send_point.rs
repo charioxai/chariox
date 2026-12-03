@@ -591,3 +591,152 @@ async fn a_cut_leased_fire_that_woke_a_waiting_task_leaves_it_waiting() {
     assert_sent_without_the_fire(&team, message, fire, &prompt, &sent);
     assert_task_kept_waiting(&team, &prompt);
 }
+
+/// Long enough that the fire and two such messages cross the wake's inline budget while the
+/// two messages alone fit in it.
+fn long_text(marker: &str, len: usize) -> String {
+    let mut text = format!("{marker}: ");
+    while text.len() < len {
+        text.push_str("the build log line repeats. ");
+    }
+    text.truncate(len);
+    text
+}
+
+/// A fire with a long label leads two long queued messages in one prompt. The second message
+/// does not fit the prompt's inline budget behind the fire: it is only counted in the summary.
+/// Returns the two messages' sequences.
+async fn deliver_fire_and_long_messages(team: &Team, wake: &AgentWake, now: u64) -> (u64, u64) {
+    let store = &team.runtime.owned.durable_state_store;
+    store
+        .agent_lifecycle(Operation::FireWakes { now: now + 60_000 })
+        .unwrap();
+    let message = |marker: &str| {
+        let message = crate::durable_state::agent_lifecycle::occurrence(
+            &team.room,
+            &team.child,
+            "peer",
+            marker,
+            "message",
+            serde_json::json!({"message": long_text(marker, 1_990)}),
+        );
+        let Outcome::Event(message) = store.agent_lifecycle(Operation::Occur(message)).unwrap()
+        else {
+            panic!("the message was not recorded")
+        };
+        message.sequence
+    };
+    let (first, second) = (message("first-long-note"), message("second-long-note"));
+    Box::pin(team.runtime.deliver_agent_inbox(&team.room, &team.child))
+        .await
+        .unwrap();
+    let rows = store.agent_inbox(&team.room, &team.child, 0).unwrap();
+    let fire = rows
+        .iter()
+        .find(|e| e.source_id == wake.id)
+        .expect("the timer fired");
+    let prompt_of = |sequence| {
+        rows.iter()
+            .find(|e| e.sequence == sequence)
+            .and_then(|e| e.prompt_id.clone())
+    };
+    assert!(
+        fire.prompt_id.is_some()
+            && prompt_of(first) == fire.prompt_id
+            && prompt_of(second) == fire.prompt_id,
+        "the fire and both messages wake the child as one prompt: {:?}",
+        inbox_summary(team)
+    );
+    let shown = |sequence| store.agent_inbox_event(sequence).unwrap().unwrap().1;
+    assert!(
+        shown(first) && !shown(second),
+        "behind the fire only the first message fits the inline budget: first {} second {}",
+        shown(first),
+        shown(second)
+    );
+    (first, second)
+}
+
+/// After the cut the rebuilt prompt quotes the second message too: it counts as shown, so the
+/// send's receipt settles it like the first one.
+fn assert_rebuilt_prompt_shows_both(team: &Team, first: u64, second: u64, sent: &[String]) {
+    assert_eq!(sent.len(), 1, "the batch is sent once: {sent:?}");
+    assert!(
+        sent[0].contains("> first-long-note") && sent[0].contains("> second-long-note"),
+        "the rebuilt prompt quotes both messages: {sent:?}"
+    );
+    assert!(
+        !sent[0].contains("long-label-check-in"),
+        "the rebuilt prompt carries no cancelled fire: {sent:?}"
+    );
+    let shown = |sequence| {
+        team.runtime
+            .owned
+            .durable_state_store
+            .agent_inbox_event(sequence)
+            .unwrap()
+            .unwrap()
+            .1
+    };
+    assert!(
+        shown(first) && shown(second),
+        "both quoted messages count as shown: first {} second {}",
+        shown(first),
+        shown(second)
+    );
+}
+
+/// Finding 2, local child: the cut frees the inline budget the fire used; the receipt of the
+/// rebuilt prompt settles the message it now quotes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_the_cut_lets_into_the_prompt_is_settled_by_its_receipt() {
+    let team = team_with("recurring-cut-shown", None, false).await;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_recurring(&team, now, &long_text("long-label-check-in", 1_650));
+    end_child_turn(&team).await;
+    let lanes = &team.runtime.provider_runtime_lanes;
+    let held = lanes.acquire(&team.child_run).await;
+    let waiting = lanes.notify_on_next_acquire_for_tests(&team.child_run);
+    let (first, second) = deliver_fire_and_long_messages(&team, &wake, now).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+        .await
+        .expect("the batch's dispatch waits for the provider lane");
+    let prompt = message_prompt(&team, first);
+    cancel_schedule(&team, &wake);
+    drop(held);
+    let sent = wait_for_local_send(&prompt).await;
+    assert_rebuilt_prompt_shows_both(&team, first, second, &sent);
+    let store = &team.runtime.owned.durable_state_store;
+    let state = |sequence| store.agent_inbox_event(sequence).unwrap().unwrap().0.state;
+    assert_eq!(
+        (state(first), state(second)),
+        ("acknowledged".to_string(), "acknowledged".to_string()),
+        "the send's receipt settles both quoted messages: {:?}",
+        inbox_summary(&team)
+    );
+}
+
+/// Finding 2, leased child: the relayed rebuilt prompt's rows count as shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_the_cut_lets_into_a_leased_prompt_counts_as_shown() {
+    let label = "recurring-cut-relay-shown";
+    let team = team_with(label, None, false).await;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_recurring(&team, now, &long_text("long-label-check-in", 1_650));
+    end_child_turn(&team).await;
+    let mut worker = lease_child(&team, label).await;
+    let lane = team
+        .runtime
+        .leased_agent_operations
+        .lock(&worker.leased)
+        .await;
+    let (first, second) = deliver_fire_and_long_messages(&team, &wake, now).await;
+    let prompt = message_prompt(&team, first);
+    wait_for_stage(&team, &prompt, "leased_agent_lane_wait_started").await;
+    cancel_schedule(&team, &wake);
+    drop(lane);
+    let sent = worker
+        .relayed_prompts(std::time::Duration::from_secs(3))
+        .await;
+    assert_rebuilt_prompt_shows_both(&team, first, second, &sent);
+}

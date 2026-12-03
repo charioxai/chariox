@@ -1412,9 +1412,9 @@ pub(super) struct WakeBatch {
 
 impl KernelRuntimeState {
     /// The prompt the send boundary cut retired fires out of, derived again from the rows it
-    /// still carries (`wake_batch`): a workflow context no remaining row wakes leaves the
-    /// prompt. `None` for a prompt nothing was cut out of. Every send of the prompt uses it, so a
-    /// restart never sends a cut fire either.
+    /// still carries (`wake_batch`): the rows its text shows count as shown, and a workflow
+    /// context no remaining row wakes leaves the prompt. `None` for a prompt nothing was cut out
+    /// of. Every send of the prompt uses it, so a restart never sends a cut fire either.
     pub(super) fn cut_wake_batch(
         &self,
         room: &str,
@@ -1440,6 +1440,7 @@ impl KernelRuntimeState {
             &tasks,
             Some(prompt),
         )?;
+        self.mark_prompt_events_shown(room, agent, &wake.shown)?;
         if wake.workflow.is_none() {
             self.owned.leave_cut_workflow(room, agent, prompt)?;
         }
