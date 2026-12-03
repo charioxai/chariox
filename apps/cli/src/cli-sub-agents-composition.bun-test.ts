@@ -184,11 +184,12 @@ test("ordinary Room events do not reread trees; tree changes and new roots do", 
   })
 })
 
-// Row 816: the stripe's × stops every running sub-agent through the ordinary Stop of each, under this terminal's attachment.
+// Row 816: the stripe's × stops every running sub-agent through the ordinary Stop of each, fenced on its turn, under this
+// terminal's attachment; one in a Room this terminal is not attached to is named instead of sent another Room's Stop.
 test("the sub-agents stripe's × sends one Stop per running sub-agent and none for a waiting one", async () => {
   await createRoot(async dispose => {
     const sent: unknown[] = []
-    const mixed: AgentTree = { ...tree, totals: { live: 3, running: 2, needs_user: 0 }, nodes: [node("a1", "room", "running", 1), node("a2", "a1", "waiting", 2), { ...node("a3", "room", "running", 3), room_id: "s2" }] }
+    const mixed: AgentTree = { ...tree, totals: { live: 3, running: 2, needs_user: 0 }, nodes: [{ ...node("a1", "room", "running", 1), active_prompt_id: "p1" }, node("a2", "a1", "waiting", 2), { ...node("a3", "room", "running", 3), active_prompt_id: "p3", room_id: "s2" }] }
     const client = { send: async (request: Record<string, unknown>) => { if ("CancelActivePrompt" in request) { sent.push(request); return { PromptCancelled: { cancellation: {} } } } return { AgentTree: { tree: mixed } } }, onKernelEvent: () => () => {} }
     const failures: unknown[] = []
     const sub = createCliSubAgentsComposition({ client: client as never, session: () => ({ id: "s1", agents: [{ id: "room" }] }) as never, attached: () => true, attachmentId: () => "t1", failed: error => { failures.push(error) }, focusedAgentId: () => "room", width: () => 100 })
@@ -198,10 +199,9 @@ test("the sub-agents stripe's × sends one Stop per running sub-agent and none f
     stripe.cancelRunning()
     await new Promise(resolve => setTimeout(resolve, 0))
     assert.deepEqual(sent, [
-      { CancelActivePrompt: { session_id: "s1", attachment_id: "t1", target_agent_id: "a1" } },
-      { CancelActivePrompt: { session_id: "s2", attachment_id: "t1", target_agent_id: "a3" } },
+      { CancelActivePrompt: { session_id: "s1", attachment_id: "t1", target_agent_id: "a1", expected_prompt_id: "p1" } },
     ])
-    assert.deepEqual(failures, [])
+    assert.deepEqual(failures.map(error => String((error as Error).message)), ["Open the Room of a3 to stop it."])
     dispose()
   })
 })
