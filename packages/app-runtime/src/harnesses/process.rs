@@ -48,10 +48,10 @@ struct LinuxCgroup {
 
 #[cfg(target_os = "linux")]
 impl LinuxCgroup {
-    /// Best-effort per-run cgroup v2 creation when the current cgroup hierarchy is writable.
-    /// Attaches ONLY `harness_pid` (NOT the per-run subreaper) so `cgroup.kill` terminates
-    /// the entire harness subtree atomically while leaving the subreaper alive to reap it.
-    fn try_create_for_pid(harness_pid: u32, token: &str) -> Option<Self> {
+    /// Best-effort per-run cgroup v2 directory creation when the current cgroup hierarchy
+    /// is writable. Created before `fork()` so the subreaper can hold a `cgroup.kill` FD
+    /// while ONLY `harness_pid` (NOT the subreaper) is attached via `attach_pid`.
+    fn try_create_dir(token: &str) -> Option<Self> {
         let content = std::fs::read_to_string("/proc/self/cgroup").ok()?;
         let rel = content.lines().find_map(|line| line.strip_prefix("0::"))?;
         let base = Path::new("/sys/fs/cgroup");
@@ -64,12 +64,27 @@ impl LinuxCgroup {
         if std::fs::create_dir(&dir).is_err() {
             return None;
         }
-        let procs = dir.join("cgroup.procs");
-        if std::fs::write(&procs, format!("{harness_pid}\n")).is_err() {
-            let _ = std::fs::remove_dir(&dir);
+        Some(Self { dir })
+    }
+
+    /// Attaches ONLY `harness_pid` (NOT the per-run subreaper) so `cgroup.kill` terminates
+    /// the entire harness subtree atomically while leaving the subreaper alive to reap it.
+    fn attach_pid(&self, harness_pid: u32) -> bool {
+        std::fs::write(self.dir.join("cgroup.procs"), format!("{harness_pid}\n")).is_ok()
+    }
+
+    /// Opens `cgroup.kill` (`O_WRONLY | O_CLOEXEC`, lifted above stdio) so the subreaper
+    /// can trigger atomic kernel-side cgroup termination on keepalive EOF without allocating.
+    fn open_kill_fd(&self) -> Option<OwnedFd> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = self.dir.join("cgroup.kill");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let raw = unsafe { libc::open(c_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+        if raw < 0 {
             return None;
         }
-        Some(Self { dir })
+        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+        lift_fd_above_stdio(owned).ok()
     }
 
     fn read_pids(&self) -> Vec<u32> {
@@ -1059,6 +1074,11 @@ mod platform {
         }
 
         #[cfg(test)]
+        pub(super) fn subreaper_pid_for_test(&self) -> libc::pid_t {
+            self.subreaper_pid
+        }
+
+        #[cfg(test)]
         pub(super) fn new_for_drop_reaper_test(
             pid: u32,
             subreaper_pid: libc::pid_t,
@@ -1687,6 +1707,12 @@ mod platform {
             return Err(HarnessError::Io(io::Error::last_os_error()));
         }
         let dev_null = lift_fd_above_stdio(unsafe { OwnedFd::from_raw_fd(dev_null_raw) })?;
+        let cgroup_pre = LinuxCgroup::try_create_dir(&domain_token);
+        let cgroup_kill_fd = cgroup_pre.as_ref().and_then(|cg| cg.open_kill_fd());
+        let cgroup_kill_raw: RawFd = cgroup_kill_fd.as_ref().map_or(-1, |fd| fd.as_raw_fd());
+        #[cfg(test)]
+        let force_signal_errno: Option<i32> =
+            std::env::var_os("CHARIOX_TEST_SUBREAPER_FORCE_SIGNAL_ERRNO").map(|_| libc::EPERM);
 
         let stdout_w_raw = stdout_w.as_raw_fd();
         let stderr_w_raw = stderr_w.as_raw_fd();
@@ -1727,6 +1753,7 @@ mod platform {
                     exec_err_w_raw,
                     keepalive_r_raw,
                     ws_fd_raw,
+                    cgroup_kill_raw,
                 ]) {
                     let _ = write_all_fd(exec_err_w_raw, &errno.to_ne_bytes());
                     libc::_exit(126);
@@ -1755,6 +1782,9 @@ mod platform {
                     let _ = libc::sigprocmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
                     if sigfd_raw >= 0 {
                         libc::close(sigfd_raw);
+                    }
+                    if cgroup_kill_raw >= 0 {
+                        libc::close(cgroup_kill_raw);
                     }
                     libc::close(status_w_raw);
                     libc::close(keepalive_r_raw);
@@ -1806,14 +1836,15 @@ mod platform {
                 }
 
                 // === Back inside subreaper S ===
-                // Close EVERY FD except S's own status pipe, keepalive pipe, and signalfd so S
-                // holds ZERO folder, stdio, barrier, or concurrent-launch FDs. Fail closed if
-                // descriptor scrubbing cannot be enforced.
-                let scrub_res = if sigfd_raw >= 0 {
-                    close_all_fds_except(&[status_w_raw, keepalive_r_raw, sigfd_raw])
-                } else {
-                    close_all_fds_except(&[status_w_raw, keepalive_r_raw])
-                };
+                // Close EVERY FD except S's own status pipe, keepalive pipe, signalfd, and
+                // optional `cgroup.kill` FD so S holds ZERO folder, stdio, barrier, or
+                // concurrent-launch FDs. Fail closed if descriptor scrubbing cannot be enforced.
+                let scrub_res = close_all_fds_except(&[
+                    status_w_raw,
+                    keepalive_r_raw,
+                    sigfd_raw,
+                    cgroup_kill_raw,
+                ]);
                 if let Err(errno) = scrub_res {
                     let _ = write_all_fd(exec_err_w_raw, &errno.to_ne_bytes());
                     if h_pid > 1 {
@@ -1836,6 +1867,7 @@ mod platform {
                 let mut reported_root = false;
                 let mut parent_gone = false;
                 let mut consecutive_signal_failures: u32 = 0;
+                let mut keepalive_poll_ms: libc::c_int = 25;
                 loop {
                     loop {
                         let mut wstatus: libc::c_int = 0;
@@ -1856,6 +1888,8 @@ mod platform {
                             continue;
                         }
                         // ECHILD: zero direct children or reparented descendants remain.
+                        // Subreaper NEVER exits before ECHILD so live adopted descendants
+                        // are never orphaned to PID 1.
                         if !reported_root {
                             libc::close(status_w_raw);
                         }
@@ -1864,24 +1898,31 @@ mod platform {
 
                     if parent_gone {
                         // Terminate every surviving process in this subreaper's entire domain
-                        // (direct harness + any adopted / setsid() / double-forked descendants)
-                        // on every round until `waitpid(-1)` returns ECHILD. Abort non-zero if
-                        // `pidfd_open`/`pidfd_send_signal` persistently fail so the subreaper
-                        // never spins forever or reports false clean teardown.
-                        let sweep_err = kill_linux_subreaper_domain(
-                            my_pid,
-                            my_started,
-                            h_pid,
-                            root_started,
-                            reported_root,
-                        );
-                        if keepalive_sweep_should_abort(sweep_err, &mut consecutive_signal_failures)
-                        {
-                            if !reported_root {
-                                libc::close(status_w_raw);
+                        // (cgroup.kill when available + verified pidfd scan) and back off
+                        // cleanly on persistent signal errors without ever exiting early while
+                        // live children remain (signalfd still wakes immediately on SIGCHLD).
+                        let sweep_err = {
+                            #[cfg(test)]
+                            let injected = force_signal_errno;
+                            #[cfg(not(test))]
+                            let injected: Option<i32> = None;
+                            if let Some(errno) = injected {
+                                Some(errno)
+                            } else {
+                                let _ = write_cgroup_kill_fd(cgroup_kill_raw);
+                                kill_linux_subreaper_domain(
+                                    my_pid,
+                                    my_started,
+                                    h_pid,
+                                    root_started,
+                                    reported_root,
+                                )
                             }
-                            libc::_exit(125);
-                        }
+                        };
+                        keepalive_poll_ms = keepalive_backoff_timeout_ms(
+                            sweep_err,
+                            &mut consecutive_signal_failures,
+                        );
                     }
 
                     if sigfd_raw >= 0 {
@@ -1898,7 +1939,7 @@ mod platform {
                             },
                         ];
                         let nfds: libc::nfds_t = if parent_gone { 1 } else { 2 };
-                        let timeout_ms = if parent_gone { 25 } else { -1 };
+                        let timeout_ms = if parent_gone { keepalive_poll_ms } else { -1 };
                         let rc = libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms);
                         if rc > 0 {
                             if (pfds[0].revents & libc::POLLIN) != 0 {
@@ -1914,22 +1955,28 @@ mod platform {
                             {
                                 parent_gone = true;
                                 libc::close(keepalive_r_raw);
-                                let sweep_err = kill_linux_subreaper_domain(
-                                    my_pid,
-                                    my_started,
-                                    h_pid,
-                                    root_started,
-                                    reported_root,
-                                );
-                                if keepalive_sweep_should_abort(
+                                let sweep_err = {
+                                    #[cfg(test)]
+                                    let injected = force_signal_errno;
+                                    #[cfg(not(test))]
+                                    let injected: Option<i32> = None;
+                                    if let Some(errno) = injected {
+                                        Some(errno)
+                                    } else {
+                                        let _ = write_cgroup_kill_fd(cgroup_kill_raw);
+                                        kill_linux_subreaper_domain(
+                                            my_pid,
+                                            my_started,
+                                            h_pid,
+                                            root_started,
+                                            reported_root,
+                                        )
+                                    }
+                                };
+                                keepalive_poll_ms = keepalive_backoff_timeout_ms(
                                     sweep_err,
                                     &mut consecutive_signal_failures,
-                                ) {
-                                    if !reported_root {
-                                        libc::close(status_w_raw);
-                                    }
-                                    libc::_exit(125);
-                                }
+                                );
                             }
                         }
                     } else {
@@ -1939,7 +1986,7 @@ mod platform {
                             revents: 0,
                         };
                         let rc = if parent_gone {
-                            libc::poll(std::ptr::null_mut(), 0, 25)
+                            libc::poll(std::ptr::null_mut(), 0, keepalive_poll_ms)
                         } else {
                             libc::poll(&mut pfd, 1, 25)
                         };
@@ -1949,22 +1996,28 @@ mod platform {
                         {
                             parent_gone = true;
                             libc::close(keepalive_r_raw);
-                            let sweep_err = kill_linux_subreaper_domain(
-                                my_pid,
-                                my_started,
-                                h_pid,
-                                root_started,
-                                reported_root,
-                            );
-                            if keepalive_sweep_should_abort(
+                            let sweep_err = {
+                                #[cfg(test)]
+                                let injected = force_signal_errno;
+                                #[cfg(not(test))]
+                                let injected: Option<i32> = None;
+                                if let Some(errno) = injected {
+                                    Some(errno)
+                                } else {
+                                    let _ = write_cgroup_kill_fd(cgroup_kill_raw);
+                                    kill_linux_subreaper_domain(
+                                        my_pid,
+                                        my_started,
+                                        h_pid,
+                                        root_started,
+                                        reported_root,
+                                    )
+                                }
+                            };
+                            keepalive_poll_ms = keepalive_backoff_timeout_ms(
                                 sweep_err,
                                 &mut consecutive_signal_failures,
-                            ) {
-                                if !reported_root {
-                                    libc::close(status_w_raw);
-                                }
-                                libc::_exit(125);
-                            }
+                            );
                         }
                     }
                 }
@@ -1975,6 +2028,7 @@ mod platform {
         // Drop child-owned ends immediately so EOF propagation works accurately.
         drop(ws_fd);
         drop(dev_null);
+        drop(cgroup_kill_fd);
         drop(stdout_w);
         drop(stderr_w);
         drop(ready_w);
@@ -2011,7 +2065,13 @@ mod platform {
             )));
         }
         let harness_pid = raw_pid as u32;
-        let cgroup = LinuxCgroup::try_create_for_pid(harness_pid, &domain_token).map(Arc::new);
+        let cgroup = cgroup_pre.and_then(|cg| {
+            if cg.attach_pid(harness_pid) {
+                Some(Arc::new(cg))
+            } else {
+                None
+            }
+        });
 
         Ok(ParkedHarness {
             harness_pid,
@@ -2028,7 +2088,6 @@ mod platform {
     }
 
     const MAX_SUBREAPER_TRACKED_PROCS: usize = 2048;
-    pub(super) const MAX_SUBREAPER_SIGNAL_FAILURES: u32 = 20;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum SubreaperSignalOutcome {
@@ -2040,19 +2099,32 @@ mod platform {
         Failed(i32),
     }
 
-    /// Updates consecutive signal-failure count across keepalive-EOF sweeps. Returns `true`
-    /// once persistent non-`ESRCH` `pidfd_open`/`pidfd_send_signal` failures hit the bound
-    /// so the subreaper aborts non-zero instead of polling forever.
-    pub(super) fn keepalive_sweep_should_abort(
+    /// Writes `"1\n"` to the subreaper's pre-opened `cgroup.kill` FD (zero heap allocation)
+    /// to trigger atomic kernel-side termination of the harness cgroup subtree.
+    pub(super) unsafe fn write_cgroup_kill_fd(fd: RawFd) -> bool {
+        if fd < 0 {
+            return false;
+        }
+        libc::write(fd, b"1\n".as_ptr().cast(), 2) == 2
+    }
+
+    /// Computes the keepalive-EOF retry poll interval (ms) with bounded backoff so the
+    /// subreaper NEVER exits early while live adopted children remain and NEVER busy-spins
+    /// on persistent signal errors (while `signalfd` still wakes immediately on `SIGCHLD`).
+    pub(super) fn keepalive_backoff_timeout_ms(
         sweep_err: Option<i32>,
         consecutive_failures: &mut u32,
-    ) -> bool {
+    ) -> libc::c_int {
         if sweep_err.is_some() {
             *consecutive_failures = consecutive_failures.saturating_add(1);
-            *consecutive_failures >= MAX_SUBREAPER_SIGNAL_FAILURES
+            match *consecutive_failures {
+                1..=5 => 100,
+                6..=15 => 250,
+                _ => 1000,
+            }
         } else {
             *consecutive_failures = 0;
-            false
+            25
         }
     }
 
@@ -3849,8 +3921,160 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn read_line_bounded_fd(fd: RawFd, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let remaining_ms = (deadline - now).as_millis().min(i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if rc == 0 {
+                return None;
+            }
+            let n = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+            if n <= 0 {
+                if buf.is_empty() {
+                    return None;
+                }
+                return Some(String::from_utf8_lossy(&buf).into_owned());
+            }
+            if byte[0] == b'\n' {
+                return Some(String::from_utf8_lossy(&buf).into_owned());
+            }
+            buf.push(byte[0]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_kernel_exit_sim_helper() {
+        // Invoked in a clean, fresh subprocess by the simulated-kernel exit tests so the
+        // child never inherits multithreaded test-runner locks via `fork()`.
+        let Some(dir_os) = std::env::var_os("CHARIOX_SIM_KERNEL_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir_os);
+        let sleep_secs =
+            std::env::var("CHARIOX_SIM_KERNEL_SLEEP_SECS").unwrap_or_else(|_| "30".to_string());
+        let desc_pid_file = dir.join("descendant.pid");
+        let root_done_file = dir.join("root.done");
+
+        let ws =
+            crate::harnesses::containment::prepare_app_data_workspace(&dir).expect("workspace");
+        let script = format!(
+            "setsid /bin/sh -c 'echo $$ > \"{}\" ; exec /bin/sleep {}' </dev/null >/dev/null 2>&1 & \
+             while [ ! -s \"{}\" ]; do /bin/sleep 0.01; done; \
+             echo done > \"{}\"; exit 0",
+            desc_pid_file.display(),
+            sleep_secs,
+            desc_pid_file.display(),
+            root_done_file.display(),
+        );
+        let parked =
+            spawn_parked_at_barrier(Path::new("/bin/sh"), &["-c".to_string(), script], &[], &ws)
+                .expect("spawn parked");
+        let managed = parked.release_exec().expect("release exec");
+        let sr_pid = managed.subreaper_pid_for_test();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if desc_pid_file.exists() && root_done_file.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        use std::io::Write;
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "READY {sr_pid}");
+        let _ = stdout.flush();
+
+        // Wait boundedly for parent's trigger byte (or EOF) on stdin, then exit abruptly
+        // via `_exit(0)` (skipping Drop so only OS closes `keepalive_w`).
+        let _ = read_line_bounded_fd(libc::STDIN_FILENO, Duration::from_secs(10));
+        unsafe { libc::_exit(0) };
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_sim_kernel_helper(
+        dir: &Path,
+        sleep_secs: &str,
+        force_signal_errno: bool,
+    ) -> (std::process::Child, libc::pid_t) {
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--exact")
+            .arg("harnesses::process::tests::linux_kernel_exit_sim_helper")
+            .arg("--nocapture")
+            .env("CHARIOX_SIM_KERNEL_DIR", dir)
+            .env("CHARIOX_SIM_KERNEL_SLEEP_SECS", sleep_secs)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit());
+        if force_signal_errno {
+            cmd.env("CHARIOX_TEST_SUBREAPER_FORCE_SIGNAL_ERRNO", "1");
+        } else {
+            cmd.env_remove("CHARIOX_TEST_SUBREAPER_FORCE_SIGNAL_ERRNO");
+        }
+        let mut child = cmd.spawn().expect("spawn simulated kernel helper");
+        let stdout_fd = child.stdout.as_ref().expect("helper stdout").as_raw_fd();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut sr_pid: Option<libc::pid_t> = None;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(line) = read_line_bounded_fd(stdout_fd, remaining) else {
+                break;
+            };
+            if let Some(rest) = line.trim().strip_prefix("READY ") {
+                sr_pid = rest.parse::<libc::pid_t>().ok();
+                break;
+            }
+        }
+        let Some(sr_pid) = sr_pid else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("simulated kernel helper failed to report READY within 10s");
+        };
+        (child, sr_pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn trigger_sim_kernel_exit(mut child: std::process::Child) {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(b"X\n");
+            let _ = stdin.flush();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn linux_kernel_process_exit_kills_and_reaps_adopted_descendant_via_keepalive_eof() {
+        // Case 1: Normal keepalive EOF — subreaper terminates & reaps adopted descendant.
         let dir = std::env::temp_dir().join(format!(
             "chariox-linux-kernel-exit-{}-{}",
             std::process::id(),
@@ -3858,59 +4082,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let desc_pid_file = dir.join("descendant.pid");
-        let root_done_file = dir.join("root.done");
-        let (go_r, go_w) = create_cloexec_pipe().expect("go pipe");
-        let (ready_r, ready_w) = create_cloexec_pipe().expect("ready pipe");
 
-        // Fork a simulated kernel parent process that launches a harness which spawns a
-        // detached `setsid()` descendant and exits immediately (so the descendant is adopted
-        // by subreaper S while direct harness H is already dead & reaped). Then the simulated
-        // kernel exits abruptly via `_exit(0)` (skipping Drop / terminate_all), triggering
-        // keepalive EOF in S.
-        let sim_kernel = unsafe { libc::fork() };
-        assert!(sim_kernel >= 0, "fork failed");
-        if sim_kernel == 0 {
-            drop(go_w);
-            drop(ready_r);
-            let ws =
-                crate::harnesses::containment::prepare_app_data_workspace(&dir).expect("workspace");
-            let script = format!(
-                "setsid /bin/sh -c 'echo $$ > \"{}\" ; exec /bin/sleep 30' </dev/null >/dev/null 2>&1 & \
-                 while [ ! -s \"{}\" ]; do /bin/sleep 0.01; done; \
-                 echo done > \"{}\"; exit 0",
-                desc_pid_file.display(),
-                desc_pid_file.display(),
-                root_done_file.display(),
-            );
-            let parked = spawn_parked_at_barrier(
-                Path::new("/bin/sh"),
-                &["-c".to_string(), script],
-                &[],
-                &ws,
-            )
-            .expect("spawn parked");
-            let _managed = parked.release_exec().expect("release exec");
-            // Wait until direct harness exited and wrote both files so the detached descendant
-            // is adopted by subreaper S.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if desc_pid_file.exists() && root_done_file.exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let _ = write_all_fd(ready_w.as_raw_fd(), b"R");
-            let mut b = [0u8; 1];
-            let _ = read_one_fd(go_r.as_raw_fd(), &mut b);
-            // Simulate abrupt kernel process crash/exit (no Drop, only OS closes keepalive_w).
-            unsafe { libc::_exit(0) };
-        }
-        drop(go_r);
-        drop(ready_w);
-
-        let mut ready = [0u8; 1];
-        assert_eq!(read_one_fd(ready_r.as_raw_fd(), &mut ready).unwrap(), 1);
-        assert_eq!(ready[0], b'R');
+        let (sim_kernel, _sr_pid) = run_sim_kernel_helper(&dir, "30", false);
 
         let desc_pid: u32 = std::fs::read_to_string(&desc_pid_file)
             .expect("descendant pid file")
@@ -3925,13 +4098,7 @@ mod tests {
             "adopted descendant PID {desc_pid} must be alive before kernel exit"
         );
 
-        // Trigger simulated kernel exit and reap it.
-        write_all_fd(go_w.as_raw_fd(), b"X").unwrap();
-        drop(go_w);
-        let mut st: libc::c_int = 0;
-        unsafe {
-            libc::waitpid(sim_kernel, &mut st, 0);
-        }
+        trigger_sim_kernel_exit(sim_kernel);
 
         // Subreaper S MUST observe keepalive EOF and kill+reap the adopted descendant promptly.
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -3949,6 +4116,65 @@ mod tests {
         assert!(
             gone,
             "adopted descendant PID {desc_pid} survived simulated kernel exit!"
+        );
+
+        // Case 2: Persistent signal failure with a live adopted descendant — subreaper S MUST
+        // stay alive as the descendant's parent/reaper (NEVER exiting early or orphaning it to
+        // PID 1!) until the descendant exits and is reaped to `ECHILD`.
+        let dir2 = std::env::temp_dir().join(format!(
+            "chariox-linux-kernel-exit-persist-{}-{}",
+            std::process::id(),
+            generate_domain_token()
+        ));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let desc_pid_file2 = dir2.join("descendant.pid");
+
+        let (sim_kernel2, sr_pid2) = run_sim_kernel_helper(&dir2, "1.2", true);
+        let desc_pid2: libc::pid_t = std::fs::read_to_string(&desc_pid_file2)
+            .expect("descendant pid file 2")
+            .trim()
+            .parse()
+            .expect("valid descendant pid 2");
+
+        trigger_sim_kernel_exit(sim_kernel2);
+
+        // Wait 650ms (past 20 x 25ms sweeps!) and verify S is STILL alive and STILL owns
+        // `desc_pid2` (never orphaned to PID 1!).
+        std::thread::sleep(Duration::from_millis(650));
+        let mut path_buf = [0u8; 64];
+        let mut stat_buf = [0u8; 1024];
+        let desc_stat = unsafe {
+            platform::read_linux_stat_noalloc_pid(desc_pid2, &mut path_buf, &mut stat_buf)
+        };
+        assert!(
+            desc_stat.is_some_and(|(ppid, _, is_zombie)| !is_zombie && ppid == sr_pid2),
+            "subreaper {sr_pid2} must remain parent of live adopted descendant {desc_pid2} under persistent signal errors (got {desc_stat:?})"
+        );
+        assert_eq!(
+            unsafe { libc::kill(sr_pid2, 0) },
+            0,
+            "subreaper {sr_pid2} must NOT exit while live adopted descendant {desc_pid2} remains"
+        );
+
+        // Once `desc_pid2` finishes its 1.2s sleep and exits, S must reap it to `ECHILD`
+        // and then exit cleanly itself.
+        let deadline2 = Instant::now() + Duration::from_secs(4);
+        let mut both_gone = false;
+        while Instant::now() < deadline2 {
+            let desc_esrch = unsafe { libc::kill(desc_pid2, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            let sr_esrch = unsafe { libc::kill(sr_pid2, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if desc_esrch && sr_esrch {
+                both_gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = std::fs::remove_dir_all(&dir2);
+        assert!(
+            both_gone,
+            "subreaper {sr_pid2} must reap adopted descendant {desc_pid2} to ECHILD and exit cleanly once it finishes"
         );
     }
 
@@ -4887,8 +5113,8 @@ mod tests {
         assert_eq!(closed_fd, Some(43));
 
         // 4. Persistent `pidfd_send_signal` `EPERM` propagates out of
-        //    `kill_subreaper_domain_from_records` and trips `keepalive_sweep_should_abort`
-        //    at `MAX_SUBREAPER_SIGNAL_FAILURES` instead of polling forever.
+        //    `kill_subreaper_domain_from_records` and backs off cleanly (25ms -> 100ms ->
+        //    250ms -> 1000ms) instead of busy-spinning or exiting while live children remain.
         let procs = [platform::SubreaperProcRecord {
             pid: target_pid,
             ppid: my_pid,
@@ -4897,8 +5123,8 @@ mod tests {
         }];
         let mut in_domain = [false; 1];
         let mut consecutive_failures = 0u32;
-        let mut aborted_at = None;
-        for round in 1..=(platform::MAX_SUBREAPER_SIGNAL_FAILURES + 5) {
+        let mut observed_timeouts = Vec::new();
+        for _ in 0..20 {
             let sweep_err = platform::kill_subreaper_domain_from_records(
                 my_pid,
                 500,
@@ -4911,23 +5137,32 @@ mod tests {
                 |_, _| platform::SubreaperSignalOutcome::Failed(libc::EPERM),
             );
             assert_eq!(sweep_err, Some(libc::EPERM));
-            if platform::keepalive_sweep_should_abort(sweep_err, &mut consecutive_failures) {
-                aborted_at = Some(round);
-                break;
-            }
+            observed_timeouts.push(platform::keepalive_backoff_timeout_ms(
+                sweep_err,
+                &mut consecutive_failures,
+            ));
         }
-        assert_eq!(
-            aborted_at,
-            Some(platform::MAX_SUBREAPER_SIGNAL_FAILURES),
-            "persistent pidfd_send_signal failure must abort after bounded sweeps"
-        );
+        assert_eq!(observed_timeouts[0], 100);
+        assert_eq!(observed_timeouts[5], 250);
+        assert_eq!(observed_timeouts[15], 1000);
+        assert_eq!(observed_timeouts[19], 1000);
 
-        // A clean sweep resets `consecutive_failures` back to 0.
-        assert!(!platform::keepalive_sweep_should_abort(
-            None,
-            &mut consecutive_failures
-        ));
+        // A clean sweep resets backoff back to 25ms and `consecutive_failures` to 0.
+        assert_eq!(
+            platform::keepalive_backoff_timeout_ms(None, &mut consecutive_failures),
+            25
+        );
         assert_eq!(consecutive_failures, 0);
+
+        // 5. `write_cgroup_kill_fd` writes `"1\n"` cleanly without heap allocation.
+        let (r_fd, w_fd) = create_cloexec_pipe().expect("cgroup.kill test pipe");
+        assert!(unsafe { platform::write_cgroup_kill_fd(w_fd.as_raw_fd()) });
+        drop(w_fd);
+        let mut out = [0u8; 4];
+        let got = read_exact_fd(r_fd.as_raw_fd(), &mut out[..2]).expect("read cgroup.kill bytes");
+        assert_eq!(got, 2);
+        assert_eq!(&out[..2], b"1\n");
+        assert!(!unsafe { platform::write_cgroup_kill_fd(-1) });
     }
 
     #[cfg(target_os = "linux")]
