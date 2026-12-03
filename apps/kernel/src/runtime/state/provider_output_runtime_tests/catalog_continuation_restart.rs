@@ -2073,6 +2073,100 @@ async fn row664_a_stop_racing_readiness_commits_after_the_activation_decision() 
     runtime.shutdown_cleanup().await.unwrap();
 }
 
+/// Review 1882 r9e P2 (prompt_queue_owned_state.rs:2106): the Stop stopped the workflow node of
+/// the task's queued continuation, and the provider's readiness then dropped that turn, whose
+/// workflow no longer runs, before the Stop removed it. The turn the Stop ends is gone either
+/// way: the Stop succeeds and the node is stopped once.
+#[tokio::test]
+async fn row664_a_stop_whose_queued_turn_readiness_dropped_first_succeeds() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = workflow_loader_turn_before_a_restart(
+        "row664-workflow-stop-dropped",
+        &config,
+        StoppedAt::TaskBound,
+    )
+    .await;
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    runtime.recover_durable_runtime_after_restart().await;
+    await_the_continuation_in_the_room(&runtime, &turn).await;
+    let queued = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap()
+        .queued_prompts_for_agent(&turn.agent_id)
+        .and_then(|queued| queued.iter().find(|prompt| prompt.id() == continuation_id))
+        .expect("the workflow continuation waits for the starting provider")
+        .clone();
+    assert_the_workflow_run_goes_on(&runtime, &turn, &queued);
+    runtime
+        .owned
+        .ensure_workflow_prompt_workspace_claim(&turn.session_id, &queued)
+        .unwrap();
+    let left_after_readiness = std::rc::Rc::new(std::cell::Cell::new(None));
+    let hook_left = std::rc::Rc::clone(&left_after_readiness);
+    let hook_runtime = runtime.clone();
+    let (session_id, agent_id, run_id, head_id) = (
+        turn.session_id.clone(),
+        turn.agent_id.clone(),
+        started.run.id().to_string(),
+        continuation_id.clone(),
+    );
+    super::super::prompt_queue_owned_state::AFTER_TASK_QUEUED_WORKFLOW_STOP.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let dispatch = hook_runtime
+                .owned
+                .advance_queued_prompt_dispatch_for_head(&session_id, &agent_id, &run_id, None)
+                .unwrap();
+            assert!(
+                dispatch.is_none(),
+                "readiness starts no turn of a stopped workflow"
+            );
+            let left = hook_runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap()
+                .queued_prompts_for_agent(&agent_id)
+                .map_or(0, |queued| {
+                    queued
+                        .iter()
+                        .filter(|prompt| prompt.id() == head_id)
+                        .count()
+                });
+            hook_left.set(Some(left));
+        }));
+    });
+    let stopped = runtime
+        .cancel_parked_agent_task(&owner_stop(&runtime, &turn), &turn.agent_id)
+        .await;
+    assert_eq!(
+        left_after_readiness.get(),
+        Some(0),
+        "readiness dropped the stopped workflow's turn inside the Stop"
+    );
+    stopped
+        .expect("the Stop succeeds")
+        .expect("the Stop ends the parked task");
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_task(&turn.prompt_id)
+        .unwrap()
+        .expect("the loader turn's task");
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+        "{task:?}"
+    );
+    assert_the_workflow_node_was_stopped_once(&runtime, &turn, &queued);
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
 /// The owner's Stop of `turn`'s agent, from the Room's first attachment.
 fn owner_stop(
     runtime: &KernelRuntimeState,

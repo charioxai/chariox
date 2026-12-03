@@ -10,6 +10,9 @@ thread_local! {
     /// Runs once on a queued activation's thread after it read whether the head's task was
     /// cancelled, before it activates the head.
     pub(super) static AFTER_QUEUED_TURN_TASK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+    /// Runs once on a Stop's thread after it stopped the workflow node of the task's queued turn,
+    /// before it removes the turn.
+    pub(super) static AFTER_TASK_QUEUED_WORKFLOW_STOP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
 }
 
 #[derive(Clone)]
@@ -2112,14 +2115,34 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         attachment_id: &str,
         prompt_id: &str,
-    ) -> Result<crate::app::KernelQueuedPromptCancellation, DaemonError> {
+    ) -> Result<(), DaemonError> {
         let session = self.session_store.get_session(session_id)?;
-        let prompt = self.queued_prompt(&session, agent_id, prompt_id, "cancel queued prompt")?;
+        // Readiness drops the queued turns of a workflow that no longer runs, this one's as soon
+        // as its node stops below: a turn already gone has ended with its task.
+        let (_, queued_prompts) = self.prompt_state_owner.state_parts(&session, agent_id);
+        let Some(prompt) = queued_prompts
+            .into_iter()
+            .find(|prompt| prompt.id() == prompt_id)
+        else {
+            return Ok(());
+        };
         Self::ensure_no_remote_steer_in_flight(&prompt, "cancel queued prompt")?;
         // As an active turn's cancellation does, the workflow node it runs for stops and
         // releases its workspace claim while the prompt is still there to match.
         self.workflow_cancel_prompt(session_id, &prompt)?;
-        self.end_cancelled_queued_prompt(&session, agent_id, attachment_id, prompt_id)
+        #[cfg(test)]
+        AFTER_TASK_QUEUED_WORKFLOW_STOP.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        if self
+            .remove_cancelled_queued_prompt(&session, agent_id, attachment_id, prompt_id)?
+            .is_some()
+        {
+            self.session_snapshot(session_id)?;
+        }
+        Ok(())
     }
 
     fn end_cancelled_queued_prompt(
@@ -2129,16 +2152,34 @@ impl KernelRuntimeOwnedState {
         attachment_id: &str,
         prompt_id: &str,
     ) -> Result<crate::app::KernelQueuedPromptCancellation, DaemonError> {
-        let session_id = session.id();
-        let mut prompt = self
-            .prompt_state_owner
-            .remove_queued_prompt(session, agent_id, prompt_id)
+        let prompt = self
+            .remove_cancelled_queued_prompt(session, agent_id, attachment_id, prompt_id)?
             .ok_or_else(|| DaemonError::LocalTransport {
                 operation: "cancel queued prompt",
                 message: format!(
                     "queued prompt `{prompt_id}` was not found for agent `{agent_id}`"
                 ),
             })?;
+        let session = self.session_snapshot(session.id())?;
+        Ok(crate::app::KernelQueuedPromptCancellation { prompt, session })
+    }
+
+    /// Removes `prompt_id` from the agent's queue as cancelled and tells the Room's other
+    /// attachments; `None` when it already left the queue.
+    fn remove_cancelled_queued_prompt(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        attachment_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<crate::session::PromptQueueItem>, DaemonError> {
+        let session_id = session.id();
+        let Some(mut prompt) = self
+            .prompt_state_owner
+            .remove_queued_prompt(session, agent_id, prompt_id)
+        else {
+            return Ok(None);
+        };
         prompt.set_status(crate::session::PromptStatus::Cancelled);
         let (active_prompt, queued_prompts) =
             self.prompt_state_owner.state_parts(session, agent_id);
@@ -2154,8 +2195,7 @@ impl KernelRuntimeOwnedState {
                 agent_id
             ),
         );
-        let session = self.session_snapshot(session_id)?;
-        Ok(crate::app::KernelQueuedPromptCancellation { prompt, session })
+        Ok(Some(prompt))
     }
 
     /// A queued prompt whose Vault unlock timed out, was declined or was cancelled cannot start
