@@ -2552,6 +2552,126 @@ mod receipt_reconciliation {
         );
     }
 
+    // Review P2 (#1869 r9): A fails, then the worker defers its successor B for memory: home
+    // requeues B and the agent waits Idle. A home restarted before B is acknowledged keeps B
+    // queued and does not show A's Error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_home_keeps_a_memory_deferred_successor_out_of_a_failed_turns_error() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture = make_receipt_reconciliation_fixture(&relay_url, "failed-then-memory").await;
+        let config = fixture.app.lock().await.config().clone();
+        let session_id = fixture.session_id.clone();
+        let agent_id = fixture.agent_id.clone();
+        let prompt_id = fixture.dispatch.prompt_id.clone();
+        let successor_prompt_id = fixture.successor_prompt_id.clone();
+        let worker_run = "worker-run-failed";
+        let owned = &fixture.runtime.owned;
+        owned
+            .agent_store
+            .set_remote_execution_active_worker_provider_run_id(
+                &agent_id,
+                Some(worker_run.to_string()),
+            )
+            .expect("the worker run should bind");
+        let binding = owned
+            .agent_store
+            .get_agent(&agent_id)
+            .expect("home agent should exist")
+            .remote_execution()
+            .cloned()
+            .expect("home agent should be leased");
+        let _ = fixture
+            .runtime
+            .settle_remote_prompt_receipt(
+                &session_id,
+                &agent_id,
+                super::super::super::remote_prompt_lifecycle_runtime::RemotePromptReceipt {
+                    prompt_id: &prompt_id,
+                    binding: &binding,
+                    provider_run_id: worker_run,
+                    termination: Some(lost_worker_termination(
+                        "The worker restarted while starting this turn, so it may have partly run.",
+                    )),
+                    diagnostic: None,
+                },
+                None,
+            )
+            .await;
+        assert_eq!(
+            owned
+                .agent_store
+                .get_agent(&agent_id)
+                .expect("home agent should exist")
+                .state(),
+            crate::agent::AgentState::Error,
+            "the failed ending puts its agent in Error"
+        );
+        let successor = owned
+            .advance_next_queued_remote_prompt_dispatch(&session_id, &agent_id)
+            .expect("B should start")
+            .expect("B is next")
+            .remote_dispatch
+            .expect("B goes to the worker");
+        assert_eq!(successor.prompt_id, successor_prompt_id);
+        assert!(matches!(
+            owned
+                .defer_remote_dispatch_for_memory(&successor, "Waiting for memory on the worker")
+                .expect("the deferral commits"),
+            super::super::super::remote_prompt_owned_state::RemotePromptDispatchSettlement::Settled(
+                _
+            )
+        ));
+        assert_eq!(
+            owned
+                .agent_store
+                .get_agent(&agent_id)
+                .expect("home agent should exist")
+                .state(),
+            crate::agent::AgentState::Idle,
+            "the deferral leaves the agent waiting, not in Error"
+        );
+        drop(fixture);
+        let restarted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match crate::test_support::bootstrap_authenticated_app(config.clone()) {
+                    Ok(app) => return app,
+                    Err(DaemonError::LocalTransport {
+                        operation: "durable_state.acquire_owner",
+                        ..
+                    }) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                    Err(error) => panic!("the home should restart: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the stopped home's owners should exit");
+        assert_ne!(
+            restarted
+                .agents()
+                .get_agent(&agent_id)
+                .expect("the home agent is restored")
+                .state(),
+            crate::agent::AgentState::Error,
+            "the restarted home does not put A's Error over B waiting for memory"
+        );
+        let session = restarted
+            .sessions()
+            .get_session(&session_id)
+            .expect("home session is restored");
+        assert!(session.active_prompt_for_agent(&agent_id).is_none());
+        assert_eq!(
+            session
+                .queued_prompts_for_agent(&agent_id)
+                .and_then(|queued| queued.front())
+                .map(|prompt| prompt.id()),
+            Some(successor_prompt_id.as_str()),
+            "the restarted home keeps B queued"
+        );
+    }
+
     // Review P2 (#1850 r9): a failed turn puts its agent in Error in the commit that ends it,
     // under the lock its successor's acknowledgement takes; no finisher sets Error later. So
     // the successor acknowledged right after the commit, before any finisher of the old ending
@@ -7889,6 +8009,7 @@ mod lost_worker_run {
         let relay_url = format!("ws://{}", listener.local_addr().unwrap());
         let lost_run = "worker-run-lost";
         let fixture = delivered_fixture(&relay_url, "lost-run", lost_run).await;
+        let config = fixture.app.lock().await.config().clone();
         lose_the_accepted_turn(listener, &fixture, lost_run).await;
         let successor_prompt_id = fixture.successor_prompt_id.clone();
 
@@ -7936,6 +8057,40 @@ mod lost_worker_run {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        // Review P2 (#1850 r9): the home restarts after the successor reached Delivered. The
+        // replayed log keeps the successor bound and the agent out of the lost turn's Error.
+        let agent_id = fixture.agent_id.clone();
+        drop(fixture);
+        let restarted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match crate::test_support::bootstrap_authenticated_app(config.clone()) {
+                    Ok(app) => return app,
+                    Err(DaemonError::LocalTransport {
+                        operation: "durable_state.acquire_owner",
+                        ..
+                    }) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                    Err(error) => panic!("the home should restart: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the stopped home's owners should exit");
+        let agent = restarted
+            .agents()
+            .get_agent(&agent_id)
+            .expect("the home agent is restored");
+        assert_eq!(
+            agent
+                .remote_execution()
+                .and_then(|binding| binding.active_worker_provider_run_id.as_deref()),
+            Some("worker-run-successor"),
+            "the restarted home keeps the successor bound to its run"
+        );
+        assert_ne!(
+            agent.state(),
+            crate::agent::AgentState::Error,
+            "the restarted home does not put the lost turn's Error over its delivered successor"
+        );
     }
 
     // MP-08 / MP-10 / MP-11 A10-S02: a check replayed onto a refreshed lease is
