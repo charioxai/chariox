@@ -274,14 +274,47 @@ impl KernelRuntimeState {
                 "schema":schema,
             });
         }
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        match self.filter_matches_route_delivery(
+            &route.owner_id,
+            &route.installation_id,
+            &route.route_id,
+            &delivery.event_type,
+            &payload,
+        ) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(err) => {
+                return Err(format!(
+                    "App event filter evaluation failed for route {}: {err}",
+                    route.route_id
+                ));
+            }
+        }
         let accepted =
             tokio::runtime::Handle::current().block_on(self.accept_app_inbox_occurrence(
                 &route.owner_id,
                 &route.installation_id,
                 &route.route_id,
                 &delivery.occurrence_id,
-                payload,
+                payload.clone(),
             ));
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        if accepted.is_ok()
+            && !route
+                .route_id
+                .starts_with(crate::runtime::app_scheduled_events_runtime::FILTER_ROUTE_PREFIX)
+        {
+            let _ =
+                tokio::runtime::Handle::current().block_on(self.route_filtered_generator_event(
+                    &route.owner_id,
+                    &source.generator_id,
+                    &source.connection_id,
+                    &delivery.event_type,
+                    &delivery.occurrence_id,
+                    &payload,
+                ));
+        }
         use crate::local::AppRequestErrorCode::*;
         match accepted {
             Ok(_) => Ok(()),

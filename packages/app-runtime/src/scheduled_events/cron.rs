@@ -4,7 +4,9 @@ use super::{Result, ScheduledEventError};
 
 const MINUTE_MS: i64 = 60_000;
 const DAY_MINUTES: i64 = 1_440;
-/// Maximum forward scan window when searching for the next cron match (~4 years covering leap years).
+/// Exact period of the proleptic Gregorian calendar including day-of-week (400 years = 20,871 weeks).
+const GREGORIAN_CYCLE_DAYS: i64 = 146_097;
+/// Maximum forward/backward scan window when searching for a matching cron date (~4 years covering leap years).
 const MAX_CRON_SEARCH_DAYS: i64 = 366 * 4 + 2;
 
 /// Cadence specification for a durable App schedule.
@@ -21,6 +23,7 @@ pub(super) struct CoalescedAdvance {
     pub slot_ms: i64,
     pub next_fire_at_ms: i64,
     pub missed_fires_in_gap: u64,
+    pub missed_fires_truncated: bool,
 }
 
 /// Coalesces any missed interval ticks into at most ONE due slot `<= now_ms` and advances
@@ -45,6 +48,7 @@ pub(super) fn advance_interval_coalesced(
         slot_ms,
         next_fire_at_ms,
         missed_fires_in_gap: skipped as u64,
+        missed_fires_truncated: false,
     })
 }
 
@@ -150,8 +154,53 @@ impl CronSchedule {
         ))
     }
 
+    /// Computes the latest matching UTC minute timestamp `<= at_ms`.
+    pub fn prev_or_eq_ms(&self, at_ms: i64) -> Result<i64> {
+        let start_min = at_ms.div_euclid(MINUTE_MS);
+        let day = start_min.div_euclid(DAY_MINUTES);
+        let start_minute_of_day = start_min.rem_euclid(DAY_MINUTES) as u32;
+
+        for offset in 0..MAX_CRON_SEARCH_DAYS {
+            let cur_day = day - offset;
+            if !self.day_matches(cur_day) {
+                continue;
+            }
+            let min_end = if offset == 0 {
+                start_minute_of_day
+            } else {
+                (DAY_MINUTES - 1) as u32
+            };
+            let end_hour = min_end / 60;
+            let end_min_in_hour = min_end % 60;
+            for hour in (0..=end_hour).rev() {
+                if (self.hours & (1u32 << hour)) == 0 {
+                    continue;
+                }
+                let m_hi = if hour == end_hour {
+                    end_min_in_hour
+                } else {
+                    59
+                };
+                for minute in (0..=m_hi).rev() {
+                    if (self.minutes & (1u64 << minute)) != 0 {
+                        let total_minutes = cur_day * DAY_MINUTES + (hour * 60 + minute) as i64;
+                        return total_minutes.checked_mul(MINUTE_MS).ok_or_else(|| {
+                            ScheduledEventError::InvalidSchedule(
+                                "cron timestamp overflow".to_string(),
+                            )
+                        });
+                    }
+                }
+            }
+        }
+        Err(ScheduledEventError::InvalidSchedule(
+            "cron expression has no matching calendar date within 4 years".to_string(),
+        ))
+    }
+
     /// Coalesces any missed cron occurrences between `due_at_ms` and `now_ms` into at most
-    /// ONE due slot `<= now_ms`, returning accurate `missed_fires_in_gap` and the next future slot.
+    /// ONE real matching cron slot `<= now_ms`, counting missed slots through exact calendar
+    /// and time-of-day blocks so even multi-decade downtime lands on an exact matching slot.
     pub(super) fn advance_coalesced(
         &self,
         due_at_ms: i64,
@@ -162,30 +211,130 @@ impl CronSchedule {
                 "cron schedule is not yet due".to_string(),
             ));
         }
-        let mut slot_ms = due_at_ms;
-        let mut missed = 0u64;
-        // Count skipped matching slots cleanly up to `now_ms`.
-        loop {
-            let candidate = self.next_after_ms(slot_ms)?;
-            if candidate > now_ms {
-                return Ok(CoalescedAdvance {
-                    slot_ms,
-                    next_fire_at_ms: candidate,
-                    missed_fires_in_gap: missed,
-                });
+        let next_fire_at_ms = self.next_after_ms(now_ms)?;
+        let last_slot_ms = self.prev_or_eq_ms(now_ms)?;
+        let slot_ms = if last_slot_ms < due_at_ms {
+            due_at_ms
+        } else {
+            last_slot_ms
+        };
+        let (missed_fires_in_gap, missed_fires_truncated) =
+            self.count_matches_in_half_open_minutes(due_at_ms, slot_ms);
+        Ok(CoalescedAdvance {
+            slot_ms,
+            next_fire_at_ms,
+            missed_fires_in_gap,
+            missed_fires_truncated,
+        })
+    }
+
+    /// Counts matching cron slots in the half-open interval `[start_ms, end_ms)` using
+    /// day-level and 400-year Gregorian cycle blocks (exact weekday + leap-year period).
+    fn count_matches_in_half_open_minutes(&self, start_ms: i64, end_ms: i64) -> (u64, bool) {
+        let start_min = start_ms.div_euclid(MINUTE_MS);
+        let end_min = end_ms.div_euclid(MINUTE_MS);
+        if end_min <= start_min {
+            return (0, false);
+        }
+        let start_day = start_min.div_euclid(DAY_MINUTES);
+        let start_mod = start_min.rem_euclid(DAY_MINUTES) as u32;
+        let end_day = end_min.div_euclid(DAY_MINUTES);
+        let end_mod = end_min.rem_euclid(DAY_MINUTES) as u32;
+
+        if start_day == end_day {
+            if !self.day_matches(start_day) {
+                return (0, false);
             }
-            slot_ms = candidate;
-            missed += 1;
-            // Guard against pathological multi-decade clock jumps in one loop.
-            if missed >= 1_000_000 {
-                let next_fire_at_ms = self.next_after_ms(now_ms)?;
-                return Ok(CoalescedAdvance {
-                    slot_ms: now_ms.div_euclid(MINUTE_MS) * MINUTE_MS,
-                    next_fire_at_ms,
-                    missed_fires_in_gap: missed,
-                });
+            return (self.count_day_minutes(start_mod, end_mod), false);
+        }
+
+        let mut total = 0u64;
+        let mut truncated = false;
+        let mut add = |delta: Option<u64>| match delta.and_then(|d| total.checked_add(d)) {
+            Some(next) => total = next,
+            None => {
+                total = u64::MAX;
+                truncated = true;
+            }
+        };
+
+        // 1. Partial first day: [start_mod, 1440)
+        if self.day_matches(start_day) {
+            add(Some(self.count_day_minutes(start_mod, DAY_MINUTES as u32)));
+        }
+
+        // 2. Full intermediate days: (start_day + 1)..end_day
+        let full_start = start_day + 1;
+        let full_days = end_day - full_start;
+        if full_days > 0 {
+            let matches_per_day =
+                u64::from(self.hours.count_ones()) * u64::from(self.minutes.count_ones());
+            let full_cycles = full_days / GREGORIAN_CYCLE_DAYS;
+            let rem_days = full_days % GREGORIAN_CYCLE_DAYS;
+
+            if full_cycles > 0 {
+                let mut cycle_matching_days = 0u64;
+                for offset in 0..GREGORIAN_CYCLE_DAYS {
+                    if self.day_matches(full_start + offset) {
+                        cycle_matching_days += 1;
+                    }
+                }
+                add((full_cycles as u64)
+                    .checked_mul(cycle_matching_days)
+                    .and_then(|d| d.checked_mul(matches_per_day)));
+            }
+
+            let rem_start = full_start + full_cycles * GREGORIAN_CYCLE_DAYS;
+            let mut rem_matching_days = 0u64;
+            for offset in 0..rem_days {
+                if self.day_matches(rem_start + offset) {
+                    rem_matching_days += 1;
+                }
+            }
+            add(rem_matching_days.checked_mul(matches_per_day));
+        }
+
+        // 3. Partial last day: [0, end_mod)
+        if end_mod > 0 && self.day_matches(end_day) {
+            add(Some(self.count_day_minutes(0, end_mod)));
+        }
+
+        (total, truncated)
+    }
+
+    /// Counts matching minute slots in `[start_mod, end_mod)` within a single matching day.
+    fn count_day_minutes(&self, start_mod: u32, end_mod: u32) -> u64 {
+        if end_mod <= start_mod {
+            return 0;
+        }
+        let mut count = 0u64;
+        let start_hour = start_mod / 60;
+        let end_hour = (end_mod - 1) / 60;
+        for hour in start_hour..=end_hour {
+            if (self.hours & (1u32 << hour)) == 0 {
+                continue;
+            }
+            let m_lo = if hour == start_hour {
+                start_mod % 60
+            } else {
+                0
+            };
+            let m_hi_excl = if hour == end_hour {
+                let rem = end_mod % 60;
+                if rem == 0 {
+                    60
+                } else {
+                    rem
+                }
+            } else {
+                60
+            };
+            if m_lo < m_hi_excl {
+                let span_mask = ((1u64 << m_hi_excl) - 1) & !((1u64 << m_lo) - 1);
+                count += u64::from((self.minutes & span_mask).count_ones());
             }
         }
+        count
     }
 
     fn day_matches(&self, days_since_epoch: i64) -> bool {

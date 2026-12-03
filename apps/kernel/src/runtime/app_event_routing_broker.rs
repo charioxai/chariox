@@ -17,6 +17,9 @@ use super::state::{
     TargetView,
 };
 use chariox_app_package::EventRouting;
+use chariox_app_runtime::scheduled_events::{
+    EventFilterExpr, ScheduleSpec, UpsertFilterRuleRequest, UpsertScheduleRequest,
+};
 use chariox_app_runtime::{wire::RemoteError, worker_peer::BrokerRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -112,6 +115,35 @@ struct BindWorkflow {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Unbind {
     automation_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpsertFilterRule {
+    rule_id: String,
+    repository: String,
+    source_event: String,
+    source_event_version: u32,
+    target_event: String,
+    filter: EventFilterExpr,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+    attestation_ref: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpsertSchedule {
+    schedule_id: String,
+    event_name: String,
+    spec: ScheduleSpec,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+    attestation_ref: Option<String>,
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 impl AppEventRoutingBroker {
@@ -275,6 +307,60 @@ async fn call(
         "routing.list_targets" => {
             let targets = state.app_routing_list_targets(scope).await?;
             Ok(json!({"targets": targets.iter().map(target_json).collect::<Vec<_>>()}))
+        }
+        "routing.upsert_filter_rule" => {
+            let input: UpsertFilterRule = input(params)?;
+            let now_ms = crate::session::unix_epoch_ms() as i64;
+            let record = state
+                .register_app_filter_rule(
+                    scope.declared.clone(),
+                    &input.repository,
+                    input.source_event_version,
+                    UpsertFilterRuleRequest {
+                        owner_id: scope.owner.clone(),
+                        installation_id: scope.installation.clone(),
+                        rule_id: input.rule_id,
+                        source_event: input.source_event,
+                        target_event: input.target_event,
+                        filter: input.filter,
+                        enabled: input.enabled,
+                        attestation_ref: input.attestation_ref,
+                    },
+                    now_ms,
+                )
+                .await
+                .map_err(|_| RoutingError::InvalidArgument)?;
+            Ok(json!({
+                "ruleId": record.rule_id,
+                "sourceEvent": record.source_event,
+                "targetEvent": record.target_event,
+                "enabled": record.enabled,
+            }))
+        }
+        "routing.upsert_schedule" => {
+            let input: UpsertSchedule = input(params)?;
+            let now_ms = crate::session::unix_epoch_ms() as i64;
+            let record = state
+                .register_app_schedule(
+                    UpsertScheduleRequest {
+                        owner_id: scope.owner.clone(),
+                        installation_id: scope.installation.clone(),
+                        schedule_id: input.schedule_id,
+                        event_name: input.event_name,
+                        spec: input.spec,
+                        enabled: input.enabled,
+                        attestation_ref: input.attestation_ref,
+                    },
+                    now_ms,
+                )
+                .await
+                .map_err(|_| RoutingError::InvalidArgument)?;
+            Ok(json!({
+                "scheduleId": record.schedule_id,
+                "eventName": record.event_name,
+                "enabled": record.enabled,
+                "nextFireAtMs": record.next_fire_at_ms,
+            }))
         }
         _ => Err(RoutingError::InvalidArgument),
     }

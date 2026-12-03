@@ -189,22 +189,51 @@ fn json_scalar_eq(a: &Value, b: &Value) -> bool {
         (Value::Null, Value::Null) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::String(x), Value::String(y)) => x == y,
-        (Value::Number(x), Value::Number(y)) => {
-            if let (Some(xi), Some(yi)) = (x.as_i64(), y.as_i64()) {
-                xi == yi
-            } else if let (Some(xu), Some(yu)) = (x.as_u64(), y.as_u64()) {
-                xu == yu
-            } else if let (Some(xf), Some(yf)) = (x.as_f64(), y.as_f64()) {
-                xf == yf
-            } else {
-                false
-            }
-        }
+        (Value::Number(x), Value::Number(y)) => json_number_eq(x, y),
         _ => false,
     }
 }
 
+/// Exact JSON number equality that never aliases large `i64`/`u64` integers through `f64` rounding.
+fn json_number_eq(x: &serde_json::Number, y: &serde_json::Number) -> bool {
+    match (number_as_exact_i128(x), number_as_exact_i128(y)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => match (x.as_f64(), y.as_f64()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Converts a JSON number to its exact `i128` mathematical value if and only if it is an exact
+/// integer within `[-2^127, 2^127)`. Finite integral `f64` values convert exactly to `i128`
+/// without ever casting `i64`/`u64` values to `f64`.
+fn number_as_exact_i128(n: &serde_json::Number) -> Option<i128> {
+    if let Some(i) = n.as_i64() {
+        return Some(i128::from(i));
+    }
+    if let Some(u) = n.as_u64() {
+        return Some(i128::from(u));
+    }
+    let f = n.as_f64()?;
+    if !f.is_finite() || f.fract() != 0.0 {
+        return None;
+    }
+    const TWO_POW_127: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+    if !(-TWO_POW_127..TWO_POW_127).contains(&f) {
+        return None;
+    }
+    let as_int = f as i128;
+    if (as_int as f64) == f {
+        Some(as_int)
+    } else {
+        None
+    }
+}
+
 /// Deterministic linear-time two-pointer glob matcher supporting `*` and `?` (zero ReDoS).
+/// Wildcard `*` is checked BEFORE literal equality so patterns like `*a` match `*ba`.
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -213,13 +242,13 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     let mut star_ti = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        if pi < p.len() && p[pi] == '*' {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
         } else if let Some(sp) = star_pi {
             pi = sp + 1;
             star_ti += 1;

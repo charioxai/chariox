@@ -148,10 +148,9 @@ impl KernelRuntimeState {
         let mut cadence = WakeCadence::default();
         loop {
             self.owned.durable_state_store.wait_for_app_wake().await;
-            if !self
-                .app_wake_pass(crate::session::unix_epoch_ms(), &mut cadence)
-                .await
-            {
+            let now_ms = crate::session::unix_epoch_ms();
+            let _ = self.poll_and_dispatch_scheduled_events(now_ms as i64).await;
+            if !self.app_wake_pass(now_ms, &mut cadence).await {
                 // A transient read/settlement error must not spin on the same
                 // durable item or race its outstanding writer work.
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -194,6 +193,9 @@ impl KernelRuntimeState {
         tokio::spawn(async move {
             let mut now_ms = now_ms;
             loop {
+                let _ = runtime
+                    .poll_and_dispatch_scheduled_events(now_ms as i64)
+                    .await;
                 let wants_rerun = deliver_before_eviction(
                     async { (false, BTreeSet::new()) },
                     runtime.app_inbox_pass(now_ms),

@@ -2,7 +2,8 @@
 //!
 //! Apps never directly prompt or spawn Chariox agents: they register bounded, durable
 //! schedules and deterministic event filter rules that emit domain events into the
-//! kernel's inbox/route pipeline only while the installation holds an active subscription.
+//! kernel's wake/inbox pipeline strictly while the installation holds authoritative active
+//! subscription standing.
 //!
 //! Standalone Event Generators (`chariox-aegs-*` / `chariox-aeds`) remain completely
 //! independent and work with zero Apps installed.
@@ -109,7 +110,8 @@ impl ScheduledEventError {
 
 pub type Result<T> = std::result::Result<T, ScheduledEventError>;
 
-/// Parameters to create or update a durable App schedule.
+/// Parameters to create or update a durable cadence-based App schedule.
+/// Subscription standing is always derived authoritatively from `app_event_subscriptions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpsertScheduleRequest {
     pub owner_id: String,
@@ -117,14 +119,13 @@ pub struct UpsertScheduleRequest {
     pub schedule_id: String,
     pub event_name: String,
     pub spec: ScheduleSpec,
-    pub filter: Option<EventFilterExpr>,
     pub enabled: bool,
-    pub subscription_gated: bool,
     /// Reserved Stage 2 developer entitlement attestation slot (`chariox.developer-entitlement.v1`).
     pub attestation_ref: Option<String>,
 }
 
 /// Parameters to create or update a durable App event filter rule.
+/// Subscription standing is always derived authoritatively from `app_event_subscriptions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpsertFilterRuleRequest {
     pub owner_id: String,
@@ -134,12 +135,12 @@ pub struct UpsertFilterRuleRequest {
     pub target_event: String,
     pub filter: EventFilterExpr,
     pub enabled: bool,
-    pub subscription_gated: bool,
     /// Reserved Stage 2 developer entitlement attestation slot (`chariox.developer-entitlement.v1`).
     pub attestation_ref: Option<String>,
 }
 
-/// Single coalesced due schedule occurrence ready for `deliver-wake` dispatch.
+/// Durable coalesced due schedule occurrence persisted in `app_event_schedule_outbox`
+/// until acknowledged via [`ScheduledEventStore::ack_occurrence`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DueOccurrence {
     /// Deterministic idempotent occurrence ID: `sched:<schedule_id>:<slot_ms>`.
@@ -151,7 +152,9 @@ pub struct DueOccurrence {
     pub slot_ms: i64,
     pub missed_fires_in_gap: u64,
     pub total_missed_fires: u64,
+    pub missed_fires_truncated: bool,
     pub next_fire_at_ms: i64,
+    pub payload: Value,
     pub attestation_ref: Option<String>,
 }
 
@@ -228,7 +231,7 @@ impl ScheduledEventStore {
         store::is_subscription_active(&conn, owner_id, installation_id)
     }
 
-    /// Registers or updates a durable schedule after validating cadence, caps, filter AST,
+    /// Registers or updates a durable schedule after validating cadence, caps,
     /// and optional Stage 2 `attestation_ref`.
     pub fn upsert_schedule(
         &self,
@@ -240,14 +243,6 @@ impl ScheduledEventStore {
         validate_identifier(&req.schedule_id, "schedule_id")?;
         validate_event_name(&req.event_name, "event_name")?;
         validate_attestation_ref(req.attestation_ref.as_deref())?;
-
-        if let Some(filter) = &req.filter {
-            validate_filter(
-                filter,
-                self.limits.max_filter_depth,
-                self.limits.max_filter_clauses,
-            )?;
-        }
 
         let (cron_expr, interval_ms, next_fire_at_ms) = match &req.spec {
             ScheduleSpec::Interval { interval_ms } => {
@@ -272,13 +267,6 @@ impl ScheduledEventStore {
             }
         };
 
-        let filter_json = match &req.filter {
-            Some(expr) => Some(serde_json::to_string(expr).map_err(|err| {
-                ScheduledEventError::InvalidFilter(format!("cannot serialize filter: {err}"))
-            })?),
-            None => None,
-        };
-
         let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
         store::upsert_schedule(
             &mut conn,
@@ -289,9 +277,7 @@ impl ScheduledEventStore {
                 event_name: &req.event_name,
                 cron_expr: cron_expr.as_deref(),
                 interval_ms,
-                filter_json: filter_json.as_deref(),
                 enabled: req.enabled,
-                subscription_gated: req.subscription_gated,
                 attestation_ref: req.attestation_ref.as_deref(),
                 next_fire_at_ms,
                 now_ms,
@@ -331,20 +317,45 @@ impl ScheduledEventStore {
         store::list_schedules(&conn, owner_id, installation_id)
     }
 
-    /// Deletes all schedules, filter rules, and subscription state for an uninstalled installation.
+    /// Deletes all schedules, outbox entries, filter rules, and subscription state for an installation.
     pub fn remove_installation(&self, owner_id: &str, installation_id: &str) -> Result<()> {
         let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
         store::remove_installation(&mut conn, owner_id, installation_id)
     }
 
     /// Polls all due schedules at `now_ms` in one atomic SQLite transaction:
-    /// - Skips disabled schedules and subscription-gated schedules whose installation is inactive.
-    /// - Coalesces any missed downtime ticks into at most ONE due occurrence per schedule,
-    ///   recording `missed_fires` and advancing `next_fire_at_ms` strictly past `now_ms`.
-    /// - Produces deterministic idempotent `occurrence_id = sched:<schedule_id>:<slot_ms>`.
+    /// - Enforces authoritative `app_event_subscriptions.active = 1` for every schedule.
+    /// - Coalesces any missed downtime ticks into at most ONE real matching slot per schedule,
+    ///   persisting the occurrence into `app_event_schedule_outbox` in the SAME transaction
+    ///   that advances `next_fire_at_ms` and `last_fired_at_ms`.
+    /// - Returns ALL unacknowledged outbox occurrences until [`Self::ack_occurrence`] is called.
     pub fn poll_due_occurrences(&self, now_ms: i64) -> Result<Vec<DueOccurrence>> {
         let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
         store::poll_due_occurrences(&mut conn, now_ms)
+    }
+
+    /// Lists all unacknowledged due occurrences currently persisted in the outbox for active subscriptions.
+    pub fn list_pending_occurrences(&self) -> Result<Vec<DueOccurrence>> {
+        let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::list_pending_occurrences(&conn)
+    }
+
+    /// Durably acknowledges a dispatched schedule occurrence so subsequent polls do not redeliver it.
+    pub fn ack_occurrence(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        occurrence_id: &str,
+        acked_at_ms: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::ack_occurrence(
+            &mut conn,
+            owner_id,
+            installation_id,
+            occurrence_id,
+            acked_at_ms,
+        )
     }
 
     /// Registers or updates a deterministic event filter rule (`capabilities.eventRouting`).
@@ -380,7 +391,6 @@ impl ScheduledEventStore {
                 target_event: &req.target_event,
                 filter_json: &filter_json,
                 enabled: req.enabled,
-                subscription_gated: req.subscription_gated,
                 attestation_ref: req.attestation_ref.as_deref(),
                 now_ms,
                 max_per_installation: self.limits.max_filter_rules_per_installation,
@@ -399,7 +409,7 @@ impl ScheduledEventStore {
     }
 
     /// Evaluates an incoming event payload from a standalone Event Generator against all
-    /// enabled, subscription-eligible filter rules for `(owner_id, source_event)`.
+    /// enabled filter rules whose installation holds an active subscription.
     pub fn evaluate_incoming_event(
         &self,
         owner_id: &str,
