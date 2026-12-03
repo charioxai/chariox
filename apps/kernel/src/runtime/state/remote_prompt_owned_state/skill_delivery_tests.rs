@@ -795,6 +795,17 @@ async fn leased_skill_receipts_wait_for_delivery_and_bind_tool_digest() {
 #[tokio::test]
 async fn leased_delivery_receipt_is_admitted_while_the_home_turn_is_dispatching() {
     let (runtime, context, storage, _) = fixture_with_dispatch(false).await;
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&context.home_session_id)
+        .unwrap();
+    let prompt = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, &context.home_agent_id)
+        .unwrap();
+    assert_eq!(prompt.status(), crate::session::PromptStatus::Dispatching);
     let agent = runtime
         .owned
         .agent_store
