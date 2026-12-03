@@ -7,7 +7,8 @@ import { spawnSync } from "node:child_process"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 
-// install-user.sh in a fake home, with id, python3 (the enrollment check) and systemctl stubbed.
+// install-user.sh in a fake home, with id, python3 (the enrollment check), systemctl and systemd-run stubbed. The
+// systemd-run stub records its arguments and runs the command the way a service starts: without the caller's environment.
 const installer = fileURLToPath(new URL("../deploy/local-linux/install-user.sh", import.meta.url))
 
 async function harness(t) {
@@ -21,6 +22,7 @@ async function harness(t) {
   await stub("id", 'case "$1" in -u) echo 1000 ;; -un) echo alice ;; esac')
   await stub("python3", "exit 0")
   await stub("systemctl", `echo "$*" >> "${base}/systemctl.log"; case "$*" in *is-active*|*is-enabled*) [ -e "${base}/active" ] ;; esac; case "$*" in *start*) touch "${base}/active" ;; esac`)
+  await stub("systemd-run", `printf '%s\\n' "$@" > "${base}/systemd-run.args"; while [ "$#" -gt 0 ]; do case "$1" in -p|--property) shift 2 ;; -*) shift ;; *) break ;; esac; done; exec env -i HOME="$HOME" PATH="$PATH" "$@"`)
   for (const name of ["chariox", "chariox-kernel", "chariox-app-wasm-worker"]) {
     await writeFile(join(bundle, name), `#!/bin/sh\necho ${name}\n`)
     await chmod(join(bundle, name), 0o755)
@@ -108,29 +110,31 @@ test("the user install refuses a kernel whose native codec library does not load
   }
 })
 
-// Row 497 review: the service reads kernel.env, and the browser host hands its worker only an allowlisted environment.
-// A library path or encoder override exported only in the installing shell must not change the decision either way.
-test("the user install probes the native codec with the service's environment, not the installing shell's", async t => {
-  const { home, bundle, runWith } = await harness(t)
+// Row 497 review: the service's worker sees kernel.env as systemd reads it (an unquoted value loses its trailing
+// whitespace) and never the installing shell's environment. The install hands the probe to systemd with the unit's own
+// EnvironmentFile instead of reading kernel.env itself; the kernel's probe keeps only what the browser worker gets.
+test("the user install probes the native codec in a systemd user service with the unit's environment file", async t => {
+  const { base, home, bundle, runWith } = await harness(t)
   const kernel = join(bundle, "chariox-kernel")
-  const probe = async body => { await writeFile(kernel, `#!/bin/sh\nif [ "$1" = --display-native-codec-probe ]; then ${body}; exit 0; fi\necho chariox-kernel\n`); await chmod(kernel, 0o755) }
-  const kernelEnv = async text => { await mkdir(join(home, ".config/chariox"), { recursive: true }); await writeFile(join(home, ".config/chariox/kernel.env"), text) }
-  // FFmpeg found only through a library path: neither the shell's nor kernel.env's reaches the worker.
-  await probe('[ -n "$LD_LIBRARY_PATH" ] || { echo "MD-DISPLAY: native codec unavailable: requires libavcodec.so.59 and its matching libavutil ABI; install that library or rebuild the kernel for this distribution (other FFmpeg majors are incompatible)" >&2; exit 1; }')
-  for (const [shell, env] of [[{ LD_LIBRARY_PATH: "/opt/ffmpeg59/lib" }, ""], [{}, "LD_LIBRARY_PATH=/opt/ffmpeg59/lib\n"]]) {
-    await kernelEnv(env)
-    const refused = runWith(shell, "install", "--kernel", kernel)
-    assert.notEqual(refused.status, 0, "the worker does not see this library path")
-    assert.match(refused.stderr, /requires libavcodec\.so\.59/)
-    assert.equal(existsSync(join(home, ".local/bin/chariox-kernel")), false)
-  }
-  // The x264 encoder is chosen by kernel.env, which the worker sees; a shell-only choice is not.
-  await probe('[ "$CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER" != libx264 ] || { echo "MD-DISPLAY: native codec unavailable: requires libx264.so.164 ABI; install that library or rebuild the kernel for this distribution" >&2; exit 1; }')
-  await kernelEnv("")
-  const installed = runWith({ CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER: "libx264" }, "install", "--kernel", kernel)
+  await mkdir(join(home, ".config/chariox"), { recursive: true })
+  await writeFile(join(home, ".config/chariox/kernel.env"), "CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER=libx264   \n")
+  const installed = runWith({ LD_LIBRARY_PATH: "/opt/ffmpeg59/lib", CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER: "libx264" }, "install", "--kernel", kernel)
   assert.equal(installed.status, 0, installed.stderr)
-  await kernelEnv("# the service's settings\nCHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER=\"libx264\"\n")
-  const x264 = runWith({}, "install", "--kernel", kernel)
-  assert.notEqual(x264.status, 0)
-  assert.match(x264.stderr, /requires libx264/)
+  const args = (await readFile(join(base, "systemd-run.args"), "utf8")).trimEnd().split("\n")
+  const unit = await readFile(fileURLToPath(new URL("../deploy/local-linux/chariox-kernel.service", import.meta.url)), "utf8")
+  const environmentFile = unit.match(/^EnvironmentFile=(.*)$/m)[1].replace("%h", home)
+  assert.deepEqual(args, ["--user", "--wait", "--pipe", "--collect", "--quiet", "--property", `EnvironmentFile=${environmentFile}`, kernel, "--display-native-codec-probe"])
+})
+
+// Row 497 review: the kernel's probe stops a codec library stuck while loading at its deadline and says so with its own
+// status. The install then goes on, with a warning: a probe that did not answer is not a codec that does not load.
+test("the user install goes on with a warning when the kernel's codec probe timed out", async t => {
+  const { home, bundle, run } = await harness(t)
+  const kernel = join(bundle, "chariox-kernel")
+  await writeFile(kernel, `#!/bin/sh\nif [ "$1" = --display-native-codec-probe ]; then echo "MD-DISPLAY: native codec probe timed out: the codec library did not load within 15 s" >&2; exit 75; fi\necho chariox-kernel\n`)
+  await chmod(kernel, 0o755)
+  const installed = run("install", "--kernel", kernel)
+  assert.equal(installed.status, 0, installed.stderr)
+  assert.match(installed.stderr, /warning: .*codec probe did not answer within its deadline/)
+  assert.equal(existsSync(join(home, ".local/bin/chariox-kernel")), true)
 })
