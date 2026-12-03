@@ -5,7 +5,6 @@ import { build, version as esbuildVersion } from 'esbuild';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { npmPackages } from './npm-notices.mjs';
@@ -92,7 +91,13 @@ try {
 
   const ensurePrivateLockDir = async () => {
     const uid = typeof process.getuid === 'function' ? process.getuid() : null;
-    const lockDir = join(tmpdir(), `chariox-build-locks-${uid ?? 'user'}`);
+    // Use a host-global lock root independent of caller TMPDIR so concurrent
+    // builds with different TMPDIRs targeting the same canonical output always
+    // contend on the exact same lockfile.
+    const lockRoot = process.platform === 'win32'
+      ? (process.env.LOCALAPPDATA || process.env.SystemRoot || 'C:\\Windows\\Temp')
+      : '/tmp';
+    const lockDir = join(lockRoot, `chariox-build-locks-${uid ?? 'user'}`);
     await mkdir(lockDir, { recursive: true, mode: 0o700 });
     let info = await lstat(lockDir);
     if (info.isSymbolicLink() || !info.isDirectory()) {

@@ -155,18 +155,25 @@ test('build-node uses un-revocable OS flock across stale lockfiles and active lo
     const sharedOut = join(outDir, 'shared.mjs');
     const canonicalOut = join(await realpath(outDir), 'shared.mjs');
     const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
-    const lockDir = join(tmpdir(), `chariox-build-locks-${uid}`);
+    const lockDir = join('/tmp', `chariox-build-locks-${uid}`);
     await mkdir(lockDir, { recursive: true, mode: 0o700 });
     const lockPath = join(lockDir, `${createHash('sha256').update(canonicalOut).digest('hex')}.lock`);
-    const env = { ...process.env, TMPDIR: scratchBase() };
+    // Use two distinct per-invocation TMPDIRs to prove concurrent builds targeting
+    // the same output still contend on the exact same host-global lockfile.
+    const tmpDirA = join(directory, 'tmp-a');
+    const tmpDirB = join(directory, 'tmp-b');
+    await mkdir(tmpDirA, { recursive: true });
+    await mkdir(tmpDirB, { recursive: true });
+    const envA = { ...process.env, TMPDIR: tmpDirA };
+    const envB = { ...process.env, TMPDIR: tmpDirB };
 
     // (a) Pre-existing leftover/stale lockfile (> 10 minutes old) does not break concurrent publishers.
     await writeFile(lockPath, 'stale-pid\n', { mode: 0o600 });
     const oldTime = new Date(Date.now() - 10 * 60_000);
     await utimes(lockPath, oldTime, oldTime);
     await Promise.all([
-      execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', oneEntry, sharedOut], { env }),
-      execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', twoEntry, sharedOut], { env }),
+      execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', oneEntry, sharedOut], { env: envA }),
+      execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', twoEntry, sharedOut], { env: envB }),
     ]);
     const firstBundle = await readFile(sharedOut, 'utf8');
     const firstInv = JSON.parse(await readFile(join(`${sharedOut}.notices`, 'npm/inventory.json'), 'utf8'));
@@ -174,8 +181,8 @@ test('build-node uses un-revocable OS flock across stale lockfiles and active lo
     assert.deepEqual(firstInv.map(item => item.name), [firstPkg]);
 
     // (b) While an external active flock holder owns LOCK_EX (even with an old mtime),
-    // two concurrent publishers MUST wait without stealing or overwriting the output,
-    // and then serialize cleanly once the holder releases the lock.
+    // two concurrent publishers with DIFFERENT TMPDIRs MUST both block on the same
+    // lockfile without stealing or overwriting the output, then serialize cleanly on release.
     await writeFile(sharedOut, 'sentinel-before-lock\n');
     const holdScript = [
       'import fcntl, os, sys',
@@ -198,9 +205,9 @@ test('build-node uses un-revocable OS flock across stale lockfiles and active lo
     await utimes(lockPath, oldTime, oldTime);
 
     let settled = 0;
-    const buildOne = execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', oneEntry, sharedOut], { env })
+    const buildOne = execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', oneEntry, sharedOut], { env: envA })
       .then(res => { settled += 1; return res; });
-    const buildTwo = execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', twoEntry, sharedOut], { env })
+    const buildTwo = execFileAsync(process.execPath, ['packages/app-sdk-tools/build-node.mjs', twoEntry, sharedOut], { env: envB })
       .then(res => { settled += 1; return res; });
 
     // Give both publishers time to compile and block on LOCK_EX; neither may displace the active holder.

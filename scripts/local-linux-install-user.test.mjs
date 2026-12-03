@@ -153,16 +153,31 @@ test("the user install configures CHARIOX_NODE_BIN in node-runtime.env, preserve
   assert.match(badVer.stderr, /Node\.js >= 22 is required/)
   assert.match(await readFile(nodeEnvFile, "utf8"), /^CHARIOX_NODE_BIN=.*\/stubs\/node$/m)
 
-  // Symlinked node-runtime.env must fail loudly before printing success.
+  // Symlinked node-runtime.env must fail loudly BEFORE replacing any installed binary.
   await rm(nodeEnvFile)
   const symlinkTarget = join(base, "victim.env")
   await writeFile(symlinkTarget, "DO_NOT_OVERWRITE=1\n")
   await symlink(symlinkTarget, nodeEnvFile)
+  const installedNames = ["chariox", "chariox-kernel", "chariox-app-wasm-worker", "chariox-app-node-worker"]
+  const priorInstalled = {}
+  for (const name of installedNames) {
+    priorInstalled[name] = await readFile(join(home, ".local/bin", name), "utf8")
+    await writeFile(join(bundle, name), `#!/bin/sh\necho upgraded-v2-${name}\n`)
+    await chmod(join(bundle, name), 0o755)
+  }
   const badLink = run("install", "--kernel", kernel)
   assert.notEqual(badLink.status, 0)
   assert.match(badLink.stderr, /must not be a symlink/)
   assert.doesNotMatch(badLink.stdout, /done: the kernel runs/)
   assert.equal(await readFile(symlinkTarget, "utf8"), "DO_NOT_OVERWRITE=1\n")
+  assert.equal(existsSync(`${nodeEnvFile}.chariox-new`), false, "failed install must not leave staged temp file")
+  for (const name of installedNames) {
+    assert.equal(
+      await readFile(join(home, ".local/bin", name), "utf8"),
+      priorInstalled[name],
+      `refused upgrade must not partially overwrite installed ${name}`,
+    )
+  }
 
   // Uninstall removes installer-owned node-runtime.env while leaving user kernel.env untouched.
   assert.equal(run("uninstall").status, 0)

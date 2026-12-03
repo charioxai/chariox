@@ -105,15 +105,32 @@ resolve_node_bin() {
   printf '%s\n' "$candidate"
 }
 
-# Returns 0 if updated, 10 if unchanged, or exits via die on any error.
-configure_node_env() {
+# Validate and stage $NODE_ENV_FILE BEFORE any installed binary is modified so
+# a refused install never leaves partially upgraded binaries on disk.
+STAGED_NODE_ENV=
+STAGED_NODE_ENV_LINE=
+cleanup_staged_node_env() {
+  if [[ -n "$STAGED_NODE_ENV" ]]; then
+    rm -f -- "$STAGED_NODE_ENV"
+  fi
+}
+trap cleanup_staged_node_env EXIT
+
+# Sets STAGED_NODE_ENV (non-empty when an update must be committed) or exits via die.
+stage_node_env() {
   local node_bin=$1
   local line="CHARIOX_NODE_BIN=$node_bin"
+  local env_dir
+  env_dir=$(dirname -- "$NODE_ENV_FILE")
   local tmp="$NODE_ENV_FILE.chariox-new"
+  [[ ! -L "$env_dir" ]] || die "$env_dir must not be a symlink"
+  [[ -d "$env_dir" && -w "$env_dir" ]] || die "$env_dir is not a writable directory"
   [[ ! -L "$NODE_ENV_FILE" ]] || die "$NODE_ENV_FILE must not be a symlink"
   [[ ! -e "$NODE_ENV_FILE" || -f "$NODE_ENV_FILE" ]] || die "$NODE_ENV_FILE must be a regular file"
   [[ ! -L "$tmp" ]] || die "$tmp must not be a symlink"
   rm -f -- "$tmp" || die "failed to clear staging file $tmp"
+  STAGED_NODE_ENV="$tmp"
+  STAGED_NODE_ENV_LINE="$line"
   printf '%s\n' "$line" > "$tmp" || die "failed to write $tmp"
   chmod 0600 "$tmp" || die "failed to set mode on $tmp"
   if [[ -f "$NODE_ENV_FILE" && ! -L "$NODE_ENV_FILE" ]]; then
@@ -122,12 +139,23 @@ configure_node_env() {
     [[ -n "$existing_mode" ]] || die "failed to stat $NODE_ENV_FILE"
     if [[ "$existing_mode" == "600" ]] && cmp -s -- "$tmp" "$NODE_ENV_FILE"; then
       rm -f -- "$tmp" || die "failed to remove staging file $tmp"
-      say "unchanged $NODE_ENV_FILE"
-      return 10
+      STAGED_NODE_ENV=
+      return 0
     fi
   fi
-  mv -f -- "$tmp" "$NODE_ENV_FILE" || die "failed to publish $NODE_ENV_FILE"
-  say "configure $NODE_ENV_FILE ($line)"
+  return 0
+}
+
+# Commits the pre-staged $NODE_ENV_FILE. Returns 0 if updated, 10 if unchanged.
+commit_node_env() {
+  if [[ -z "$STAGED_NODE_ENV" ]]; then
+    say "unchanged $NODE_ENV_FILE"
+    return 10
+  fi
+  [[ ! -L "$NODE_ENV_FILE" ]] || die "$NODE_ENV_FILE must not be a symlink"
+  mv -f -- "$STAGED_NODE_ENV" "$NODE_ENV_FILE" || die "failed to publish $NODE_ENV_FILE"
+  STAGED_NODE_ENV=
+  say "configure $NODE_ENV_FILE ($STAGED_NODE_ENV_LINE)"
   return 0
 }
 
@@ -157,13 +185,14 @@ case "$command" in
     node_bin=$(resolve_node_bin "$node_arg" "$(dirname -- "$kernel")")
     restart=0
     install -d -m 0700 "$HOME/.chariox" "$HOME/.chariox/logs" "$HOME/.config/chariox"
+    stage_node_env "$node_bin"
     put "$cli" "$CLI" 0755 || :
     put "$worker" "$WORKER" 0555 && restart=1
     put "$node_worker" "$NODE_WORKER" 0555 && restart=1
     put "$kernel" "$KERNEL" 0755 && restart=1
     put "$here/start-kernel.sh" "$START" 0755 && restart=1
     node_env_rc=0
-    configure_node_env "$node_bin" || node_env_rc=$?
+    commit_node_env || node_env_rc=$?
     if (( node_env_rc == 0 )); then
       restart=1
     elif (( node_env_rc != 10 )); then

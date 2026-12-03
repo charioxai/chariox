@@ -88,18 +88,6 @@ fn verify_trusted_node_binary(path: &Path) -> Option<PathBuf> {
     trusted_file.then_some(canonical)
 }
 
-/// Verifies `path` is a trusted executable regular file (owner/mode/ancestor chain) BEFORE
-/// probing `--version`, then requires Node.js `>= 22`.
-fn probe_trusted_node_binary(path: &Path) -> Result<PathBuf, AotError> {
-    let canonical = verify_trusted_node_binary(path).ok_or(AotError::Runtime)?;
-    let output = compile::run(&canonical, &["--version"], &[], 1024)?;
-    let version = std::str::from_utf8(&output).map_err(|_| AotError::Incompatible)?;
-    if parse_supported_node_major(version).is_none() {
-        return Err(AotError::Incompatible);
-    }
-    Ok(canonical)
-}
-
 fn collect_trusted_node_candidates(parent: &Path, path_env: Option<&OsStr>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
@@ -228,39 +216,29 @@ impl NodeRuntime {
         Err(last_error)
     }
 
-    /// Resolve and verify a trusted Node.js `>= v22` binary using the exact same precedence as
-    /// `open_beside_dir` (`explicit_node` -> `<parent>/node` -> trusted absolute `path_env`).
-    pub fn resolve_node_binary(
-        parent: &Path,
-        explicit_node: Option<&OsStr>,
-        path_env: Option<&OsStr>,
-    ) -> Result<PathBuf, AotError> {
-        if let Some(explicit) = explicit_node.filter(|value| !value.is_empty()) {
-            return probe_trusted_node_binary(Path::new(explicit));
-        }
-        let candidates = collect_trusted_node_candidates(parent, path_env);
-        let mut last_error = AotError::Runtime;
-        for candidate in candidates {
-            match probe_trusted_node_binary(&candidate) {
-                Ok(verified) => return Ok(verified),
-                Err(error) => last_error = error,
-            }
-        }
-        Err(last_error)
+    /// Returns whether a `node --version` output string satisfies the minimum supported major version (`>= 22`).
+    pub fn is_supported_node_version(version_output: &str) -> bool {
+        parse_supported_node_major(version_output).is_some()
     }
 
-    /// Resolve and verify the trusted Node.js `>= v22` binary for the kernel process using the
+    /// Return verified, canonical Node.js executable candidates for the kernel process in the
     /// exact same precedence as `NodeRuntime::beside_kernel` (`CHARIOX_NODE_BIN` -> sibling
-    /// `<kernel_dir>/node` -> trusted `PATH` + standard system paths).
-    pub fn resolve_node_binary_for_kernel() -> Result<PathBuf, AotError> {
+    /// `<kernel_dir>/node` -> trusted absolute `PATH` + standard system paths).
+    ///
+    /// Every returned path has already passed owner/mode/directory-chain verification before
+    /// any process is spawned; callers can probe `--version` under their own cancellation and
+    /// deadline budget and validate with `NodeRuntime::is_supported_node_version`.
+    pub fn trusted_node_candidates_for_kernel() -> Result<Vec<PathBuf>, AotError> {
         let kernel = std::env::current_exe()?;
         let parent = kernel.parent().ok_or(AotError::Incompatible)?;
         let explicit = std::env::var_os("CHARIOX_NODE_BIN");
-        if explicit.as_deref().is_some_and(|value| !value.is_empty()) {
-            return Self::resolve_node_binary(parent, explicit.as_deref(), None);
+        if let Some(explicit) = explicit.as_deref().filter(|value| !value.is_empty()) {
+            let canonical =
+                verify_trusted_node_binary(Path::new(explicit)).ok_or(AotError::Runtime)?;
+            return Ok(vec![canonical]);
         }
         let joined = kernel_node_search_path();
-        Self::resolve_node_binary(parent, None, joined.as_deref())
+        Ok(collect_trusted_node_candidates(parent, joined.as_deref()))
     }
 
     /// Open `chariox-app-node-worker` beside the kernel executable, using

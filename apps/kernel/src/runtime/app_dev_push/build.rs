@@ -77,10 +77,8 @@ pub(super) fn build(
                             )
                         }
                     };
-                    let node_bin = chariox_app_runtime::worker_process::node::NodeRuntime::resolve_node_binary_for_kernel()
-                        .map_err(|_| {
-                            "Could not locate a trusted Node.js >= 22 executable to build this Node App; install Node.js 22+ LTS or set CHARIOX_NODE_BIN, then retry."
-                        })?;
+                    let deadline = Instant::now() + Duration::from_secs(300);
+                    let node_bin = resolve_node_for_build(&scratch.0, stopped, deadline)?;
                     let mut command = Command::new(&node_bin);
                     command
                         .arg(tools.join("build-node.mjs"))
@@ -89,7 +87,7 @@ pub(super) fn build(
                         .current_dir(&root)
                         .env("TMPDIR", &scratch.0)
                         .stdin(Stdio::null());
-                    run(&mut command, &scratch.0, stopped)?;
+                    run_with_deadline(&mut command, &scratch.0, stopped, deadline)?;
                     let mut built =
                         File::open(output).map_err(|_| "Build did not produce a Node bundle.")?;
                     let mut bytes = Vec::new();
@@ -220,7 +218,108 @@ impl Drop for Scratch {
     }
 }
 
+const NODE_UNAVAILABLE_ERR: &str = "Could not locate a trusted Node.js >= 22 executable to build this Node App; install Node.js 22+ LTS or set CHARIOX_NODE_BIN, then retry.";
+
+fn resolve_node_for_build(
+    scratch: &Path,
+    stopped: &AtomicBool,
+    deadline: Instant,
+) -> Result<PathBuf, String> {
+    if stopped.load(Ordering::Acquire) {
+        return Err(
+            "App build cancelled because the kernel is shutting down; retry after restart.".into(),
+        );
+    }
+    let candidates =
+        chariox_app_runtime::worker_process::node::NodeRuntime::trusted_node_candidates_for_kernel(
+        )
+        .map_err(|_| NODE_UNAVAILABLE_ERR.to_owned())?;
+    for candidate in candidates {
+        if let Some(version) = probe_node_version(&candidate, scratch, stopped, deadline)? {
+            if chariox_app_runtime::worker_process::node::NodeRuntime::is_supported_node_version(
+                &version,
+            ) {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(NODE_UNAVAILABLE_ERR.to_owned())
+}
+
+fn probe_node_version(
+    candidate: &Path,
+    scratch: &Path,
+    stopped: &AtomicBool,
+    deadline: Instant,
+) -> Result<Option<String>, String> {
+    let out_path = scratch.join("node-version.out");
+    let out_file =
+        File::create(&out_path).map_err(|_| "Could not create Node probe diagnostics.")?;
+    let mut command = Command::new(candidate);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(out_file)
+        .stderr(Stdio::null())
+        .process_group(0);
+    let Ok(child) = command.spawn() else {
+        return Ok(None);
+    };
+    let mut child = BuildChild {
+        child,
+        wait_authority: true,
+    };
+    loop {
+        if stopped.load(Ordering::Acquire) {
+            return Err(
+                "App build cancelled because the kernel is shutting down; retry after restart."
+                    .into(),
+            );
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                "App build exceeded five minutes; inspect the source and pinned toolchain, then retry."
+                    .into(),
+            );
+        }
+        if fs::metadata(&out_path).is_ok_and(|metadata| metadata.len() > 1024) {
+            return Ok(None);
+        }
+        if let Some(success) = child
+            .exited()
+            .map_err(|_| "Could not collect Node probe status.")?
+        {
+            if !success {
+                return Ok(None);
+            }
+            let Ok(file) = File::open(&out_path) else {
+                return Ok(None);
+            };
+            let mut bytes = Vec::new();
+            if file.take(1024).read_to_end(&mut bytes).is_err() {
+                return Ok(None);
+            }
+            return Ok(String::from_utf8(bytes).ok());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn run(command: &mut Command, scratch: &Path, stopped: &AtomicBool) -> Result<(), String> {
+    run_with_deadline(
+        command,
+        scratch,
+        stopped,
+        Instant::now() + Duration::from_secs(300),
+    )
+}
+
+fn run_with_deadline(
+    command: &mut Command,
+    scratch: &Path,
+    stopped: &AtomicBool,
+    deadline: Instant,
+) -> Result<(), String> {
     let log_path = scratch.join("build.log");
     let log = File::create(&log_path).map_err(|_| "Could not create build diagnostics.")?;
     command
@@ -231,7 +330,6 @@ fn run(command: &mut Command, scratch: &Path, stopped: &AtomicBool) -> Result<()
         .stderr(log)
         .process_group(0);
     let mut child = BuildChild { child: command.spawn().map_err(|_| "Could not start the App compiler. Install the pinned SDK toolchain and its Node/Python prerequisites.")?, wait_authority: true };
-    let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         if stopped.load(Ordering::Acquire) {
             return Err(
@@ -509,6 +607,85 @@ mod tests {
         assert!(
             !trap_marker.exists(),
             "untrusted CHARIOX_NODE_BIN must never execute"
+        );
+    }
+
+    #[test]
+    fn dev_push_node_probe_honors_cancellation_flag() {
+        use std::{os::unix::fs::PermissionsExt, sync::Arc};
+
+        let _env_guard = crate::env_lock::lock();
+        let dir = crate::test_support::TestWorktree::new("app-dev-push-node-probe-cancel");
+        let scratch = dir.path().join("scratch");
+        let source = dir.path().join("source");
+        let tools = dir.path().join("tools");
+        let private_node_dir = dir.path().join("stalled-node");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(source.join("bundle/ui")).unwrap();
+        fs::create_dir_all(source.join("bundle/schemas")).unwrap();
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(&private_node_dir).unwrap();
+        fs::set_permissions(&private_node_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        fs::write(source.join("bundle/ui/index.html"), b"<!doctype html>").unwrap();
+        fs::write(source.join("bundle/schemas/tools.json"), br#"{"tools":[]}"#).unwrap();
+        fs::write(
+            source.join("app.ts"),
+            b"export const handlers = { register() {} };\n",
+        )
+        .unwrap();
+        let manifest = json!({
+            "schema": "chariox.app.v2",
+            "appId": "com.example.dev.node.cancel",
+            "version": "1.0.0",
+            "publisher": { "id": "local_dev", "keyId": "kernel-dev", "name": "Local Dev" },
+            "appContractVersion": 2,
+            "resourcePolicy": "chariox.app.resources.v1",
+            "brokerContract": "1.1.0",
+            "requiredFeatures": ["node-v8"],
+            "runtime": { "engine": "node", "entry": "runtime/index.mjs" },
+            "build": { "language": "typescript", "toolchain": "node-lts@24", "sdkVersion": "0.1.0" },
+            "ui": { "entry": "ui/index.html" },
+            "tools": "schemas/tools.json",
+            "capabilities": {}
+        });
+        fs::write(
+            source.join("app.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Trusted Node candidate that hangs on --version unless killed by cancellation.
+        let stalled_node = private_node_dir.join("node-stalled");
+        fs::write(&stalled_node, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        fs::set_permissions(&stalled_node, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(tools.join("build-node.mjs"), b"// never reached\n").unwrap();
+
+        std::env::set_var("CHARIOX_APP_SDK_TOOLS", &tools);
+        std::env::set_var("CHARIOX_NODE_BIN", &stalled_node);
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_trigger = stopped.clone();
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stop_trigger.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let err = build(&source, &scratch, &stopped)
+            .err()
+            .expect("stalled Node probe must fail on cancellation");
+        let elapsed = started.elapsed();
+        cancel_thread.join().unwrap();
+
+        assert!(
+            err.message.contains("cancelled"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "stalled Node probe must cancel promptly instead of waiting 120s (took {elapsed:?})"
         );
     }
 }
