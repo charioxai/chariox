@@ -1081,9 +1081,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         crate::app::provider_runtime::ProviderProcessTracker::new(self.app)
                             .remove_run(&run_id)?;
                     }
-                    // A run a hot reload reserved for the agent's next turn goes with it.
+                    // The run a hot reload handed over to the lease goes with it, and the process
+                    // the lease held ends by the pid the handover recorded.
                     #[cfg(unix)]
-                    crate::hot_reload::release_reserved_leased_run(
+                    crate::hot_reload::release_leased_run(
                         &agent.backing_session_id,
                         &agent.backing_agent_id,
                     );

@@ -33,6 +33,16 @@ pub(crate) struct LeaseHandover {
     run: Option<crate::hot_reload::RunIdentity>,
 }
 
+impl LeaseHandover {
+    /// The leased agent's backing Room and agent.
+    pub(crate) fn backing_agent(&self) -> (&str, &str) {
+        (
+            &self.leased_agent.backing_session_id,
+            &self.leased_agent.backing_agent_id,
+        )
+    }
+}
+
 impl DaemonApp {
     /// The leased agents as the next program takes them over, before shutdown interrupts their
     /// turns and drops their attachments (those go over as every client's attachment does).
@@ -72,9 +82,9 @@ impl DaemonApp {
                         .filter(|(_, held)| held.leased_agent_id() == leased_agent.id)
                         .map(|(position, held)| (position, held.for_hot_reload()))
                         .collect(),
-                    // A run an earlier swap handed over is the agent's until a provider takes
-                    // it: this swap comes before recovery claimed its process or started one.
-                    run: crate::hot_reload::handed_over_run_for_agent(
+                    // The run the restored lease holds is the agent's until a provider takes it:
+                    // this swap comes before recovery claimed its process or started one.
+                    run: crate::hot_reload::reserved_leased_run_for_agent(
                         &leased_agent.backing_session_id,
                         &leased_agent.backing_agent_id,
                     )
@@ -176,9 +186,13 @@ impl DaemonApp {
             self.leased_projection_deliveries
                 .insert(leased_agent.id.clone(), delivery);
         }
-        if let Some(run) = run.filter(|run| !crate::hot_reload::is_handed_over_run(run.id())) {
-            crate::hot_reload::reserve_leased_run(run);
-        }
+        // The lease claims its run, and the process that went on for its agent, at once: its end
+        // ends them, and the next swap hands them over with it.
+        crate::hot_reload::restore_leased_run(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+            run,
+        );
         self.execution_leases.insert(lease.id.clone(), lease);
         self.leased_agents
             .insert(leased_agent.id.clone(), leased_agent);

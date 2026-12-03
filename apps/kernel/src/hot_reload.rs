@@ -266,11 +266,18 @@ static RECEIVED_LEASES: Mutex<Vec<crate::app::LeaseHandover>> = Mutex::new(Vec::
 // their processes are alive and keep calling the kernel's tools with the token they have.
 static UNCLAIMED_RUNS: Mutex<BTreeMap<String, crate::provider::RuntimeProviderRun>> =
     Mutex::new(BTreeMap::new());
-// Leased agents' runs whose provider process did not go over (any provider but a Codex or Claude
-// turn, and a turn held for capacity that never reached its provider): the provider recovery
-// launches for the agent's turn takes the run id the home names.
-static LEASED_RUNS: Mutex<BTreeMap<String, crate::provider::RuntimeProviderRun>> =
-    Mutex::new(BTreeMap::new());
+// Restored leases' runs, by run id, until the leased agent's next provider takes the run or the
+// lease goes.
+static LEASED_RUNS: Mutex<BTreeMap<String, LeasedRun>> = Mutex::new(BTreeMap::new());
+
+/// A restored lease's run: the provider recovery launches for the agent's turn takes the run id
+/// the home names. A Codex or Claude process that went on across the swap is the lease's with it,
+/// its descriptors and tool token included: the provider adopts it, the lease's end ends it, and
+/// the next swap hands it over with the lease.
+struct LeasedRun {
+    run: crate::provider::RuntimeProviderRun,
+    process: Option<ProviderHandover>,
+}
 // Claimed by a new run of the same agent, until its runtime adopts the process.
 static ADOPTING: Mutex<BTreeMap<String, HandedOverProcess>> = Mutex::new(BTreeMap::new());
 
@@ -691,39 +698,55 @@ pub(crate) fn handed_over_credentials(
     session_id: &str,
     agent_id: Option<&str>,
 ) -> Option<crate::provider::ProviderCredentialEnvironment> {
-    lock(&RECEIVED_PROVIDERS)
-        .iter()
-        .find(|p| p.session_id == session_id && p.agent_id.as_deref() == agent_id)
-        .and_then(|p| match &p.process {
+    find_handed_over(|p| {
+        if p.session_id != session_id || p.agent_id.as_deref() != agent_id {
+            return None;
+        }
+        match &p.process {
             HandedOverProcess::Claude(claude) => Some(claude.credentials().clone()),
             // The app-server keeps the login it runs with; the launch only
             // reconnects to it.
             HandedOverProcess::Codex { .. } => None,
-        })
+        }
+    })
+}
+
+/// The first answer `find` gives for a handed-over process no provider has adopted yet: one no
+/// lease holds, else one a restored lease holds.
+fn find_handed_over<T>(find: impl Fn(&ProviderHandover) -> Option<T>) -> Option<T> {
+    let received = lock(&RECEIVED_PROVIDERS).iter().find_map(&find);
+    received.or_else(|| {
+        lock(&LEASED_RUNS)
+            .values()
+            .filter_map(|leased| leased.process.as_ref())
+            .find_map(find)
+    })
 }
 
 /// Whether the agent's turn kept running across the hot reload.
 pub(crate) fn provider_handed_over(session_id: &str, agent_id: &str) -> bool {
-    lock(&RECEIVED_PROVIDERS)
-        .iter()
-        .any(|p| p.session_id == session_id && p.agent_id.as_deref() == Some(agent_id))
+    find_handed_over(|p| {
+        (p.session_id == session_id && p.agent_id.as_deref() == Some(agent_id)).then_some(())
+    })
+    .is_some()
 }
 
 pub(crate) fn handed_over_goal_approval(
     session_id: &str,
     agent_id: &str,
 ) -> Option<(String, crate::provider::NativeApprovalGoal)> {
-    let providers = lock(&RECEIVED_PROVIDERS);
-    let provider = providers.iter().find(|provider| {
-        provider.session_id == session_id && provider.agent_id.as_deref() == Some(agent_id)
-    })?;
-    let HandedOverProcess::Codex { turn, .. } = &provider.process else {
-        return None;
-    };
-    Some((
-        provider.run_id.clone(),
-        turn.pending_goal_approval()?.clone(),
-    ))
+    find_handed_over(|provider| {
+        if provider.session_id != session_id || provider.agent_id.as_deref() != Some(agent_id) {
+            return None;
+        }
+        let HandedOverProcess::Codex { turn, .. } = &provider.process else {
+            return None;
+        };
+        Some((
+            provider.run_id.clone(),
+            turn.pending_goal_approval()?.clone(),
+        ))
+    })
 }
 
 pub(crate) fn retained_goal_approval(run_id: &str) -> Option<crate::provider::NativeApprovalGoal> {
@@ -739,24 +762,31 @@ pub(crate) fn handed_over_run_id(
     agent_id: Option<&str>,
     adapter_key: &str,
 ) -> Option<String> {
-    lock(&RECEIVED_PROVIDERS)
-        .iter()
-        .find(|p| {
-            p.session_id == session_id
-                && p.agent_id.as_deref() == agent_id
-                && p.process.adapter_key() == adapter_key
-        })
-        .map(|p| p.run_id.clone())
+    find_handed_over(|p| {
+        (p.session_id == session_id
+            && p.agent_id.as_deref() == agent_id
+            && p.process.adapter_key() == adapter_key)
+            .then(|| p.run_id.clone())
+    })
 }
 
 /// The handed-over runs no recovered prompt has claimed yet that hold this tool token: their
 /// processes are alive and keep calling the kernel's tools, so the token must keep working.
 pub(crate) fn unclaimed_runs_for_token(token: &str) -> Vec<crate::provider::RuntimeProviderRun> {
-    lock(&UNCLAIMED_RUNS)
+    let mut runs: Vec<_> = lock(&UNCLAIMED_RUNS)
         .values()
         .filter(|run| run.runtime_mcp_auth_token() == Some(token))
         .cloned()
-        .collect()
+        .collect();
+    runs.extend(
+        lock(&LEASED_RUNS)
+            .values()
+            .filter(|leased| {
+                leased.process.is_some() && leased.run.runtime_mcp_auth_token() == Some(token)
+            })
+            .map(|leased| leased.run.clone()),
+    );
+    runs
 }
 
 /// The handed-over run of an agent that no recovered prompt has claimed yet: until then it is the
@@ -765,39 +795,66 @@ pub(crate) fn unclaimed_run_for_agent(
     session_id: &str,
     agent_id: &str,
 ) -> Option<crate::provider::RuntimeProviderRun> {
-    lock(&UNCLAIMED_RUNS)
+    let is_agents = |run: &crate::provider::RuntimeProviderRun| {
+        run.session_id() == session_id && run.agent_instance_id() == Some(agent_id)
+    };
+    let unclaimed = lock(&UNCLAIMED_RUNS)
         .values()
-        .find(|run| run.session_id() == session_id && run.agent_instance_id() == Some(agent_id))
-        .cloned()
+        .find(|run| is_agents(run))
+        .cloned();
+    unclaimed.or_else(|| {
+        lock(&LEASED_RUNS)
+            .values()
+            .find(|leased| leased.process.is_some() && is_agents(&leased.run))
+            .map(|leased| leased.run.clone())
+    })
 }
 
-/// The agent's run that a hot reload handed over and no provider of this program has taken yet:
-/// the run of its unclaimed process, or the run reserved for it when its process did not go over.
-/// A leased agent's next launch and the next swap's lease handover both read it here.
-pub(crate) fn handed_over_run_for_agent(
+/// A restored lease takes its agent's run at once, with the process that went on across the swap
+/// for the agent: from now on the process is the lease's (see `LeasedRun`). Without one, the
+/// agent's next provider takes the run's id, and until then no other run does.
+pub(crate) fn restore_leased_run(
     session_id: &str,
     agent_id: &str,
-) -> Option<crate::provider::RuntimeProviderRun> {
-    unclaimed_run_for_agent(session_id, agent_id)
-        .or_else(|| reserved_leased_run_for_agent(session_id, agent_id))
+    run: Option<crate::provider::RuntimeProviderRun>,
+) {
+    let process = {
+        let mut received = lock(&RECEIVED_PROVIDERS);
+        received
+            .iter()
+            .position(|p| p.session_id == session_id && p.agent_id.as_deref() == Some(agent_id))
+            .map(|index| received.remove(index))
+    };
+    let run = match &process {
+        Some(provider) => lock(&UNCLAIMED_RUNS)
+            .remove(&provider.run_id)
+            .or(run)
+            .filter(|run| run.id() == provider.run_id),
+        None => run,
+    };
+    match (run, process) {
+        (Some(run), process) => {
+            lock(&LEASED_RUNS).insert(run.id().to_string(), LeasedRun { run, process });
+        }
+        // A release that handed over no run with its process: recovery claims it as before.
+        (None, Some(provider)) => lock(&RECEIVED_PROVIDERS).push(provider),
+        (None, None) => {}
+    }
 }
 
-/// A leased agent's run whose process did not go over: the next run of its agent takes this run's
-/// id, and until then no other run does.
-pub(crate) fn reserve_leased_run(run: crate::provider::RuntimeProviderRun) {
-    lock(&LEASED_RUNS).insert(run.id().to_string(), run);
-}
-
-/// The leased agent's run that no provider has taken yet: its launch settings are the ones the
-/// turn's provider starts with.
+/// The restored lease's run of the agent that no provider has taken yet: its launch settings are
+/// the ones the turn's provider starts with, and the next swap hands it over with the lease.
 pub(crate) fn reserved_leased_run_for_agent(
     session_id: &str,
     agent_id: &str,
 ) -> Option<crate::provider::RuntimeProviderRun> {
     lock(&LEASED_RUNS)
         .values()
-        .find(|run| run.session_id() == session_id && run.agent_instance_id() == Some(agent_id))
-        .cloned()
+        .find(|leased| {
+            leased.run.session_id() == session_id
+                && leased.run.agent_instance_id() == Some(agent_id)
+        })
+        .map(|leased| leased.run.clone())
 }
 
 /// The run as the next program reads it from the handover: through the serialized form.
@@ -828,14 +885,32 @@ pub(crate) fn claim_provider_run(
     agent_id: Option<&str>,
     adapter_key: &str,
 ) -> Option<(String, Option<String>)> {
-    let mut providers = lock(&RECEIVED_PROVIDERS);
-    let index = providers.iter().position(|p| {
+    let matches = |p: &ProviderHandover| {
         p.session_id == session_id
             && p.agent_id.as_deref() == agent_id
             && p.process.adapter_key() == adapter_key
-    })?;
-    let provider = providers.remove(index);
-    lock(&UNCLAIMED_RUNS).remove(&provider.run_id);
+    };
+    let received = {
+        let mut providers = lock(&RECEIVED_PROVIDERS);
+        let index = providers.iter().position(&matches);
+        index.map(|index| providers.remove(index))
+    };
+    let provider = match received {
+        Some(provider) => {
+            lock(&UNCLAIMED_RUNS).remove(&provider.run_id);
+            provider
+        }
+        // A restored lease's process: the lease's run goes with it.
+        None => {
+            let mut leased = lock(&LEASED_RUNS);
+            let run_id = leased
+                .iter()
+                .find(|(_, leased)| leased.process.as_ref().is_some_and(matches))?
+                .0
+                .clone();
+            leased.remove(&run_id)?.process?
+        }
+    };
     lock(&ADOPTING).insert(provider.run_id.clone(), provider.process);
     Some((provider.run_id, provider.runtime_mcp_auth_token))
 }
@@ -897,7 +972,8 @@ pub(crate) fn take_codex(run_id: &str) -> Option<crate::provider::CodexHandover>
     }
 }
 
-/// A new run of a leased agent takes its reserved run's id: the home names it.
+/// A new run of a leased agent takes its reserved run's id: the home names it. A run whose
+/// process went over is taken with its process (`claim_provider_run`).
 pub(crate) fn claim_leased_run(
     session_id: &str,
     agent_id: Option<&str>,
@@ -906,22 +982,42 @@ pub(crate) fn claim_leased_run(
     let mut reserved = lock(&LEASED_RUNS);
     let run_id = reserved
         .values()
-        .find(|run| {
-            run.session_id() == session_id
-                && run.agent_instance_id() == agent_id
-                && run.adapter_key() == adapter_key
+        .find(|leased| {
+            leased.process.is_none()
+                && leased.run.session_id() == session_id
+                && leased.run.agent_instance_id() == agent_id
+                && leased.run.adapter_key() == adapter_key
         })?
+        .run
         .id()
         .to_string();
     reserved.remove(&run_id);
     Some(run_id)
 }
 
-/// The lease went: the run reserved for its agent is no one's.
-pub(crate) fn release_reserved_leased_run(session_id: &str, agent_id: &str) {
-    lock(&LEASED_RUNS).retain(|_, run| {
-        run.session_id() != session_id || run.agent_instance_id() != Some(agent_id)
-    });
+/// The lease went: its run is no one's, and the process the lease held ends with it.
+pub(crate) fn release_leased_run(session_id: &str, agent_id: &str) {
+    let released: Vec<LeasedRun> = {
+        let mut leased = lock(&LEASED_RUNS);
+        let run_ids: Vec<String> = leased
+            .iter()
+            .filter(|(_, held)| {
+                held.run.session_id() == session_id
+                    && held.run.agent_instance_id() == Some(agent_id)
+            })
+            .map(|(run_id, _)| run_id.clone())
+            .collect();
+        run_ids
+            .iter()
+            .filter_map(|run_id| leased.remove(run_id))
+            .collect()
+    };
+    for provider in released.into_iter().filter_map(|held| held.process) {
+        end_handed_over(
+            provider,
+            "a released lease's handed-over agent turn ends with it",
+        );
+    }
 }
 
 /// New runs must not take a handed-over run's id.
@@ -932,7 +1028,8 @@ pub(crate) fn is_handed_over_run(run_id: &str) -> bool {
 }
 
 /// A swap before recovery claimed what the previous one handed over hands it over again, as it
-/// came: the process with its descriptors, its tool token and its run.
+/// came: the process with its descriptors, its tool token and its run. A restored lease's process
+/// is not here: it goes over with its lease (`hand_over_leases`).
 fn hand_over_unclaimed_providers(handover: &mut Handover) {
     let mut received = lock(&RECEIVED_PROVIDERS);
     let mut unclaimed = lock(&UNCLAIMED_RUNS);
@@ -946,21 +1043,34 @@ fn hand_over_unclaimed_providers(handover: &mut Handover) {
     }
 }
 
-/// Ends handed-over turns no recovered prompt claimed, as a restart would have.
+/// Ends handed-over turns no recovered prompt claimed, as a restart would have. A restored lease
+/// keeps its run for the agent's next turn.
 pub(crate) fn end_unclaimed_providers() {
     let unclaimed = std::mem::take(&mut *lock(&RECEIVED_PROVIDERS));
     lock(&UNCLAIMED_RUNS).clear();
-    for provider in unclaimed {
-        release_retained_goal_approval(&provider.run_id);
-        crate::logging::warn_with_fields(
-            "hot_reload",
+    let leased: Vec<_> = lock(&LEASED_RUNS)
+        .values_mut()
+        .filter_map(|held| held.process.take())
+        .collect();
+    for provider in unclaimed.into_iter().chain(leased) {
+        end_handed_over(
+            provider,
             "a handed-over agent turn was not resumed; ending it as after a restart",
-            serde_json::json!({ "provider_run_id": provider.run_id }),
         );
-        end_child(provider.pid());
-        for fd in provider.fds() {
-            unsafe { libc::close(fd) };
-        }
+    }
+}
+
+/// Ends a handed-over process by the pid the handover recorded, and closes its descriptors.
+fn end_handed_over(provider: ProviderHandover, reason: &'static str) {
+    release_retained_goal_approval(&provider.run_id);
+    crate::logging::warn_with_fields(
+        "hot_reload",
+        reason,
+        serde_json::json!({ "provider_run_id": provider.run_id }),
+    );
+    end_child(provider.pid());
+    for fd in provider.fds() {
+        unsafe { libc::close(fd) };
     }
 }
 
@@ -1185,9 +1295,23 @@ pub(crate) fn hand_over_revoked_reach_runs(runs: impl IntoIterator<Item = String
     }
 }
 
-/// Keeps the attachments of a stopping session for the next program.
+/// Keeps the leased agents for the next program, each lease with the process it holds, under the
+/// lease's run.
 pub(crate) fn hand_over_leases(leases: Vec<crate::app::LeaseHandover>) {
     if let Some(prepared) = lock(&PREPARED).as_mut() {
+        let mut held = lock(&LEASED_RUNS);
+        for lease in &leases {
+            let (session_id, agent_id) = lease.backing_agent();
+            for leased in held.values_mut().filter(|leased| {
+                leased.run.session_id() == session_id
+                    && leased.run.agent_instance_id() == Some(agent_id)
+            }) {
+                if let Some(mut provider) = leased.process.take() {
+                    provider.identity = Some(RunIdentity::of(&leased.run));
+                    prepared.handover.providers.push(provider);
+                }
+            }
+        }
         prepared.handover.leases.extend(leases);
     }
 }

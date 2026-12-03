@@ -489,7 +489,7 @@ fn handed_over_run(
     session_id: &str,
     agent_id: &str,
 ) -> Option<crate::provider::RuntimeProviderRun> {
-    crate::hot_reload::handed_over_run_for_agent(session_id, agent_id)
+    crate::hot_reload::reserved_leased_run_for_agent(session_id, agent_id)
 }
 
 #[cfg(not(unix))]
