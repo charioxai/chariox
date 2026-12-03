@@ -541,6 +541,149 @@ async fn recovers_committed_worker_end() {
 }
 
 #[test]
+fn cold_restart_tells_a_worker_end_its_call_took_and_never_returned() {
+    run_large_stack_async_test("agents-run-stop-after-handoff", recovers_taken_worker_end);
+}
+
+/// Row 816 review: the kernel stops after the first worker's end was sent to the blocking call
+/// and before the call returned its aggregate (the second worker still runs). The restarted
+/// kernel tells the caller of the first worker's end once.
+async fn recovers_taken_worker_end() {
+    let world = world("agents-run-stop-after-handoff").await;
+    let caller = world.ids["a"].clone();
+    let prompt = running_turn_of(&world, &caller).await;
+    let mut call = Box::pin(world.router.dispatch_agents_run(
+        &world.tokens["a"],
+        serde_json::json!({
+            "workers": [
+                {"name": "first", "brief": "answer now"},
+                {"name": "second", "brief": "answer later"},
+            ],
+            "origin_prompt_id": prompt,
+        }),
+    ));
+    let workers = tokio::select! {
+        outcome = &mut call => panic!("the call returned before its workers ended: {outcome:?}"),
+        workers = started_workers(&world, &["first", "second"]) => workers,
+    };
+    let worker = &workers[0].1;
+    let worker_prompt = running_turn_of(&world, worker).await;
+    let runtime = &world.router.runtime_state;
+    // The first end is sent to the call, which waits for the second worker: it never returns
+    // the first.
+    tokio::select! {
+        outcome = &mut call => panic!("the call returned before its second worker ended: {outcome:?}"),
+        ended = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            runtime.end_agent_turn_for_test(&world.room, worker, "original answer"),
+        ) => ended.expect("the first worker's turn ends").unwrap(),
+    }
+    tokio::select! {
+        outcome = &mut call => panic!("the call returned before its second worker ended: {outcome:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+    }
+    runtime.stop_with_worker_calls_for_test();
+    drop(call);
+
+    let config = world.app.lock().await.config().clone();
+    let World {
+        room,
+        app,
+        router,
+        _env,
+        ..
+    } = world;
+    drop(router);
+    drop(app);
+    let app = Arc::new(Mutex::new(
+        crate::test_support::bootstrap_after_test_owner_exit(config).await,
+    ));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let runtime = &router.runtime_state;
+    runtime.recover_durable_runtime_after_restart().await;
+    runtime.sweep_agent_lifecycle_for_test().await.unwrap();
+    runtime.sweep_agent_lifecycle_for_test().await.unwrap();
+
+    let store = app.lock().await.durable_state_store();
+    let inbox = store.agent_inbox(&room, &caller, 0).unwrap();
+    let ends = inbox
+        .iter()
+        .filter(|event| {
+            event.kind == "child_finished" && event.payload["child_task_id"] == worker_prompt
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ends.len(),
+        1,
+        "the caller is told once of the end its call never returned: {inbox:?}"
+    );
+    assert_eq!(
+        ends[0].payload["public_answer"]["excerpt"],
+        "original answer"
+    );
+}
+
+#[test]
+fn startup_recovery_leaves_a_worker_end_in_flight_to_its_call() {
+    run_large_stack_async_test("agents-run-recovery-race", recovery_beside_a_live_end);
+}
+
+/// Row 816 review: the worker answer recovery of a kernel that just started reads a worker end
+/// whose handoff to the blocking call is still in flight. The call gets the end, and the
+/// caller's inbox gets no second one.
+async fn recovery_beside_a_live_end() {
+    let world = world("agents-run-recovery-race").await;
+    let caller = world.ids["a"].clone();
+    let prompt = running_turn_of(&world, &caller).await;
+    let mut call = Box::pin(world.router.dispatch_agents_run(
+        &world.tokens["a"],
+        serde_json::json!({
+            "workers": [{"name": "only", "brief": "answer now"}],
+            "origin_prompt_id": prompt,
+        }),
+    ));
+    let workers = tokio::select! {
+        outcome = &mut call => panic!("the call returned before its worker ended: {outcome:?}"),
+        workers = started_workers(&world, &["only"]) => workers,
+    };
+    let runtime = world.router.runtime_state.clone();
+    // The worker's end has left the waiter map and is not sent yet.
+    let reached = runtime.pause_next_worker_claim();
+    let ending = {
+        let (state, room, worker) = (runtime.clone(), world.room.clone(), workers[0].1.clone());
+        tokio::spawn(async move {
+            state
+                .end_agent_turn_for_test(&room, &worker, "only answer")
+                .await
+        })
+    };
+    tokio::select! {
+        outcome = &mut call => panic!("the call returned before its end was sent: {outcome:?}"),
+        reached = reached => reached.unwrap(),
+    }
+    runtime.recover_worker_answers_for_test().await.unwrap();
+    // The paused handoff goes on and sends the end to the call.
+    runtime.discard_paused_worker_claim();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), &mut call)
+        .await
+        .expect("the call returns with its worker's end")
+        .unwrap();
+    ending.await.unwrap().unwrap();
+    assert!(result.ok, "{:?}", result.payload);
+    assert_eq!(
+        result.payload["workers"][0]["answer"], "only answer",
+        "{:?}",
+        result.payload
+    );
+    let store = world.app.lock().await.durable_state_store();
+    let inbox = store.agent_inbox(&world.room, &caller, 0).unwrap();
+    assert!(
+        inbox.iter().all(|event| event.kind != "child_finished"),
+        "the call took the end; the inbox gets no second one: {inbox:?}"
+    );
+}
+
+#[test]
 fn cold_restart_envelope_keeps_the_workers_answer_in_its_task() {
     run_large_stack_async_test(
         "agents-run-recovery-envelope",
@@ -577,4 +720,176 @@ async fn answers_after_recovery_envelope() {
     .expect("the worker's answer should return");
     let result = result.unwrap();
     assert_eq!(result.payload["workers"][0]["answer"], "resumed answer");
+}
+
+/// Row 816 review: a call whose workers `first` and `second` both ended, where the write that
+/// records the return of `second`'s end fails, so the aggregate never reaches the caller. With
+/// `stop`, the kernel stops there: nothing the call held goes anywhere. Returns the world, the
+/// caller, the workers' task ids and the fault directory.
+async fn aggregate_receipt_failing_at_the_second_worker(
+    label: &str,
+    stop: bool,
+) -> (
+    World,
+    String,
+    Vec<String>,
+    crate::test_temp_dir::TestTempDir,
+) {
+    use crate::durable_state::agent_lifecycle::faults::TestFaultDir;
+    let faults = crate::test_temp_dir::TestTempDir::new(label);
+    let guard = TestFaultDir::set(&faults);
+    let world = world(label).await;
+    drop(guard);
+    let caller = world.ids["a"].clone();
+    let prompt = running_turn_of(&world, &caller).await;
+    let mut call = Box::pin(world.router.dispatch_agents_run(
+        &world.tokens["a"],
+        serde_json::json!({
+            "workers": [
+                {"name": "first", "brief": "answer one"},
+                {"name": "second", "brief": "answer two"},
+            ],
+            "origin_prompt_id": prompt,
+        }),
+    ));
+    let workers = tokio::select! {
+        outcome = &mut call => panic!("the call returned before its workers ended: {outcome:?}"),
+        workers = started_workers(&world, &["first", "second"]) => workers,
+    };
+    let mut tasks = Vec::new();
+    for (_, agent) in &workers {
+        tasks.push(running_turn_of(&world, agent).await);
+    }
+    std::fs::write(faults.join("worker-receipt-fail"), &tasks[1]).unwrap();
+    let runtime = &world.router.runtime_state;
+    if stop {
+        runtime.stop_with_worker_calls_for_test();
+    }
+    let drive = async {
+        for (name, agent) in &workers {
+            runtime
+                .end_agent_turn_for_test(&world.room, agent, &format!("answer of {name}"))
+                .await
+                .unwrap();
+        }
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(call, drive)
+    })
+    .await
+    .expect("the call ends once both workers ended");
+    assert!(
+        result.is_err(),
+        "an aggregate whose receipt failed is not returned: {result:?}"
+    );
+    (world, caller, tasks, faults)
+}
+
+/// How many `child_finished` events `caller` got for each of `tasks`.
+fn told_of(
+    store: &crate::durable_state::DurableKernelStateStore,
+    room: &str,
+    caller: &str,
+    tasks: &[String],
+) -> Vec<usize> {
+    let inbox = store.agent_inbox(room, caller, 0).unwrap();
+    tasks
+        .iter()
+        .map(|task| {
+            inbox
+                .iter()
+                .filter(|event| {
+                    event.kind == "child_finished" && event.payload["child_task_id"] == **task
+                })
+                .count()
+        })
+        .collect()
+}
+
+#[test]
+fn a_failed_receipt_of_one_worker_leaves_no_answer_of_the_call_lost() {
+    run_large_stack_async_test("agents-run-receipt-fails", receipt_failure_loses_no_end);
+}
+
+/// Row 816 review: the second worker's receipt fails after the first worker's answer was taken.
+/// The call returns no aggregate, so the caller is told of both answers once, in its inbox.
+async fn receipt_failure_loses_no_end() {
+    let (world, caller, tasks, _faults) =
+        aggregate_receipt_failing_at_the_second_worker("agents-run-receipt-fails", false).await;
+    let store = world.app.lock().await.durable_state_store();
+    let told = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let told = told_of(&store, &world.room, &caller, &tasks);
+            if told.iter().all(|count| *count > 0) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        told.is_ok(),
+        "the caller is told of every answer its failed aggregate carried: {:?}",
+        told_of(&store, &world.room, &caller, &tasks)
+    );
+    world
+        .router
+        .runtime_state
+        .sweep_agent_lifecycle_for_test()
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        world.router.runtime_state.task_work_settled(),
+    )
+    .await
+    .expect("the task work settles");
+    assert_eq!(told_of(&store, &world.room, &caller, &tasks), vec![1, 1]);
+}
+
+#[test]
+fn a_kernel_stop_at_the_aggregate_receipt_tells_every_answer_once_after_restart() {
+    run_large_stack_async_test(
+        "agents-run-stop-at-receipt",
+        stop_at_receipt_tells_every_end,
+    );
+}
+
+/// Row 816 review: the kernel stops where the call records that it returned its aggregate, after
+/// the first worker's receipt would have committed. The restarted kernel tells the caller of
+/// each worker's answer once.
+async fn stop_at_receipt_tells_every_end() {
+    let (world, caller, tasks, _faults) =
+        aggregate_receipt_failing_at_the_second_worker("agents-run-stop-at-receipt", true).await;
+    let config = world.app.lock().await.config().clone();
+    let World {
+        room,
+        app,
+        router,
+        _env,
+        ..
+    } = world;
+    drop(router);
+    drop(app);
+    let app = Arc::new(Mutex::new(
+        crate::test_support::bootstrap_after_test_owner_exit(config).await,
+    ));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let runtime = &router.runtime_state;
+    runtime.recover_durable_runtime_after_restart().await;
+    runtime.sweep_agent_lifecycle_for_test().await.unwrap();
+    runtime.sweep_agent_lifecycle_for_test().await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        runtime.task_work_settled(),
+    )
+    .await
+    .expect("the task work settles");
+
+    let store = app.lock().await.durable_state_store();
+    assert_eq!(
+        told_of(&store, &room, &caller, &tasks),
+        vec![1, 1],
+        "the caller is told once of each answer its call never returned"
+    );
 }

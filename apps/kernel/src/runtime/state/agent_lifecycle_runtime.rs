@@ -1239,6 +1239,10 @@ impl KernelRuntimeState {
                 .await?;
         }
         let resources_unsettled = self.owned.agent_task_resources_unsettled(&task)?;
+        let publishes_own = !correction
+            && matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
+            && !resources_unsettled;
+        let mut turn_ended = !correction && task.state != ExecutionState::Working;
         if correction {
             let mut text = self.owned.task_correction_text(&task)?;
             if let Some(goal) = self.owned.goal_continuation_context(&task)? {
@@ -1259,43 +1263,37 @@ impl KernelRuntimeState {
                     .agent_task(&task.task_id)?
                     .map_or_else(|| task.prompt_id.clone(), |t| t.prompt_id);
                 self.owned.durable_state_store.agent_lifecycle(Operation::Block{task:task.task_id.clone(),prompt,reason:format!("Correction delivery failed or uncertain: {e}; reconcile before owner resume")})?;
+                // No continuation follows: the agent's turn ended here.
+                turn_ended = true;
             }
-        } else if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
-            && !resources_unsettled
-        {
-            // A receipt turn can finish an older wait. Publish that exact task
-            // before this turn's child_finished lets its parent delete the agent.
-            let handled = self
-                .owned
-                .durable_state_store
-                .agent_handled_source_events_for_turn(
-                    &task.room_id,
-                    &task.agent_id,
-                    &task.prompt_id,
-                )?;
+        }
+        if turn_ended {
+            // The turn ended: every other finished task of its agent that waits on nothing
+            // publishes now, not on a later sweep (row 816). A receipt turn can finish an older
+            // wait: that exact task publishes with this turn's answer when this turn handled the
+            // wait's newest outcome, and all of them before this turn's child_finished lets its
+            // parent delete the agent.
+            // A Room deleted while this turn ended leaves nothing of its agents to publish to.
+            let session = self.owned.session_store.get_session(&task.room_id).ok();
             for retained in self
                 .owned
                 .durable_state_store
                 .agent_unpublished_done_tasks(&task.room_id, &task.agent_id)?
                 .into_iter()
-                .filter(|retained| {
-                    retained.task_id != task.task_id
-                        && retained.goal.is_none()
-                        && retained.reason == ledger::RESOLVED_WAIT_REASON
-                })
+                .filter(|retained| retained.task_id != task.task_id)
             {
-                if self.owned.agent_task_resources_unsettled(&retained)? {
-                    continue;
-                }
-                let registrations = self
-                    .owned
-                    .durable_state_store
-                    .agent_registrations(&retained.task_id)?;
-                if !registrations.iter().any(|registration| {
-                    handled
-                        .iter()
-                        .any(|event| event.reports_source(&registration.source_id))
-                }) {
+                let answered_here = publishes_own
+                    && super::agent_task_completion::resolved_by_receipts(&retained)
+                    && !self.owned.agent_task_resources_unsettled(&retained)?
+                    && self
+                        .owned
+                        .durable_state_store
+                        .agent_task_outcome_turn(&retained)?
+                        .is_some_and(|prompt| prompt == task.prompt_id);
+                if !answered_here {
+                    if let Some(session) = &session {
+                        self.publish_finished_task(&retained, session).await?;
+                    }
                     continue;
                 }
                 let answer = if task.state == ExecutionState::Done {
@@ -1306,6 +1304,8 @@ impl KernelRuntimeState {
                 self.publish_agent_task_completion(&retained, None, answer)
                     .await?;
             }
+        }
+        if publishes_own {
             self.publish_agent_task_completion(&task, failure, public_answer)
                 .await?;
             if let Some(run) = task.provider_run_id.as_deref() {
@@ -1895,22 +1895,7 @@ impl KernelRuntimeState {
             return Ok(None);
         };
         self.reconcile_failed_workflow_tasks(&task)?;
-        if task.state == ExecutionState::Done
-            && !self
-                .owned
-                .durable_state_store
-                .agent_task_terminal_recorded(&task)?
-            && self
-                .owned
-                .prompt_state_owner
-                .active_prompt_for_agent(&session, &task.agent_id)
-                .is_none()
-            && !self.owned.agent_task_resources_unsettled(&task)?
-        {
-            let answer = self.owned.public_agent_task_answer(&task)?;
-            self.publish_agent_task_completion(&task, None, answer)
-                .await?;
-        }
+        self.publish_finished_task(&task, &session).await?;
         if let Some(check) = ledger::completion::evaluation(&task).filter(|e| {
             task.state == ExecutionState::Working
                 && e.result.is_none()

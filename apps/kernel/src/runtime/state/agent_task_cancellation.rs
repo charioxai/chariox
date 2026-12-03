@@ -524,8 +524,8 @@ impl KernelRuntimeState {
                     first_error.get_or_insert(error);
                 }
             }
-            // A Done task ended its turn long ago: its completion is published by the sweep once the
-            // work Stop just ended has settled, not announced here as a cancellation.
+            // A Done task ended its turn long ago: its completion is published by the finished-task
+            // publisher once the work Stop just ended has settled, not announced here as a cancellation.
             if task.state != ExecutionState::Done
                 && !physical_pending
                 && !self.owned.agent_task_resources_unsettled(&task)?
@@ -537,26 +537,27 @@ impl KernelRuntimeState {
                         .as_ref()
                         .map(|outcome| serde_json::json!({ "outcome": outcome }))
                 });
-                self.owned
-                    .durable_state_store
-                    .agent_lifecycle(Operation::SourceOutcome {
-                        now: crate::session::unix_epoch_ms(),
-                        public_answer: source_answer,
-                        room: task.room_id.clone(),
-                        source: task.task_id.clone(),
-                        occurrence: format!("task-terminal-{}", task.task_id),
-                        success: false,
-                    })?;
+                let terminal = Operation::SourceOutcome {
+                    now: crate::session::unix_epoch_ms(),
+                    public_answer: source_answer,
+                    room: task.room_id.clone(),
+                    source: task.task_id.clone(),
+                    occurrence: format!("task-terminal-{}", task.task_id),
+                    success: false,
+                };
                 // A task cancelled from outside (a deadline, the owner, an archive) ends like any other:
-                // the parent hears of it.
+                // the parent hears of it, once, whichever path publishes the task first. Its outcome
+                // is recorded with the claim of that telling.
                 if is_root {
-                    if let Err(error) = self
-                        .announce_child_finished(&task, recovered.as_ref(), root_answer.as_ref())
-                        .await
-                    {
-                        tracing::warn!(%error, agent_id=%task.agent_id,
-                            "child_finished retained for the inbox sweep");
-                    }
+                    self.publish_to_parent_once(
+                        &task,
+                        recovered.as_ref(),
+                        root_answer.as_ref(),
+                        Some(terminal),
+                    )
+                    .await?;
+                } else {
+                    self.owned.durable_state_store.agent_lifecycle(terminal)?;
                 }
             }
         }

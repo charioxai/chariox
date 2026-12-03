@@ -1931,6 +1931,8 @@ mod agent_wake_scheduler;
 mod agent_workflow_tasks;
 mod agent_workspace_loss;
 mod card_action_state;
+#[cfg(test)]
+mod idle_agent_load_tests;
 mod interaction_wake;
 mod leased_background_hold;
 mod leased_task_connectivity;

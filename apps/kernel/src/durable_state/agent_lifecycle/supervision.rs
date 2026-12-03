@@ -145,11 +145,68 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             Ok(Outcome::Saved)
         }
-        Operation::WorkerResultReturned { room, parent, task } => {
+        Operation::WorkerResultsReturned {
+            room,
+            parent,
+            returned,
+            handled,
+            now,
+        } => {
+            for sequence in handled {
+                super::delivery::apply(
+                    tx,
+                    Operation::Ack {
+                        room: room.clone(),
+                        agent: parent.clone(),
+                        sequence,
+                        handled: true,
+                        now,
+                    },
+                )?;
+            }
+            for ReturnedWorkerTask { task, task_room } in returned {
+                tx.execute(
+                    "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success)
+                     VALUES(?1,?2,?3,1) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                    params![room, format!("worker-result-returned:{task}"), parent],
+                )
+                .map_err(sql)?;
+                tx.execute(
+                    "UPDATE agent_source_occurrences SET success=1,public_answer=NULL
+                     WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published' AND success=0",
+                    params![task_room, publication_source(&task)],
+                )
+                .map_err(sql)?;
+            }
+            Ok(Outcome::Saved)
+        }
+        Operation::ClaimTaskPublication {
+            room,
+            task,
+            mut delivery,
+            terminal,
+        } => {
+            if let Some(terminal) = terminal {
+                apply(tx, *terminal)?;
+            }
+            // `success` 0 holds the claim not yet delivered, with what to deliver beside it.
+            crate::secret_redaction::redact_json_secrets(&mut delivery);
             tx.execute(
-                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success)
-                 VALUES(?1,?2,?3,1) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
-                params![room, format!("worker-result-returned:{task}"), parent],
+                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer)
+                 VALUES(?1,?2,'published',0,?3) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                params![room, publication_source(&task), encode(&delivery)?],
+            )
+            .map_err(sql)?;
+            Ok(Outcome::Saved)
+        }
+        Operation::TaskPublished { room, task, event } => {
+            if let Some(e) = event {
+                super::event(tx, e)?;
+            }
+            tx.execute(
+                "UPDATE agent_source_occurrences SET success=1,public_answer=NULL
+                 WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published'",
+                params![room, publication_source(&task)],
             )
             .map_err(sql)?;
             Ok(Outcome::Saved)
@@ -342,7 +399,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                             continue;
                         }
                     };
-                    if super::settled_waits::finish(tx, &mut t, now)? {
+                    if super::settled_waits::finish(tx, &mut t, now, None)? {
                         t.revision += 1;
                         save(tx, &t)?;
                         changed.push(t);
@@ -1127,7 +1184,7 @@ fn settle_refused_wake(
                 released = true;
             }
         }
-        let finished = super::settled_waits::finish(tx, &mut task, now)?;
+        let finished = super::settled_waits::finish(tx, &mut task, now, None)?;
         if finished {
             task.state = ExecutionState::Cancelled;
             task.reason = reason.to_owned();

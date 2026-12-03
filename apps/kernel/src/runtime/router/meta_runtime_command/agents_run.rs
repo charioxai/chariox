@@ -17,6 +17,14 @@ struct WaitedWorker {
     state: KernelRuntimeState,
 }
 
+impl WaitedWorker {
+    fn taken_end(&self) -> &WorkerEnd {
+        self.taken
+            .as_ref()
+            .expect("the call answers a worker after its end was taken")
+    }
+}
+
 impl Drop for WaitedWorker {
     fn drop(&mut self) {
         // The wait is released first, so an end is in the channel or goes to the event path.
@@ -120,8 +128,8 @@ impl CommandRouter {
                 Err(failure) => items.push(Some(failure)),
             }
         }
-        // Each end stays with its worker, unanswered, until every worker is settled: a call that
-        // ends before it returns the aggregate gives the ends back to the event path.
+        // Each end stays with its worker, unanswered, until the aggregate is returned: a call that
+        // ends before that gives the ends back to the event path.
         let deadline = tokio::time::Instant::now() + max_wait;
         let mut ended = Vec::new();
         for (index, mut worker) in waited {
@@ -149,8 +157,11 @@ impl CommandRouter {
             }
         }
         self.runtime_state.authorize_current_external_command()?;
-        for (index, worker) in &mut ended {
-            items[*index] = Some(self.deliver(session, caller, worker)?);
+        for (index, worker) in &ended {
+            items[*index] = Some(
+                self.runtime_state
+                    .worker_result(&worker.name, worker.taken_end())?,
+            );
         }
         let workers = items.into_iter().flatten().collect::<Vec<_>>();
         let running = workers
@@ -164,6 +175,16 @@ impl CommandRouter {
                 running.join(", ")
             )
             .into();
+        }
+        // The aggregate is the caller's one receipt of every end in it, committed last: an error
+        // or a stop before it leaves each end pending, so none is told while another is lost.
+        self.runtime_state.settle_returned_workers(
+            session.id(),
+            caller.id(),
+            ended.iter().map(|(_, worker)| worker.taken_end()),
+        )?;
+        for (_, worker) in &mut ended {
+            worker.taken = None;
         }
         Ok(RuntimeToolResult { ok: true, payload })
     }
@@ -247,26 +268,6 @@ impl CommandRouter {
             ));
         }
         Ok(waited)
-    }
-
-    /// A worker's end the call returns to its caller: the end is settled for the caller here, so
-    /// no inbox event or open obligation is left for it. Only the aggregate's return makes the
-    /// answer the caller's, so this runs once every worker is settled.
-    fn deliver(
-        &self,
-        session: &crate::session::RuntimeSession,
-        caller: &crate::agent::AgentInstance,
-        worker: &mut WaitedWorker,
-    ) -> Result<serde_json::Value, DaemonError> {
-        let end = worker
-            .taken
-            .as_ref()
-            .expect("a worker is delivered after its end was taken");
-        let result = self.runtime_state.worker_result(&worker.name, end)?;
-        self.runtime_state
-            .settle_delivered_worker(session.id(), caller.id(), end)?;
-        worker.taken = None;
-        Ok(result)
     }
 
     /// The call stops waiting for a worker that is still running: the caller follows it as after
