@@ -991,6 +991,29 @@ impl PromptStateOwner {
         )
     }
 
+    /// Run a synchronous ownership transition while `prompt_id` is in the agent's queue and
+    /// cannot leave it, neither activated nor removed; `None` when it already left the queue.
+    pub(crate) fn with_queued_prompt<R>(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt_id: &str,
+        operation: impl FnOnce() -> Result<R, DaemonError>,
+    ) -> Result<Option<R>, DaemonError> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !owner
+            .ensure_agent_state(session, agent_id)
+            .queued_prompts
+            .iter()
+            .any(|prompt| prompt.id() == prompt_id)
+        {
+            return Ok(None);
+        }
+        operation().map(Some)
+    }
+
     pub(crate) fn complete_active_prompt_if_matches(
         &self,
         session: &RuntimeSession,

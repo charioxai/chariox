@@ -1970,61 +1970,10 @@ async fn row664_a_stop_racing_readiness_commits_after_the_activation_decision() 
         .unwrap();
     let race = Arc::new(std::sync::Mutex::new(None));
     let hook_race = Arc::clone(&race);
-    let hook_runtime = runtime.clone();
-    let (session_id, agent_id, run_id, task_id, head_id) = (
-        turn.session_id.clone(),
-        turn.agent_id.clone(),
-        started.run.id().to_string(),
-        turn.prompt_id.clone(),
-        continuation_id.clone(),
-    );
+    let racer = ReadinessRacer::of(&runtime, &turn, &started);
     super::super::agent_task_cancellation::AFTER_PARKED_STOP_CHECK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
-            let (read_tx, read_rx) = std::sync::mpsc::channel();
-            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-            let handle = tokio::runtime::Handle::current();
-            let readiness_runtime = hook_runtime.clone();
-            let readiness = std::thread::spawn(move || {
-                let _runtime = handle.enter();
-                super::super::prompt_queue_owned_state::AFTER_QUEUED_TURN_TASK_READ.with(|hook| {
-                    *hook.borrow_mut() = Some(Box::new(move || {
-                        read_tx.send(()).unwrap();
-                        go_rx.recv().unwrap();
-                    }));
-                });
-                readiness_runtime
-                    .owned
-                    .advance_queued_prompt_dispatch_for_head(
-                        &session_id,
-                        &agent_id,
-                        &run_id,
-                        Some(&head_id),
-                    )
-                    .map(|dispatch| dispatch.is_some())
-            });
-            read_rx
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .expect("readiness reads the continuation's task while the Stop runs");
-            // Readiness holds its decision while the Stop goes on.
-            let watcher = std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                let mut cancelled = false;
-                while !cancelled && std::time::Instant::now() < deadline {
-                    cancelled = hook_runtime
-                        .owned
-                        .durable_state_store
-                        .agent_task(&task_id)
-                        .unwrap()
-                        .is_some_and(|task| {
-                            task.state
-                                == crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
-                        });
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                go_tx.send(()).unwrap();
-                cancelled
-            });
-            *hook_race.lock().unwrap() = Some((readiness, watcher));
+            *hook_race.lock().unwrap() = Some(racer.pause_after_the_task_read());
         }));
     });
     let stopped = runtime
@@ -2165,6 +2114,187 @@ async fn row664_a_stop_whose_queued_turn_readiness_dropped_first_succeeds() {
     );
     assert_the_workflow_node_was_stopped_once(&runtime, &turn, &queued);
     runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// Review 1882 r9f P2 (prompt_queue_owned_state.rs:2104): the owner cancels the queued
+/// continuation from the Room's queue while the restarted provider's readiness, which read the
+/// continuation's task as Working, is about to activate it. Both decide under the prompt owner
+/// whether the exact entry is still queued: the readiness that read the task first starts the
+/// turn, and the owner's cancellation, finding no queued entry, leaves the task to that turn.
+#[tokio::test]
+async fn row664_a_manual_queue_cancellation_racing_readiness_decides_with_the_activation() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = loader_turn_before_a_restart(
+        "row664-manual-cancel-races-readiness",
+        &config,
+        StoppedAt::TaskBound,
+    )
+    .await;
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    runtime.recover_durable_runtime_after_restart().await;
+    await_the_continuation_in_the_room(&runtime, &turn).await;
+    runtime
+        .owned
+        .finish_provider_launch_success(&started, None)
+        .unwrap();
+    let source_attachment_id = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap()
+        .queued_prompts_for_agent(&turn.agent_id)
+        .and_then(|queued| queued.iter().find(|prompt| prompt.id() == continuation_id))
+        .expect("the continuation waits in the queue")
+        .source_attachment_id()
+        .to_owned();
+    let race = Arc::new(std::sync::Mutex::new(None));
+    let hook_race = Arc::clone(&race);
+    let racer = ReadinessRacer::of(&runtime, &turn, &started);
+    super::super::prompt_queue_owned_state::AFTER_MANUAL_QUEUE_CANCEL_CHECK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            *hook_race.lock().unwrap() = Some(racer.pause_after_the_task_read());
+        }));
+    });
+    let cancellation = runtime
+        .cancel_queued_prompt(
+            &turn.session_id,
+            &turn.agent_id,
+            &source_attachment_id,
+            &continuation_id,
+        )
+        .await;
+    let (readiness, watcher) = race
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the cancellation found the entry queued");
+    let cancelled_inside_the_decision = watcher.join().unwrap();
+    let activated = readiness.join().unwrap().expect("readiness ends");
+    assert!(
+        !cancelled_inside_the_decision,
+        "the owner's cancellation never commits between readiness reading the task and activating its turn"
+    );
+    assert!(
+        activated,
+        "readiness, which read the task Working, starts the continuation"
+    );
+    let Err(error) = cancellation else {
+        panic!("the continuation that started is no queued entry to cancel");
+    };
+    assert!(error.to_string().contains("was not found"), "{error}");
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_task(&turn.prompt_id)
+        .unwrap()
+        .expect("the loader turn's task");
+    assert_ne!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+        "the started continuation's task is not cancelled under it: {task:?}"
+    );
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    assert_eq!(
+        session
+            .active_prompt_for_agent(&turn.agent_id)
+            .map(|prompt| prompt.id().to_owned()),
+        Some(continuation_id),
+        "the continuation runs"
+    );
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// The restarted provider's readiness to start `turn`'s queued continuation, raced against a
+/// cancellation of the continuation's task.
+struct ReadinessRacer {
+    runtime: KernelRuntimeState,
+    session_id: String,
+    agent_id: String,
+    run_id: String,
+    task_id: String,
+}
+
+impl ReadinessRacer {
+    fn of(
+        runtime: &KernelRuntimeState,
+        turn: &LoaderTurn,
+        started: &crate::app::StartedProviderLaunch,
+    ) -> Self {
+        Self {
+            runtime: runtime.clone(),
+            session_id: turn.session_id.clone(),
+            agent_id: turn.agent_id.clone(),
+            run_id: started.run.id().to_string(),
+            task_id: turn.prompt_id.clone(),
+        }
+    }
+
+    /// Runs readiness on its own thread until it read whether the continuation's task was
+    /// cancelled, and holds its activation for two seconds or until the task is Cancelled.
+    /// Returns readiness, which says whether it started the continuation, and the watcher, which
+    /// says whether the task was cancelled while readiness held.
+    fn pause_after_the_task_read(
+        self,
+    ) -> (
+        std::thread::JoinHandle<Result<bool, DaemonError>>,
+        std::thread::JoinHandle<bool>,
+    ) {
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let handle = tokio::runtime::Handle::current();
+        let readiness_runtime = self.runtime.clone();
+        let head_id = format!("task-catalog:{}", self.task_id);
+        let readiness = std::thread::spawn(move || {
+            let _runtime = handle.enter();
+            super::super::prompt_queue_owned_state::AFTER_QUEUED_TURN_TASK_READ.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    read_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                }));
+            });
+            readiness_runtime
+                .owned
+                .advance_queued_prompt_dispatch_for_head(
+                    &self.session_id,
+                    &self.agent_id,
+                    &self.run_id,
+                    Some(&head_id),
+                )
+                .map(|dispatch| dispatch.is_some())
+        });
+        read_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("readiness reads the continuation's task while the cancellation runs");
+        let runtime = self.runtime;
+        let task_id = self.task_id;
+        let watcher = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut cancelled = false;
+            while !cancelled && std::time::Instant::now() < deadline {
+                cancelled = runtime
+                    .owned
+                    .durable_state_store
+                    .agent_task(&task_id)
+                    .unwrap()
+                    .is_some_and(|task| {
+                        task.state
+                            == crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+                    });
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            go_tx.send(()).unwrap();
+            cancelled
+        });
+        (readiness, watcher)
+    }
 }
 
 /// The owner's Stop of `turn`'s agent, from the Room's first attachment.

@@ -13,6 +13,9 @@ thread_local! {
     /// Runs once on a Stop's thread after it stopped the workflow node of the task's queued turn,
     /// before it removes the turn.
     pub(super) static AFTER_TASK_QUEUED_WORKFLOW_STOP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+    /// Runs once on the owner's manual queue cancellation after it found the entry cancellable,
+    /// before it withdraws the entry's task.
+    pub(super) static AFTER_MANUAL_QUEUE_CANCEL_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
 }
 
 #[derive(Clone)]
@@ -867,8 +870,8 @@ impl KernelRuntimeOwnedState {
                 agent_id,
                 next_prompt.id(),
                 |prompt| {
-                    // Stop cancels the task, under this lock, before it removes the task's
-                    // queued turn; a promotion in between leaves the turn for the Stop to end.
+                    // A cancellation ends the task, under this lock, before it removes the
+                    // task's queued turn; a promotion in between leaves the turn to it.
                     let cancelled =
                         self.queued_turn_task_is_cancelled(session_id, agent_id, prompt.id())?;
                     #[cfg(test)]
@@ -2101,7 +2104,20 @@ impl KernelRuntimeOwnedState {
             "cancel queued prompt",
             "cancelled",
         )?;
-        self.withdraw_queued_catalog_continuation(session_id, agent_id, prompt_id)?;
+        #[cfg(test)]
+        AFTER_MANUAL_QUEUE_CANCEL_CHECK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        // Queued activation decides under the prompt owner whether the entry's task lets it
+        // start; withdrawing the task there while the entry is still queued, either readiness
+        // already started the entry, which is then no queued entry to cancel and keeps its task,
+        // or it reads the task Cancelled and leaves the entry for its removal below.
+        self.prompt_state_owner
+            .with_queued_prompt(&session, agent_id, prompt_id, || {
+                self.withdraw_queued_catalog_continuation(session_id, agent_id, prompt_id)
+            })?;
         self.end_cancelled_queued_prompt(&session, agent_id, attachment_id, prompt_id)
     }
 
