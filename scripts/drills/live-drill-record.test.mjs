@@ -1,12 +1,12 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import test from "node:test"
 
-import { ATTESTATION, attest, evidenceDigest, parseArgs, parseAttestArgs, record } from "./live-drill-record.mjs"
+import { ATTESTATION, RECORDED, attest, evidenceDigest, parseArgs, parseAttestArgs, record } from "./live-drill-record.mjs"
 
 const HEAD = "a".repeat(40)
 const OTHER = "b".repeat(40)
@@ -14,7 +14,7 @@ const PID = 4242
 const script = fileURLToPath(new URL("./live-drill-record.mjs", import.meta.url))
 
 // A drilled kernel process: exeOf(pid) resolves like /proc/<pid>/exe would.
-function rig(t, commit) {
+function rig(t, commit, { started = Date.now() } = {}) {
   const root = mkdtempSync(join(tmpdir(), "live-drill-record-"))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const kernel = join(root, "chariox-kernel")
@@ -25,7 +25,7 @@ function rig(t, commit) {
   writeFileSync(join(evidence, "verdict.json"), '{"passed":true}\n')
   const exeOf = pid => {
     if (pid !== PID) throw new Error("ENOENT")
-    return { link: kernel, exe: kernel }
+    return { link: kernel, exe: kernel, started_ms: started }
   }
   return { root, kernel, evidence, exeOf, store: join(root, "records") }
 }
@@ -72,14 +72,47 @@ test("the running kernel built from the head writes one read-only record with bo
   assert.equal(saved.finished, "2026-12-03T06:05:00.000Z")
 })
 
-test("a drill that stops its kernel attests it at start and records from the attestation", t => {
+const attestArgs = r => ["--kernel", String(PID), "--evidence", r.evidence, "--head", HEAD, "--cell", "ft01"]
+
+test("a drill that stops its kernel attests it at start and records once from that run's attestation", t => {
   const r = rig(t, HEAD)
-  attest(parseAttestArgs(["--kernel", String(PID), "--evidence", r.evidence]), { exeOf: r.exeOf })
+  const { body: attested } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf })
   assert.equal(statSync(join(r.evidence, ATTESTATION)).mode & 0o777, 0o444)
-  assert.throws(() => attest({ kernel: PID, evidence: r.evidence }, { exeOf: r.exeOf }), /one drill attests one kernel/)
-  const { body } = record(parseArgs(args(r, [])), { root: r.store })
+  const { body } = record(parseArgs(args(r, ["--run", attested.run_id])), { root: r.store })
   assert.equal(body.kernel.pid, PID)
   assert.equal(body.kernel.source_commit, HEAD)
+  assert.match(readFileSync(join(r.evidence, RECORDED), "utf8"), /ft01\.json/)
+  assert.throws(() => record(parseArgs(args(r, ["--run", attested.run_id])), { root: join(r.root, "other-store") }), /already recorded a run/)
+})
+
+test("reusing an evidence directory for a later run with another kernel is refused", t => {
+  const r = rig(t, HEAD)
+  const { body: first } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf })
+  const older = rig(t, OTHER)
+  assert.throws(() => attest(parseAttestArgs(attestArgs(r)), { exeOf: older.exeOf }), /already exists: each drill run attests into its own new evidence directory/)
+  // The later run skips attest and rewrites the verdicts: without the first run's id it cannot use that attestation.
+  writeFileSync(join(r.evidence, "verdict.json"), '{"passed":true,"run":2}\n')
+  assert.throws(() => record(parseArgs(args(r, [])), { root: r.store }), /belongs to another run/)
+  assert.throws(() => record(parseArgs(args(r, ["--run", "someone-else"])), { root: r.store }), /belongs to another run/)
+  assert.ok(first.run_id)
+})
+
+test("an attestation records only its own head and cell", t => {
+  const r = rig(t, HEAD)
+  const { body } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf })
+  const other = ["--pr", "charioxai/chariox#1904", "--head", HEAD, "--cell", "ui", "--verdict", "PASS", "--evidence", r.evidence, "--run", body.run_id]
+  assert.throws(() => record(parseArgs(other), { root: r.store }), /attests ft01 on a{40}, not ui on a{40}/)
+})
+
+test("evidence older than the attested kernel process is refused", t => {
+  const r = rig(t, HEAD)
+  const old = new Date(Date.now() - 3600_000)
+  utimesSync(join(r.evidence, "verdict.json"), old, old)
+  assert.throws(() => attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf }), /predates the attested kernel process/)
+  const fresh = rig(t, HEAD)
+  const { body } = attest(parseAttestArgs(attestArgs(fresh)), { exeOf: fresh.exeOf })
+  utimesSync(join(fresh.evidence, "verdict.json"), old, old)
+  assert.throws(() => record(parseArgs(args(fresh, ["--run", body.run_id])), { root: fresh.store }), /predates the attested kernel process/)
 })
 
 test("recording without a pid or an attestation is refused", t => {
@@ -89,8 +122,8 @@ test("recording without a pid or an attestation is refused", t => {
 
 test("an attestation of a kernel from another commit does not record for the head", t => {
   const r = rig(t, OTHER)
-  attest({ kernel: PID, evidence: r.evidence }, { exeOf: r.exeOf })
-  assert.throws(() => record(parseArgs(args(r, [])), { root: r.store }), /built from b{40}, not from the PR head/)
+  const { body } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf })
+  assert.throws(() => record(parseArgs(args(r, ["--run", body.run_id])), { root: r.store }), /built from b{40}, not from the PR head/)
 })
 
 test("a cell records once per head", t => {
