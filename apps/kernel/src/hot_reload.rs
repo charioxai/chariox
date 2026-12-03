@@ -148,6 +148,9 @@ pub(crate) struct ProviderHandover {
     #[serde(default)]
     identity: Option<RunIdentity>,
     process: HandedOverProcess,
+    // The process tree as this program first read it, kept from one stop attempt to the next.
+    #[serde(skip)]
+    tree: Option<TreeStop>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -193,6 +196,95 @@ impl ProviderHandover {
         match &self.process {
             HandedOverProcess::Claude(claude) => claude.pid(),
             HandedOverProcess::Codex { pty, .. } => pty.pid,
+        }
+    }
+
+    /// Records the process tree as it is now, once: a process that leaves the tree later (its
+    /// parent gone, a session of its own) is still the tree's to end.
+    fn record_tree(&mut self) -> std::io::Result<&mut TreeStop> {
+        let root = self.pid();
+        match &mut self.tree {
+            Some(tree) => Ok(tree),
+            empty => Ok(empty.insert(TreeStop::record(root)?)),
+        }
+    }
+}
+
+/// Records the trees of the providers this program takes in, before anything can leave them.
+fn record_received_trees(providers: &mut [ProviderHandover]) {
+    for provider in providers {
+        if let Err(error) = provider.record_tree() {
+            note_for_log(
+                true,
+                "a handed-over process tree could not be read; its stop reads it then",
+                serde_json::json!({ "provider_run_id": provider.run_id, "error": error.to_string() }),
+            );
+        }
+    }
+}
+
+/// One child tree of this program being ended: the processes it was recorded with (and any
+/// found under them since), and whether the root still has to be reaped. A failed attempt keeps
+/// both, so the next one ends exactly what is left.
+struct TreeStop {
+    root: u32,
+    tree: crate::runtime::owned_process_signals::OwnedProcessSignals,
+    root_waited: bool,
+}
+
+impl TreeStop {
+    fn record(root: u32) -> std::io::Result<Self> {
+        if root <= 1 {
+            return Err(std::io::Error::other(format!("pid {root} names no child")));
+        }
+        Ok(Self {
+            root,
+            tree: crate::runtime::owned_process_signals::OwnedProcessSignals::for_pid(root)?,
+            root_waited: false,
+        })
+    }
+
+    /// Kills every process of the tree, then waits until each has exited (by its recorded birth)
+    /// and the root is reaped. A signal that fails, a wait that fails or a member still running is
+    /// an error.
+    fn end(&mut self) -> std::io::Result<()> {
+        self.tree.kill_owned_processes()?;
+        for _ in 0..50 {
+            if !self.root_waited {
+                self.root_waited = self.reap_root()?;
+            }
+            if self.root_waited && !self.tree.has_running_owned_processes()? {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "a process of the tree did not exit after it was killed",
+        ))
+    }
+
+    /// Whether the root needs no more waiting: reaped now, or no child of this program (reaped
+    /// elsewhere), so nothing is left to reap and its end is read from its birth with the rest of
+    /// the tree. An interrupted wait is asked again; any other failed wait is an error.
+    fn reap_root(&self) -> std::io::Result<bool> {
+        loop {
+            let mut status = 0;
+            // SAFETY: a non-blocking wait on one pid only reports on, or reaps, that child.
+            let waited =
+                unsafe { libc::waitpid(self.root as libc::pid_t, &mut status, libc::WNOHANG) };
+            if waited == self.root as libc::pid_t {
+                return Ok(true);
+            }
+            if waited == 0 {
+                return Ok(false);
+            }
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ECHILD) => return Ok(true),
+                _ => return Err(error),
+            }
         }
     }
 }
@@ -410,6 +502,7 @@ pub fn receive() {
             ))
         })
         .collect();
+    record_received_trees(&mut handover.providers);
     *lock(&RECEIVED_PROVIDERS) = handover.providers;
     *lock(&RECEIVED_ATTACHMENTS) = handover.attachments;
     *lock(&RECEIVED_USER_DOMAIN) = Some(handover.user_domain);
@@ -1007,7 +1100,10 @@ pub(crate) fn release_leased_run(session_id: &str, agent_id: &str) -> std::io::R
         .map(|(run_id, _)| run_id.clone())
         .collect();
     for run_id in run_ids {
-        if let Some(provider) = leased.get(&run_id).and_then(|held| held.process.as_ref()) {
+        if let Some(provider) = leased
+            .get_mut(&run_id)
+            .and_then(|held| held.process.as_mut())
+        {
             end_handed_over(
                 provider,
                 "a released lease's handed-over agent turn ends with it",
@@ -1050,15 +1146,15 @@ pub(crate) fn end_unclaimed_providers() {
         "a handed-over agent turn was not resumed; ending it as after a restart";
     let unclaimed = std::mem::take(&mut *lock(&RECEIVED_PROVIDERS));
     lock(&UNCLAIMED_RUNS).clear();
-    for provider in unclaimed {
-        if let Err(error) = end_handed_over(&provider, NOT_RESUMED) {
+    for mut provider in unclaimed {
+        if let Err(error) = end_handed_over(&mut provider, NOT_RESUMED) {
             warn_child_left_running(provider.pid(), &error);
         }
         forget_handed_over(provider);
     }
     // A lease's process that does not stop stays the lease's: its release stops it again.
     for held in lock(&LEASED_RUNS).values_mut() {
-        let Some(provider) = &held.process else {
+        let Some(provider) = &mut held.process else {
             continue;
         };
         match end_handed_over(provider, NOT_RESUMED) {
@@ -1068,30 +1164,15 @@ pub(crate) fn end_unclaimed_providers() {
     }
 }
 
-#[cfg(test)]
-static FAIL_NEXT_HANDED_OVER_STOP: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// The next stop of a handed-over process fails before it signals anything, as a failed signal
-/// or process-table read does.
-#[cfg(test)]
-pub(crate) fn fail_next_handed_over_stop_for_tests() {
-    FAIL_NEXT_HANDED_OVER_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Ends a handed-over process by the pid the handover recorded. Its descriptors stay open: the
-/// caller closes them with `forget_handed_over` once the process has ended.
-fn end_handed_over(provider: &ProviderHandover, reason: &'static str) -> std::io::Result<()> {
+/// Ends a handed-over process's tree, the one this program recorded for it. Its descriptors stay
+/// open: the caller closes them with `forget_handed_over` once the process has ended.
+fn end_handed_over(provider: &mut ProviderHandover, reason: &'static str) -> std::io::Result<()> {
     crate::logging::warn_with_fields(
         "hot_reload",
         reason,
         serde_json::json!({ "provider_run_id": provider.run_id }),
     );
-    #[cfg(test)]
-    if FAIL_NEXT_HANDED_OVER_STOP.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        return Err(std::io::Error::other("injected stop failure"));
-    }
-    end_child(provider.pid())
+    provider.record_tree()?.end()
 }
 
 fn forget_handed_over(provider: ProviderHandover) {
@@ -1114,28 +1195,9 @@ fn end_own_child(pid: u32) {
     }
 }
 
-/// Ends and reaps one child tree of this process. Ok only once the child is reaped: a signal or
-/// process-table read that failed, or a child still there after the wait, is an error.
+/// Ends and reaps one child tree of this process, as it is now (`TreeStop`).
 fn end_child(pid: u32) -> std::io::Result<()> {
-    if pid <= 1 {
-        return Err(std::io::Error::other(format!("pid {pid} names no child")));
-    }
-    let signalled = crate::runtime::process_health::terminate_process_tree(pid);
-    for _ in 0..50 {
-        let mut status = 0;
-        if unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } != 0 {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        if signalled {
-            "the child did not exit after it was killed"
-        } else {
-            "the child's process tree could not be read or signalled"
-        },
-    ))
+    TreeStop::record(pid)?.end()
 }
 
 fn warn_child_left_running(pid: u32, error: &std::io::Error) {
@@ -1228,6 +1290,7 @@ pub(crate) fn pass_prepared_document_to_next_program_for_tests(
                 .map(|identity| (p.run_id.clone(), identity.into_run()))
         })
         .collect();
+    record_received_trees(&mut read.handover.providers);
     *lock(&RECEIVED_PROVIDERS) = read.handover.providers;
     *lock(&RECEIVED_ATTACHMENTS) = read.handover.attachments;
     *lock(&RECEIVED_USER_DOMAIN) = Some(read.handover.user_domain);
@@ -1427,6 +1490,7 @@ fn provider_handover(
         runtime_mcp_auth_token: run.runtime_mcp_auth_token().map(str::to_string),
         identity: Some(RunIdentity::of(run)),
         process,
+        tree: None,
     }
 }
 

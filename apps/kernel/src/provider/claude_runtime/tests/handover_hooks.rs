@@ -121,6 +121,23 @@ fn stub_claude() -> (TestWorktree, LaunchProviderRequest) {
     (stub_dir, request)
 }
 
+/// As `stub_claude`, with Claude starting the shell command `child` (`{dir}` names the stub's
+/// directory) when it starts, before it reads anything.
+fn stub_claude_with_child(child: &str) -> (TestWorktree, LaunchProviderRequest) {
+    let (stub_dir, request) = stub_claude();
+    let child = child.replace("{dir}", &stub_dir.path().display().to_string());
+    let stub = STUB.replacen(
+        "const args = process.argv.slice(2)",
+        &format!(
+            "spawn(\"/bin/sh\", [\"-c\", {}], {{ stdio: \"ignore\" }})\nconst args = process.argv.slice(2)",
+            serde_json::to_string(&child).unwrap()
+        ),
+        1,
+    );
+    std::fs::write(stub_dir.path().join("claude.mjs"), stub).unwrap();
+    (stub_dir, request)
+}
+
 /// The first program runs the prompt's turn (`while_running` acts on it) and is replaced while
 /// it runs: the process goes over to the next program through the handover document as `edit`
 /// leaves it. Returns the first program's run, and its memory watch of the process, paused
@@ -443,13 +460,24 @@ struct LeasedTurnAcrossASwap {
     session_id: String,
     agent_id: String,
     run: RuntimeProviderRun,
+    request: LaunchProviderRequest,
     pid: u32,
     fds: [std::os::fd::RawFd; 3],
-    _stub: TestWorktree,
+    stub: TestWorktree,
     _first_program_watch: std::sync::mpsc::Sender<()>,
 }
 
 fn a_leased_claude_turn_across_a_swap(worker: &str) -> LeasedTurnAcrossASwap {
+    a_leased_claude_turn_across_a_swap_with(worker, None)
+}
+
+/// As `a_leased_claude_turn_across_a_swap`, with Claude starting the shell command `child`
+/// (`stub_claude_with_child`); the command writes its pid to `{dir}/ready` once it is set up, and
+/// the swap waits for that.
+fn a_leased_claude_turn_across_a_swap_with(
+    worker: &str,
+    child: Option<&str>,
+) -> LeasedTurnAcrossASwap {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.daemon_id = worker.into();
     config.accept_remote_leases = true;
@@ -477,10 +505,13 @@ fn a_leased_claude_turn_across_a_swap(worker: &str) -> LeasedTurnAcrossASwap {
             None,
         )
         .expect("the home leases an agent");
-    let (stub, mut request) = stub_claude();
+    let (stub, mut request) = child.map_or_else(stub_claude, stub_claude_with_child);
     request.session_id = leased.backing_session_id.clone();
     let request = request.with_agent_id(leased.backing_agent_id.clone());
     let (run, state) = a_running_turn(&request, |_, _| {});
+    if child.is_some() {
+        read_pid(stub.path(), "ready");
+    }
 
     let first_program_watch = crate::runtime::process_resources::pause_sampling_for_key(run.id());
     let prepared = crate::hot_reload::PreparedForTests::new();
@@ -506,11 +537,46 @@ fn a_leased_claude_turn_across_a_swap(worker: &str) -> LeasedTurnAcrossASwap {
         session_id: leased.backing_session_id,
         agent_id: leased.backing_agent_id,
         run,
+        request,
         pid,
         fds,
-        _stub: stub,
+        stub,
         _first_program_watch: first_program_watch,
     }
+}
+
+/// The pid a stub's child wrote to `name` in `dir`, once it is there.
+fn read_pid(dir: &std::path::Path, name: &str) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(pid) = std::fs::read_to_string(dir.join(name))
+            .ok()
+            .filter(|text| text.ends_with('\n'))
+            .and_then(|text| text.trim().parse().ok())
+        {
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the stub's child never wrote {name}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The state letter and parent of a process, while it is there.
+#[cfg(target_os = "linux")]
+fn process_state(pid: u32) -> Option<(char, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    Some((state, fields.next()?.parse().ok()?))
+}
+
+/// Whether a process runs: there and not a zombie.
+#[cfg(target_os = "linux")]
+fn running(pid: u32) -> bool {
+    process_state(pid).is_some_and(|(state, _)| state != 'Z')
 }
 
 fn process_exists(pid: u32) -> bool {
@@ -569,9 +635,11 @@ fn a_lease_release_whose_stop_fails_keeps_its_handed_over_claude_turn_for_the_re
     crate::test_support::isolated_env_test!();
     let mut turn = a_leased_claude_turn_across_a_swap("lease-claude-stop-worker");
 
-    crate::hot_reload::fail_next_handed_over_stop_for_tests();
+    // The process refuses its kill, as one another user owns does.
+    crate::runtime::owned_process_signals::refuse_kill_for_tests(turn.pid, true);
     let failed =
         crate::app::RemoteLeaseRuntime::new(&mut turn.app).destroy_execution_lease(&turn.lease_id);
+    crate::runtime::owned_process_signals::refuse_kill_for_tests(turn.pid, false);
     let alive_after_failure = process_exists(turn.pid);
     let kept = crate::hot_reload::provider_handed_over(&turn.session_id, &turn.agent_id);
     // SAFETY: F_GETFD only asks whether the descriptor is open.
@@ -586,7 +654,8 @@ fn a_lease_release_whose_stop_fails_keeps_its_handed_over_claude_turn_for_the_re
     let kept_after_retry =
         crate::hot_reload::provider_handed_over(&turn.session_id, &turn.agent_id);
     if alive_after_retry {
-        crate::runtime::process_health::terminate_process_tree(turn.pid);
+        // SAFETY: the test's own child, by the pid the handover recorded.
+        unsafe { libc::kill(turn.pid as libc::pid_t, libc::SIGKILL) };
     }
     crate::hot_reload::end_unclaimed_providers();
 
@@ -603,5 +672,86 @@ fn a_lease_release_whose_stop_fails_keeps_its_handed_over_claude_turn_for_the_re
     assert!(
         !alive_after_retry && !kept_after_retry,
         "the retry ends the process and the lease's run (alive {alive_after_retry}, kept {kept_after_retry})"
+    );
+}
+
+/// Row 832 review (r9): a process of the lease's handed-over tree leaves the tree after the swap:
+/// it runs in a session of its own and its parent, a shell, exits, so init adopts it. The lease's
+/// release still ends it: the next program recorded the tree when it took the process in.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lease_release_ends_a_handed_over_process_that_left_its_tree() {
+    crate::test_support::isolated_env_test!();
+    let mut turn = a_leased_claude_turn_across_a_swap_with(
+        "lease-claude-reparent-worker",
+        Some(
+            "setsid sleep 600 & echo $! > {dir}/descendant; echo $$ > {dir}/parent; \
+             echo $$ > {dir}/ready; wait",
+        ),
+    );
+    let descendant = read_pid(turn.stub.path(), "descendant");
+    let parent = read_pid(turn.stub.path(), "parent");
+    // SAFETY: the stub's own shell, by the pid it wrote.
+    unsafe { libc::kill(parent as libc::pid_t, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while process_state(descendant).is_some_and(|(_, ppid)| ppid == parent) {
+        assert!(
+            Instant::now() < deadline,
+            "the descendant is never re-parented"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let released =
+        crate::app::RemoteLeaseRuntime::new(&mut turn.app).destroy_execution_lease(&turn.lease_id);
+    let descendant_running = running(descendant);
+    let root_running = running(turn.pid);
+    if descendant_running {
+        // SAFETY: the test's own leftover, by the pid it wrote.
+        unsafe { libc::kill(descendant as libc::pid_t, libc::SIGKILL) };
+    }
+    crate::hot_reload::end_unclaimed_providers();
+
+    released.expect("the home releases the lease");
+    assert!(
+        !descendant_running && !root_running,
+        "the release ends every process of the handed-over tree, the one that left it too \
+         (descendant running {descendant_running}, root running {root_running})"
+    );
+}
+
+/// Row 832 review (r9): the root of the lease's handed-over tree is reaped elsewhere while its
+/// child runs on: this program's wait for the root fails (no child of its own any more). That
+/// failed wait is not the tree's end: the release ends the child the tree holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lease_release_whose_wait_for_the_root_fails_still_ends_the_rest_of_its_tree() {
+    crate::test_support::isolated_env_test!();
+    let mut turn = a_leased_claude_turn_across_a_swap_with(
+        "lease-claude-wait-worker",
+        Some("echo $$ > {dir}/descendant; echo $$ > {dir}/ready; exec sleep 600"),
+    );
+    let descendant = read_pid(turn.stub.path(), "descendant");
+    // Something other than the stop reaps the root.
+    let mut status = 0;
+    // SAFETY: the test's own child, by the pid the handover recorded.
+    unsafe {
+        libc::kill(turn.pid as libc::pid_t, libc::SIGKILL);
+        libc::waitpid(turn.pid as libc::pid_t, &mut status, 0);
+    }
+
+    let released =
+        crate::app::RemoteLeaseRuntime::new(&mut turn.app).destroy_execution_lease(&turn.lease_id);
+    let descendant_running = running(descendant);
+    if descendant_running {
+        // SAFETY: the test's own leftover, by the pid it wrote.
+        unsafe { libc::kill(descendant as libc::pid_t, libc::SIGKILL) };
+    }
+    crate::hot_reload::end_unclaimed_providers();
+
+    released.expect("the home releases the lease");
+    assert!(
+        !descendant_running,
+        "a failed wait for the root does not end the release before the rest of its tree"
     );
 }
