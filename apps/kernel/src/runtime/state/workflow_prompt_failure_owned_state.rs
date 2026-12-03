@@ -1043,32 +1043,14 @@ mod tests {
         connection
             .execute_batch("DROP TRIGGER fail_workflow_prompt_failure_append;")
             .expect("failure trigger should clear");
-        fixture
-            .runtime
-            .finish_owned_prompt_abort(
-                &crate::app::KernelPromptAbortDispatch {
-                    session_id: fixture.session_id.clone(),
-                    provider_run_id: run_id.to_string(),
-                    prompt_id: prompt_id.clone(),
-                    source_attachment_id: fixture.attachment_id.clone(),
-                    pty_input: b"\x03",
-                },
-                false,
-            )
-            .await
-            .expect("the owner's abort settles the held turn");
+        settled_by_retry(&fixture, &agent_id, &prompt_id).await;
         assert!(
             !owned.prompt_workspace_claims.contains(&fixture.claim_id),
             "the stopped step releases its workspace claim"
         );
 
-        let session = owned
-            .session_store
-            .get_session(&fixture.session_id)
-            .unwrap();
-        let run = session
-            .workflow_run(&fixture.workflow_run_id)
-            .expect("the workflow run remains");
+        // A stopped run with no turn left moves to the archive.
+        let run = workflow_run_of(&fixture).expect("the workflow run remains");
         let node = run
             .node_runs()
             .iter()
@@ -1112,6 +1094,9 @@ mod tests {
         );
     }
 
+    /// The Stop's removal is stored with its step's stop in the turn's record, and the step's
+    /// stop is not written yet: the turn is held, its step runs on with its claim, and nothing
+    /// announced the turn's end.
     fn assert_cancelled_workflow_turn_held(
         fixture: &WorkflowFailureFixture,
         agent_id: &str,
@@ -1122,37 +1107,73 @@ mod tests {
             .session_store
             .get_session(&fixture.session_id)
             .unwrap();
+        assert!(
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, agent_id)
+                .is_none(),
+            "the Stop's removal is stored"
+        );
         let held = owned
             .prompt_state_owner
-            .active_prompt_for_agent(&session, agent_id)
-            .expect("the cancelled turn stays while its step's stop is not durable");
-        assert_eq!(held.id(), prompt_id);
-        assert_eq!(held.status(), PromptStatus::Cancelling);
+            .held_ended_turn(&fixture.session_id, agent_id)
+            .expect("the turn is held while its step's stop is not durable");
+        assert_eq!(held.prompt.id(), prompt_id);
+        assert_eq!(
+            held.workflow_step,
+            Some(crate::durable_prompt_state::EndedWorkflowStep::Stopped),
+            "the turn's record stops its step"
+        );
         assert_eq!(
             workflow_step_status(fixture),
             Some(crate::session::WorkflowNodeRunStatus::Running),
             "the step stays running until its stop is written"
         );
         assert!(owned.prompt_workspace_claims.contains(&fixture.claim_id));
+        assert!(
+            owned
+                .operational_history_store
+                .load_prompt_settlement_event(&fixture.session_id, agent_id, prompt_id)
+                .unwrap()
+                .is_none(),
+            "nothing announced the turn's end"
+        );
+    }
+
+    /// The step's run, in the Room or, once it ended with no turn left, in the stored archive.
+    fn workflow_run_of(fixture: &WorkflowFailureFixture) -> Option<crate::session::WorkflowRun> {
+        let owned = &fixture.runtime.owned;
+        owned
+            .session_store
+            .read()
+            .resolve_workflow_run_ref(&fixture.session_id, &fixture.workflow_run_id)
+            .ok()
+            .or_else(|| {
+                [&fixture.host_daemon_id, &fixture.config.daemon_id]
+                    .into_iter()
+                    .find_map(|owner| {
+                        owned
+                            .durable_state_store
+                            .resolve_workflow_run(
+                                owner,
+                                &fixture.session_id,
+                                &fixture.workflow_run_id,
+                            )
+                            .ok()
+                            .flatten()
+                    })
+            })
     }
 
     fn workflow_step_status(
         fixture: &WorkflowFailureFixture,
     ) -> Option<crate::session::WorkflowNodeRunStatus> {
-        let session = fixture
-            .runtime
-            .owned
-            .session_store
-            .get_session(&fixture.session_id)
-            .unwrap();
-        session
-            .workflow_run(&fixture.workflow_run_id)
-            .and_then(|run| {
-                run.node_runs()
-                    .iter()
-                    .find(|node| node.id() == fixture.workflow_node_run_id)
-                    .map(|node| node.status())
-            })
+        workflow_run_of(fixture).and_then(|run| {
+            run.node_runs()
+                .iter()
+                .find(|node| node.id() == fixture.workflow_node_run_id)
+                .map(|node| node.status())
+        })
     }
 
     /// A running workflow step whose turn the owner's Stop has marked Cancelling on a live
@@ -1247,10 +1268,7 @@ mod tests {
         connection
             .execute_batch("DROP TRIGGER fail_workflow_prompt_failure_append;")
             .expect("failure trigger should clear");
-        fixture
-            .runtime
-            .settle_stopped_native_prompt(&dispatch)
-            .await;
+        settled_by_retry(&fixture, &agent_id, &dispatch.prompt_id).await;
         assert_cancelled_workflow_step_stopped(&fixture, &agent_id);
     }
 
@@ -1273,9 +1291,7 @@ mod tests {
         connection
             .execute_batch("DROP TRIGGER fail_workflow_prompt_failure_append;")
             .expect("failure trigger should clear");
-        owned
-            .cancel_active_prompt_only(&fixture.session_id, &agent_id)
-            .expect("the end settles once the stop can be written");
+        settled_by_retry(&fixture, &agent_id, &dispatch.prompt_id).await;
         assert_cancelled_workflow_step_stopped(&fixture, &agent_id);
     }
 
@@ -1312,19 +1328,17 @@ mod tests {
             .find(|stored| stored.task_id == task.task_id)
             .expect("the step's task is stored");
         assert_eq!(stored_task.state, ExecutionState::Cancelled);
-        let stored = owned
-            .session_store
-            .get_session(&fixture.session_id)
-            .unwrap()
-            .active_prompt_for_agent(&agent_id)
-            .cloned()
-            .expect("the stored Room keeps the turn");
+        let stored = stored_prompt_state(&fixture, &agent_id);
         assert_eq!(
-            (stored.id(), stored.status()),
-            (prompt_id.as_str(), PromptStatus::Cancelling),
-            "the stored turn is Cancelling before its task is cancelled"
+            stored["ended_turn"]["prompt"]["id"].as_str(),
+            Some(prompt_id.as_str()),
+            "the stored state holds the Stop's turn"
         );
-        assert!(!stored.cancelling_for_delivery_failure(), "a person's Stop");
+        assert_eq!(
+            stored["ended_turn"]["workflow_step"]["kind"].as_str(),
+            Some("stopped"),
+            "a person's Stop stops the step"
+        );
 
         connection
             .execute_batch("DROP TRIGGER fail_workflow_prompt_failure_append;")
@@ -1333,6 +1347,7 @@ mod tests {
             .runtime
             .recover_durable_runtime_after_restart()
             .await;
+        settled_by_retry(&fixture, &agent_id, &prompt_id).await;
         assert_cancelled_workflow_step_stopped(&fixture, &agent_id);
     }
 
@@ -1593,10 +1608,15 @@ mod tests {
                     .session_store
                     .get_session(&fixture.session_id)
                     .unwrap();
+                // Off its agent, and no longer held for its settlement.
                 if owned
                     .prompt_state_owner
                     .active_prompt_for_agent(&session, agent_id)
                     .is_none()
+                    && owned
+                        .prompt_state_owner
+                        .held_ended_turn(&fixture.session_id, agent_id)
+                        .is_none()
                 {
                     break follow_ups;
                 }
@@ -1707,16 +1727,17 @@ mod tests {
             install_workflow_append_failure(fixture, "workflow_provider_prompt_failed");
         push_resume_refusal(fixture, &run_id, &prompt_id);
         let first = owned.reap_structured_prompt_jobs();
-        let held = admitted_step(fixture);
-        assert_eq!(
-            held.id(),
-            prompt_id,
-            "the turn stays while its step cannot fail"
-        );
-        assert_eq!(held.status(), PromptStatus::Cancelling);
+        let held = owned
+            .prompt_state_owner
+            .held_ended_turn(&fixture.session_id, fixture.prompt.target_agent_id())
+            .expect("the turn is held while its step cannot fail");
+        assert_eq!(held.prompt.id(), prompt_id);
         assert!(
-            held.durable_delivery_failure_pending(),
-            "the kernel's mark is durable"
+            matches!(
+                held.workflow_step,
+                Some(crate::durable_prompt_state::EndedWorkflowStep::Failed { .. })
+            ),
+            "the turn's record fails its step"
         );
         assert_eq!(
             workflow_step_status(fixture),
@@ -1816,8 +1837,8 @@ mod tests {
         let first = owned.reap_structured_prompt_jobs();
         assert_eq!(
             workflow_step_status(&fixture),
-            Some(crate::session::WorkflowNodeRunStatus::Failed),
-            "the step's failure commits"
+            Some(crate::session::WorkflowNodeRunStatus::Running),
+            "the step's failure is part of the turn's end, which is not written yet"
         );
         let session = owned
             .session_store
@@ -1936,11 +1957,13 @@ mod tests {
             })
         };
         let waiting = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        // The removal took the turn and waits in its append.
         while owned
-            .session_store
-            .get_session(&session_id)
-            .unwrap()
-            .active_prompt_for_agent(&agent_id)
+            .prompt_state_owner
+            .active_prompt_for_agent(
+                &owned.session_store.get_session(&session_id).unwrap(),
+                &agent_id,
+            )
             .is_some()
         {
             assert!(
@@ -2936,13 +2959,13 @@ mod tests {
         push_resume_refusal(&fixture, &run_id, &prompt_id);
         owned.reap_structured_prompt_jobs();
         assert!(
-            !owned.prompt_workspace_claims.contains(&fixture.claim_id),
-            "the committed step failure released the claim"
+            owned.prompt_workspace_claims.contains(&fixture.claim_id),
+            "a turn whose end is not written keeps its step's claim"
         );
         assert_eq!(
             admitted_step(&fixture).id(),
             prompt_id,
-            "the turn is still held"
+            "the turn is still its agent's"
         );
         connection
             .execute_batch("DROP TRIGGER fail_turn_removal_append;")
@@ -3861,6 +3884,496 @@ mod tests {
             ),
             "{}",
             prompts[0]
+        );
+    }
+
+    /// Every prompt id the agent has, active or queued, on the Room and in its owner.
+    fn agent_prompt_ids(fixture: &WorkflowFailureFixture, agent_id: &str) -> Vec<String> {
+        let owned = &fixture.runtime.owned;
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let (active, queued) = owned.prompt_state_owner.state_parts(&session, agent_id);
+        let mut ids = active
+            .iter()
+            .chain(queued.iter())
+            .map(|prompt| prompt.id().to_string())
+            .collect::<Vec<_>>();
+        ids.extend(
+            session
+                .active_prompt_for_agent(agent_id)
+                .into_iter()
+                .chain(
+                    session
+                        .queued_prompts_for_agent(agent_id)
+                        .into_iter()
+                        .flatten(),
+                )
+                .map(|prompt| format!("room:{}", prompt.id())),
+        );
+        ids
+    }
+
+    /// Stores the running workflow, as its start would, so a restart still has its step.
+    fn store_running_workflow(fixture: &WorkflowFailureFixture) {
+        fixture
+            .runtime
+            .owned
+            .persist_workflow_runtime_session(&fixture.session_id, "workflow_test_started")
+            .expect("the running workflow is stored");
+    }
+
+    /// Runs the reaper over `window`, so a retry that would settle a turn again gets its chance.
+    async fn reaper_passes(fixture: &WorkflowFailureFixture, window: std::time::Duration) {
+        let passes = tokio::time::Instant::now() + window;
+        while tokio::time::Instant::now() < passes {
+            fixture.runtime.owned.reap_structured_prompt_jobs();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    // Review P1 on #1849 (r10e): a prompt state stored while a turn's removal waits for the
+    // prompt-state writes (its slot already fenced) does not carry the turn's ended record. The
+    // removal's append is then rejected, and after a restart the turn is still active, nothing
+    // holds it and nothing announced its end.
+    #[tokio::test]
+    async fn a_state_stored_while_a_removal_waits_never_carries_its_ended_turn() {
+        let fixture = running_workflow_fixture("removal-fence-gap").await;
+        let owned = fixture.runtime.owned.clone();
+        let session_id = fixture.session_id.clone();
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, _, run_id) = step_dispatched_onto_gone_codex_thread(&fixture, false).await;
+        let rejection = install_turn_removal_failure(&fixture, &agent_id);
+        // A submission's mirror holds the writes from reading the agent's prompts to storing them.
+        let writes = owned.prompt_state_owner.lock_prompt_state_writes();
+        let removal = {
+            let owned = owned.clone();
+            let (session_id, agent_id) = (session_id.clone(), agent_id.clone());
+            std::thread::spawn(move || {
+                owned.end_active_prompt_only_for_provider_run(
+                    &session_id,
+                    &agent_id,
+                    Some(&run_id),
+                    Some(crate::provider::TurnOutcome::settled(
+                        crate::git_observer::CompletedTurnSettlementStatus::Failed,
+                        None,
+                    )),
+                )
+            })
+        };
+        let fenced = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !owned.prompt_state_owner.turn_removal_open() {
+            assert!(
+                std::time::Instant::now() < fenced,
+                "the removal fences the slot"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let session = owned.session_store.get_session(&session_id).unwrap();
+        owned
+            .prompt_state_owner
+            .submit_prepared_prompt(
+                &session,
+                PromptQueueItem::new(
+                    format!("accepted-{prompt_id}"),
+                    &fixture.attachment_id,
+                    &agent_id,
+                    "accepted while the removal waits",
+                    PromptStatus::Queued,
+                ),
+                false,
+            )
+            .expect("the prompt is accepted");
+        let (active, queued) = owned.prompt_state_owner.state_parts(&session, &agent_id);
+        let mirrored = owned
+            .session_store
+            .mirror_agent_prompt_state(&session_id, &agent_id, active, queued)
+            .unwrap();
+        crate::durable_prompt_state::append_durable_prompt_state_event(
+            &owned.durable_state_store,
+            &owned.prompt_state_owner,
+            &mirrored,
+            &agent_id,
+        )
+        .expect("the submission's state is stored");
+        drop(writes);
+        assert!(
+            removal.join().unwrap().is_err(),
+            "the removal's append is rejected"
+        );
+        rejection
+            .execute_batch("DROP TRIGGER fail_turn_removal_append;")
+            .expect("turn removal failure trigger should clear");
+        drop((rejection, owned));
+
+        let fixture = restarted(fixture).await;
+        let owned = &fixture.runtime.owned;
+        reaper_passes(&fixture, std::time::Duration::from_secs(1)).await;
+        assert!(
+            owned
+                .prompt_state_owner
+                .held_ended_turn(&session_id, &agent_id)
+                .is_none(),
+            "no stored state holds the ended record of a removal that never committed"
+        );
+        assert!(
+            owned
+                .operational_history_store
+                .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+                .unwrap()
+                .is_none(),
+            "nothing announced the turn's end"
+        );
+        assert_eq!(
+            owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap()
+                .active_prompt_for_agent(&agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            Some(prompt_id),
+            "the turn is still active after the restart"
+        );
+    }
+
+    // Review P1 on #1849 (r10e): a workflow step's polling refusal on a gone thread whose step
+    // failure cannot be written, then a restart: the step ends failed, the turn ends failed
+    // once, and the queue moves on.
+    #[tokio::test]
+    async fn a_workflow_polling_refusal_whose_step_failure_fails_ends_its_step_after_a_restart() {
+        let fixture = running_workflow_fixture("polling-refusal-step-fault").await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, next_id, run_id) =
+            step_dispatched_onto_gone_codex_thread(&fixture, true).await;
+        let next_id = next_id.expect("a prompt waits behind the step");
+        store_running_workflow(&fixture);
+        let fault = install_workflow_append_failure(&fixture, "workflow_provider_prompt_failed");
+        refuse_polling_on_gone_thread(&fixture, &run_id, &prompt_id).await;
+        assert_ne!(
+            workflow_step_status(&fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Failed),
+            "the step's failure is not written yet"
+        );
+        fault
+            .execute_batch("DROP TRIGGER fail_workflow_prompt_failure_append;")
+            .expect("workflow failure trigger should clear");
+        drop(fault);
+
+        let fixture = restarted(fixture).await;
+        let _recovery = fixture.runtime.spawn_durable_restart_recovery();
+        settled_by_retry(&fixture, &agent_id, &prompt_id).await;
+        reaper_passes(&fixture, std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            workflow_step_status(&fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Failed),
+            "the step ends failed after the restart"
+        );
+        assert_eq!(settlement_event_count(&fixture, &agent_id, &prompt_id), 1);
+        assert_eq!(
+            recorded_settlement_status(&fixture, &agent_id, &prompt_id)
+                .await
+                .as_deref(),
+            Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str()),
+            "the turn ends failed"
+        );
+        let ids = agent_prompt_ids(&fixture, &agent_id);
+        assert!(
+            !ids.iter()
+                .any(|id| id.trim_start_matches("room:") == prompt_id),
+            "{ids:?}"
+        );
+        assert_eq!(
+            ids.iter().filter(|id| *id == &next_id).count(),
+            1,
+            "the next prompt waits once, free to start: {ids:?}"
+        );
+        assert!(fixture
+            .runtime
+            .owned
+            .prompt_state_owner
+            .held_ended_turn(&fixture.session_id, &agent_id)
+            .is_none());
+    }
+
+    /// Codex's running server refuses the step's turn listing because its thread lost its
+    /// rollout (a polling refusal on a gone thread).
+    async fn refuse_polling_on_gone_thread(
+        fixture: &WorkflowFailureFixture,
+        run_id: &str,
+        prompt_id: &str,
+    ) {
+        let _ = fixture
+            .runtime
+            .settle_repeated_structured_poll_failure_if_matches(
+                &fixture.session_id,
+                run_id,
+                Some(prompt_id),
+                &crate::error::DaemonError::ProviderProtocol {
+                    provider_run_id: run_id.to_string(),
+                    operation: "thread/turns/list",
+                    message:
+                        "invalid paginated history lineage for stale-thread: missing source rollout"
+                            .to_string(),
+                },
+            )
+            .await;
+    }
+
+    /// The turn-ending paths the crash table drives.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum EndingPath {
+        /// A person's Stop through the app.
+        PersonStop,
+        /// The kernel's own cancellation of a turn the person's Stop marked.
+        OwnedStop,
+        /// A failed delivery ended by its stored mark (a workflow step's refusal).
+        FailedDelivery,
+        /// Codex's running server refuses the thread the step ran on.
+        PollingRefusal,
+        /// The provider fails the turn locally.
+        ProviderFailure,
+    }
+
+    /// The write that fails, so the kernel stops after the write before it.
+    #[derive(Debug, Clone, Copy)]
+    enum CrashBefore {
+        StepEnd(&'static str),
+        ThreadRetirement,
+        Settlement,
+        /// Nothing fails: the kernel stops after the turn's last write.
+        Nothing,
+    }
+
+    // #1849 (r10e root fix): every turn-ending path, stopped after each durable write it makes
+    // and restarted from the store, finishes every part exactly once: the turn ends once with
+    // its reason, its workflow step is in the right state, a retired thread stays retired, the
+    // queue moves on once and nothing runs again.
+    #[tokio::test]
+    async fn every_turn_ending_path_stopped_after_each_write_finishes_once_after_a_restart() {
+        use CrashBefore::*;
+        use EndingPath::*;
+        const STEP_FAILED: &str = "workflow_provider_prompt_failed";
+        let table: [(EndingPath, &[CrashBefore]); 5] = [
+            (PersonStop, &[Settlement, Nothing]),
+            (
+                OwnedStop,
+                &[StepEnd("workflow_prompt_cancelled"), Settlement, Nothing],
+            ),
+            (FailedDelivery, &[StepEnd(STEP_FAILED), Settlement, Nothing]),
+            (
+                PollingRefusal,
+                &[StepEnd(STEP_FAILED), ThreadRetirement, Settlement, Nothing],
+            ),
+            (
+                ProviderFailure,
+                &[StepEnd(STEP_FAILED), Settlement, Nothing],
+            ),
+        ];
+        for (path, crashes) in table {
+            for crash in crashes {
+                crash_and_restart(path, *crash).await;
+            }
+        }
+    }
+
+    async fn crash_and_restart(path: EndingPath, crash: CrashBefore) {
+        let case = format!("{path:?}/{crash:?}");
+        let fixture = running_workflow_fixture(&format!(
+            "crash-{}",
+            case.replace(['/', '(', ')', '"'], "-").to_lowercase()
+        ))
+        .await;
+        let owned = fixture.runtime.owned.clone();
+        let session_id = fixture.session_id.clone();
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, next_id, run_id) =
+            step_dispatched_onto_gone_codex_thread(&fixture, true).await;
+        let next_id = next_id.expect("a prompt waits behind the step");
+        store_running_workflow(&fixture);
+        if path == EndingPath::PollingRefusal {
+            fixture
+                .runtime
+                .app
+                .lock()
+                .await
+                .agents
+                .set_agent_runtime_profile(
+                    &agent_id,
+                    "codex",
+                    Some("gpt-5.5".to_string()),
+                    Some("default".to_string()),
+                    crate::provider::ProviderResumeState::from_codex_thread_id("stale-thread"),
+                )
+                .expect("the agent resumes the stale thread");
+        }
+        let (fault, trigger) = match crash {
+            CrashBefore::StepEnd(reason) => (
+                Some(install_workflow_append_failure(&fixture, reason)),
+                "fail_workflow_prompt_failure_append",
+            ),
+            CrashBefore::ThreadRetirement => {
+                let connection = rusqlite::Connection::open(owned.durable_state_store.path())
+                    .expect("durable database should open for failure injection");
+                connection
+                    .execute_batch(
+                        "CREATE TRIGGER fail_thread_retirement
+                         BEFORE INSERT ON durable_state_events
+                         WHEN NEW.kind = 'agent.runtime_profile_updated'
+                         BEGIN
+                           SELECT RAISE(FAIL, 'injected thread retirement failure');
+                         END;",
+                    )
+                    .expect("thread retirement failure trigger should install");
+                (Some(connection), "fail_thread_retirement")
+            }
+            CrashBefore::Settlement => (
+                Some(install_settlement_history_failure(&fixture, &prompt_id)),
+                "fail_settlement_history",
+            ),
+            CrashBefore::Nothing => (None, ""),
+        };
+        let failure = || {
+            crate::provider::TurnOutcome::settled(
+                crate::git_observer::CompletedTurnSettlementStatus::Failed,
+                None,
+            )
+        };
+        match path {
+            EndingPath::PersonStop => {
+                let _ = fixture
+                    .runtime
+                    .app
+                    .lock()
+                    .await
+                    .prompt_owner_cancel_active_prompt_only(&session_id, &agent_id);
+            }
+            EndingPath::OwnedStop => {
+                let session = owned.session_store.get_session(&session_id).unwrap();
+                owned
+                    .prompt_state_owner
+                    .begin_cancelling_prompt_if_matches(&session, &agent_id, Some(&prompt_id))
+                    .expect("the person's Stop marks the turn");
+                owned
+                    .mirror_prompt_owner_agent_state(&session_id, &agent_id)
+                    .expect("the Room records the cancelling turn");
+                let _ = owned.cancel_active_prompt_only(&session_id, &agent_id);
+            }
+            EndingPath::FailedDelivery => {
+                let _ = owned.end_failed_delivery_turn_only(
+                    &session_id,
+                    &agent_id,
+                    Some(failure()),
+                    "the step's delivery failed",
+                );
+            }
+            EndingPath::PollingRefusal => {
+                refuse_polling_on_gone_thread(&fixture, &run_id, &prompt_id).await;
+            }
+            EndingPath::ProviderFailure => {
+                let _ = fixture
+                    .runtime
+                    .fail_owned_provider_prompt(
+                        &session_id,
+                        &run_id,
+                        "the provider process crashed",
+                        false,
+                    )
+                    .await;
+            }
+        }
+        if let Some(fault) = fault {
+            fault
+                .execute_batch(&format!("DROP TRIGGER IF EXISTS {trigger};"))
+                .expect("the failure trigger clears");
+        }
+        drop(owned);
+
+        let fixture = restarted(fixture).await;
+        let owned = &fixture.runtime.owned;
+        let _recovery = fixture.runtime.spawn_durable_restart_recovery();
+        let finishing = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while owned
+            .operational_history_store
+            .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+            .unwrap()
+            .is_none()
+        {
+            assert!(
+                tokio::time::Instant::now() < finishing,
+                "{case}: the turn's end is finished; held {:?}, step {:?}",
+                owned
+                    .prompt_state_owner
+                    .held_ended_turn(&session_id, &agent_id)
+                    .map(|held| held.workflow_step),
+                workflow_step_status(&fixture)
+            );
+            owned.reap_structured_prompt_jobs();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        reaper_passes(&fixture, std::time::Duration::from_millis(300)).await;
+        let (status, step) = match path {
+            // The app's Stop leaves the step to its caller; a restart then finds the step with
+            // no turn and stops it.
+            EndingPath::PersonStop => (
+                crate::git_observer::CompletedTurnSettlementStatus::Cancelled,
+                crate::session::WorkflowNodeRunStatus::Stopped,
+            ),
+            EndingPath::OwnedStop => (
+                crate::git_observer::CompletedTurnSettlementStatus::Cancelled,
+                crate::session::WorkflowNodeRunStatus::Stopped,
+            ),
+            _ => (
+                crate::git_observer::CompletedTurnSettlementStatus::Failed,
+                crate::session::WorkflowNodeRunStatus::Failed,
+            ),
+        };
+        assert_eq!(
+            settlement_event_count(&fixture, &agent_id, &prompt_id),
+            1,
+            "{case}: the turn ends once"
+        );
+        assert_eq!(
+            recorded_settlement_status(&fixture, &agent_id, &prompt_id)
+                .await
+                .as_deref(),
+            Some(status.as_str()),
+            "{case}: the turn ends with its reason"
+        );
+        assert_eq!(
+            workflow_step_status(&fixture),
+            Some(step),
+            "{case}: the step's state"
+        );
+        if path == EndingPath::PollingRefusal {
+            assert_eq!(
+                owned
+                    .agent_store
+                    .get_agent(&agent_id)
+                    .unwrap()
+                    .provider_resume_state()
+                    .codex_thread_id(),
+                None,
+                "{case}: the thread stays retired"
+            );
+        }
+        assert!(
+            owned
+                .prompt_state_owner
+                .held_ended_turn(&session_id, &agent_id)
+                .is_none(),
+            "{case}: nothing holds the turn"
+        );
+        let ids = agent_prompt_ids(&fixture, &agent_id);
+        assert!(
+            !ids.iter()
+                .any(|id| id.trim_start_matches("room:") == prompt_id),
+            "{case}: the ended turn does not run again: {ids:?}"
+        );
+        assert_eq!(
+            ids.iter().filter(|id| *id == &next_id).count(),
+            1,
+            "{case}: the queue moves on once: {ids:?}"
         );
     }
 }
