@@ -7,7 +7,7 @@ Companion documents:
 
 ## 1. Trust Model & Architectural Principles
 
-**Trust model (binding, `MAIL_PLAN.md` §3):**
+**Trust model (binding, per owner's Chariox Mail plan §3, area M rows 856–859):**
 Chariox Mail (`com.chariox.mail`) is Chariox's own signed, preinstalled built-in App, and it is **trusted**. We never design against a hostile Mail App.
 - The Mail App speaks IMAP/SMTP, parses and builds MIME, and owns its send state, outbox, and crash recovery in its own SQLite database using unmodified Node.js libraries (`imapflow`, `nodemailer`, `mailparser`).
 - The kernel never parses MIME and never speaks IMAP or SMTP. It contains **zero mail-specific code**: no SMTP submission, MIME serialization, send tickets, attachment staging, or SMTP fencing in Rust.
@@ -89,8 +89,9 @@ PR #1906 (`packages/app-node-worker`) enforces default-deny OS containment (secc
   - `dns.resolve_srv { name } -> { records: [{ priority, weight, port, host }] }`
   - `dns.resolve_txt { name } -> { records: [string] }`
 - **`node:net`/`node:tls`-compatible Node worker socket (`chariox:app/tcp@1.2.0`):**
-  - `worker-host.mjs` exposes `BrokerSocket` (extending `stream.Duplex`) via `tcp.createConnection(options, cb)` and `tcp.connectTls(options, cb)`, and routes `tls.connect({ socket: brokerSocket, ... })` through kernel `tcp.upgrade_tls`.
-  - Full-duplex kernel stream I/O lets `imapflow` (including `IDLE` and `STARTTLS`) and `nodemailer` (direct TLS and `STARTTLS`) run unchanged inside the sandboxed Node worker while TLS termination and Vault secrets remain inside the kernel.
+  - `worker-host.mjs` exposes `BrokerSocket` (extending `stream.Duplex`) via `tcp.createConnection(options, cb)` and `tcp.connectTls(options, cb)`, with an `onTlsEstablished(sock)` async hook that runs after TLS handshake (both direct TLS and STARTTLS) and before emitting `'secureConnect'`.
+  - When `brokerContract === "1.2.0"`, `worker-host.mjs` intercepts `node:tls.connect({ socket, ... })` whenever `socket` is a `BrokerSocket` and routes it through kernel `tcp.upgrade_tls` + `onTlsEstablished` rather than running TLS inside Node.
+  - Full-duplex kernel stream I/O lets `imapflow` (via `options.transport.connect` and `options.transport.upgrade`, including `IDLE` and `STARTTLS`) and `nodemailer` (via `getSocket` for both direct TLS on 465 and `STARTTLS` on 587) run unchanged inside the sandboxed Node worker while TLS termination and Vault secret binding (`tcp.bind_account`) remain strictly inside the kernel.
 
 ### 3.2 Vault-Backed App Accounts & Secret Injection
 
@@ -170,9 +171,9 @@ If Miguel later chooses to add dedicated Mail card types to `docs/runtime-card-t
 ### 4.1 Runtime & Libraries
 
 - **Runtime:** `runtime.engine: "node"`, Node.js 24 LTS contained worker (PR #1906).
-- **Dependencies (per `MAIL_PLAN.md` §3, permissive OSS licenses):**
-  - `imapflow` (MIT) — IMAP4rev1/rev2 client supporting IDLE, CONDSTORE, QRESYNC, `SPECIAL-USE`, `X-GM-EXT-1`, running unchanged over `BrokerSocket` via `options.transport`.
-  - `nodemailer` (MIT-0) — SMTP client and RFC 5322/MIME serializer (`createTransport` with `getSocket` returning `BrokerSocket`), handling direct TLS (465), STARTTLS (587), attachments, inline `cid:` parts, and privacy headers (`hideUserAgent`, `hideTimezone`).
+- **Dependencies (per Chariox Mail plan §3, permissive OSS licenses):**
+  - `imapflow` (MIT) — IMAP4rev1/rev2 client supporting IDLE, CONDSTORE, QRESYNC, `SPECIAL-USE`, `X-GM-EXT-1`, running unchanged over `BrokerSocket` via `options.transport` (`connect` and `upgrade`).
+  - `nodemailer` (MIT-0) — SMTP client and RFC 5322/MIME serializer (`createTransport` with `getSocket` returning `BrokerSocket`), handling direct TLS (465), STARTTLS (587, upgraded via brokered `tls.connect` interception -> `tcp.upgrade_tls` + `onTlsEstablished` -> `tcp.bind_account` before `AUTH`), attachments, inline `cid:` parts, and privacy headers (`hideUserAgent`, `hideTimezone`).
   - `mailparser` (MIT) — streaming RFC 5322 / MIME parser (`simpleParser`) with HTML/text/attachment/CID extraction.
   - `node:sqlite` (`DatabaseSync`, built into Node 24 LTS) — zero native addons; stores per-account cache and outbox under the installation's writable `data/` directory.
 
@@ -187,7 +188,7 @@ WAL mode, single SQLite database per installation with strict `account_id` parti
 - `attachments` — `id`, `message_id`, `part_id`, `filename`, `content_type`, `size_bytes`, `sha256`, `content_id`, `is_inline`, `local_blob_path` (downloaded on open into `data/blobs/`).
 - `drafts` — `id`, `account_id`, `identity_id`, `version` (monotonically incremented on every edit), `remote_uid`, `envelope_json` (`from`, `reply_to`, `to`, `cc`, `bcc`, `subject`, `in_reply_to`, `references`, `disposition_notification_to`), `hide_user_agent`, `hide_timezone`, `text_body`, `html_body`, `parts_json` (`[{ id, filename, content_type, disposition, content_id, size_bytes, sha256 }]`), `message_digest`, `updated_at_ms`.
 - `messages_fts` — SQLite FTS5 virtual table indexing `subject`, `from_text`, `to_text`, `snippet`, `text_body`, `attachment_names`, synchronized atomically whenever messages are inserted, updated, or purged.
-- `outbox` — `id`, `account_id`, `identity_id`, `snapshot_json` (immutable confirmed envelope + body + attachment refs), `message_digest`, `rfc822_message_id`, `send_after_ms`, `status` (`queued|sending|sent|failed`), `attempts`, `last_error_code`, `created_at_ms`.
+- `outbox` — `id`, `account_id`, `identity_id`, `snapshot_json` (immutable confirmed envelope + body + attachment refs), `message_digest`, `rfc822_message_id`, `accepted_recipients_json`, `rejected_recipients_json`, `send_after_ms`, `status` (`queued|sending|sent|partial_failure|uncertain|failed`), `attempts`, `last_error_code`, `created_at_ms`.
 - `pending_ops` — offline mutation journal (`mark_read`, `flag`, `move`, `copy`, `delete`, `label`, `expunge`) replayed on reconnect; also stores inverse metadata for Undo.
 - `remote_image_allowlist` — `(account_id, sender_address, allowed_at_ms)` for per-sender remote image approval.
 - `preferences` — general display/interaction/notification/privacy settings JSON.
@@ -207,22 +208,29 @@ WAL mode, single SQLite database per installation with strict `account_id` parti
 4. **Polling fallback:** Register kernel `schedule.set` wakes for folders configured with polling or servers lacking IDLE.
 5. **Two-way flag & folder sync:** Local actions update SQLite optimistically, append to `pending_ops`, push to IMAP immediately when online, and reconcile server-side changes via IDLE/reconnect.
 
-### 4.4 Outbox, SMTP Send & Crash Recovery (App-Owned SQLite + `nodemailer`)
+### 4.4 Outbox, SMTP Send, Partial Delivery & Crash Recovery (App-Owned SQLite + `nodemailer`)
 
-Because the Mail App is trusted (`MAIL_PLAN.md` §3), outbound send state and crash recovery live cleanly in the App's own SQLite `outbox` table, and MIME composition + SMTP transmission run directly in `nodemailer` over `BrokerSocket`:
+Because the Mail App is trusted (section 1), outbound send state, partial-recipient tracking, and crash recovery live cleanly in the App's own SQLite `outbox` table, and MIME composition + SMTP transmission run directly in `nodemailer` over `BrokerSocket`:
 
 1. **Draft -> Confirmed Snapshot -> Outbox:**
    - `mail_draft` persists the draft in SQLite (with local attachment blobs in `data/blobs/` and resolved `hideUserAgent`/`hideTimezone` flags) and returns `{ draftId, draftVersion, sendSnapshot }` with deterministic RFC 8785 `messageDigest`.
    - `mail_send` requires the complete message snapshot (never a bare `draftId`) so the confirmation card (`app_view_confirmation` + `InspectAppConfirmationInput`) displays the exact recipients, subject, attachments, and body before the owner confirms (or bypasses the card only under an active owner `GrantAppStanding(send_message, account)` or live `/sudo` task).
    - Once `mail_send` is invoked, the Mail App validates `messageDigest` (and optional `draftVersion`), assigns a deterministic `Message-ID`, and persists an immutable row in SQLite `outbox` with `status = 'queued'`.
-2. **SMTP Submission (`nodemailer` over `BrokerSocket`):**
-   - `MailOutboxService` marks the row `sending`, increments `attempts`, opens a `BrokerSocket` to `account.smtp` (`tls: true` for SMTPS 465, or `tls: false` + `STARTTLS` upgrade for 587), binds the Vault account via `tcp.bind_account` once TLS is active, and calls `nodemailer.createTransport({ ..., getSocket }).sendMail(...)`.
+2. **SMTP Submission (`nodemailer` over `BrokerSocket` — Direct TLS & STARTTLS):**
+   - `MailOutboxService` marks the row `sending`, increments `attempts`, and creates a `nodemailer` transport with `getSocket` returning a `BrokerSocket` to `account.smtp` (`tls: true` for SMTPS 465, or `tls: false` for STARTTLS 587).
+   - For direct TLS (465), `BrokerSocket` awaits `onTlsEstablished` -> `tcp.bind_account` before emitting `'secureConnect'`. For STARTTLS (587), `nodemailer` sends `EHLO` + `STARTTLS` and calls `node:tls.connect({ socket: brokerSocket, ... })`, which `worker-host.mjs` intercepts and routes to kernel `tcp.upgrade_tls` followed by `onTlsEstablished` -> `tcp.bind_account` BEFORE `nodemailer` runs `AUTH`.
    - Privacy headers follow the snapshot flags: `hideUserAgent` omits `User-Agent`/`X-Mailer`; `hideTimezone` formats `Date` in UTC `+0000`.
-   - On SMTP `2xx` acceptance: marks the row `sent`, records `rfc822_message_id`, removes the source draft if present, and appends the sent RFC 5322 message to the account's `\Sent` folder via `imapflow.append(...)` (best-effort; skipped if the provider auto-copies to Sent).
-   - On transient error (`4xx`, network unreachable, DNS/connect failure): returns the row to `queued` with exponential backoff (`send_after_ms`) so reconnect or the next wake retries automatically (`mail/M1-OFFLINE`).
-   - On permanent error (`5xx`, auth revoked): marks the row `failed` with `last_error_code` and surfaces a clear status in the Mail UI.
-3. **Crash / Restart Recovery:**
-   - On worker startup (`lifecycle.startup`), any row left in `sending` across a crash/restart is checked against the account's `Sent` folder by `rfc822_message_id` (preventing duplicate sends if the crash occurred after SMTP accepted the message); if found in `Sent`, it transitions to `sent`, otherwise back to `queued` for retry on reconnect.
+3. **Delivery Outcomes, Partial Recipient Preservation & Ambiguous Replies:**
+   - **Full acceptance (`info.rejected` empty, `info.accepted` non-empty):** marks the row `sent`, records `accepted_recipients_json` and `rfc822_message_id`, removes the source draft if present, and appends the sent RFC 5322 message (with `Bcc` stripped) to `\Sent` via `imapflow.append(...)` (best-effort).
+   - **Partial delivery (`info.accepted` non-empty AND `info.rejected` non-empty):** NEVER marks the row `sent` and NEVER deletes the source draft. Persists both `accepted_recipients_json` and `rejected_recipients_json` (with per-recipient SMTP errors), sets `status = 'partial_failure'`, reports partial success to the caller/UI, and scopes any subsequent retry strictly to the eligible `rejected` recipients (`envelope.to = remainingRejected`) so already-accepted recipients never receive duplicates.
+   - **Known non-delivery before `DATA` completion** (DNS/connect failure, TLS error, pre-`DATA` `4xx` transient rejection): returns the row to `queued` with exponential backoff (`send_after_ms`) so reconnect retries automatically (`mail/M1-OFFLINE`).
+   - **Permanent rejection (`5xx`, auth error, all recipients rejected permanently):** marks the row `failed` with `last_error_code` and preserves `rejected_recipients_json`.
+   - **Ambiguous live send outcome** (connection drop or read timeout after `DATA` transmission began, e.g. `err.command === 'DATA'` without a final `2xx`/`4xx`/`5xx` response): marks the row `uncertain` (NEVER auto-retries blindly) and surfaces explicit owner resolution (**Mark as sent** or **Send again**) in the Outbox UI.
+4. **Crash / Restart Recovery (No Blind Duplicate Sends):**
+   - On worker startup (`lifecycle.startup`), any row left in `sending` across a crash/restart checks `\Sent` by `rfc822_message_id`:
+     - **Found in `\Sent` (positive evidence):** transitions directly to `sent` with zero re-send.
+     - **Not found in `\Sent`:** because servers that do not auto-copy to `Sent` may still have accepted `DATA` before the crash occurred prior to SQLite commit or IMAP `APPEND`, absence from `\Sent` is NEVER treated as proof of non-delivery. The row transitions to `uncertain` (`last_error_code = 'INTERRUPTED_UNCERTAIN'`), suppresses automatic retry, and prompts explicit owner resolution in the Outbox.
+   - Rows durably in `queued` (known never to have completed `DATA`, e.g. composed offline or failed pre-`DATA` with retryable error) auto-send on reconnect with zero loss.
 
 ### 4.5 Autoconfig Pipeline (`mail/M1-AUTOCONFIG`)
 
@@ -312,9 +320,9 @@ Every code PR runs its phase's cells live on that exact PR head on a rented `boa
 | `mail/M1-ADD-APPPW` | M1 | Self-hosted IMAP/SMTP + Vault app-password + `app_binding_permission` (`PASS (stand-in)` local; iCloud/Fastmail `BLOCKED (sitting)`) | iCloud / Fastmail end-to-end with real agent + 2FA card + owner binding approval | Account added with no manual server typing; owner approves binding; secret only in Vault |
 | `mail/M1-AUTOCONFIG` | M1 | 5 providers covering bundled ISPDB (Gmail, Fastmail, GMX), HTTPS autoconfig (local), DNS SRV (local) | Same | All 5 resolve IMAP+SMTP host/port/TLS with zero manual typing |
 | `mail/M1-SYNC-PUSH` | M1 | Self-hosted Dovecot + Postfix | Real provider + self-hosted | New mail appears <= 10 s via `imapflow` IDLE; read/star flags sync both ways; restart resumes incrementally (`UIDVALIDITY`/`MODSEQ`); sparse-UID reconnect case where a second IMAP client expunges one message during disconnect verifies ONLY the expunged message is removed from local cache & FTS5 while live messages survive |
-| `mail/M1-SEND` | M1 | Self-hosted Dovecot + Postfix | Real provider | Compose with attachment (including > 1 MiB) -> send via `nodemailer` over `BrokerSocket` -> appears intact in server Sent; reply sets `In-Reply-To`/`References` and threads cleanly; `mail_send` confirmation rejects modified draft (`DRAFT_VERSION_MISMATCH`), and oversized confirmation payload (> 8 KiB) is inspectable via `runtimeCardCopy.app_view_confirmation.inspect_full_input` + `InspectAppConfirmationInput` before Confirm |
+| `mail/M1-SEND` | M1 | Self-hosted Dovecot + Postfix (direct TLS 465 & STARTTLS-only 587) | Real provider | Compose with attachment (including > 1 MiB) -> send via `nodemailer` over `BrokerSocket` on BOTH direct TLS (465) and STARTTLS-only (587, verifying brokered `tcp.upgrade_tls` + `tcp.bind_account` before `AUTH`) -> appears intact in server Sent; reply sets `In-Reply-To`/`References` and threads cleanly; mixed RCPT result (one accepted + one rejected) preserves `partial_failure` with both recipient lists, keeps source draft, and scopes retry to the rejected recipient only; `mail_send` confirmation rejects modified draft (`DRAFT_VERSION_MISMATCH`), and oversized confirmation payload (> 8 KiB) is inspectable via `runtimeCardCopy.app_view_confirmation.inspect_full_input` + `InspectAppConfirmationInput` before Confirm |
 | `mail/M1-EVENT-AGENT` | M1 | Self-hosted + scripted stand-in agent (`PASS (stand-in)`) | Real Codex (`ma.gutierrez`) agent | Incoming mail emits `mail_received`, wakes subscribed agent, agent labels + drafts reply, both visible in Room transcript with Undo. Dual-folder collision check: two folders with identical `UIDVALIDITY` and `UID` emit distinct `occurrenceId`s and both wakes open their exact messages via `mail_read { occurrenceId }` |
-| `mail/M1-OFFLINE` | M1 | Self-hosted (network paused/dropped) | Same | Compose offline -> persisted in SQLite Outbox -> survives kernel restart -> auto-sends via `nodemailer` on reconnect with zero loss and no duplicates (startup checks Sent by `Message-ID` for interrupted `sending` rows) |
+| `mail/M1-OFFLINE` | M1 | Self-hosted (network paused/dropped; server does not auto-copy to Sent) | Same | Compose offline -> persisted in SQLite Outbox (`queued`) -> survives kernel restart -> auto-sends via `nodemailer` on reconnect with zero loss. Ambiguous crash/lost-reply recovery against a server that does NOT auto-copy to Sent: (1) row interrupted in `sending` whose `Message-ID` IS found in `\Sent` reconciles to `sent` without re-sending; (2) row interrupted in `sending` with NO `\Sent` entry (or lost final `DATA` reply) transitions to `uncertain`, suppresses automatic retry (zero duplicate send), and surfaces explicit owner resolution in Outbox |
 | `mail/M1-SECRETS` | M1 | Self-hosted + full kernel home grep + dual-port TLS probe | Real provider + OAuth | Recursive grep of kernel home (excluding encrypted `vault.db`), logs, SQLite, transcripts, and agent context finds zero plaintext passwords/tokens. Unbound port on the same host is refused (`ENDPOINT_NOT_BOUND`) by `tcp.bind_account` without touching Vault |
 | `mail/M2-MS-OAUTH` | M2 | `BLOCKED (sitting)` (mock OAuth token-refresh test passes on boat) | Outlook.com + M365 tenant | Agent-driven OAuth (`http://localhost` loopback PKCE) with consent card + owner binding approval; IMAP/SMTP XOAUTH2 works; refresh token renews access token cleanly |
 | `mail/M2-YAHOO-OAUTH` | M2 | `BLOCKED (sitting)` | Yahoo + AOL | Kernel-owned redirect contract verified during registration; IMAP/SMTP XOAUTH2 works (or explicitly marked `BLOCKED` -> app password if portal rejects kernel-local redirects) |
@@ -330,7 +338,7 @@ Every code PR runs its phase's cells live on that exact PR head on a rented `boa
 
 ## 9. Decisions Taken for Miguel
 
-Per `MAIL_PLAN.md` §7 and §8, implementation does not stop for open product decisions. The recommended options below are adopted and recorded here for Miguel to confirm or reverse in the final sitting:
+Per the owner's Chariox Mail plan (§7 and §8, area M rows 856–859), implementation does not stop for open product decisions. The recommended options below are adopted and recorded here for Miguel to confirm or reverse in the final sitting:
 
 1. **Proton Mail -> Out of v1 scope.**
    - *Rationale:* Proton Mail requires Proton Mail Bridge running locally on the host with its own login/keychain lifecycle; it cannot work on phones or managed kernels without sidecar Bridge management. Users who already run Bridge locally can still add it as a generic IMAP/SMTP account if local loopback is explicitly permitted, but Chariox does not bundle or market Proton Bridge in v1.
