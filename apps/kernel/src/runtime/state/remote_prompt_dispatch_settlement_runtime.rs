@@ -276,7 +276,8 @@ impl KernelRuntimeState {
                         )?;
                         self.schedule_agent_lifecycle_sweep();
                     }
-                    owned.record_failed_prompt_settlement(
+                    // Logged where it failed; this ending holds no record to retry from.
+                    let _ = owned.record_failed_prompt_settlement(
                         &dispatch.session_id,
                         &dispatch.agent_id,
                         &settled_prompt,

@@ -2223,6 +2223,34 @@ mod tests {
         );
     }
 
+    // Review P1 on #1849 (r10a): history cannot store the refused turn's outcome when the kernel
+    // starts again. The turn stays held and its queue waits; once history recovers, without
+    // another restart, the settlement's retry stores the refusal once and only then promotes the
+    // queue.
+    #[tokio::test]
+    async fn a_refused_turn_whose_outcome_history_refuses_at_startup_is_stored_once_by_its_retry() {
+        let fixture = running_workflow_fixture("refusal-restart-history-fault").await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, next_id, connection) =
+            refused_turn_whose_settlement_fails_after_its_removal(&fixture).await;
+        connection
+            .execute_batch("DROP TRIGGER fail_staged_profile_append;")
+            .expect("staged profile failure trigger should clear");
+        drop(connection);
+
+        let fixture = restarted(fixture).await;
+        let connection = install_settlement_history_failure(&fixture, &prompt_id);
+        let _recovery = fixture.runtime.spawn_durable_restart_recovery();
+        assert_turn_waits_for_its_settlement(&fixture, &agent_id, &prompt_id, &next_id).await;
+
+        connection
+            .execute_batch("DROP TRIGGER fail_settlement_history;")
+            .expect("settlement history failure trigger should clear");
+        let follow_ups = settled_by_retry(&fixture, &agent_id, &prompt_id).await;
+        assert_settled_once_then_promoted(&fixture, &agent_id, &prompt_id, &next_id, follow_ups)
+            .await;
+    }
+
     // Review P1 on #1849 (r10a): the staged model change that ends the refused turn still cannot
     // be written when the kernel starts again. Startup hands the turn to its settlement's retry
     // and the queue waits; once storage recovers, without another restart, the retry ends the
@@ -2360,6 +2388,30 @@ mod tests {
             *next_id,
             "the queue head starts once the turn is settled"
         );
+    }
+
+    /// Fails every history write of `prompt_id`'s settlement until the returned connection drops
+    /// the trigger.
+    fn install_settlement_history_failure(
+        fixture: &WorkflowFailureFixture,
+        prompt_id: &str,
+    ) -> rusqlite::Connection {
+        let connection =
+            rusqlite::Connection::open(fixture.runtime.owned.operational_history_store.path())
+                .expect("history database should open for failure injection");
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_settlement_history
+                 BEFORE INSERT ON history_events
+                 WHEN NEW.prompt_id = '{prompt_id}'
+                   AND json_extract(NEW.event_json, '$.metadata.{}') IS NOT NULL
+                 BEGIN
+                   SELECT RAISE(ABORT, 'injected settlement history append');
+                 END;",
+                crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY
+            ))
+            .expect("settlement history failure trigger should install");
+        connection
     }
 
     // #1849 (lead, after r8x): the refused step's failure commits and releases its workspace

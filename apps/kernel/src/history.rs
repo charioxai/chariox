@@ -1191,6 +1191,45 @@ impl OperationalHistoryStore {
         status: &str,
         failure: Option<&crate::provider::TurnOutcome>,
     ) {
+        if let Err(error) = self.append_prompt_settlement(
+            archive_enabled,
+            session_id,
+            agent_id,
+            prompt_id,
+            provider_run_id,
+            settled_at_ms,
+            status,
+            failure,
+        ) {
+            crate::logging::warn_with_fields(
+                "daemon.history",
+                "failed to persist prompt settlement history event",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": prompt_id,
+                    "error": error.to_string(),
+                }),
+            );
+        }
+    }
+
+    /// The prompt's settlement event, acknowledged: `Ok` once history has stored it.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing record_prompt_settlement operation signature and explicit context arguments"
+    )]
+    pub(crate) fn append_prompt_settlement(
+        &self,
+        archive_enabled: bool,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        provider_run_id: Option<&str>,
+        settled_at_ms: u64,
+        status: &str,
+        failure: Option<&crate::provider::TurnOutcome>,
+    ) -> Result<(), DaemonError> {
         let mut metadata = BTreeMap::from([
             (
                 PROMPT_SETTLED_AT_MS_METADATA_KEY.to_string(),
@@ -1227,32 +1266,18 @@ impl OperationalHistoryStore {
             provider_run_id: provider_run_id.map(str::to_string),
             ..HistoryEventTurnContext::default()
         };
-        match self.append_operational_event(
+        let event = self.append_operational_event(
             HistoryEventKind::ProviderStatus,
             Some(HistoryEventRole::System),
             None,
             metadata,
             context,
-        ) {
-            Ok(event) if archive_enabled => {
-                if let Err(error) = self.enqueue_archive_events(std::slice::from_ref(&event)) {
-                    crate::logging::warn_with_fields(
-                        "daemon.history",
-                        "failed to enqueue prompt settlement history event",
-                        serde_json::json!({
-                            "session_id": session_id,
-                            "agent_id": agent_id,
-                            "prompt_id": prompt_id,
-                            "error": error.to_string(),
-                        }),
-                    );
-                }
-            }
-            Ok(_) => {}
-            Err(error) => {
+        )?;
+        if archive_enabled {
+            if let Err(error) = self.enqueue_archive_events(std::slice::from_ref(&event)) {
                 crate::logging::warn_with_fields(
                     "daemon.history",
-                    "failed to persist prompt settlement history event",
+                    "failed to enqueue prompt settlement history event",
                     serde_json::json!({
                         "session_id": session_id,
                         "agent_id": agent_id,
@@ -1262,6 +1287,7 @@ impl OperationalHistoryStore {
                 );
             }
         }
+        Ok(())
     }
 
     pub fn append(&self, event: &HistoryEvent) -> Result<(), DaemonError> {

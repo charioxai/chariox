@@ -306,7 +306,7 @@ impl KernelRuntimeOwnedState {
                     &ended_turn.prompt,
                     ended_turn.provider_run_id.as_deref(),
                 ),
-            }
+            }?;
         }
         // Only one caller gets it, so its queue is promoted once.
         let Some(ended_turn) = self
@@ -437,7 +437,8 @@ impl KernelRuntimeOwnedState {
                 .get_run_for_agent(session_id, agent_id)
                 .map(|run| run.id().to_string())
         });
-        self.record_prompt_ending_settlement(
+        // Logged where it failed; this ending holds no record to retry from.
+        let _ = self.record_prompt_ending_settlement(
             session_id,
             agent_id,
             &prompt,
@@ -722,14 +723,14 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         prompt: &crate::session::PromptQueueItem,
         provider_run_id: Option<&str>,
-    ) {
+    ) -> Result<(), DaemonError> {
         self.record_prompt_ending_settlement(
             session_id,
             agent_id,
             prompt,
             provider_run_id,
             PromptEnding::Cancelled,
-        );
+        )
     }
 
     fn record_prompt_ending_settlement(
@@ -739,7 +740,7 @@ impl KernelRuntimeOwnedState {
         prompt: &crate::session::PromptQueueItem,
         provider_run_id: Option<&str>,
         ending: PromptEnding,
-    ) {
+    ) -> Result<(), DaemonError> {
         // The kernel's failed-delivery mark ends its turn with that failure, as it failed the
         // step, whichever path (a later Stop, restart recovery) finalizes it.
         if let Some(reason) = prompt
@@ -755,14 +756,13 @@ impl KernelRuntimeOwnedState {
                 crate::provider::adapter_key_for_provider(&provider),
                 &self.scrub_room_provider_diagnostic(session_id, reason.to_string()),
             );
-            self.record_failed_prompt_settlement(
+            return self.record_failed_prompt_settlement(
                 session_id,
                 agent_id,
                 prompt,
                 provider_run_id,
                 failure,
             );
-            return;
         }
         let (status, failure) = match ending {
             PromptEnding::Cancelled | PromptEnding::HandedOff => (
@@ -781,7 +781,7 @@ impl KernelRuntimeOwnedState {
             provider_run_id,
             status,
             failure,
-        );
+        )
     }
 
     /// A prompt the kernel could not deliver ends as a failed turn that says why,
@@ -793,7 +793,7 @@ impl KernelRuntimeOwnedState {
         prompt: &crate::session::PromptQueueItem,
         provider_run_id: Option<&str>,
         failure: crate::provider::TurnOutcome,
-    ) {
+    ) -> Result<(), DaemonError> {
         self.record_prompt_settlement(
             session_id,
             agent_id,
@@ -801,7 +801,7 @@ impl KernelRuntimeOwnedState {
             provider_run_id,
             crate::git_observer::CompletedTurnSettlementStatus::Failed,
             Some(failure),
-        );
+        )
     }
 
     fn record_prompt_settlement(
@@ -812,7 +812,7 @@ impl KernelRuntimeOwnedState {
         provider_run_id: Option<&str>,
         status: crate::git_observer::CompletedTurnSettlementStatus,
         failure: Option<crate::provider::TurnOutcome>,
-    ) {
+    ) -> Result<(), DaemonError> {
         if let Some(run) = provider_run_id.and_then(|id| self.provider_store.get_run(id).ok()) {
             crate::app::clear_claude_context_delivery_for_settled_prompt(&run, prompt.id());
         }
@@ -840,7 +840,8 @@ impl KernelRuntimeOwnedState {
             .archive
             .mode
             == crate::config::HistoryArchiveMode::External;
-        self.operational_history_store.record_prompt_settlement(
+        // Acknowledged: a held turn is let go only once history stored its outcome.
+        if let Err(error) = self.operational_history_store.append_prompt_settlement(
             archive_enabled,
             session_id,
             agent_id,
@@ -849,7 +850,19 @@ impl KernelRuntimeOwnedState {
             settled_at_ms,
             status.as_str(),
             failure.as_ref(),
-        );
+        ) {
+            crate::logging::warn_with_fields(
+                "daemon.history",
+                "failed to persist prompt settlement history event",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": prompt.id(),
+                    "error": error.to_string(),
+                }),
+            );
+            return Err(error);
+        }
         self.completed_git_turn_snapshots
             .record_prompt_settlement_with_termination(
                 session_id,
@@ -862,6 +875,7 @@ impl KernelRuntimeOwnedState {
                 None,
                 failure,
             );
+        Ok(())
     }
 
     #[cfg(test)]
