@@ -3648,6 +3648,18 @@ async fn runtime_token(f: &Fixture) -> String {
 }
 
 fn open_terminal(f: &Fixture, command: &str) -> String {
+    open_terminal_by(
+        f,
+        crate::room_terminal::TerminalActor::Agent(f.agent.clone()),
+        command,
+    )
+}
+
+fn open_terminal_by(
+    f: &Fixture,
+    opened_by: crate::room_terminal::TerminalActor,
+    command: &str,
+) -> String {
     f.runtime
         .owned
         .room_terminals
@@ -3659,7 +3671,7 @@ fn open_terminal(f: &Fixture, command: &str) -> String {
             cols: 100,
             rows: 30,
             title: None,
-            opened_by: crate::room_terminal::TerminalActor::Agent(f.agent.clone()),
+            opened_by,
             command: Some(vec!["sh".into(), "-c".into(), command.into()]),
         })
         .unwrap()
@@ -3843,6 +3855,124 @@ async fn terminal_wake_refuses_a_terminal_that_is_not_running_here() {
         .unwrap()
         .iter()
         .all(|w| w.kind != "terminal" || w.state != "running"));
+}
+
+/// Row 868: the person's cancel of a terminal wait stops the command the wait watches, and only
+/// while it is the agent's own: a person's command in that terminal keeps running, and the agent
+/// is told what was stopped.
+#[tokio::test]
+async fn the_persons_cancel_of_a_terminal_wait_interrupts_only_the_agents_own_command() {
+    if !crate::test_support::has_user_namespaces() {
+        return;
+    }
+    let f = fixture("terminal-wake-owner-cancel", true).await;
+    let task = f.begin(&f.prompt_id);
+    let token = runtime_token(&f).await;
+    let attachment = f
+        .runtime
+        .owned
+        .attachment_store
+        .list_session_attachment_ids(&f.room)
+        .into_iter()
+        .next()
+        .expect("the room has the owner's terminal attachment");
+    let running = |terminal: &str| {
+        f.runtime
+            .owned
+            .room_terminals
+            .list(&f.room)
+            .iter()
+            .any(|t| {
+                t.terminal_id == terminal
+                    && t.status == crate::room_terminal::RoomTerminalStatus::Running
+            })
+    };
+    let wait_and_cancel = |terminal: String, label: &'static str| {
+        let (f, token, task, attachment) = (&f, &token, &task, &attachment);
+        async move {
+            let armed = call(
+                f,
+                token,
+                "chariox.events.terminal",
+                task,
+                serde_json::json!({"label":label,"terminal_id":terminal,"until":["finished"]}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            let request = crate::local::CancelAgentWakeRequest {
+                session_id: f.room.clone(),
+                attachment_id: attachment.clone(),
+                wake_id: armed["wake_id"].as_str().unwrap().to_string(),
+            };
+            let mut command = crate::runtime::command::KernelCommand::from_local_request(
+                "owner-cancel",
+                None,
+                None,
+                &crate::local::LocalDaemonRequest::CancelAgentWake(request.clone()),
+            );
+            command.caller.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+            f.runtime
+                .cancel_owner_agent_wake(&command, request)
+                .await
+                .unwrap();
+        }
+    };
+
+    // Each command is running before the wait is armed: a cancel during the sandbox's start
+    // would not be a cancel of the command.
+    let started = |terminal: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let terminal = terminal.to_string();
+        let terminals = f.runtime.owned.room_terminals.clone();
+        let room = f.room.clone();
+        async move {
+            while std::time::Instant::now() < deadline {
+                let snapshot = terminals.snapshot(room.as_str(), &terminal).unwrap();
+                if snapshot.screen_text.contains("READY") {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("the command in {terminal} started");
+        }
+    };
+
+    let persons = open_terminal_by(
+        &f,
+        crate::room_terminal::TerminalActor::User,
+        "echo READY; sleep 60",
+    );
+    started(&persons).await;
+    wait_and_cancel(persons.clone(), "the person's sleep").await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(
+        running(&persons),
+        "the cancel left the person's command running"
+    );
+    assert!(
+        f.notices().contains(
+            "cancelled your wait on `the person's sleep`; the kernel did not stop its command"
+        ),
+        "{}",
+        f.notices()
+    );
+
+    let agents = open_terminal(&f, "echo READY; sleep 60");
+    started(&agents).await;
+    wait_and_cancel(agents.clone(), "the agent's sleep").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while running(&agents) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!running(&agents), "the cancel stopped the agent's command");
+    assert!(
+        f.notices().contains(
+            "cancelled your wait on `the agent's sleep` and the kernel stopped the command"
+        ),
+        "{}",
+        f.notices()
+    );
 }
 
 /// The terminal wake driver holds the runtime and the runtime owns the Room terminal service

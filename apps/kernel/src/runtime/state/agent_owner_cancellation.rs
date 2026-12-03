@@ -167,42 +167,44 @@ impl KernelRuntimeState {
         &self,
         wake: &crate::durable_state::agent_lifecycle::AgentWake,
     ) {
+        // Whether the command the wait was on was stopped, for what the agent is told.
+        let mut command_stopped = false;
         let stopped = if wake.kind == "process" {
+            command_stopped = true;
             self.cancel_agent_watched_process(&wake.id).await.map(drop)
         } else if wake.kind == super::adopted_process_wake::KIND {
             if let Some(driver) = self.adopted_process_wake_driver.as_ref() {
-                driver.stop_command(wake);
+                command_stopped = driver.stop_command(wake);
             }
             Ok(())
         } else if wake.kind == "timer" {
             // The ledger owns the clock; settling the wake stopped it.
             Ok(())
         } else if wake.kind == super::terminal_wake::KIND {
-            let stopped = self
-                .owned
-                .agent_wakes
-                .drivers
-                .get(&wake.kind)
-                .and_then(|driver| driver.cancel(wake))
-                .map(drop);
-            // The person's cancel stops the command the terminal runs, as a person's Ctrl-C does.
+            // The person's cancel stops the command the wait watches, as its driver's Ctrl-C;
+            // the terminal checks it is still that command first. A worker's terminal is the
+            // worker's to stop.
             if let Ok(detail) = serde_json::from_value::<super::terminal_wake::TerminalWakeDetail>(
                 wake.detail.clone(),
             ) {
                 if detail.host_agent.is_none() {
-                    let _ = self
+                    command_stopped = self
                         .owned
                         .room_terminals
-                        .input(
+                        .interrupt_watched_command(
                             wake.room_id.as_str(),
                             &detail.terminal_id,
-                            &crate::room_terminal::TerminalActor::User,
-                            b"\x03",
+                            &wake.id,
                         )
-                        .await;
+                        .unwrap_or(false);
                 }
             }
-            stopped
+            self.owned
+                .agent_wakes
+                .drivers
+                .get(&wake.kind)
+                .and_then(|driver| driver.cancel(wake))
+                .map(drop)
         } else {
             self.owned
                 .agent_wakes
@@ -215,7 +217,7 @@ impl KernelRuntimeState {
             tracing::warn!(%error, wake = %wake.id, "cancelled wait source not stopped");
         }
         self.close_cards_following(wake);
-        self.tell_agent_wait_cancelled(wake).await;
+        self.tell_agent_wait_cancelled(wake, command_stopped).await;
     }
 
     /// Row 868: the agent learns at its next turn that the person ended its wait, and what of it
@@ -224,6 +226,7 @@ impl KernelRuntimeState {
     async fn tell_agent_wait_cancelled(
         &self,
         wake: &crate::durable_state::agent_lifecycle::AgentWake,
+        command_stopped: bool,
     ) {
         let declared = super::turn_start_waits::is_declared(wake);
         if declared {
@@ -255,8 +258,11 @@ impl KernelRuntimeState {
             }
         }
         let what = match wake.kind.as_str() {
-            "process" | "terminal" | super::adopted_process_wake::KIND => {
+            "process" | "terminal" | super::adopted_process_wake::KIND if command_stopped => {
                 "and the kernel stopped the command; do not start it again unless asked"
+            }
+            "process" | "terminal" | super::adopted_process_wake::KIND => {
+                "; the kernel did not stop its command: if it still runs and is yours, stop it"
             }
             _ if declared => "; if work you started for it still runs, stop it",
             _ => "",
