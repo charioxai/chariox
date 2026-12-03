@@ -54,11 +54,13 @@ const workerSeen = marker => workerHistory(`SELECT kind FROM public_history WHER
 // The exact prompt a marker was sent in, its replies, and its terminal events at home.
 const turnRecord = marker => {
   const [prompt] = homeHistory(`SELECT json_extract(document_json,'$.turn_id') AS turn_id FROM public_history WHERE kind='user_prompt' AND text LIKE '%${marker}%'`)
-  if (!prompt) return { promptId: null, replies: 0, settlements: 0 }
+  if (!prompt) return { promptId: null, replies: 0, markerReplies: 0, settlements: 0 }
   const promptId = prompt.turn_id
-  const [{ replies }] = homeHistory(`SELECT COUNT(*) AS replies FROM public_history WHERE kind='provider_output' AND json_extract(document_json,'$.turn_id')='${promptId}' AND text LIKE '%${marker}%'`)
+  // Every reply of the exact turn counts, so an extra or unexpected one fails the cell; the marker is checked apart.
+  const [{ replies }] = homeHistory(`SELECT COUNT(*) AS replies FROM public_history WHERE kind='provider_output' AND json_extract(document_json,'$.turn_id')='${promptId}'`)
+  const [{ markerReplies }] = homeHistory(`SELECT COUNT(*) AS markerReplies FROM public_history WHERE kind='provider_output' AND json_extract(document_json,'$.turn_id')='${promptId}' AND text LIKE '%${marker}%'`)
   const [{ settlements }] = homeHistory(`SELECT COUNT(*) AS settlements FROM history_events WHERE prompt_id='${promptId}' AND json_extract(event_json,'$.metadata.prompt_settled_at_ms') IS NOT NULL`)
-  return { promptId, replies, settlements }
+  return { promptId, replies, markerReplies, settlements }
 }
 // The reason on the exact prompt's settlement event, not on any other turn of the agent.
 const settlementReason = promptId => homeHistory(`SELECT json_extract(event_json,'$.metadata.turn_outcome.reason') AS reason FROM history_events WHERE prompt_id='${promptId}' AND json_extract(event_json,'$.metadata.prompt_settled_at_ms') IS NOT NULL`)
@@ -93,7 +95,8 @@ async function endsOnce(label, marker, timeout) {
   record(`${label}-ended`, { ms, ...turn })
   return { ms, ...turn }
 }
-const settledOnceWith = (turn, replies) => turn.settlements === 1 && turn.replies === replies
+const settledOnceWith = (turn, replies) =>
+  turn.settlements === 1 && turn.replies === replies && turn.markerReplies === replies
 
 try {
   if (cells.includes("D")) {
