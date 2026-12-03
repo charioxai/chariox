@@ -2040,6 +2040,8 @@ mod receipt_reconciliation {
         AfterCommit,
         /// After the turn's terminal history event, before its task and workflow node.
         AfterHistory,
+        /// Right after the terminal history event itself, before its git turn and completion.
+        AfterTerminalEvent,
     }
 
     /// What finishes the committed ending.
@@ -2095,6 +2097,20 @@ mod receipt_reconciliation {
         restarted_home_finishes_the_committed_ending(
             SettlementStop::AfterHistory,
             true,
+            SettlementResume::Restart,
+        )
+        .await;
+    }
+
+    // Review P1 (#1869 r9): the home stops right after appending the terminal history event,
+    // before the turn's git turn and completion message. The restarted home still shows both,
+    // and writes no second terminal event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_home_stopped_right_after_a_leased_turns_terminal_event_shows_its_end_after_restart()
+    {
+        restarted_home_finishes_the_committed_ending(
+            SettlementStop::AfterTerminalEvent,
+            false,
             SettlementResume::Restart,
         )
         .await;
@@ -2545,6 +2561,32 @@ mod receipt_reconciliation {
                         )
                         .expect("the ending should commit and write its history");
                 }
+                SettlementStop::AfterTerminalEvent => {
+                    let settlement = owned
+                        .commit_remote_prompt_ending(
+                            &session_id,
+                            &agent_id,
+                            &run,
+                            Some(termination),
+                            Some(outcome),
+                            None,
+                            Some((&prompt_id, &binding)),
+                        )
+                        .expect("the ending should commit");
+                    owned
+                        .operational_history_store
+                        .append_prompt_settlement(
+                            false,
+                            &session_id,
+                            &agent_id,
+                            &prompt_id,
+                            Some(&run),
+                            settlement.settled_at_ms,
+                            crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str(),
+                            settlement.failure.as_ref(),
+                        )
+                        .expect("the terminal event should append");
+                }
             }
         }
         if let SettlementResume::ReceiptRetry = resume {
@@ -2592,6 +2634,17 @@ mod receipt_reconciliation {
         })
         .await
         .expect("the stopped home's owners should exit");
+        let mut restarted = restarted;
+        // A client attached to the restarted home hears the turn's completion.
+        let observer_id = crate::app::KernelSessionService::new(&mut restarted)
+            .attach(crate::attachment::AttachRequest::new(
+                &session_id,
+                format!("restarted-client-{suffix}"),
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("a client should attach to the restarted home")
+            .id()
+            .to_string();
         let restarted = Arc::new(Mutex::new(restarted));
         let runtime = owned_runtime_state(&restarted).await;
         {
@@ -2642,6 +2695,27 @@ mod receipt_reconciliation {
             &prompt_id,
             reason,
             workflow_original.then_some((workflow_run_id, node_run_id)),
+        );
+        // The turn's end shows in the restarted home: its git turn and its completion message.
+        let projection = runtime
+            .owned
+            .completed_git_turn_snapshots
+            .latest_projection_for_agent(&session_id, &agent_id)
+            .expect("the restarted home shows the ended turn's git turn");
+        assert_eq!(projection.prompt_id, prompt_id);
+        assert_eq!(
+            projection.settlement_status,
+            crate::git_observer::CompletedTurnSettlementStatus::Failed
+        );
+        let completion_id = format!("prompt-complete:{prompt_id}");
+        assert!(
+            runtime
+                .owned
+                .terminal_stream
+                .drain_completion_records(&session_id, &observer_id)
+                .iter()
+                .any(|record| record.message_id == completion_id),
+            "the restarted home sends the ended turn's completion"
         );
     }
 

@@ -504,7 +504,7 @@ impl KernelRuntimeOwnedState {
         let completed = settlement.prompt.clone();
         let session = self.session_store.get_session(session_id)?;
         // The queue goes on even if this fails: finishing the record writes it again.
-        if let Err(error) = self.record_remote_prompt_ending_history(&settlement) {
+        if let Err(error) = self.record_remote_prompt_ending_steps(&settlement, true) {
             crate::logging::warn_with_fields(
                 "daemon.remote_prompt_dispatch",
                 "a leased turn's ending is committed but its history is not written yet",

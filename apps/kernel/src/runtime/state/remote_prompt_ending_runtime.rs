@@ -9,9 +9,78 @@ use crate::durable_state::remote_prompt_settlements::{
 };
 
 impl KernelRuntimeOwnedState {
-    /// The turn's terminal history event, its git turn and its completion message, unless the
-    /// history already holds its settlement event. The agent's Error came with the commit.
-    pub(super) fn record_remote_prompt_ending_history(
+    /// The ending's steps at home, each with its own check: its history and its end shown in
+    /// this kernel run. The end shows even if the history failed.
+    pub(super) fn record_remote_prompt_ending_steps(
+        &self,
+        settlement: &RemotePromptSettlement,
+        write_history: bool,
+    ) -> Result<(), DaemonError> {
+        let history = match settlement.kind {
+            _ if !write_history => Ok(()),
+            RemotePromptEndingKind::TurnEnded => {
+                self.record_remote_prompt_ending_history(settlement)
+            }
+            RemotePromptEndingKind::DispatchRejected { .. } => {
+                self.record_remote_dispatch_rejection_history(settlement)
+            }
+        };
+        if settlement.kind == RemotePromptEndingKind::TurnEnded {
+            self.show_remote_prompt_ending(settlement);
+        }
+        history
+    }
+
+    /// Once per kernel run: the turn's git turn and completion message show. Both in memory, so
+    /// a restarted home shows them again.
+    fn show_remote_prompt_ending(&self, settlement: &RemotePromptSettlement) {
+        let RemotePromptSettlement {
+            session_id,
+            agent_id,
+            prompt,
+            provider_run_id,
+            settled_at_ms,
+            ..
+        } = settlement;
+        if !self
+            .remote_prompt_endings_shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((session_id.clone(), prompt.id().to_string()))
+        {
+            return;
+        }
+        let status = if settlement.failed() {
+            crate::git_observer::CompletedTurnSettlementStatus::Failed
+        } else {
+            crate::git_observer::CompletedTurnSettlementStatus::Completed
+        };
+        self.completed_git_turn_snapshots
+            .record_prompt_settlement_with_termination(
+                session_id,
+                agent_id,
+                provider_run_id,
+                prompt,
+                *settled_at_ms,
+                Some(prompt.created_at_ms()),
+                status,
+                settlement.termination.clone(),
+                settlement.failure.clone(),
+            );
+        let recipient_attachment_ids = self
+            .attachment_store
+            .list_session_attachment_ids(session_id);
+        self.record_assistant_message_completion(
+            session_id,
+            provider_run_id,
+            recipient_attachment_ids,
+            &format!("prompt-complete:{}", prompt.id()),
+            *settled_at_ms,
+        );
+    }
+
+    /// The turn's terminal history event, unless the history already holds it.
+    fn record_remote_prompt_ending_history(
         &self,
         settlement: &RemotePromptSettlement,
     ) -> Result<(), DaemonError> {
@@ -43,7 +112,6 @@ impl KernelRuntimeOwnedState {
         } else {
             crate::git_observer::CompletedTurnSettlementStatus::Completed
         };
-        // The terminal event is the durable sign that this step ran, so it is its last write.
         self.operational_history_store.append_prompt_settlement(
             archive_enabled,
             session_id,
@@ -53,30 +121,7 @@ impl KernelRuntimeOwnedState {
             *settled_at_ms,
             status.as_str(),
             settlement.failure.as_ref(),
-        )?;
-        self.completed_git_turn_snapshots
-            .record_prompt_settlement_with_termination(
-                session_id,
-                agent_id,
-                provider_run_id,
-                prompt,
-                *settled_at_ms,
-                Some(prompt.created_at_ms()),
-                status,
-                settlement.termination.clone(),
-                settlement.failure.clone(),
-            );
-        let recipient_attachment_ids = self
-            .attachment_store
-            .list_session_attachment_ids(session_id);
-        self.record_assistant_message_completion(
-            session_id,
-            provider_run_id,
-            recipient_attachment_ids,
-            &format!("prompt-complete:{}", prompt.id()),
-            *settled_at_ms,
-        );
-        Ok(())
+        )
     }
 
     /// A refused turn's error row and failed turn, each unless the history already holds it.
@@ -378,25 +423,19 @@ impl KernelRuntimeState {
         });
     }
 
-    /// History, task and workflow node of the ended turn under its claim, then the record
-    /// goes.
+    /// Every step of the ended turn under its claim (history, shown end, task, workflow
+    /// node), then the record goes.
     async fn finish_remote_prompt_settlement_once(
         &self,
         settlement: &RemotePromptSettlement,
     ) -> Result<(), DaemonError> {
         let owned = &self.owned;
         // Without operational history nothing durable tells whether the commit's own run
-        // recorded the ending; that run always does, so only a recorded history is resumed.
-        if owned.operational_history_store.capture_enabled() {
-            match settlement.kind {
-                RemotePromptEndingKind::TurnEnded => {
-                    owned.record_remote_prompt_ending_history(settlement)?
-                }
-                RemotePromptEndingKind::DispatchRejected { .. } => {
-                    owned.record_remote_dispatch_rejection_history(settlement)?
-                }
-            }
-        }
+        // recorded the history; that run always does, so only a recorded history is resumed.
+        owned.record_remote_prompt_ending_steps(
+            settlement,
+            owned.operational_history_store.capture_enabled(),
+        )?;
         if let RemotePromptEndingKind::DispatchRejected { error } = &settlement.kind {
             // The proven refusal returns the leased wake to pending, as its answer.
             if let Some(leased_agent_id) = settlement.leased_agent_id.as_deref() {
@@ -415,9 +454,7 @@ impl KernelRuntimeState {
                 self.schedule_agent_lifecycle_sweep();
             }
             self.spawn_workflow_prompt_dispatches(dispatches);
-            return owned
-                .durable_state_store
-                .finish_remote_prompt_settlement(settlement);
+            return owned.finish_remote_prompt_record(settlement);
         }
         // A10: home alone commits the leased task outcome; the ledger ends a task once.
         if let Some(leased_agent_id) = settlement.leased_agent_id.as_deref() {
@@ -442,9 +479,26 @@ impl KernelRuntimeState {
         }
         let dispatches = owned.settle_remote_prompt_ending_workflow(settlement)?;
         self.spawn_workflow_prompt_dispatches(dispatches);
-        owned
-            .durable_state_store
-            .finish_remote_prompt_settlement(settlement)
+        owned.finish_remote_prompt_record(settlement)
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    /// The last step: the record goes, and with it this run's mark that its end was shown.
+    fn finish_remote_prompt_record(
+        &self,
+        settlement: &RemotePromptSettlement,
+    ) -> Result<(), DaemonError> {
+        self.durable_state_store
+            .finish_remote_prompt_settlement(settlement)?;
+        self.remote_prompt_endings_shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(
+                settlement.session_id.clone(),
+                settlement.prompt.id().to_string(),
+            ));
+        Ok(())
     }
 }
 
