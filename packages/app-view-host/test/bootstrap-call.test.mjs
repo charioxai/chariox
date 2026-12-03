@@ -16,10 +16,15 @@ function page() {
 const portMessage = { type: 'chariox.app-view.port' };
 const next = port => new Promise(resolve => { port.onmessage = event => resolve(event.data); });
 
-test('window.chariox is a frozen surface of the call and the change feed', () => {
+test('window.chariox is a frozen surface of the call, change feed, chrome UI, navigation, and handoff APIs', () => {
   const { sandbox, chariox } = page();
-  assert.deepEqual(Object.keys(chariox), ['call', 'changes']);
+  assert.deepEqual(Object.keys(chariox), ['call', 'changes', 'ui', 'view', 'onNavigate']);
   assert.equal(Object.isFrozen(chariox), true);
+  assert.equal(Object.isFrozen(chariox.ui), true);
+  assert.equal(Object.isFrozen(chariox.view), true);
+  assert.deepEqual(Object.keys(chariox.ui), ['setFooter', 'onFooterAction', 'setAgentPane', 'setAgentPanel']);
+  assert.deepEqual(Object.keys(chariox.view), ['initialDraft', 'beforeUpdate', 'onHandoff', 'onHandoffRestore', 'onHandoffInput', 'onHandoffAbort', 'handoffApplied', 'draftConflict']);
+  assert.equal(chariox.view.initialDraft, null);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').configurable, false);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').writable, false);
 });
