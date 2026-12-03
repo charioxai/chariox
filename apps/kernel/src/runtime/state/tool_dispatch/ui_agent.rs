@@ -114,9 +114,8 @@ fn empty_input() -> Value {
 enum TurnState {
     /// The call belongs to this active prompt's turn.
     Active(String),
-    /// A stopped turn still drains, or the prompt queued next is not active yet. The kernel makes a prompt active
-    /// before it writes it to the provider, and a Stop restarts the provider's process, so a call now is a late one
-    /// of the stopped turn.
+    /// The active prompt was stopped and still drains. The kernel makes the next prompt active before it writes it to
+    /// the provider, and a Stop restarts the provider's process, so a call now is a late one of the stopped turn.
     Between,
     None,
 }
@@ -235,9 +234,10 @@ impl KernelRuntimeState {
             .turn_prompts_snapshot(run.session_id(), agent_id);
         let (state, sender) = match (active, next) {
             (Some(active), _) if !stopping(&active) => (TurnState::Active(active.id().to_owned()), Some(active)),
-            (active, Some(next)) => (TurnState::Between, Some(next).or(active)),
-            (Some(active), None) => (TurnState::Between, Some(active)),
-            (None, None) => (TurnState::None, None),
+            // Only a Stop makes a turn stopping; its late calls are withdrawn.
+            (Some(active), next) => (TurnState::Between, next.or(Some(active))),
+            // No turn of the kernel's (a provider's own turn, say): reads still see the sender of the prompt queued next.
+            (None, next) => (TurnState::None, next),
         };
         let origin = sender.and_then(|prompt| self.ui_surfaces.origin_client(prompt.source_attachment_id()));
         let actor = crate::session::EnvironmentActor::new(

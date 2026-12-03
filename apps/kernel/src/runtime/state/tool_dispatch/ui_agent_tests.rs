@@ -457,16 +457,17 @@ fn a_late_call_of_a_stopped_turn_is_withdrawn_and_the_next_turn_acts_for_its_sen
         world.person_prompts("relay-client-7").await;
         let from_phone = world.person_request("relay-client-9", world.submit(&world.phone_attachment, "open Files")).await;
         assert!(queued(&from_phone));
-        world.person_request("relay-client-7", world.stop()).await;
-        world.drain_stopped_turn().await;
-
-        // The stopped desktop turn's late call, while the kernel adopts the phone's prompt about 200 ms later, as it
-        // does once the stopped turn settled.
+        // The Stop: the desktop's turn is stopping while its provider drains.
         let state = world.router.runtime_state();
         let session = state.owned.session_store.get_session(&world.room).unwrap();
+        state.owned.prompt_state_owner.begin_cancelling_active_prompt(&session, &world.agent).unwrap();
+
+        // The stopped turn's late call, while the stopped turn settles and the kernel adopts the phone's prompt about
+        // 200 ms later.
         let late = world.tool("chariox.ui_invoke", json!({"action": "app.open", "input": {"app": "vault"}}));
         let adopt = async {
             tokio::time::sleep(Duration::from_millis(200)).await;
+            state.owned.prompt_state_owner.cancel_active_prompt_only(&session, &world.agent).unwrap();
             state.owned.prompt_state_owner.activate_next_queued_prompt(&session, &world.agent, None).unwrap().unwrap();
         };
         let ((ok, payload), ()) = tokio::join!(late, adopt);
@@ -486,5 +487,30 @@ fn a_late_call_of_a_stopped_turn_is_withdrawn_and_the_next_turn_acts_for_its_sen
         let ((ok, payload), ()) = tokio::join!(invoke, screen);
         assert!(ok, "{payload}");
         assert!(mine.events.try_recv().is_err());
+    });
+}
+
+#[test]
+fn a_call_with_no_active_turn_is_not_reported_as_stopped() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mut mine, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        let (mut phone, _) = world.surface("sub-phone", "relay-client-9", "iPhone");
+        world.person_prompts("relay-client-7").await;
+        let from_phone = world.person_request("relay-client-9", world.submit(&world.phone_attachment, "open Files")).await;
+        assert!(queued(&from_phone));
+        // The kernel's turn ends without a Stop (the provider runs a turn of its own); the phone's prompt waits.
+        let state = world.router.runtime_state();
+        let session = state.owned.session_store.get_session(&world.room).unwrap();
+        state.owned.prompt_state_owner.cancel_active_prompt_only(&session, &world.agent).unwrap();
+        assert_eq!(world.turn_state()["active_prompt_id"], Value::Null);
+
+        let (ok, payload) = world.tool("chariox.ui_invoke", json!({"action": "app.open", "input": {"app": "vault"}})).await;
+        assert!(!ok);
+        assert_eq!(payload["code"], "no_active_turn", "nobody pressed Stop: {payload}");
+        assert!(mine.events.try_recv().is_err() && phone.events.try_recv().is_err());
+        let (ok, read) = world.tool("chariox.ui_state", json!({})).await;
+        assert!(ok, "{read}");
+        assert_eq!(read["client"], "relay-client-9", "reads see the queued prompt's sender");
     });
 }
