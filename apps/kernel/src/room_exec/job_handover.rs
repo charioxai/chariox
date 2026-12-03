@@ -47,7 +47,7 @@ impl JobExecHandover {
             drop(unsafe { OwnedFd::from_raw_fd(fd) });
         }
         if let Some(streams) = self.streams {
-            streams.discard();
+            streams.discard(&self.intent);
         }
     }
 }

@@ -14,11 +14,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::output_end;
 use super::process::{self, Process};
 use super::{
-    buffer::PIPE_READ_BYTES, CancelReason, ExecOutcome, ExecStream, Record, RoomExecService,
+    buffer::PIPE_READ_BYTES, CancelReason, ExecOutcome, ExecStream, LaunchIntent, Record,
+    RoomExecService,
 };
 use crate::runtime::owned_process_signals::ProcessWitness;
 use crate::runtime::process_resources::{
-    LaunchPermit, OomKill, PreparedDomain, ProcessDomain, Run,
+    LaunchPermit, OomKill, PreparedDomain, ProcessDomain, Run, SessionProcessOwner,
 };
 
 pub(super) type TransferRequest = oneshot::Sender<DetachedProcess>;
@@ -76,7 +77,7 @@ impl StreamsHandover {
         }
     }
 
-    pub(super) fn discard(self) {
+    pub(super) fn discard(self, intent: &LaunchIntent) {
         if let ChildState::Running(child) = self.child {
             let pid = child.witness.pid();
             // Whatever the job started, in any session, ends with its run.
@@ -84,7 +85,12 @@ impl StreamsHandover {
                 .and_then(|domain| domain.run())
             {
                 run.started(pid);
-                run.end();
+                if !run.end() {
+                    // The leader stays unreaped until the end is over.
+                    run.finish_end_later(&intent.session_id, intent.process_owner())
+                        .give(pid, Box::new(move || !matches!(try_reap(pid), Ok(None))));
+                    return;
+                }
             }
             let _ = try_reap(pid);
         }
@@ -105,6 +111,8 @@ struct AdoptedChild {
     unit: String,
     memory_stop: Option<u64>,
     reaped: bool,
+    /// The job's session and owner: a run left pending ends with their Stop.
+    owner: (String, SessionProcessOwner),
 }
 
 impl AdoptedChild {
@@ -132,14 +140,17 @@ impl AdoptedChild {
     }
 
     /// As `Process::settle`. A leader that exited during a reload has no
-    /// watch to finish its run's end: it is reaped as before.
+    /// watch: its run stays registered for Stop, a reload or the deadline.
     fn settle(mut self) {
         if !self.may_reap() {
-            if let Some(handover) = self
-                .domain
-                .as_mut()
-                .and_then(ProcessDomain::finish_end_later)
-            {
+            let handover = match (self.domain.as_mut(), &self.run) {
+                (Some(domain), _) => domain.finish_end_later(),
+                (None, Some(run)) => {
+                    Some(run.finish_end_later(&self.owner.0, self.owner.1.clone()))
+                }
+                (None, None) => None,
+            };
+            if let Some(handover) = handover {
                 let leader = self.pid;
                 handover.give(leader, Box::new(move || self.reap()));
                 return;
@@ -209,6 +220,10 @@ impl JobChild {
             unit: handover.domain,
             memory_stop: handover.memory_stop,
             reaped: false,
+            owner: (
+                record.intent.session_id.clone(),
+                record.intent.process_owner(),
+            ),
         };
         if process::exited_pid(pid)? {
             // It exited during the reload but is still this program's

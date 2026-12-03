@@ -439,6 +439,25 @@ impl Run {
         self.0.may_reap()
     }
 
+    /// As `ProcessDomain::finish_end_later`, for a run no watch follows (a
+    /// job whose leader exited during a hot reload), listed under `owner`
+    /// of `session_id`: Stop, a hot reload and the stop deadline end it.
+    pub(crate) fn finish_end_later(
+        &self,
+        session_id: &str,
+        owner: SessionProcessOwner,
+    ) -> EndHandover {
+        EndHandover {
+            run: self.clone(),
+            listing: Some(projection::Listing {
+                session_id: session_id.to_string(),
+                owner,
+                opened_by: None,
+            }),
+            watch: None,
+        }
+    }
+
     /// Ends `leader` and what still descends from it, and leaves the jobs it
     /// detached on purpose in the run (a provider restart, not a Stop): one
     /// step, which a caller's retry continues from the chosen members.
@@ -1610,7 +1629,8 @@ impl Observation {
 }
 
 /// A run whose end its owner could not wait out, on its way to the runs
-/// whose end is pending (`ProcessDomain::finish_end_later`).
+/// whose end is pending (`ProcessDomain::finish_end_later`,
+/// `Run::finish_end_later`).
 pub(crate) struct EndHandover {
     run: Run,
     listing: Option<projection::Listing>,
@@ -1623,8 +1643,9 @@ impl EndHandover {
     /// `reap` reaps the leader once it has exited and answers whether it is
     /// reaped (or can no longer be). The run stays registered until its end
     /// is over and its leader reaped, whether or not a watch is left to take
-    /// it further: Stop ends it from the registry (`stop_released`), and on
-    /// macOS the stop deadline still finds its group.
+    /// it further: Stop and a hot reload end it from the registry
+    /// (`stop_released`, `end_pending`), and on macOS the stop deadline
+    /// still finds its group.
     pub(crate) fn give(self, leader: u32, reap: Box<dyn FnMut() -> bool + Send>) {
         let pending = Arc::new(PendingEnd {
             leader,
@@ -1693,6 +1714,18 @@ fn end_pending_of(select: impl Fn(Option<&projection::Listing>) -> bool) {
     for pending in chosen {
         pending.end_now();
     }
+}
+
+/// Before a hot reload replaces the program: every pending run's whole end,
+/// as Stop asks for it. Returns the leaders whose end is still not over:
+/// they stay unreaped through the replacement.
+pub(crate) fn end_pending() -> Vec<u32> {
+    let pending: Vec<_> = pending_ends().clone();
+    pending
+        .into_iter()
+        .filter(|pending| !pending.end_now())
+        .map(|pending| pending.leader)
+        .collect()
 }
 
 /// A pending run's end, with its leader's owner.

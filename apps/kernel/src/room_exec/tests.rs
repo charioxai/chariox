@@ -974,6 +974,42 @@ async fn an_offloaded_job_whose_run_cannot_be_read_past_its_wait_keeps_its_leade
     leader_stays_unreaped_until_its_run_ends(&service, &id, &go).await;
 }
 
+/// A hot reload after the command's result, while its run still cannot be
+/// read: the reload never reaps the leader of a run whose end is pending.
+/// Once the run can be read, the reload's end of the pending runs ends the
+/// job and only then reaps the leader.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_reload_after_a_commands_result_ends_its_pending_run_before_reaping_its_leader() {
+    let directory = crate::test_support::TestWorktree::new("exec-end-pending-reload");
+    let go = directory.path().join("go");
+    let service = RoomExecService::default();
+    let id = open(&service, &leaving_a_job(&go));
+    let (leader, job, readable) = result_while_unreadable(&service, &id, &go).await;
+    let pending = unreaped_and_reaped(leader).0;
+    // The leader is this test's own unreaped child here, as the reload
+    // finds it among the kernel's.
+    if pending {
+        crate::hot_reload::end_children_for_test(&[leader]);
+    }
+    let (kept, _) = unreaped_and_reaped(leader);
+    readable();
+    crate::runtime::process_resources::end_pending();
+    let (_, reaped) = unreaped_and_reaped(leader);
+    let job_ran = job_ran(job);
+    assert!(job.is_some(), "the command printed no job");
+    assert!(pending, "the leader was reaped before the reload");
+    assert!(
+        kept,
+        "the reload reaped the leader while its run's end was still pending"
+    );
+    assert!(!job_ran, "a job the command left outlived the reload's end");
+    assert!(
+        reaped,
+        "the reload's end did not reap the leader once its end was over"
+    );
+}
+
 /// The command prints its shell's PID, waits for `go`, leaves a job and
 /// prints its PID, waits for `go2`, and exits.
 #[cfg(target_os = "linux")]

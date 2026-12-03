@@ -892,6 +892,16 @@ fn end_child(pid: u32) {
     }
 }
 
+/// The reload's end of `children` before the program is replaced, for
+/// children a test knows to be its own and unreaped.
+#[cfg(test)]
+pub(crate) fn end_children_for_test(children: &[u32]) {
+    let kept = crate::runtime::process_resources::end_pending();
+    for pid in children.iter().filter(|pid| !kept.contains(pid)) {
+        end_child(*pid);
+    }
+}
+
 /// While the kernel stops for a prepared hot reload.
 pub(crate) fn handing_over() -> bool {
     lock(&PREPARED).is_some()
@@ -1699,6 +1709,9 @@ fn replace_program() -> Option<String> {
                 .iter()
                 .filter_map(JobHandover::pid),
         )
+        // A run whose end its owner left pending ends first, as Stop ends
+        // it; a leader whose end is still not over is never reaped here.
+        .chain(crate::runtime::process_resources::end_pending())
         .collect();
     end_children_except(&kept);
     let mut command = Command::new(&start.program);
