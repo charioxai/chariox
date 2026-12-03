@@ -464,10 +464,7 @@ impl KernelRuntimeState {
             )
             .await?;
         }
-        let (hidden_system_context, _manifest) =
-            crate::prompt_assembly::PromptAssemblyService::from_env()?
-                .assemble_mcp_skill_continuation_context(&continuation.mcp_name)?;
-        Ok(Some(format!("{hidden_system_context}\nContinue the original request directly. Keep runtime setup, tool loading and snapshots out of visible replies. Tell the person only what they need to do or what result changed.")))
+        catalog_continuation_context(&continuation.mcp_name).map(Some)
     }
 
     // An accepted capability continuation belongs to the kernel, even after the
@@ -535,6 +532,14 @@ impl KernelRuntimeState {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
+}
+
+/// What a continuation turn carries: the capability that changed and how to go on.
+pub(super) fn catalog_continuation_context(mcp_name: &str) -> Result<String, DaemonError> {
+    let (hidden_system_context, _manifest) =
+        crate::prompt_assembly::PromptAssemblyService::from_env()?
+            .assemble_mcp_skill_continuation_context(mcp_name)?;
+    Ok(format!("{hidden_system_context}\nContinue the original request directly. Keep runtime setup, tool loading and snapshots out of visible replies. Tell the person only what they need to do or what result changed."))
 }
 
 /// MP-08/MP-10/MP-11 A04/A06: a sudo window lists its tools only while live

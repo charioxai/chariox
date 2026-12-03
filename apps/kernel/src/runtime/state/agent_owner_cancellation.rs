@@ -2,6 +2,12 @@
 use super::*;
 use crate::durable_state::agent_lifecycle::{Operation, Outcome};
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once on the owner's task cancellation after it read the task, before it cancels it.
+    pub(super) static AFTER_OWNER_TASK_CANCEL_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
 impl KernelRuntimeState {
     fn ensure_owner_agent_cancellation(
         &self,
@@ -56,14 +62,21 @@ impl KernelRuntimeState {
                 "task already completed; reload its current state",
             ));
         }
-        let Outcome::Task(cancelled) =
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::CancelTask {
-                    task: task.task_id,
-                    owner,
-                    revision: request.revision,
-                })?
+        #[cfg(test)]
+        AFTER_OWNER_TASK_CANCEL_READ.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        let Outcome::Task(cancelled) = self.owned.commit_task_cancellation(
+            &task.room_id,
+            &task.agent_id,
+            Operation::CancelTask {
+                task: task.task_id,
+                owner,
+                revision: request.revision,
+            },
+        )?
         else {
             unreachable!()
         };

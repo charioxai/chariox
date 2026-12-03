@@ -832,7 +832,7 @@ async fn losing_queue_claim_does_not_release_the_winning_workflow_workspace_clai
                 runtime
                     .owned
                     .ensure_workflow_prompt_workspace_claim(session.id(), prompt)?;
-                Ok(())
+                Ok(true)
             },
         )
         .expect("a losing opportunistic claim is ordinary contention");

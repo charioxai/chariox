@@ -142,6 +142,7 @@ impl KernelRuntimeState {
         // A steer that was being handed to the provider when the kernel stopped
         // may already be in its turn: drop it before recovery can promote it.
         self.owned.reconcile_inactive_local_steers();
+        self.drop_cancelled_catalog_continuations();
         // Recovery belongs only to work that survived this kernel restart.
         // Keep that identity set fixed across the retry window so prompts
         // accepted after startup can never be mistaken for orphaned work.
@@ -344,6 +345,7 @@ impl KernelRuntimeState {
         if let Err(error) = self.recover_child_completions().await {
             tracing::warn!(%error, "could not recover pending worker answers");
         }
+        Box::pin(self.continue_catalog_tasks_after_restart()).await;
         let started = std::time::Instant::now();
         // The unlock is held across the next attempt so the redelivery never needs to prompt.
         let mut vault_unlocks = Vec::new();
@@ -419,7 +421,7 @@ impl KernelRuntimeState {
 
     /// Ends the prompt without touching its task, which keeps its wait or outcome, and delivers
     /// what the task's inbox already holds.
-    async fn end_handed_off_local_prompt_after_restart(
+    pub(super) async fn end_handed_off_local_prompt_after_restart(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -463,6 +465,9 @@ impl KernelRuntimeState {
             Box::pin(self.advance_project_queued_prompt_after_settlement(session_id, agent_id))
                 .await;
         }
+        // A retired loader prompt's continuation goes on behind it.
+        Box::pin(self.continue_catalog_task_of_retired_loader(session_id, agent_id, prompt.id()))
+            .await;
         Box::pin(self.deliver_agent_inbox(session_id, agent_id)).await
     }
 
@@ -595,9 +600,11 @@ impl KernelRuntimeState {
     pub(crate) async fn recover_durable_runtime_after_restart(
         &self,
     ) -> DurableRestartRecoverySummary {
+        self.drop_cancelled_catalog_continuations();
         self.recover_child_completions()
             .await
             .expect("worker answer recovery");
+        Box::pin(self.continue_catalog_tasks_after_restart()).await;
         let recovery_targets = self.durable_restart_recovery_targets();
         let queued_recovery_targets = self.durable_restart_queued_recovery_targets();
         self.recover_durable_runtime_after_restart_targets(
@@ -605,6 +612,18 @@ impl KernelRuntimeState {
             &queued_recovery_targets,
         )
         .await
+    }
+
+    /// An owner's cancellation of a queued catalog continuation that the kernel stopped inside
+    /// is finished before any queue head is read, so no promotion meets the entry.
+    fn drop_cancelled_catalog_continuations(&self) {
+        if let Err(error) = self.owned.drop_cancelled_catalog_continuations() {
+            crate::logging::error_with_fields(
+                "durable_state.recovery",
+                "could not drop cancelled queued catalog continuations",
+                serde_json::json!({"error": error.to_string()}),
+            );
+        }
     }
 
     fn durable_restart_recovery_targets(&self) -> BTreeSet<DurableRestartRecoveryTarget> {
@@ -876,7 +895,38 @@ impl KernelRuntimeState {
                     ));
                     continue;
                 }
+                // Checked before an owner's cancellation: the retirement itself writes the
+                // prompt `Cancelling`, and a stop right after that must still finish it.
+                if let Some(task) =
+                    self.catalog_task_retiring_its_loader(session.id(), agent_id, &prompt)
+                {
+                    match self
+                        .retire_catalog_loader_after_restart(session.id(), agent_id, &prompt, &task)
+                        .await
+                    {
+                        Ok(()) => summary.handed_off_local_prompts_ended += 1,
+                        Err(error) => {
+                            summary.failed_reconciliations += 1;
+                            log_restart_recovery_failure(
+                                session.id(),
+                                agent_id,
+                                prompt.id(),
+                                &error,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 if prompt.status() == crate::session::PromptStatus::Cancelling {
+                    if let Err(error) = self.withdraw_catalog_continuation_of_cancelled_loader(
+                        session.id(),
+                        agent_id,
+                        &prompt,
+                    ) {
+                        summary.failed_reconciliations += 1;
+                        log_restart_recovery_failure(session.id(), agent_id, prompt.id(), &error);
+                        continue;
+                    }
                     match self
                         .finalize_cancelled_local_prompt_after_restart(
                             session.id(),
@@ -1870,10 +1920,7 @@ fn restart_recovery_prompt_material(
     let hidden_system_context = match workflow_rendered_prompt {
         Some(rendered_prompt) => join_restart_recovery_context(
             prompt.hidden_system_context(),
-            &format!(
-                "Authoritative durable workflow turn interrupted by a kernel restart:\n\n{}",
-                workflow_dispatch_prompt.unwrap_or(rendered_prompt)
-            ),
+            &workflow_turn_recovery_context(workflow_dispatch_prompt.unwrap_or(rendered_prompt)),
         ),
         None => prompt.hidden_system_context().to_string(),
     };
@@ -1884,12 +1931,30 @@ fn restart_recovery_prompt_material(
     }
 }
 
+/// What a turn resumed after a restart carries of the workflow node turn it belongs to.
+pub(super) fn workflow_turn_recovery_context(dispatch_prompt: &str) -> String {
+    format!(
+        "Authoritative durable workflow turn interrupted by a kernel restart:\n\n{dispatch_prompt}"
+    )
+}
+
 fn workflow_turn_rendered_prompt(
     session: &crate::session::RuntimeSession,
     prompt: &crate::session::PromptQueueItem,
 ) -> Option<String> {
-    let workflow_run_id = prompt.workflow_run_id()?;
-    let workflow_node_run_id = prompt.workflow_node_run_id()?;
+    workflow_node_turn_rendered_prompt(
+        session,
+        prompt.workflow_run_id()?,
+        prompt.workflow_node_run_id()?,
+    )
+}
+
+/// The turn a workflow node was launched with, as its run recorded it.
+pub(super) fn workflow_node_turn_rendered_prompt(
+    session: &crate::session::RuntimeSession,
+    workflow_run_id: &str,
+    workflow_node_run_id: &str,
+) -> Option<String> {
     session
         .workflow_runs()
         .iter()
@@ -1902,7 +1967,7 @@ fn workflow_turn_rendered_prompt(
         .map(str::to_string)
 }
 
-fn join_restart_recovery_context(existing: &str, recovery: &str) -> String {
+pub(super) fn join_restart_recovery_context(existing: &str, recovery: &str) -> String {
     match existing.trim() {
         "" => recovery.to_string(),
         existing => format!("{existing}\n\n{recovery}"),
