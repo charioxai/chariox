@@ -310,3 +310,16 @@ test('built-in App archives and publisher pins are included in share/chariox/app
   assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.mail.chariox-app'));
   assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.mail.publisher.json'));
 });
+
+test('release-bundle workflow isolates package installs and esbuild from release signing keys', async () => {
+  const workflow = await readFile(join(repository, '.github/workflows/release-bundle.yml'), 'utf8');
+  const steps = workflow.split(/\n\s+- name: /);
+  for (const step of steps) {
+    const hasSecret = /secrets\.CHARIOX_RELEASE_KEY|secrets\.CHARIOX_BUILTIN_APP_KEY/.test(step);
+    const runsThirdPartyInstall = /pnpm install|npm --prefix apps\/mail ci|--bundle-only/.test(step);
+    assert.equal(hasSecret && runsThirdPartyInstall, false, 'signing secrets must never share a step with package installs or esbuild');
+  }
+  assert.match(workflow, /--ignore-scripts/);
+  assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/mail-bundle"/);
+  assert.doesNotMatch(workflow, /--ephemeral-dev-key/);
+});

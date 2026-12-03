@@ -4,9 +4,13 @@
  * (`com.chariox.mail.chariox-app` + `com.chariox.mail.publisher.json`) into a
  * target `share/chariox/apps/` directory for release bundles and local builds.
  *
- * Production release signing passes an external Ed25519 key + trust file outside
- * any repository (`--key <path> --trust <path>`). Local dev/drill builds may pass
- * `--ephemeral-dev-key` to mint a disposable key in a temporary directory.
+ * Secret-isolation modes for CI release workflows:
+ *   1. `--bundle-only --stage-out <dir>`
+ *      Runs esbuild over `apps/mail/` with ZERO signing secrets in the environment.
+ *   2. `--from-stage <dir> (--key <key> --trust <trust> | --ephemeral-dev-key) [--out-dir <dir>] [--pack-bin <path>]`
+ *      Signs and validates the already-bundled stage using only `chariox-app-package`
+ *      (never invokes esbuild or third-party package scripts).
+ *   3. Combined single-shot mode (local dev/drills): omit `--bundle-only` and `--from-stage`.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -25,15 +29,23 @@ function hasFlag(flag) {
 }
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const bundleOnly = hasFlag('--bundle-only');
+const stageOutArg = argValue('--stage-out');
+const fromStageArg = argValue('--from-stage');
 const ephemeralDevKey = hasFlag('--ephemeral-dev-key');
 const keyArg = argValue('--key');
 const trustArg = argValue('--trust');
 const outDir = path.resolve(argValue('--out-dir') || path.join(repoRoot, 'target/share/chariox/apps'));
 const packBin = path.resolve(argValue('--pack-bin') || path.join(repoRoot, 'target/debug/chariox-app-package'));
 
-if (!ephemeralDevKey && (!keyArg || !trustArg)) {
+if (bundleOnly) {
+  if (!stageOutArg) {
+    console.error('Usage: node scripts/pack-builtin-mail.mjs --bundle-only --stage-out <dir>');
+    process.exit(1);
+  }
+} else if (!ephemeralDevKey && (!keyArg || !trustArg)) {
   console.error(
-    'Usage: node scripts/pack-builtin-mail.mjs (--key <ed25519-key> --trust <trust-json> | --ephemeral-dev-key) [--out-dir <dir>] [--pack-bin <path>]',
+    'Usage: node scripts/pack-builtin-mail.mjs [--from-stage <dir>] (--key <ed25519-key> --trust <trust-json> | --ephemeral-dev-key) [--out-dir <dir>] [--pack-bin <path>]',
   );
   process.exit(1);
 }
@@ -65,10 +77,9 @@ async function loadEsbuild() {
   throw new Error('Could not resolve esbuild from apps/mail or repository root');
 }
 
-const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-mail-pack-'));
-try {
+async function buildBundleStage(stageDir) {
   const mailSrc = path.join(repoRoot, 'apps/mail');
-  const stageDir = path.join(workDir, 'bundle');
+  fs.rmSync(stageDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(stageDir, 'runtime'), { recursive: true });
   fs.cpSync(path.join(mailSrc, 'ui'), path.join(stageDir, 'ui'), { recursive: true });
   fs.cpSync(path.join(mailSrc, 'schemas'), path.join(stageDir, 'schemas'), { recursive: true });
@@ -87,6 +98,28 @@ try {
       js: 'import { createRequire as __charioxCreateRequire } from "node:module"; const require = __charioxCreateRequire(import.meta.url);',
     },
   });
+}
+
+if (bundleOnly) {
+  const stageDir = path.resolve(stageOutArg);
+  await buildBundleStage(stageDir);
+  console.log(JSON.stringify({ ok: true, stageDir }));
+  process.exit(0);
+}
+
+const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-mail-pack-'));
+try {
+  const mailSrc = path.join(repoRoot, 'apps/mail');
+  let stageDir;
+  if (fromStageArg) {
+    stageDir = path.resolve(fromStageArg);
+    if (!fs.existsSync(path.join(stageDir, 'runtime/index.mjs'))) {
+      throw new Error(`--from-stage missing bundled runtime/index.mjs in ${stageDir}`);
+    }
+  } else {
+    stageDir = path.join(workDir, 'bundle');
+    await buildBundleStage(stageDir);
+  }
 
   let keyPath = keyArg ? path.resolve(keyArg) : null;
   let trustPath = trustArg ? path.resolve(trustArg) : null;
