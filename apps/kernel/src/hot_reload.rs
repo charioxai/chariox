@@ -771,6 +771,17 @@ pub(crate) fn unclaimed_run_for_agent(
         .cloned()
 }
 
+/// The agent's run that a hot reload handed over and no provider of this program has taken yet:
+/// the run of its unclaimed process, or the run reserved for it when its process did not go over.
+/// A leased agent's next launch and the next swap's lease handover both read it here.
+pub(crate) fn handed_over_run_for_agent(
+    session_id: &str,
+    agent_id: &str,
+) -> Option<crate::provider::RuntimeProviderRun> {
+    unclaimed_run_for_agent(session_id, agent_id)
+        .or_else(|| reserved_leased_run_for_agent(session_id, agent_id))
+}
+
 /// A leased agent's run whose process did not go over: the next run of its agent takes this run's
 /// id, and until then no other run does.
 pub(crate) fn reserve_leased_run(run: crate::provider::RuntimeProviderRun) {
@@ -913,6 +924,21 @@ pub(crate) fn is_handed_over_run(run_id: &str) -> bool {
         || lock(&LEASED_RUNS).contains_key(run_id)
 }
 
+/// A swap before recovery claimed what the previous one handed over hands it over again, as it
+/// came: the process with its descriptors, its tool token and its run.
+fn hand_over_unclaimed_providers(handover: &mut Handover) {
+    let mut received = lock(&RECEIVED_PROVIDERS);
+    let mut unclaimed = lock(&UNCLAIMED_RUNS);
+    for mut provider in std::mem::take(&mut *received) {
+        if provider.identity.is_none() {
+            provider.identity = unclaimed
+                .remove(&provider.run_id)
+                .map(|run| RunIdentity::of(&run));
+        }
+        handover.providers.push(provider);
+    }
+}
+
 /// Ends handed-over turns no recovered prompt claimed, as a restart would have.
 pub(crate) fn end_unclaimed_providers() {
     let unclaimed = std::mem::take(&mut *lock(&RECEIVED_PROVIDERS));
@@ -1016,8 +1042,10 @@ pub(crate) fn pass_prepared_document_to_next_program_for_tests(
     prepared: PreparedForTests,
     edit: impl FnOnce(&mut serde_json::Value),
 ) {
-    let handover = std::mem::take(&mut lock(&PREPARED).as_mut().expect("a prepared swap").handover);
+    let mut handover =
+        std::mem::take(&mut lock(&PREPARED).as_mut().expect("a prepared swap").handover);
     drop(prepared);
+    hand_over_unclaimed_providers(&mut handover);
     let mut document = serde_json::to_value(Handover {
         format: HANDOVER_FORMAT,
         ..handover
@@ -1731,6 +1759,7 @@ fn replace_program() -> Option<String> {
     let mut prepared = PREPARED.lock().unwrap_or_else(|e| e.into_inner()).take()?;
     let start = START.get()?;
     // Read last: everything has stopped, so no workload ends after this.
+    hand_over_unclaimed_providers(&mut prepared.handover);
     prepared.handover.released_jobs = crate::runtime::process_resources::hand_over_released();
     prepared.handover.admission = crate::runtime::process_resources::hand_over_admission();
     match send_credentials(&prepared.handover.providers) {

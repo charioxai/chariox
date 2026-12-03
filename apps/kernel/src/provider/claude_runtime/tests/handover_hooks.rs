@@ -390,3 +390,39 @@ fn the_next_program_reads_on_from_the_hook_events_the_first_one_read() {
     );
     assert_claudes_own_turn_answered(&own_turn, asked);
 }
+
+/// A swap that comes before the next program claims a handed-over process hands it over again:
+/// the program after it adopts the same process, under the same run and tool token, and the turn
+/// ends with its answer.
+#[test]
+fn a_handed_over_claude_turn_goes_over_a_second_swap_before_its_claim() {
+    crate::test_support::isolated_env_test!();
+    let (_stub, request) = stub_claude();
+    let request = request.with_agent_id("agent-swapped-twice");
+    let (run, _first_program_watch) = hand_over_a_running_turn(&request, |_, _| {}, |_| {});
+
+    // The next program is replaced before its recovery claims the process.
+    crate::hot_reload::pass_prepared_to_next_program_for_tests(
+        crate::hot_reload::PreparedForTests::new(),
+    );
+    assert!(
+        crate::hot_reload::is_handed_over_run(run.id()),
+        "the process goes over the second swap under its run"
+    );
+    assert_eq!(
+        crate::hot_reload::unclaimed_run_for_agent(run.session_id(), "agent-swapped-twice")
+            .map(|unclaimed| unclaimed.id().to_string()),
+        Some(run.id().to_string()),
+        "the agent's run (the one a lease and the process's tool calls name) goes over with it"
+    );
+
+    let next = claim_in_the_next_program(request, &run);
+    let (adopted_turn, own_turn, asked) = finish_the_turn_and_run_claudes_own_turn(&next);
+    assert!(
+        adopted_turn
+            .iter()
+            .any(|batch| prints(batch, "I'll reply when it finishes.")),
+        "the turn that ran across both swaps ends with its answer"
+    );
+    assert_claudes_own_turn_answered(&own_turn, asked);
+}
