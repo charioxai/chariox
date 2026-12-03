@@ -173,11 +173,15 @@ pub(crate) fn failed_provider_resume_state_replacement_from_message(
         .replacement_after_provider_resume_failure(run.adapter_key(), operation)
 }
 
-/// Codex says the thread this run resumes is gone: its rollout is missing or it is not loaded.
+/// Codex says the thread this run resumes is gone: its rollout is missing (in a fresh
+/// app-server's words, or in those of one still running when the rollout went) or it is not
+/// loaded.
 fn codex_thread_gone(run: &RuntimeProviderRun, provider_message: &str) -> bool {
     run.adapter_key().eq_ignore_ascii_case("codex")
         && run.resume_state().codex_thread_id().is_some_and(|id| {
             provider_message == format!("no rollout found for thread id {id}")
+                || provider_message
+                    == format!("invalid paginated history lineage for {id}: missing source rollout")
                 || provider_message == format!("thread not loaded: {id}")
         })
 }
@@ -406,6 +410,43 @@ mod tests {
             failed_provider_resume_state_replacement_from_message(
                 &run,
                 "Provider prompt dispatch failed: no rollout found for thread id another-thread",
+            )
+            .is_none(),
+            "another thread's missing rollout says nothing about this one"
+        );
+    }
+
+    /// Row 361: a Codex app-server that is still running when the thread's rollout disappears
+    /// refuses its resume in other words than a fresh one; the thread is retired all the same.
+    #[test]
+    fn a_running_codex_server_refusing_a_thread_without_its_rollout_retires_it() {
+        let thread = "01a23a9c-51bc-7922-9ba0-b75a58a747fd";
+        let mut run = RuntimeProviderRun::from_control_capability_inference(
+            "provider-run-1",
+            "session-1".to_string(),
+            Some("agent-1".to_string()),
+            "codex".to_string(),
+        );
+        run.set_resume_state(
+            serde_json::from_value(serde_json::json!({"codex_thread_id": thread}))
+                .expect("decode resume state"),
+        );
+        let refusal = DaemonError::ProviderRefusal {
+            message: format!(
+                "invalid paginated history lineage for {thread}: missing source rollout"
+            ),
+        };
+        assert_eq!(
+            failed_provider_resume_state_replacement(&run, &refusal)
+                .expect("a missing source rollout retires the thread")
+                .codex_thread_id(),
+            None
+        );
+        assert!(
+            failed_provider_resume_state_replacement_from_message(
+                &run,
+                "Provider prompt dispatch failed: invalid paginated history lineage for \
+                 another-thread: missing source rollout",
             )
             .is_none(),
             "another thread's missing rollout says nothing about this one"
