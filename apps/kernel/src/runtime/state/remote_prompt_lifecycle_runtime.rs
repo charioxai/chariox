@@ -1031,7 +1031,7 @@ impl KernelRuntimeState {
                     .map(|message| crate::provider::TurnOutcome::classify(&adapter_key, message))
             });
         // The worker completion is committed; settle its home receipt even after revocation.
-        let completion = owned.complete_remote_prompt_owner_for_receipt(
+        let completion = match owned.complete_remote_prompt_owner_for_receipt(
             session_id,
             target_agent_id,
             remote_provider_run_id,
@@ -1040,7 +1040,19 @@ impl KernelRuntimeState {
             provider_failure,
             provider_diagnostic.as_deref(),
             Some((prompt_id, remote_execution)),
-        )?;
+        ) {
+            Ok(completion) => completion,
+            Err(error) => {
+                // What failed after the ending committed is finished from its record.
+                if owned
+                    .durable_state_store
+                    .remote_prompt_ending_pending(session_id, prompt_id)
+                {
+                    self.retry_remote_prompt_settlement(session_id, prompt_id);
+                }
+                return Err(error);
+            }
+        };
         // The successor goes to its worker even if the ending cannot finish yet: its record
         // keeps it, and it is retried until written.
         let finished = self

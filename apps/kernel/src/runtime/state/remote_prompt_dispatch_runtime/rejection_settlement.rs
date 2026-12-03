@@ -88,6 +88,80 @@ async fn a_rejection_whose_task_block_failed_is_finished_by_the_receipt_retry() 
     );
 }
 
+// Review P1 (#1850 r9), same commit for a refusal: the agent still holds an earlier worker run
+// and clearing it fails once after the refusal committed. The refused prompt is gone at home,
+// and the home itself clears that run and finishes the refusal once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_whose_worker_run_unbinding_failed_is_finished_without_a_restart() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = make_receipt_reconciliation_fixture(&relay_url, "refusal-unbinding").await;
+    let session_id = fixture.session_id.clone();
+    let agent_id = fixture.agent_id.clone();
+    let prompt_id = fixture.dispatch.prompt_id.clone();
+    begin_working_task(&fixture.runtime, &session_id, &agent_id, &prompt_id);
+    let owned = &fixture.runtime.owned;
+    owned
+        .agent_store
+        .set_remote_execution_active_worker_provider_run_id(
+            &agent_id,
+            Some("worker-run-earlier".to_string()),
+        )
+        .expect("the earlier worker run should bind");
+    let fault = rusqlite::Connection::open(owned.durable_state_store.path())
+        .expect("durable store should open");
+    fault
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_refusal_unbinding BEFORE INSERT ON durable_state_events
+             WHEN NEW.kind = 'agent.updated' AND NEW.subject_id = '{agent_id}'
+               AND json_extract(NEW.payload_json, '$.source') = 'remote_worker_run_changed'
+               AND json_extract(NEW.payload_json,
+                   '$.agent.remote_execution.active_worker_provider_run_id') IS NULL
+             BEGIN SELECT RAISE(FAIL, 'injected worker run unbinding failure'); END;"
+        ))
+        .expect("fault trigger should install");
+    // Whatever this run reports, its unbinding failed after the commit.
+    let _ = fixture
+        .runtime
+        .settle_verified_remote_prompt_rejection(&fixture.dispatch, rejection())
+        .await;
+    let session = owned
+        .session_store
+        .get_session(&session_id)
+        .expect("home session should remain available");
+    assert!(
+        owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id)
+            .is_none(),
+        "the refused prompt is gone from the home"
+    );
+    fault
+        .execute_batch("DROP TRIGGER fail_refusal_unbinding;")
+        .expect("fault trigger should drop");
+    // Nothing else starts a retry here.
+    wait_for_the_record_to_finish(&fixture.runtime, &session_id, &prompt_id).await;
+    assert_rejection_finished(
+        &fixture.runtime,
+        &session_id,
+        &agent_id,
+        &prompt_id,
+        RefusedTurnEnd::TaskBlocked,
+    );
+    assert_eq!(
+        owned
+            .agent_store
+            .get_agent(&agent_id)
+            .expect("home agent should exist")
+            .remote_execution()
+            .and_then(|binding| binding.active_worker_provider_run_id.clone()),
+        None,
+        "the refusal clears the run the agent held"
+    );
+}
+
 // The worker refuses the submission itself and the refusal's task block fails once: the home
 // finishes the committed refusal by itself, without a receipt retry or a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

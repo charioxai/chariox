@@ -247,7 +247,7 @@ impl KernelRuntimeState {
 
     /// The refused prompt is gone with its record: this run shows the refusal to the attached
     /// clients and writes its history even when none is captured, then finishes the record
-    /// (receipt, task, workflow node). What fails here is retried from the record.
+    /// (worker run, receipt, task, workflow node). What fails here is retried from the record.
     async fn end_rejected_remote_dispatch(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
@@ -261,11 +261,15 @@ impl KernelRuntimeState {
                 &failure.reason,
             );
         }
+        let (session_id, prompt_id) = (&settlement.session_id, settlement.prompt.id());
         let finished = match self
             .owned
-            .record_remote_dispatch_rejection_history(settlement)
+            .record_committed_remote_prompt_ending(session_id, prompt_id)
         {
-            Ok(()) => self.finish_remote_prompt_settlement(settlement).await,
+            Ok(()) => {
+                self.resume_remote_prompt_settlement(session_id, prompt_id)
+                    .await
+            }
             Err(error) => Err(error),
         };
         if let Err(error) = finished {

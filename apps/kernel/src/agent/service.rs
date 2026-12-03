@@ -1147,6 +1147,28 @@ impl AgentService {
         Ok(updated)
     }
 
+    /// Clears the agent's worker run if it is still exactly `provider_run_id`; false when no
+    /// run or another one is bound.
+    pub fn clear_remote_execution_active_worker_provider_run_id_if(
+        &mut self,
+        agent_id: &str,
+        provider_run_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let bound = self
+            .store
+            .get_mut(agent_id)
+            .ok_or_else(|| DaemonError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            })?
+            .remote_execution()
+            .and_then(|binding| binding.active_worker_provider_run_id.as_deref())
+            == Some(provider_run_id);
+        if bound {
+            self.set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
+        }
+        Ok(bound)
+    }
+
     pub fn clear_remote_execution(&mut self, agent_id: &str) -> Result<AgentInstance, DaemonError> {
         let agent = self
             .store
