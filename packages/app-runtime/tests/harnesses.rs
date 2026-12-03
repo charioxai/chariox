@@ -2,9 +2,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chariox_app_runtime::folder_grants::{CreateFolderGrant, FolderAccessMode, FolderGrantStore};
 use chariox_app_runtime::harnesses::{
@@ -1431,5 +1431,420 @@ fn cancel_run_while_wait_run_owns_process_never_syncs_staged_edits() {
     assert!(
         !staging_root.join(&handle.run_id).exists(),
         "cancelled run's staging directory must be cleaned up"
+    );
+}
+
+#[test]
+fn cancel_run_racing_at_publishing_boundary_reports_actual_workspace_synced() {
+    let tmp = TempDir::new("cancel-vs-publishing");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("notes");
+    let staging_root = tmp.path().join("staging");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("note.txt"), b"initial").unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Publish Race".to_string(),
+            root_path: workspace.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, staging_root).unwrap();
+    let handle = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id),
+            requires_write: true,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec![
+                "-c".to_string(),
+                "printf 'published-edit' > ./note.txt".to_string(),
+            ],
+            env: vec![],
+        })
+        .unwrap();
+
+    let entered_publishing = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_publishing = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_t = Arc::clone(&entered_publishing);
+    let release_t = Arc::clone(&release_publishing);
+    let sup_waiter = supervisor.clone();
+    let run_id_waiter = handle.run_id.clone();
+
+    let waiter = std::thread::spawn(move || {
+        sup_waiter.wait_run_with_publish_hook(&run_id_waiter, move || {
+            {
+                let (lock, cv) = &*entered_t;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (lock, cv) = &*release_t;
+            let mut go = lock.lock().unwrap();
+            while !*go {
+                go = cv.wait(go).unwrap();
+            }
+        })
+    });
+
+    // Wait until `wait_run` has transitioned into `Publishing` right before sync-back.
+    {
+        let (lock, cv) = &*entered_publishing;
+        let mut entered = lock.lock().unwrap();
+        while !*entered {
+            entered = cv.wait(entered).unwrap();
+        }
+    }
+
+    // Call `cancel_run` while `wait_run` is inside `Publishing`.
+    let sup_canceller = supervisor.clone();
+    let run_id_canceller = handle.run_id.clone();
+    let cancel_done = Arc::new(AtomicBool::new(false));
+    let cancel_done_t = Arc::clone(&cancel_done);
+    let canceller = std::thread::spawn(move || {
+        let res = sup_canceller.cancel_run(&run_id_canceller);
+        cancel_done_t.store(true, Ordering::SeqCst);
+        res
+    });
+
+    // `cancel_run` must wait on `Publishing` instead of immediately returning `workspace_synced: false`.
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !cancel_done.load(Ordering::SeqCst),
+        "cancel_run must wait for in-flight Publishing instead of returning early"
+    );
+
+    // Let publication finish.
+    {
+        let (lock, cv) = &*release_publishing;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let wait_out = waiter.join().unwrap().unwrap();
+    let cancel_out = canceller.join().unwrap().unwrap();
+
+    assert_eq!(
+        fs::read(workspace.join("note.txt")).unwrap(),
+        b"published-edit",
+        "workspace edit must be published to host"
+    );
+    assert_eq!(
+        cancel_out.workspace_synced, wait_out.workspace_synced,
+        "cancel_run racing with Publishing must report the actual workspace_synced outcome"
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        cancel_out.workspace_synced,
+        "on macOS sync-back, cancel_run losing to Publishing must report workspace_synced == true"
+    );
+}
+
+#[test]
+fn unrelated_process_with_cwd_in_staging_is_never_signalled_on_teardown() {
+    let tmp = TempDir::new("unrelated-cwd-safe");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("workspace");
+    let staging_root = tmp.path().join("staging");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&staging_root).unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Unrelated CWD".to_string(),
+            root_path: workspace.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, staging_root.clone()).unwrap();
+    let handle = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id.clone()),
+            requires_write: true,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec!["-c".to_string(), "exec sleep 30".to_string()],
+            env: vec![],
+        })
+        .unwrap();
+
+    // Choose the run's staging dir on macOS (or staging_root on Linux) as the CWD of an
+    // completely unrelated process (simulating an owner's terminal/editor inspecting staging).
+    let unrelated_cwd = if staging_root.join(&handle.run_id).is_dir() {
+        staging_root.join(&handle.run_id)
+    } else {
+        staging_root.clone()
+    };
+    let mut unrelated = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .current_dir(&unrelated_cwd)
+        .spawn()
+        .expect("spawn unrelated process with cwd in staging");
+    let unrelated_pid = unrelated.id();
+
+    let receipt = supervisor.revoke_grant("owner-1", &grant.grant_id).unwrap();
+    assert_eq!(receipt.terminated_runs, 1);
+    assert!(
+        !process_exists(handle.pid),
+        "harness process must be terminated by revocation"
+    );
+
+    // The unrelated process whose cwd is inside staging must NEVER be signalled!
+    let still_running = unrelated.try_wait().unwrap().is_none();
+    assert!(
+        still_running && process_exists(unrelated_pid),
+        "unrelated process PID {unrelated_pid} with cwd under staging must NEVER be signalled!"
+    );
+
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+}
+
+#[test]
+fn harness_launched_on_short_lived_thread_survives_thread_exit_and_is_waited_and_revoked() {
+    let tmp = TempDir::new("short-lived-launcher-thread");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("workspace");
+    let staging_root = tmp.path().join("staging");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Thread Lifetime".to_string(),
+            root_path: workspace.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, staging_root).unwrap();
+
+    // Part 1: Launch on a short-lived thread that exits immediately; main thread waits for output.
+    let sup1 = supervisor.clone();
+    let gid1 = grant.grant_id.clone();
+    let handle1 = std::thread::spawn(move || {
+        sup1.launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(gid1),
+            requires_write: false,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec![
+                "-c".to_string(),
+                "sleep 0.2 && printf 'survived-launcher-thread-exit'".to_string(),
+            ],
+            env: vec![],
+        })
+        .unwrap()
+    })
+    .join()
+    .unwrap();
+    // Launching OS thread has completely exited! Wait briefly so any buggy PR_SET_PDEATHSIG
+    // would fire immediately.
+    std::thread::sleep(Duration::from_millis(80));
+    let out1 = supervisor.wait_run(&handle1.run_id).unwrap();
+    assert_eq!(out1.exit_code, Some(0));
+    assert_eq!(out1.stdout, b"survived-launcher-thread-exit");
+
+    // Part 2: Launch a long-lived harness on a short-lived thread that exits immediately,
+    // verify it stays alive after launcher thread exit, and verify revoke_grant kills it cleanly.
+    let sup2 = supervisor.clone();
+    let gid2 = grant.grant_id.clone();
+    let handle2 = std::thread::spawn(move || {
+        sup2.launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(gid2),
+            requires_write: false,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec!["-c".to_string(), "exec sleep 30".to_string()],
+            env: vec![],
+        })
+        .unwrap()
+    })
+    .join()
+    .unwrap();
+
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        process_exists(handle2.pid),
+        "harness PID {} must survive after its spawning OS thread exits",
+        handle2.pid
+    );
+
+    let receipt = supervisor.revoke_grant("owner-1", &grant.grant_id).unwrap();
+    assert_eq!(receipt.terminated_runs, 1);
+    assert!(!process_exists(handle2.pid));
+}
+
+#[test]
+fn overlapping_concurrent_launches_do_not_deadlock_on_inherited_pipes() {
+    let tmp = TempDir::new("overlapping-launches");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("workspace");
+    let staging_root = tmp.path().join("staging");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Overlap".to_string(),
+            root_path: workspace,
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, staging_root).unwrap();
+
+    // Launch A pauses at `pre_exec_hook` while its `exec_err_w` pipe is open in the parent.
+    let a_parked = Arc::new((Mutex::new(false), Condvar::new()));
+    let a_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let a_parked_t = Arc::clone(&a_parked);
+    let a_release_t = Arc::clone(&a_release);
+    let sup_a = supervisor.clone();
+    let gid_a = grant.grant_id.clone();
+
+    let launcher_a = std::thread::spawn(move || {
+        sup_a.launch_with_pre_exec_hook(
+            HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-code".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(gid_a),
+                requires_write: false,
+                app_data_dir: None,
+                program: sh_path(),
+                args: vec!["-c".to_string(), "printf 'launch-a-ok'".to_string()],
+                env: vec![],
+            },
+            move || {
+                {
+                    let (lock, cv) = &*a_parked_t;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (lock, cv) = &*a_release_t;
+                let mut go = lock.lock().unwrap();
+                while !*go {
+                    go = cv.wait(go).unwrap();
+                }
+            },
+        )
+    });
+
+    // Wait until Launch A is parked with its `exec_err` pipe open.
+    {
+        let (lock, cv) = &*a_parked;
+        let mut parked = lock.lock().unwrap();
+        while !*parked {
+            parked = cv.wait(parked).unwrap();
+        }
+    }
+
+    // Spawn long-lived Launch B while Launch A is parked. On Linux, Launch B's subreaper
+    // MUST close Launch A's inherited `exec_err_w` FD immediately after fork, otherwise
+    // Launch A's `release_exec()` would deadlock waiting for EOF until Launch B exits!
+    let handle_b = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id),
+            requires_write: false,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec!["-c".to_string(), "exec sleep 30".to_string()],
+            env: vec![],
+        })
+        .unwrap();
+
+    // Release Launch A while Launch B is still running!
+    let started = Instant::now();
+    {
+        let (lock, cv) = &*a_release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let handle_a = launcher_a.join().unwrap().unwrap();
+    let out_a = supervisor.wait_run(&handle_a.run_id).unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(out_a.exit_code, Some(0));
+    assert_eq!(out_a.stdout, b"launch-a-ok");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "Launch A blocked on overlapping Launch B ({elapsed:?})"
+    );
+    assert!(
+        process_exists(handle_b.pid),
+        "Launch B should still be running independently"
+    );
+
+    let _ = supervisor.cancel_run(&handle_b.run_id).unwrap();
+    assert!(!process_exists(handle_b.pid));
+}
+
+#[test]
+fn continuous_stdout_writer_descendant_does_not_stall_teardown() {
+    let tmp = TempDir::new("continuous-stdout");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let app_data = tmp.path().join("app-data");
+    let staging_root = tmp.path().join("staging");
+    fs::create_dir_all(&app_data).unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, staging_root).unwrap();
+    let handle = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::AppData,
+            grant_id: None,
+            requires_write: false,
+            app_data_dir: Some(app_data),
+            program: sh_path(),
+            args: vec![
+                "-c".to_string(),
+                // Background descendant blasts stdout continuously while direct child exits quickly.
+                "(while true; do printf '0123456789abcdef0123456789abcdef\n'; done) & sleep 0.05"
+                    .to_string(),
+            ],
+            env: vec![],
+        })
+        .unwrap();
+
+    let started = Instant::now();
+    let out = supervisor.wait_run(&handle.run_id).unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(out.exit_code, Some(0));
+    assert!(
+        !out.stdout.is_empty(),
+        "expected bounded capture from continuous stdout writer"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "wait_run stalled against continuous stdout writer ({elapsed:?})"
+    );
+    assert!(
+        live_descendant_pids_in_group(handle.pid).is_empty(),
+        "continuous stdout writer descendant must be terminated before wait_run returns"
     );
 }

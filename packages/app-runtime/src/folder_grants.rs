@@ -48,6 +48,14 @@ pub enum FolderGrantError {
     FileNotFound,
     #[error("CONFLICT: target '{path}' changed concurrently on host ({reason})")]
     Conflict { path: String, reason: String },
+    #[error("PUBLISHED_RECOVERY_PRESERVED: target '{path}' changed concurrently on host; displaced host file preserved at '{recovery_path}' ({reason})")]
+    PublishedRecoveryPreserved {
+        path: String,
+        recovery_path: String,
+        reason: String,
+    },
+    #[error("UNSUPPORTED_ATOMIC_CAS: {0}")]
+    UnsupportedAtomicCas(String),
     #[error("PUBLISHED_SYNC_UNCERTAIN: {0}")]
     PublishedSyncUncertain(String),
     #[error("INVALID_GRANT: {0}")]
@@ -71,6 +79,8 @@ impl FolderGrantError {
             Self::UnsafeEntry(_) => "UNSAFE_ENTRY",
             Self::FileNotFound => "FILE_NOT_FOUND",
             Self::Conflict { .. } => "CONFLICT",
+            Self::PublishedRecoveryPreserved { .. } => "PUBLISHED_RECOVERY_PRESERVED",
+            Self::UnsupportedAtomicCas(_) => "UNSUPPORTED_ATOMIC_CAS",
             Self::PublishedSyncUncertain(_) => "PUBLISHED_SYNC_UNCERTAIN",
             Self::InvalidGrant(_) => "INVALID_GRANT",
             Self::Database(_) => "DATABASE_ERROR",
@@ -79,9 +89,12 @@ impl FolderGrantError {
     }
 
     /// Returns true if the filesystem mutation already crossed publication (`renameat`/`unlinkat`)
-    /// and only the subsequent durability sync failed.
+    /// and only the subsequent durability sync or conflict recovery remained.
     pub fn is_post_publish_uncertain(&self) -> bool {
-        matches!(self, Self::PublishedSyncUncertain(_))
+        matches!(
+            self,
+            Self::PublishedSyncUncertain(_) | Self::PublishedRecoveryPreserved { .. }
+        )
     }
 }
 
@@ -418,6 +431,7 @@ impl FolderGrantStore {
             ExpectedBase::Any,
             || Ok(()),
             || Ok(()),
+            || {},
         )
     }
 
@@ -446,6 +460,7 @@ impl FolderGrantStore {
             expected,
             || Ok(()),
             || Ok(()),
+            || {},
         )
     }
 
@@ -472,6 +487,7 @@ impl FolderGrantStore {
             ExpectedBase::Any,
             before_publish,
             || Ok(()),
+            || {},
         )
     }
 
@@ -499,12 +515,13 @@ impl FolderGrantStore {
             ExpectedBase::Any,
             || Ok(()),
             inside_boundary_before_rename,
+            || {},
         )
     }
 
     /// Testable CAS variant exposing a hook right between base-hash pre-check and the final
-    /// atomic publication syscall (`linkat` / `RENAME_SWAP` / `RENAME_EXCHANGE`) to prove
-    /// concurrent native host edits inside the publication gap are detected and preserved.
+    /// atomic publication syscall (`RENAME_NOREPLACE`/`linkat` or `RENAME_SWAP`/`RENAME_EXCHANGE`)
+    /// to prove concurrent native host edits inside the publication gap are detected and preserved.
     #[allow(clippy::too_many_arguments)]
     pub fn write_file_if_base_matches_with_boundary_hook<F>(
         &self,
@@ -532,11 +549,44 @@ impl FolderGrantStore {
             expected,
             || Ok(()),
             inside_boundary_before_publish,
+            || {},
+        )
+    }
+
+    /// Testable CAS variant exposing BOTH a pre-exchange hook and a post-exchange hook
+    /// (between the atomic swap and restore check) to prove a displaced host file is NEVER
+    /// unlinked when another host edit arrives in the post-exchange window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_file_if_base_matches_with_post_exchange_hook<FPre, FPost>(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        bytes: &[u8],
+        expected_base_sha256: [u8; 32],
+        before_exchange: FPre,
+        after_exchange: FPost,
+    ) -> Result<()>
+    where
+        FPre: FnOnce() -> Result<()>,
+        FPost: FnOnce(),
+    {
+        self.write_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            bytes,
+            ExpectedBase::PresentHash(expected_base_sha256),
+            || Ok(()),
+            before_exchange,
+            after_exchange,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_file_internal<FPre, FBoundary>(
+    fn write_file_internal<FPre, FBoundary, FPostExchange>(
         &self,
         owner_id: &str,
         installation_id: &str,
@@ -546,10 +596,12 @@ impl FolderGrantStore {
         expected_base: ExpectedBase,
         before_publish: FPre,
         inside_boundary_before_rename: FBoundary,
+        after_exchange: FPostExchange,
     ) -> Result<()>
     where
         FPre: FnOnce() -> Result<()>,
         FBoundary: FnOnce() -> Result<()>,
+        FPostExchange: FnOnce(),
     {
         let record = self.require_active(owner_id, installation_id, grant_id)?;
         if record.access_mode != FolderAccessMode::ReadWrite {
@@ -608,6 +660,7 @@ impl FolderGrantStore {
                 expected_base,
                 self.quotas.max_file_bytes,
                 inside_boundary_before_rename,
+                after_exchange,
             )
         })();
 
@@ -643,6 +696,7 @@ impl FolderGrantStore {
             rel_path,
             ExpectedBase::Any,
             || Ok(()),
+            || {},
         )
     }
 
@@ -663,6 +717,7 @@ impl FolderGrantStore {
             rel_path,
             ExpectedBase::PresentHash(expected_base_sha256),
             || Ok(()),
+            || {},
         )
     }
 
@@ -687,6 +742,37 @@ impl FolderGrantStore {
             rel_path,
             ExpectedBase::PresentHash(expected_base_sha256),
             inside_boundary_before_unlink,
+            || {},
+        )
+    }
+
+    /// Testable CAS removal variant exposing BOTH a pre-quarantine hook and a post-quarantine
+    /// hook (between `renameat(leaf -> quarantine)` and restore `linkat`) to prove a quarantined
+    /// host edit is preserved under a recovery name instead of unlinked when another host file
+    /// appears at `leaf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn remove_file_if_base_matches_with_post_quarantine_hook<FPre, FPost>(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        expected_base_sha256: [u8; 32],
+        before_quarantine: FPre,
+        after_quarantine: FPost,
+    ) -> Result<()>
+    where
+        FPre: FnOnce() -> Result<()>,
+        FPost: FnOnce(),
+    {
+        self.remove_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            ExpectedBase::PresentHash(expected_base_sha256),
+            before_quarantine,
+            after_quarantine,
         )
     }
 
@@ -710,20 +796,24 @@ impl FolderGrantStore {
             rel_path,
             ExpectedBase::Any,
             inside_boundary_before_unlink,
+            || {},
         )
     }
 
-    fn remove_file_internal<F>(
+    #[allow(clippy::too_many_arguments)]
+    fn remove_file_internal<FPre, FPost>(
         &self,
         owner_id: &str,
         installation_id: &str,
         grant_id: &str,
         rel_path: &str,
         expected_base: ExpectedBase,
-        inside_boundary_before_unlink: F,
+        inside_boundary_before_unlink: FPre,
+        after_quarantine: FPost,
     ) -> Result<()>
     where
-        F: FnOnce() -> Result<()>,
+        FPre: FnOnce() -> Result<()>,
+        FPost: FnOnce(),
     {
         let _inst_guard = self
             .fence
@@ -746,6 +836,7 @@ impl FolderGrantStore {
             expected_base,
             self.quotas.max_file_bytes,
             inside_boundary_before_unlink,
+            after_quarantine,
         )
     }
 }

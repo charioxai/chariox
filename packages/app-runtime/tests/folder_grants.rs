@@ -1064,3 +1064,130 @@ fn broker_cas_atomic_syscalls_preserve_host_edits_inside_publication_gap() {
         "unexpected leftover temp files after conflict recovery: {leftovers:?}"
     );
 }
+
+#[test]
+fn cas_post_exchange_and_post_quarantine_preserve_displaced_host_files_without_unlinking() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new("cas-recovery-preserve");
+    let granted = tmp.path().join("workspace");
+    fs::create_dir_all(&granted).unwrap();
+    fs::write(granted.join("swap.md"), b"v1-base").unwrap();
+    fs::write(granted.join("del.md"), b"v1-base").unwrap();
+    let v1_hash: [u8; 32] = Sha256::digest(b"v1-base").into();
+
+    let store = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let grant = store
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-1".to_string(),
+            label: "CAS Recovery".to_string(),
+            root_path: granted.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    // Case 1: Post-exchange race — host edits `swap.md` to v2 before the atomic exchange,
+    // and then another host save replaces `swap.md` with v3 right AFTER the exchange (before
+    // the restore check). Neither v3 nor the displaced v2 host inode may be lost or unlinked.
+    let swap_target_pre = granted.join("swap.md");
+    let swap_target_post = granted.join("swap.md");
+    let swap_tmp_post = granted.join("host-v3.tmp");
+    let err = store
+        .write_file_if_base_matches_with_post_exchange_hook(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "swap.md",
+            b"harness-v2",
+            v1_hash,
+            move || {
+                fs::write(&swap_target_pre, b"host-v2-displaced").unwrap();
+                Ok(())
+            },
+            move || {
+                fs::write(&swap_tmp_post, b"host-v3-newer").unwrap();
+                fs::rename(&swap_tmp_post, &swap_target_post).unwrap();
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "PUBLISHED_RECOVERY_PRESERVED");
+    assert!(err.is_post_publish_uncertain());
+    let recovery_path = match err {
+        FolderGrantError::PublishedRecoveryPreserved {
+            path,
+            recovery_path,
+            ..
+        } => {
+            assert_eq!(path, "swap.md");
+            recovery_path
+        }
+        other => panic!("expected PublishedRecoveryPreserved, got {other:?}"),
+    };
+    assert_eq!(
+        fs::read(granted.join("swap.md")).unwrap(),
+        b"host-v3-newer",
+        "newer host file at live path must remain untouched"
+    );
+    assert_eq!(
+        fs::read(granted.join(&recovery_path)).unwrap(),
+        b"host-v2-displaced",
+        "displaced host edit must be preserved under recovery path (never unlinked by Drop)"
+    );
+
+    // Case 2: Post-quarantine race — host edits `del.md` to v2 before quarantine rename, and
+    // then another host save creates v3 at `del.md` right AFTER quarantine (before restore linkat).
+    // Neither v3 nor the quarantined v2 host edit may be lost or unlinked.
+    let del_target_pre = granted.join("del.md");
+    let del_target_post = granted.join("del.md");
+    let err = store
+        .remove_file_if_base_matches_with_post_quarantine_hook(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "del.md",
+            v1_hash,
+            move || {
+                fs::write(&del_target_pre, b"host-v2-quarantined").unwrap();
+                Ok(())
+            },
+            move || {
+                fs::write(&del_target_post, b"host-v3-recreated").unwrap();
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "PUBLISHED_RECOVERY_PRESERVED");
+    let del_recovery = match err {
+        FolderGrantError::PublishedRecoveryPreserved {
+            path,
+            recovery_path,
+            ..
+        } => {
+            assert_eq!(path, "del.md");
+            recovery_path
+        }
+        other => panic!("expected PublishedRecoveryPreserved, got {other:?}"),
+    };
+    assert_eq!(
+        fs::read(granted.join("del.md")).unwrap(),
+        b"host-v3-recreated",
+        "recreated host file at live path must remain untouched"
+    );
+    assert_eq!(
+        fs::read(granted.join(&del_recovery)).unwrap(),
+        b"host-v2-quarantined",
+        "quarantined host edit must be preserved under recovery path (never unlinked)"
+    );
+
+    // Zero hidden `.chariox-stage-*` files left behind (displaced edits were moved to visible recovery paths).
+    let hidden_leftovers: Vec<String> = fs::read_dir(&granted)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(".chariox-stage-"))
+        .collect();
+    assert!(
+        hidden_leftovers.is_empty(),
+        "unexpected hidden temp files left behind: {hidden_leftovers:?}"
+    );
+}

@@ -52,21 +52,29 @@ pub(super) struct RootIdentity {
     pub stable_identity: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageCleanup {
+    /// `stage_dir/tmp_name` still refers to our own staged temp inode and may be unlinked on drop.
+    UnlinkStagedTemp,
+    /// `stage_dir/tmp_name` was published or swapped with a real host inode — NEVER unlink on drop!
+    Disarmed,
+}
+
 /// A staged temporary file written and fsynced inside the deepest existing ancestor
 /// directory of the granted root, before any missing subdirectories are created or
-/// `renameat` publishes it. Automatically unlinked on drop unless published.
+/// `renameat` publishes it. Automatically unlinked on drop ONLY while `cleanup` is armed.
 pub(super) struct StagedFileWrite {
     rel_path: String,
     stage_dir: OwnedFd,
     tmp_name: CString,
     missing_dirs: Vec<String>,
     leaf: String,
-    published: bool,
+    cleanup: StageCleanup,
 }
 
 impl Drop for StagedFileWrite {
     fn drop(&mut self) {
-        if !self.published {
+        if self.cleanup == StageCleanup::UnlinkStagedTemp {
             unsafe {
                 libc::unlinkat(self.stage_dir.as_raw_fd(), self.tmp_name.as_ptr(), 0);
             }
@@ -154,7 +162,7 @@ impl PinnedRootDir {
             tmp_name: tmp_c,
             missing_dirs,
             leaf,
-            published: false,
+            cleanup: StageCleanup::UnlinkStagedTemp,
         };
         let mut file = File::from(tmp_fd);
         file.write_all(bytes)?;
@@ -168,15 +176,17 @@ impl PinnedRootDir {
     /// after the caller has fenced active grant status and root identity, checks any
     /// CAS precondition, executes `renameat`, and distinguishes post-publication
     /// durability sync failures from pre-publication failures.
-    pub(super) fn publish_staged_write<F>(
+    pub(super) fn publish_staged_write<FPre, FPost>(
         &self,
         staged: &mut StagedFileWrite,
         expected_base: ExpectedBase,
         max_file_bytes: u64,
-        before_rename_inside_lock: F,
+        before_rename_inside_lock: FPre,
+        after_exchange: FPost,
     ) -> Result<()>
     where
-        F: FnOnce() -> Result<()>,
+        FPre: FnOnce() -> Result<()>,
+        FPost: FnOnce(),
     {
         let leaf_c = cstring_name(&staged.leaf)?;
         let (parent_fd, created_dirs) = if staged.missing_dirs.is_empty() {
@@ -225,38 +235,28 @@ impl PinnedRootDir {
                     return Err(map_errno(std::io::Error::last_os_error()));
                 }
                 // Publication crossed: the temp file is now live at the destination path.
-                staged.published = true;
+                staged.cleanup = StageCleanup::Disarmed;
             }
             ExpectedBase::Absent => {
-                // Atomic no-replace publication: even if a native host editor created `leaf`
-                // between the pre-check and this syscall, `linkat` fails atomically with EEXIST
-                // without overwriting a single byte of the host file.
-                publish_no_replace(
-                    staged.stage_dir.as_raw_fd(),
-                    &staged.tmp_name,
-                    parent_fd.as_raw_fd(),
-                    &leaf_c,
-                    &staged.rel_path,
-                )?;
-                staged.published = true;
+                // Strictly atomic no-replace publication (`renameat2(RENAME_NOREPLACE)` /
+                // `renameatx_np(RENAME_EXCL)` or `linkat`): fails with EEXIST if a host file
+                // appeared concurrently, and fails cleanly with `UnsupportedAtomicCas` if the
+                // filesystem lacks atomic no-replace (never non-atomically creating+copying).
+                publish_no_replace(staged, parent_fd.as_raw_fd(), &leaf_c)?;
             }
             ExpectedBase::PresentHash(expected_hash) => {
-                // Atomic swap-and-verify publication (`renameatx_np(RENAME_SWAP)` on macOS,
-                // `renameat2(RENAME_EXCHANGE)` on Linux, fallback link-backup on exotic FS):
-                // swaps `staged` and live `leaf` atomically so `staged.tmp_name` holds the
-                // exact host file that was at `leaf` at the instant of swap. If its hash
-                // differs from `expected_hash` (concurrent native editor edit!), we restore
-                // the host file back to `leaf` and surface `Conflict` without losing host data.
+                // Strictly atomic exchange (`renameat2(RENAME_EXCHANGE)` on Linux,
+                // `renameatx_np(RENAME_SWAP)` on macOS). Disarms `staged.cleanup` immediately
+                // once exchange moves the real host inode into `stage_dir/tmp_name` so Drop
+                // can NEVER unlink a displaced host file.
                 publish_swap_verified(
-                    staged.stage_dir.as_raw_fd(),
-                    &staged.tmp_name,
+                    staged,
                     parent_fd.as_raw_fd(),
                     &leaf_c,
-                    &staged.rel_path,
                     expected_hash,
                     max_file_bytes,
+                    after_exchange,
                 )?;
-                staged.published = true;
             }
         }
 
@@ -283,21 +283,24 @@ impl PinnedRootDir {
     {
         let mut staged = self.stage_file_write(rel_path, bytes)?;
         before_publish()?;
-        self.publish_staged_write(&mut staged, ExpectedBase::Any, u64::MAX, || Ok(()))
+        self.publish_staged_write(&mut staged, ExpectedBase::Any, u64::MAX, || Ok(()), || {})
     }
 
     /// Unlinks a regular file at `rel_path` strictly through the held parent descriptor,
     /// optionally verifying a CAS base hash via atomic quarantine-rename + post-rename hash
-    /// check so a concurrent native host edit is restored instead of lost.
-    pub(super) fn remove_file_checked<F>(
+    /// check so a concurrent native host edit is restored (or preserved under a visible
+    /// recovery filename if restore cannot clobber a newer host file) instead of ever lost.
+    pub(super) fn remove_file_checked<FPre, FPost>(
         &self,
         rel_path: &str,
         expected_base: ExpectedBase,
         max_file_bytes: u64,
-        before_unlink_inside_lock: F,
+        before_unlink_inside_lock: FPre,
+        after_quarantine: FPost,
     ) -> Result<()>
     where
-        F: FnOnce() -> Result<()>,
+        FPre: FnOnce() -> Result<()>,
+        FPost: FnOnce(),
     {
         let (parent_parts, leaf) = parse_file_components(rel_path)?;
         let parent_fd = self.open_subdir(&parent_parts)?;
@@ -320,7 +323,7 @@ impl PinnedRootDir {
             ExpectedBase::PresentHash(expected_hash) => {
                 // Quarantine `leaf` via atomic `renameat` before unlinking so if a native
                 // host editor modified `leaf` between the pre-check and this syscall, we
-                // detect the hash mismatch on the quarantined file and restore it to `leaf`.
+                // detect the hash mismatch on the quarantined file and restore or preserve it.
                 let quarantine = temp_stage_name();
                 let quarantine_c = cstring_name(&quarantine)?;
                 if unsafe {
@@ -334,6 +337,7 @@ impl PinnedRootDir {
                 {
                     return Err(map_errno(std::io::Error::last_os_error()));
                 }
+                after_quarantine();
                 let hash_matches =
                     match read_file_at(parent_fd.as_raw_fd(), &quarantine, max_file_bytes) {
                         Ok(bytes) => {
@@ -358,16 +362,26 @@ impl PinnedRootDir {
                         unsafe {
                             libc::unlinkat(parent_fd.as_raw_fd(), quarantine_c.as_ptr(), 0);
                         }
-                    } else {
-                        // A newer file already appeared at `leaf`; drop temporary quarantine
-                        // or leave newer host file untouched.
-                        let _ = unsafe {
-                            libc::unlinkat(parent_fd.as_raw_fd(), quarantine_c.as_ptr(), 0)
-                        };
+                        return Err(FolderGrantError::Conflict {
+                            path: rel_path.to_string(),
+                            reason: "file was modified concurrently on host before removal; host edit preserved".to_string(),
+                        });
                     }
-                    return Err(FolderGrantError::Conflict {
+                    // Restore could not re-link at `leaf` (e.g., a newer host file appeared at
+                    // `leaf`). NEVER unlink the quarantined host inode — preserve it under a
+                    // visible recovery filename and surface `PublishedRecoveryPreserved`.
+                    let recovery_path = preserve_displaced_host_file(
+                        parent_fd.as_raw_fd(),
+                        &quarantine_c,
+                        parent_fd.as_raw_fd(),
+                        &leaf,
+                        rel_path,
+                    );
+                    let _ = fsync_fd(parent_fd.as_raw_fd());
+                    return Err(FolderGrantError::PublishedRecoveryPreserved {
                         path: rel_path.to_string(),
-                        reason: "file was modified concurrently on host before removal; host edit preserved".to_string(),
+                        recovery_path,
+                        reason: "file was modified and replaced concurrently on host during removal; displaced host edit preserved".to_string(),
                     });
                 }
                 if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), quarantine_c.as_ptr(), 0) } != 0 {
@@ -386,7 +400,7 @@ impl PinnedRootDir {
 
     /// Unlinks a regular file at `rel_path` strictly through the held parent descriptor.
     pub fn remove_file(&self, rel_path: &str) -> Result<()> {
-        self.remove_file_checked(rel_path, ExpectedBase::Any, u64::MAX, || Ok(()))
+        self.remove_file_checked(rel_path, ExpectedBase::Any, u64::MAX, || Ok(()), || {})
     }
 
     fn open_subdir(&self, parts: &[String]) -> Result<OwnedFd> {
@@ -508,106 +522,122 @@ fn verify_expected_base_at(
 }
 
 /// Atomically publishes a newly created file without ever overwriting an existing target.
-/// Uses `linkat` (atomic `EEXIST` when a concurrent host editor created `leaf`) with an
-/// `O_CREAT | O_EXCL | O_NOFOLLOW` fallback for filesystems without hard links.
-fn publish_no_replace(
-    stage_dir: RawFd,
-    tmp_name: &CStr,
-    parent_fd: RawFd,
-    leaf_c: &CStr,
-    rel_path: &str,
-) -> Result<()> {
-    if unsafe { libc::linkat(stage_dir, tmp_name.as_ptr(), parent_fd, leaf_c.as_ptr(), 0) } == 0 {
+/// Uses `renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)` with an atomic `linkat`
+/// alternative; fails cleanly with `UnsupportedAtomicCas` if the filesystem supports neither
+/// (never falls back to non-atomic `O_CREAT|O_EXCL` create-and-copy).
+fn publish_no_replace(staged: &mut StagedFileWrite, parent_fd: RawFd, leaf_c: &CStr) -> Result<()> {
+    let stage_dir = staged.stage_dir.as_raw_fd();
+    match atomic_rename_noreplace(stage_dir, &staged.tmp_name, parent_fd, leaf_c) {
+        Ok(()) => {
+            staged.cleanup = StageCleanup::Disarmed;
+            return Ok(());
+        }
+        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
+            return Err(FolderGrantError::Conflict {
+                path: staged.rel_path.clone(),
+                reason: "file was created concurrently on host; host file preserved".to_string(),
+            });
+        }
+        Err(err) if is_rename_unsupported_errno(err.raw_os_error()) => {}
+        Err(err) => return Err(map_errno(err)),
+    }
+
+    if unsafe {
+        libc::linkat(
+            stage_dir,
+            staged.tmp_name.as_ptr(),
+            parent_fd,
+            leaf_c.as_ptr(),
+            0,
+        )
+    } == 0
+    {
+        staged.cleanup = StageCleanup::Disarmed;
         unsafe {
-            libc::unlinkat(stage_dir, tmp_name.as_ptr(), 0);
+            libc::unlinkat(stage_dir, staged.tmp_name.as_ptr(), 0);
         }
         return Ok(());
     }
     let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::EEXIST) => Err(FolderGrantError::Conflict {
-            path: rel_path.to_string(),
+    if err.raw_os_error() == Some(libc::EEXIST) {
+        Err(FolderGrantError::Conflict {
+            path: staged.rel_path.clone(),
             reason: "file was created concurrently on host; host file preserved".to_string(),
-        }),
-        Some(libc::EOPNOTSUPP | libc::EPERM | libc::EXDEV | libc::ENOSYS) => {
-            publish_no_replace_excl_copy(stage_dir, tmp_name, parent_fd, leaf_c, rel_path)
-        }
-        _ => Err(map_errno(err)),
+        })
+    } else if is_linkat_unsupported_errno(err.raw_os_error()) {
+        Err(FolderGrantError::UnsupportedAtomicCas(
+            "filesystem lacks atomic no-replace publication (RENAME_NOREPLACE/RENAME_EXCL/linkat)"
+                .to_string(),
+        ))
+    } else {
+        Err(map_errno(err))
     }
 }
 
-fn publish_no_replace_excl_copy(
-    stage_dir: RawFd,
-    tmp_name: &CStr,
-    parent_fd: RawFd,
-    leaf_c: &CStr,
-    rel_path: &str,
-) -> Result<()> {
-    let src_raw = unsafe {
-        libc::openat(
-            stage_dir,
-            tmp_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    let src_fd = wrap_fd(src_raw)?;
-    let dst_raw = unsafe {
-        libc::openat(
-            parent_fd,
-            leaf_c.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if dst_raw < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EEXIST) {
-            return Err(FolderGrantError::Conflict {
-                path: rel_path.to_string(),
-                reason: "file was created concurrently on host; host file preserved".to_string(),
-            });
-        }
-        return Err(map_open_nofollow_errno(err));
-    }
-    let dst_fd = unsafe { OwnedFd::from_raw_fd(dst_raw) };
-    let copy_res = (|| -> Result<()> {
-        let mut src = File::from(src_fd);
-        let mut dst = File::from(dst_fd);
-        std::io::copy(&mut src, &mut dst)?;
-        dst.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = copy_res {
-        unsafe {
-            libc::unlinkat(parent_fd, leaf_c.as_ptr(), 0);
-        }
-        return Err(err);
-    }
-    unsafe {
-        libc::unlinkat(stage_dir, tmp_name.as_ptr(), 0);
-    }
-    Ok(())
+fn is_notsup_errno(errno: i32) -> bool {
+    errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP
+}
+
+fn is_rename_unsupported_errno(errno: Option<i32>) -> bool {
+    matches!(
+        errno,
+        Some(e) if e == libc::ENOSYS || e == libc::EINVAL || is_notsup_errno(e)
+    )
+}
+
+fn is_linkat_unsupported_errno(errno: Option<i32>) -> bool {
+    matches!(
+        errno,
+        Some(e) if e == libc::EPERM || e == libc::EXDEV || e == libc::ENOSYS || is_notsup_errno(e)
+    )
+}
+
+fn is_exchange_unsupported_errno(errno: Option<i32>) -> bool {
+    matches!(
+        errno,
+        Some(e) if e == libc::ENOSYS || e == libc::EINVAL || e == libc::EXDEV || is_notsup_errno(e)
+    )
 }
 
 /// Atomically swaps `stage_dir/tmp_name` and `parent_fd/leaf_c` (`renameatx_np(RENAME_SWAP)`
 /// on macOS, `renameat2(RENAME_EXCHANGE)` on Linux), then verifies the swapped-out host file
-/// matches `expected_hash`. On any mismatch (concurrent native host edit in the TOCTOU window),
-/// swaps the host's exact file back into `leaf_c` and returns `FolderGrantError::Conflict`.
-fn publish_swap_verified(
-    stage_dir: RawFd,
-    tmp_name: &CStr,
+/// matches `expected_hash`.
+///
+/// Immediately disarms `staged.cleanup` once the atomic swap moves the real host inode into
+/// `stage_dir/tmp_name` so `StagedFileWrite::drop` can NEVER unlink a displaced host file.
+/// If a concurrent host edit is detected:
+/// - If `leaf_c` still points to `staged_ino` and the reverse swap succeeds, the host file is
+///   restored cleanly to `leaf_c` and `FolderGrantError::Conflict` is returned.
+/// - Otherwise (another host edit already replaced `leaf_c`, or reverse swap failed), the
+///   displaced host inode is moved non-clobberingly to a visible recovery filename
+///   (`<leaf>.chariox-conflict-<hex>`) and `FolderGrantError::PublishedRecoveryPreserved` is
+///   returned with BOTH host edits preserved.
+///
+/// Fails cleanly with `FolderGrantError::UnsupportedAtomicCas` if the filesystem does not
+/// support atomic exchange (no racy backup-rename fallback).
+fn publish_swap_verified<FPost>(
+    staged: &mut StagedFileWrite,
     parent_fd: RawFd,
     leaf_c: &CStr,
-    rel_path: &str,
     expected_hash: [u8; 32],
     max_file_bytes: u64,
-) -> Result<()> {
-    let staged_ino = fstatat_nofollow(stage_dir, tmp_name)?.st_ino;
-    match atomic_swap_entries(stage_dir, tmp_name, parent_fd, leaf_c) {
+    after_exchange: FPost,
+) -> Result<()>
+where
+    FPost: FnOnce(),
+{
+    let stage_dir = staged.stage_dir.as_raw_fd();
+    let staged_ino = fstatat_nofollow(stage_dir, &staged.tmp_name)?.st_ino;
+    match atomic_swap_entries(stage_dir, &staged.tmp_name, parent_fd, leaf_c) {
         Ok(()) => {
-            // `stage_dir/tmp_name` now holds the exact host file that was at `leaf_c`
-            // at the atomic instant of swap.
-            let hash_matches = match read_file_at_cstr(stage_dir, tmp_name, max_file_bytes) {
+            // CRITICAL: `stage_dir/tmp_name` now holds the displaced LIVE HOST FILE!
+            // Disarm temp-file drop cleanup immediately so no error/panic/early-return can
+            // ever unlink the host's file.
+            staged.cleanup = StageCleanup::Disarmed;
+            after_exchange();
+
+            let hash_matches = match read_file_at_cstr(stage_dir, &staged.tmp_name, max_file_bytes)
+            {
                 Ok(old_bytes) => {
                     let actual: [u8; 32] = Sha256::digest(&old_bytes).into();
                     actual == expected_hash
@@ -615,129 +645,190 @@ fn publish_swap_verified(
                 Err(_) => false,
             };
             if hash_matches {
+                // Displaced file matched the exact expected base hash; safe to remove old copy.
                 unsafe {
-                    libc::unlinkat(stage_dir, tmp_name.as_ptr(), 0);
+                    libc::unlinkat(stage_dir, staged.tmp_name.as_ptr(), 0);
                 }
                 return Ok(());
             }
-            // Concurrent host edit detected! Restore host's exact file to `leaf_c` if `leaf_c`
-            // still refers to our staged inode (never clobbering an even newer host file).
-            if let Ok(cur_leaf) = fstatat_nofollow(parent_fd, leaf_c) {
-                if cur_leaf.st_ino == staged_ino {
-                    let _ = atomic_swap_entries(stage_dir, tmp_name, parent_fd, leaf_c);
+
+            // Concurrent host edit detected! Restore host's exact file to `leaf_c` ONLY if
+            // `leaf_c` still holds our `staged_ino` (never clobbering an even newer host file).
+            let restored = match fstatat_nofollow(parent_fd, leaf_c) {
+                Ok(cur_leaf) if cur_leaf.st_ino == staged_ino => {
+                    atomic_swap_entries(stage_dir, &staged.tmp_name, parent_fd, leaf_c).is_ok()
                 }
+                _ => false,
+            };
+            if restored {
+                // Verify `stage_dir/tmp_name` once again refers to our own staged temp inode
+                // before re-arming Drop cleanup.
+                if fstatat_nofollow(stage_dir, &staged.tmp_name)
+                    .is_ok_and(|st| st.st_ino == staged_ino)
+                {
+                    staged.cleanup = StageCleanup::UnlinkStagedTemp;
+                }
+                return Err(FolderGrantError::Conflict {
+                    path: staged.rel_path.clone(),
+                    reason: "file was modified concurrently on host; host edit preserved"
+                        .to_string(),
+                });
             }
-            Err(FolderGrantError::Conflict {
-                path: rel_path.to_string(),
-                reason: "file was modified concurrently on host; host edit preserved".to_string(),
+
+            // Restore could not safely swap back (e.g., another concurrent host edit replaced
+            // `leaf_c` in the post-exchange window). NEVER unlink `stage_dir/tmp_name` — move
+            // the displaced host inode to a visible recovery path and keep cleanup disarmed.
+            let recovery_path = preserve_displaced_host_file(
+                stage_dir,
+                &staged.tmp_name,
+                parent_fd,
+                &staged.leaf,
+                &staged.rel_path,
+            );
+            let _ = fsync_fd(parent_fd);
+            if !staged.missing_dirs.is_empty() {
+                let _ = fsync_fd(stage_dir);
+            }
+            Err(FolderGrantError::PublishedRecoveryPreserved {
+                path: staged.rel_path.clone(),
+                recovery_path,
+                reason: "file was modified and replaced concurrently on host during CAS swap; displaced host edit preserved".to_string(),
             })
         }
         Err(err) if err.raw_os_error() == Some(libc::ENOENT) => Err(FolderGrantError::Conflict {
-            path: rel_path.to_string(),
+            path: staged.rel_path.clone(),
             reason: "file was deleted concurrently on host".to_string(),
         }),
-        Err(err)
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOSYS | libc::ENOTSUP | libc::EINVAL | libc::EXDEV)
-            ) =>
-        {
-            publish_backup_verified_fallback(
-                stage_dir,
-                tmp_name,
-                parent_fd,
-                leaf_c,
-                rel_path,
-                staged_ino,
-                expected_hash,
-                max_file_bytes,
-            )
+        Err(err) if is_exchange_unsupported_errno(err.raw_os_error()) => {
+            Err(FolderGrantError::UnsupportedAtomicCas(
+                "filesystem lacks atomic exchange (RENAME_EXCHANGE/RENAME_SWAP)".to_string(),
+            ))
         }
         Err(err) => Err(map_errno(err)),
     }
 }
 
-/// Fallback for filesystems without `RENAME_SWAP`/`RENAME_EXCHANGE`: links `leaf_c` to a
-/// temporary backup in `parent_fd` before `renameat`, verifies the backup hash afterward, and
-/// restores the backup if a concurrent in-place host edit occurred.
-#[allow(clippy::too_many_arguments)]
-fn publish_backup_verified_fallback(
-    stage_dir: RawFd,
-    tmp_name: &CStr,
+/// Moves a displaced host inode at `src_dir/src_name` non-clobberingly to a visible sibling
+/// recovery file (`<leaf>.chariox-conflict-<16hex>`) inside `parent_fd`. If renaming into
+/// `parent_fd` fails, leaves the displaced host inode untouched at `src_dir/src_name` and
+/// returns its relative/leaf name so zero host data is ever deleted.
+fn preserve_displaced_host_file(
+    src_dir: RawFd,
+    src_name: &CStr,
     parent_fd: RawFd,
-    leaf_c: &CStr,
+    leaf: &str,
     rel_path: &str,
-    staged_ino: libc::ino_t,
-    expected_hash: [u8; 32],
-    max_file_bytes: u64,
-) -> Result<()> {
-    let backup_name = temp_stage_name();
-    let backup_c = cstring_name(&backup_name)?;
-    if unsafe { libc::linkat(parent_fd, leaf_c.as_ptr(), parent_fd, backup_c.as_ptr(), 0) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
-            return Err(FolderGrantError::Conflict {
-                path: rel_path.to_string(),
-                reason: "file was deleted concurrently on host".to_string(),
-            });
+) -> String {
+    let recovery_leaf = conflict_recovery_name(leaf);
+    if let Ok(recovery_c) = cstring_name(&recovery_leaf) {
+        if atomic_rename_noreplace(src_dir, src_name, parent_fd, &recovery_c).is_ok() {
+            return sibling_rel_path(rel_path, &recovery_leaf);
         }
-        return Err(map_errno(err));
-    }
-
-    let pre_matches = match read_file_at_cstr(parent_fd, &backup_c, max_file_bytes) {
-        Ok(bytes) => {
-            let actual: [u8; 32] = Sha256::digest(&bytes).into();
-            actual == expected_hash
-        }
-        Err(_) => false,
-    };
-    if !pre_matches {
-        unsafe {
-            libc::unlinkat(parent_fd, backup_c.as_ptr(), 0);
-        }
-        return Err(FolderGrantError::Conflict {
-            path: rel_path.to_string(),
-            reason: "file was modified concurrently on host; host edit preserved".to_string(),
-        });
-    }
-
-    if unsafe { libc::renameat(stage_dir, tmp_name.as_ptr(), parent_fd, leaf_c.as_ptr()) } != 0 {
-        let err = std::io::Error::last_os_error();
-        unsafe {
-            libc::unlinkat(parent_fd, backup_c.as_ptr(), 0);
-        }
-        return Err(map_errno(err));
-    }
-
-    // Re-verify the detached backup inode after rename in case an in-place writer mutated it.
-    let post_matches = match read_file_at_cstr(parent_fd, &backup_c, max_file_bytes) {
-        Ok(bytes) => {
-            let actual: [u8; 32] = Sha256::digest(&bytes).into();
-            actual == expected_hash
-        }
-        Err(_) => false,
-    };
-    if !post_matches {
-        if let Ok(cur_leaf) = fstatat_nofollow(parent_fd, leaf_c) {
-            if cur_leaf.st_ino == staged_ino {
-                let _ = unsafe {
-                    libc::renameat(parent_fd, backup_c.as_ptr(), parent_fd, leaf_c.as_ptr())
-                };
+        if unsafe {
+            libc::linkat(
+                src_dir,
+                src_name.as_ptr(),
+                parent_fd,
+                recovery_c.as_ptr(),
+                0,
+            )
+        } == 0
+        {
+            unsafe {
+                libc::unlinkat(src_dir, src_name.as_ptr(), 0);
             }
+            return sibling_rel_path(rel_path, &recovery_leaf);
         }
-        unsafe {
-            libc::unlinkat(parent_fd, backup_c.as_ptr(), 0);
-        }
-        return Err(FolderGrantError::Conflict {
-            path: rel_path.to_string(),
-            reason: "file was modified concurrently on host; host edit preserved".to_string(),
-        });
     }
+    let fallback_leaf = src_name.to_string_lossy();
+    sibling_rel_path(rel_path, &fallback_leaf)
+}
 
-    unsafe {
-        libc::unlinkat(parent_fd, backup_c.as_ptr(), 0);
+fn conflict_recovery_name(leaf: &str) -> String {
+    let mut rnd = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut rnd);
+    let mut out = String::with_capacity(leaf.len() + 34);
+    out.push_str(leaf);
+    out.push_str(".chariox-conflict-");
+    for byte in rnd {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
     }
-    Ok(())
+    out
+}
+
+fn sibling_rel_path(rel_path: &str, new_leaf: &str) -> String {
+    match rel_path.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/{new_leaf}"),
+        None => new_leaf.to_string(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn atomic_rename_noreplace(
+    from_dir: RawFd,
+    from_name: &CStr,
+    to_dir: RawFd,
+    to_name: &CStr,
+) -> std::io::Result<()> {
+    extern "C" {
+        fn renameatx_np(
+            fromfd: libc::c_int,
+            from: *const libc::c_char,
+            tofd: libc::c_int,
+            to: *const libc::c_char,
+            flags: libc::c_uint,
+        ) -> libc::c_int;
+    }
+    const RENAME_EXCL: libc::c_uint = 0x0000_0004;
+    let rc = unsafe {
+        renameatx_np(
+            from_dir,
+            from_name.as_ptr(),
+            to_dir,
+            to_name.as_ptr(),
+            RENAME_EXCL,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn atomic_rename_noreplace(
+    from_dir: RawFd,
+    from_name: &CStr,
+    to_dir: RawFd,
+    to_name: &CStr,
+) -> std::io::Result<()> {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            from_dir,
+            from_name.as_ptr(),
+            to_dir,
+            to_name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn atomic_rename_noreplace(
+    _from_dir: RawFd,
+    _from_name: &CStr,
+    _to_dir: RawFd,
+    _to_name: &CStr,
+) -> std::io::Result<()> {
+    Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
 #[cfg(target_os = "macos")]

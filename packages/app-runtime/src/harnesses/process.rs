@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
@@ -17,6 +17,9 @@ const KILL_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const MAX_KILL_ROUNDS: usize = 200;
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const PIPE_POLL_SLICE_MS: libc::c_int = 25;
+const PIPE_POLL_BATCH_CHUNKS: usize = 16;
+const FINAL_DRAIN_MAX_BYTES: usize = 64 * 1024;
+const FINAL_DRAIN_MAX_TIME: Duration = Duration::from_millis(25);
 const MAX_CAPTURED_PIPE_BYTES: usize = 16 * 1024 * 1024;
 const DOMAIN_ENV_KEY: &str = "CHARIOX_HARNESS_DOMAIN";
 
@@ -39,7 +42,7 @@ struct ProcInfo {
 
 #[cfg(target_os = "linux")]
 struct LinuxCgroup {
-    dir: PathBuf,
+    dir: std::path::PathBuf,
 }
 
 #[cfg(target_os = "linux")]
@@ -98,8 +101,6 @@ struct ExecutionDomainState {
     #[cfg(target_os = "macos")]
     domain_env_marker: Vec<u8>,
     #[cfg(target_os = "macos")]
-    unique_workspace_dir: Option<PathBuf>,
-    #[cfg(target_os = "macos")]
     domain_pipe_handles: Vec<u64>,
     #[cfg(target_os = "macos")]
     _domain_pipe_r: Option<OwnedFd>,
@@ -111,9 +112,10 @@ struct ExecutionDomainState {
 /// - **Linux:** optional per-run cgroup v2 (`cgroup.procs` + `cgroup.kill`) layered with an
 ///   always-on per-run `PR_SET_CHILD_SUBREAPER` parent process so even double-forked /
 ///   `setsid()` descendants are kernel-enforced to reparent under `subreaper_pid` (never PID 1).
-/// - **macOS:** dedicated process group (`pgid == root_pid`) + transitive PPID closure +
-///   same-UID per-run `CHARIOX_HARNESS_DOMAIN` env marker (`KERN_PROCARGS2`) + Mode B unique
-///   staging working-directory match (`PROC_PIDVNODEPATHINFO`).
+/// - **macOS:** supervisor-owned verifiable signals ONLY (never matching unrelated processes by
+///   `cwd`): dedicated process group (`pgid == root_pid`), transitive PPID closure, inherited
+///   per-run kernel pipe handles (`PROC_PIDFDPIPEINFO`), and same-UID unguessable per-run
+///   `CHARIOX_HARNESS_DOMAIN` env marker (`KERN_PROCARGS2`).
 ///
 /// Signals individual verified positive PIDs only (zero group-kill or PID-reuse hazards).
 #[derive(Clone)]
@@ -147,7 +149,6 @@ impl ExecutionDomainHandle {
     fn new_unix(
         root_pid: u32,
         #[cfg(target_os = "macos")] domain_token: String,
-        #[cfg(target_os = "macos")] unique_workspace_dir: Option<PathBuf>,
         #[cfg(target_os = "macos")] domain_pipe_handles: Vec<u64>,
         #[cfg(target_os = "macos")] domain_pipe_r: Option<OwnedFd>,
     ) -> Self {
@@ -166,8 +167,6 @@ impl ExecutionDomainHandle {
                 root_pid,
                 #[cfg(target_os = "macos")]
                 domain_env_marker,
-                #[cfg(target_os = "macos")]
-                unique_workspace_dir,
                 #[cfg(target_os = "macos")]
                 domain_pipe_handles,
                 #[cfg(target_os = "macos")]
@@ -317,10 +316,10 @@ impl ExecutionDomainHandle {
         }
 
         // 5. macOS: catch detached/reparented (`setsid()` + double-fork) same-UID descendants
-        //    even across SIP binaries, `chdir("/")`, and `env -i` via:
-        //    (a) inherited per-run kernel pipe handles (`PROC_PIDFDPIPEINFO`),
-        //    (b) unique per-run `CHARIOX_HARNESS_DOMAIN` env marker (`KERN_PROCARGS2`), or
-        //    (c) Mode B unique staging working directory (`PROC_PIDVNODEPATHINFO`).
+        //    strictly via supervisor-owned, unforgeable domain signals (NEVER matching
+        //    unrelated processes by working directory):
+        //    (a) inherited per-run kernel pipe handles (`PROC_PIDFDPIPEINFO`), or
+        //    (b) unguessable 128-bit per-run `CHARIOX_HARNESS_DOMAIN` env marker (`KERN_PROCARGS2`).
         #[cfg(target_os = "macos")]
         {
             let self_uid = unsafe { libc::getuid() };
@@ -341,12 +340,6 @@ impl ExecutionDomainHandle {
                 }
                 if macos_pid_has_env_marker(pid, &state.domain_env_marker) {
                     domain_pids.insert(pid);
-                    continue;
-                }
-                if let Some(ws_dir) = &state.unique_workspace_dir {
-                    if macos_pid_cwd_under(pid, ws_dir) {
-                        domain_pids.insert(pid);
-                    }
                 }
             }
         }
@@ -457,6 +450,9 @@ fn read_fd_until_eof_or_stop(fd: OwnedFd, stop: &AtomicBool) -> Vec<u8> {
     let mut chunk = [0u8; 4096];
 
     loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let mut pfd = libc::pollfd {
             fd: raw,
             events: libc::POLLIN,
@@ -472,7 +468,12 @@ fn read_fd_until_eof_or_stop(fd: OwnedFd, stop: &AtomicBool) -> Vec<u8> {
         }
         if rc > 0 {
             let mut hit_eof = false;
-            loop {
+            // Read at most `PIPE_POLL_BATCH_CHUNKS` per poll slice and check `stop` before every
+            // `read()` so a continuous writer can never starve `stop` or stall teardown/Drop.
+            for _ in 0..PIPE_POLL_BATCH_CHUNKS {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let n = unsafe { libc::read(raw, chunk.as_mut_ptr().cast(), chunk.len()) };
                 if n > 0 {
                     let take = (n as usize).min(MAX_CAPTURED_PIPE_BYTES.saturating_sub(out.len()));
@@ -495,22 +496,26 @@ fn read_fd_until_eof_or_stop(fd: OwnedFd, stop: &AtomicBool) -> Vec<u8> {
                 }
             }
             if hit_eof {
-                break;
+                drop(fd);
+                return out;
             }
         }
-        if stop.load(Ordering::Acquire) {
-            // Final non-blocking drain of any already-buffered bytes before closing FD.
-            loop {
-                let n = unsafe { libc::read(raw, chunk.as_mut_ptr().cast(), chunk.len()) };
-                if n > 0 {
-                    let take = (n as usize).min(MAX_CAPTURED_PIPE_BYTES.saturating_sub(out.len()));
-                    if take > 0 {
-                        out.extend_from_slice(&chunk[..take]);
-                    }
-                } else {
-                    break;
-                }
+    }
+
+    // Strictly bounded final non-blocking drain (capped in BOTH bytes and wall-clock time)
+    // so a continuously writing descendant can never stall teardown or Drop.
+    let drain_deadline = Instant::now() + FINAL_DRAIN_MAX_TIME;
+    let mut drained_bytes = 0usize;
+    while drained_bytes < FINAL_DRAIN_MAX_BYTES && Instant::now() < drain_deadline {
+        let n = unsafe { libc::read(raw, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n > 0 {
+            let count = n as usize;
+            drained_bytes = drained_bytes.saturating_add(count);
+            let take = count.min(MAX_CAPTURED_PIPE_BYTES.saturating_sub(out.len()));
+            if take > 0 {
+                out.extend_from_slice(&chunk[..take]);
             }
+        } else {
             break;
         }
     }
@@ -524,7 +529,8 @@ fn drain_fd_nonblocking(fd: OwnedFd) -> Vec<u8> {
     set_fd_nonblocking(raw);
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
-    loop {
+    let deadline = Instant::now() + PIPE_DRAIN_TIMEOUT;
+    while Instant::now() < deadline {
         let n = unsafe { libc::read(raw, chunk.as_mut_ptr().cast(), chunk.len()) };
         if n > 0 {
             let take = (n as usize).min(MAX_CAPTURED_PIPE_BYTES.saturating_sub(out.len()));
@@ -579,6 +585,7 @@ mod platform {
         status_r: Option<OwnedFd>,
         stdout_r: Option<OwnedFd>,
         stderr_r: Option<OwnedFd>,
+        keepalive_w: Option<OwnedFd>,
         cgroup: Option<Arc<LinuxCgroup>>,
         reaped: bool,
     }
@@ -599,7 +606,8 @@ mod platform {
                 drop(err_r);
                 if got == 4 {
                     let errno = i32::from_ne_bytes(err_buf);
-                    waitpid_reap_ignore(self.subreaper_pid);
+                    let _ = waitpid_reap_status(self.subreaper_pid);
+                    self.keepalive_w.take();
                     self.reaped = true;
                     return Err(HarnessError::Io(io::Error::from_raw_os_error(errno)));
                 }
@@ -615,6 +623,7 @@ mod platform {
                 status_r: self.status_r.take(),
                 stdout_r: self.stdout_r.take(),
                 stderr_r: self.stderr_r.take(),
+                keepalive_w: self.keepalive_w.take(),
                 reaped: false,
                 domain,
             };
@@ -634,12 +643,13 @@ mod platform {
                 let _ = write_all_fd(w.as_raw_fd(), b"A");
                 drop(w);
             }
-            waitpid_reap_ignore(self.subreaper_pid);
+            let _ = waitpid_reap_status(self.subreaper_pid);
             self.reaped = true;
             self.exec_err_r.take();
             self.status_r.take();
             self.stdout_r.take();
             self.stderr_r.take();
+            self.keepalive_w.take();
             self.cgroup.take();
         }
     }
@@ -656,8 +666,20 @@ mod platform {
         status_r: Option<OwnedFd>,
         stdout_r: Option<OwnedFd>,
         stderr_r: Option<OwnedFd>,
+        keepalive_w: Option<OwnedFd>,
         reaped: bool,
         domain: ExecutionDomainHandle,
+    }
+
+    impl Drop for ManagedHarnessProcess {
+        fn drop(&mut self) {
+            if !self.reaped {
+                self.domain.terminate_all();
+                self.keepalive_w.take();
+                let _ = waitpid_reap_status(self.subreaper_pid);
+                self.reaped = true;
+            }
+        }
     }
 
     impl ManagedHarnessProcess {
@@ -672,6 +694,8 @@ mod platform {
         /// Waits for `H` to exit (`status_r` written by subreaper `S`), terminates any
         /// lingering/reparented descendants under `S`, reaps `S` (proving `ECHILD`, i.e.
         /// zero descendants remain), and collects stdout/stderr with a bounded drain timeout.
+        /// Fails loudly if `status_r` hits EOF without an explicit 4-byte child exit status
+        /// or if `S` itself exits abnormally.
         pub(in super::super) fn wait_output(&mut self) -> Result<ProcessOutput> {
             if self.reaped {
                 return Ok(ProcessOutput {
@@ -692,10 +716,26 @@ mod platform {
                 }
             }
 
+            if wstatus_opt.is_none() {
+                // Subreaper exited unexpectedly without reporting child status — terminate the
+                // entire execution domain (including root) and report teardown failure.
+                self.domain.terminate_all();
+                let _ = waitpid_reap_status(self.subreaper_pid);
+                self.keepalive_w.take();
+                self.reaped = true;
+                let _ = stdout_reader.map(|r| r.collect_bounded(PIPE_DRAIN_TIMEOUT));
+                let _ = stderr_reader.map(|r| r.collect_bounded(PIPE_DRAIN_TIMEOUT));
+                return Err(HarnessError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "harness subreaper exited unexpectedly before reporting child exit status",
+                )));
+            }
+
             // Terminate any lingering or reparented (`setsid()` / double-fork) descendants
             // still attached to our per-run subreaper before waiting for `S` to exit.
             self.domain.terminate_non_root_descendants();
-            waitpid_reap_ignore(self.subreaper_pid);
+            let subreaper_status = waitpid_reap_status(self.subreaper_pid);
+            self.keepalive_w.take();
             self.reaped = true;
 
             let stdout = stdout_reader
@@ -705,12 +745,19 @@ mod platform {
                 .map(|r| r.collect_bounded(PIPE_DRAIN_TIMEOUT))
                 .unwrap_or_default();
 
-            let (exit_code, signal) = wstatus_opt
-                .map(|raw| {
-                    let st = ExitStatus::from_raw(raw);
-                    (st.code(), st.signal())
-                })
-                .unwrap_or((None, None));
+            if let Some(sr_status) = subreaper_status {
+                if !sr_status.success() {
+                    return Err(HarnessError::Io(io::Error::other(format!(
+                        "harness subreaper exited abnormally (code={:?}, signal={:?})",
+                        sr_status.code(),
+                        sr_status.signal()
+                    ))));
+                }
+            }
+
+            let raw = wstatus_opt.expect("checked above");
+            let st = ExitStatus::from_raw(raw);
+            let (exit_code, signal) = (st.code(), st.signal());
 
             Ok(ProcessOutput {
                 exit_code,
@@ -733,7 +780,8 @@ mod platform {
                 });
             }
             self.domain.terminate_all();
-            waitpid_reap_ignore(self.subreaper_pid);
+            let _ = waitpid_reap_status(self.subreaper_pid);
+            self.keepalive_w.take();
             self.reaped = true;
 
             let mut wstatus_opt = None;
@@ -819,26 +867,22 @@ mod platform {
         let (barrier_r, barrier_w) = create_cloexec_pipe()?;
         let (status_r, status_w) = create_cloexec_pipe()?;
         let (exec_err_r, exec_err_w) = create_cloexec_pipe()?;
+        let (keepalive_r, keepalive_w) = create_cloexec_pipe()?;
         let ws_fd = dup_cloexec(workspace.workspace_fd())?;
         let dev_null_raw =
             unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         if dev_null_raw < 0 {
             return Err(HarnessError::Io(io::Error::last_os_error()));
         }
-        let dev_null = unsafe { OwnedFd::from_raw_fd(dev_null_raw) };
+        let dev_null = lift_fd_above_stdio(unsafe { OwnedFd::from_raw_fd(dev_null_raw) })?;
 
-        let stdout_r_raw = stdout_r.as_raw_fd();
         let stdout_w_raw = stdout_w.as_raw_fd();
-        let stderr_r_raw = stderr_r.as_raw_fd();
         let stderr_w_raw = stderr_w.as_raw_fd();
-        let ready_r_raw = ready_r.as_raw_fd();
         let ready_w_raw = ready_w.as_raw_fd();
         let barrier_r_raw = barrier_r.as_raw_fd();
-        let barrier_w_raw = barrier_w.as_raw_fd();
-        let status_r_raw = status_r.as_raw_fd();
         let status_w_raw = status_w.as_raw_fd();
-        let exec_err_r_raw = exec_err_r.as_raw_fd();
         let exec_err_w_raw = exec_err_w.as_raw_fd();
+        let keepalive_r_raw = keepalive_r.as_raw_fd();
         let ws_fd_raw = ws_fd.as_raw_fd();
         let dev_null_fd = dev_null.as_raw_fd();
 
@@ -849,18 +893,37 @@ mod platform {
 
         if sr_pid == 0 {
             // === Inside per-run subreaper process S ===
+            // NOTE: Never set `PR_SET_PDEATHSIG` here because Linux binds PDEATHSIG to the
+            // spawning OS thread (not the process), which would kill S as soon as a short-lived
+            // launcher thread exits. Instead, S monitors the parent-owned `keepalive_r` pipe
+            // (which delivers POLLHUP if the parent process dies or drops the run handle).
             unsafe {
                 let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
-                let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
                 let _ = libc::setpgid(0, 0);
 
-                // Close parent-side pipe ends immediately.
-                libc::close(stdout_r_raw);
-                libc::close(stderr_r_raw);
-                libc::close(ready_r_raw);
-                libc::close(barrier_w_raw);
-                libc::close(status_r_raw);
-                libc::close(exec_err_r_raw);
+                // Close EVERY inherited FD outside this launch's explicit allowlist (including
+                // concurrent launches' CLOEXEC pipes, DB handles, sockets, etc.) because S does
+                // not call execve().
+                close_all_fds_except(&[
+                    dev_null_fd,
+                    stdout_w_raw,
+                    stderr_w_raw,
+                    ready_w_raw,
+                    barrier_r_raw,
+                    status_w_raw,
+                    exec_err_w_raw,
+                    keepalive_r_raw,
+                    ws_fd_raw,
+                ]);
+
+                // Block SIGCHLD and create a signalfd so S can poll both child exits and
+                // parent keepalive EOF without busy-waiting.
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                let mut old_mask: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut mask);
+                libc::sigaddset(&mut mask, libc::SIGCHLD);
+                let _ = libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut old_mask);
+                let sigfd_raw = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
 
                 let h_pid = libc::fork();
                 if h_pid < 0 {
@@ -873,7 +936,12 @@ mod platform {
 
                 if h_pid == 0 {
                     // === Inside harness child H ===
+                    let _ = libc::sigprocmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+                    if sigfd_raw >= 0 {
+                        libc::close(sigfd_raw);
+                    }
                     libc::close(status_w_raw);
+                    libc::close(keepalive_r_raw);
 
                     if libc::setpgid(0, 0) != 0 {
                         report_errno_and_exit(exec_err_w_raw, 126);
@@ -922,35 +990,100 @@ mod platform {
                 }
 
                 // === Back inside subreaper S ===
-                // Close every FD belonging only to H so S holds ZERO folder or pipe write FDs.
-                libc::close(ws_fd_raw);
-                libc::close(dev_null_fd);
-                libc::close(stdout_w_raw);
-                libc::close(stderr_w_raw);
-                libc::close(ready_w_raw);
-                libc::close(barrier_r_raw);
-                libc::close(exec_err_w_raw);
+                // Close EVERY FD except S's own status pipe, keepalive pipe, and signalfd so S
+                // holds ZERO folder, stdio, barrier, or concurrent-launch FDs.
+                if sigfd_raw >= 0 {
+                    close_all_fds_except(&[status_w_raw, keepalive_r_raw, sigfd_raw]);
+                } else {
+                    close_all_fds_except(&[status_w_raw, keepalive_r_raw]);
+                }
 
                 let mut reported_root = false;
+                let mut parent_gone = false;
                 loop {
-                    let mut wstatus: libc::c_int = 0;
-                    let reaped = libc::waitpid(-1, &mut wstatus, 0);
-                    if reaped == h_pid && !reported_root {
-                        let _ = write_all_fd(status_w_raw, &wstatus.to_ne_bytes());
-                        libc::close(status_w_raw);
-                        reported_root = true;
-                    } else if reaped < 0 {
+                    loop {
+                        let mut wstatus: libc::c_int = 0;
+                        let reaped = libc::waitpid(-1, &mut wstatus, libc::WNOHANG);
+                        if reaped > 0 {
+                            if reaped == h_pid && !reported_root {
+                                let _ = write_all_fd(status_w_raw, &wstatus.to_ne_bytes());
+                                libc::close(status_w_raw);
+                                reported_root = true;
+                            }
+                            continue;
+                        }
+                        if reaped == 0 {
+                            break;
+                        }
                         let err = io::Error::last_os_error();
                         if err.kind() == io::ErrorKind::Interrupted {
                             continue;
                         }
-                        break;
+                        // ECHILD: zero direct children or reparented descendants remain.
+                        if !reported_root {
+                            libc::close(status_w_raw);
+                        }
+                        libc::_exit(0);
+                    }
+
+                    if sigfd_raw >= 0 {
+                        let mut pfds = [
+                            libc::pollfd {
+                                fd: sigfd_raw,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: keepalive_r_raw,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        let nfds: libc::nfds_t = if parent_gone { 1 } else { 2 };
+                        let timeout_ms = if parent_gone { 50 } else { -1 };
+                        let rc = libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms);
+                        if rc > 0 {
+                            if (pfds[0].revents & libc::POLLIN) != 0 {
+                                let mut ssi = [0u8; 128];
+                                while libc::read(sigfd_raw, ssi.as_mut_ptr().cast(), ssi.len()) > 0
+                                {
+                                }
+                            }
+                            if !parent_gone
+                                && (pfds[1].revents
+                                    & (libc::POLLIN | libc::POLLHUP | libc::POLLERR))
+                                    != 0
+                            {
+                                parent_gone = true;
+                                libc::close(keepalive_r_raw);
+                                if !reported_root && h_pid > 1 {
+                                    libc::kill(h_pid, libc::SIGKILL);
+                                }
+                            }
+                        }
+                    } else {
+                        let mut pfd = libc::pollfd {
+                            fd: keepalive_r_raw,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let rc = if parent_gone {
+                            libc::poll(std::ptr::null_mut(), 0, 25)
+                        } else {
+                            libc::poll(&mut pfd, 1, 25)
+                        };
+                        if !parent_gone
+                            && rc > 0
+                            && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+                        {
+                            parent_gone = true;
+                            libc::close(keepalive_r_raw);
+                            if !reported_root && h_pid > 1 {
+                                libc::kill(h_pid, libc::SIGKILL);
+                            }
+                        }
                     }
                 }
-                if !reported_root {
-                    libc::close(status_w_raw);
-                }
-                libc::_exit(0);
             }
         }
 
@@ -964,6 +1097,7 @@ mod platform {
         drop(barrier_r);
         drop(status_w);
         drop(exec_err_w);
+        drop(keepalive_r);
 
         let mut pid_buf = [0u8; 4];
         let got = read_exact_fd(ready_r.as_raw_fd(), &mut pid_buf)?;
@@ -972,7 +1106,8 @@ mod platform {
             drop(barrier_w);
             let mut err_buf = [0u8; 4];
             let err_got = read_exact_fd(exec_err_r.as_raw_fd(), &mut err_buf).unwrap_or(0);
-            waitpid_reap_ignore(sr_pid);
+            let _ = waitpid_reap_status(sr_pid);
+            drop(keepalive_w);
             if err_got == 4 {
                 let errno = i32::from_ne_bytes(err_buf);
                 return Err(HarnessError::Io(io::Error::from_raw_os_error(errno)));
@@ -985,7 +1120,8 @@ mod platform {
         let raw_pid = libc::pid_t::from_ne_bytes(pid_buf);
         if raw_pid <= 1 {
             drop(barrier_w);
-            waitpid_reap_ignore(sr_pid);
+            let _ = waitpid_reap_status(sr_pid);
+            drop(keepalive_w);
             return Err(HarnessError::Io(io::Error::other(
                 "harness reported invalid child PID at barrier",
             )));
@@ -1001,9 +1137,133 @@ mod platform {
             status_r: Some(status_r),
             stdout_r: Some(stdout_r),
             stderr_r: Some(stderr_r),
+            keepalive_w: Some(keepalive_w),
             cgroup,
             reaped: false,
         })
+    }
+
+    unsafe fn close_all_fds_except(keep: &[RawFd]) {
+        let mut sorted = [0 as RawFd; 16];
+        let mut count = 0usize;
+        for &fd in keep {
+            if fd >= 0 && count < sorted.len() {
+                sorted[count] = fd;
+                count += 1;
+            }
+        }
+        for i in 1..count {
+            let key = sorted[i];
+            let mut j = i;
+            while j > 0 && sorted[j - 1] > key {
+                sorted[j] = sorted[j - 1];
+                j -= 1;
+            }
+            sorted[j] = key;
+        }
+        let mut uniq = 0usize;
+        for i in 0..count {
+            if uniq == 0 || sorted[i] != sorted[uniq - 1] {
+                sorted[uniq] = sorted[i];
+                uniq += 1;
+            }
+        }
+
+        let mut close_range_supported = true;
+        let mut next_lo: u32 = 0;
+        for &kept in &sorted[..uniq] {
+            let kept_u = kept as u32;
+            if next_lo < kept_u {
+                let rc = libc::syscall(
+                    libc::SYS_close_range,
+                    next_lo as libc::c_uint,
+                    (kept_u - 1) as libc::c_uint,
+                    0 as libc::c_uint,
+                );
+                if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
+                    close_range_supported = false;
+                    break;
+                }
+            }
+            next_lo = kept_u.saturating_add(1);
+        }
+        if close_range_supported {
+            let rc = libc::syscall(
+                libc::SYS_close_range,
+                next_lo as libc::c_uint,
+                u32::MAX as libc::c_uint,
+                0 as libc::c_uint,
+            );
+            if rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
+                return;
+            }
+        }
+
+        // Fallback for Linux < 5.9: scan `/proc/self/fd` using async-signal-safe `getdents64`.
+        let dir_fd = libc::open(
+            c"/proc/self/fd".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        );
+        if dir_fd >= 0 {
+            let mut buf = [0u8; 4096];
+            loop {
+                let nread =
+                    libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len());
+                if nread <= 0 {
+                    break;
+                }
+                let total = nread as usize;
+                let mut pos = 0usize;
+                while pos + 19 < total {
+                    let reclen = u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]) as usize;
+                    if reclen == 0 || pos + reclen > total {
+                        break;
+                    }
+                    let name_start = pos + 19;
+                    let mut name_end = name_start;
+                    while name_end < pos + reclen && buf[name_end] != 0 {
+                        name_end += 1;
+                    }
+                    if let Some(fd) = parse_ascii_fd(&buf[name_start..name_end]) {
+                        if fd != dir_fd && !sorted[..uniq].contains(&fd) {
+                            libc::close(fd);
+                        }
+                    }
+                    pos += reclen;
+                }
+            }
+            libc::close(dir_fd);
+            return;
+        }
+
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let max_fd = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+            (lim.rlim_cur as usize).min(65536) as RawFd
+        } else {
+            4096
+        };
+        for fd in 0..max_fd {
+            if !sorted[..uniq].contains(&fd) {
+                libc::close(fd);
+            }
+        }
+    }
+
+    fn parse_ascii_fd(bytes: &[u8]) -> Option<RawFd> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut val: i32 = 0;
+        for &b in bytes {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            val = val.checked_mul(10)?.checked_add((b - b'0') as i32)?;
+        }
+        Some(val)
     }
 
     unsafe fn report_errno_and_exit(err_w: RawFd, code: libc::c_int) -> ! {
@@ -1014,21 +1274,21 @@ mod platform {
         libc::_exit(code);
     }
 
-    fn waitpid_reap_ignore(pid: libc::pid_t) {
+    fn waitpid_reap_status(pid: libc::pid_t) -> Option<ExitStatus> {
         if pid <= 1 {
-            return;
+            return None;
         }
         loop {
             let mut status: libc::c_int = 0;
             let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
             if rc >= 0 {
-                return;
+                return Some(ExitStatus::from_raw(status));
             }
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return;
+            return None;
         }
     }
 }
@@ -1050,8 +1310,6 @@ mod platform {
         pid: u32,
         #[cfg(target_os = "macos")]
         domain_token: String,
-        #[cfg(target_os = "macos")]
-        unique_workspace_dir: Option<PathBuf>,
         #[cfg(target_os = "macos")]
         domain_pipe_r: Option<OwnedFd>,
         barrier_w: Option<OwnedFd>,
@@ -1102,8 +1360,6 @@ mod platform {
                 pid,
                 #[cfg(target_os = "macos")]
                 std::mem::take(&mut self.domain_token),
-                #[cfg(target_os = "macos")]
-                self.unique_workspace_dir.take(),
                 #[cfg(target_os = "macos")]
                 domain_pipe_handles,
                 #[cfg(target_os = "macos")]
@@ -1230,8 +1486,6 @@ mod platform {
     ) -> Result<ParkedHarness> {
         let domain_token = generate_domain_token();
         #[cfg(target_os = "macos")]
-        let unique_workspace_dir = workspace.staging_dir().map(Path::to_path_buf);
-        #[cfg(target_os = "macos")]
         let (domain_pipe_r, domain_pipe_w) = create_cloexec_pipe()?;
 
         let (ready_r, ready_w) = create_cloexec_pipe()?;
@@ -1343,8 +1597,6 @@ mod platform {
             pid: raw_pid as u32,
             #[cfg(target_os = "macos")]
             domain_token,
-            #[cfg(target_os = "macos")]
-            unique_workspace_dir,
             #[cfg(target_os = "macos")]
             domain_pipe_r: Some(domain_pipe_r),
             barrier_w: Some(barrier_w),
@@ -1620,44 +1872,6 @@ fn macos_pid_holds_domain_pipe(pid: u32, target_handles: &[u64]) -> bool {
     false
 }
 
-#[cfg(target_os = "macos")]
-fn macos_pid_cwd_under(pid: u32, unique_workspace_dir: &Path) -> bool {
-    let Ok(raw_pid) = libc::c_int::try_from(pid) else {
-        return false;
-    };
-    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::proc_pidinfo(
-            raw_pid,
-            libc::PROC_PIDVNODEPATHINFO,
-            0,
-            (&mut info as *mut libc::proc_vnodepathinfo).cast(),
-            std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int,
-        )
-    };
-    if rc <= 0 {
-        return false;
-    }
-    // `vip_path` is typed as `[[c_char; 32]; 32]` (1024 bytes = MAXPATHLEN) in `libc`.
-    let raw_bytes: &[u8] = unsafe {
-        std::slice::from_raw_parts(
-            info.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
-            std::mem::size_of_val(&info.pvi_cdir.vip_path),
-        )
-    };
-    let end = raw_bytes
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(raw_bytes.len());
-    if end == 0 {
-        return false;
-    }
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-    let cwd = Path::new(OsStr::from_bytes(&raw_bytes[..end]));
-    cwd.starts_with(unique_workspace_dir)
-}
-
 fn snapshot_processes() -> Option<BTreeMap<u32, ProcInfo>> {
     #[cfg(target_os = "linux")]
     {
@@ -1767,24 +1981,47 @@ fn generate_domain_token() -> String {
 
 fn create_cloexec_pipe() -> Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(HarnessError::Io(io::Error::last_os_error()));
-    }
-    for fd in fds {
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-            let err = io::Error::last_os_error();
-            unsafe {
-                libc::close(fds[0]);
-                libc::close(fds[1]);
-            }
-            return Err(HarnessError::Io(err));
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(HarnessError::Io(io::Error::last_os_error()));
         }
     }
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(HarnessError::Io(io::Error::last_os_error()));
+        }
+        for fd in fds {
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return Err(HarnessError::Io(err));
+            }
+        }
+    }
+    let r = lift_fd_above_stdio(unsafe { OwnedFd::from_raw_fd(fds[0]) })?;
+    let w = lift_fd_above_stdio(unsafe { OwnedFd::from_raw_fd(fds[1]) })?;
+    Ok((r, w))
+}
+
+fn lift_fd_above_stdio(fd: OwnedFd) -> Result<OwnedFd> {
+    if fd.as_raw_fd() >= 3 {
+        return Ok(fd);
+    }
+    let moved = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if moved < 0 {
+        return Err(HarnessError::Io(io::Error::last_os_error()));
+    }
+    drop(fd);
+    Ok(unsafe { OwnedFd::from_raw_fd(moved) })
 }
 
 fn dup_cloexec(fd: RawFd) -> Result<OwnedFd> {
-    let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
     if raw < 0 {
         return Err(HarnessError::Io(io::Error::last_os_error()));
     }
@@ -1837,4 +2074,84 @@ fn read_exact_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
         total += n as usize;
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_pipe_reader_stops_promptly_against_continuous_writer() {
+        let (r_fd, w_fd) = create_cloexec_pipe().expect("pipe");
+        let writer_stop = Arc::new(AtomicBool::new(false));
+        let writer_stop_bg = Arc::clone(&writer_stop);
+        let writer = std::thread::spawn(move || {
+            let payload = [b'A'; 4096];
+            while !writer_stop_bg.load(Ordering::Relaxed) {
+                let n = unsafe {
+                    libc::write(w_fd.as_raw_fd(), payload.as_ptr().cast(), payload.len())
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        });
+
+        let reader = BoundedPipeReader::spawn(r_fd);
+        let started = Instant::now();
+        let captured = reader.collect_bounded(Duration::from_millis(80));
+        let elapsed = started.elapsed();
+
+        writer_stop.store(true, Ordering::Relaxed);
+        let _ = writer.join();
+
+        assert!(
+            !captured.is_empty(),
+            "reader should capture bytes from continuous writer before stopping"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "BoundedPipeReader stalled on continuous writer ({elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn bounded_pipe_reader_drop_does_not_hang_against_continuous_writer() {
+        let (r_fd, w_fd) = create_cloexec_pipe().expect("pipe");
+        let writer_stop = Arc::new(AtomicBool::new(false));
+        let writer_stop_bg = Arc::clone(&writer_stop);
+        let writer = std::thread::spawn(move || {
+            let payload = [b'B'; 4096];
+            while !writer_stop_bg.load(Ordering::Relaxed) {
+                let n = unsafe {
+                    libc::write(w_fd.as_raw_fd(), payload.as_ptr().cast(), payload.len())
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        });
+
+        let reader = BoundedPipeReader::spawn(r_fd);
+        std::thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        drop(reader);
+        let elapsed = started.elapsed();
+
+        writer_stop.store(true, Ordering::Relaxed);
+        let _ = writer.join();
+
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "BoundedPipeReader::drop stalled on continuous writer ({elapsed:?})"
+        );
+    }
 }

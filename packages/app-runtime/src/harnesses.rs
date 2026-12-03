@@ -196,6 +196,34 @@ impl Drop for PendingLaunchGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+enum TerminalOutcome {
+    Output(HarnessRunOutput),
+    SyncConflict {
+        conflicted_paths: Vec<String>,
+        preserved_staging_dir: PathBuf,
+    },
+    GrantRevoked,
+    Failed(String),
+}
+
+impl TerminalOutcome {
+    fn to_result(&self) -> Result<HarnessRunOutput> {
+        match self {
+            Self::Output(out) => Ok(out.clone()),
+            Self::SyncConflict {
+                conflicted_paths,
+                preserved_staging_dir,
+            } => Err(HarnessError::SyncBackConflict {
+                conflicted_paths: conflicted_paths.clone(),
+                preserved_staging_dir: preserved_staging_dir.clone(),
+            }),
+            Self::GrantRevoked => Err(HarnessError::GrantRevoked),
+            Self::Failed(msg) => Err(HarnessError::Io(std::io::Error::other(msg.clone()))),
+        }
+    }
+}
+
 enum RunLifecycle {
     /// Registered under the grant slot with direct ownership of the parked child handle
     /// BEFORE the pre-`exec` barrier is released, so revocation can deterministically
@@ -210,14 +238,19 @@ enum RunLifecycle {
         process: ManagedHarnessProcess,
         workspace: PreparedWorkspace,
     },
-    /// `wait_run` owns `ManagedHarnessProcess` and is waiting for exit/reap; revocation
-    /// signals the entire execution domain via `domain` and waits on `lifecycle_cv` for `Reaped`.
+    /// `wait_run` owns `ManagedHarnessProcess` and is waiting for exit/reap; cancellation or
+    /// revocation signals the entire execution domain via `domain` and waits on `lifecycle_cv`
+    /// for `Reaped`.
     WaitingForReap { domain: ExecutionDomainHandle },
+    /// `wait_run` reaped the child and crossed the publication fence before any cancellation
+    /// or revocation won. Any concurrent `cancel_run` or `revoke_grant` waits for `Reaped`
+    /// and observes the true publication outcome.
+    Publishing,
     /// A teardown owner is currently aborting or terminating this run; other threads wait for `Reaped`.
     Terminating,
     /// Process and its entire execution domain are terminated, direct child is reaped, and
     /// staging has been cleaned up (or intentionally preserved on `SyncBackConflict`).
-    Reaped,
+    Reaped { outcome: Option<TerminalOutcome> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,9 +317,9 @@ impl ActiveRunState {
         }
     }
 
-    fn mark_reaped(&self) {
+    fn mark_reaped(&self, outcome: Option<TerminalOutcome>) {
         let mut lc = self.lifecycle.lock().expect("lifecycle lock poisoned");
-        *lc = RunLifecycle::Reaped;
+        *lc = RunLifecycle::Reaped { outcome };
         self.lifecycle_cv.notify_all();
     }
 
@@ -320,7 +353,19 @@ impl ActiveRunState {
                         drop(slot_guard);
                         parked.abort_before_exec();
                         workspace.cleanup();
-                        self.mark_reaped();
+                        self.mark_reaped(Some(if revoked {
+                            TerminalOutcome::GrantRevoked
+                        } else {
+                            TerminalOutcome::Output(HarnessRunOutput {
+                                run_id: self.run_id.clone(),
+                                exit_code: None,
+                                signal: Some(libc::SIGTERM),
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                terminated_by_revocation: false,
+                                workspace_synced: false,
+                            })
+                        }));
                         return Err(if revoked {
                             HarnessError::GrantRevoked
                         } else {
@@ -344,7 +389,7 @@ impl ActiveRunState {
                             drop(lc);
                             drop(slot_guard);
                             workspace.cleanup();
-                            self.mark_reaped();
+                            self.mark_reaped(Some(TerminalOutcome::Failed(err.to_string())));
                             return Err(err);
                         }
                     }
@@ -357,8 +402,8 @@ impl ActiveRunState {
                     lc = self.lifecycle_cv.wait(lc).expect("lifecycle lock poisoned");
                     drop(lc);
                 }
-                RunLifecycle::Reaped => {
-                    *lc = RunLifecycle::Reaped;
+                RunLifecycle::Reaped { outcome } => {
+                    *lc = RunLifecycle::Reaped { outcome };
                     return Err(HarnessError::GrantRevoked);
                 }
                 other => {
@@ -387,7 +432,19 @@ impl ActiveRunState {
                     drop(lc);
                     parked.abort_before_exec();
                     workspace.cleanup();
-                    self.mark_reaped();
+                    self.mark_reaped(Some(if by_revocation {
+                        TerminalOutcome::GrantRevoked
+                    } else {
+                        TerminalOutcome::Output(HarnessRunOutput {
+                            run_id: self.run_id.clone(),
+                            exit_code: None,
+                            signal: Some(libc::SIGTERM),
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            terminated_by_revocation: false,
+                            workspace_synced: false,
+                        })
+                    }));
                     return TeardownOutcome::AbortedBeforeExec;
                 }
                 RunLifecycle::Running {
@@ -395,9 +452,30 @@ impl ActiveRunState {
                     workspace,
                 } => {
                     drop(lc);
-                    let _ = process.terminate_and_wait();
+                    let proc_out = process.terminate_and_wait().ok();
                     workspace.cleanup();
-                    self.mark_reaped();
+                    self.mark_reaped(Some(if by_revocation {
+                        TerminalOutcome::GrantRevoked
+                    } else {
+                        TerminalOutcome::Output(HarnessRunOutput {
+                            run_id: self.run_id.clone(),
+                            exit_code: proc_out.as_ref().and_then(|o| o.exit_code),
+                            signal: proc_out
+                                .as_ref()
+                                .and_then(|o| o.signal)
+                                .or(Some(libc::SIGTERM)),
+                            stdout: proc_out
+                                .as_ref()
+                                .map(|o| o.stdout.clone())
+                                .unwrap_or_default(),
+                            stderr: proc_out
+                                .as_ref()
+                                .map(|o| o.stderr.clone())
+                                .unwrap_or_default(),
+                            terminated_by_revocation: false,
+                            workspace_synced: false,
+                        })
+                    }));
                     return TeardownOutcome::TerminatedRunning;
                 }
                 RunLifecycle::WaitingForReap { domain } => {
@@ -409,7 +487,7 @@ impl ActiveRunState {
                     // `wait_run` holds the unreaped Child, then wait until `wait_run` reaps it.
                     domain.terminate_all();
                     let mut lc_wait = self.lifecycle.lock().expect("lifecycle lock poisoned");
-                    while !matches!(*lc_wait, RunLifecycle::Reaped) {
+                    while !matches!(*lc_wait, RunLifecycle::Reaped { .. }) {
                         lc_wait = self
                             .lifecycle_cv
                             .wait(lc_wait)
@@ -417,12 +495,16 @@ impl ActiveRunState {
                     }
                     return TeardownOutcome::TerminatedRunning;
                 }
+                RunLifecycle::Publishing => {
+                    *lc = RunLifecycle::Publishing;
+                    lc = self.lifecycle_cv.wait(lc).expect("lifecycle lock poisoned");
+                }
                 RunLifecycle::Terminating => {
                     *lc = RunLifecycle::Terminating;
                     lc = self.lifecycle_cv.wait(lc).expect("lifecycle lock poisoned");
                 }
-                RunLifecycle::Reaped => {
-                    *lc = RunLifecycle::Reaped;
+                RunLifecycle::Reaped { outcome } => {
+                    *lc = RunLifecycle::Reaped { outcome };
                     return TeardownOutcome::AlreadyReaped;
                 }
             }
@@ -663,6 +745,21 @@ impl HarnessSupervisor {
     /// nor cancelled), and cleans up staging (preserving staging for recovery if
     /// `SyncBackConflict` is detected).
     pub fn wait_run(&self, run_id: &str) -> Result<HarnessRunOutput> {
+        self.wait_run_with_publish_hook(run_id, || {})
+    }
+
+    /// Testable variant of `wait_run` exposing a hook immediately AFTER transitioning the run
+    /// into `Publishing` (past the cancellation fence) and right BEFORE calling
+    /// `workspace.sync_back_if_needed`, to deterministically test `cancel_run` racing with
+    /// publication.
+    pub fn wait_run_with_publish_hook<F>(
+        &self,
+        run_id: &str,
+        before_sync_back: F,
+    ) -> Result<HarnessRunOutput>
+    where
+        F: FnOnce(),
+    {
         let run_state = self
             .runs
             .lock()
@@ -687,17 +784,38 @@ impl HarnessSupervisor {
             }
         };
 
-        let proc_out = process.wait_output()?;
-        // Fence cancellation and revocation under `run_state.lifecycle` before deciding
-        // whether to publish macOS staging changes back to the host folder.
-        let (revoked, cancelled) = {
-            let _lc = run_state.lifecycle.lock().expect("lifecycle lock poisoned");
-            (
-                run_state.terminated_by_revocation.load(Ordering::SeqCst),
-                run_state.cancelled.load(Ordering::SeqCst),
-            )
+        let proc_out = match process.wait_output() {
+            Ok(out) => out,
+            Err(err) => {
+                workspace.cleanup();
+                run_state.mark_reaped(Some(TerminalOutcome::Failed(err.to_string())));
+                self.remove_run_registration(&run_state.run_id, run_state.grant_id.as_deref());
+                return Err(err);
+            }
         };
-        let sync_result = if !revoked && !cancelled {
+
+        // Atomically order cancellation/revocation against sync-back publication inside
+        // `run_state.lifecycle`:
+        // - If neither revoked nor cancelled yet, transition `WaitingForReap -> Publishing`
+        //   so any subsequent `cancel_run` waits for publication to finish and observes the
+        //   true `workspace_synced` result instead of reporting `workspace_synced: false`.
+        // - If revoked or cancelled won first, transition to `Terminating` and skip sync-back.
+        let (revoked, should_publish) = {
+            let mut lc = run_state.lifecycle.lock().expect("lifecycle lock poisoned");
+            let revoked = run_state.terminated_by_revocation.load(Ordering::SeqCst);
+            let cancelled = run_state.cancelled.load(Ordering::SeqCst);
+            if !revoked && !cancelled {
+                *lc = RunLifecycle::Publishing;
+                run_state.lifecycle_cv.notify_all();
+                (false, true)
+            } else {
+                *lc = RunLifecycle::Terminating;
+                (revoked, false)
+            }
+        };
+
+        let sync_result = if should_publish {
+            before_sync_back();
             if let Some(grant_id) = &run_state.grant_id {
                 workspace.sync_back_if_needed(
                     &self.grants,
@@ -712,13 +830,42 @@ impl HarnessSupervisor {
             Ok(WorkspaceSyncOutcome::NotNeeded)
         };
 
-        // Preserve the staging directory when a concurrent host edit caused a sync-back
-        // conflict so the caller/user can recover the harness's work.
-        let preserve_staging = matches!(sync_result, Err(HarnessError::SyncBackConflict { .. }));
+        // Preserve the staging directory when a concurrent host edit, recovery-preserved
+        // CAS conflict, or unsupported-atomic-CAS error occurred so no work is ever lost.
+        let preserve_staging = matches!(
+            sync_result,
+            Err(HarnessError::SyncBackConflict { .. })
+                | Err(HarnessError::FolderGrant(
+                    FolderGrantError::UnsupportedAtomicCas(_)
+                        | FolderGrantError::PublishedRecoveryPreserved { .. }
+                ))
+        );
         if !preserve_staging {
             workspace.cleanup();
         }
-        run_state.mark_reaped();
+
+        let recorded_outcome = match &sync_result {
+            Ok(outcome) => TerminalOutcome::Output(HarnessRunOutput {
+                run_id: run_state.run_id.clone(),
+                exit_code: proc_out.exit_code,
+                signal: proc_out.signal,
+                stdout: proc_out.stdout.clone(),
+                stderr: proc_out.stderr.clone(),
+                terminated_by_revocation: revoked,
+                workspace_synced: matches!(outcome, WorkspaceSyncOutcome::Synced),
+            }),
+            Err(HarnessError::SyncBackConflict {
+                conflicted_paths,
+                preserved_staging_dir,
+            }) => TerminalOutcome::SyncConflict {
+                conflicted_paths: conflicted_paths.clone(),
+                preserved_staging_dir: preserved_staging_dir.clone(),
+            },
+            Err(HarnessError::GrantRevoked) => TerminalOutcome::GrantRevoked,
+            Err(err) => TerminalOutcome::Failed(err.to_string()),
+        };
+
+        run_state.mark_reaped(Some(recorded_outcome));
         self.remove_run_registration(&run_state.run_id, run_state.grant_id.as_deref());
         let synced = matches!(sync_result?, WorkspaceSyncOutcome::Synced);
 
@@ -734,8 +881,11 @@ impl HarnessSupervisor {
     }
 
     /// Terminates a single running harness and its entire descendant tree (`SIGTERM` -> `SIGKILL`
-    /// and `waitpid`), fences against sync-back publication even when `wait_run` already owns
-    /// the child, discards any unsynced staging changes, and cleans up staging.
+    /// and `waitpid`), strictly ordered with sync-back publication under `run_state.lifecycle`:
+    /// - If cancellation wins before `Publishing`, staged edits are never synced back and
+    ///   `workspace_synced: false` is reported.
+    /// - If `wait_run` already transitioned into `Publishing`, `cancel_run` waits for
+    ///   publication to complete and reports the actual terminal outcome (`workspace_synced`).
     pub fn cancel_run(&self, run_id: &str) -> Result<HarnessRunOutput> {
         let run_state = self
             .runs
@@ -745,48 +895,146 @@ impl HarnessSupervisor {
             .cloned()
             .ok_or(HarnessError::RunNotFound)?;
 
-        let owned = {
+        enum CancelAction {
+            AbortParked(ParkedHarness, PreparedWorkspace),
+            TerminateRunning(ManagedHarnessProcess, PreparedWorkspace),
+            SignalWaitingAndAwait(ExecutionDomainHandle),
+            AwaitTerminal,
+            AlreadyTerminal(Option<TerminalOutcome>),
+        }
+
+        let action = {
             let mut lc = run_state.lifecycle.lock().expect("lifecycle lock poisoned");
-            // Record cancellation under `run_state.lifecycle` BEFORE terminating so a
-            // concurrent `wait_run` waiter is guaranteed to observe `cancelled == true`
-            // and never sync staged edits back to the host folder.
-            run_state.cancelled.store(true, Ordering::SeqCst);
             match std::mem::replace(&mut *lc, RunLifecycle::Terminating) {
-                RunLifecycle::Running { process, workspace } => Some((process, workspace)),
-                other => {
-                    *lc = other;
-                    None
+                RunLifecycle::Parked { parked, workspace } => {
+                    run_state.cancelled.store(true, Ordering::SeqCst);
+                    CancelAction::AbortParked(parked, workspace)
+                }
+                RunLifecycle::Running { process, workspace } => {
+                    run_state.cancelled.store(true, Ordering::SeqCst);
+                    CancelAction::TerminateRunning(process, workspace)
+                }
+                RunLifecycle::WaitingForReap { domain } => {
+                    // Record cancellation BEFORE releasing `lifecycle` so `wait_run` is
+                    // guaranteed to observe `cancelled == true` and skip `Publishing`.
+                    run_state.cancelled.store(true, Ordering::SeqCst);
+                    *lc = RunLifecycle::WaitingForReap {
+                        domain: domain.clone(),
+                    };
+                    CancelAction::SignalWaitingAndAwait(domain)
+                }
+                RunLifecycle::Publishing => {
+                    // Publication already won the fence; wait for its true outcome.
+                    *lc = RunLifecycle::Publishing;
+                    CancelAction::AwaitTerminal
+                }
+                RunLifecycle::Terminating => {
+                    *lc = RunLifecycle::Terminating;
+                    CancelAction::AwaitTerminal
+                }
+                RunLifecycle::Reaped { outcome } => {
+                    *lc = RunLifecycle::Reaped {
+                        outcome: outcome.clone(),
+                    };
+                    CancelAction::AlreadyTerminal(outcome)
                 }
             }
         };
 
-        if let Some((mut process, workspace)) = owned {
-            let proc_out = process.terminate_and_wait()?;
-            workspace.cleanup();
-            run_state.mark_reaped();
-            self.remove_run_registration(&run_state.run_id, run_state.grant_id.as_deref());
-            return Ok(HarnessRunOutput {
-                run_id: run_state.run_id.clone(),
-                exit_code: proc_out.exit_code,
-                signal: proc_out.signal,
-                stdout: proc_out.stdout,
-                stderr: proc_out.stderr,
-                terminated_by_revocation: false,
-                workspace_synced: false,
-            });
-        }
+        let result = match action {
+            CancelAction::AbortParked(parked, workspace) => {
+                parked.abort_before_exec();
+                workspace.cleanup();
+                let out = HarnessRunOutput {
+                    run_id: run_state.run_id.clone(),
+                    exit_code: None,
+                    signal: Some(libc::SIGTERM),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    terminated_by_revocation: false,
+                    workspace_synced: false,
+                };
+                run_state.mark_reaped(Some(TerminalOutcome::Output(out.clone())));
+                Ok(out)
+            }
+            CancelAction::TerminateRunning(mut process, workspace) => {
+                let proc_out = process.terminate_and_wait()?;
+                workspace.cleanup();
+                let out = HarnessRunOutput {
+                    run_id: run_state.run_id.clone(),
+                    exit_code: proc_out.exit_code,
+                    signal: proc_out.signal,
+                    stdout: proc_out.stdout,
+                    stderr: proc_out.stderr,
+                    terminated_by_revocation: false,
+                    workspace_synced: false,
+                };
+                run_state.mark_reaped(Some(TerminalOutcome::Output(out.clone())));
+                Ok(out)
+            }
+            CancelAction::SignalWaitingAndAwait(domain) => {
+                domain.terminate_all();
+                let mut lc = run_state.lifecycle.lock().expect("lifecycle lock poisoned");
+                loop {
+                    if let RunLifecycle::Reaped { outcome } = &*lc {
+                        break match outcome {
+                            Some(t) => t.to_result(),
+                            None => Ok(HarnessRunOutput {
+                                run_id: run_state.run_id.clone(),
+                                exit_code: None,
+                                signal: Some(libc::SIGTERM),
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                terminated_by_revocation: false,
+                                workspace_synced: false,
+                            }),
+                        };
+                    }
+                    lc = run_state
+                        .lifecycle_cv
+                        .wait(lc)
+                        .expect("lifecycle lock poisoned");
+                }
+            }
+            CancelAction::AwaitTerminal => {
+                let mut lc = run_state.lifecycle.lock().expect("lifecycle lock poisoned");
+                loop {
+                    if let RunLifecycle::Reaped { outcome } = &*lc {
+                        break match outcome {
+                            Some(t) => t.to_result(),
+                            None => Ok(HarnessRunOutput {
+                                run_id: run_state.run_id.clone(),
+                                exit_code: None,
+                                signal: Some(libc::SIGTERM),
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                terminated_by_revocation: false,
+                                workspace_synced: false,
+                            }),
+                        };
+                    }
+                    lc = run_state
+                        .lifecycle_cv
+                        .wait(lc)
+                        .expect("lifecycle lock poisoned");
+                }
+            }
+            CancelAction::AlreadyTerminal(outcome) => match outcome {
+                Some(t) => t.to_result(),
+                None => Ok(HarnessRunOutput {
+                    run_id: run_state.run_id.clone(),
+                    exit_code: None,
+                    signal: Some(libc::SIGTERM),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    terminated_by_revocation: false,
+                    workspace_synced: false,
+                }),
+            },
+        };
 
-        run_state.force_terminate_and_await_reap(false);
         self.remove_run_registration(&run_state.run_id, run_state.grant_id.as_deref());
-        Ok(HarnessRunOutput {
-            run_id: run_state.run_id.clone(),
-            exit_code: None,
-            signal: Some(libc::SIGTERM),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            terminated_by_revocation: false,
-            workspace_synced: false,
-        })
+        result
     }
 
     /// Revokes a folder grant under the per-grant lock:
