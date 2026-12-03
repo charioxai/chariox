@@ -341,9 +341,84 @@
       }
     },
     {
+      "name": "mail_account_register",
+      "description": "Register or update a mail account profile pointing to an owner-bound Vault account label",
+      "effect": "person_confirmed",
+      "confirmationView": "mail_account_register_preview",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "email", "vaultAccountLabel", "imap", "smtp"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "email": { "type": "string", "minLength": 3, "maxLength": 256 },
+          "displayName": { "type": "string", "maxLength": 128 },
+          "color": { "type": "string", "maxLength": 32 },
+          "authKind": { "type": "string", "enum": ["app_password", "oauth2"] },
+          "vaultAccountLabel": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "vaultBindingId": { "type": "string", "maxLength": 64 },
+          "providerId": { "type": "string", "maxLength": 64 },
+          "imap": {
+            "type": "object",
+            "required": ["host", "port"],
+            "additionalProperties": false,
+            "properties": {
+              "host": { "type": "string" },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "tls": { "type": "boolean" },
+              "starttls": { "type": "boolean" },
+              "username": { "type": "string" }
+            }
+          },
+          "smtp": {
+            "type": "object",
+            "required": ["host", "port"],
+            "additionalProperties": false,
+            "properties": {
+              "host": { "type": "string" },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "tls": { "type": "boolean" },
+              "starttls": { "type": "boolean" },
+              "username": { "type": "string" },
+              "autoSentCopy": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "mail_account_remove",
+      "description": "Remove a mail account and its local cache",
+      "effect": "person_confirmed",
+      "confirmationView": "mail_account_remove_preview",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accountId"],
+        "properties": {
+          "accountId": { "type": "string", "minLength": 1, "maxLength": 64 }
+        }
+      }
+    },
+    {
+      "name": "mail_outbox_reconcile",
+      "description": "Reconcile interrupted outbox rows or retry queued messages",
+      "effect": "person_confirmed",
+      "confirmationView": "mail_outbox_reconcile_preview",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "resolveOutboxId": { "type": "string", "maxLength": 128 },
+          "resolution": { "type": "string", "enum": ["mark_sent", "discard", "send_again", "retry_rejected"] }
+        }
+      }
+    },
+    {
       "name": "mail_preferences",
-      "description": "Read or update Mail privacy and display preferences",
-      "effect": "write",
+      "description": "Read or update Mail privacy, display, and agent action permissions",
+      "effect": "person_confirmed",
+      "confirmationView": "mail_preferences_preview",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -361,7 +436,12 @@
               "swipeRight": { "type": "string" },
               "confirmDelete": { "type": "boolean" },
               "undoSendDelaySeconds": { "type": "integer" },
-              "theme": { "type": "string" }
+              "theme": { "type": "string" },
+              "disabledAgentActions": {
+                "type": "array",
+                "maxItems": 64,
+                "items": { "type": "string", "maxLength": 64 }
+              }
             }
           }
         }

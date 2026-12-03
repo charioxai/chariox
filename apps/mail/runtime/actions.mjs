@@ -54,7 +54,9 @@ export class MailActions {
   // ---- Reserved AV3 backend-served view tools ----
 
   viewActions() {
-    return this.uiActions;
+    const prefs = this.db.getPreferences();
+    const disabled = new Set(Array.isArray(prefs.disabledAgentActions) ? prefs.disabledAgentActions : []);
+    return this.uiActions.filter((action) => !disabled.has(action.name));
   }
 
   viewState() {
@@ -62,6 +64,8 @@ export class MailActions {
     const folders = this.db.listFolders();
     const outbox = this.db.listOutbox(['queued', 'sending', 'partial_failure', 'paused_rebind', 'uncertain', 'failed']);
     const recent = this.db.searchMessages({ limit: 30 });
+    const prefs = this.db.getPreferences();
+    const disabled = new Set(Array.isArray(prefs.disabledAgentActions) ? prefs.disabledAgentActions : []);
     return {
       revision: this.changeSeq,
       accounts: accounts.map((a) => ({
@@ -84,6 +88,13 @@ export class MailActions {
         acceptedRecipients: o.acceptedRecipients,
         rejectedRecipients: o.rejectedRecipients,
         lastErrorCode: o.lastErrorCode,
+      })),
+      disabledAgentActions: [...disabled].sort(),
+      availableAgentActions: this.uiActions.map((a) => ({
+        name: a.name,
+        effect: a.effect,
+        description: a.description,
+        enabled: !disabled.has(a.name),
       })),
     };
   }
@@ -139,6 +150,51 @@ export class MailActions {
         { label: 'Action', value: 'Permanently delete messages (irreversible)' },
         { label: 'Count', value: String(ids.length) },
         { label: 'Messages', value: clip(subjects || '(none)', 380) },
+      ],
+    };
+  }
+
+  mailAccountRegisterPreview(input) {
+    return {
+      rows: [
+        { label: 'Action', value: 'Register or update mail account' },
+        { label: 'Account ID', value: clip(String(input?.id || ''), 380) },
+        { label: 'Email', value: clip(String(input?.email || ''), 380) },
+        { label: 'IMAP', value: clip(`${input?.imap?.host || ''}:${input?.imap?.port || ''}`, 380) },
+        { label: 'SMTP', value: clip(`${input?.smtp?.host || ''}:${input?.smtp?.port || ''}`, 380) },
+      ],
+    };
+  }
+
+  mailAccountRemovePreview(input) {
+    return {
+      rows: [
+        { label: 'Action', value: 'Remove mail account and local cache' },
+        { label: 'Account ID', value: clip(String(input?.accountId || ''), 380) },
+      ],
+    };
+  }
+
+  mailOutboxReconcilePreview(input) {
+    return {
+      rows: [
+        { label: 'Action', value: 'Reconcile mail outbox' },
+        { label: 'Outbox ID', value: clip(String(input?.resolveOutboxId || '(all queued)'), 380) },
+        { label: 'Resolution', value: clip(String(input?.resolution || 'retry_queued'), 380) },
+      ],
+    };
+  }
+
+  mailPreferencesPreview(input) {
+    const update = input?.update && typeof input.update === 'object' ? input.update : null;
+    const keys = update ? Object.keys(update) : [];
+    return {
+      rows: [
+        { label: 'Action', value: update ? 'Update Mail settings' : 'Read Mail settings' },
+        { label: 'Changed fields', value: clip(keys.length ? keys.join(', ') : '(read-only)', 380) },
+        ...(Array.isArray(update?.disabledAgentActions)
+          ? [{ label: 'Disabled agent actions', value: clip(update.disabledAgentActions.join(', ') || '(none)', 380) }]
+          : []),
       ],
     };
   }
@@ -895,7 +951,7 @@ export class MailActions {
       this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: next });
       return { resolved: true, outboxId: resolveOutboxId, status: next };
     }
-    return { results: await this.outbox.reconcileOutbox({ retryQueued: true }) };
+    return { results: await this.outbox.reconcileOutbox({ retryQueued: true, ignoreBackoff: true }) };
   }
 
   mailPreferences({ update = null } = {}) {

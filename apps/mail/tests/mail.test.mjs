@@ -1350,6 +1350,8 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     const names = new Set(exposed.map((a) => a.name));
     for (const required of [
       'mail_accounts',
+      'mail_account_register',
+      'mail_account_remove',
       'mail_folders',
       'mail_sync',
       'mail_search',
@@ -1357,6 +1359,7 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
       'mail_draft',
       'mail_send',
       'mail_undo',
+      'mail_outbox_reconcile',
       'mail_preferences',
       'mail_delete_permanent',
       'mail_unsubscribe',
@@ -1364,11 +1367,28 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
       assert.ok(names.has(required), `Missing UI action ${required}`);
     }
 
+    // Disabling specific actions in Settings hides them from agent view_actions immediately.
+    actions.mailPreferences({ update: { disabledAgentActions: ['mail_delete', 'mail_account_remove'] } });
+    const filteredNames = new Set(actions.viewActions().map((a) => a.name));
+    assert.equal(filteredNames.has('mail_delete'), false);
+    assert.equal(filteredNames.has('mail_account_remove'), false);
+    assert.equal(filteredNames.has('mail_read'), true);
+    assert.deepEqual(actions.viewState().disabledAgentActions, ['mail_account_remove', 'mail_delete']);
+    // Re-enabling restores them cleanly.
+    actions.mailPreferences({ update: { disabledAgentActions: [] } });
+    assert.equal(actions.viewActions().length, exposed.length);
+
     const wrappedUnbound = Object.assign(new Error('Peer localhost:2525 is not bound for account `restricted-ep`'), {
       code: 'ESOCKET',
     });
     assert.equal(resolveSendErrorCode(wrappedUnbound), 'ENDPOINT_NOT_BOUND');
     assert.equal(isRetryableSendError(wrappedUnbound, 'pre_data'), false);
+
+    const wrappedBinding = Object.assign(
+      new Error('Active binding `vb-2` for account `fault-local` does not match expected binding `vb-1`'),
+      { code: 'ESOCKET' },
+    );
+    assert.equal(resolveSendErrorCode(wrappedBinding), 'BINDING_MISMATCH');
 
     const poxXml = `<Autodiscover><Response><Account><Protocol><Type>IMAP</Type><Server>imap.corp.test</Server><Port>993</Port><SSL>on</SSL></Protocol><Protocol><Type>SMTP</Type><Server>smtp.corp.test</Server><Port>587</Port><Encryption>TLS</Encryption></Protocol></Account></Response></Autodiscover>`;
     const parsedPox = parseExchangeAutodiscoverXml(poxXml);

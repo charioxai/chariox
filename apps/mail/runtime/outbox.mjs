@@ -113,7 +113,9 @@ export function isAmbiguousDataError(err, phase = 'pre_data') {
 export function resolveSendErrorCode(err) {
   const rawCode = String(err?.code ?? '').toUpperCase();
   const msg = String(err?.message ?? '');
-  if (rawCode === 'BINDING_MISMATCH' || /BINDING_MISMATCH/i.test(msg)) return 'BINDING_MISMATCH';
+  if (rawCode === 'BINDING_MISMATCH' || /BINDING_MISMATCH|does not match expected binding/i.test(msg)) {
+    return 'BINDING_MISMATCH';
+  }
   if (rawCode === 'ENDPOINT_NOT_BOUND' || /ENDPOINT_NOT_BOUND|is not bound for account/i.test(msg)) {
     return 'ENDPOINT_NOT_BOUND';
   }
@@ -188,7 +190,7 @@ export class MailOutboxService {
    * - Absent from `\Sent` -> `uncertain` (`INTERRUPTED_UNCERTAIN`), never blindly retried.
    * - Durably `queued` rows retry automatically.
    */
-  async reconcileOutbox({ retryQueued = true } = {}) {
+  async reconcileOutbox({ retryQueued = true, ignoreBackoff = false } = {}) {
     const rows = this.db.listOutbox(['sending', 'queued']);
     const report = [];
 
@@ -238,7 +240,7 @@ export class MailOutboxService {
         continue;
       }
 
-      if (retryQueued && row.status === 'queued' && Date.now() >= row.sendAfterMs) {
+      if (retryQueued && row.status === 'queued' && (ignoreBackoff || Date.now() >= row.sendAfterMs)) {
         report.push(await this.dispatchOutboxRow(row.id));
       } else {
         report.push({ outboxId: row.id, status: row.status });
@@ -456,8 +458,7 @@ export class MailOutboxService {
       // Atomic kernel socket-auth binding check (`BINDING_MISMATCH`): a same-endpoint
       // rebind occurred between our pre-dispatch check and `tcp.bind_account`. Pause cleanly
       // with zero authenticated SMTP delivery until the owner explicitly confirms.
-      const errCode = String(err?.code ?? '').toUpperCase();
-      if (errCode === 'BINDING_MISMATCH' || String(err?.message ?? '').includes('BINDING_MISMATCH')) {
+      if (resolveSendErrorCode(err) === 'BINDING_MISMATCH') {
         this.db.updateOutboxStatus(outboxId, 'paused_rebind', {
           lastErrorCode: 'ACCOUNT_REBOUND',
         });

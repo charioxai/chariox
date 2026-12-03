@@ -135,6 +135,7 @@ export function createBrokerSmtpTransport(
         let rxBuf = '';
 
         sock.write = (chunk, ...rest) => {
+          let chunkHasTerminator = false;
           if (chunk != null && !terminatorSent) {
             const text = Buffer.isBuffer(chunk) ? chunk.toString('latin1') : String(chunk);
             if (!inDataBody) {
@@ -151,21 +152,42 @@ export function createBrokerSmtpTransport(
                     onPhaseChange?.('in_data_body');
                   } else if (/^BDAT\s+\d+\s+LAST$/i.test(trimmed)) {
                     inDataBody = true;
-                    terminatorSent = true;
-                    onPhaseChange?.('terminator_sent');
+                    chunkHasTerminator = true;
                   }
                 }
               }
             } else {
               const combined = dataTail + text;
               if (combined.includes('\r\n.\r\n') || combined.startsWith('.\r\n')) {
-                terminatorSent = true;
-                onPhaseChange?.('terminator_sent');
+                chunkHasTerminator = true;
               }
               dataTail = combined.slice(-8);
             }
           }
-          return origWrite(chunk, ...rest);
+          if (!chunkHasTerminator) {
+            return origWrite(chunk, ...rest);
+          }
+          // Only advance to `terminator_sent` once the kernel `tcp.write` carrying
+          // `\r\n.\r\n` (or `BDAT ... LAST`) actually completes without error, so a
+          // mid-body socket drop never misclassifies known non-delivery as `uncertain`.
+          const markTerminatorSent = (writeErr) => {
+            if (!writeErr && !terminatorSent) {
+              terminatorSent = true;
+              onPhaseChange?.('terminator_sent');
+            }
+          };
+          const args = [...rest];
+          const lastIdx = args.length - 1;
+          if (lastIdx >= 0 && typeof args[lastIdx] === 'function') {
+            const userCb = args[lastIdx];
+            args[lastIdx] = (writeErr) => {
+              markTerminatorSent(writeErr);
+              userCb(writeErr);
+            };
+            return origWrite(chunk, ...args);
+          }
+          args.push(markTerminatorSent);
+          return origWrite(chunk, ...args);
         };
 
         if (typeof onMailFromOutcome === 'function' || typeof onRcptOutcome === 'function') {

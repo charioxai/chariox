@@ -205,6 +205,7 @@ export const DEFAULT_PREFERENCES = {
   confirmDelete: false,
   undoSendDelaySeconds: 0,
   theme: 'system',
+  disabledAgentActions: [],
 };
 
 export class MailDatabase {
@@ -242,6 +243,11 @@ export class MailDatabase {
 
   updatePreferences(patch) {
     const merged = { ...this.getPreferences(), ...patch };
+    if (Array.isArray(merged.disabledAgentActions)) {
+      merged.disabledAgentActions = [...new Set(merged.disabledAgentActions.map((s) => String(s).trim()).filter(Boolean))].sort();
+    } else {
+      merged.disabledAgentActions = [];
+    }
     this.db
       .prepare("INSERT OR REPLACE INTO preferences (key, value_json) VALUES ('global', ?)")
       .run(JSON.stringify(merged));

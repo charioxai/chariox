@@ -71,6 +71,103 @@
       }
     },
     {
+      "name": "mail_account_register_preview",
+      "description": "Build plain confirmation preview rows for mail_account_register",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "email", "vaultAccountLabel", "imap", "smtp"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "email": { "type": "string", "minLength": 3, "maxLength": 256 },
+          "displayName": { "type": "string", "maxLength": 128 },
+          "color": { "type": "string", "maxLength": 32 },
+          "authKind": { "type": "string", "enum": ["app_password", "oauth2"] },
+          "vaultAccountLabel": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "vaultBindingId": { "type": "string", "maxLength": 64 },
+          "providerId": { "type": "string", "maxLength": 64 },
+          "imap": {
+            "type": "object",
+            "required": ["host", "port"],
+            "additionalProperties": false,
+            "properties": {
+              "host": { "type": "string" },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "tls": { "type": "boolean" },
+              "starttls": { "type": "boolean" },
+              "username": { "type": "string" }
+            }
+          },
+          "smtp": {
+            "type": "object",
+            "required": ["host", "port"],
+            "additionalProperties": false,
+            "properties": {
+              "host": { "type": "string" },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "tls": { "type": "boolean" },
+              "starttls": { "type": "boolean" },
+              "username": { "type": "string" },
+              "autoSentCopy": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "mail_account_remove_preview",
+      "description": "Build plain confirmation preview rows for mail_account_remove",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accountId"],
+        "properties": { "accountId": { "type": "string", "minLength": 1, "maxLength": 64 } }
+      }
+    },
+    {
+      "name": "mail_outbox_reconcile_preview",
+      "description": "Build plain confirmation preview rows for mail_outbox_reconcile",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "resolveOutboxId": { "type": "string", "maxLength": 128 },
+          "resolution": { "type": "string", "enum": ["mark_sent", "discard", "send_again", "retry_rejected"] }
+        }
+      }
+    },
+    {
+      "name": "mail_preferences_preview",
+      "description": "Build plain confirmation preview rows for mail_preferences",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "update": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "hideUserAgent": { "type": "boolean" },
+              "hideTimezone": { "type": "boolean" },
+              "blockRemoteImages": { "type": "boolean" },
+              "defaultView": { "type": "string" },
+              "messageListDensity": { "type": "string" },
+              "swipeLeft": { "type": "string" },
+              "swipeRight": { "type": "string" },
+              "confirmDelete": { "type": "boolean" },
+              "undoSendDelaySeconds": { "type": "integer" },
+              "theme": { "type": "string" },
+              "disabledAgentActions": {
+                "type": "array",
+                "maxItems": 64,
+                "items": { "type": "string", "maxLength": 64 }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "name": "mail_accounts",
       "description": "List configured mail accounts and sync status",
       "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
@@ -464,7 +561,12 @@
               "swipeRight": { "type": "string" },
               "confirmDelete": { "type": "boolean" },
               "undoSendDelaySeconds": { "type": "integer" },
-              "theme": { "type": "string" }
+              "theme": { "type": "string" },
+              "disabledAgentActions": {
+                "type": "array",
+                "maxItems": 64,
+                "items": { "type": "string", "maxLength": 64 }
+              }
             }
           }
         }
