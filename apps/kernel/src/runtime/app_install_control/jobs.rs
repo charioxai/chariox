@@ -73,6 +73,9 @@ fn preparation(error: PreparationError) -> Error {
         PreparationError::LegacyNodePackage => {
             Error::Failed("app_install_node_package_requires_rebuild")
         }
+        PreparationError::NodeRuntimeUnavailable => {
+            Error::Failed("app_install_node_runtime_unavailable")
+        }
         PreparationError::InvalidRequest => Error::Failed("app_install_invalid_request"),
         PreparationError::UploadConflict => Error::Failed("app_install_upload_aborted"),
         PreparationError::UploadDigestMismatch => {

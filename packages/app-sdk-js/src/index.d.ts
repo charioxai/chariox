@@ -82,7 +82,6 @@ export type Picked =
   | { state: 'declined' }
   | { state: 'expired' };
 export const host: {
-  notify(title: string, body: string | null): ImportPromise<string>;
   openLink(url: string): ImportPromise<{ offerId: string; state: string }>;
   writeClipboard(text: string): ImportPromise<{ offerId: string; state: string }>;
   pickFile(request: { multiple: boolean; accept: string[] }): ImportPromise<string[]>;

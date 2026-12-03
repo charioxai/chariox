@@ -13,6 +13,7 @@ const inputs = join(root, 'inputs');
 await put(join(inputs, 'chariox-kernel'), '#!/bin/sh\nexit 0\n');
 await put(join(inputs, 'chariox-managed-bootstrap'), '#!/bin/sh\nexit 0\n');
 await put(join(inputs, 'chariox-relay'), '#!/bin/sh\nexit 0\n');
+await put(join(inputs, 'chariox-app-node-worker'), '#!/bin/sh\nexit 0\n');
 await copyFile(worker, join(inputs, 'chariox-app-wasm-worker'));
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 await put(join(inputs, 'signing-key.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), 0o600);
@@ -24,7 +25,7 @@ const output = join(root, 'release');
 const packaged = JSON.parse(execFileSync('node', [join(sourceRoot, 'scripts/package-runtime-release.mjs'),
   '--enrollment-observer', join(inputs, 'chariox-managed-bootstrap'), '--bootstrap-unit', join(inputs, 'chariox-managed-bootstrap'),
   '--kernel', join(inputs, 'chariox-kernel'), '--bootstrap', join(inputs, 'chariox-managed-bootstrap'),
-  '--worker', join(inputs, 'chariox-app-wasm-worker'), '--relay', join(inputs, 'chariox-relay'),
+  '--worker', join(inputs, 'chariox-app-wasm-worker'), '--node-worker', join(inputs, 'chariox-app-node-worker'), '--relay', join(inputs, 'chariox-relay'),
   '--signing-key', join(inputs, 'signing-key.pem'), '--source', source, '--output', output], { encoding: 'utf8' }));
 const image = join(root, 'image');
 await put(join(image, 'etc/chariox/boot/release-public-key'), publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64'), 0o644);

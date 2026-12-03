@@ -24,7 +24,7 @@ async function put(path, contents, mode = 0o644) {
 // Built executables, the repository files a bundle carries and a release key.
 async function bundleInputs(root, target) {
   const executables = join(root, 'executables');
-  for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker'])
+  for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'])
     await put(join(executables, 'bin', name), `#!/bin/sh\necho ${name}\n`, 0o755);
   const source = join(root, 'source-root');
   for (const name of ['install-browser-dependencies.sh', 'install-root.sh', 'install-user.sh', 'start-kernel.sh']) await put(join(source, 'deploy/local-linux', name), '#!/bin/sh\n', 0o755);
@@ -71,9 +71,11 @@ test('a Linux bundle is assembled, signed and verified, and any change is refuse
   assert.equal(manifest.macosSigning, null);
   assert.equal(manifest.runtime, undefined);
   assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-wasm-worker'));
+  assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-node-worker'));
   assert.ok(!manifest.files.some(file => /^(runtime|libexec)\//.test(file.path)));
   const mode = path => manifest.files.find(file => file.path === path).mode;
   assert.equal(mode('bin/chariox-app-wasm-worker'), '0555');
+  assert.equal(mode('bin/chariox-app-node-worker'), '0555');
   assert.deepEqual(['bin/chariox', 'install.sh', 'LICENSE',
     'share/chariox/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh'].map(mode),
     ['0755', '0755', '0644', '0755']);
@@ -133,7 +135,7 @@ test('a macOS bundle carries only executables the signing receipt codesigned and
   const { root, options, releaseKeyPath, releasePublic } = await fixture(context, { target: 'darwin-arm64' });
   await assert.rejects(assemble(options), /needs --macos-signing-receipt/);
   const files = [];
-  for (const path of ['bin/chariox', 'bin/chariox-app-package', 'bin/chariox-app-wasm-worker', 'bin/chariox-kernel', 'bin/chariox-relay'])
+  for (const path of ['bin/chariox', 'bin/chariox-app-node-worker', 'bin/chariox-app-package', 'bin/chariox-app-wasm-worker', 'bin/chariox-kernel', 'bin/chariox-relay'])
     files.push({ path, role: 'executable', sha256: sha256(await readFile(join(options.executables, path))) });
   const receipt = { schema: 'chariox.macos-release-signing.v1', identity: 'Developer ID Application: Example (TEAM123456)', teamId: 'TEAM123456',
     files, notarization: { submissionId: 'submission-1', status: 'Accepted' } };
@@ -154,6 +156,7 @@ test('a macOS bundle carries only executables the signing receipt codesigned and
     receiptSha256: sha256(await readFile(receiptPath)) });
   assert.ok(!manifest.files.some(file => file.path.startsWith('deploy/') || file.path === 'install.sh' || file.path.includes('chariox-app-storage')));
   assert.equal(manifest.files.find(file => file.path === 'bin/chariox-app-wasm-worker').mode, '0555');
+  assert.equal(manifest.files.find(file => file.path === 'bin/chariox-app-node-worker').mode, '0555');
   await signBundle(options.output, releaseKeyPath);
   assert.equal((await verifyBundle(options.output, releasePublic)).platform, 'darwin-arm64');
 });

@@ -126,7 +126,7 @@ fn public_output_rejects_a_directory_writable_by_other_users() {
 }
 
 #[test]
-fn created_scaffold_targets_wasm_without_signing_secrets_or_machine_paths() {
+fn created_scaffold_targets_node_v2_without_signing_secrets_or_machine_paths() {
     let scratch = Scratch::new();
     let keys_dir = scratch.0.join("keys");
     disk::DirBuilder::new()
@@ -160,12 +160,18 @@ fn created_scaffold_targets_wasm_without_signing_secrets_or_machine_paths() {
     let manifest: crate::v2::ManifestV2 =
         serde_json::from_slice(&disk::read(project.join("app.json")).unwrap()).unwrap();
     manifest.validate(&Limits::default()).unwrap();
-    assert_eq!(manifest.runtime.engine(), crate::v2::RuntimeEngineV2::Wasm);
-    assert_eq!(manifest.runtime.wasm_component(), Some("runtime/app.wasm"));
-    assert!(disk::read_to_string(project.join("src/app.ts"))
+    assert_eq!(manifest.runtime.engine(), crate::v2::RuntimeEngineV2::Node);
+    assert_eq!(manifest.runtime.node_entry(), Some("runtime/index.mjs"));
+    assert_eq!(manifest.broker_contract.as_deref(), Some("1.0.0"));
+    assert_eq!(manifest.world, None);
+    assert_eq!(
+        manifest.required_features,
+        vec![crate::v2::RequiredFeature::NodeV8]
+    );
+    assert!(disk::read_to_string(project.join("app.ts"))
         .unwrap()
-        .contains("@chariox/app-sdk-wasm"));
-    assert!(!project.join("bundle/runtime/main.mjs").exists());
+        .contains("@chariox/app-sdk/node"));
+    assert!(!project.join("bundle/runtime/index.mjs").exists());
     let seed = disk::read(&key).unwrap();
     fn verify_source(path: &std::path::Path, seed: &[u8], external_path: &str) -> usize {
         let mut files = 0;

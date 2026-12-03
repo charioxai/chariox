@@ -1789,6 +1789,7 @@ impl AttestedReleaseFixture {
         let source_tree = "b".repeat(40);
         let app_package = b"verified App package";
         let app_worker = b"verified App worker";
+        let app_node_worker = b"verified Node App worker";
         let mut attestation = serde_json::json!({
             "schemaVersion": 1,
             "sourceCommit": attestation_source_commit,
@@ -1807,6 +1808,7 @@ impl AttestedReleaseFixture {
             for (name, bytes) in [
                 ("chariox-app-package", app_package.as_slice()),
                 ("chariox-app-wasm-worker", app_worker.as_slice()),
+                ("chariox-app-node-worker", app_node_worker.as_slice()),
             ] {
                 artifacts.push(serde_json::json!({"name": name, "sha256": format!("sha256:{:x}", Sha256::digest(bytes))}));
             }
@@ -1877,6 +1879,7 @@ impl AttestedReleaseFixture {
             for (name, bytes) in [
                 ("chariox-app-package", app_package.as_slice()),
                 ("chariox-app-wasm-worker", app_worker.as_slice()),
+                ("chariox-app-node-worker", app_node_worker.as_slice()),
             ] {
                 if app_case == Some("missing-manifest") && name == "chariox-app-wasm-worker" {
                     continue;
@@ -1914,6 +1917,11 @@ impl AttestedReleaseFixture {
                 app_worker,
             )
             .expect("write App worker");
+            fs::write(
+                release_root.join("usr/local/bin/chariox-app-node-worker"),
+                app_node_worker,
+            )
+            .expect("write Node App worker");
         }
         fs::write(
             release_chariox_root.join("build-attestation.json"),

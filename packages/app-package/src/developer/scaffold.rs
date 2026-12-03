@@ -34,7 +34,7 @@ pub fn create_scaffold(
         publisher.publisher.clone(),
         kernel_protocol,
     );
-    options.runtime_entry = "runtime/app.wasm".into();
+    options.runtime_entry = "runtime/index.mjs".into();
     options.tools = Some("schemas/tools.json".into());
     let manifest = generate_manifest(options, limits)?;
     let tools = json!({"tools":[{
@@ -47,7 +47,7 @@ pub fn create_scaffold(
     let files = BTreeMap::from([
         ("app.json", package_json::canonical(&manifest)?),
         ("publisher.json", package_json::canonical(publisher)?),
-        ("src/app.ts", b"import { defineApp } from '@chariox/app-sdk-wasm';\nexport const handlers = defineApp({ tools: { async greet({ name }: { name: string }) { return { greeting: `Hello, ${name}!` }; } } });\n".to_vec()),
+        ("app.ts", b"import { defineApp } from '@chariox/app-sdk/node';\nexport const handlers = defineApp({ tools: { async greet({ name }: { name: string }) { return { greeting: `Hello, ${name}!` }; } } });\nexport default handlers;\n".to_vec()),
         ("bundle/schemas/tools.json", package_json::canonical(&tools)?),
         ("bundle/ui/index.html", b"<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Hello Chariox</title>\n<main><h1>Hello Chariox</h1><p>Your App is ready to customize.</p><p>The App runtime exposes a <code>greet</code> tool for Chariox agents.</p></main></html>\n".to_vec()),
         (".gitignore", b"*.cxapp\n*.key\n*.pem\n.env\n.env.*\nnode_modules/\n".to_vec()),
@@ -61,17 +61,24 @@ pub fn create_scaffold(
     })
 }
 
-const README: &str = r#"# Your Chariox WASM App
+const README: &str = r#"# Your Chariox App
 
-`src/app.ts` implements the `greet` tool declared in `bundle/schemas/tools.json`.
-Create the output directory with `mkdir -p bundle/runtime`, then build it
-with `packages/app-sdk-tools/build-node.mjs` (for `runtime.engine: "node"`)
-or `packages/app-sdk-tools/build-rust.py` (for Rust WASM components)
-before packing. The SDK build tool resolves the App SDK and checks dependencies.
-`bundle/ui/index.html` is the view. `app.json` is a contract-2 manifest;
-`publisher.json` holds only the public identity.
+`app.ts` implements the `greet` tool declared in `bundle/schemas/tools.json`.
+Create the output directory with `mkdir -p bundle/runtime`, then bundle it
+with `packages/app-sdk-tools/build-node.mjs` into `bundle/runtime/index.mjs`
+before packing:
 
-Keep signing keys outside the source tree. After compiling:
+```sh
+mkdir -p bundle/runtime
+node packages/app-sdk-tools/build-node.mjs app.ts bundle/runtime/index.mjs
+```
+
+`bundle/ui/index.html` is the view. `app.json` is a contract-2 manifest
+targeting the contained Node.js LTS runtime (`runtime.engine: "node"`,
+`brokerContract: "1.0.0"`, `requiredFeatures: ["node-v8"]`); `publisher.json`
+holds only the public identity.
+
+Keep signing keys outside the source tree. After building:
 
 ```sh
 chariox app pack --bundle bundle --manifest app.json --key /path/to/private-key --output example.cxapp
@@ -80,5 +87,5 @@ chariox app inspect example.cxapp
 ```
 
 Packing does not run a build, install dependencies, enroll a publisher or execute
-an App. Complete the component build before packing; no engine is bundled.
+an App. Complete the bundle build before packing.
 "#;

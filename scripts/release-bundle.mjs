@@ -41,8 +41,8 @@ export const SLICE_PROVISIONER = 'apps/kernel/slice-linux-docker/provision-linux
 const SLICE_SUPPORT_ROOTS = ['apps/browser-session-import'];
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-// A release kernel opens its WASM App worker only beside itself (WasmRuntime::beside_kernel).
-const rustBinaries = ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker'];
+// A release kernel opens its App workers only beside itself (WasmRuntime::beside_kernel, NodeRuntime::beside_kernel).
+const rustBinaries = ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'];
 export const PLATFORMS = {
   'linux-x64': {
     bin: ['chariox', ...rustBinaries],
@@ -148,9 +148,9 @@ function verifyMacosReceipt(receipt, digests) {
 }
 
 function modeOf(path, sourceMode) {
-  // Setup preserves signed modes; a user-owned WASM worker must be immutable
-  // to the kernel user before WasmRuntime::open will execute it.
-  if (path === 'bin/chariox-app-wasm-worker') return 0o555;
+  // Setup preserves signed modes; user-owned App workers must be immutable
+  // to the kernel user before WasmRuntime::open / NodeRuntime::open will execute them.
+  if (path === 'bin/chariox-app-wasm-worker' || path === 'bin/chariox-app-node-worker') return 0o555;
   if (path.startsWith('bin/') || path.startsWith('libexec/') || path === 'install.sh') return 0o755;
   return sourceMode & 0o111 ? 0o755 : 0o644;
 }

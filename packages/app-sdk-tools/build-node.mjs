@@ -3,7 +3,7 @@
 // Signing and package admission remain in `app-package::v2`.
 import { build, version as esbuildVersion } from 'esbuild';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { npmPackages } from './npm-notices.mjs';
@@ -49,7 +49,8 @@ try {
   });
 
   const npm = await npmPackages(built.metafile.inputs);
-  const npmNotices = join(scratch, 'npm-notices');
+  const noticesStage = join(scratch, 'notices');
+  const npmNotices = join(noticesStage, 'npm');
   const licenseResult = spawnSync(
     'python3',
     [join(here, 'licenses.py'), '--npm', npmNotices],
@@ -60,14 +61,55 @@ try {
     throw Error(`npm licence check failed: ${licenseResult.stderr}`);
   }
 
-  // Publish beside the target and atomically rename so a failed build never
-  // clobbers an existing working bundle.
-  const temporary = `${resolve(output)}.pending-${process.pid}`;
+  // Preserve SDK license & build provenance alongside bundled npm notices and
+  // any MPL-2.0 source copies so the signed bundle carries every required notice.
+  const sdkNotices = join(noticesStage, 'chariox-sdk');
+  await mkdir(sdkNotices, { recursive: true });
+  await writeFile(
+    join(sdkNotices, 'LICENSE'),
+    await readFile(resolve(here, '../../LICENSE'), 'utf8'),
+  );
+  await writeFile(
+    join(sdkNotices, 'BUILD.json'),
+    `${JSON.stringify({ sdkVersion: '0.1.0', engine: 'node', esbuild: esbuildVersion }, null, 2)}\n`,
+  );
+
+  // Publish both the bundle and its `notices/` directory beside the output,
+  // atomically replacing them only after bundling and license checks succeed.
+  const outputPath = resolve(output);
+  const outputDir = dirname(outputPath);
+  const temporary = `${outputPath}.pending-${process.pid}`;
+  const noticesTarget = join(outputDir, 'notices');
+  const noticesPending = join(outputDir, `.notices-pending-${process.pid}`);
+  const noticesBackup = join(outputDir, `.notices-prev-${process.pid}`);
   try {
+    await mkdir(outputDir, { recursive: true });
     await writeFile(temporary, await readFile(bundle), { flag: 'wx' });
-    await rename(temporary, resolve(output));
+    await cp(noticesStage, noticesPending, { recursive: true });
+    let hadPreviousNotices = false;
+    try {
+      await rename(noticesTarget, noticesBackup);
+      hadPreviousNotices = true;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    try {
+      await rename(noticesPending, noticesTarget);
+      await rename(temporary, outputPath);
+    } catch (error) {
+      await rm(noticesTarget, { recursive: true, force: true });
+      if (hadPreviousNotices) {
+        await rename(noticesBackup, noticesTarget).catch(() => {});
+      }
+      throw error;
+    }
+    if (hadPreviousNotices) {
+      await rm(noticesBackup, { recursive: true, force: true });
+    }
   } finally {
     await rm(temporary, { force: true });
+    await rm(noticesPending, { recursive: true, force: true });
+    await rm(noticesBackup, { recursive: true, force: true });
   }
 } finally {
   await rm(scratch, { recursive: true, force: true });

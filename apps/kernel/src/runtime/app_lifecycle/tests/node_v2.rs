@@ -148,8 +148,8 @@ fn signed_node_v2_package() -> (Vec<u8>, TrustedPublisher) {
                 }
             },
             {
-                "name": "notify_check",
-                "description": "Verify real kernel broker response for host.notify",
+                "name": "host_check",
+                "description": "Verify kernel-backed host surface and absence of unbacked notify",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -157,11 +157,11 @@ fn signed_node_v2_package() -> (Vec<u8>, TrustedPublisher) {
                 },
                 "outputSchema": {
                     "type": "object",
-                    "required": ["code", "retryable"],
+                    "required": ["hasNotify", "linkState"],
                     "additionalProperties": false,
                     "properties": {
-                        "code": { "type": "string" },
-                        "retryable": { "type": "boolean" }
+                        "hasNotify": { "type": "boolean" },
+                        "linkState": { "type": "string" }
                     }
                 }
             }
@@ -177,7 +177,7 @@ export const handlers = {
   register() {
     registry.tool('add');
     registry.tool('list');
-    registry.tool('notify_check');
+    registry.tool('host_check');
     registry.lifecycle('health_check');
     registry.lifecycle('startup');
   },
@@ -202,16 +202,12 @@ export const handlers = {
       const items = existing ? JSON.parse(existing.value) : [];
       return JSON.stringify({ items });
     }
-    if (name === 'notify_check') {
-      try {
-        await host.notify('Notice', 'Body');
-        return JSON.stringify({ code: 'UNEXPECTED_OK', retryable: false });
-      } catch (err) {
-        return JSON.stringify({
-          code: String(err?.code ?? 'UNKNOWN'),
-          retryable: Boolean(err?.retryable),
-        });
-      }
+    if (name === 'host_check') {
+      const offer = await host.openLink('https://example.com');
+      return JSON.stringify({
+        hasNotify: typeof host.notify !== 'undefined',
+        linkState: offer.state,
+      });
     }
     throw { code: 'HANDLER_NOT_FOUND', message: name };
   },
@@ -271,9 +267,7 @@ fn kernel_installs_starts_calls_tool_and_stops_contained_node_v2_app() {
         .unwrap();
 
     let control = AppControlService::new(store.clone());
-    control
-        .lifecycle()
-        .fixture_node_runtime(worker_bin.clone(), node_bin);
+    control.fixture_node_runtime(worker_bin.clone(), node_bin);
 
     let (_, operation) = first_install::prepare(&control, &runtime, &bytes);
     first_install::approve(&store, &operation);
@@ -341,22 +335,22 @@ fn kernel_installs_starts_calls_tool_and_stops_contained_node_v2_app() {
         json!({ "items": ["ship contained node worker"] })
     );
 
-    let notify_response = store
+    let host_response = store
         .enqueue_app_tool(
             lease.reserve_call(Duration::from_secs(10)).unwrap(),
-            &tool_name("notify_check"),
+            &tool_name("host_check"),
             json!({}),
             CallerContext {
-                operation_id: "node-v2-notify".into(),
+                operation_id: "node-v2-host-check".into(),
                 ..caller.clone()
             },
             budget(),
         )
         .unwrap();
-    let notify_reply = runtime.block_on(notify_response.receive()).unwrap();
+    let host_reply = runtime.block_on(host_response.receive()).unwrap();
     assert_eq!(
-        store.accept_app_tool_reply(notify_reply).unwrap(),
-        json!({ "code": "METHOD_UNAVAILABLE", "retryable": false })
+        store.accept_app_tool_reply(host_reply).unwrap(),
+        json!({ "hasNotify": false, "linkState": "pending" })
     );
 
     let list_response = store
