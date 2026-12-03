@@ -1199,61 +1199,129 @@ test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchro
     /App Tab cutover barrier held .*Dirty predecessor profile draft/,
   )
 
-  // 6c. Multi-batch resumable Begin capture (>8 Rooms): Setup polls Verify cleanly while
-  //     state.inProgress === true across batches until ready: true, then commits stop & upgrades.
+  // 6c. Multi-batch resumable Begin capture + Verify phase transition + CommitStop (Review 6162853918 Finding 2):
+  //     64 Rooms with 30s batches: Begin capture advances 57 -> 60, then Verify phase restarts at 8
+  //     and advances 8 -> 16 -> 24 -> 32 -> 40 -> 48 -> 56 over +210s (> 150s stall threshold) while
+  //     still below capture's 60 high-water mark! Setup MUST reset stall tracking on phase change and
+  //     complete cleanly; a genuine stall within the same phase (> 150s without progress) MUST abort!
   const h6c = await harness(t); await installLocal(h6c.options)
   const nextDir6c = join(h6c.dir, "cand-6c"); await mkdir(nextDir6c)
   const next6c = await setupFixture(nextDir6c, { version: "0.6.5", keys: h6c.f.keys }); await h6c.serve(next6c)
   let verifyPolls6c = 0
   let commitPolls6c = 0
-  const upgraded6c = await installLocal({
-    ...h6c.options,
-    version: next6c.version,
-    action: "upgrade",
-    kernelCommand: async args => {
-      const op = args[1]
-      if (args[0] === "--owner-managed-ready") {
-        return { connected: true, appTabCutoverBarrier: true, kernelId: "k6c", machineId: "m6c", userId: "u6c", publicKeyThumbprint: "p6c" }
-      }
-      if (args[0] === "--owner-managed-cutover-begin") {
-        return {
-          ready: false,
-          blockers: [{ kind: "cutover_capture_in_progress", message: "Cutover capture in progress (1/10 hosts completed)" }],
-          state: { action: "begin", operationId: op, admissionClosed: true, inProgress: true, completedHosts: 1, totalHosts: 10 },
+  let fakeNow6c = 1_000_000
+  const origPerfNow6c = performance.now.bind(performance)
+  performance.now = () => fakeNow6c
+  let upgraded6c
+  try {
+    upgraded6c = await installLocal({
+      ...h6c.options,
+      version: next6c.version,
+      action: "upgrade",
+      kernelCommand: async args => {
+        const op = args[1]
+        if (args[0] === "--owner-managed-ready") {
+          return { connected: true, appTabCutoverBarrier: true, kernelId: "k6c", machineId: "m6c", userId: "u6c", publicKeyThumbprint: "p6c" }
         }
-      }
-      if (args[0] === "--owner-managed-cutover-verify") {
-        verifyPolls6c += 1
-        if (verifyPolls6c === 1) {
+        if (args[0] === "--owner-managed-cutover-begin") {
           return {
             ready: false,
-            blockers: [{ kind: "cutover_verify_in_progress", message: "Cutover verification in progress (9/10 hosts completed)" }],
-            state: { action: "verify", operationId: op, admissionClosed: true, inProgress: true, completedHosts: 9, totalHosts: 10 },
+            blockers: [{ kind: "cutover_capture_in_progress", message: "Cutover capture in progress (57/64 hosts completed)" }],
+            state: { action: "begin", phase: "capture", operationId: op, admissionClosed: true, inProgress: true, completedHosts: 57, totalHosts: 64 },
           }
         }
-        return {
-          ready: true,
-          blockers: [],
-          state: { action: "verify", operationId: op, admissionClosed: true, handoffToken: `handoff-${op}`, leaseRemainingMs: 290_000 },
-        }
-      }
-      if (args[0] === "--owner-managed-cutover-commit-stop") {
-        commitPolls6c += 1
-        if (commitPolls6c === 1) {
+        if (args[0] === "--owner-managed-cutover-verify") {
+          verifyPolls6c += 1
+          fakeNow6c += 30_000
+          if (verifyPolls6c === 1) {
+            return {
+              ready: false,
+              blockers: [{ kind: "cutover_capture_in_progress", message: "Cutover capture in progress (60/64 hosts completed)" }],
+              state: { action: "verify", phase: "capture", operationId: op, admissionClosed: true, inProgress: true, completedHosts: 60, totalHosts: 64 },
+            }
+          }
+          // Verify phase starts over at 8/64 and advances by 8 every 30s (taking 210s > 150s stall cap while still < 60!).
+          if (verifyPolls6c <= 8) {
+            const done = (verifyPolls6c - 1) * 8
+            return {
+              ready: false,
+              blockers: [{ kind: "cutover_verify_in_progress", message: `Cutover verification in progress (${done}/64 hosts completed)` }],
+              state: { action: "verify", phase: "verify", operationId: op, admissionClosed: true, inProgress: true, completedHosts: done, totalHosts: 64 },
+            }
+          }
           return {
-            ready: false,
-            blockers: [{ kind: "cutover_commit_stop_in_progress", message: "Cutover shutdown verification in progress (9/10 hosts completed)" }],
-            state: { action: "commit_stop", operationId: op, committed: false, admissionClosed: true, inProgress: true, completedHosts: 9, totalHosts: 10 },
+            ready: true,
+            blockers: [],
+            state: { action: "verify", operationId: op, admissionClosed: true, handoffToken: `handoff-${op}`, leaseRemainingMs: 290_000 },
           }
         }
-        return { ready: true, blockers: [], state: { action: "commit_stop", operationId: op, committed: true, admissionClosed: true } }
-      }
-      throw new Error(`unexpected command: ${args.join(" ")}`)
-    },
-  })
+        if (args[0] === "--owner-managed-cutover-commit-stop") {
+          commitPolls6c += 1
+          if (commitPolls6c === 1) {
+            return {
+              ready: false,
+              blockers: [{ kind: "cutover_commit_stop_in_progress", message: "Cutover shutdown verification in progress (32/64 hosts completed)" }],
+              state: { action: "commit_stop", phase: "commit_stop", operationId: op, committed: false, admissionClosed: true, inProgress: true, completedHosts: 32, totalHosts: 64 },
+            }
+          }
+          return { ready: true, blockers: [], state: { action: "commit_stop", operationId: op, committed: true, admissionClosed: true } }
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    })
+  } finally {
+    performance.now = origPerfNow6c
+  }
   assert.equal(upgraded6c.releaseDigest, next6c.digest)
-  assert.equal(verifyPolls6c, 2, "Setup must poll Verify across multi-batch inProgress responses until verification finishes")
+  assert.equal(verifyPolls6c, 9, "Setup must reset stall counter on capture->verify transition and finish all 64-room batches")
   assert.equal(commitPolls6c, 2, "Setup must poll CommitStop across multi-batch inProgress responses until shutdown commits")
+
+  // 6d. Same-phase stall (> 150s with no completedHosts advance) MUST still abort cleanly!
+  const h6d = await harness(t); await installLocal(h6d.options)
+  const nextDir6d = join(h6d.dir, "cand-6d"); await mkdir(nextDir6d)
+  const next6d = await setupFixture(nextDir6d, { version: "0.6.5", keys: h6d.f.keys }); await h6d.serve(next6d)
+  let aborted6d = false
+  let fakeNow6d = 2_000_000
+  performance.now = () => fakeNow6d
+  try {
+    await assert.rejects(
+      installLocal({
+        ...h6d.options,
+        version: next6d.version,
+        action: "upgrade",
+        kernelCommand: async args => {
+          const op = args[1]
+          if (args[0] === "--owner-managed-ready") {
+            return { connected: true, appTabCutoverBarrier: true, kernelId: "k6d", machineId: "m6d", userId: "u6d", publicKeyThumbprint: "p6d" }
+          }
+          if (args[0] === "--owner-managed-cutover-begin") {
+            return {
+              ready: false,
+              blockers: [{ kind: "cutover_capture_in_progress", message: "capture 10/64" }],
+              state: { action: "begin", phase: "capture", operationId: op, admissionClosed: true, inProgress: true, completedHosts: 10, totalHosts: 64 },
+            }
+          }
+          if (args[0] === "--owner-managed-cutover-verify") {
+            fakeNow6d += 40_000
+            return {
+              ready: false,
+              blockers: [{ kind: "cutover_verify_in_progress", message: "verify stuck at 16/64" }],
+              state: { action: "verify", phase: "verify", operationId: op, admissionClosed: true, inProgress: true, completedHosts: 16, totalHosts: 64 },
+            }
+          }
+          if (args[0] === "--owner-managed-cutover-abort") {
+            aborted6d = true
+            return { ready: true, blockers: [], state: { admissionClosed: false, operationId: op } }
+          }
+          throw new Error(`unexpected command: ${args.join(" ")}`)
+        },
+      }),
+      /timed out waiting for multi-host capture progress/i,
+    )
+  } finally {
+    performance.now = origPerfNow6c
+  }
+  assert.equal(aborted6d, true, "same-phase stall past 150s must abort cutover barrier cleanly")
 
   // 7. Lost CommitStop reply / CLI timeout after kernel accepted CommitStop and exited 0:
   //    Under macOS launchd (KeepAlive SuccessfulExit=false), the job stays LOADED with NO running

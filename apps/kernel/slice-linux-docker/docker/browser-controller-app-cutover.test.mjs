@@ -2598,6 +2598,9 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
             hugeSparse[1] = undefined;
             hugeSparse[1000000000] = "far-edge";
             store.put(hugeSparse, "huge-sparse-arr");
+            // Review 6162853918 Finding 4: shared object identity within a record (row referenced as Map key)
+            const sharedRow = { id: 42, title: "shared-draft" };
+            store.put({ row: sharedRow, edits: new Map([[sharedRow, "pending"]]) }, "shared-ref-rec");
             store.put(Object.defineProperty({}, "__proto__", { value: "own-proto-draft", enumerable: true }), "proto-only");
             // Finding 2: numeric 1 vs string "num:1" with TWO distinct Blobs in the same store!
             store.put(new Blob(["alpha-num-1-blob"], { type: "text/plain" }), 1);
@@ -2766,6 +2769,19 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   assert.deepEqual(
     rtPayload.indexedDB["my-app-drafts"].drafts['str:"map-rec"'],
     { __type: "Map", entries: [["", "empty-key-val"], [null, "null-key-val"], [{ __type: "Undefined" }, "undef-key-val"]] },
+  );
+  // Review 6162853918 Finding 4: shared object identity preserved across real Chromium live reload copy JSON!
+  const rtSharedDecoded = decodeStructuredRecoveryValue(rtPayload.indexedDB["my-app-drafts"].drafts['str:"shared-ref-rec"']);
+  assert.ok(rtSharedDecoded?.edits instanceof Map, "reloaded shared-ref-rec MUST decode edits as Map");
+  assert.equal(
+    rtSharedDecoded.edits.get(rtSharedDecoded.row),
+    "pending",
+    "reloaded recovery copy MUST preserve shared object identity so edits.get(row) finds 'pending'",
+  );
+  assert.strictEqual(
+    [...rtSharedDecoded.edits.keys()][0],
+    rtSharedDecoded.row,
+    "Map key and row reference MUST reconstruct to the exact same object instance",
   );
   assert.equal(liveDrafts?.["num:1"]?.__type, "Blob", "live capture MUST preserve Blob under numeric key 1");
   assert.equal(
@@ -2938,6 +2954,21 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   assert.equal(decodedColdHuge[1], undefined);
   assert.equal(Object.prototype.hasOwnProperty.call(decodedColdHuge, 500_000_000), false);
   assert.equal(decodedColdHuge[1_000_000_000], "far-edge");
+  // Review 6162853918 Finding 4: closed-profile V8 kObjectReference (0x5e) preserves shared row identity!
+  const coldSharedRec = coldPayload.indexedDB.find((rec) => rec.key === 'str:"shared-ref-rec"');
+  assert.ok(coldSharedRec, `cold custom IndexedDB MUST preserve shared-ref-rec: ${JSON.stringify(coldPayload)}`);
+  const decodedColdShared = decodeStructuredRecoveryValue(coldSharedRec.value);
+  assert.ok(decodedColdShared?.edits instanceof Map);
+  assert.equal(
+    decodedColdShared.edits.get(decodedColdShared.row),
+    "pending",
+    "cold recovery MUST preserve shared object identity so edits.get(row) finds 'pending'",
+  );
+  assert.strictEqual(
+    [...decodedColdShared.edits.keys()][0],
+    decodedColdShared.row,
+    "cold recovery Map key and row reference MUST reconstruct to the exact same object instance",
+  );
   // Review 6161356052 Finding 1: closed-profile LocalStorage key "__proto__" MUST be inventoried!
   const coldProtoLs = coldDrafts.find(
     (d) => d.origin === "https://app.custom-idb.invalid" && d.storageKey === "__proto__",

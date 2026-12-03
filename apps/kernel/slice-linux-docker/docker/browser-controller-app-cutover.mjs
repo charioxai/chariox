@@ -748,6 +748,7 @@ export function decodeBlinkSerializedValue(inputBuf) {
   const skipPadding = () => {
     while (pos < v8End && buf[pos] === 0x00) pos += 1;
   };
+  const objectTable = [];
   const readValue = () => {
     skipPadding();
     if (pos >= v8End) throw new Error("corrupt predecessor IndexedDB value: unexpected EOF");
@@ -756,6 +757,14 @@ export function decodeBlinkSerializedValue(inputBuf) {
     if (tag === 0x5f) return undefined; // '_' Undefined (V8 SerializationTag::kUndefined)
     if (tag === 0x54) return true; // 'T' True
     if (tag === 0x46) return false; // 'F' False
+    if (tag === 0x5e) { // '^' ObjectReference (V8 SerializationTag::kObjectReference)
+      const idInfo = readVarint(buf, pos);
+      if (!idInfo || idInfo.next > v8End || idInfo.value >= objectTable.length) {
+        throw new Error("corrupt predecessor IndexedDB value: invalid ObjectReference");
+      }
+      pos = idInfo.next;
+      return objectTable[idInfo.value];
+    }
     if (tag === 0x49) { // 'I' Int32 (zigzag varint)
       const v = readVarint(buf, pos);
       if (!v || v.next > v8End) throw new Error("corrupt predecessor IndexedDB value: invalid Int32");
@@ -792,6 +801,7 @@ export function decodeBlinkSerializedValue(inputBuf) {
     }
     if (tag === 0x6f) { // 'o' BeginJSObject
       const obj = {};
+      objectTable.push(obj);
       let count = 0;
       skipPadding();
       while (pos < v8End && buf[pos] !== 0x7b) {
@@ -824,6 +834,7 @@ export function decodeBlinkSerializedValue(inputBuf) {
       }
       pos = lenInfo.next;
       const arr = new Array(lenInfo.value);
+      objectTable.push(arr);
       for (let i = 0; i < lenInfo.value; i += 1) {
         skipPadding();
         if (pos < v8End && buf[pos] === 0x2d) { // '-' kTheHole
@@ -869,6 +880,7 @@ export function decodeBlinkSerializedValue(inputBuf) {
       }
       pos = lenInfo.next;
       const arr = new Array(lenInfo.value);
+      objectTable.push(arr);
       let count = 0;
       skipPadding();
       while (pos < v8End && buf[pos] !== 0x40) { // '@' EndSparseJSArray
@@ -900,12 +912,15 @@ export function decodeBlinkSerializedValue(inputBuf) {
       return arr;
     }
     if (tag === 0x3b) { // ';' BeginJSMap
-      const entries = [];
+      const map = new Map();
+      objectTable.push(map);
+      let entryCount = 0;
       skipPadding();
       while (pos < v8End && buf[pos] !== 0x3a) {
         const mk = readValue();
         const mv = readValue();
-        entries.push([mk, mv]);
+        map.set(mk, mv);
+        entryCount += 1;
         skipPadding();
       }
       if (pos >= v8End || buf[pos] !== 0x3a) {
@@ -913,51 +928,73 @@ export function decodeBlinkSerializedValue(inputBuf) {
       }
       pos += 1; // ':' EndJSMap
       const declared = readVarint(buf, pos);
-      if (!declared || declared.next > v8End || declared.value !== entries.length * 2) {
+      if (!declared || declared.next > v8End || declared.value !== entryCount * 2) {
         throw new Error("corrupt predecessor IndexedDB value: JSMap entry count mismatch");
       }
       pos = declared.next;
-      return new Map(entries);
+      return map;
     }
     throw new Error(`corrupt predecessor IndexedDB value: unsupported V8 tag 0x${tag.toString(16)}`);
   };
   return readValue();
 }
 
-function encodeColdIdbValue(val) {
-  if (val === undefined) return { __type: "Undefined" };
-  if (val === null || typeof val === "boolean" || typeof val === "string") return val;
-  if (typeof val === "number") {
-    if (Number.isNaN(val)) return { __type: "Number", value: "NaN" };
-    if (!Number.isFinite(val)) return { __type: "Number", value: val > 0 ? "Infinity" : "-Infinity" };
-    if (Object.is(val, -0)) return { __type: "Number", value: "-0" };
-    return val;
-  }
-  if (val instanceof Map) {
-    return {
-      __type: "Map",
-      entries: [...val.entries()].map(([mk, mv]) => [encodeColdIdbValue(mk), encodeColdIdbValue(mv)]),
-    };
-  }
-  if (Array.isArray(val)) {
-    const ownKeys = Object.keys(val);
-    const elements = [];
-    const properties = [];
-    for (const k of ownKeys) {
-      const idx = Number(k);
-      if (Number.isInteger(idx) && idx >= 0 && idx < val.length && String(idx) === k) {
-        elements.push([idx, encodeColdIdbValue(val[idx])]);
-      } else {
-        properties.push([k, encodeColdIdbValue(val[k])]);
+function encodeColdIdbValue(root) {
+  const refCounts = new Map();
+  const countWalk = (val) => {
+    if (val === null || val === undefined || typeof val !== "object") return;
+    const prev = refCounts.get(val) ?? 0;
+    refCounts.set(val, prev + 1);
+    if (prev > 0) return;
+    if (val instanceof Map) {
+      for (const [mk, mv] of val.entries()) { countWalk(mk); countWalk(mv); }
+    } else if (Array.isArray(val)) {
+      for (const k of Object.keys(val)) countWalk(val[k]);
+    } else {
+      for (const k of Object.keys(val)) countWalk(val[k]);
+    }
+  };
+  countWalk(root);
+  const assignedIds = new Map();
+  let nextRefId = 1;
+  const encode = (val) => {
+    if (val === undefined) return { __type: "Undefined" };
+    if (val === null || typeof val === "boolean" || typeof val === "string") return val;
+    if (typeof val === "number") {
+      if (Number.isNaN(val)) return { __type: "Number", value: "NaN" };
+      if (!Number.isFinite(val)) return { __type: "Number", value: val > 0 ? "Infinity" : "-Infinity" };
+      if (Object.is(val, -0)) return { __type: "Number", value: "-0" };
+      return val;
+    }
+    if (typeof val !== "object") return val;
+    if (assignedIds.has(val)) return { __type: "Ref", id: assignedIds.get(val) };
+    const sharedId = (refCounts.get(val) ?? 0) > 1 ? nextRefId++ : null;
+    if (sharedId !== null) assignedIds.set(val, sharedId);
+    const wrap = (body) => (sharedId !== null ? { __type: "Def", id: sharedId, value: body } : body);
+    if (val instanceof Map) {
+      return wrap({
+        __type: "Map",
+        entries: [...val.entries()].map(([mk, mv]) => [encode(mk), encode(mv)]),
+      });
+    }
+    if (Array.isArray(val)) {
+      const ownKeys = Object.keys(val);
+      const elements = [];
+      const properties = [];
+      for (const k of ownKeys) {
+        const idx = Number(k);
+        if (Number.isInteger(idx) && idx >= 0 && idx < val.length && String(idx) === k) {
+          elements.push([idx, encode(val[idx])]);
+        } else {
+          properties.push([k, encode(val[k])]);
+        }
       }
+      const hasHole = elements.length !== val.length;
+      if (hasHole || properties.length > 0) {
+        return wrap({ __type: "Array", length: val.length, elements, properties });
+      }
+      return wrap(elements.map(([, v]) => v));
     }
-    const hasHole = elements.length !== val.length;
-    if (hasHole || properties.length > 0) {
-      return { __type: "Array", length: val.length, elements, properties };
-    }
-    return elements.map(([, v]) => v);
-  }
-  if (typeof val === "object") {
     // Injective tagged JSON encoding: any plain object carrying own `__type` or `__proto__`
     // is escaped under `{ __type: "Object", entries }` so it can NEVER collide with a typed
     // marker (e.g. a real `Map` vs plain `{ __type: "Map", entries: ... }`, or `undefined` vs
@@ -966,100 +1003,134 @@ function encodeColdIdbValue(val) {
       Object.prototype.hasOwnProperty.call(val, "__type")
       || Object.prototype.hasOwnProperty.call(val, "__proto__")
     ) {
-      return {
+      return wrap({
         __type: "Object",
-        entries: Object.keys(val).map((k) => [k, encodeColdIdbValue(val[k])]),
-      };
+        entries: Object.keys(val).map((k) => [k, encode(val[k])]),
+      });
     }
     const out = {};
     for (const k of Object.keys(val)) {
       Object.defineProperty(out, k, {
-        value: encodeColdIdbValue(val[k]),
+        value: encode(val[k]),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return wrap(out);
+  };
+  return encode(root);
+}
+
+/**
+ * Lossless inverse of `encodeColdIdbValue` / live `encodeIdbRecord` for typed JSON recovery copies.
+ */
+export function decodeStructuredRecoveryValue(root) {
+  const refs = new Map();
+  const decode = (val, registerId = null) => {
+    if (val === null || typeof val !== "object") return val;
+    if (Array.isArray(val)) {
+      const arr = [];
+      if (registerId !== null) refs.set(registerId, arr);
+      for (let i = 0; i < val.length; i += 1) arr.push(decode(val[i]));
+      return arr;
+    }
+    if (Object.prototype.hasOwnProperty.call(val, "__type")) {
+      switch (val.__type) {
+        case "Def":
+          return decode(val.value, val.id);
+        case "Ref":
+          if (!refs.has(val.id)) {
+            throw new Error(`unresolved structured recovery object reference: ${val.id}`);
+          }
+          return refs.get(val.id);
+        case "Undefined":
+          return undefined;
+        case "Number":
+          if (val.value === "NaN") return Number.NaN;
+          if (val.value === "Infinity") return Number.POSITIVE_INFINITY;
+          if (val.value === "-Infinity") return Number.NEGATIVE_INFINITY;
+          if (val.value === "-0") return -0;
+          return Number(val.value);
+        case "BigInt":
+          return BigInt(val.value);
+        case "Map": {
+          const map = new Map();
+          if (registerId !== null) refs.set(registerId, map);
+          for (const [k, v] of val.entries ?? []) {
+            map.set(decode(k), decode(v));
+          }
+          return map;
+        }
+        case "Set": {
+          const set = new Set();
+          if (registerId !== null) refs.set(registerId, set);
+          for (const item of val.values ?? []) set.add(decode(item));
+          return set;
+        }
+        case "Date": {
+          const d = new Date(val.ms);
+          if (registerId !== null) refs.set(registerId, d);
+          return d;
+        }
+        case "RegExp": {
+          const r = new RegExp(val.source, val.flags);
+          if (registerId !== null) refs.set(registerId, r);
+          return r;
+        }
+        case "Array": {
+          const arr = new Array(val.length ?? 0);
+          if (registerId !== null) refs.set(registerId, arr);
+          for (const [idx, item] of val.elements ?? []) {
+            Object.defineProperty(arr, idx, {
+              value: decode(item),
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+          for (const [k, v] of val.properties ?? []) {
+            Object.defineProperty(arr, k, {
+              value: decode(v),
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+          return arr;
+        }
+        case "Object": {
+          const obj = {};
+          if (registerId !== null) refs.set(registerId, obj);
+          for (const [k, v] of val.entries ?? []) {
+            Object.defineProperty(obj, k, {
+              value: decode(v),
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+          return obj;
+        }
+        default: {
+          if (registerId !== null) refs.set(registerId, val);
+          return val;
+        }
+      }
+    }
+    const out = {};
+    if (registerId !== null) refs.set(registerId, out);
+    for (const k of Object.keys(val)) {
+      Object.defineProperty(out, k, {
+        value: decode(val[k]),
         enumerable: true,
         writable: true,
         configurable: true,
       });
     }
     return out;
-  }
-  return val;
-}
-
-/**
- * Lossless inverse of `encodeColdIdbValue` / live `encodeIdbValue` for typed JSON recovery copies.
- */
-export function decodeStructuredRecoveryValue(val) {
-  if (val === null || typeof val !== "object") return val;
-  if (Array.isArray(val)) return val.map(decodeStructuredRecoveryValue);
-  if (Object.prototype.hasOwnProperty.call(val, "__type")) {
-    switch (val.__type) {
-      case "Undefined":
-        return undefined;
-      case "Number":
-        if (val.value === "NaN") return Number.NaN;
-        if (val.value === "Infinity") return Number.POSITIVE_INFINITY;
-        if (val.value === "-Infinity") return Number.NEGATIVE_INFINITY;
-        if (val.value === "-0") return -0;
-        return Number(val.value);
-      case "BigInt":
-        return BigInt(val.value);
-      case "Map":
-        return new Map((val.entries ?? []).map(([k, v]) => [
-          decodeStructuredRecoveryValue(k),
-          decodeStructuredRecoveryValue(v),
-        ]));
-      case "Set":
-        return new Set((val.values ?? []).map(decodeStructuredRecoveryValue));
-      case "Date":
-        return new Date(val.ms);
-      case "RegExp":
-        return new RegExp(val.source, val.flags);
-      case "Array": {
-        const arr = new Array(val.length ?? 0);
-        for (const [idx, item] of val.elements ?? []) {
-          Object.defineProperty(arr, idx, {
-            value: decodeStructuredRecoveryValue(item),
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-        }
-        for (const [k, v] of val.properties ?? []) {
-          Object.defineProperty(arr, k, {
-            value: decodeStructuredRecoveryValue(v),
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-        }
-        return arr;
-      }
-      case "Object": {
-        const obj = {};
-        for (const [k, v] of val.entries ?? []) {
-          Object.defineProperty(obj, k, {
-            value: decodeStructuredRecoveryValue(v),
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-        }
-        return obj;
-      }
-      default:
-        return val;
-    }
-  }
-  const out = {};
-  for (const k of Object.keys(val)) {
-    Object.defineProperty(out, k, {
-      value: decodeStructuredRecoveryValue(val[k]),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
-  return out;
+  };
+  return decode(root);
 }
 
 export async function readProfileDraftsFromDisk(profileDir) {

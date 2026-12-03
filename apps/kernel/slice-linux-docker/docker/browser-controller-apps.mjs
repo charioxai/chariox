@@ -483,54 +483,90 @@ const BRIDGE_SOURCE = `(() => {
             if (proto === Object.prototype || proto === null) return Object.keys(val).length === 0;
             return false;
           };
-          const encodeIdbValue = async (val, seen = new Set()) => {
-            if (val === undefined) return { __type: "Undefined" };
-            if (val === null) return null;
-            if (typeof val === "boolean" || typeof val === "string") return val;
-            if (typeof val === "number") {
-              if (Number.isNaN(val)) return { __type: "Number", value: "NaN" };
-              if (!Number.isFinite(val)) return { __type: "Number", value: val > 0 ? "Infinity" : "-Infinity" };
-              if (Object.is(val, -0)) return { __type: "Number", value: "-0" };
-              return val;
-            }
-            if (typeof val === "bigint") return { __type: "BigInt", value: val.toString() };
-            if (typeof val !== "object") {
-              throw new Error("unrecoverable IndexedDB value type: " + typeof val);
-            }
-            if (seen.has(val)) throw new Error("cyclic IndexedDB value cannot be losslessly serialized");
-            seen.add(val);
-            try {
+          const collectIdbRefCounts = (root) => {
+            const counts = new Map();
+            const walk = (val) => {
+              if (val === null || val === undefined || typeof val !== "object") return;
+              const prev = counts.get(val) ?? 0;
+              counts.set(val, prev + 1);
+              if (prev > 0) return;
+              if (val instanceof Map) {
+                for (const [mk, mv] of val.entries()) { walk(mk); walk(mv); }
+              } else if (val instanceof Set) {
+                for (const sv of val.values()) walk(sv);
+              } else if (Array.isArray(val)) {
+                for (const k of Object.keys(val)) walk(val[k]);
+              } else if (
+                !(typeof Blob !== "undefined" && val instanceof Blob)
+                && !(val instanceof Date)
+                && !(val instanceof RegExp)
+                && !ArrayBuffer.isView(val)
+                && !(val instanceof ArrayBuffer)
+              ) {
+                const proto = Object.getPrototypeOf(val);
+                if (proto === Object.prototype || proto === null) {
+                  for (const k of Object.keys(val)) walk(val[k]);
+                }
+              }
+            };
+            walk(root);
+            return counts;
+          };
+          const encodeIdbRecord = async (root) => {
+            const refCounts = collectIdbRefCounts(root);
+            const assignedIds = new Map();
+            let nextRefId = 1;
+            const encode = async (val) => {
+              if (val === undefined) return { __type: "Undefined" };
+              if (val === null) return null;
+              if (typeof val === "boolean" || typeof val === "string") return val;
+              if (typeof val === "number") {
+                if (Number.isNaN(val)) return { __type: "Number", value: "NaN" };
+                if (!Number.isFinite(val)) return { __type: "Number", value: val > 0 ? "Infinity" : "-Infinity" };
+                if (Object.is(val, -0)) return { __type: "Number", value: "-0" };
+                return val;
+              }
+              if (typeof val === "bigint") return { __type: "BigInt", value: val.toString() };
+              if (typeof val !== "object") {
+                throw new Error("unrecoverable IndexedDB value type: " + typeof val);
+              }
+              if (assignedIds.has(val)) {
+                return { __type: "Ref", id: assignedIds.get(val) };
+              }
+              const sharedId = (refCounts.get(val) ?? 0) > 1 ? nextRefId++ : null;
+              if (sharedId !== null) assignedIds.set(val, sharedId);
+              const wrap = (body) => (sharedId !== null ? { __type: "Def", id: sharedId, value: body } : body);
               if (typeof Blob !== "undefined" && val instanceof Blob) {
                 const bytes = new Uint8Array(await val.arrayBuffer());
                 const isFile = typeof File !== "undefined" && val instanceof File;
-                return {
+                return wrap({
                   __type: isFile ? "File" : "Blob",
                   type: val.type || "",
                   ...(isFile ? { name: val.name, lastModified: val.lastModified } : {}),
                   bytesBase64: bytesToBase64(bytes),
-                };
+                });
               }
               if (val instanceof Map) {
                 const entries = [];
                 for (const [mk, mv] of val.entries()) {
-                  entries.push([await encodeIdbValue(mk, seen), await encodeIdbValue(mv, seen)]);
+                  entries.push([await encode(mk), await encode(mv)]);
                 }
-                return { __type: "Map", entries };
+                return wrap({ __type: "Map", entries });
               }
               if (val instanceof Set) {
                 const values = [];
-                for (const sv of val.values()) values.push(await encodeIdbValue(sv, seen));
-                return { __type: "Set", values };
+                for (const sv of val.values()) values.push(await encode(sv));
+                return wrap({ __type: "Set", values });
               }
-              if (val instanceof Date) return { __type: "Date", iso: val.toISOString(), ms: val.getTime() };
-              if (val instanceof RegExp) return { __type: "RegExp", source: val.source, flags: val.flags };
+              if (val instanceof Date) return wrap({ __type: "Date", iso: val.toISOString(), ms: val.getTime() });
+              if (val instanceof RegExp) return wrap({ __type: "RegExp", source: val.source, flags: val.flags });
               if (ArrayBuffer.isView(val)) {
                 const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
-                return { __type: val.constructor?.name || "TypedArray", bytesBase64: bytesToBase64(bytes) };
+                return wrap({ __type: val.constructor?.name || "TypedArray", bytesBase64: bytesToBase64(bytes) });
               }
               if (val instanceof ArrayBuffer) {
                 const bytes = new Uint8Array(val);
-                return { __type: "ArrayBuffer", bytesBase64: bytesToBase64(bytes) };
+                return wrap({ __type: "ArrayBuffer", bytesBase64: bytesToBase64(bytes) });
               }
               if (Array.isArray(val)) {
                 const ownKeys = Object.keys(val);
@@ -539,16 +575,16 @@ const BRIDGE_SOURCE = `(() => {
                 for (const k of ownKeys) {
                   const idx = Number(k);
                   if (Number.isInteger(idx) && idx >= 0 && idx < val.length && String(idx) === k) {
-                    elements.push([idx, await encodeIdbValue(val[idx], seen)]);
+                    elements.push([idx, await encode(val[idx])]);
                   } else {
-                    properties.push([k, await encodeIdbValue(val[k], seen)]);
+                    properties.push([k, await encode(val[k])]);
                   }
                 }
                 const hasHole = elements.length !== val.length;
                 if (hasHole || properties.length > 0) {
-                  return { __type: "Array", length: val.length, elements, properties };
+                  return wrap({ __type: "Array", length: val.length, elements, properties });
                 }
-                return elements.map(([, v]) => v);
+                return wrap(elements.map(([, v]) => v));
               }
               const proto = Object.getPrototypeOf(val);
               if (proto === Object.prototype || proto === null) {
@@ -558,24 +594,23 @@ const BRIDGE_SOURCE = `(() => {
                   || Object.prototype.hasOwnProperty.call(val, "__proto__")
                 ) {
                   const entries = [];
-                  for (const k of keys) entries.push([k, await encodeIdbValue(val[k], seen)]);
-                  return { __type: "Object", entries };
+                  for (const k of keys) entries.push([k, await encode(val[k])]);
+                  return wrap({ __type: "Object", entries });
                 }
                 const out = {};
                 for (const k of keys) {
                   Object.defineProperty(out, k, {
-                    value: await encodeIdbValue(val[k], seen),
+                    value: await encode(val[k]),
                     enumerable: true,
                     writable: true,
                     configurable: true,
                   });
                 }
-                return out;
+                return wrap(out);
               }
               throw new Error("unrecoverable structured-clone type: " + Object.prototype.toString.call(val));
-            } finally {
-              seen.delete(val);
-            }
+            };
+            return encode(root);
           };
           const defineOwn = (obj, k, v) => {
             Object.defineProperty(obj, k, {
@@ -630,7 +665,7 @@ const BRIDGE_SOURCE = `(() => {
               const records = {};
               for (const [rawKey, rawVal] of pairs) {
                 if (isTopLevelEmpty(rawVal)) continue;
-                const encoded = await encodeIdbValue(rawVal);
+                const encoded = await encodeIdbRecord(rawVal);
                 defineOwn(records, encodeIdbKey(rawKey), encoded);
               }
               if (Object.keys(records).length > 0) defineOwn(dbDump, storeName, records);

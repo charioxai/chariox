@@ -70,7 +70,16 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
   let verifyDispatched = false
   let stopDispatched = false
   let shutdownCommitted = false
+  const progressPhaseOf = (reply, fallback) => {
+    if (typeof reply?.state?.phase === "string" && reply.state.phase) return reply.state.phase
+    const kind = reply?.blockers?.[0]?.kind
+    if (kind === "cutover_capture_in_progress") return "capture"
+    if (kind === "cutover_verify_in_progress") return "verify"
+    if (kind === "cutover_commit_stop_in_progress") return "commit_stop"
+    return fallback
+  }
   try {
+    let lastPhase = null
     let lastCompletedHosts = -1
     let lastProgressAt = now()
     if (!continuing) {
@@ -83,11 +92,17 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
         fail(`App Tab cutover barrier held ${phase} before stopping the host: Begin operation mismatch`)
       }
       if (begun?.state?.inProgress === true && typeof begun?.state?.completedHosts === "number") {
+        lastPhase = progressPhaseOf(begun, "capture")
         lastCompletedHosts = begun.state.completedHosts
         lastProgressAt = now()
       }
     }
     const verifyOnce = async () => {
+      if (verifyDispatched) {
+        lastPhase = null
+        lastCompletedHosts = -1
+        lastProgressAt = now()
+      }
       let startedAt = now()
       verifyDispatched = true
       let verification = await barrier.verify({ operationId })
@@ -96,11 +111,16 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
         if (verifiedOpId && verifiedOpId !== operationId) {
           fail(`App Tab cutover barrier held ${phase} before stopping the host: Verify operation mismatch`)
         }
+        const currentPhase = progressPhaseOf(verification, "verify")
         const completed = typeof verification?.state?.completedHosts === "number"
           ? verification.state.completedHosts
           : -1
         const currentAt = now()
-        if (completed > lastCompletedHosts) {
+        if (currentPhase !== lastPhase) {
+          lastPhase = currentPhase
+          lastCompletedHosts = completed
+          lastProgressAt = currentAt
+        } else if (completed > lastCompletedHosts) {
           lastCompletedHosts = completed
           lastProgressAt = currentAt
         } else if (currentAt - lastProgressAt > MAX_CUTOVER_CAPTURE_STALL_MS) {

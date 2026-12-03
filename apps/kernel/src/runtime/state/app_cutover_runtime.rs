@@ -59,6 +59,18 @@ pub(crate) type CutoverCaptureOutcome = (Vec<Value>, Vec<Value>);
 pub(crate) type CutoverCaptureResultSlot = Arc<std::sync::Mutex<Option<CutoverCaptureOutcome>>>;
 pub(crate) type CommitStopHoldSlot = Arc<std::sync::Mutex<Option<CommitStopHold>>>;
 pub(crate) type HostDeadlineMap = Arc<std::sync::Mutex<BTreeMap<String, Instant>>>;
+pub(crate) type HostResultMap = Arc<std::sync::Mutex<BTreeMap<String, (Instant, Value)>>>;
+
+const MAX_FLEET_RENEWAL_CONCURRENCY: usize = 256;
+
+fn renewal_concurrency_for_fleet(room_count: usize) -> usize {
+    // Size renewal parallelism with fleet size so every active controller can be
+    // reached well inside its 300s lease window even when each peer Verify takes up
+    // to the 50s peer budget (ceil(N / 2) completes a full fleet wave in <= 2 RPCs).
+    MAX_ROOM_CUTOVER_CONCURRENCY
+        .max(room_count.div_ceil(2))
+        .min(MAX_FLEET_RENEWAL_CONCURRENCY)
+}
 
 #[derive(Debug)]
 pub(crate) struct AppTabCutoverCaptureTask {
@@ -81,6 +93,7 @@ pub(crate) struct AppTabCutoverLeaseState {
     pub used_operation_ids: BTreeSet<String>,
     pub active_capture: Option<Arc<AppTabCutoverCaptureTask>>,
     pub handoff_keepalive: Option<tokio::task::AbortHandle>,
+    pub last_host_deadlines: BTreeMap<String, Instant>,
     #[cfg(test)]
     pub begin_sync_wait_override_ms: Option<u64>,
     #[cfg(test)]
@@ -99,31 +112,83 @@ fn release_capture_task(task: Arc<AppTabCutoverCaptureTask>) {
     task.notify.notify_waiters();
 }
 
-fn record_controller_lease_ack(
-    scope: &str,
-    result: &Value,
-    rpc_started: Instant,
-    host_deadlines: &std::sync::Mutex<BTreeMap<String, Instant>>,
-    keepalive_unfenced: &AtomicBool,
-) {
-    if result.get("admissionClosed") == Some(&Value::Bool(false)) {
-        keepalive_unfenced.store(true, Ordering::Release);
-        if let Ok(mut map) = host_deadlines.lock() {
-            map.insert(scope.to_string(), Instant::now());
+#[derive(Clone)]
+struct HostRenewalTracker {
+    track_latest_outcome: bool,
+    deadlines: HostDeadlineMap,
+    latest_results: HostResultMap,
+    unfenced: Arc<AtomicBool>,
+}
+
+impl HostRenewalTracker {
+    fn record_outcome(&self, scope: &str, result: &Value, rpc_started: Instant) -> Option<Instant> {
+        if self.track_latest_outcome {
+            if let Ok(mut results) = self.latest_results.lock() {
+                let should_replace = results
+                    .get(scope)
+                    .is_none_or(|(prev_started, _)| rpc_started >= *prev_started);
+                if should_replace {
+                    results.insert(scope.to_string(), (rpc_started, result.clone()));
+                }
+            }
         }
-        return;
+        if result.get("admissionClosed") == Some(&Value::Bool(false)) {
+            self.unfenced.store(true, Ordering::Release);
+            let now = Instant::now();
+            if let Ok(mut map) = self.deadlines.lock() {
+                map.insert(scope.to_string(), now);
+            }
+            return Some(now);
+        }
+        if let Some(remaining_ms) = result.get("leaseRemainingMs").and_then(Value::as_u64) {
+            let ack_deadline = rpc_started + Duration::from_millis(remaining_ms);
+            if let Ok(mut map) = self.deadlines.lock() {
+                map.entry(scope.to_string())
+                    .and_modify(|existing| {
+                        if ack_deadline > *existing {
+                            *existing = ack_deadline;
+                        }
+                    })
+                    .or_insert(ack_deadline);
+            }
+            return Some(ack_deadline);
+        }
+        None
     }
-    if let Some(remaining_ms) = result.get("leaseRemainingMs").and_then(Value::as_u64) {
-        let ack_deadline = rpc_started + Duration::from_millis(remaining_ms);
-        if let Ok(mut map) = host_deadlines.lock() {
-            map.entry(scope.to_string())
-                .and_modify(|existing| {
-                    if ack_deadline > *existing {
-                        *existing = ack_deadline;
-                    }
-                })
-                .or_insert(ack_deadline);
+
+    fn record_unreachable(&self, scope: &str, rpc_started: Instant, message: String) {
+        if !self.track_latest_outcome {
+            return;
         }
+        let synthetic = json!({
+            "ready": false,
+            "admissionClosed": false,
+            "blockers": [{
+                "kind": "host_unreachable",
+                "message": message,
+            }],
+        });
+        let _ = self.record_outcome(scope, &synthetic, rpc_started);
+    }
+}
+
+struct EdfRenewalQueue {
+    deadlines: BTreeMap<String, Instant>,
+    in_flight: BTreeSet<String>,
+}
+
+struct EdfInFlightGuard {
+    queue: Arc<std::sync::Mutex<EdfRenewalQueue>>,
+    scope: String,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for EdfInFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.in_flight.remove(&self.scope);
+        }
+        self.wake.notify_one();
     }
 }
 
@@ -357,6 +422,7 @@ impl KernelRuntimeState {
                 }
                 Some(_) => {
                     guard.active = None;
+                    guard.last_host_deadlines.clear();
                     (
                         None,
                         guard.active_capture.take(),
@@ -392,6 +458,7 @@ impl KernelRuntimeState {
             return false;
         }
         guard.active = Some(lease);
+        guard.last_host_deadlines.clear();
         true
     }
 
@@ -403,6 +470,9 @@ impl KernelRuntimeState {
             let clear_handoff = lease.as_ref().is_none_or(|entry| {
                 entry.verified_handoff_token.is_none() || entry.committed_for_shutdown
             });
+            if lease.is_none() {
+                guard.last_host_deadlines.clear();
+            }
             if let Some(ref entry) = lease {
                 guard.used_operation_ids.insert(entry.operation_id.clone());
             }
@@ -415,6 +485,48 @@ impl KernelRuntimeState {
         };
         if let Some(handle) = stop_handoff {
             handle.abort();
+        }
+    }
+
+    fn record_last_host_deadlines(
+        &self,
+        operation_id: &str,
+        deadlines: &BTreeMap<String, Instant>,
+    ) {
+        let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() else {
+            return;
+        };
+        if guard
+            .active
+            .as_ref()
+            .is_some_and(|l| l.operation_id == operation_id)
+        {
+            for (scope, &deadline) in deadlines {
+                guard
+                    .last_host_deadlines
+                    .entry(scope.clone())
+                    .and_modify(|existing| {
+                        if deadline > *existing {
+                            *existing = deadline;
+                        }
+                    })
+                    .or_insert(deadline);
+            }
+        }
+    }
+
+    fn snapshot_last_host_deadlines(&self, operation_id: &str) -> BTreeMap<String, Instant> {
+        let Ok(guard) = self.owned.app_tab_cutover_lease.lock() else {
+            return BTreeMap::new();
+        };
+        if guard
+            .active
+            .as_ref()
+            .is_some_and(|l| l.operation_id == operation_id)
+        {
+            guard.last_host_deadlines.clone()
+        } else {
+            BTreeMap::new()
         }
     }
 
@@ -536,51 +648,153 @@ impl KernelRuntimeState {
     ) {
         self.stop_handoff_keepalive();
         let rt = self.clone();
+        let lease_ttl = self.cutover_lease_ttl();
         let keepalive_interval = self.lease_keepalive_interval();
-        let lease_ttl_ms = self.cutover_lease_ttl().as_millis().max(1) as u64;
+        let lease_ttl_ms = lease_ttl.as_millis().max(1) as u64;
+        let renew_lead = lease_ttl.saturating_sub(keepalive_interval);
+        let renewal_limit = renewal_concurrency_for_fleet(room_sessions.len());
         let handle = tokio::spawn(async move {
-            use futures_util::stream::{self, StreamExt};
-            let mut tick = tokio::time::interval(keepalive_interval);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            tick.tick().await;
+            let mut deadlines = rt.snapshot_last_host_deadlines(&operation_id);
+            let now = Instant::now();
+            if dispatch_kernel_host {
+                deadlines
+                    .entry("kernel_browser_host".to_string())
+                    .or_insert(now + lease_ttl);
+            }
+            for sid in &room_sessions {
+                deadlines
+                    .entry(format!("room:{sid}"))
+                    .or_insert(now + lease_ttl);
+            }
+            let queue = Arc::new(std::sync::Mutex::new(EdfRenewalQueue {
+                deadlines,
+                in_flight: BTreeSet::new(),
+            }));
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let mut renewal_set: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             loop {
-                tick.tick().await;
                 let still_handing_off = rt.active_app_tab_cutover_lease().is_some_and(|l| {
                     l.operation_id == operation_id
                         && l.verified_handoff_token.is_some()
                         && !l.committed_for_shutdown
                 });
                 if !still_handing_off {
+                    renewal_set.abort_all();
                     break;
                 }
-                let renew_req = BrowserAppViewRequest::CutoverVerify {
-                    operation_id: operation_id.clone(),
-                    lease_ttl_ms,
+                while renewal_set.try_join_next().is_some() {}
+                let available = renewal_limit.saturating_sub(renewal_set.len());
+                let (to_dispatch, next_due) = {
+                    let mut q = match queue.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    let mut candidates: Vec<(Instant, String)> = q
+                        .deadlines
+                        .iter()
+                        .filter(|(scope, _)| !q.in_flight.contains(*scope))
+                        .map(|(scope, &dl)| (dl, scope.clone()))
+                        .collect();
+                    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let now = Instant::now();
+                    let mut dispatch = Vec::new();
+                    let mut earliest_future: Option<Instant> = None;
+                    for (dl, scope) in candidates {
+                        if now + renew_lead >= dl {
+                            if dispatch.len() < available {
+                                q.in_flight.insert(scope.clone());
+                                dispatch.push(scope);
+                            }
+                        } else {
+                            earliest_future = Some(dl.checked_sub(renew_lead).unwrap_or(now));
+                            break;
+                        }
+                    }
+                    (dispatch, earliest_future)
                 };
-                if dispatch_kernel_host {
-                    let browser_host = rt.owned.kernel_browser_host.clone();
-                    let m = renew_req.method();
-                    let p = renew_req.params();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        browser_host.cutover_barrier(m, p, None)
-                    })
-                    .await;
+                for scope in to_dispatch {
+                    let rt_k = rt.clone();
+                    let op_k = operation_id.clone();
+                    let q_k = queue.clone();
+                    let w_k = wake.clone();
+                    renewal_set.spawn(async move {
+                        let _guard = EdfInFlightGuard {
+                            queue: q_k.clone(),
+                            scope: scope.clone(),
+                            wake: w_k,
+                        };
+                        let renew_started = Instant::now();
+                        let renew_req = BrowserAppViewRequest::CutoverVerify {
+                            operation_id: op_k.clone(),
+                            lease_ttl_ms,
+                        };
+                        let mut updated_deadline = renew_started + lease_ttl;
+                        if scope == "kernel_browser_host" {
+                            let browser_host = rt_k.owned.kernel_browser_host.clone();
+                            let m = renew_req.method();
+                            let p = renew_req.params();
+                            if let Ok(Ok(results)) = tokio::task::spawn_blocking(move || {
+                                browser_host.cutover_barrier(m, p, None)
+                            })
+                            .await
+                            {
+                                let mut min_dl: Option<Instant> = None;
+                                let mut acks = BTreeMap::new();
+                                for (k_scope, val) in results {
+                                    if let Some(rem) =
+                                        val.get("leaseRemainingMs").and_then(Value::as_u64)
+                                    {
+                                        let dl = renew_started + Duration::from_millis(rem);
+                                        acks.insert(k_scope, dl);
+                                        min_dl = Some(min_dl.map_or(dl, |cur| cur.min(dl)));
+                                    }
+                                }
+                                if !acks.is_empty() {
+                                    rt_k.record_last_host_deadlines(&op_k, &acks);
+                                }
+                                if let Some(dl) = min_dl {
+                                    updated_deadline = dl;
+                                }
+                            }
+                        } else if let Some(sid) = scope.strip_prefix("room:") {
+                            if let Ok(RoomBrowserControllerResult::AppView {
+                                result: Some(value),
+                            }) = Box::pin(rt_k.room_browser_controller_command(
+                                sid,
+                                RoomBrowserControllerCommand::AppView { request: renew_req },
+                            ))
+                            .await
+                            {
+                                if let Some(rem) =
+                                    value.get("leaseRemainingMs").and_then(Value::as_u64)
+                                {
+                                    updated_deadline = renew_started + Duration::from_millis(rem);
+                                    let mut acks = BTreeMap::new();
+                                    acks.insert(scope.clone(), updated_deadline);
+                                    rt_k.record_last_host_deadlines(&op_k, &acks);
+                                }
+                            }
+                        }
+                        if let Ok(mut q) = q_k.lock() {
+                            let floor = Instant::now() + keepalive_interval;
+                            q.deadlines.insert(scope, updated_deadline.max(floor));
+                        }
+                    });
                 }
-                if !room_sessions.is_empty() {
-                    let rt_ref = &rt;
-                    let req_ref = &renew_req;
-                    stream::iter(room_sessions.iter().cloned().map(|session_id| async move {
-                        let _ = Box::pin(rt_ref.room_browser_controller_command(
-                            &session_id,
-                            RoomBrowserControllerCommand::AppView {
-                                request: req_ref.clone(),
-                            },
-                        ))
-                        .await;
-                    }))
-                    .buffer_unordered(MAX_ROOM_CUTOVER_CONCURRENCY)
-                    .collect::<Vec<_>>()
-                    .await;
+                if renewal_set.len() >= renewal_limit {
+                    tokio::select! {
+                        Some(_) = renewal_set.join_next() => {}
+                        _ = tokio::time::sleep(keepalive_interval) => {}
+                    }
+                } else {
+                    let sleep_target = next_due
+                        .map(tokio::time::Instant::from_std)
+                        .unwrap_or_else(|| tokio::time::Instant::now() + keepalive_interval);
+                    tokio::select! {
+                        Some(_) = renewal_set.join_next(), if !renewal_set.is_empty() => {}
+                        _ = wake.notified() => {}
+                        _ = tokio::time::sleep_until(sleep_target) => {}
+                    }
                 }
             }
         });
@@ -786,6 +1000,7 @@ impl KernelRuntimeState {
                                     })],
                                     state: json!({
                                         "action": "verify",
+                                        "phase": "capture",
                                         "operationId": active.operation_id,
                                         "admissionClosed": true,
                                         "inProgress": true,
@@ -795,6 +1010,9 @@ impl KernelRuntimeState {
                                         "saveReceipts": self.collect_app_cutover_save_receipts(&[]),
                                     }),
                                 });
+                            }
+                            if let Ok(deadlines) = capture.host_deadlines.lock() {
+                                self.record_last_host_deadlines(&active.operation_id, &deadlines);
                             }
                             self.clear_active_app_tab_cutover_capture(&active.operation_id);
                             op_started = Instant::now();
@@ -1188,6 +1406,8 @@ impl KernelRuntimeState {
                 let result_slot: CutoverCaptureResultSlot = Arc::new(std::sync::Mutex::new(None));
                 let host_deadlines: HostDeadlineMap =
                     Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+                let latest_host_results: HostResultMap =
+                    Arc::new(std::sync::Mutex::new(BTreeMap::new()));
                 let keepalive_unfenced = Arc::new(AtomicBool::new(false));
                 let notify = Arc::new(tokio::sync::Notify::new());
                 let hold_slot: CommitStopHoldSlot =
@@ -1199,173 +1419,242 @@ impl KernelRuntimeState {
                 let bg_completed = completed_hosts.clone();
                 let bg_done = done.clone();
                 let bg_result = result_slot.clone();
-                let bg_deadlines = host_deadlines.clone();
-                let bg_unfenced = keepalive_unfenced.clone();
                 let bg_notify = notify.clone();
                 let keepalive_interval = self.lease_keepalive_interval();
+                let seeded_deadlines = self.snapshot_last_host_deadlines(&op_id);
+                let track_latest_outcome = matches!(
+                    phase,
+                    CutoverFanoutPhase::Verify | CutoverFanoutPhase::CommitStop
+                );
+                let tracker = HostRenewalTracker {
+                    track_latest_outcome,
+                    deadlines: host_deadlines.clone(),
+                    latest_results: latest_host_results.clone(),
+                    unfenced: keepalive_unfenced.clone(),
+                };
 
                 let join_handle = tokio::spawn(async move {
                     use futures_util::stream::{self, StreamExt};
-                    // Renew each controller independently on its own keepalive timer bounded
-                    // by max_room_concurrency so one slow controller never stalls renewals
-                    // for other controllers during multi-batch fan-out. Dropping JoinSet
-                    // aborts every keepalive subtask when the fan-out finishes or cancels.
-                    let keepalive_tasks: std::sync::Mutex<tokio::task::JoinSet<()>> =
-                        std::sync::Mutex::new(tokio::task::JoinSet::new());
-                    let keepalive_ref = &keepalive_tasks;
-                    let keepalive_sem =
-                        Arc::new(tokio::sync::Semaphore::new(MAX_ROOM_CUTOVER_CONCURRENCY));
-                    let in_flight_rooms: Arc<std::sync::Mutex<BTreeSet<String>>> =
-                        Arc::new(std::sync::Mutex::new(BTreeSet::new()));
-                    let kernel_in_flight = Arc::new(AtomicBool::new(false));
+                    // Earliest-Deadline-First (EDF) renewal scheduler sized with the fleet
+                    // so every active controller is renewed before its own deadline even when
+                    // primary Verify/CommitStop batches saturate the primary queue.
+                    let renew_lead = lease_ttl.saturating_sub(keepalive_interval);
+                    let renewal_limit = renewal_concurrency_for_fleet(target_room_sessions.len());
+                    let pre_schedule_keepalives = track_latest_outcome;
+                    let mut initial_edf_deadlines = BTreeMap::new();
+                    if pre_schedule_keepalives {
+                        let phase_now = Instant::now();
+                        if dispatch_kernel_host {
+                            let kernel_dl = seeded_deadlines
+                                .iter()
+                                .filter(|(s, _)| !s.starts_with("room:"))
+                                .map(|(_, &dl)| dl)
+                                .min()
+                                .unwrap_or(phase_now + lease_ttl);
+                            initial_edf_deadlines
+                                .insert("kernel_browser_host".to_string(), kernel_dl);
+                        }
+                        for sid in &target_room_sessions {
+                            let scope = format!("room:{sid}");
+                            let dl = seeded_deadlines
+                                .get(&scope)
+                                .copied()
+                                .unwrap_or(phase_now + lease_ttl);
+                            initial_edf_deadlines.insert(scope, dl);
+                        }
+                    }
+                    let edf_queue = Arc::new(std::sync::Mutex::new(EdfRenewalQueue {
+                        deadlines: initial_edf_deadlines,
+                        in_flight: BTreeSet::new(),
+                    }));
+                    let edf_wake = Arc::new(tokio::sync::Notify::new());
 
-                    let spawn_kernel_keepalive = || {
-                        let rt_k = rt.clone();
-                        let op_k = bg_op_id.clone();
-                        let deadlines_k = bg_deadlines.clone();
-                        let unfenced_k = bg_unfenced.clone();
-                        let in_flight_k = kernel_in_flight.clone();
-                        if let Ok(mut set) = keepalive_ref.lock() {
-                            set.spawn(async move {
-                                let min_pause =
-                                    (keepalive_interval / 4).max(Duration::from_millis(10));
-                                tokio::time::sleep(keepalive_interval).await;
-                                loop {
-                                    if !rt_k
-                                        .active_app_tab_cutover_lease()
-                                        .is_some_and(|l| l.operation_id == op_k)
-                                    {
+                    let edf_renewal_fut = async {
+                        let mut renewal_set: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+                        loop {
+                            if !rt
+                                .active_app_tab_cutover_lease()
+                                .is_some_and(|l| l.operation_id == bg_op_id)
+                            {
+                                renewal_set.abort_all();
+                                break;
+                            }
+                            while renewal_set.try_join_next().is_some() {}
+                            let available = renewal_limit.saturating_sub(renewal_set.len());
+                            let (to_dispatch, next_due) = {
+                                let mut q = match edf_queue.lock() {
+                                    Ok(g) => g,
+                                    Err(_) => break,
+                                };
+                                let mut candidates: Vec<(Instant, String)> = q
+                                    .deadlines
+                                    .iter()
+                                    .filter(|(scope, _)| !q.in_flight.contains(*scope))
+                                    .map(|(scope, &dl)| (dl, scope.clone()))
+                                    .collect();
+                                candidates
+                                    .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                                let now = Instant::now();
+                                let mut dispatch = Vec::new();
+                                let mut earliest_future: Option<Instant> = None;
+                                for (dl, scope) in candidates {
+                                    if now + renew_lead >= dl {
+                                        if dispatch.len() < available {
+                                            q.in_flight.insert(scope.clone());
+                                            dispatch.push(scope);
+                                        }
+                                    } else {
+                                        earliest_future =
+                                            Some(dl.checked_sub(renew_lead).unwrap_or(now));
                                         break;
                                     }
-                                    if in_flight_k.load(Ordering::Acquire) {
-                                        tokio::time::sleep(min_pause).await;
-                                        continue;
-                                    }
+                                }
+                                (dispatch, earliest_future)
+                            };
+                            for scope in to_dispatch {
+                                let rt_k = rt.clone();
+                                let op_k = bg_op_id.clone();
+                                let tracker_k = tracker.clone();
+                                let q_k = edf_queue.clone();
+                                let w_k = edf_wake.clone();
+                                renewal_set.spawn(async move {
+                                    let _guard = EdfInFlightGuard {
+                                        queue: q_k.clone(),
+                                        scope: scope.clone(),
+                                        wake: w_k,
+                                    };
                                     let renew_started = Instant::now();
                                     let renew_req = BrowserAppViewRequest::CutoverVerify {
                                         operation_id: op_k.clone(),
                                         lease_ttl_ms,
                                     };
-                                    let browser_host = rt_k.owned.kernel_browser_host.clone();
-                                    let m = renew_req.method();
-                                    let p = renew_req.params();
-                                    if let Ok(Ok(results)) =
-                                        tokio::task::spawn_blocking(move || {
+                                    let mut next_deadline = renew_started + lease_ttl;
+                                    if scope == "kernel_browser_host" {
+                                        let browser_host = rt_k.owned.kernel_browser_host.clone();
+                                        let m = renew_req.method();
+                                        let p = renew_req.params();
+                                        match tokio::task::spawn_blocking(move || {
                                             browser_host.cutover_barrier(m, p, None)
                                         })
                                         .await
-                                    {
-                                        for (scope, value) in results {
-                                            record_controller_lease_ack(
-                                                &scope,
-                                                &value,
-                                                renew_started,
-                                                &deadlines_k,
-                                                &unfenced_k,
-                                            );
+                                        {
+                                            Ok(Ok(results)) => {
+                                                let mut min_dl: Option<Instant> = None;
+                                                for (k_scope, value) in results {
+                                                    if let Some(dl) = tracker_k.record_outcome(
+                                                        &k_scope,
+                                                        &value,
+                                                        renew_started,
+                                                    ) {
+                                                        min_dl = Some(
+                                                            min_dl.map_or(dl, |cur| cur.min(dl)),
+                                                        );
+                                                    }
+                                                }
+                                                if let Some(dl) = min_dl {
+                                                    next_deadline = dl;
+                                                }
+                                            }
+                                            Ok(Err(error)) => {
+                                                tracker_k.record_unreachable(
+                                                    "kernel_browser_host",
+                                                    renew_started,
+                                                    format!(
+                                                        "kernel browser host cutover renewal failed: {error}"
+                                                    ),
+                                                );
+                                            }
+                                            Err(error) => {
+                                                tracker_k.record_unreachable(
+                                                    "kernel_browser_host",
+                                                    renew_started,
+                                                    format!(
+                                                        "kernel browser host cutover renewal task failed: {error}"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    } else if let Some(sid) = scope.strip_prefix("room:") {
+                                        match Box::pin(rt_k.room_browser_controller_command(
+                                            sid,
+                                            RoomBrowserControllerCommand::AppView {
+                                                request: renew_req,
+                                            },
+                                        ))
+                                        .await
+                                        {
+                                            Ok(RoomBrowserControllerResult::AppView {
+                                                result: Some(value),
+                                            }) => {
+                                                if let Some(dl) = tracker_k.record_outcome(
+                                                    &scope,
+                                                    &value,
+                                                    renew_started,
+                                                ) {
+                                                    next_deadline = dl;
+                                                }
+                                            }
+                                            Ok(_) => {
+                                                tracker_k.record_unreachable(
+                                                    &scope,
+                                                    renew_started,
+                                                    "Room browser controller returned no cutover renewal state"
+                                                        .into(),
+                                                );
+                                            }
+                                            Err(error) => {
+                                                tracker_k.record_unreachable(
+                                                    &scope,
+                                                    renew_started,
+                                                    format!(
+                                                        "Room browser controller cutover renewal failed: {error}"
+                                                    ),
+                                                );
+                                            }
                                         }
                                     }
-                                    let next_wait = keepalive_interval
-                                        .saturating_sub(renew_started.elapsed())
-                                        .max(min_pause);
-                                    tokio::time::sleep(next_wait).await;
+                                    if let Ok(mut q) = q_k.lock() {
+                                        // Avoid tight-spinning if a host returned an expired deadline.
+                                        let floor = Instant::now() + keepalive_interval;
+                                        q.deadlines.insert(scope, next_deadline.max(floor));
+                                    }
+                                });
+                            }
+                            if renewal_set.len() >= renewal_limit {
+                                tokio::select! {
+                                    Some(_) = renewal_set.join_next() => {}
+                                    _ = tokio::time::sleep(keepalive_interval) => {}
                                 }
-                            });
-                        }
-                    };
-
-                    let spawn_room_keepalive = |sid_k: String| {
-                        let rt_k = rt.clone();
-                        let op_k = bg_op_id.clone();
-                        let deadlines_k = bg_deadlines.clone();
-                        let unfenced_k = bg_unfenced.clone();
-                        let sem_k = keepalive_sem.clone();
-                        let in_flight_k = in_flight_rooms.clone();
-                        if let Ok(mut set) = keepalive_ref.lock() {
-                            set.spawn(async move {
-                                let min_pause =
-                                    (keepalive_interval / 4).max(Duration::from_millis(10));
-                                tokio::time::sleep(keepalive_interval).await;
-                                loop {
-                                    if !rt_k
-                                        .active_app_tab_cutover_lease()
-                                        .is_some_and(|l| l.operation_id == op_k)
-                                    {
-                                        break;
-                                    }
-                                    if in_flight_k
-                                        .lock()
-                                        .is_ok_and(|active| active.contains(&sid_k))
-                                    {
-                                        tokio::time::sleep(min_pause).await;
-                                        continue;
-                                    }
-                                    let Ok(_permit) = sem_k.acquire().await else {
-                                        break;
-                                    };
-                                    if in_flight_k
-                                        .lock()
-                                        .is_ok_and(|active| active.contains(&sid_k))
-                                    {
-                                        drop(_permit);
-                                        tokio::time::sleep(min_pause).await;
-                                        continue;
-                                    }
-                                    let renew_started = Instant::now();
-                                    let renew_req = BrowserAppViewRequest::CutoverVerify {
-                                        operation_id: op_k.clone(),
-                                        lease_ttl_ms,
-                                    };
-                                    if let Ok(RoomBrowserControllerResult::AppView {
-                                        result: Some(value),
-                                    }) = Box::pin(rt_k.room_browser_controller_command(
-                                        &sid_k,
-                                        RoomBrowserControllerCommand::AppView {
-                                            request: renew_req,
-                                        },
-                                    ))
-                                    .await
-                                    {
-                                        let scope = format!("room:{sid_k}");
-                                        record_controller_lease_ack(
-                                            &scope,
-                                            &value,
-                                            renew_started,
-                                            &deadlines_k,
-                                            &unfenced_k,
-                                        );
-                                    }
-                                    drop(_permit);
-                                    let next_wait = keepalive_interval
-                                        .saturating_sub(renew_started.elapsed())
-                                        .max(min_pause);
-                                    tokio::time::sleep(next_wait).await;
+                            } else {
+                                let sleep_target =
+                                    next_due.map(tokio::time::Instant::from_std).unwrap_or_else(
+                                        || tokio::time::Instant::now() + keepalive_interval,
+                                    );
+                                tokio::select! {
+                                    Some(_) = renewal_set.join_next(), if !renewal_set.is_empty() => {}
+                                    _ = edf_wake.notified() => {}
+                                    _ = tokio::time::sleep_until(sleep_target) => {}
                                 }
-                            });
+                            }
                         }
+                        // Stay pending after exiting so select! completes via the primary join.
+                        std::future::pending::<()>().await;
                     };
-
-                    // During Verify and CommitStop, every controller already holds an active
-                    // cutover lease from Begin: schedule keepalives up front so queued later
-                    // batches stay renewed alongside already-completed batches.
-                    let pre_schedule_keepalives = matches!(
-                        phase,
-                        CutoverFanoutPhase::Verify | CutoverFanoutPhase::CommitStop
-                    );
-                    if pre_schedule_keepalives {
-                        if dispatch_kernel_host {
-                            spawn_kernel_keepalive();
-                        }
-                        for session_id in &target_room_sessions {
-                            spawn_room_keepalive(session_id.clone());
-                        }
-                    }
 
                     let kernel_fut = async {
                         if !dispatch_kernel_host {
                             return None;
                         }
-                        kernel_in_flight.store(true, Ordering::Release);
+                        let _in_flight = {
+                            if let Ok(mut q) = edf_queue.lock() {
+                                q.in_flight.insert("kernel_browser_host".to_string());
+                            }
+                            EdfInFlightGuard {
+                                queue: edf_queue.clone(),
+                                scope: "kernel_browser_host".to_string(),
+                                wake: edf_wake.clone(),
+                            }
+                        };
                         let rpc_started = Instant::now();
                         let browser_host = rt.owned.kernel_browser_host.clone();
                         let method = bg_request.method();
@@ -1374,21 +1663,27 @@ impl KernelRuntimeState {
                             browser_host.cutover_barrier(method, params, None)
                         })
                         .await;
-                        kernel_in_flight.store(false, Ordering::Release);
                         if let Ok(Ok(ref results)) = outcome {
+                            let mut min_dl: Option<Instant> = None;
                             for (scope, value) in results {
-                                record_controller_lease_ack(
-                                    scope,
-                                    value,
-                                    rpc_started,
-                                    &bg_deadlines,
-                                    &bg_unfenced,
-                                );
+                                if let Some(dl) = tracker.record_outcome(scope, value, rpc_started)
+                                {
+                                    min_dl = Some(min_dl.map_or(dl, |cur| cur.min(dl)));
+                                }
                             }
-                            if !pre_schedule_keepalives {
-                                spawn_kernel_keepalive();
+                            let kernel_dl = min_dl.unwrap_or(rpc_started + lease_ttl);
+                            if let Ok(mut q) = edf_queue.lock() {
+                                q.deadlines
+                                    .entry("kernel_browser_host".to_string())
+                                    .and_modify(|cur| {
+                                        if kernel_dl > *cur {
+                                            *cur = kernel_dl;
+                                        }
+                                    })
+                                    .or_insert(kernel_dl);
                             }
                         }
+                        drop(_in_flight);
                         bg_completed.fetch_add(1, Ordering::Release);
                         bg_notify.notify_waiters();
                         Some(outcome)
@@ -1398,16 +1693,22 @@ impl KernelRuntimeState {
                         let req_ref = &bg_request;
                         let completed_ref = &bg_completed;
                         let notify_ref = &bg_notify;
-                        let deadlines_ref = &bg_deadlines;
-                        let unfenced_ref = &bg_unfenced;
-                        let in_flight_ref = &in_flight_rooms;
-                        let spawn_room_keepalive_ref = &spawn_room_keepalive;
+                        let tracker_ref = &tracker;
+                        let edf_queue_ref = &edf_queue;
+                        let edf_wake_ref = &edf_wake;
                         stream::iter(target_room_sessions.into_iter().map(
                             |session_id| async move {
                                 let scope = format!("room:{session_id}");
-                                if let Ok(mut active) = in_flight_ref.lock() {
-                                    active.insert(session_id.clone());
-                                }
+                                let _in_flight = {
+                                    if let Ok(mut q) = edf_queue_ref.lock() {
+                                        q.in_flight.insert(scope.clone());
+                                    }
+                                    EdfInFlightGuard {
+                                        queue: edf_queue_ref.clone(),
+                                        scope: scope.clone(),
+                                        wake: edf_wake_ref.clone(),
+                                    }
+                                };
                                 let rpc_started = Instant::now();
                                 let outcome = Box::pin(rt_ref.room_browser_controller_command(
                                     &session_id,
@@ -1416,24 +1717,25 @@ impl KernelRuntimeState {
                                     },
                                 ))
                                 .await;
-                                if let Ok(mut active) = in_flight_ref.lock() {
-                                    active.remove(&session_id);
-                                }
                                 if let Ok(RoomBrowserControllerResult::AppView {
                                     result: Some(ref value),
                                 }) = outcome
                                 {
-                                    record_controller_lease_ack(
-                                        &scope,
-                                        value,
-                                        rpc_started,
-                                        deadlines_ref,
-                                        unfenced_ref,
-                                    );
-                                    if !pre_schedule_keepalives {
-                                        spawn_room_keepalive_ref(session_id);
+                                    let room_dl = tracker_ref
+                                        .record_outcome(&scope, value, rpc_started)
+                                        .unwrap_or(rpc_started + lease_ttl);
+                                    if let Ok(mut q) = edf_queue_ref.lock() {
+                                        q.deadlines
+                                            .entry(scope.clone())
+                                            .and_modify(|cur| {
+                                                if room_dl > *cur {
+                                                    *cur = room_dl;
+                                                }
+                                            })
+                                            .or_insert(room_dl);
                                     }
                                 }
+                                drop(_in_flight);
                                 completed_ref.fetch_add(1, Ordering::Release);
                                 notify_ref.notify_waiters();
                                 (scope, outcome)
@@ -1444,20 +1746,44 @@ impl KernelRuntimeState {
                         .await
                     };
 
-                    let (kernel_outcome, mut room_outcomes) = tokio::join!(kernel_fut, rooms_fut);
-                    if let Ok(mut set) = keepalive_tasks.lock() {
-                        set.abort_all();
-                    }
+                    let (kernel_outcome, mut room_outcomes) = tokio::select! {
+                        biased;
+                        res = async { tokio::join!(kernel_fut, rooms_fut) } => res,
+                        _ = edf_renewal_fut => unreachable!(),
+                    };
                     room_outcomes.sort_by(|(a, _), (b, _)| a.cmp(b));
+                    let latest_snapshot = if track_latest_outcome {
+                        latest_host_results
+                            .lock()
+                            .ok()
+                            .map(|m| m.clone())
+                            .unwrap_or_default()
+                    } else {
+                        BTreeMap::new()
+                    };
                     let mut bg_blockers = Vec::new();
                     let mut bg_hosts = Vec::new();
                     if let Some(outcome) = kernel_outcome {
                         match outcome {
                             Ok(Ok(results)) => {
+                                if let Some((_, synthetic_err)) =
+                                    latest_snapshot.get("kernel_browser_host")
+                                {
+                                    collect_host_cutover_outcome(
+                                        "kernel_browser_host".to_string(),
+                                        synthetic_err.clone(),
+                                        &mut bg_blockers,
+                                        &mut bg_hosts,
+                                    );
+                                }
                                 for (scope, result) in results {
+                                    let effective = latest_snapshot
+                                        .get(&scope)
+                                        .map(|(_, val)| val.clone())
+                                        .unwrap_or(result);
                                     collect_host_cutover_outcome(
                                         scope,
-                                        result,
+                                        effective,
                                         &mut bg_blockers,
                                         &mut bg_hosts,
                                     );
@@ -1484,9 +1810,16 @@ impl KernelRuntimeState {
                             Ok(RoomBrowserControllerResult::AppView {
                                 result: Some(value),
                             }) => {
+                                // Use the latest verification outcome recorded for this scope so
+                                // a later renewal discovering tab_navigated or host loss cannot
+                                // be masked by an earlier ready primary response.
+                                let effective = latest_snapshot
+                                    .get(&scope)
+                                    .map(|(_, val)| val.clone())
+                                    .unwrap_or(value);
                                 collect_host_cutover_outcome(
                                     scope,
-                                    value,
+                                    effective,
                                     &mut bg_blockers,
                                     &mut bg_hosts,
                                 );
@@ -1539,14 +1872,18 @@ impl KernelRuntimeState {
                 self.refresh_app_tab_cutover_lease_if_same(&op_id);
                 let completed = fanout_task.completed_hosts.load(Ordering::Acquire);
                 let total_hosts = fanout_task.total_hosts;
-                let (action_name, kind_name, msg_verb) = match phase {
+                let (action_name, phase_name, kind_name, msg_verb) = match phase {
                     CutoverFanoutPhase::Begin => {
-                        ("begin", "cutover_capture_in_progress", "capture")
+                        ("begin", "capture", "cutover_capture_in_progress", "capture")
                     }
-                    CutoverFanoutPhase::Verify => {
-                        ("verify", "cutover_verify_in_progress", "verification")
-                    }
+                    CutoverFanoutPhase::Verify => (
+                        "verify",
+                        "verify",
+                        "cutover_verify_in_progress",
+                        "verification",
+                    ),
                     CutoverFanoutPhase::CommitStop => (
+                        "commit_stop",
                         "commit_stop",
                         "cutover_commit_stop_in_progress",
                         "shutdown verification",
@@ -1554,6 +1891,7 @@ impl KernelRuntimeState {
                 };
                 let mut state_obj = serde_json::Map::new();
                 state_obj.insert("action".into(), json!(action_name));
+                state_obj.insert("phase".into(), json!(phase_name));
                 state_obj.insert("operationId".into(), json!(op_id));
                 if phase == CutoverFanoutPhase::CommitStop {
                     state_obj.insert("committed".into(), json!(false));
@@ -1597,7 +1935,9 @@ impl KernelRuntimeState {
                 commit_stop_hold_guard = Some(hold);
             }
             if let Ok(deadlines) = fanout_task.host_deadlines.lock() {
-                fanout_host_deadlines = Some(deadlines.clone());
+                let cloned = deadlines.clone();
+                self.record_last_host_deadlines(&op_id, &cloned);
+                fanout_host_deadlines = Some(cloned);
             }
             fanout_keepalive_unfenced = fanout_task.keepalive_unfenced.load(Ordering::Acquire);
             if let Some((captured_blockers, captured_hosts)) = fanout_task
@@ -2952,6 +3292,7 @@ mod tests {
             verify_delay_ms: Arc<AtomicU64>,
             lease_ttl_ms: Arc<AtomicU64>,
             verify_calls: Arc<AtomicUsize>,
+            navigated: Arc<AtomicBool>,
             saved_resolutions: Arc<std::sync::Mutex<Vec<Value>>>,
             save_receipts: Arc<std::sync::Mutex<Vec<Value>>>,
             stop: oneshot::Sender<()>,
@@ -2977,6 +3318,7 @@ mod tests {
             let verify_delay_ms = Arc::new(AtomicU64::new(0));
             let lease_ttl_ms = Arc::new(AtomicU64::new(0));
             let verify_calls = Arc::new(AtomicUsize::new(0));
+            let navigated = Arc::new(AtomicBool::new(false));
             let lease_expires_at: Arc<std::sync::Mutex<Option<Instant>>> =
                 Arc::new(std::sync::Mutex::new(None));
             let saved_resolutions = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
@@ -2990,6 +3332,7 @@ mod tests {
             let verify_delay_c = verify_delay_ms.clone();
             let lease_ttl_c = lease_ttl_ms.clone();
             let verify_calls_c = verify_calls.clone();
+            let navigated_c = navigated.clone();
             let lease_exp_c = lease_expires_at.clone();
             let saved_res_c = saved_resolutions.clone();
             let save_rec_c = save_receipts.clone();
@@ -3114,6 +3457,16 @@ mod tests {
                                                     "admissionClosed": false,
                                                     "blockers": [{ "kind": "cutover_not_started", "message": "controller restarted" }],
                                                 })
+                                            } else if !is_begin && navigated_c.load(Ordering::SeqCst) {
+                                                json!({
+                                                    "ready": false,
+                                                    "admissionClosed": true,
+                                                    "leaseRemainingMs": reported_remaining_ms,
+                                                    "blockers": [{
+                                                        "kind": "tab_navigated",
+                                                        "message": "App Tab navigated to a new document after cutover capture",
+                                                    }],
+                                                })
                                             } else if resolved_c.load(Ordering::SeqCst) {
                                                 let saved_res = saved_res_c.lock().unwrap().clone();
                                                 let save_recs = save_rec_c.lock().unwrap().clone();
@@ -3208,6 +3561,7 @@ mod tests {
                 verify_delay_ms,
                 lease_ttl_ms,
                 verify_calls,
+                navigated,
                 saved_resolutions,
                 save_receipts,
                 stop: stop_tx,
@@ -4596,6 +4950,7 @@ mod tests {
         //      completing strictly PAST the initial lease TTL via current acknowledged controller
         //      deadlines and handoff keepalives (Review 6161954265 Finding 2).
         let mut extra_workers = Vec::new();
+        let mut extra_room_ids = Vec::new();
         for idx in 0..7usize {
             let w = spawn_room_worker(
                 addr,
@@ -4644,6 +4999,7 @@ mod tests {
                     crate::session::unix_epoch_ms(),
                 )
                 .unwrap();
+            extra_room_ids.push(extra_room.id().to_string());
             extra_workers.push(w);
         }
         worker_a.begin_delay_ms.store(50, Ordering::SeqCst);
@@ -4776,10 +5132,84 @@ mod tests {
         let batch_handoff = batch_handoff.expect("9-room Verify must mint handoffToken");
 
         // Wait inside the acknowledged handoff window so handoff_keepalive keeps verified
-        // controllers current before CommitStop, then run CommitStop strictly past the
-        // shortened 1200ms TTL across 9 batches!
+        // controllers current before CommitStop!
         let handoff_pause_ms = (verify_remaining_ms / 2).clamp(100, 350);
         tokio::time::sleep(Duration::from_millis(handoff_pause_ms)).await;
+
+        // Review 6162853918 Finding 1: If an early Room passes its primary CommitStop check
+        // (`ready: true`), then navigates to a new document while later CommitStop batches are
+        // still pending, its next EDF renewal discovers `tab_navigated` with `admissionClosed: true`
+        // and MUST block CommitStop AND release the shutdown write fence!
+        let (first_room_id, first_nav_flag) = {
+            let mut pairs: Vec<(String, Arc<AtomicBool>)> = vec![
+                (room_a.id().to_string(), worker_a.navigated.clone()),
+                (room_b.id().to_string(), worker_b.navigated.clone()),
+            ];
+            for (rid, w) in extra_room_ids.iter().zip(extra_workers.iter()) {
+                pairs.push((rid.clone(), w.navigated.clone()));
+            }
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            pairs.into_iter().next().unwrap()
+        };
+        let mut triggered_nav = false;
+        let mut saw_nav_block = false;
+        for poll in 0..40 {
+            let (cmd, req) = dispatch_host(
+                &format!("scope-commit-stop-nav-race-{poll}"),
+                LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                    action: AppTabCutoverBarrierAction::CommitStop,
+                    operation_id: Some("op-9-room-batches".into()),
+                    handoff_token: Some(batch_handoff.clone()),
+                    resolution: None,
+                }),
+            );
+            match router.dispatch(cmd, req).await.unwrap() {
+                LocalDaemonResponse::AppTabCutoverBarrier {
+                    ready,
+                    blockers,
+                    state,
+                } => {
+                    if state["inProgress"] == json!(true) {
+                        let completed = state["completedHosts"].as_u64().unwrap_or(0);
+                        if !triggered_nav && completed >= 2 {
+                            // Batch 1 (first_room_id + kernel_browser_host) passed primary check!
+                            first_nav_flag.store(true, Ordering::SeqCst);
+                            triggered_nav = true;
+                        }
+                        continue;
+                    }
+                    assert!(
+                        !ready,
+                        "CommitStop MUST fail closed when a later renewal on early room:{first_room_id} discovers tab_navigated: state={state:?}"
+                    );
+                    assert_eq!(state["committed"], json!(false));
+                    assert!(
+                        blockers.iter().any(|b| {
+                            b["kind"] == json!("tab_navigated")
+                                && b["scope"] == json!(format!("room:{first_room_id}"))
+                        }),
+                        "CommitStop blockers must surface tab_navigated for room:{first_room_id}: blockers={blockers:?}"
+                    );
+                    saw_nav_block = true;
+                    break;
+                }
+                other => panic!("unexpected nav-race CommitStop response: {other:?}"),
+            }
+        }
+        assert!(
+            triggered_nav && saw_nav_block,
+            "must trigger navigation after early Room passed primary CommitStop check and reject shutdown"
+        );
+        assert!(
+            router
+                .runtime_state_for_tests()
+                .enter_app_view_cutover_call()
+                .is_some(),
+            "rejected CommitStop MUST release the shutdown write fence"
+        );
+        first_nav_flag.store(false, Ordering::SeqCst);
+
+        // Now run CommitStop strictly past the shortened 1200ms TTL across all 9 batches!
         let commit_started = Instant::now();
         let mut saw_commit_stop_in_progress = false;
         let mut commit_stop_done = false;
@@ -4861,6 +5291,445 @@ mod tests {
         let _ = worker_b.stop.send(());
         let _ = worker_a.task.await;
         let _ = worker_b.task.await;
+        let _ = stop_relay.send(());
+        let _ = relay_task.await;
+    }
+
+    /// Review 6162853918 Finding 3: Prove Earliest-Deadline-First (EDF) renewal scheduling
+    /// and fleet-sized renewal concurrency keep a 64-Room fleet alive under exact production
+    /// primary concurrency (`MAX_ROOM_CUTOVER_CONCURRENCY = 8`) and exact production timing
+    /// ratios (`40s Verify : 100s keepalive : 25s sync wait : 300s TTL`, scaled 1:50 ->
+    /// `800ms Verify : 2000ms keepalive : 500ms sync wait : 6000ms TTL`), where 8 primary
+    /// batches take > 6000ms and would starve an unprioritized fixed-8 renewal queue!
+    #[tokio::test]
+    async fn cutover_edf_renewal_keeps_64_room_fleet_alive_under_production_ratios() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use chariox_relay::protocol::{DaemonRegistration, RelayEnvelope};
+        use chariox_relay::{RelayConfig, RelayServer};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::sync::oneshot;
+        use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+        use crate::session::CreateSessionRequest;
+        use crate::slice::{
+            CreateSliceInput, SliceBackendKind, SliceDisplayBackend, SliceDisplayMode,
+            SliceRelayEndpoint, SliceStatus,
+        };
+        use crate::transport::relay_crypto;
+        use crate::transport::relay_peer::{
+            RelayPeerRequest, RelayPeerResponse, RELAY_PEER_PROTOCOL_VERSION,
+        };
+        use crate::transport::room_browser_controller::{
+            RoomBrowserControllerCommand, RoomBrowserControllerResult,
+        };
+
+        const FLEET_ROOMS: usize = 64;
+        const LEASE_TTL_MS: u64 = 6000; // 300s scaled 1:50
+        const KEEPALIVE_MS: u64 = 2000; // 100s (TTL / 3)
+        const VERIFY_DELAY_MS: u64 = 800; // 40s (40/300 * TTL, within 50s peer budget)
+        const SYNC_WAIT_MS: u64 = 500; // 25s (25/300 * TTL)
+
+        let workspace = crate::test_support::TestWorktree::new("cutover-edf-64-rooms");
+        let server = Arc::new(RelayServer::new(RelayConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            shared_token: Some("cutover-edf-token".into()),
+        }));
+        let listener = server.bind_listener().await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registry = server.registry();
+        let (stop_relay, stopped_relay) = oneshot::channel();
+        let relay_task = tokio::spawn(async move {
+            server
+                .run_listener_until(listener, async {
+                    let _ = stopped_relay.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let mut home_config = DaemonConfig::for_tests();
+        home_config.daemon_id = "cutover-edf-home".into();
+        home_config.relay_url = Some(format!("ws://{addr}"));
+        home_config.relay_token = Some("cutover-edf-token".into());
+        home_config.relay_request_timeout_ms = 5_000;
+        let mut app = DaemonApp::bootstrap(home_config.clone()).unwrap();
+
+        let verify_delay_shared = Arc::new(AtomicU64::new(0));
+        let mut workers = Vec::with_capacity(FLEET_ROOMS);
+        let mut room_slices = Vec::with_capacity(FLEET_ROOMS);
+
+        for idx in 0..FLEET_ROOMS {
+            let worker_config = DaemonConfig::for_tests();
+            let private_key = worker_config.relay_private_key.clone();
+            let public_key = worker_config.relay_public_key.clone();
+            let did = format!("cutover-edf-worker-{idx:03}");
+            let mid = format!("cutover-edf-machine-{idx:03}");
+            let vdelay_c = verify_delay_shared.clone();
+            let admission_c = Arc::new(AtomicBool::new(true));
+            let lease_exp_c: Arc<std::sync::Mutex<Option<Instant>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let verify_calls_c = Arc::new(AtomicUsize::new(0));
+            let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+            let did_t = did.clone();
+            let mid_t = mid.clone();
+            let verify_calls_w = verify_calls_c.clone();
+            let task = tokio::spawn(async move {
+                let relay_url = format!("ws://{addr}");
+                let (mut socket, handshake) = connect_async(&relay_url).await.unwrap();
+                let registration = DaemonRegistration {
+                    auth_token: "cutover-edf-token".into(),
+                    daemon_id: did_t.clone(),
+                    machine_id: mid_t,
+                    machine_alias: None,
+                    os_name: Some("linux".into()),
+                    kernel_started_at_ms: crate::session::unix_epoch_ms(),
+                    daemon_alias: None,
+                    kernel_alias: None,
+                    public_key,
+                    capabilities: vec!["kernel_websocket".into(), "relay_peer_transport".into()],
+                    available_providers: vec!["managed-dev-stub".into()],
+                    provider_accounts: Vec::new(),
+                    accepting_remote_leases: true,
+                    leased_agent_count: 0,
+                    local_session_count: 0,
+                    local_protocol: Some(
+                        chariox_relay::protocol::MINIMUM_KERNEL_REGISTRATION_PROTOCOL,
+                    ),
+                };
+                socket
+                    .send(Message::Text(
+                        serde_json::to_string(
+                            &crate::transport::relay_socket_connect::daemon_register(
+                                &relay_url,
+                                &handshake,
+                                registration,
+                                &private_key,
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => {
+                            let _ = socket.close(None).await;
+                            break;
+                        }
+                        msg = socket.next() => {
+                            let Some(Ok(Message::Text(text))) = msg else { continue; };
+                            let Ok(RelayEnvelope::DaemonIncomingPeerRequest {
+                                relay_request_id,
+                                encrypted_request,
+                                ..
+                            }) = serde_json::from_str::<RelayEnvelope>(&text) else {
+                                continue;
+                            };
+                            let decrypted = relay_crypto::decrypt_payload_for_private_key(
+                                &private_key,
+                                &encrypted_request,
+                            )
+                            .unwrap();
+                            let peer_req: RelayPeerRequest =
+                                serde_json::from_slice(&decrypted.plaintext).unwrap();
+                            let peer_resp = match peer_req {
+                                RelayPeerRequest::Ping { value } => RelayPeerResponse::Pong {
+                                    value,
+                                    daemon_id: did_t.clone(),
+                                    relay_peer_protocol_version: Some(RELAY_PEER_PROTOCOL_VERSION),
+                                },
+                                RelayPeerRequest::RoomBrowserController {
+                                    session_id,
+                                    slice_id,
+                                    command: RoomBrowserControllerCommand::AppView { request },
+                                } => {
+                                    let val = match request {
+                                        BrowserAppViewRequest::CutoverBegin { .. } => {
+                                            *lease_exp_c.lock().unwrap() = Some(
+                                                Instant::now()
+                                                    + Duration::from_millis(LEASE_TTL_MS),
+                                            );
+                                            admission_c.store(true, Ordering::SeqCst);
+                                            json!({
+                                                "ready": true,
+                                                "admissionClosed": true,
+                                                "leaseRemainingMs": LEASE_TTL_MS,
+                                                "blockers": [],
+                                            })
+                                        }
+                                        BrowserAppViewRequest::CutoverVerify { .. } => {
+                                            verify_calls_w.fetch_add(1, Ordering::SeqCst);
+                                            let d = vdelay_c.load(Ordering::SeqCst);
+                                            if d > 0 {
+                                                tokio::time::sleep(Duration::from_millis(d)).await;
+                                            }
+                                            let mut exp = lease_exp_c.lock().unwrap();
+                                            let expired = exp.is_none_or(|dl| Instant::now() >= dl);
+                                            if expired {
+                                                admission_c.store(false, Ordering::SeqCst);
+                                                json!({
+                                                    "ready": false,
+                                                    "admissionClosed": false,
+                                                    "blockers": [{ "kind": "cutover_not_started", "message": "controller lease expired" }],
+                                                })
+                                            } else {
+                                                *exp = Some(
+                                                    Instant::now()
+                                                        + Duration::from_millis(LEASE_TTL_MS),
+                                                );
+                                                json!({
+                                                    "ready": true,
+                                                    "admissionClosed": true,
+                                                    "leaseRemainingMs": LEASE_TTL_MS,
+                                                    "blockers": [],
+                                                })
+                                            }
+                                        }
+                                        BrowserAppViewRequest::CutoverAbort { .. } => {
+                                            admission_c.store(false, Ordering::SeqCst);
+                                            json!({ "aborted": true, "admissionClosed": false })
+                                        }
+                                        other => panic!("unexpected EDF fleet request: {other:?}"),
+                                    };
+                                    RelayPeerResponse::RoomBrowserController {
+                                        session_id,
+                                        slice_id,
+                                        result: RoomBrowserControllerResult::AppView {
+                                            result: Some(val),
+                                        },
+                                    }
+                                }
+                                other => panic!("unexpected EDF peer request: {other:?}"),
+                            };
+                            let encrypted_response = Some(
+                                relay_crypto::encrypt_payload_for_peer(
+                                    &private_key,
+                                    &decrypted.sender_public_key,
+                                    &serde_json::to_vec(&peer_resp).unwrap(),
+                                )
+                                .unwrap(),
+                            );
+                            let _ = socket
+                                .send(Message::Text(
+                                    serde_json::to_string(
+                                        &RelayEnvelope::DaemonIncomingPeerResponse {
+                                            relay_request_id,
+                                            encrypted_response,
+                                            error: None,
+                                        },
+                                    )
+                                    .unwrap()
+                                    .into(),
+                                ))
+                                .await;
+                        }
+                    }
+                }
+            });
+            let room = crate::app::KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    workspace.path().display().to_string(),
+                    workspace.path().display().to_string(),
+                ))
+                .unwrap()
+                .0;
+            let slice = app
+                .slices()
+                .create(
+                    &home_config.daemon_id,
+                    &home_config.host_machine_id,
+                    CreateSliceInput {
+                        source_slice_ref: None,
+                        name: format!("edf-slice-{idx:03}"),
+                        backend: SliceBackendKind::LocalDocker,
+                        os: "linux".into(),
+                        display_mode: SliceDisplayMode::Headed,
+                        display_backend: SliceDisplayBackend::default(),
+                        workspace_id: None,
+                        worktree_id: None,
+                        workspace_mount: None,
+                        development: None,
+                        worker_kernel_ref: Some(did.clone()),
+                        display_url: None,
+                        provider_auth: Vec::new(),
+                        from_saved_state: None,
+                        now_ms: crate::session::unix_epoch_ms(),
+                    },
+                )
+                .unwrap();
+            app.slices()
+                .set_relay_endpoint(
+                    &slice.id,
+                    Some(SliceRelayEndpoint {
+                        url: format!("ws://{addr}"),
+                        private: false,
+                    }),
+                    crate::session::unix_epoch_ms(),
+                )
+                .unwrap();
+            app.slices()
+                .set_worker_presence(
+                    &slice.id,
+                    Some(did.clone()),
+                    Some(mid),
+                    Vec::new(),
+                    crate::session::unix_epoch_ms(),
+                )
+                .unwrap();
+            room_slices.push((
+                room.id().to_string(),
+                room.owner_user_id().to_string(),
+                slice.id,
+            ));
+            workers.push((did, verify_calls_c, stop_tx, task));
+        }
+
+        // Wait for all 64 workers to register with the relay.
+        for (did, _, _, _) in &workers {
+            for _ in 0..80 {
+                if registry.read().await.daemon(did).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                registry.read().await.daemon(did).is_some(),
+                "worker {did} failed to register with relay"
+            );
+        }
+
+        let slices = app.slices().clone();
+        let app_arc = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(app_arc, 2);
+        let rt = router.runtime_state_for_tests();
+        for (room_id, owner_id, slice_id) in room_slices {
+            rt.bind_room_environment_slice(
+                crate::local::BindRoomEnvironmentSliceRequest {
+                    session_id: room_id,
+                    slice_ref: slice_id.clone(),
+                },
+                &owner_id,
+            )
+            .unwrap();
+            slices
+                .set_status(
+                    &slice_id,
+                    SliceStatus::Running,
+                    crate::session::unix_epoch_ms(),
+                )
+                .unwrap();
+        }
+        // Production primary concurrency = 8 (NO override!), exact 40s:100s:25s:300s ratios.
+        rt.set_lease_ttl_override_ms(Some(LEASE_TTL_MS));
+        rt.set_lease_keepalive_override_ms(Some(KEEPALIVE_MS));
+        rt.set_begin_sync_wait_override_ms(Some(SYNC_WAIT_MS));
+
+        let dispatch_host = |id: &str, req: LocalDaemonRequest| {
+            let mut cmd = KernelCommand::from_local_request(id, None, None, &req);
+            cmd.caller = cmd
+                .caller
+                .with_connection_class(KernelConnectionClass::Host);
+            (cmd, req)
+        };
+
+        // 1. All 64 Rooms finish Begin quickly (verify_delay = 0), matching the exact scenario
+        //    where all controllers start Verify near their original TTL.
+        let (cmd, req) = dispatch_host(
+            "edf-begin-64",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Begin,
+                operation_id: Some("op-edf-64-rooms".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        let mut begin_done = matches!(
+            router.dispatch(cmd, req).await.unwrap(),
+            LocalDaemonResponse::AppTabCutoverBarrier { state, .. }
+                if state["inProgress"] != json!(true)
+        );
+        // Set 40s-equivalent (200ms) Verify delay BEFORE polling Verify!
+        verify_delay_shared.store(VERIFY_DELAY_MS, Ordering::SeqCst);
+
+        let verify_started = Instant::now();
+        let mut saw_verify_in_progress = false;
+        let mut verified_ready = false;
+        for poll in 0..80 {
+            let (cmd, req) = dispatch_host(
+                &format!("edf-verify-64-{poll}"),
+                LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                    action: AppTabCutoverBarrierAction::Verify,
+                    operation_id: Some("op-edf-64-rooms".into()),
+                    handoff_token: None,
+                    resolution: None,
+                }),
+            );
+            match router.dispatch(cmd, req).await.unwrap() {
+                LocalDaemonResponse::AppTabCutoverBarrier {
+                    ready,
+                    blockers,
+                    state,
+                } => {
+                    if state["inProgress"] == json!(true) {
+                        if state["phase"] == json!("verify") {
+                            begin_done = true;
+                            saw_verify_in_progress = true;
+                        }
+                        continue;
+                    }
+                    assert!(
+                        ready,
+                        "64-Room fleet Verify MUST keep every Room alive under production concurrency=8 and 40s:300s timing ratio: blockers={blockers:?} state={state:?}"
+                    );
+                    assert!(
+                        state["hosts"].as_array().unwrap().len() >= FLEET_ROOMS,
+                        "all 64 Room hosts must be verified"
+                    );
+                    assert!(
+                        state["leaseRemainingMs"].as_u64().unwrap_or(0) > 0,
+                        "completed 64-Room Verify must report positive remaining lease"
+                    );
+                    verified_ready = true;
+                    break;
+                }
+                other => panic!("unexpected 64-room Verify response: {other:?}"),
+            }
+        }
+        assert!(
+            begin_done && saw_verify_in_progress && verified_ready,
+            "64-Room Verify loop must observe verify inProgress and finish ready (begin_done={begin_done}, saw_verify_in_progress={saw_verify_in_progress}, verified_ready={verified_ready}, elapsed={:?})",
+            verify_started.elapsed()
+        );
+        assert!(
+            verify_started.elapsed() >= Duration::from_millis(LEASE_TTL_MS),
+            "64-Room Verify under production concurrency=8 must run past the initial {LEASE_TTL_MS}ms TTL (elapsed={:?})",
+            verify_started.elapsed()
+        );
+        // Prove every Room was reached at least once (and late-batch Rooms received EDF renewal).
+        assert!(
+            workers
+                .iter()
+                .all(|(_, calls, _, _)| calls.load(Ordering::SeqCst) >= 1),
+            "every Room in the 64-Room fleet must be verified"
+        );
+        assert!(
+            workers
+                .iter()
+                .any(|(_, calls, _, _)| calls.load(Ordering::SeqCst) >= 2),
+            "EDF renewal scheduler must actively renew Rooms before their deadline"
+        );
+
+        rt.set_lease_ttl_override_ms(None);
+        rt.set_lease_keepalive_override_ms(None);
+        rt.set_begin_sync_wait_override_ms(None);
+        for (_, _, stop_tx, task) in workers {
+            let _ = stop_tx.send(());
+            let _ = task.await;
+        }
         let _ = stop_relay.send(());
         let _ = relay_task.await;
     }
