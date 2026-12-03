@@ -675,9 +675,12 @@ impl KernelRuntimeOwnedState {
                         return Err(error);
                     }
                     // Under the lock a successor's acknowledgement takes, so none is admitted
-                    // in between: the ended worker run leaves the binding in memory, and the
-                    // ending event records that.
+                    // in between: the ended worker run leaves the binding (the ending event
+                    // records that) and a failed turn puts its agent in Error, in memory.
                     agents.clear_ended_remote_worker_run(agent_id);
+                    if record.failed() {
+                        agents.set_agent_state(agent_id, crate::agent::AgentState::Error)?;
+                    }
                     settlement = Some(record);
                     Ok(())
                 },

@@ -2458,6 +2458,94 @@ mod receipt_reconciliation {
             .expect("B's forwarded tool is admitted on its run");
     }
 
+    // Review P2 (#1850 r9): a failed turn puts its agent in Error in the commit that ends it,
+    // under the lock its successor's acknowledgement takes; no finisher sets Error later. So
+    // the successor acknowledged right after the commit, before any finisher of the old ending
+    // ran, is never put back in Error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_turns_error_is_set_by_its_commit_and_never_over_its_successor() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture = make_receipt_reconciliation_fixture(&relay_url, "error-in-commit").await;
+        let session_id = fixture.session_id.clone();
+        let agent_id = fixture.agent_id.clone();
+        let prompt_id = fixture.dispatch.prompt_id.clone();
+        let successor_prompt_id = fixture.successor_prompt_id.clone();
+        let reason = "The worker restarted while starting this turn, so it may have partly run.";
+        let owned = &fixture.runtime.owned;
+        let binding = owned
+            .agent_store
+            .get_agent(&agent_id)
+            .expect("home agent should exist")
+            .remote_execution()
+            .cloned()
+            .expect("home agent should be leased");
+        let agent_state = || {
+            owned
+                .agent_store
+                .get_agent(&agent_id)
+                .expect("home agent should exist")
+                .state()
+        };
+        let termination = lost_worker_termination(reason);
+        let outcome = termination.failure.clone();
+        owned
+            .commit_remote_prompt_ending(
+                &session_id,
+                &agent_id,
+                &format!("remote-dispatch:{prompt_id}"),
+                Some(termination),
+                outcome,
+                None,
+                Some((&prompt_id, &binding)),
+            )
+            .expect("the ending should commit");
+        assert_eq!(
+            agent_state(),
+            crate::agent::AgentState::Error,
+            "the failed turn's commit puts its agent in Error"
+        );
+        let successor = owned
+            .advance_next_queued_remote_prompt_dispatch(&session_id, &agent_id)
+            .expect("the successor should advance")
+            .and_then(|submission| submission.remote_dispatch)
+            .expect("the successor should start on the worker");
+        assert_eq!(successor.prompt_id, successor_prompt_id);
+        owned
+            .mark_active_prompt_delivery(
+                &session_id,
+                &agent_id,
+                &successor_prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                None,
+                None,
+            )
+            .expect("the successor is dispatching");
+        fixture
+            .runtime
+            .finish_remote_prompt_dispatch(successor, Ok("worker-run-successor".to_string()))
+            .await
+            .expect("the worker's acknowledgement should settle");
+        assert_ne!(agent_state(), crate::agent::AgentState::Error);
+        fixture
+            .runtime
+            .resume_remote_prompt_settlement(&session_id, &prompt_id)
+            .await
+            .expect("the old ending finishes");
+        assert!(owned
+            .durable_state_store
+            .pending_remote_prompt_settlement(&session_id, &prompt_id)
+            .expect("settlement records should load")
+            .is_none());
+        assert_ne!(
+            agent_state(),
+            crate::agent::AgentState::Error,
+            "finishing the old ending never puts Error over its running successor"
+        );
+    }
+
     // Review P2 (#1850 r9): the restart resume reads the pending ending and pauses before it
     // claims it; the receipt retry finishes the ending meanwhile. The resume then finds nothing
     // left to finish: one finished event.

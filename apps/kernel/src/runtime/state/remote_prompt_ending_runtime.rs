@@ -1,9 +1,9 @@
 //! What follows the durable ending of a leased turn at its home. The commit that removes the
 //! exact prompt also records its settlement and, under the same locks, clears the turn's worker
-//! run (its event records that). Every effect below is a step of the record's one finisher
-//! with its own check whether it already happened, so finishing the record runs each once
-//! whether it follows the commit, a retry of the turn's receipt, or a restart of the home. A
-//! finisher claims the record before it reads it.
+//! run (its event records that) and puts a failed turn's agent in Error. Every effect below is a
+//! step of the record's one finisher with its own check whether it already happened, so
+//! finishing the record runs each once whether it follows the commit, a retry of the turn's
+//! receipt, or a restart of the home. A finisher claims the record before it reads it.
 
 use super::*;
 use crate::durable_state::remote_prompt_settlements::{
@@ -57,9 +57,8 @@ impl KernelRuntimeOwnedState {
         history
     }
 
-    /// Once per kernel run: a failed turn puts its agent in Error unless a newer turn started,
-    /// and the turn's git turn and completion message show. All in memory, so a restarted home
-    /// shows them again.
+    /// Once per kernel run: the turn's git turn and completion message show. Both in memory, so
+    /// a restarted home shows them again.
     fn show_remote_prompt_ending(&self, settlement: &RemotePromptSettlement) {
         let RemotePromptSettlement {
             session_id,
@@ -76,12 +75,6 @@ impl KernelRuntimeOwnedState {
             .insert((session_id.clone(), prompt.id().to_string()))
         {
             return;
-        }
-        if settlement.failed() && !self.turn_started_since_ending(settlement) {
-            // The agent is gone: nothing to show it on.
-            let _ = self
-                .agent_store
-                .set_agent_state(agent_id, crate::agent::AgentState::Error);
         }
         let status = if settlement.failed() {
             crate::git_observer::CompletedTurnSettlementStatus::Failed
@@ -110,25 +103,6 @@ impl KernelRuntimeOwnedState {
             &format!("prompt-complete:{}", prompt.id()),
             *settled_at_ms,
         );
-    }
-
-    /// Whether the agent has a turn that started after this ending committed.
-    fn turn_started_since_ending(&self, settlement: &RemotePromptSettlement) -> bool {
-        let active = self
-            .session_store
-            .get_session(&settlement.session_id)
-            .ok()
-            .and_then(|session| {
-                self.prompt_state_owner
-                    .active_prompt_for_agent_snapshot(&session, &settlement.agent_id)
-            });
-        active.is_some_and(|active| active.id() != settlement.prompt.id())
-            || self
-                .agent_store
-                .get_agent(&settlement.agent_id)
-                .ok()
-                .and_then(|agent| agent.last_prompt_sent_at_ms())
-                .is_some_and(|sent_at_ms| sent_at_ms > settlement.settled_at_ms)
     }
 
     /// The turn's terminal history event, unless the history already holds it.
