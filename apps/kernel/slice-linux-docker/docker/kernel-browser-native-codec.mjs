@@ -3,7 +3,8 @@ import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
-const setups=new Map(),probeArgs=['--display-native-codec-probe'];
+// The kernel's probe stops its own codec load at 15 s and answers 75; this guard only catches a probe that does not.
+const setups=new Map(),probeArgs=['--display-native-codec-probe'],probeGuardMs=20_000;
 const installer=fileURLToPath(new URL('./install-display-codec.py',import.meta.url));
 
 function run(command,args,environment,timeoutMs){
@@ -18,34 +19,41 @@ function run(command,args,environment,timeoutMs){
  });
 }
 
-async function prepare({worker,python,root,environment,execute}){
- const initial=await execute(worker,probeArgs,environment,15_000);
+async function prepare({worker,python,root,environment,execute,explicit}){
+ const initial=await execute(worker,probeArgs,environment,probeGuardMs);
  if(initial.error)throw Error('codec probe spawn');
- if(initial.expired)throw Error('codec probe timeout');
+ // 75: the kernel's probe stopped a codec load at its own deadline; a later setup asks again, nothing is installed.
+ if(initial.expired||initial.code===75)throw Error('codec probe timeout');
  if(initial.code===0)return undefined;
+ // Row 497: the codec library itself does not load (an FFmpeg or x264 ABI this build did not use): no retry or download
+ // changes that. Anything else (a missing OpenH264, a timeout, a failed download) can pass on a later setup.
+ if(/^MD-DISPLAY: native codec unavailable: requires lib/m.test(initial.stderr))throw Object.assign(Error('codec incompatible'),{incompatible:true});
+ // An explicit OpenH264 library or encoder is the operator's choice: nothing is downloaded in its place.
+ if(explicit)throw Error('codec probe');
  const installed=await execute(python,[installer,'--root',root],environment,45_000);
  const codec=installed.stdout.trim(),expected=path.join(root,'libopenh264.so.8');
  if(installed.error||installed.expired||installed.code!==0||codec!==expected)throw Error('codec install');
- const verified=await execute(worker,probeArgs,{...environment,CHARIOX_BROWSER_DISPLAY_OPENH264:codec},15_000);
+ const verified=await execute(worker,probeArgs,{...environment,CHARIOX_BROWSER_DISPLAY_OPENH264:codec},probeGuardMs);
  if(verified.error||verified.expired||verified.code!==0)throw Error('codec probe');
  return codec;
 }
 
 export async function prepareNativeCodecEnvironment({worker,environment=process.env,python=environment.CHARIOX_BROWSER_DISPLAY_PYTHON||'python3',run:execute=run}={}){
- if(environment.CHARIOX_BROWSER_DISPLAY_OPENH264||environment.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER)return environment;
+ const explicit=Boolean(environment.CHARIOX_BROWSER_DISPLAY_OPENH264||environment.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER);
  const root=environment.CHARIOX_BROWSER_DISPLAY_CODEC_ROOT;
- if(!path.isAbsolute(worker??'')||!path.isAbsolute(root??''))throw Object.assign(Error('MP-08/MP-10: native browser display codec state is unavailable; retry after kernel setup'),{nativeStage:'native_codec_unavailable'});
- const key=`${worker}\0${root}\0${python}`;
+ if(!path.isAbsolute(worker??'')||!explicit&&!path.isAbsolute(root??''))throw Object.assign(Error('MP-08/MP-10: native browser display codec state is unavailable; retry after kernel setup'),{nativeStage:'native_codec_unavailable'});
+ const key=[worker,root,python,environment.CHARIOX_BROWSER_DISPLAY_OPENH264,environment.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER].join('\0');
  let setup=setups.get(key);
  if(!setup){
-  setup=prepare({worker,python,root,environment,execute});
+  setup=prepare({worker,python,root,environment,execute,explicit});
   setups.set(key,setup);
   setup.catch(()=>{if(setups.get(key)===setup)setups.delete(key);});
  }
  try{
   const codec=await setup;
   return codec?{...environment,CHARIOX_BROWSER_DISPLAY_OPENH264:codec}:environment;
- }catch{
+ }catch(error){
+  if(error?.incompatible)throw Object.assign(Error('MP-08/MP-10: this kernel\'s native video codec library does not load on its host; run a kernel built for this host'),{nativeStage:'native_codec_incompatible'});
   throw Object.assign(Error('MP-08/MP-10: native browser display codec setup failed; check network access and the compatible FFmpeg ABI, then retry'),{nativeStage:'native_codec_unavailable'});
  }
 }

@@ -345,12 +345,15 @@ function formatHealth(environment: RoomEnvironmentSnapshot): string {
 }
 
 const slowerVideoNote = "video is slower: no native frame channel"
+const stillsOnlyNote = "video shows only as still pictures: the native video codec does not load on the kernel's host"
 
 function healthNote(health: RoomEnvironmentSnapshot["health"][number]): string {
   const code = health.diagnostic_code
   if (code === "controller_recovered") return " (controller recovered; retry interrupted browser actions)"
   if (code === "controller_recovered_native_frame_channel_unavailable") return ` (controller recovered; retry interrupted browser actions; ${slowerVideoNote})`
   if (code === "native_frame_channel_unavailable") return ` (${slowerVideoNote})`
+  if (code === "controller_recovered_native_codec_unavailable") return ` (controller recovered; retry interrupted browser actions; ${stillsOnlyNote})`
+  if (code === "native_codec_unavailable") return ` (${stillsOnlyNote})`
   if (health.component === "browser_controller" && health.state === "unavailable") return " (retry when the controller is available)"
   return code ? ` (${code})` : ""
 }

@@ -189,6 +189,20 @@ impl DaemonApp {
     }
 
     async fn run_with_listener(self, listener: Option<TcpListener>) -> Result<(), DaemonError> {
+        self.run_until(listener, wait_for_shutdown_signal(), |_| {})
+            .await
+    }
+
+    /// The kernel's lifecycle until `stop` (a signal for the real kernel); `started` sees its router once it exists.
+    pub(crate) async fn run_until(
+        self,
+        listener: Option<TcpListener>,
+        stop: impl std::future::Future<Output = ()>,
+        started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
+    ) -> Result<(), DaemonError> {
+        // Row 497: once per kernel process, off every controller's start path.
+        #[cfg(all(feature = "native-display", target_os = "linux"))]
+        crate::runtime::browser_controller_process::native_codec::start_native_codec_probe();
         let startup_probe = self
             .managed_kernel_registration()
             .map(|registration| (self.config().clone(), registration));
@@ -228,6 +242,7 @@ impl DaemonApp {
                 crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
             ),
         );
+        started(&router);
         let runtime_state = router.runtime_state();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let managed_activity_task = managed_activity_reporter
@@ -330,11 +345,11 @@ impl DaemonApp {
             // terminals are handed over; main then replaces the program.
             #[cfg(unix)]
             tokio::select! {
-                () = wait_for_shutdown_signal() => {}
+                () = stop => {}
                 () = hot_reload => {}
             }
             #[cfg(not(unix))]
-            wait_for_shutdown_signal().await;
+            stop.await;
             #[cfg(unix)]
             if crate::hot_reload::handing_over() {
                 crate::shutdown::begin_hot_reload();
