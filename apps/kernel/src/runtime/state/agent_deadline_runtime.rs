@@ -396,7 +396,7 @@ impl KernelRuntimeState {
             };
             let answer = owned.answer_with_running_background_note(&ended, None)?;
             owned.background_holds.release(&ended.task_id);
-            self.publish_to_parent_once(&ended, None, answer.as_ref())
+            self.publish_to_parent_once(&ended, None, answer.as_ref(), None)
                 .await?;
         }
         if let Some(run) = run

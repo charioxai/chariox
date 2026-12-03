@@ -112,9 +112,11 @@ pub(super) fn delivery_kind(operation: &Operation) -> Option<&'static str> {
         Operation::ProcessMatched { .. } | Operation::ProcessExited { .. } => {
             Some("process_occurrence")
         }
-        Operation::SourceOutcome { .. } | Operation::DelegateUnavailable { .. } => {
-            Some("completion")
-        }
+        Operation::SourceOutcome { .. }
+        | Operation::DelegateUnavailable { .. }
+        | Operation::ClaimTaskPublication {
+            terminal: Some(_), ..
+        } => Some("completion"),
         Operation::OwnerResponse { .. } => Some("owner_response"),
         Operation::Receipt { .. } | Operation::StartFailed { .. } => Some("delivery_receipt"),
         _ => None,

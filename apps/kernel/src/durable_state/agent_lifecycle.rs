@@ -352,24 +352,22 @@ impl DurableKernelStateStore {
         Ok(())
     }
 
-    /// Takes the publication of a finished task: true for the first path that asks, the one that
-    /// tells the task's parent; false for every later one. The claim keeps `delivery` until the
-    /// parent was told (`TaskPublished`).
+    /// Claims the telling of a finished task's parent with `delivery`, and records `terminal`,
+    /// the task's own terminal outcome, in the same step. The first claim stays and keeps its
+    /// delivery until the parent was told (`TaskPublished`).
     pub(crate) fn claim_agent_task_publication(
         &self,
         task: &AgentTaskExecution,
         delivery: &PublicationDelivery,
-    ) -> Result<bool, DaemonError> {
-        match self.agent_lifecycle(Operation::ClaimTaskPublication {
+        terminal: Option<Operation>,
+    ) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::ClaimTaskPublication {
             room: task.room_id.clone(),
             task: task.task_id.clone(),
             delivery: serde_json::to_value(delivery).map_err(|e| error(e.to_string()))?,
-        })? {
-            Outcome::PublicationClaimed { claimed } => Ok(claimed),
-            other => Err(error(format!(
-                "unexpected publication claim outcome {other:?}"
-            ))),
-        }
+            terminal: terminal.map(Box::new),
+        })?;
+        Ok(())
     }
 
     /// What a claimed publication still has to tell the task's parent; none once it was told,

@@ -537,21 +537,27 @@ impl KernelRuntimeState {
                         .as_ref()
                         .map(|outcome| serde_json::json!({ "outcome": outcome }))
                 });
-                self.owned
-                    .durable_state_store
-                    .agent_lifecycle(Operation::SourceOutcome {
-                        now: crate::session::unix_epoch_ms(),
-                        public_answer: source_answer,
-                        room: task.room_id.clone(),
-                        source: task.task_id.clone(),
-                        occurrence: format!("task-terminal-{}", task.task_id),
-                        success: false,
-                    })?;
+                let terminal = Operation::SourceOutcome {
+                    now: crate::session::unix_epoch_ms(),
+                    public_answer: source_answer,
+                    room: task.room_id.clone(),
+                    source: task.task_id.clone(),
+                    occurrence: format!("task-terminal-{}", task.task_id),
+                    success: false,
+                };
                 // A task cancelled from outside (a deadline, the owner, an archive) ends like any other:
-                // the parent hears of it, once, whichever path publishes the task first.
+                // the parent hears of it, once, whichever path publishes the task first. Its outcome
+                // is recorded with the claim of that telling.
                 if is_root {
-                    self.publish_to_parent_once(&task, recovered.as_ref(), root_answer.as_ref())
-                        .await?;
+                    self.publish_to_parent_once(
+                        &task,
+                        recovered.as_ref(),
+                        root_answer.as_ref(),
+                        Some(terminal),
+                    )
+                    .await?;
+                } else {
+                    self.owned.durable_state_store.agent_lifecycle(terminal)?;
                 }
             }
         }

@@ -716,13 +716,17 @@ pub(crate) enum Operation {
         parent: String,
         task: String,
     },
-    /// A path publishing a finished task takes the right to tell its parent; only the first does.
+    /// A path publishing a finished task claims the telling of its parent; the first claim stays.
     /// The claim keeps what the parent is told until it reached the parent (`TaskPublished`),
     /// so a claim whose telling was cut short is told again from it.
     ClaimTaskPublication {
         room: String,
         task: String,
         delivery: serde_json::Value,
+        /// The `SourceOutcome` that records the task's own terminal outcome, committed in the
+        /// same step: a kernel stop between the two would leave a task recorded as finished
+        /// whose parent no path tells.
+        terminal: Option<Box<Operation>>,
     },
     /// The claimed publication reached the parent: its blocking call took the end (`event`
     /// none), or `event` enters the parent's inbox in the same step.
@@ -921,10 +925,6 @@ pub(crate) enum Outcome {
     /// Whether the link was new, or an earlier attempt of the same spawn had written it.
     CreatedPeerRecorded {
         inserted: bool,
-    },
-    /// Whether this path took the publication of a finished task, or another path had.
-    PublicationClaimed {
-        claimed: bool,
     },
     Saved,
 }

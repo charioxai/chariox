@@ -187,45 +187,36 @@ impl KernelRuntimeState {
             .owned
             .durable_state_store
             .agent_has_other_unfinished_task(&task.room_id, &task.agent_id, &task.task_id)?;
+        let outcome_of = |source: &str| Operation::SourceOutcome {
+            now: crate::session::unix_epoch_ms(),
+            public_answer: source_answer.clone(),
+            room: task.room_id.clone(),
+            source: source.to_owned(),
+            occurrence: format!("task-terminal-{}", task.task_id),
+            success,
+        };
+        let mut sources = Vec::new();
         if !other_unfinished {
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::SourceOutcome {
-                    now: crate::session::unix_epoch_ms(),
-                    public_answer: source_answer.clone(),
-                    room: task.room_id.clone(),
-                    source: task.agent_id.clone(),
-                    occurrence: format!("task-terminal-{}", task.task_id),
-                    success,
-                })?;
+            sources.push(task.agent_id.as_str());
         }
-        self.owned
-            .durable_state_store
-            .agent_lifecycle(Operation::SourceOutcome {
-                now: crate::session::unix_epoch_ms(),
-                public_answer: source_answer.clone(),
-                room: task.room_id.clone(),
-                source: task.prompt_id.clone(),
-                occurrence: format!("task-terminal-{}", task.task_id),
-                success,
-            })?;
+        sources.push(task.prompt_id.as_str());
         if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
             && task.task_id != task.prompt_id
         {
+            sources.push(task.task_id.as_str());
+        }
+        // The task's own outcome is recorded with its publication claim.
+        let terminal = sources
+            .pop_if(|source| *source == task.task_id)
+            .map(outcome_of);
+        for source in sources {
             self.owned
                 .durable_state_store
-                .agent_lifecycle(Operation::SourceOutcome {
-                    now: crate::session::unix_epoch_ms(),
-                    public_answer: source_answer.clone(),
-                    room: task.room_id.clone(),
-                    source: task.task_id.clone(),
-                    occurrence: format!("task-terminal-{}", task.task_id),
-                    success,
-                })?;
+                .agent_lifecycle(outcome_of(source))?;
         }
         // The parent hears of every ended task, whatever else the child still has open.
         if !self
-            .publish_to_parent_once(task, failure, public_answer.as_ref())
+            .publish_to_parent_once(task, failure, public_answer.as_ref(), terminal)
             .await?
         {
             return Ok(false);
@@ -234,59 +225,73 @@ impl KernelRuntimeState {
         Ok(true)
     }
 
-    /// Tells the parent of a finished task once, whichever path asks first: false when another
-    /// path claimed its publication or tells the parent right now. The claim keeps what it tells
-    /// until the parent was told, so a telling that fails or is cut short (a deadline's cleanup
-    /// runs under a time limit) is told again by the finished-task publisher.
+    /// Tells the parent of a finished task once, whichever path asks first: false when the
+    /// parent was told already or another path tells it right now. The claim, committed with the
+    /// task's own terminal outcome (`terminal`), keeps what it tells until the parent was told,
+    /// so a telling that fails or is cut short (a deadline's cleanup runs under a time limit)
+    /// is told again by the finished-task publisher.
     pub(super) async fn publish_to_parent_once(
         &self,
         task: &AgentTaskExecution,
         failure: Option<&crate::provider::TurnOutcome>,
         public_answer: Option<&serde_json::Value>,
+        terminal: Option<Operation>,
     ) -> Result<bool, DaemonError> {
-        let Some(_telling) = self
+        // Taken before the claim commits: the publisher that commit wakes finds it in hand.
+        let telling = self
             .task_work
-            .hold(&format!("{TELL_PARENT}{}", task.task_id))
-        else {
-            return Ok(false);
-        };
+            .hold(&format!("{TELL_PARENT}{}", task.task_id));
         let delivery = PublicationDelivery {
             failure: failure.cloned(),
             public_answer: public_answer.cloned(),
         };
-        if !self
-            .owned
+        // Committed by every path, as it records the task's outcome; the first claim stays.
+        self.owned
             .durable_state_store
-            .claim_agent_task_publication(task, &delivery)?
-        {
+            .claim_agent_task_publication(task, &delivery, terminal)?;
+        let Some(telling) = telling else {
             return Ok(false);
+        };
+        match self.tell_claimed(task, telling).await {
+            Ok(told) => Ok(told),
+            Err(error) => {
+                tracing::warn!(%error, agent_id=%task.agent_id,
+                    "child_finished not told yet; the finished-task publisher tells it again");
+                Ok(true)
+            }
         }
-        if let Err(error) = self.announce_claimed_child_finished(task, &delivery).await {
-            tracing::warn!(%error, agent_id=%task.agent_id,
-                "child_finished not told yet; the finished-task publisher tells it again");
-        }
-        Ok(true)
     }
 
     /// Tells the parent of a task whose claimed publication has not reached it, with what the
     /// claim kept. Nothing while another path tells it: that path ends telling it, or lets go of
     /// the telling and a later pass of the publisher resumes it.
     async fn resume_task_publication(&self, task: &AgentTaskExecution) -> Result<(), DaemonError> {
-        let Some(_telling) = self
+        let Some(telling) = self
             .task_work
             .hold(&format!("{TELL_PARENT}{}", task.task_id))
         else {
             return Ok(());
         };
-        // Read again under the hold: the claimer may have told the parent since the last read.
+        self.tell_claimed(task, telling).await.map(drop)
+    }
+
+    /// Under the hold on telling the task's parent, tells it what the claim still has to tell,
+    /// read again under the hold: false when the parent was told already.
+    async fn tell_claimed(
+        &self,
+        task: &AgentTaskExecution,
+        _telling: super::task_work_flight::TaskWorkClaim,
+    ) -> Result<bool, DaemonError> {
         let Some(delivery) = self
             .owned
             .durable_state_store
             .agent_task_publication_pending(task)?
         else {
-            return Ok(());
+            return Ok(false);
         };
-        self.announce_claimed_child_finished(task, &delivery).await
+        self.announce_claimed_child_finished(task, &delivery)
+            .await?;
+        Ok(true)
     }
 }
 

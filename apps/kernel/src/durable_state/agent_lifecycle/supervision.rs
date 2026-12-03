@@ -158,18 +158,20 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             room,
             task,
             mut delivery,
+            terminal,
         } => {
+            if let Some(terminal) = terminal {
+                apply(tx, *terminal)?;
+            }
             // `success` 0 holds the claim not yet delivered, with what to deliver beside it.
             crate::secret_redaction::redact_json_secrets(&mut delivery);
-            let claimed = tx
-                .execute(
-                    "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer)
-                     VALUES(?1,?2,'published',0,?3) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
-                    params![room, publication_source(&task), encode(&delivery)?],
-                )
-                .map_err(sql)?
-                == 1;
-            Ok(Outcome::PublicationClaimed { claimed })
+            tx.execute(
+                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer)
+                 VALUES(?1,?2,'published',0,?3) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                params![room, publication_source(&task), encode(&delivery)?],
+            )
+            .map_err(sql)?;
+            Ok(Outcome::Saved)
         }
         Operation::TaskPublished { room, task, event } => {
             if let Some(e) = event {

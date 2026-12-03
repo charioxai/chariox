@@ -434,6 +434,61 @@ async fn a_provider_that_died_after_an_earlier_restart_reports_the_crash() {
         .contains("137"));
 }
 
+/// Row 816 review: the kernel stops right after the write that records a finished task's own
+/// outcome commits. The restarted kernel's publisher still tells the parent of the task, once.
+#[tokio::test]
+async fn a_kernel_stop_right_after_a_task_outcome_is_recorded_still_tells_the_parent() {
+    use crate::durable_state::agent_lifecycle::faults::TestFaultDir;
+    let faults = std::env::temp_dir().join(format!(
+        "chariox-stop-after-outcome-{:016x}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&faults).unwrap();
+    let guard = TestFaultDir::set(&faults);
+    let team = team("child-finished-stop-after-outcome", false, false).await;
+    drop(guard);
+    let store = &team.runtime.owned.durable_state_store;
+    // The child began another task, so the task's own outcome is the first completion it writes.
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            prompt: "later-turn".into(),
+            run: Some(team.child_run.clone()),
+            now: 3,
+        })
+        .unwrap();
+    // That write commits and its caller hears it failed, as when the kernel stops right after it.
+    std::fs::write(faults.join("drop-ack"), "completion").unwrap();
+    assert!(team
+        .runtime
+        .publish_agent_task_completion(&team.task, None, None)
+        .await
+        .is_err());
+    assert!(store.agent_task_terminal_recorded(&team.task).unwrap());
+    assert!(child_finished(&team).is_empty());
+
+    let publisher = {
+        let runtime = team.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let told = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while child_finished(&team).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    team.runtime.task_work_settled().await;
+    let _ = std::fs::remove_dir_all(&faults);
+    assert!(
+        told.is_ok(),
+        "the parent is told of a task whose outcome was recorded"
+    );
+    assert_eq!(child_finished(&team).len(), 1);
+}
+
 #[tokio::test]
 async fn a_child_stopped_by_its_deadline_says_so() {
     let team = team("child-finished-deadline", true, false).await;
