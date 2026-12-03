@@ -15,12 +15,13 @@ const SPECIAL_USE_MAP = {
 };
 
 export class MailSyncEngine {
-  constructor({ db, tcp, events, log, onChange, createImapClient = null }) {
+  constructor({ db, tcp, events, log, onChange, onMailReceived = null, createImapClient = null }) {
     this.db = db;
     this.tcp = tcp;
     this.events = events;
     this.log = log;
     this.onChange = onChange ?? (() => {});
+    this.onMailReceived = onMailReceived;
     this.createImapClient = createImapClient ?? ((account, opts) => createBrokerImapClient(this.tcp, account, opts));
     this.syncLocks = new Map();
     this.idleWatchers = new Map(); // accountId -> { stopped, client, timer }
@@ -478,6 +479,9 @@ export class MailSyncEngine {
           payload: payloadJson,
           invocation: { prompt: text, artifacts: [] },
         });
+      }
+      if (typeof this.onMailReceived === 'function') {
+        await this.onMailReceived(payload);
       }
     } catch (err) {
       this.log?.write?.(
