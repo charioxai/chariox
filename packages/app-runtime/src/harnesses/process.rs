@@ -1354,61 +1354,111 @@ mod platform {
 
     const SUBREAPER_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 
-    /// Hands off a timed-out subreaper PID to a single process-wide shared background
-    /// reaper thread so `Drop` stays bounded without leaking an unreaped zombie or
-    /// spawning one thread per drop.
-    fn enqueue_background_subreaper_reap(pid: libc::pid_t) {
+    pub(super) struct BackgroundReaperState {
+        pub(super) pending: Vec<libc::pid_t>,
+        pub(super) worker_running: bool,
+    }
+
+    impl BackgroundReaperState {
+        pub(super) fn new() -> Self {
+            Self {
+                pending: Vec::new(),
+                worker_running: false,
+            }
+        }
+    }
+
+    fn try_reap_pid_nonblocking(pid: libc::pid_t) -> bool {
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if rc > 0 {
+            return true;
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Opportunistically reaps any already-exited pending PIDs, enqueues `pid` if still
+    /// unreaped, and spawns the single shared background reaper worker if not already
+    /// running. If thread spawn fails, `pid` stays in `pending` with `worker_running = false`
+    /// so subsequent handoffs both opportunistically reap and retry spawning the worker.
+    pub(super) fn enqueue_reap_with<R, S>(
+        reaper: &Arc<Mutex<BackgroundReaperState>>,
+        pid: libc::pid_t,
+        try_reap: Arc<R>,
+        spawn_worker: S,
+    ) where
+        R: Fn(libc::pid_t) -> bool + Send + Sync + 'static,
+        S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
+    {
         if pid <= 1 {
             return;
         }
-        static REAPER_TX: std::sync::OnceLock<mpsc::Sender<libc::pid_t>> =
-            std::sync::OnceLock::new();
-        let tx = REAPER_TX.get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<libc::pid_t>();
-            let _ = std::thread::Builder::new()
-                .name("chariox-subreaper-reaper".to_string())
-                .spawn(move || {
-                    let mut pending: Vec<libc::pid_t> = Vec::new();
-                    loop {
-                        if pending.is_empty() {
-                            match rx.recv() {
-                                Ok(p) => pending.push(p),
-                                Err(_) => break,
-                            }
-                        } else {
-                            while let Ok(p) = rx.try_recv() {
-                                if !pending.contains(&p) {
-                                    pending.push(p);
-                                }
-                            }
-                        }
-                        pending.retain(|&p| {
-                            let mut status: libc::c_int = 0;
-                            let rc = unsafe { libc::waitpid(p, &mut status, libc::WNOHANG) };
-                            if rc > 0 {
-                                return false;
-                            }
-                            if rc < 0 {
-                                let err = io::Error::last_os_error();
-                                if err.raw_os_error() == Some(libc::ECHILD) {
-                                    return false;
-                                }
-                            }
-                            true
-                        });
-                        if !pending.is_empty() {
-                            match rx.recv_timeout(Duration::from_millis(25)) {
-                                Ok(p) if !pending.contains(&p) => pending.push(p),
-                                Ok(_) => {}
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            }
-                        }
+        let mut guard = reaper.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending.retain(|&p| !try_reap(p));
+        if !guard.pending.contains(&pid) && !try_reap(pid) {
+            guard.pending.push(pid);
+        }
+        if guard.pending.is_empty() || guard.worker_running {
+            return;
+        }
+
+        let reaper_bg = Arc::clone(reaper);
+        let try_reap_bg = Arc::clone(&try_reap);
+        let worker = Box::new(move || {
+            struct WorkerReset<'a> {
+                reaper: &'a Arc<Mutex<BackgroundReaperState>>,
+                armed: bool,
+            }
+            impl Drop for WorkerReset<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let mut g = self.reaper.lock().unwrap_or_else(|e| e.into_inner());
+                        g.worker_running = false;
                     }
-                });
-            tx
+                }
+            }
+            let mut reset = WorkerReset {
+                reaper: &reaper_bg,
+                armed: true,
+            };
+            loop {
+                {
+                    let mut g = reaper_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    g.pending.retain(|&p| !try_reap_bg(p));
+                    if g.pending.is_empty() {
+                        g.worker_running = false;
+                        reset.armed = false;
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
         });
-        let _ = tx.send(pid);
+
+        if spawn_worker(worker).is_ok() {
+            guard.worker_running = true;
+        }
+    }
+
+    /// Hands off a timed-out subreaper PID to a single process-wide shared background
+    /// reaper thread so `Drop` stays bounded without leaking an unreaped zombie or
+    /// spawning one thread per drop. Recovers cleanly if thread spawn fails transiently.
+    fn enqueue_background_subreaper_reap(pid: libc::pid_t) {
+        static REAPER: std::sync::OnceLock<Arc<Mutex<BackgroundReaperState>>> =
+            std::sync::OnceLock::new();
+        let reaper = REAPER.get_or_init(|| Arc::new(Mutex::new(BackgroundReaperState::new())));
+        enqueue_reap_with(reaper, pid, Arc::new(try_reap_pid_nonblocking), |worker| {
+            std::thread::Builder::new()
+                .name("chariox-subreaper-reaper".to_string())
+                .spawn(worker)
+                .map(|_| ())
+        });
     }
 
     /// Polls `waitpid(pid, WNOHANG)` up to `timeout`.
@@ -1658,6 +1708,15 @@ mod platform {
                 }
 
                 let my_pid = libc::getpid();
+                let mut init_path_buf = [0u8; 64];
+                let mut init_stat_buf = [0u8; 1024];
+                let my_started =
+                    read_linux_stat_noalloc_pid(my_pid, &mut init_path_buf, &mut init_stat_buf)
+                        .map(|(_, started, _)| started)
+                        .unwrap_or(0);
+                let root_started =
+                    read_linux_stat_noalloc_pid(h_pid, &mut init_path_buf, &mut init_stat_buf)
+                        .map(|(_, started, _)| started);
                 let mut reported_root = false;
                 let mut parent_gone = false;
                 loop {
@@ -1690,7 +1749,13 @@ mod platform {
                         // Terminate every surviving process in this subreaper's entire domain
                         // (direct harness + any adopted / setsid() / double-forked descendants)
                         // on every round until `waitpid(-1)` returns ECHILD.
-                        kill_linux_subreaper_domain(my_pid, h_pid, reported_root);
+                        kill_linux_subreaper_domain(
+                            my_pid,
+                            my_started,
+                            h_pid,
+                            root_started,
+                            reported_root,
+                        );
                     }
 
                     if sigfd_raw >= 0 {
@@ -1723,7 +1788,13 @@ mod platform {
                             {
                                 parent_gone = true;
                                 libc::close(keepalive_r_raw);
-                                kill_linux_subreaper_domain(my_pid, h_pid, reported_root);
+                                kill_linux_subreaper_domain(
+                                    my_pid,
+                                    my_started,
+                                    h_pid,
+                                    root_started,
+                                    reported_root,
+                                );
                             }
                         }
                     } else {
@@ -1743,7 +1814,13 @@ mod platform {
                         {
                             parent_gone = true;
                             libc::close(keepalive_r_raw);
-                            kill_linux_subreaper_domain(my_pid, h_pid, reported_root);
+                            kill_linux_subreaper_domain(
+                                my_pid,
+                                my_started,
+                                h_pid,
+                                root_started,
+                                reported_root,
+                            );
                         }
                     }
                 }
@@ -1806,30 +1883,154 @@ mod platform {
         })
     }
 
+    const MAX_SUBREAPER_TRACKED_PROCS: usize = 2048;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct SubreaperProcRecord {
+        pub(super) pid: libc::pid_t,
+        pub(super) ppid: libc::pid_t,
+        pub(super) started: u64,
+        pub(super) is_zombie: bool,
+    }
+
+    /// Pure stack-based (zero heap allocation) transitive domain selection and verified
+    /// signalling for the Linux subreaper keepalive-EOF fallback.
+    ///
+    /// Enforces the exact same temporal + post-scan intermediate-parent start-identity
+    /// checks as `collect_live_members_from_snapshot`:
+    /// - Direct/adopted children of `my_pid` require `!is_zombie && started >= my_started`.
+    /// - `root_pid` (when `!reported_root`) requires matching `root_started` + post-scan validation.
+    /// - Every transitive `parent -> child` edge requires `!parent.is_zombie`,
+    ///   `child.started >= parent.started`, and post-scan `validate_parent(parent.pid, parent.started)`.
+    /// - Every selected target is handed to `signal_verified(pid, started)` rather than bare `kill`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn kill_subreaper_domain_from_records<V, S>(
+        my_pid: libc::pid_t,
+        my_started: u64,
+        root_pid: libc::pid_t,
+        root_started: Option<u64>,
+        reported_root: bool,
+        procs: &[SubreaperProcRecord],
+        out_in_domain: &mut [bool],
+        mut validate_parent: V,
+        mut signal_verified: S,
+    ) where
+        V: FnMut(libc::pid_t, u64) -> bool,
+        S: FnMut(libc::pid_t, u64),
+    {
+        let len = procs
+            .len()
+            .min(out_in_domain.len())
+            .min(MAX_SUBREAPER_TRACKED_PROCS);
+        out_in_domain[..len].fill(false);
+        // 0 = unchecked, 1 = validated alive with matching start time, 2 = invalid/reused.
+        let mut parent_checked = [0u8; MAX_SUBREAPER_TRACKED_PROCS];
+
+        // 1. Seed direct/adopted children of `my_pid` (the currently-executing subreaper itself)
+        //    and verified `root_pid` (only when not yet reaped and start identity matches).
+        for i in 0..len {
+            let rec = procs[i];
+            if rec.pid <= 1 || rec.pid == my_pid || rec.is_zombie {
+                continue;
+            }
+            if rec.ppid == my_pid && rec.started >= my_started {
+                out_in_domain[i] = true;
+            } else if !reported_root
+                && root_pid > 1
+                && root_pid != my_pid
+                && rec.pid == root_pid
+                && root_started.is_some_and(|rs| rs == rec.started)
+                && validate_parent(root_pid, rec.started)
+            {
+                out_in_domain[i] = true;
+                parent_checked[i] = 1;
+            }
+        }
+
+        // 2. Transitive PPID closure with temporal ordering (`child.started >= parent.started`)
+        //    and post-scan intermediate-parent `(pid, started)` revalidation.
+        loop {
+            let mut added = false;
+            for i in 0..len {
+                if out_in_domain[i] {
+                    continue;
+                }
+                let child = procs[i];
+                if child.pid <= 1 || child.pid == my_pid || child.is_zombie {
+                    continue;
+                }
+                for j in 0..len {
+                    if !out_in_domain[j] || procs[j].pid != child.ppid {
+                        continue;
+                    }
+                    let parent = procs[j];
+                    if parent.is_zombie || child.started < parent.started {
+                        continue;
+                    }
+                    if parent_checked[j] == 0 {
+                        parent_checked[j] = if validate_parent(parent.pid, parent.started) {
+                            1
+                        } else {
+                            2
+                        };
+                    }
+                    if parent_checked[j] == 1 {
+                        out_in_domain[i] = true;
+                        added = true;
+                        break;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        // 3. Signal every verified live target via identity-checked sender.
+        for i in 0..len {
+            if out_in_domain[i] && parent_checked[i] != 2 {
+                let rec = procs[i];
+                if rec.pid > 1 && rec.pid != my_pid && !rec.is_zombie {
+                    signal_verified(rec.pid, rec.started);
+                }
+            }
+        }
+    }
+
     /// Async-signal-safe (zero heap allocation) full-domain termination inside Linux
     /// `PR_SET_CHILD_SUBREAPER` process `S` on parent keepalive EOF. Scans `/proc` using
-    /// `getdents64` + `/proc/<pid>/stat` and sends `SIGKILL` to every direct child, adopted
-    /// `setsid()`/double-forked descendant, and transitive descendant of `my_pid`.
+    /// `getdents64` + `/proc/<pid>/stat`, validates parent/child temporal ordering and
+    /// post-scan intermediate-parent start identities, and signals targets strictly through
+    /// `pidfd_open` + start-time recheck + `pidfd_send_signal`.
     unsafe fn kill_linux_subreaper_domain(
         my_pid: libc::pid_t,
+        my_started: u64,
         root_pid: libc::pid_t,
+        root_started: Option<u64>,
         reported_root: bool,
     ) {
-        if !reported_root && root_pid > 1 && root_pid != my_pid {
-            libc::kill(root_pid, libc::SIGKILL);
-        }
         let dir_fd = libc::open(
             c"/proc".as_ptr(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         );
         if dir_fd < 0 {
+            if !reported_root && root_pid > 1 && root_pid != my_pid {
+                if let Some(rs) = root_started {
+                    signal_linux_verified_noalloc(my_pid, root_pid, rs, libc::SIGKILL);
+                }
+            }
             return;
         }
-        const MAX_TRACKED_PROCS: usize = 2048;
-        let mut procs = [(0 as libc::pid_t, 0 as libc::pid_t); MAX_TRACKED_PROCS];
+        let mut procs = [SubreaperProcRecord {
+            pid: 0,
+            ppid: 0,
+            started: 0,
+            is_zombie: false,
+        }; MAX_SUBREAPER_TRACKED_PROCS];
         let mut proc_count = 0usize;
+        let mut saw_root = false;
         let mut buf = [0u8; 4096];
-        let mut stat_buf = [0u8; 512];
+        let mut stat_buf = [0u8; 1024];
         let mut path_buf = [0u8; 64];
 
         loop {
@@ -1853,17 +2054,24 @@ mod platform {
                 if let Some(pid_raw) = parse_ascii_fd(name) {
                     let pid = pid_raw as libc::pid_t;
                     if pid > 1 && pid != my_pid {
-                        if let Some(ppid) =
-                            read_linux_ppid_noalloc(name, &mut path_buf, &mut stat_buf)
+                        if let Some((ppid, started, is_zombie)) =
+                            read_linux_stat_noalloc_digits(name, &mut path_buf, &mut stat_buf)
                         {
-                            if ppid == my_pid {
-                                // Kill direct/adopted children immediately even if total host
-                                // process count exceeds `MAX_TRACKED_PROCS`.
-                                libc::kill(pid, libc::SIGKILL);
-                            }
-                            if proc_count < MAX_TRACKED_PROCS {
-                                procs[proc_count] = (pid, ppid);
+                            if proc_count < MAX_SUBREAPER_TRACKED_PROCS {
+                                if pid == root_pid {
+                                    saw_root = true;
+                                }
+                                procs[proc_count] = SubreaperProcRecord {
+                                    pid,
+                                    ppid,
+                                    started,
+                                    is_zombie,
+                                };
                                 proc_count += 1;
+                            } else if ppid == my_pid && !is_zombie && started >= my_started {
+                                // Overflow fallback when host process count exceeds stack
+                                // table: still verify direct/adopted child via pidfd + stat.
+                                signal_linux_verified_noalloc(my_pid, pid, started, libc::SIGKILL);
                             }
                         }
                     }
@@ -1873,51 +2081,104 @@ mod platform {
         }
         libc::close(dir_fd);
 
-        // Compute transitive descendant closure under `my_pid` (and `root_pid` if still alive)
-        // on the stack and SIGKILL every descendant.
-        let mut in_domain = [false; MAX_TRACKED_PROCS];
-        for i in 0..proc_count {
-            let (pid, ppid) = procs[i];
-            if ppid == my_pid
-                || (!reported_root && root_pid > 1 && (pid == root_pid || ppid == root_pid))
-            {
-                in_domain[i] = true;
-            }
-        }
-        loop {
-            let mut added = false;
-            for i in 0..proc_count {
-                if in_domain[i] {
-                    continue;
-                }
-                let ppid = procs[i].1;
-                for j in 0..proc_count {
-                    if in_domain[j] && procs[j].0 == ppid {
-                        in_domain[i] = true;
-                        added = true;
-                        break;
-                    }
-                }
-            }
-            if !added {
-                break;
-            }
-        }
-        for i in 0..proc_count {
-            if in_domain[i] {
-                let pid = procs[i].0;
-                if pid > 1 && pid != my_pid {
-                    libc::kill(pid, libc::SIGKILL);
-                }
+        let mut in_domain = [false; MAX_SUBREAPER_TRACKED_PROCS];
+        kill_subreaper_domain_from_records(
+            my_pid,
+            my_started,
+            root_pid,
+            root_started,
+            reported_root,
+            &procs[..proc_count],
+            &mut in_domain[..proc_count],
+            |parent_pid, expected_started| {
+                read_linux_stat_noalloc_pid(parent_pid, &mut path_buf, &mut stat_buf).is_some_and(
+                    |(_, started, is_zombie)| !is_zombie && started == expected_started,
+                )
+            },
+            |target_pid, expected_started| {
+                signal_linux_verified_noalloc(my_pid, target_pid, expected_started, libc::SIGKILL);
+            },
+        );
+
+        // If the table overflowed before seeing `root_pid`, still send a verified signal to it.
+        if !reported_root && !saw_root && root_pid > 1 && root_pid != my_pid {
+            if let Some(rs) = root_started {
+                signal_linux_verified_noalloc(my_pid, root_pid, rs, libc::SIGKILL);
             }
         }
     }
 
-    unsafe fn read_linux_ppid_noalloc(
+    /// Zero-allocation, PID-reuse-safe Linux signal helper for the subreaper process.
+    /// Pins the target with `pidfd_open`, re-verifies live `/proc/<pid>/stat` start time
+    /// while the pidfd is open, and signals via `pidfd_send_signal` (falling back to
+    /// identity-checked `libc::kill` only if `pidfd_open` is unsupported).
+    pub(super) unsafe fn signal_linux_verified_noalloc(
+        my_pid: libc::pid_t,
+        pid: libc::pid_t,
+        expected_started: u64,
+        sig: libc::c_int,
+    ) {
+        if pid <= 1 || pid == my_pid {
+            return;
+        }
+        let mut path_buf = [0u8; 64];
+        let mut stat_buf = [0u8; 1024];
+        let pidfd = libc::syscall(libc::SYS_pidfd_open, pid, 0);
+        if pidfd >= 0 {
+            let matches = read_linux_stat_noalloc_pid(pid, &mut path_buf, &mut stat_buf)
+                .is_some_and(|(_, started, is_zombie)| !is_zombie && started == expected_started);
+            if matches {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd as RawFd,
+                    sig,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                );
+            }
+            libc::close(pidfd as RawFd);
+            return;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return;
+        }
+        let matches = read_linux_stat_noalloc_pid(pid, &mut path_buf, &mut stat_buf)
+            .is_some_and(|(_, started, is_zombie)| !is_zombie && started == expected_started);
+        if matches {
+            libc::kill(pid, sig);
+        }
+    }
+
+    fn format_pid_digits(pid: libc::pid_t, buf: &mut [u8; 20]) -> Option<&[u8]> {
+        if pid <= 0 {
+            return None;
+        }
+        let mut n = pid as u64;
+        let mut pos = buf.len();
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        Some(&buf[pos..])
+    }
+
+    pub(super) unsafe fn read_linux_stat_noalloc_pid(
+        pid: libc::pid_t,
+        path_buf: &mut [u8; 64],
+        stat_buf: &mut [u8; 1024],
+    ) -> Option<(libc::pid_t, u64, bool)> {
+        let mut digits_buf = [0u8; 20];
+        let digits = format_pid_digits(pid, &mut digits_buf)?;
+        read_linux_stat_noalloc_digits(digits, path_buf, stat_buf)
+    }
+
+    unsafe fn read_linux_stat_noalloc_digits(
         pid_digits: &[u8],
         path_buf: &mut [u8; 64],
-        stat_buf: &mut [u8; 512],
-    ) -> Option<libc::pid_t> {
+        stat_buf: &mut [u8; 1024],
+    ) -> Option<(libc::pid_t, u64, bool)> {
         // Build "/proc/<pid>/stat\0" on the stack.
         let prefix = b"/proc/";
         let suffix = b"/stat\0";
@@ -1938,28 +2199,62 @@ mod platform {
         if n <= 0 {
             return None;
         }
-        parse_linux_stat_ppid_bytes(&stat_buf[..n as usize])
+        parse_linux_stat_record_bytes(&stat_buf[..n as usize])
     }
 
-    pub(super) fn parse_linux_stat_ppid_bytes(stat: &[u8]) -> Option<libc::pid_t> {
-        // In `/proc/<pid>/stat`, fields after the last ')' are: "<state> <ppid> <pgrp> ...".
+    fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut val: u64 = 0;
+        for &b in bytes {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        }
+        Some(val)
+    }
+
+    pub(super) fn parse_linux_stat_record_bytes(stat: &[u8]) -> Option<(libc::pid_t, u64, bool)> {
+        // In `/proc/<pid>/stat`, fields after the last ')' are:
+        // 0: state, 1: ppid, ..., 19: starttime (monotonic boot jiffies).
         let close_paren = stat.iter().rposition(|&b| b == b')')?;
         let mut idx = close_paren + 1;
-        while idx < stat.len() && stat[idx].is_ascii_whitespace() {
-            idx += 1;
+        let mut field_idx = 0usize;
+        let mut is_zombie = false;
+        let mut ppid: Option<libc::pid_t> = None;
+        let mut started: Option<u64> = None;
+
+        while idx < stat.len() {
+            while idx < stat.len() && stat[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx >= stat.len() {
+                break;
+            }
+            let start = idx;
+            while idx < stat.len() && !stat[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            let token = &stat[start..idx];
+            match field_idx {
+                0 => {
+                    let first = *token.first()?;
+                    is_zombie = matches!(first, b'Z' | b'X' | b'x');
+                }
+                1 => {
+                    ppid = Some(i32::try_from(parse_ascii_u64(token)?).ok()? as libc::pid_t);
+                }
+                19 => {
+                    started = Some(parse_ascii_u64(token)?);
+                    break;
+                }
+                _ => {}
+            }
+            field_idx += 1;
         }
-        // Skip state token.
-        while idx < stat.len() && !stat[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        while idx < stat.len() && stat[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        let start = idx;
-        while idx < stat.len() && !stat[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        parse_ascii_fd(&stat[start..idx]).map(|v| v as libc::pid_t)
+        Some((ppid?, started?, is_zombie))
     }
 
     pub(super) unsafe fn close_all_fds_except(keep: &[RawFd]) -> std::result::Result<(), i32> {
@@ -4073,5 +4368,269 @@ mod tests {
         let out = out.expect("clean harness exit must succeed despite unrelated non-UTF-8 comm");
         assert_eq!(out.exit_code, Some(0));
         assert_eq!(out.stdout, b"ok-non-utf8");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_subreaper_keepalive_eof_validates_intermediate_parents_and_target_identities() {
+        // Part 1: Zero-allocation `/proc/<pid>/stat` parser extracts `(ppid, started, is_zombie)`
+        // cleanly even with non-UTF-8 task names and embedded `)` bytes.
+        let raw_stat =
+            b"55555 (bad\xff\xfe)comm) S 123 456 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 987654321 0 0\n";
+        assert_eq!(
+            platform::parse_linux_stat_record_bytes(raw_stat),
+            Some((123, 987_654_321, false))
+        );
+
+        // Part 2: Mixed-time process records simulating mid-scan exit + PID reuse of an
+        // intermediate descendant (`mid_reused_pid`): its unrelated replacement child MUST
+        // never be classified or signalled, temporally earlier children MUST be rejected,
+        // and verified descendants MUST be classified and signalled with their exact start time.
+        let my_pid = 1000 as libc::pid_t;
+        let my_started = 500u64;
+        let root_pid = 2000 as libc::pid_t;
+        let mid_reused_pid = 2010 as libc::pid_t;
+        let unrelated_replacement_child = 2099 as libc::pid_t;
+        let earlier_child = 2098 as libc::pid_t;
+        let stale_pre_subreaper = 2097 as libc::pid_t;
+        let valid_mid_pid = 2020 as libc::pid_t;
+        let valid_grandchild = 2030 as libc::pid_t;
+        let adopted_child = 2040 as libc::pid_t;
+
+        let procs = [
+            platform::SubreaperProcRecord {
+                pid: root_pid,
+                ppid: my_pid,
+                started: 1000,
+                is_zombie: false,
+            },
+            platform::SubreaperProcRecord {
+                pid: mid_reused_pid,
+                ppid: root_pid,
+                started: 1500,
+                is_zombie: false,
+            },
+            platform::SubreaperProcRecord {
+                pid: unrelated_replacement_child,
+                ppid: mid_reused_pid,
+                started: 2000,
+                is_zombie: false,
+            },
+            platform::SubreaperProcRecord {
+                pid: earlier_child,
+                ppid: root_pid,
+                started: 900,
+                is_zombie: false,
+            },
+            platform::SubreaperProcRecord {
+                pid: stale_pre_subreaper,
+                ppid: my_pid,
+                started: 400,
+                is_zombie: false,
+            },
+            platform::SubreaperProcRecord {
+                pid: valid_mid_pid,
+                ppid: root_pid,
+                started: 1200,
+                is_zombie: false,
+            },
+            platform::SubreaperProcRecord {
+                pid: valid_grandchild,
+                ppid: valid_mid_pid,
+                started: 1300,
+                is_zombie: false,
+            },
+            platform::SubreaperProcRecord {
+                pid: adopted_child,
+                ppid: my_pid,
+                started: 1100,
+                is_zombie: false,
+            },
+        ];
+
+        let mut in_domain = [false; 8];
+        let mut signalled: Vec<(libc::pid_t, u64)> = Vec::new();
+        platform::kill_subreaper_domain_from_records(
+            my_pid,
+            my_started,
+            root_pid,
+            Some(1000),
+            false,
+            &procs,
+            &mut in_domain,
+            |parent_pid, expected_started| {
+                // `mid_reused_pid` exited & was reused mid-scan (`false`); `root_pid` and
+                // `valid_mid_pid` still match their original start identities (`true`).
+                (parent_pid == root_pid && expected_started == 1000)
+                    || (parent_pid == valid_mid_pid && expected_started == 1200)
+            },
+            |pid, started| {
+                signalled.push((pid, started));
+            },
+        );
+
+        assert!(
+            !in_domain[2],
+            "unrelated replacement child {unrelated_replacement_child} must never be classified"
+        );
+        assert!(
+            !in_domain[3],
+            "temporally earlier child {earlier_child} (900 < 1000) must never be classified"
+        );
+        assert!(
+            !in_domain[4],
+            "pre-subreaper process {stale_pre_subreaper} (400 < 500) must never be classified"
+        );
+        assert!(
+            !signalled
+                .iter()
+                .any(|&(p, _)| p == unrelated_replacement_child),
+            "unrelated replacement child must never be signalled: {signalled:?}"
+        );
+        assert!(
+            !signalled.iter().any(|&(p, _)| p == earlier_child),
+            "temporally earlier child must never be signalled: {signalled:?}"
+        );
+        assert!(
+            !signalled.iter().any(|&(p, _)| p == stale_pre_subreaper),
+            "pre-subreaper process must never be signalled: {signalled:?}"
+        );
+        assert!(
+            !signalled.iter().any(|&(p, _)| p == mid_reused_pid),
+            "reused intermediate parent {mid_reused_pid} must never be signalled after failed post-scan check: {signalled:?}"
+        );
+        assert!(
+            signalled.contains(&(root_pid, 1000))
+                && signalled.contains(&(valid_mid_pid, 1200))
+                && signalled.contains(&(valid_grandchild, 1300))
+                && signalled.contains(&(adopted_child, 1100)),
+            "all verified descendants must be signalled with exact start identities: {signalled:?}"
+        );
+
+        // Part 3: Live `signal_linux_verified_noalloc` check against a real child process:
+        // a mismatched `expected_started` MUST leave the process alive, while the real
+        // `expected_started` terminates it via `pidfd_open` + `pidfd_send_signal`.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            std::thread::sleep(Duration::from_secs(30));
+            unsafe { libc::_exit(0) };
+        }
+        let mut path_buf = [0u8; 64];
+        let mut stat_buf = [0u8; 1024];
+        let (_, actual_started, is_zombie) =
+            unsafe { platform::read_linux_stat_noalloc_pid(child, &mut path_buf, &mut stat_buf) }
+                .expect("read live child stat");
+        assert!(!is_zombie);
+
+        let self_pid = std::process::id() as libc::pid_t;
+        unsafe {
+            platform::signal_linux_verified_noalloc(
+                self_pid,
+                child,
+                actual_started.wrapping_add(999),
+                libc::SIGKILL,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let mut wstatus: libc::c_int = 0;
+        let still_alive = unsafe { libc::waitpid(child, &mut wstatus, libc::WNOHANG) };
+        assert_eq!(
+            still_alive, 0,
+            "mismatched start identity must NEVER kill a live process"
+        );
+
+        unsafe {
+            platform::signal_linux_verified_noalloc(self_pid, child, actual_started, libc::SIGKILL);
+            let reaped = libc::waitpid(child, &mut wstatus, 0);
+            assert_eq!(reaped, child);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_background_subreaper_reaper_recovers_after_thread_spawn_failure() {
+        use std::collections::HashSet;
+
+        let reaper = Arc::new(Mutex::new(platform::BackgroundReaperState::new()));
+        let exited: Arc<Mutex<HashSet<libc::pid_t>>> = Arc::new(Mutex::new(HashSet::new()));
+        let reaped: Arc<Mutex<Vec<libc::pid_t>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let exited_fn = Arc::clone(&exited);
+        let reaped_fn = Arc::clone(&reaped);
+        let try_reap = Arc::new(move |pid: libc::pid_t| {
+            let is_exited = exited_fn.lock().unwrap().contains(&pid);
+            if is_exited {
+                reaped_fn.lock().unwrap().push(pid);
+            }
+            is_exited
+        });
+
+        // 1. Thread spawn fails on first handoff: PID 5001 MUST remain pending with
+        //    `worker_running == false` so recovery stays possible.
+        platform::enqueue_reap_with(&reaper, 5001, Arc::clone(&try_reap), |_| {
+            Err(io::Error::from_raw_os_error(libc::EAGAIN))
+        });
+        {
+            let g = reaper.lock().unwrap();
+            assert_eq!(g.pending, vec![5001]);
+            assert!(!g.worker_running);
+        }
+
+        // 2. PID 5001 exits; second handoff (PID 5002) ALSO fails to spawn a worker, yet
+        //    opportunistically reaps 5001 and retains 5002 with `worker_running == false`.
+        exited.lock().unwrap().insert(5001);
+        platform::enqueue_reap_with(&reaper, 5002, Arc::clone(&try_reap), |_| {
+            Err(io::Error::from_raw_os_error(libc::EAGAIN))
+        });
+        {
+            let g = reaper.lock().unwrap();
+            assert_eq!(g.pending, vec![5002]);
+            assert!(!g.worker_running);
+        }
+        assert!(reaped.lock().unwrap().contains(&5001));
+
+        // 3. Third handoff (PID 5003) succeeds in spawning the shared worker thread:
+        //    worker starts (`worker_running == true`) and retains [5002, 5003] until exit.
+        platform::enqueue_reap_with(&reaper, 5003, Arc::clone(&try_reap), |worker| {
+            std::thread::Builder::new()
+                .name("chariox-subreaper-reaper-test".to_string())
+                .spawn(worker)
+                .map(|_| ())
+        });
+        {
+            let g = reaper.lock().unwrap();
+            assert!(g.worker_running);
+            assert_eq!(g.pending, vec![5002, 5003]);
+        }
+
+        // 4. Mark 5002 and 5003 exited: worker must drain both and clear `worker_running`.
+        {
+            let mut ex = exited.lock().unwrap();
+            ex.insert(5002);
+            ex.insert(5003);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut drained = false;
+        while Instant::now() < deadline {
+            let g = reaper.lock().unwrap();
+            if g.pending.is_empty() && !g.worker_running {
+                drained = true;
+                break;
+            }
+            drop(g);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            drained,
+            "recovered background reaper worker must drain pending PIDs and exit cleanly"
+        );
+        let final_reaped = reaped.lock().unwrap().clone();
+        assert!(
+            final_reaped.contains(&5001)
+                && final_reaped.contains(&5002)
+                && final_reaped.contains(&5003),
+            "all handed-off PIDs must be reaped: {final_reaped:?}"
+        );
     }
 }
