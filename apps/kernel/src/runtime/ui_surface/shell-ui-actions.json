@@ -10,6 +10,7 @@
           "enum": [
             "desktop",
             "apps",
+            "room",
             "machines",
             "workflows",
             "files",
@@ -176,7 +177,7 @@
   },
   {
     "name": "window.close",
-    "description": "Close a window by the id ui_state lists.",
+    "description": "Close a window by the id ui_state lists. With force true, closes a multi-tab window without waiting for the confirmation dialog.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -184,6 +185,9 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 200
+        },
+        "force": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -299,6 +303,7 @@
           "enum": [
             "desktop",
             "apps",
+            "room",
             "machines",
             "workflows",
             "files",
@@ -328,6 +333,7 @@
           "enum": [
             "desktop",
             "apps",
+            "room",
             "machines",
             "workflows",
             "files",
@@ -620,11 +626,16 @@
   },
   {
     "name": "tab.close",
-    "description": "Close the selected tab of a window, as the Close tab in window key does. window is the id ui_state lists; the focused window if absent.",
+    "description": "Close a tab of a window (the selected tab when tab is omitted), as the tab's close button or key does. window is the id ui_state lists; the focused window if absent.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "tab": {
           "type": "string",
           "minLength": 1,
           "maxLength": 200
@@ -1267,6 +1278,7 @@
           "enum": [
             "desktop",
             "apps",
+            "room",
             "machines",
             "workflows",
             "files",
@@ -1310,6 +1322,249 @@
       "required": [
         "group"
       ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "dock.show",
+    "description": "Reveal or dismiss an auto-hidden dock over the content, as resting the pointer at the left edge does. shown defaults to true.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "shown": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "window.popout",
+    "description": "Open a window in its own browser tab, as its Pop-out button does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "window.arrange_tabs",
+    "description": "Arrange a multi-tab window's tabs into sub-windows, or back to a single tab (freeform), as Arrange tabs does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "preset": {
+          "type": "string",
+          "enum": [
+            "freeform",
+            "1-1",
+            "1-2",
+            "2-1",
+            "2-2",
+            "custom"
+          ]
+        },
+        "left": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "right": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "tabs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "maxItems": 8
+        }
+      },
+      "required": [
+        "preset"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "tab.select",
+    "description": "Select a tab in a window by its id or title (ui_state lists a window's tabs). window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "tab": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "tab"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.new",
+    "description": "Focus the prompt bar to start a new Room, as the New Room button and shortcut do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.undo_delete",
+    "description": "Undo a recently deleted Room during its Undo window, as the Undo button on the notice does. room is its id or name (the only pending delete if absent).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "shell.fullscreen",
+    "description": "Enter or exit full-screen mode for the Chariox window, as the top bar's Full screen button does. Toggles when fullscreen is omitted.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "fullscreen": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "shell.reload",
+    "description": "Reload the Chariox page, as the Reload Chariox button does when a view fails to load.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "shortcuts.rebind",
+    "description": "Change a keyboard shortcut's key binding, as the Shortcuts sheet does. action is the shortcut name (for example toggleDock); binding is the key chord (for example Alt+Shift+D).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "binding": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        }
+      },
+      "required": [
+        "action",
+        "binding"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "notice.dismiss",
+    "description": "Dismiss the notice currently shown in the shell, as its Dismiss button does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "notice.download",
+    "description": "Open a downloaded file or reveal it in its folder from the download notice, as its Open and Show in folder buttons do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "open",
+            "reveal"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "owner_view.end",
+    "description": "End an active owner-view screen share for an agent, as the End view button does. agent is the watcher's id or name (the only active watcher if absent).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
       "additionalProperties": false
     },
     "effect": "write"
