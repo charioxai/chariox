@@ -30,7 +30,7 @@
   },
   {
     "name": "room.open",
-    "description": "Open a Room, or bring its window forward, at one of its agents if named. room and agent are an id or a name; machine is a kernel id or name, the current machine if absent.",
+    "description": "Open a Room, or bring its window forward, at one of its agents if named. room and agent are an id or a name; machine is a kernel id or name, the current machine if absent. With at_sequence and text (words of that line) it shows that line of the agent's conversation, as a search hit in the agents panel does.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -48,11 +48,29 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 200
+        },
+        "at_sequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
         }
       },
       "required": [
         "room"
       ],
+      "dependencies": {
+        "at_sequence": [
+          "agent",
+          "text"
+        ],
+        "text": [
+          "at_sequence"
+        ]
+      },
       "additionalProperties": false
     },
     "effect": "write"
@@ -461,6 +479,763 @@
       },
       "required": [
         "query"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "window.focus_previous",
+    "description": "Focus the previous window of the current Desk, as the Previous window in Desk key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "window.focus_next",
+    "description": "Focus the next window of the current Desk, as the Next window in Desk key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "window.float",
+    "description": "Float a window over the tiling, or tile it again, as the Float or tile key does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "floating": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "floating"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "window.float_move",
+    "description": "Move a floating window one step, as the Move floating window keys do. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "left",
+            "right",
+            "up",
+            "down"
+          ]
+        }
+      },
+      "required": [
+        "direction"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "window.float_resize",
+    "description": "Resize a floating window one step, as the Make floating window narrower, wider, shorter or taller keys do. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "change": {
+          "type": "string",
+          "enum": [
+            "narrower",
+            "wider",
+            "shorter",
+            "taller"
+          ]
+        }
+      },
+      "required": [
+        "change"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "tab.previous",
+    "description": "Select the previous tab of a window, as the Previous tab in window key does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "tab.next",
+    "description": "Select the next tab of a window, as the Next tab in window key does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "tab.close",
+    "description": "Close the selected tab of a window, as the Close tab in window key does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "tab.to_previous_window",
+    "description": "Move the selected tab of a window into the previous window, as the Move tab to the previous window key does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "tab.to_next_window",
+    "description": "Move the selected tab of a window into the next window, as the Move tab to the next window key does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "tab.detach",
+    "description": "Move the selected tab of a window to a window of its own, as the Move tab to a window of its own key does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "desk.previous",
+    "description": "Show the previous Desk, as the Previous Desk key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "desk.next",
+    "description": "Show the next Desk, as the Next Desk key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "desk.overview",
+    "description": "Show the Desks overview, as the Desks key and the top bar's Desks button do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "desk.remove",
+    "description": "Remove a Desk by the id ui_state lists, with its windows, as Remove in the Desks overview does. The last Desk stays.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "desk": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "desk"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.view_previous",
+    "description": "Select the previous view of a Room window, as the Previous view in Room key does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.view_next",
+    "description": "Select the next view of a Room window, as the Next view in Room key does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.view_close",
+    "description": "Close the selected view of a Room window, as the Close view key does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.views_arrange",
+    "description": "Arrange the views of a Room window, as the Arrange views key does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.views_fullscreen",
+    "description": "Show the secondary views of a Room window full screen, or return, as the Full screen for the secondary views key does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.pane_previous",
+    "description": "Select the agent left of the selected one in the focused Room window, as the Previous agent in Room key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.pane_next",
+    "description": "Select the agent right of the selected one in the focused Room window, as the Next agent in Room key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.pane_above",
+    "description": "Select the pane above in a stack of the focused Room window, as the Focus the pane above key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.pane_below",
+    "description": "Select the pane below in a stack of the focused Room window, as the Focus the pane below key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.column_width",
+    "description": "Cycle the selected column's width in the focused Room window (1/3, 1/2, 2/3, Full), as its key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.column_left",
+    "description": "Move the selected column left in the focused Room window, as its key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.column_right",
+    "description": "Move the selected column right in the focused Room window, as its key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.stack_left",
+    "description": "Stack the selected pane into the column on its left, or pull it out to the left, in the focused Room window, as its key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.stack_right",
+    "description": "Stack the selected pane into the column on its right, or pull it out to the right, in the focused Room window, as its key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.pane_hide",
+    "description": "Hide the selected agent's pane in the focused Room window, as its key does; the agent keeps running.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.agent_new",
+    "description": "Create an agent in a pane right of the selected one in the focused Room window, as the Create an agent key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.overview",
+    "description": "Show all agents of the focused Room window, or return to the canvas, as its key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.panes_fullscreen",
+    "description": "Show the agent panes of the focused Room window full screen, or return, as its key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.archive",
+    "description": "Archive a Room, as Archive in its menu does; the person restores it from the archive. room is an id or a name; machine is a kernel id or name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "room"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.delete",
+    "description": "Delete a Room, as Delete in its menu does: it leaves at once, and the person can Undo it for a few seconds. room is an id or a name; machine is a kernel id or name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "room"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.rename",
+    "description": "Rename a Room, as Rename in its menu does. room is an id or a name; machine is a kernel id or name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      },
+      "required": [
+        "room",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.open",
+    "description": "Open a workflow in its own window, as a workflow in a Room's menu does. workflow and room are an id or a name; machine is a kernel id or name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "workflow": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "workflow"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.new",
+    "description": "Start a new workflow: in the focused Room, or on an empty canvas where the person picks the Room, as New workflow does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "environment.open",
+    "description": "Open a Project's Environment window, as Environment in the Project's menu does. project is an id or a name; machine is a kernel id or name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "project": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "project"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "bar.fixed",
+    "description": "Keep the top bar fixed, or let it collapse, as the Toggle fixed top bar key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "fixed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "fixed"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "headers.show",
+    "description": "Show or hide the window, pane and view headers, as their key does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "shown": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "shown"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "shortcuts.open",
+    "description": "Show the keyboard shortcuts, as the Keyboard shortcuts key and Settings do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "settings.open",
+    "description": "Open Settings at a section, as the dock's Settings and the shell's links to a section do. machine (a kernel id or name) picks the machine of Accounts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "section": {
+          "type": "string",
+          "enum": [
+            "appearance",
+            "machines",
+            "apps",
+            "accounts",
+            "dictation",
+            "extensions",
+            "skills",
+            "slices"
+          ]
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "dock.reorder",
+    "description": "Move an app kept in the dock to a place (0 is first), as dragging its tile does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "string",
+          "enum": [
+            "desktop",
+            "apps",
+            "machines",
+            "workflows",
+            "files",
+            "vault",
+            "terminal",
+            "notifications",
+            "browser",
+            "settings"
+          ]
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64
+        }
+      },
+      "required": [
+        "app",
+        "index"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "panel.group",
+    "description": "Group the agents panel by status, Room, Project or machine, as its group choice does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "group": {
+          "type": "string",
+          "enum": [
+            "status",
+            "room",
+            "project",
+            "machine"
+          ]
+        }
+      },
+      "required": [
+        "group"
       ],
       "additionalProperties": false
     },
