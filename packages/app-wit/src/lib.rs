@@ -81,7 +81,7 @@ pub fn check_component(bytes: &[u8], world: &str) -> Result<()> {
 }
 
 /// The App world a built component targets: 1.1.0 when it imports
-/// `event-routing` or `workspace`, otherwise 1.0.0. Build tools use it to pick the admission
+/// `event-routing`, `schedules` or `workspace`, otherwise 1.0.0. Build tools use it to pick the admission
 /// world; the manifest must still name the same one.
 pub fn app_world_of(bytes: &[u8]) -> &'static str {
     let mut routed = false;
@@ -100,8 +100,9 @@ pub fn app_world_of(bytes: &[u8]) -> &'static str {
     }
 }
 
-const MINOR_1_1_IMPORTS: [&str; 2] = [
+const MINOR_1_1_IMPORTS: [&str; 3] = [
     "chariox:app/event-routing@1.1.0",
+    "chariox:app/schedules@1.1.0",
     "chariox:app/workspace@1.1.0",
 ];
 

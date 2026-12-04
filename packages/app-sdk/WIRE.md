@@ -204,13 +204,16 @@ retryable only when the App supplied `idempotencyKey`. Any other
 `CONNECTION_ACTION_FAILED` is retryable unless the generator refused the action
 itself.
 
-`routing.*` (kernel protocol 1011; only an App whose signed manifest declares
+`routing.*` (kernel protocol 1011; `routing.upsert_filter_rule` added in protocol 1024; only an App whose signed manifest declares
 `capabilities.eventRouting`, in the 1.1.0 world; the WIT `event-routing` interface carries the same
 calls): `routing.ensure_route {routeId, event, repository, sourceEventType, sourceEventVersion}`,
 `routing.remove_route {routeId}`, `routing.set_route_active {routeId, active}` and
 `routing.list_routes {}` manage the App's own inbox routes inside the one connection the owner
 granted (`GrantAppConnection`); a route is `{routeId, event, repository, sourceEventType,
-sourceEventVersion, active, pending, delivered, failed, expired}`. `routing.connection_status {}`,
+sourceEventVersion, active, pending, delivered, failed, expired}`. `routing.upsert_filter_rule
+{ruleId, repository, sourceEvent, sourceEventVersion, targetEvent, filter, enabled?, attestationRef?}`
+registers or updates a deterministic filter rule over a routed generator event and returns
+`{ruleId, routeId, sourceEvent, targetEvent, enabled}`. `routing.connection_status {}`,
 `routing.connection_resources {query?, cursor?, limit}` and `routing.start_authorization
 {returnUrl?}` read that connection and start the generator's consent. `routing.bind_agent {event,
 agentId?}`, `routing.bind_workflow {event, sessionId, publicationRef, queueRef?}`,
@@ -218,7 +221,22 @@ agentId?}`, `routing.bind_workflow {event, sessionId, publicationRef, queueRef?}
 events go; the kernel decides whom a call acts for from its own caller record, so an agent binds only
 itself. Errors: `EVENT_NOT_DECLARED`, `CONNECTION_NOT_GRANTED`, `CONNECTION_AMBIGUOUS`,
 `CONNECTION_UNAVAILABLE`, `REPOSITORY_NOT_IN_CONNECTION`, `ROUTE_LIMIT`, `ROUTE_NOT_FOUND`,
-`ROUTE_EXISTS`, `NOT_ALLOWED`, `TARGET_LIMIT`, `TARGET_NOT_FOUND`.
+`ROUTE_EXISTS`, `NOT_ALLOWED`, `TARGET_LIMIT`, `TARGET_NOT_FOUND`, `FILTER_RULE_LIMIT_EXCEEDED`,
+`INVALID_FILTER`, `FILTER_TOO_DEEP`, `FILTER_TOO_COMPLEX`, `INVALID_ATTESTATION_REF`,
+`INSTALLATION_NOT_ACTIVE`.
+
+`schedules.*` (kernel protocol 1024; only an App whose signed manifest declares
+`capabilities.schedules`, in the 1.1.0 world; the WIT `chariox:app/schedules@1.1.0` interface
+carries the same calls): `schedules.upsert_schedule {scheduleId, eventName, spec, enabled?,
+attestationRef?}` registers or updates a durable interval/cron cadence schedule against one of the
+manifest's `schedules.incoming` events within `capabilities.schedules.maxSchedules` and returns
+`{scheduleId, eventName, enabled, nextFireAtMs}`. `schedules.remove_schedule {scheduleId}` deletes
+the schedule, its pending outbox rows, and its schedule inbox route (freeing a slot against
+`maxSchedules`), returning `{}`. `schedules.list_schedules {}` returns `{schedules: [{scheduleId,
+eventName, enabled, nextFireAtMs}]}` for the calling installation. Errors: `EVENT_NOT_DECLARED`,
+`INCOMPATIBLE_EVENT_SCHEMA`, `SCHEDULE_LIMIT_EXCEEDED`, `SCHEDULE_NOT_FOUND`, `INVALID_SCHEDULE`,
+`INTERVAL_TOO_SHORT`, `INVALID_ATTESTATION_REF`, `ROUTE_EXISTS`, `INSTALLATION_NOT_ACTIVE`,
+`METHOD_UNAVAILABLE`.
 
 ## Worker-to-supervisor requests
 

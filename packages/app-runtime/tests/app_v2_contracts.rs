@@ -228,6 +228,35 @@ fn workspace_access_is_authority_named_by_its_credential() {
 }
 
 #[test]
+fn schedules_is_authority_the_owner_approves_again_when_it_grows() {
+    let scheduled = |max_schedules: u32, incoming: &[&str]| -> AuthoritySet {
+        let capabilities: Capabilities = word(&json!({"schedules": {
+            "incoming": incoming,
+            "maxSchedules": max_schedules,
+        }}));
+        AuthoritySet::of(&capabilities, &[])
+    };
+    let base = scheduled(4, &["daily_digest"]);
+    assert_eq!(
+        base.atoms().collect::<Vec<_>>(),
+        ["schedules-limit:4", "schedules:daily_digest"]
+    );
+    for grown in [
+        scheduled(5, &["daily_digest"]),
+        scheduled(4, &["daily_digest", "hourly_poll"]),
+    ] {
+        assert!(matches!(
+            approval_requirement(Some(&base), &grown),
+            ApprovalRequirement::Prompt { .. }
+        ));
+    }
+    assert!(matches!(
+        approval_requirement(Some(&base), &scheduled(4, &["daily_digest"])),
+        ApprovalRequirement::Reuse
+    ));
+}
+
+#[test]
 fn aot_key_vectors() {
     check_vectors("aot-key.json", |_, input| {
         let entry: AotCacheKey = word(&input["entry"]);

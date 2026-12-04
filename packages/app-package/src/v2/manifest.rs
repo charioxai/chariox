@@ -19,6 +19,7 @@ pub enum RequiredFeature {
     DirectedEvents,
     CredentialedHttp,
     EventRouting,
+    Schedules,
     Workspace,
 }
 
@@ -120,6 +121,9 @@ impl ManifestV2 {
         if self.capabilities.event_routing.is_some() {
             features.push(RequiredFeature::EventRouting);
         }
+        if self.capabilities.schedules.is_some() {
+            features.push(RequiredFeature::Schedules);
+        }
         if self.capabilities.workspace.is_some() {
             features.push(RequiredFeature::Workspace);
         }
@@ -159,11 +163,13 @@ impl ManifestV2 {
             ));
         }
         WorldId::parse(&self.world)?;
-        if (self.capabilities.event_routing.is_some() || self.capabilities.workspace.is_some())
+        if (self.capabilities.event_routing.is_some()
+            || self.capabilities.schedules.is_some()
+            || self.capabilities.workspace.is_some())
             && self.world != super::APP_WORLD_1_1
         {
             return Err(invalid(
-                "eventRouting and workspace need the App world chariox:app/app@1.1.0",
+                "eventRouting, schedules and workspace need the App world chariox:app/app@1.1.0",
             ));
         }
         if self.required_features != self.derive_features() {

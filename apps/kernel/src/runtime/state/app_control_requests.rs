@@ -542,6 +542,8 @@ impl KernelRuntimeState {
         })?;
         self.refresh_uninstalled_app_bindings(&view_owner, &view_installation)
             .await;
+        self.remove_app_scheduled_events_for_uninstall(&view_owner, &view_installation)
+            .await;
         let crate::durable_state::apps::AppRegistryOutcome::Installation(mut installation) =
             outcome
         else {
@@ -639,13 +641,24 @@ impl KernelRuntimeState {
             || self.evict_idle_app(owner, installation),
         )
         .await;
-        result.map_err(|error| match error {
+        let outcome = result.map_err(|error| match error {
             LifecycleError::Busy | LifecycleError::LiveLimit => AppRequestErrorCode::Busy,
             LifecycleError::Storage | LifecycleError::Supervisor => {
                 AppRequestErrorCode::StorageUnavailable
             }
             _ => AppRequestErrorCode::Conflict,
-        })
+        })?;
+        // Sync lifecycle eligibility with the worker lifecycle action without ever overriding
+        // subscription/entitlement standing: Stop sets `UserStopped`; an accepted Start/Restart
+        // lifts `UserStopped` -> `Allowed` immediately (even before the spawned owner thread
+        // commits its start claim, re-arming stale schedules without burst when subscription is
+        // active, while leaving an explicitly revoked subscription revoked).
+        let now_ms = crate::session::unix_epoch_ms() as i64;
+        let lift_user_stop = matches!(action, AppWorkerAction::Start | AppWorkerAction::Restart);
+        let _ = self
+            .sync_app_event_standing_from_lifecycle(owner, installation, lift_user_stop, now_ms)
+            .await;
+        Ok(outcome)
     }
 
     async fn control_app_worker_once(

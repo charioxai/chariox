@@ -12,6 +12,10 @@
       "types": "./src/event-routing.d.ts",
       "default": "./src/event-routing.js"
     },
+    "./schedules": {
+      "types": "./src/schedules.d.ts",
+      "default": "./src/schedules.js"
+    },
     "./workspace": {
       "types": "./src/workspace.d.ts",
       "default": "./src/workspace.js"

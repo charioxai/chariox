@@ -72,6 +72,11 @@ pub(crate) struct AppControlService {
     event_pump: super::app_event_pump::AppEventPump,
     wake_pump: super::app_wake_pump::AppWakePump,
     wake_scheduler: Arc<Semaphore>,
+    scheduled_events:
+        Arc<std::sync::OnceLock<chariox_app_runtime::scheduled_events::ScheduledEventStore>>,
+    scheduled_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
+    schedule_capabilities_cache:
+        Arc<super::app_scheduled_events_runtime::ScheduleCapabilitiesCache>,
     views: super::app_views::AppViews,
     user_views: super::user_app_views::UserAppViews,
     client_views: super::client_app_views::ClientAppViews,
@@ -166,6 +171,11 @@ impl AppControlService {
             event_pump,
             wake_pump: Default::default(),
             wake_scheduler: Arc::new(Semaphore::new(1)),
+            scheduled_events: Arc::new(std::sync::OnceLock::new()),
+            scheduled_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            schedule_capabilities_cache: Arc::new(
+                super::app_scheduled_events_runtime::ScheduleCapabilitiesCache::default(),
+            ),
             views: Default::default(),
             user_views: Default::default(),
             client_views: Default::default(),
@@ -236,6 +246,51 @@ impl AppControlService {
 
     pub(crate) fn wake_pump(&self) -> &super::app_wake_pump::AppWakePump {
         &self.wake_pump
+    }
+
+    pub(crate) fn scheduled_dispatch_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.scheduled_dispatch_lock
+    }
+
+    pub(crate) fn schedule_capabilities_cache(
+        &self,
+    ) -> &Arc<super::app_scheduled_events_runtime::ScheduleCapabilitiesCache> {
+        &self.schedule_capabilities_cache
+    }
+
+    pub(crate) fn scheduled_events(
+        &self,
+    ) -> Result<
+        &chariox_app_runtime::scheduled_events::ScheduledEventStore,
+        chariox_app_runtime::scheduled_events::ScheduledEventError,
+    > {
+        if let Some(existing) = self.scheduled_events.get() {
+            return Ok(existing);
+        }
+        let path = self
+            .store
+            .path()
+            .with_extension("app-scheduled-events.sqlite");
+        let opened = chariox_app_runtime::scheduled_events::ScheduledEventStore::open(&path)?;
+        Ok(self.scheduled_events.get_or_init(|| opened))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn init_scheduled_events_with_limits(
+        &self,
+        limits: chariox_app_runtime::scheduled_events::ScheduleLimits,
+    ) -> Result<
+        &chariox_app_runtime::scheduled_events::ScheduledEventStore,
+        chariox_app_runtime::scheduled_events::ScheduledEventError,
+    > {
+        let path = self
+            .store
+            .path()
+            .with_extension("app-scheduled-events.sqlite");
+        let opened = chariox_app_runtime::scheduled_events::ScheduledEventStore::open_with_limits(
+            &path, limits,
+        )?;
+        Ok(self.scheduled_events.get_or_init(|| opened))
     }
 
     pub(crate) async fn client_view_request(
