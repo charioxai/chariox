@@ -544,7 +544,16 @@ OpenCode-specific structured adapter contract:
 - turn abort maps to the provider session abort operation and retains the provider session
 - after abort, unscoped session errors settle a follow-up immediately only with matching current-prompt assistant evidence; if the accepted current user has no assistant and remains observably idle for five seconds, the kernel closes the stalled turn with an uncorrelated-error diagnostic
 - provider lifecycle and output state are consumed from the provider event stream rather than inferred from PTY EOF or PTY idleness
-- later providers such as Claude Code and Codex should fit behind the same daemon/client contract after the OpenCode-first cycle is closed
+- all registered providers fit behind the same daemon/client contract (generated from `apps/kernel/src/provider/descriptors.rs`):
+
+<!-- provider-registry:start -->
+| Provider | ID | Launch backends |
+| --- | --- | --- |
+| Claude | `claude` | `claude-p` (Claude -p), `claude-headless` (Claude headless) |
+| Codex | `codex` | `codex` (Codex) |
+| OpenCode | `opencode` | `opencode` (OpenCode) |
+| Antigravity | `antigravity` | `antigravity` (Antigravity) |
+<!-- provider-registry:end -->
 
 Provider hidden-context injection contract:
 
@@ -657,11 +666,9 @@ projection requires v376. Older peer kernels reject the changed bridge version.
 
 Native TUI agents let a user run a familiar provider CLI UI while the Chariox kernel remains the session authority.
 
-Current commands:
+Native TUI launcher command:
 
-- `chariox codex [session-ref] [--kernel-port PORT|--kernel-url URL]`
-- `chariox opencode [session-ref] [--kernel-port PORT|--kernel-url URL]`
-- `chariox claude [session-ref] [--kernel-port PORT|--kernel-url URL]`
+- `chariox <provider> [session-ref] [--kernel-port PORT|--kernel-url URL]` (where `<provider>` is any registered provider with a native TUI)
 
 Semantics:
 
@@ -766,7 +773,7 @@ Provider-specific transport:
 ## 3.3.2.1 Agent Pane Feed (local 1015)
 
 One kernel projection per agent pane: what the web pane shows, in the kernel's words, so a
-provider's own terminal (`chariox claude`, `chariox codex`, `chariox opencode`) shows the same
+provider's own terminal (`chariox <provider>`) shows the same
 thing through thin adapters. Clients render it; they derive nothing.
 
 ```text
@@ -4335,8 +4342,8 @@ Workflow trigger and deployment direction:
   and extension decisions, established from the same OS-verified holder:
   `executable` (full path), `pid`, `process_start_id` (opaque decimal string,
   Linux start ticks or macOS unique process ID), `process_exec_version` (macOS
-  exec version, zero on Linux), and optional `provider_harness` (`codex`,
-  `claude`, or `opencode`). Harness recognition matches the configured native
+  exec version, zero on Linux), and optional `provider_harness` (a registered
+  provider id from the kernel provider table). Harness recognition matches the configured native
   executable (including Codex's official npm native package); unknown paths
   omit it. This field is attribution, not vendor/signature attestation or new
   authority. Text remains display-only, with quoted/escaped executable paths;
@@ -5919,7 +5926,7 @@ authority for its own sessions, agents, terminals and files.
   with or without `on_behalf_of` (the origin reports `kernel_unpaired`). The owner lets it back in with
   `RecordPairedClient` for that id, or by pairing it again with a link they just made (`JoinTerminalPairingLink`, the
   one request a revoked gateway may still send). An unreadable list refuses gateway
-  requests only. `KernelAccessGrant.holder_harness` (`codex`, `claude`, `opencode`; absent when unknown) names the
+  requests only. `KernelAccessGrant.holder_harness` (a registered provider id; absent when unknown) names the
   provider harness the kernel recognised, for display.
 - At most once: every non-read request (repeatable means a variant that starts with List, Get, Search, Stat or Heartbeat)
   is reserved in the target's durable gateway ledger (`gateway-ledger.jsonl`, at-most-once receipts, 4096 entries)

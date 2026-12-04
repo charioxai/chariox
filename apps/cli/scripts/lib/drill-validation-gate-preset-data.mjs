@@ -1,3 +1,4 @@
+import { SORTED_PROVIDER_IDS } from "../../../../scripts/lib/provider-registry.mjs"
 import {
   DISTRIBUTED_RUNTIME_GENERATED_EVIDENCE_REPOS,
   DISTRIBUTED_RUNTIME_GENERATED_MATRIX_NAMES,
@@ -140,7 +141,7 @@ export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
       "workspace-live-sync-state",
     ]),
     requiredDeploymentPresets: Object.freeze(["hosted-cloud", "local", "remote-kernel", "same-host-remote", "self-hosted-relay"]),
-    requiredProviders: Object.freeze(["claude", "codex", "opencode"]),
+    requiredProviders: SORTED_PROVIDER_IDS,
     requiredScenarios: Object.freeze([
       "agent-reuse",
       "collab-remote-agent",
@@ -236,7 +237,7 @@ export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
       "workspace-live-sync-state",
     ]),
     requiredDeploymentPresets: Object.freeze(["hosted-cloud", "local", "remote-kernel", "same-host-remote", "self-hosted-relay"]),
-    requiredProviders: Object.freeze(["claude", "codex", "opencode"]),
+    requiredProviders: SORTED_PROVIDER_IDS,
     requiredScenarios: Object.freeze([
       "agent-reuse",
       "hosted-single-user-remote-agent",
@@ -265,7 +266,7 @@ export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
     requiredMatrixClassifications: Object.freeze(["kernel-authority", "provider-auth", "provider-error", "relay-runtime", "ui-client-projection", "worker-execution"]),
     requiredMatrixRuntimeSignals: Object.freeze(["client-projection-health", "permission-interaction", "provider-run-lifecycle", "runtime-projection-health", "session-authority"]),
     requiredDeploymentPresets: Object.freeze(["local", "remote-kernel", "same-host-remote", "self-hosted-relay"]),
-    requiredProviders: Object.freeze(["claude", "codex", "opencode"]),
+    requiredProviders: SORTED_PROVIDER_IDS,
     requiredScenarios: Object.freeze(["local-native-tui", "permission-visibility", "remote-native-tui", "slice-native-tui", "transcript-parity"]),
   }),
   "remote-agent-runtime": Object.freeze({
@@ -277,7 +278,7 @@ export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
     requiredMatrixClassifications: Object.freeze(["kernel-authority", "provider-auth", "provider-error", "relay-runtime", "relay-target-freshness", "ui-client-projection", "worker-execution"]),
     requiredMatrixRuntimeSignals: Object.freeze(["agent-lifecycle", "client-projection-health", "lease-health", "provider-run-lifecycle", "relay-target-freshness", "runtime-projection-health", "session-authority"]),
     requiredDeploymentPresets: Object.freeze(["hosted-cloud", "remote-kernel", "same-host-remote", "self-hosted-relay"]),
-    requiredProviders: Object.freeze(["claude", "codex", "opencode"]),
+    requiredProviders: SORTED_PROVIDER_IDS,
     requiredScenarios: Object.freeze([
       "collab-remote-agent",
       "hosted-collab-remote-agent",
@@ -337,7 +338,7 @@ export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
       "session-authority",
     ]),
     requiredDeploymentPresets: Object.freeze(["hosted-cloud", "local", "remote-kernel", "same-host-remote", "self-hosted-relay"]),
-    requiredProviders: Object.freeze(["claude", "codex", "opencode"]),
+    requiredProviders: SORTED_PROVIDER_IDS,
     requiredScenarios: Object.freeze([
       "agent-reuse",
       "collab-remote-agent",
@@ -390,7 +391,7 @@ export const DRILL_VALIDATION_GATE_PRESETS = Object.freeze({
     requiredMatrixClassifications: Object.freeze(["docker-runtime", "kernel-authority", "slice-auth", "slice-runtime", "ui-client-projection", "worker-execution"]),
     requiredMatrixRuntimeSignals: Object.freeze(["agent-lifecycle", "client-projection-health", "provider-run-lifecycle", "runtime-projection-health", "session-authority", "slice-auth-state", "slice-runtime-state"]),
     requiredDeploymentPresets: Object.freeze(["hosted-cloud", "local", "self-hosted-relay"]),
-    requiredProviders: Object.freeze(["claude", "codex", "opencode"]),
+    requiredProviders: SORTED_PROVIDER_IDS,
     requiredScenarios: Object.freeze(["agent-reuse", "provider-auth", "session-start", "slice-lifecycle", "ui-projection"]),
   }),
 })

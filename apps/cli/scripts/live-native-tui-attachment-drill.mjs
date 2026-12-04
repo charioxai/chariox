@@ -1,3 +1,4 @@
+import { PROVIDER_IDS, partitionDrillProviders } from "../../../scripts/lib/provider-registry.mjs"
 import { spawn, execFile } from "node:child_process"
 import net from "node:net"
 import path from "node:path"
@@ -30,6 +31,8 @@ const kernelBinary = path.join(repoRoot, "apps/kernel/target/debug/chariox-kerne
 const marker = `NTATT_${process.pid.toString(36)}_${Date.now().toString(36)}`
 const validationPng = Buffer.from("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", "base64")
 
+const IMPLEMENTED_PROVIDERS = ["codex", "opencode", "claude"]
+
 function parseArgs(argv) {
   const options = {
     providers: ["codex", "opencode"],
@@ -42,15 +45,17 @@ function parseArgs(argv) {
     else if (arg === "--providers") options.providers = argv[++index].split(",").map((value) => value.trim()).filter(Boolean)
     else if (arg === "--keep-artifacts-on-failure") options.keepArtifactsOnFailure = true
     else if (arg === "--help" || arg === "-h") {
-      console.log("Usage: node apps/cli/scripts/live-native-tui-attachment-drill.mjs [--providers codex,opencode,claude] [--keep-artifacts-on-failure]")
+      console.log(`Usage: node apps/cli/scripts/live-native-tui-attachment-drill.mjs [--providers ${PROVIDER_IDS.join(",")}] [--keep-artifacts-on-failure]`)
       process.exit(0)
     } else {
       throw new Error(`unknown argument: ${arg}`)
     }
   }
-  for (const provider of options.providers) {
-    if (provider !== "codex" && provider !== "opencode" && provider !== "claude") throw new Error(`unsupported provider: ${provider}`)
-  }
+  const { runnable, skipped } = partitionDrillProviders(options.providers, IMPLEMENTED_PROVIDERS, {
+    reason: (provider) => `${provider}: no native TUI attachment drill implemented`,
+  })
+  for (const entry of skipped) console.log(`[live-native-tui-attachment-drill] skip provider ${entry.provider}: ${entry.reason}`)
+  options.providers = runnable
   return options
 }
 

@@ -54,6 +54,16 @@ import {
 } from "./slice-disk-quota-admission.mjs"
 
 const MAX_FRAME_BYTES = 12 * 1024 * 1024
+const PROVIDER_REGISTRY = JSON.parse(readFileSync(new URL("../../../fixtures/provider-registry.json", import.meta.url), "utf8"))
+const PROVIDER_PATTERN_ALTERNATIVES = [
+  ...PROVIDER_REGISTRY.providers.map((provider) => {
+    const escaped = String(provider.id).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    return provider.hosts_third_party_models ? `${escaped}(?::[A-Za-z0-9_.-]+)?` : escaped
+  }),
+  "github",
+]
+const SLICE_AUTH_PROVIDER_PATTERN = new RegExp(`^(?:all|${PROVIDER_PATTERN_ALTERNATIVES.join("|")})$`)
+const SLICE_LOGIN_PROVIDER_PATTERN = new RegExp(`^(?:${PROVIDER_PATTERN_ALTERNATIVES.join("|")})$`)
 const MAX_OUTPUT_BYTES = 64 * 1024
 const MAX_CREDENTIAL_BYTES = 2 * 1024 * 1024
 const MAX_CREDENTIAL_TOTAL_BYTES = 8 * 1024 * 1024
@@ -589,10 +599,10 @@ function validateProvisioner(action, environment, files) {
   for (const name of ["CHARIOX_SLICE_ACCOUNT_OWNER", "CHARIOX_SLICE_ACCOUNT_PROFILE"]) {
     if (environment[name] && !/^[A-Za-z0-9-]{1,128}$/.test(environment[name])) fail(`${name} is invalid`)
   }
-  if (environment.CHARIOX_SLICE_AUTH_PROVIDER && !/^(?:all|codex|claude|github|opencode(?::[A-Za-z0-9_.-]+)?)$/.test(environment.CHARIOX_SLICE_AUTH_PROVIDER)) {
+  if (environment.CHARIOX_SLICE_AUTH_PROVIDER && !SLICE_AUTH_PROVIDER_PATTERN.test(environment.CHARIOX_SLICE_AUTH_PROVIDER)) {
     fail("CHARIOX_SLICE_AUTH_PROVIDER is invalid")
   }
-  if (environment.CHARIOX_SLICE_LOGIN_PROVIDER && !/^(?:codex|claude|github|opencode(?::[A-Za-z0-9_.-]+)?)$/.test(environment.CHARIOX_SLICE_LOGIN_PROVIDER)) {
+  if (environment.CHARIOX_SLICE_LOGIN_PROVIDER && !SLICE_LOGIN_PROVIDER_PATTERN.test(environment.CHARIOX_SLICE_LOGIN_PROVIDER)) {
     fail("CHARIOX_SLICE_LOGIN_PROVIDER is invalid")
   }
   for (const name of ["CHARIOX_SLICE_DOCKER_IMAGE", "CHARIOX_SLICE_BASE_IMAGE"]) {

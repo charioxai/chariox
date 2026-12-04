@@ -16,6 +16,7 @@
 // drops only this TUI's loopback transport, retaining its original endpoint
 // and normal product credential admission without reading/copying auth state,
 // then verifies result tracking after reconnect during the official login.
+import { isProviderEnvKey } from '../../../scripts/lib/provider-registry.mjs'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
@@ -64,7 +65,7 @@ const scratch = await mkdtemp(path.join(process.env.TMPDIR, 'loginux-'))
 const home = path.join(scratch, 'home'), state = path.join(scratch, 'state'), workspace = path.join(scratch, 'workspace')
 for (const dir of [home, state, workspace, evidence]) await mkdir(dir, { recursive: true })
 const env = { ...process.env }
-for (const key of Object.keys(env)) if (/^(CHARIOX_|CLAUDE_|ANTHROPIC_|CODEX_|OPENCODE_|SSH_|TERM_PROGRAM)/.test(key)) delete env[key]
+for (const key of Object.keys(env)) if (isProviderEnvKey(key, ['CHARIOX_', 'ANTHROPIC_', 'SSH_', 'TERM_PROGRAM'])) delete env[key]
 Object.assign(env, { HOME: home, CHARIOX_HOME: state, CHARIOX_LOG_DIR: path.join(scratch, 'logs'),
   XDG_CONFIG_HOME: path.join(scratch, 'xdg-config'), XDG_STATE_HOME: path.join(scratch, 'xdg-state'), XDG_DATA_HOME: path.join(scratch, 'xdg-data'),
   PATH: `/root/.local/bin:${process.env.PATH}`, BROWSER: '/bin/false', DISPLAY: '' })

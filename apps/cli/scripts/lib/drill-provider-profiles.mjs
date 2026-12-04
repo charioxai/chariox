@@ -1,14 +1,11 @@
+import { PROVIDER_BACKEND_IDS, PROVIDER_IDS } from "../../../../scripts/lib/provider-registry.mjs"
 import { looksLikeDrillSecretValue } from "./drill-secrets.mjs"
 
-export const DRILL_PROVIDER_IDS = Object.freeze([
-  "claude",
-  "claude-headless",
-  "claude-p",
-  "codex",
-  "dev-stub",
-  "opencode",
-  "opencode-zen",
-])
+const EXTRA_DRILL_PROVIDER_IDS = Object.freeze(["dev-stub", "opencode-zen"])
+
+export const DRILL_PROVIDER_IDS = Object.freeze(
+  [...new Set([...PROVIDER_IDS, ...PROVIDER_BACKEND_IDS, ...EXTRA_DRILL_PROVIDER_IDS])].sort(),
+)
 
 export function isKnownDrillProvider(provider) {
   return DRILL_PROVIDER_IDS.includes(provider)

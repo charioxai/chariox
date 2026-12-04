@@ -49,7 +49,11 @@ def main():
     parser.add_argument('--source-commit', required=True)
     parser.add_argument('--kernel-sha256', required=True)
     parser.add_argument('--local-protocol', type=int, required=True)
-    parser.add_argument('--provider', default='codex', choices=['codex', 'claude', 'opencode'])
+    provider_ids = [
+        entry['id']
+        for entry in json.loads((Path(__file__).resolve().parents[5] / 'fixtures/provider-registry.json').read_text())['providers']
+    ]
+    parser.add_argument('--provider', default='codex', choices=provider_ids)
     parser.add_argument('--model', required=True)
     parser.add_argument('--result', type=Path, required=True)
     parser.add_argument('--prediction', type=Path, required=True)
