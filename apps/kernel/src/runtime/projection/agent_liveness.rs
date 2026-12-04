@@ -84,11 +84,13 @@ impl AgentLiveness {
         }
         self.waiting_events
             .retain(|event| !hidden.iter().any(|wait| wait.event_ids.contains(&event.id)));
-        for (agent, end) in &self.stop_sub_agents {
-            if hidden.iter().any(|wait| wait.child.agent_id == *agent) {
-                if let Some(at) = self.stop_ends.iter().position(|listed| listed == end) {
-                    self.stop_ends.remove(at);
-                }
+        let (hidden_ends, shown_ends): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stop_sub_agents)
+            .into_iter()
+            .partition(|(agent, _)| hidden.iter().any(|wait| wait.child.agent_id == *agent));
+        self.stop_sub_agents = shown_ends;
+        for (_, end) in hidden_ends {
+            if let Some(at) = self.stop_ends.iter().position(|listed| *listed == end) {
+                self.stop_ends.remove(at);
             }
         }
         let named_by_hidden = self.waiting_on.as_ref().is_some_and(|on| {
