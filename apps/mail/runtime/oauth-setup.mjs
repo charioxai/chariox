@@ -591,11 +591,12 @@ function buildOAuthSteps({
       kind: 'oauth_authorize',
       title: `Sign in to ${displayName} via kernel-local OAuth`,
       kernelRequests: ['StartAppOAuth', 'GetAppOAuthStatus'],
+      availability: 'kernel_ipc_ready_host_ui_pending',
       description: unverifiedWarning
-        ? 'Owner client calls kernel StartAppOAuth (RFC 8252 ephemeral loopback PKCE S256) and opens the returned authorization_url in the kernel browser; poll GetAppOAuthStatus until Completed. The owner completes login, 2FA, and the unverified-app warning screen on live browser cards.'
+        ? 'Kernel StartAppOAuth / GetAppOAuthStatus (RFC 8252 ephemeral loopback PKCE S256) is available over kernel IPC; host browser-card launch and automatic GrantAppAccount handoff land in the Cloud/host OAuth UI batch (until then, use the App Password route or invoke StartAppOAuth via kernel IPC). The owner completes login, 2FA, and the unverified-app warning screen on live browser cards.'
         : portalFallbackGate
-          ? 'Owner client calls kernel StartAppOAuth (kernel-owned redirect with PKCE S256) and polls GetAppOAuthStatus; if the provider portal rejects kernel-local redirects, fall back cleanly to the app-password flow.'
-          : 'Owner client calls kernel StartAppOAuth (RFC 8252 loopback PKCE S256) and opens authorization_url in the kernel browser; poll GetAppOAuthStatus until Completed. Login, 2FA, and consent run on live browser cards.',
+          ? 'Kernel StartAppOAuth / GetAppOAuthStatus (kernel-owned redirect with PKCE S256) is available over kernel IPC; host browser-card launch lands in the Cloud/host OAuth UI batch. If the provider portal rejects kernel-local redirects, fall back cleanly to the app-password flow.'
+          : 'Kernel StartAppOAuth / GetAppOAuthStatus (RFC 8252 loopback PKCE S256) is available over kernel IPC; host browser-card launch and automatic GrantAppAccount handoff land in the Cloud/host OAuth UI batch. Login, 2FA, and consent run on live browser cards.',
       providerId,
       oauthContract: contract,
       loginHint: email,

@@ -809,14 +809,28 @@ impl KernelRuntimeState {
         let Some(tcp) = caps.tcp.as_ref() else {
             return failed(AppRequestErrorCode::InvalidRequest);
         };
-        if !request.tcp_endpoints.iter().all(|ep| {
-            let host = ep.host.trim();
-            !host.is_empty()
-                && host.len() <= 253
-                && !host.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-                && tcp.allowed_ports.contains(&ep.port)
-        }) {
+        if request.tcp_endpoints.is_empty()
+            || !request.tcp_endpoints.iter().all(|ep| {
+                let host = ep.host.trim();
+                !host.is_empty()
+                    && host.len() <= 253
+                    && !host.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+                    && tcp.allowed_ports.contains(&ep.port)
+            })
+        {
             return failed(AppRequestErrorCode::InvalidRequest);
+        }
+        let requested_cred_id = request.vault_credential_id.trim();
+        let normalized_provider = request.provider_id.trim().to_ascii_lowercase();
+        if let Ok(existing_creds) = crate::credential::load_user_credentials() {
+            if let Some(existing) = existing_creds.iter().find(|c| c.id == requested_cred_id) {
+                if crate::runtime::app_oauth::oauth_credential_slot_conflicts(
+                    existing,
+                    &normalized_provider,
+                ) {
+                    return failed(AppRequestErrorCode::Conflict);
+                }
+            }
         }
         let mut allowed_hosts = Vec::new();
         for ep in &request.tcp_endpoints {
@@ -850,7 +864,17 @@ impl KernelRuntimeState {
             .await
         {
             Ok(snap) => LocalDaemonResponse::AppOAuthFlow(map_oauth_flow_summary(snap)),
-            Err(_) => failed(AppRequestErrorCode::InvalidRequest),
+            Err(err) => LocalDaemonResponse::AppOAuthFlow(crate::local::AppOAuthFlowSummary {
+                flow_id: String::new(),
+                installation_id: request.installation_id.clone(),
+                provider_id: request.provider_id.clone(),
+                status: crate::local::AppOAuthFlowStatus::Failed,
+                authorization_url: String::new(),
+                redirect_uri: String::new(),
+                vault_credential_id: None,
+                error_code: Some(err.code.as_str().to_owned()),
+                error_message: Some(err.message),
+            }),
         }
     }
 }
@@ -882,8 +906,8 @@ impl crate::runtime::app_oauth::OAuthVaultFlowStore for KernelVaultOAuthFlowStor
         credential: &crate::runtime::app_oauth::StoredOAuthCredential,
     ) -> Result<(), crate::runtime::app_oauth::OAuthError> {
         use crate::config::{
-            UserCredentialConfig, UserCredentialInjectionConfig, UserCredentialSourceConfig,
-            UserCredentialUse,
+            UserCredentialConfig, UserCredentialInjectionConfig, UserCredentialMetadataConfig,
+            UserCredentialSourceConfig, UserCredentialUse,
         };
         use crate::runtime::app_oauth::{OAuthError, OAuthErrorCode};
 
@@ -891,6 +915,19 @@ impl crate::runtime::app_oauth::OAuthVaultFlowStore for KernelVaultOAuthFlowStor
             OAuthError::account_unavailable(format!("Failed opening credential registry: {e}"))
         })?;
         let existing = crate::credential::load_user_credentials().unwrap_or_default();
+        if let Some(conflict) = existing.iter().find(|c| c.id == credential_id) {
+            if crate::runtime::app_oauth::oauth_credential_slot_conflicts(
+                conflict,
+                &credential.provider_id,
+            ) {
+                return Err(OAuthError::new(
+                    OAuthErrorCode::ProviderError,
+                    Some(&credential.provider_id),
+                    "Vault credential ID already exists for another credential or provider",
+                    false,
+                ));
+            }
+        }
         let service = crate::secret::RuntimeSecretService::with_vault_config(
             existing,
             &self.vault_config,
@@ -924,7 +961,11 @@ impl crate::runtime::app_oauth::OAuthVaultFlowStore for KernelVaultOAuthFlowStor
             injection: UserCredentialInjectionConfig::Basic {
                 username: username.unwrap_or_default().to_owned(),
             },
-            metadata: None,
+            metadata: Some(UserCredentialMetadataConfig {
+                created_by_kind: Some("app_oauth".to_owned()),
+                provider: Some(credential.provider_id.clone()),
+                ..Default::default()
+            }),
         };
         service
             .upsert_vault_backed_credential_with_secret(&registry, config, serialized.as_str(), true)

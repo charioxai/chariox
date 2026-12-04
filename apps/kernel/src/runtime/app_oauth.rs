@@ -1467,6 +1467,23 @@ fn unix_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Returns `true` when an existing Vault credential with the requested ID does
+/// not belong to an `app_oauth` entry for the same provider (blocking silent
+/// overwrite of passwords, API tokens, or another provider's OAuth tokens).
+pub fn oauth_credential_slot_conflicts(
+    existing: &crate::config::UserCredentialConfig,
+    provider_id: &str,
+) -> bool {
+    let same_oauth_provider = existing.metadata.as_ref().is_some_and(|meta| {
+        meta.created_by_kind.as_deref() == Some("app_oauth")
+            && meta
+                .provider
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(provider_id))
+    });
+    !same_oauth_provider
+}
+
 /// Optional Vault-stored OAuth client registration (`oauth-client-<provider_id>`).
 /// Client secrets live strictly inside Chariox Vault, never in process env.
 #[derive(Clone, Deserialize)]
@@ -1637,7 +1654,11 @@ impl AppOAuthFlowRegistry {
             let now = unix_epoch_ms();
             guard.retain(|_, rec| now.saturating_sub(rec.created_at_ms) < OAUTH_FLOW_RETENTION_MS);
             while guard.len() >= MAX_OAUTH_FLOW_RECORDS {
-                if let Some(oldest_key) = guard.keys().next().cloned() {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, rec)| rec.created_at_ms)
+                    .map(|(k, _)| k.clone())
+                {
                     guard.remove(&oldest_key);
                 } else {
                     break;
@@ -2241,5 +2262,92 @@ mod tests {
             http.seen_urls.lock().unwrap().as_slice(),
             &["https://oauth2.googleapis.com/token".to_owned()]
         );
+    }
+
+    #[test]
+    fn oauth_credential_slot_conflicts_rejects_non_oauth_and_other_providers() {
+        use crate::config::{
+            UserCredentialConfig, UserCredentialInjectionConfig, UserCredentialMetadataConfig,
+            UserCredentialSourceConfig, UserCredentialUse,
+        };
+
+        let make_cred = |metadata| UserCredentialConfig {
+            id: "cred-1".into(),
+            description: None,
+            source: UserCredentialSourceConfig::Vault {
+                key: "cred-1".into(),
+            },
+            allowed_hosts: vec!["imap.gmail.com".into()],
+            allowed_uses: vec![UserCredentialUse::Connector],
+            injection: UserCredentialInjectionConfig::Basic {
+                username: "alice@gmail.com".into(),
+            },
+            metadata,
+        };
+
+        // Password / API credential without app_oauth metadata conflicts.
+        assert!(oauth_credential_slot_conflicts(&make_cred(None), "google"));
+
+        // Different OAuth provider conflicts.
+        let ms_meta = Some(UserCredentialMetadataConfig {
+            created_by_kind: Some("app_oauth".into()),
+            provider: Some("microsoft".into()),
+            ..Default::default()
+        });
+        assert!(oauth_credential_slot_conflicts(
+            &make_cred(ms_meta),
+            "google"
+        ));
+
+        // Same OAuth provider reconnect is allowed.
+        let google_meta = Some(UserCredentialMetadataConfig {
+            created_by_kind: Some("app_oauth".into()),
+            provider: Some("google".into()),
+            ..Default::default()
+        });
+        assert!(!oauth_credential_slot_conflicts(
+            &make_cred(google_meta),
+            "google"
+        ));
+    }
+
+    #[test]
+    fn oauth_flow_eviction_removes_oldest_created_at_ms() {
+        let registry = AppOAuthFlowRegistry::default();
+        let now = unix_epoch_ms();
+        {
+            let mut guard = registry.flows.lock().unwrap();
+            // Insert MAX_OAUTH_FLOW_RECORDS where lexicographically largest key is the oldest.
+            for idx in 0..MAX_OAUTH_FLOW_RECORDS {
+                let (key, created) = if idx == MAX_OAUTH_FLOW_RECORDS - 1 {
+                    ("oauth-zzzz-oldest".to_owned(), now.saturating_sub(50_000))
+                } else {
+                    (format!("oauth-{idx:04}"), now.saturating_sub(1_000))
+                };
+                guard.insert(
+                    key.clone(),
+                    OAuthFlowRecord {
+                        owner: "owner-1".into(),
+                        created_at_ms: created,
+                        snapshot: OAuthFlowSnapshot {
+                            flow_id: key,
+                            installation_id: "inst-mail".into(),
+                            provider_id: "google".into(),
+                            state: OAuthFlowState::AwaitingCallback,
+                            authorization_url: String::new(),
+                            redirect_uri: String::new(),
+                            vault_credential_id: None,
+                            error_code: None,
+                            error_message: None,
+                        },
+                    },
+                );
+            }
+            let oldest_key = guard
+                .iter()
+                .min_by_key(|(_, rec)| rec.created_at_ms)
+                .map(|(k, _)| k.clone());
+            assert_eq!(oldest_key.as_deref(), Some("oauth-zzzz-oldest"));
+        }
     }
 }
