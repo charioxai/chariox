@@ -64,6 +64,13 @@ export function describeRuleActions(actions = []) {
 }
 
 export function describeSendPermissionBadge(status) {
+  if (status?.mode === 'kernel_managed_unknown' || status?.grantDataAvailable === false) {
+    return {
+      label: 'Managed by kernel',
+      tone: 'neutral',
+      detail: 'Advisory view — check /app standing list for live send grants',
+    };
+  }
   switch (status?.mode) {
     case 'standing_granted':
       return {
@@ -157,6 +164,7 @@ export function buildTriageDrawerModel({
     email: perm.email,
     displayName: perm.displayName || perm.email || perm.accountId,
     mode: perm.mode,
+    grantDataAvailable: perm.grantDataAvailable !== false,
     canSendAutonomously: Boolean(perm.canSendAutonomously),
     badge: describeSendPermissionBadge(perm),
     commands: perm.commands || {},
@@ -239,7 +247,15 @@ export function renderTriageDrawerHtml(model) {
                 <span class="triage-badge tone-${escapeHtml(perm.badge.tone)}">${escapeHtml(perm.badge.label)}</span>
               </div>
               <div class="triage-rule-meta">${escapeHtml(perm.badge.detail)}</div>
-              ${perm.commands.grant ? `<code class="triage-cmd">${escapeHtml(perm.canSendAutonomously ? perm.commands.revoke : perm.commands.grant)}</code>` : ''}
+              ${(() => {
+                const cmd =
+                  perm.mode === 'kernel_managed_unknown' || perm.grantDataAvailable === false
+                    ? perm.commands.list
+                    : perm.canSendAutonomously
+                      ? perm.commands.revoke
+                      : perm.commands.grant;
+                return cmd ? `<code class="triage-cmd">${escapeHtml(cmd)}</code>` : '';
+              })()}
             </li>`,
           )
           .join('')}</ul>`;
@@ -406,6 +422,8 @@ export function createTriageDrawerView({
         ruleId: btn.dataset.ruleId,
         nextEnabled: btn.dataset.nextEnabled,
         draftId: btn.dataset.draftId,
+      }).catch((err) => {
+        onToast?.(`Triage action failed: ${err?.message || 'unknown error'}`);
       });
     };
     containerEl.addEventListener('click', onClick);

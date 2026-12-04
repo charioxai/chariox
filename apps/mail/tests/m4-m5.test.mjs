@@ -12,7 +12,7 @@ import {
   mail_send_permission_status,
   normalizeStandingRuleInput,
 } from '../runtime/standing-rules.mjs';
-import { createTriageDrawerView, describeRuleMatch } from '../ui/components/triage-drawer.mjs';
+import { createTriageDrawerView, describeRuleMatch, renderTriageDrawerHtml } from '../ui/components/triage-drawer.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -319,5 +319,80 @@ describe('M5 Standing Rules schema parity, sync-engine idempotency, real Undo & 
     );
     assert.equal(describeRuleMatch({ hasAttachments: false }), 'No attachments');
     assert.equal(describeRuleMatch({ matchAll: true }), 'All incoming messages');
+
+    // When backend supplies no live kernel grant data, drawer shows Managed by kernel (not Drafts only)
+    const dir = makeTempDir('chariox-mail-m5-perm-');
+    try {
+      const db = new MailDatabase(dir);
+      db.upsertAccount({
+        id: 'acc-1',
+        email: 'a@test',
+        displayName: 'Alice',
+        authKind: 'app_password',
+        vaultAccountLabel: 'a',
+        vaultBindingId: 'vb-1',
+        imap: { host: 'imap.t', port: 993, tls: true, starttls: false },
+        smtp: { host: 'smtp.t', port: 465, tls: true, starttls: false },
+      });
+      const eng = createStandingRulesEngine({ db: db.db, listAccounts: () => db.listAccounts() });
+      const unknownStatus = eng.mail_send_permission_status({});
+      assert.equal(unknownStatus.grantDataAvailable, false);
+      assert.equal(unknownStatus.accounts[0].mode, 'kernel_managed_unknown');
+      const drawerNoGrants = createTriageDrawerView({
+        callBackend: async (m) => {
+          if (m === 'mail_rules_list') return { rules: [] };
+          if (m === 'mail_activity_log') return { entries: [] };
+          if (m === 'mail_send_permission_status') return unknownStatus;
+          return {};
+        },
+      });
+      await drawerNoGrants.refresh();
+      const html = renderTriageDrawerHtml(drawerNoGrants.getModel());
+      assert.match(html, /Managed by kernel/);
+      assert.match(html, /\/app standing list com\.chariox\.mail/);
+      assert.ok(!html.includes('Drafts only'), 'must not claim Drafts only when live grant data is unavailable');
+
+      // Updating an agent-created rule without createdBy preserves createdBy='agent'
+      const created = eng.mail_rule_save({
+        id: 'r-agent',
+        name: 'Agent rule',
+        match: { subjectContains: 'alert' },
+        actions: [{ type: 'archive' }],
+        createdBy: 'agent',
+      });
+      assert.equal(created.rule.createdBy, 'agent');
+      const toggled = eng.mail_rule_save({
+        id: 'r-agent',
+        name: 'Agent rule',
+        enabled: false,
+        match: { subjectContains: 'alert' },
+        actions: [{ type: 'archive' }],
+      });
+      assert.equal(toggled.rule.createdBy, 'agent');
+
+      // Local-only label pending_op settles in flushPendingOps with zero IMAP connections
+      let imapCalls = 0;
+      const syncNoImap = new MailSyncEngine({
+        db,
+        createImapClient: () => {
+          imapCalls += 1;
+          throw new Error('should not connect IMAP for local label op');
+        },
+      });
+      db.recordPendingOp({
+        id: 'op-local-lbl',
+        accountId: 'acc-1',
+        opType: 'label',
+        payload: { messageIds: ['m1'], add: ['Work'] },
+        inverse: { opType: 'restore_labels', items: [{ messageId: 'm1', labels: [] }] },
+        undoToken: 'undo-lbl-1',
+      });
+      await syncNoImap.flushPendingOps('acc-1');
+      assert.equal(imapCalls, 0);
+      assert.equal(db.getPendingOp('op-local-lbl')?.status, 'done');
+      db.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

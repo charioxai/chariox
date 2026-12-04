@@ -725,7 +725,8 @@
                 "read": { "type": "boolean" },
                 "starred": { "type": "boolean" },
                 "bodyTemplate": { "type": "string", "maxLength": 4096 },
-                "subjectPrefix": { "type": "string", "maxLength": 64 }
+                "subjectPrefix": { "type": "string", "maxLength": 64 },
+                "replyAll": { "type": "boolean" }
               }
             }
           }

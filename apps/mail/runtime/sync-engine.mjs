@@ -521,6 +521,11 @@ export class MailSyncEngine {
       if (!this.db.claimPendingOpForRun(op.id)) {
         continue;
       }
+      // Local-only ops (such as local label undo records) do not require an IMAP connection.
+      if (op.opType === 'label') {
+        this.db.markPendingOpDone(op.id);
+        continue;
+      }
       // Dedicated binding-pinned IMAP connection per queued mutation batch so even
       // a same-endpoint rebind during TLS handshake fails cleanly with `BINDING_MISMATCH`.
       const opClient = this.createImapClient(account, {

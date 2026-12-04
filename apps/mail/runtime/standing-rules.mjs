@@ -468,17 +468,34 @@ export function mail_send_permission_status({
   accountId = null,
   nowMs = Date.now(),
 } = {}) {
+  const grantDataAvailable = Array.isArray(grants) || Array.isArray(standingGrants);
   const effectiveGrants = Array.isArray(grants) ? grants : (Array.isArray(standingGrants) ? standingGrants : []);
   const effectiveSudo = Boolean(sudoActive ?? inLiveSudo ?? false);
   const filtered = accountId
     ? accounts.filter((a) => (a.id || a.accountId) === accountId)
     : accounts;
-  const statuses = filtered.map((account) =>
-    evaluateAccountSendPermission({ account, grants: effectiveGrants, sudoActive: effectiveSudo, nowMs }),
-  );
+  const statuses = filtered.map((account) => {
+    const evaluated = evaluateAccountSendPermission({
+      account,
+      grants: effectiveGrants,
+      sudoActive: effectiveSudo,
+      nowMs,
+    });
+    if (!grantDataAvailable && !effectiveSudo) {
+      return {
+        ...evaluated,
+        grantDataAvailable: false,
+        mode: 'kernel_managed_unknown',
+        canSendAutonomously: null,
+        reason: 'Live kernel standing grants are not exposed to the Mail view; run /app standing list to inspect active grants.',
+      };
+    }
+    return { ...evaluated, grantDataAvailable: true };
+  });
   return {
     authority: 'advisory_summary',
     enforcedBy: 'kernel',
+    grantDataAvailable,
     standingClass: STANDING_CLASS_SEND_MESSAGE,
     sudoActive: effectiveSudo,
     accounts: statuses,
@@ -523,6 +540,8 @@ export function createStandingRulesEngine({
     const existing = conn.prepare('SELECT * FROM mail_rules WHERE id = ?').get(normalized.id);
 
     if (existing) {
+      const preservedCreatedBy =
+        normalizeText(input?.createdBy) || existing.created_by || normalized.createdBy;
       conn
         .prepare(
           `UPDATE mail_rules
@@ -536,7 +555,7 @@ export function createStandingRulesEngine({
           normalized.enabled ? 1 : 0,
           JSON.stringify(normalized.match),
           JSON.stringify(normalized.actions),
-          normalized.createdBy,
+          preservedCreatedBy,
           ts,
           normalized.id,
         );
