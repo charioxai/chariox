@@ -1,5 +1,5 @@
 {
-  "local": 1023,
+  "local": 1026,
   "peer": 460,
   "properties": {
     "chariox.events.subscriptions": ["include_history", "origin_prompt_id", "other_work_cursor", "registrations_cursor", "work_id"],

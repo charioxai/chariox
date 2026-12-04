@@ -4,7 +4,7 @@
     "MP-10",
     "MP-11"
   ],
-  "local_protocol": 1023,
+  "local_protocol": 1026,
   "peer_protocol": 460,
   "allocation": "coordinator-authorized additive unreleased539/147",
   "reset": {

@@ -35,6 +35,7 @@ pub(crate) mod event_connection_lifecycle;
 mod kernel_access;
 mod managed_context_bridge;
 mod pane_feed;
+pub(crate) mod person_doc;
 mod session_view;
 pub(crate) use managed_context_bridge::{
     RelayManagedContextArmRequest, RelayManagedContextChunkRequest,
@@ -125,6 +126,7 @@ mod tests {
     mod history_trace_owner;
     mod metaagent_task_owner;
     mod native_interaction_owner;
+    mod person_doc;
     mod prompt_input_history_owner;
     mod provider_run_read_owner;
     mod provider_run_selection_owner;

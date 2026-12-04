@@ -939,6 +939,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::GetRoomListSnapshot(_)
         | LocalDaemonRequest::OwnerView(_)
         | LocalDaemonRequest::GetPersonInbox(_)
+        | LocalDaemonRequest::SyncPersonDoc(_)
         | LocalDaemonRequest::SetInboxCardState(_)
         | LocalDaemonRequest::SetInboxMute(_)
         | LocalDaemonRequest::ListNotificationSubscriptions(_)
