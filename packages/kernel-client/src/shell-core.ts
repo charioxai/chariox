@@ -66,7 +66,7 @@ export function createDefaultShellContext(options: Partial<ShellContext> = {}): 
     attachmentId: options.attachmentId,
     agentId: options.agentId,
     workflowId: options.workflowId,
-    provider: options.provider ?? "opencode",
+    provider: options.provider ?? "",
     model: options.model ?? "default",
     effort: options.effort ?? "medium",
     variables: { ...(options.variables ?? {}) },

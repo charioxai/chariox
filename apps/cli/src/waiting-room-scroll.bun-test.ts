@@ -1,8 +1,9 @@
+import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { ScrollBoxRenderable } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import type { SessionListEntry } from "./sessions.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
 import { followWaitingRoomFocus } from "./waiting-room-scroll.js"
@@ -18,7 +19,7 @@ async function waitingRoomAt(height: number, focus: "new" | "session" | "theme",
   const harness = await createTestRenderer({ width: 90, height, useThread: false })
   const scroll = new ScrollBoxRenderable(harness.renderer, { width: 90, height, stickyScroll: false })
   harness.renderer.root.add(scroll)
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const state = { ...createWaitingRoomState(sessions, catalog, "codex", "gpt-6-luna", "low"), focus, sessionIndex }
   scroll.add(buildNoSessionRenderable(harness.renderer, state, sessions, catalog, {}, undefined, undefined, 90))
   followWaitingRoomFocus(harness.renderer, () => scroll)
@@ -53,7 +54,7 @@ test("the view follows the highlight down the list and back to the top", async (
   const harness = await createTestRenderer({ width: 90, height: 14, useThread: false })
   const scroll = new ScrollBoxRenderable(harness.renderer, { width: 90, height: 14, stickyScroll: false })
   harness.renderer.root.add(scroll)
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const show = async (focus: "new" | "model" | "theme") => {
     for (const child of [...scroll.getChildren()]) { scroll.remove(child.id); child.destroyRecursively() }
     const state = { ...createWaitingRoomState(sessions, catalog, "codex", "gpt-6-luna", "low"), focus }
@@ -78,7 +79,7 @@ test("a menu row and the help text fit the terminal next to the scrollbar", asyn
   const harness = await createTestRenderer({ width, height: 40, useThread: false })
   const scroll = new ScrollBoxRenderable(harness.renderer, { width, height: 40, stickyScroll: false })
   harness.renderer.root.add(scroll)
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const state = { ...createWaitingRoomState([], catalog, "codex", "gpt-6-luna", "low"), focus: "new" as const }
   scroll.add(buildNoSessionRenderable(harness.renderer, state, [], catalog, {}, undefined, undefined, waitingRoomMenuWidthFor(width)))
   try {
@@ -95,7 +96,7 @@ test("an inventory refresh keeps a manual scroll position; a new selection or a 
   const harness = await createTestRenderer({ width: 90, height: 14, useThread: false })
   const scroll = new ScrollBoxRenderable(harness.renderer, { width: 90, height: 14, stickyScroll: false })
   harness.renderer.root.add(scroll)
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const rebuild = async (focus: "new" | "model" | "theme") => {
     for (const child of [...scroll.getChildren()]) { scroll.remove(child.id); child.destroyRecursively() }
     const state = { ...createWaitingRoomState(sessions, catalog, "codex", "gpt-6-luna", "low"), focus }

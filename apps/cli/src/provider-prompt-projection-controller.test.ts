@@ -9,6 +9,34 @@ import type { ProviderCatalog } from "./provider-catalog.js"
 import { createProviderPromptProjectionController } from "./provider-prompt-projection-controller.js"
 import type { WaitingRoomState } from "./waiting-room-types.js"
 
+test("provider prompt projection leaves provider empty when nothing is selected", () => {
+  const controller = createController({
+    state: startState({ providerId: "", modelId: "default", effort: "" }),
+    defaults: { model: "default", effort: "" },
+  })
+
+  assert.equal(controller.currentProviderSelection().provider, "")
+  assert.deepEqual(
+    controller.promptMetaParts().map((part) => part.text),
+    ["No provider selected"],
+  )
+})
+
+function createController(options: {
+  getProviderRun?: () => RuntimeProviderRun | null
+  getFocusedAgent?: () => AgentInstance | null
+  state?: ReturnType<typeof startState>
+  defaults: { provider?: string; model: string; effort: string }
+}) {
+  return createProviderPromptProjectionController({
+    getProviderRun: options.getProviderRun ?? (() => null),
+    getFocusedAgent: options.getFocusedAgent ?? (() => null),
+    getWaitingRoomState: () => options.state ?? startState(),
+    getDefaults: () => options.defaults,
+    getProviderCatalog: catalog,
+  })
+}
+
 test("provider prompt projection prefers provider run, then focused agent, then waiting room/defaults", () => {
   let run: RuntimeProviderRun | null = providerRun({
     agent_instance_id: "agent-a",
@@ -16,24 +44,23 @@ test("provider prompt projection prefers provider run, then focused agent, then 
     model: "gpt-6-luna",
     variant: "low",
   })
-  const controller = createProviderPromptProjectionController({
+  const controller = createController({
     getProviderRun: () => run,
     getFocusedAgent: () => agent("agent-a", {
       provider: "codex",
       model: "openai/gpt-5.3-codex",
       effort: "medium",
     }),
-    getWaitingRoomState: () => startState({
+    state: startState({
       providerId: "opencode",
       modelId: "anthropic/claude-sonnet-4",
       effort: "high",
     }),
-    getDefaults: () => ({
+    defaults: {
       provider: "opencode",
       model: "default-model",
       effort: "default-effort",
-    }),
-    getProviderCatalog: catalog,
+    },
   })
 
   assert.deepEqual(controller.currentProviderSelection(), {

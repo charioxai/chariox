@@ -7,13 +7,16 @@ import {
   EXTERNAL_PROVIDER_OBSERVED_SOURCE,
 } from "@chariox/kernel-client/external-provider-observation"
 import type { AgentInstance, RuntimeSession, ProviderAccountProfile } from "./cli-types.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import { DEFAULT_THEME_REGISTRY } from "./theme-registry.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
 import type { RelayStatusView } from "./relay-api.js"
+import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
 
 test("buildCliAutomationSnapshot projects session and interaction state for automation", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const agent = {
     id: "agent-1",
     agent_ref: "A",
@@ -248,7 +251,7 @@ test("buildCliAutomationSnapshot projects session and interaction state for auto
 })
 
 test("buildCliAutomationSnapshot exposes external transcript and queued prompt metadata", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const agent = {
     id: "agent-1",
     agent_ref: "A",
@@ -453,7 +456,7 @@ test("buildCliAutomationSnapshot exposes external transcript and queued prompt m
 })
 
 test("buildCliAutomationSnapshot trusts projected idle runtime state over stale agent state", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const agent = {
     id: "agent-1",
     agent_ref: "A",
@@ -548,7 +551,7 @@ test("buildCliAutomationSnapshot trusts projected idle runtime state over stale 
 })
 
 test("buildCliAutomationSnapshot exposes waiting room unattached agent rows", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const snapshot = buildCliAutomationSnapshot({
     workspaceScreenMode: () => "agents",
     workflowScreenActive: () => false,
@@ -642,7 +645,7 @@ test("buildCliAutomationSnapshot exposes waiting room unattached agent rows", ()
 })
 
 test("buildCliAutomationSnapshot shows the selected account and provider profiles after connect", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const snapshot = buildCliAutomationSnapshot({
     workspaceScreenMode: () => "agents",
     workflowScreenActive: () => false,

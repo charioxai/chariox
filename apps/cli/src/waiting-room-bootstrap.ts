@@ -3,8 +3,8 @@ import type { BootstrapState, CliOptions } from "./cli-types.js"
 import type { LocalIpcClient } from "./ipc.js"
 import type { CharioxPreferences } from "./preferences.js"
 import type { BootstrapDeps } from "./session-bootstrap.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
-import { fallbackProviderCommandCatalogs } from "./provider-command-catalog.js"
+import { unavailableProviderCatalog } from "./provider-catalog.js"
+import { unavailableProviderCommandCatalogs } from "./provider-command-catalog.js"
 
 export function bootstrapWaitingRoom(client: LocalIpcClient, options: CliOptions, preferences: CharioxPreferences, deps: BootstrapDeps): BootstrapState {
   const useConfiguredProvider = !options.provider
@@ -27,8 +27,8 @@ export function bootstrapWaitingRoom(client: LocalIpcClient, options: CliOptions
   for (const pending of [providerCatalog, providerCommandCatalogs, terminalCommandCatalog, waitingRoomDefaults]) void pending.catch(() => {})
   return {
     client, binding: null, sessions: [], options, preferences,
-    providerCatalog: fallbackProviderCatalog({ source: "local_fallback" }),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs({ catalogSource: "local_fallback" }),
+    providerCatalog: unavailableProviderCatalog({ source: "local_fallback" }),
+    providerCommandCatalogs: unavailableProviderCommandCatalogs({ catalogSource: "local_fallback" }),
     terminalCommandCatalog: null,
     deferred: { providerCatalog, providerCommandCatalogs, terminalCommandCatalog, waitingRoomDefaults },
   }

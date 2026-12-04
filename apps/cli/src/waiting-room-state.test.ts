@@ -2,13 +2,41 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import type { SliceRecord } from "./cli-types.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import type { SessionListEntry } from "./sessions.js"
-import { createWaitingRoomState, normalizeWaitingRoomState } from "./waiting-room-state.js"
+import { setProviderRegistry, unavailableProviderCatalog } from "./provider-catalog.js"
+import { createWaitingRoomState, createWaitingRoomState as createStartState, normalizeWaitingRoomState, normalizeWaitingRoomState as normalizeStartState } from "./waiting-room-state.js"
 import type { WaitingRoomState } from "./waiting-room-types.js"
+import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
+
+test("offline start screen keeps an empty provider until a kernel list arrives, then picks the first backend", () => {
+  setProviderRegistry([])
+  try {
+    const offlineCatalog = unavailableProviderCatalog({ source: "local_fallback" })
+    const offlineState = createStartState([], offlineCatalog, "", "default", "")
+    assert.equal(offlineState.providerId, "")
+    assert.equal(offlineState.effort, "")
+
+    registerKernelProviders()
+    const onlineCatalog = testProviderCatalog()
+    const connectedState = normalizeStartState(offlineState, [], onlineCatalog)
+    assert.equal(connectedState.providerId, "antigravity")
+
+    const configuredState = normalizeStartState(
+      { ...offlineState, providerId: "codex" },
+      [],
+      onlineCatalog,
+    )
+    assert.equal(configuredState.providerId, "codex")
+  } finally {
+    registerKernelProviders()
+  }
+})
 
 test("waiting room state creation normalizes provider model, variant, and theme", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high", "missing-theme")
 
   assert.equal(state.focus, "new")
@@ -20,7 +48,7 @@ test("waiting room state creation normalizes provider model, variant, and theme"
 })
 
 test("MP-08/MP-11 local fallback metadata cannot replace the kernel configured model and effort", () => {
-  const catalog = fallbackProviderCatalog({ source: "local_fallback" })
+  const catalog = testProviderCatalog({ source: "local_fallback" })
   const initial = createWaitingRoomState([], catalog, "opencode", "default", "")
   const state = normalizeWaitingRoomState({ ...initial, providerId: "codex", modelId: "codex/gpt-6.1-sol", effort: "high" }, [], catalog)
   assert.equal(state.modelId, "codex/gpt-6.1-sol")
@@ -28,7 +56,7 @@ test("MP-08/MP-11 local fallback metadata cannot replace the kernel configured m
 })
 
 test("waiting room state normalization bounds indexes and redirects unavailable focus", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const sessions = [
     session({ id: "one", last_used_at_ms: Date.UTC(2026, 0, 1) }),
     session({ id: "two", last_used_at_ms: Date.UTC(2026, 0, 2) }),
@@ -84,7 +112,7 @@ test("waiting room state normalization bounds indexes and redirects unavailable 
 })
 
 test("waiting room state normalization clamps stale unattached agent indexes", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const normalizedHigh = normalizeWaitingRoomState(
     startState({ focus: "external-session", externalSessionIndex: 99 }),
     [],

@@ -1,11 +1,12 @@
+import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { createWaitingRoomBootstrapDefaultsController } from "./waiting-room-bootstrap-defaults.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 
 test("background defaults reconcile only before user launch choices or attachment", () => {
-  let state = createWaitingRoomState([], fallbackProviderCatalog(), "opencode", "default", "")
+  let state = createWaitingRoomState([], testProviderCatalog(), "opencode", "default", "")
   let revision = 0
   let attached = false
   const controller = createWaitingRoomBootstrapDefaultsController({ state: () => state, ownershipRevision: () => revision, isAttached: () => attached, apply: next => { state = next } })

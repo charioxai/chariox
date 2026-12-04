@@ -193,7 +193,7 @@ async function applyFocusedAgentSession(
     await deps.refreshAgentPanes(nextSession)
   }
   const launchDecision = resolveAttachTimeProviderLaunch(nextSession, {
-    provider: agent?.provider ?? nextSession.agent_defaults?.provider ?? "opencode",
+    provider: agent?.provider ?? nextSession.agent_defaults?.provider ?? "",
     model: agent?.model ?? deps.currentModelId(),
     effort: agent?.effort ?? deps.currentVariantId(),
   }, false)

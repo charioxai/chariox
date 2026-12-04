@@ -1,4 +1,5 @@
 import {
+  backendProviderIds,
   backendProviderLabel,
   catalogModelOptions,
   providerCatalogIsLocalFallback,
@@ -104,41 +105,13 @@ export function buildProviderItems(input: string, providerNode: CommandNode, con
   const localFallback = providerCatalogIsLocalFallback(context.providerCatalog)
   return filterCommandCenterItems([
     mapNodeToItem(providerNode),
-    {
-      id: "provider-opencode",
-      label: "OpenCode",
-      description: providerSelectionDescription("OpenCode", localFallback),
-      kind: "provider",
-      value: "opencode",
-    },
-    {
-      id: "provider-codex",
-      label: "Codex",
-      description: providerSelectionDescription("Codex", localFallback),
-      kind: "provider",
-      value: "codex",
-    },
-    {
-      id: "provider-claude-headless",
-      label: backendProviderLabel("claude-headless"),
-      description: providerSelectionDescription("Claude headless", localFallback),
-      kind: "provider",
-      value: "claude-headless",
-    },
-    {
-      id: "provider-claude-p",
-      label: backendProviderLabel("claude-p"),
-      description: providerSelectionDescription("Claude -p", localFallback),
-      kind: "provider",
-      value: "claude-p",
-    },
-    {
-      id: "provider-antigravity",
-      label: backendProviderLabel("antigravity"),
-      description: providerSelectionDescription("Antigravity", localFallback),
-      kind: "provider",
-      value: "antigravity",
-    },
+    ...backendProviderIds().map((providerId) => ({
+      id: `provider-${providerId}`,
+      label: backendProviderLabel(providerId),
+      description: providerSelectionDescription(backendProviderLabel(providerId), localFallback),
+      kind: "provider" as const,
+      value: providerId,
+    })),
     {
       id: "provider-status",
       label: "status",
@@ -271,6 +244,9 @@ export function buildViewItems(input: string) {
 function emptyProviderCommandCatalog(provider: BackendProviderId) {
   return {
     provider,
+    display_name: backendProviderLabel(provider),
+    backends: [],
+    hosts_third_party_models: false,
     source: "shipped" as const,
     discovery: "none" as const,
     commands: [],

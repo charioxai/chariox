@@ -14,6 +14,7 @@ import { reindexTranscriptEntries } from "@chariox/kernel-client/transcript-entr
 
 export type DeferredBootstrapControllerDeps = {
   applyWaitingRoomDefaults?: (defaults: { provider?: string; model?: string; effort?: string }) => void
+  reconcileLaunchState?: () => void
   getDeferred: () => BootstrapDeferredState | undefined
   currentAttachmentSessionId: () => string | null
   currentAttachmentId: () => string | null
@@ -99,6 +100,7 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
 
     void deferred.providerCatalog?.then((catalog) => {
       deps.setProviderCatalog(catalog)
+      deps.reconcileLaunchState?.()
       deps.updateSessionChrome()
     }).catch((error) => {
       warn("failed to hydrate provider catalog after bootstrap", error)
@@ -110,6 +112,7 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
 
     void deferred.providerCommandCatalogs?.then((catalogs) => {
       deps.setProviderCommandCatalogs(catalogs)
+      deps.reconcileLaunchState?.()
     }).catch((error) => {
       warn("failed to hydrate provider command catalog after bootstrap", error)
     })

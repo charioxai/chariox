@@ -145,10 +145,7 @@ export function waitingRoomStartRows(
     {
       id: "provider",
       title: "Provider",
-      value: formatProviderValue(
-        choice.providerId,
-        choice.providerCatalogFallback,
-      ),
+      value: formatProviderValue(choice.providerId),
       titleWidth: options.titleWidth,
       indent: 1,
       focused: state.focus === "provider",
@@ -168,11 +165,17 @@ export function waitingRoomStartRows(
     {
       id: "model",
       title: "Model",
-      value: choice.model
-        ? formatWaitingRoomModelValue(choice.model, options.modelOptions, choice.providerCatalogFallback)
-        : choice.providerCatalogFallback
-          ? state.modelId && state.modelId !== "default" ? `${state.modelId} (refreshing)` : options.loadingText
-          : "No models available",
+      value: !choice.providerId.trim()
+        ? "No models available"
+        : choice.model
+          ? formatWaitingRoomModelValue(choice.model, options.modelOptions)
+          : choice.providerCatalogFallback
+            ? state.modelId && state.modelId !== "default"
+              ? `${state.modelId} (refreshing)`
+              : options.inventoryLoading
+                ? options.loadingText
+                : "No models available"
+            : "No models available",
       titleWidth: options.titleWidth,
       indent: 1,
       focused: state.focus === "model",
@@ -182,7 +185,7 @@ export function waitingRoomStartRows(
     {
       id: "effort",
       title: "Variant",
-      value: formatVariantValue(choice.effort, choice.providerCatalogFallback),
+      value: formatVariantValue(choice.effort),
       titleWidth: options.titleWidth,
       indent: 1,
       focused: state.focus === "effort",
@@ -375,26 +378,22 @@ function formatBackendProviderLabel(providerId: BackendProviderId) {
   return backendProviderLabel(providerId)
 }
 
-function formatProviderValue(
-  providerId: BackendProviderId,
-  fallback = false,
-) {
-  const label = formatBackendProviderLabel(providerId)
-  return fallback ? `${label} (local list)` : label
+function formatProviderValue(providerId: BackendProviderId) {
+  if (!providerId.trim()) {
+    return "No provider selected"
+  }
+  return formatBackendProviderLabel(providerId)
 }
 
 function formatWaitingRoomModelValue(
   model: CatalogModelOption,
   options: CatalogModelOption[],
-  fallback = false,
 ) {
-  const label = formatWaitingRoomModelLabel(model, options)
-  return fallback ? `${label} (local list)` : label
+  return formatWaitingRoomModelLabel(model, options)
 }
 
-function formatVariantValue(effort: string, fallback = false) {
-  const label = effort ? formatTitleCase(effort) : "None"
-  return fallback ? `${label} (local list)` : label
+function formatVariantValue(effort: string) {
+  return effort ? formatTitleCase(effort) : "None"
 }
 
 function formatWorkspaceLiveSyncMode(mode: WaitingRoomState["workspaceLiveSyncMode"]) {

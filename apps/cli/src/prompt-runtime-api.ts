@@ -62,7 +62,7 @@ export async function submitPromptWithRecovery(
     })
     const session = getSession()
     const recoveryLaunch = resolvePromptRecoveryProviderLaunch(session, {
-      provider: options.provider ?? "opencode",
+      provider: options.provider ?? "",
       model: options.model,
       effort: options.effort,
     }, targetAgentId)

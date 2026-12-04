@@ -1,3 +1,4 @@
+import { testProviderCatalog, testProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -8,8 +9,8 @@ import {
 } from "./command-center-controller.js"
 import { loadCommandCenterTestCatalog } from "./command-center-test-catalog.js"
 import type { CommandNode } from "./command-center-tree-projection.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
-import { fallbackProviderCommandCatalogs } from "./provider-command-catalog.js"
+
+
 
 const commandTree = loadCommandCenterTestCatalog()
 
@@ -52,8 +53,8 @@ function createHarness(initialPrompt = "", tree: readonly CommandNode[] = comman
   const renderBoxes: Array<string | undefined> = []
   const controller = createCommandCenterController<string>({
     getCommandTree: () => tree,
-    getProviderCatalog: fallbackProviderCatalog,
-    getProviderCommandCatalogs: fallbackProviderCommandCatalogs,
+    getProviderCatalog: testProviderCatalog,
+    getProviderCommandCatalogs: testProviderCommandCatalogs,
     getCurrentProvider: () => "opencode",
     getFocusedProvider: () => "opencode",
     getCurrentModel: () => "opencode/gpt-5.4",

@@ -4,6 +4,7 @@ import {
   externalProviderSessionSelectionIndex,
 } from "@chariox/kernel-client/external-provider-sessions"
 import {
+  defaultBackendProviderId,
   normalizeBackendProviderId,
   selectConfiguredModel,
   selectConfiguredVariant,
@@ -51,7 +52,10 @@ export function createWaitingRoomState(
   themeId: unknown = "opencode",
   themeRegistry: ThemeRegistry = DEFAULT_THEME_REGISTRY,
 ): WaitingRoomState {
-  const selected = selectConfiguredModel(catalog, model, providerId)
+  const resolvedProviderId = providerId
+    ? normalizeBackendProvider(providerId)
+    : defaultBackendProviderId()
+  const selected = selectConfiguredModel(catalog, model, resolvedProviderId)
   return normalizeWaitingRoomState(
     {
       focus: "new",
@@ -69,7 +73,7 @@ export function createWaitingRoomState(
       managedRepositoryIndex: 0,
       sliceSelectionId: "none",
       sliceDisplayMode: "headless",
-      providerId,
+      providerId: resolvedProviderId,
       accountProfileId: "default",
       modelId: selected?.id ?? model,
       effort: selectConfiguredVariant(selected, effort),
@@ -109,7 +113,9 @@ export function normalizeWaitingRoomState(
     selectedMachineRef: placement.selectedMachineRef,
     selectedKernelRef: placement.selectedKernelRef,
   })
-  const providerId = normalizeBackendProvider(state.providerId)
+  const providerId = state.providerId
+    ? normalizeBackendProvider(state.providerId)
+    : defaultBackendProviderId()
   const accountProfileId = normalizeProviderAccountProfileId(remote.providerAccounts, providerId, state.accountProfileId)
   const selected = selectConfiguredModel(catalog, state.modelId, providerId)
   const configuredModelPending = catalog.source === "local_fallback"

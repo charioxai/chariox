@@ -1,11 +1,12 @@
-import { fallbackProviderCatalog, type ProviderCatalog } from "./provider-catalog.js"
+import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
+import { type ProviderCatalog } from "./provider-catalog.js"
 
 // What a connected kernel reports: the fallback's providers plus the two Claude backends with the
 // kernel's own model list and default. Tests that need Claude models use this, not the fallback.
 export const KERNEL_CLAUDE_MODEL = "claude-sonnet-5-5"
 
 export function kernelShapedCatalog(): ProviderCatalog {
-  const base = fallbackProviderCatalog()
+  const base = testProviderCatalog()
   const claude = (id: string, name: string) => ({
     id,
     name,

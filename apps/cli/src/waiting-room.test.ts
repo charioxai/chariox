@@ -3,7 +3,7 @@ import test from "node:test"
 import { roomListTimestampLabel } from "@chariox/kernel-client/room-list-activity"
 
 import { kernelShapedCatalog } from "./kernel-shaped-catalog.fixture.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import {
   MAX_VISIBLE_WAITING_ROOM_SESSIONS,
   createWaitingRoomState,
@@ -13,9 +13,12 @@ import {
   waitingRoomRows,
 } from "./waiting-room.js"
 import { __setWaitingRoomWorktreeInventoryForTest } from "./waiting-room-worktrees.js"
+import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
 
 test("MP-08/MP-10 cold inventory waits for the provider catalog before showing start values", () => {
-  const catalog = fallbackProviderCatalog({ source: "local_fallback" })
+  const catalog = testProviderCatalog({ source: "local_fallback" })
   const state = createWaitingRoomState([], catalog, "codex", "default", "")
   const rows = waitingRoomRows(state, [], catalog, { inventoryStatus: "ready", collaborationBackend: "cloud",
     relay: { configured: true, connected: true, daemon_id: "cold-kernel" }, kernels: [{
@@ -35,7 +38,7 @@ test("MP-08/MP-10 cold inventory waits for the provider catalog before showing s
 
 test("waiting room cycles model and effort from provider catalog", () => {
   const catalog = {
-    ...fallbackProviderCatalog(),
+    ...testProviderCatalog(),
     all: [
       {
         id: "codex",
@@ -58,10 +61,11 @@ test("waiting room cycles model and effort from provider catalog", () => {
   }
   let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
   state = moveWaitingRoomFocus(state, [], 3)
-  state = cycleWaitingRoomValue(state, [], catalog, 1)
+  // Providers come in the kernel's order (antigravity, claude, codex, opencode): Codex is one step back from OpenCode.
+  state = cycleWaitingRoomValue(state, [], catalog, -1)
   assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Codex")
   assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "model")?.value, "GPT-5.4")
-  state = cycleWaitingRoomValue(state, [], catalog, -1)
+  state = cycleWaitingRoomValue(state, [], catalog, 1)
   assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "provider")?.value, "OpenCode")
   state = moveWaitingRoomFocus(state, [], 2)
   state = cycleWaitingRoomValue(state, [], catalog, 1)
@@ -76,14 +80,14 @@ test("waiting room cycles Claude modes as provider backends", () => {
   let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
 
   state = moveWaitingRoomFocus(state, [], 3)
-  state = cycleWaitingRoomValue(state, [], catalog, 1)
+  state = cycleWaitingRoomValue(state, [], catalog, -1)
   assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Codex")
 
-  state = cycleWaitingRoomValue(state, [], catalog, 1)
+  state = cycleWaitingRoomValue(state, [], catalog, -1)
   assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Claude headless")
   assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "model")?.value, "Sonnet 5.5")
 
-  state = cycleWaitingRoomValue(state, [], catalog, 1)
+  state = cycleWaitingRoomValue(state, [], catalog, -1)
   assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Claude -p")
   assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "model")?.value, "Sonnet 5.5")
 
@@ -95,7 +99,7 @@ test("waiting room cycles Claude modes as provider backends", () => {
 
 
 test("waiting room cycles selectable themes", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high", "sober")
 
   assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "theme")?.value, "Sober")
@@ -138,7 +142,7 @@ test("waiting room cycles existing worktrees and the create-worktree option", ()
   })
 
   try {
-    const catalog = fallbackProviderCatalog()
+    const catalog = testProviderCatalog()
     let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
 
     state = moveWaitingRoomFocus(state, [], 8)
@@ -156,7 +160,7 @@ test("waiting room cycles existing worktrees and the create-worktree option", ()
 })
 
 test("waiting room cycles slices for new sessions", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const slices = [{
     id: "slice-1",
     name: "linux-dev",
@@ -194,7 +198,7 @@ test("waiting room cycles slices for new sessions", () => {
 })
 
 test("waiting room renders indented sections and only previews the last two active sessions", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const baseCreatedAt = Date.UTC(2026, 3, 6, 10, 0)
   const sessions = Array.from({ length: MAX_VISIBLE_WAITING_ROOM_SESSIONS + 3 }, (_, index) => ({
     id: `session-${index + 1}`,
@@ -262,7 +266,7 @@ test("waiting room renders indented sections and only previews the last two acti
 })
 
 test("waiting room renders session rows with alias text", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const sessions = [{
     id: "session-1",
     alias: "frontend",
@@ -282,7 +286,7 @@ test("waiting room renders session rows with alias text", () => {
 })
 
 test("waiting room marks sessions with public activity as working", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const sessions = [{
     id: "session-1",
     alias: "frontend",
@@ -311,7 +315,7 @@ test("waiting room marks sessions with public activity as working", () => {
 })
 
 test("waiting room places join below start configuration and makes cloud relay login selectable", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
   const rows = waitingRoomRows(state, [], catalog, {
     relay: {
@@ -364,7 +368,7 @@ test("waiting room places join below start configuration and makes cloud relay l
 })
 
 test("waiting room shows loading rows before inventory arrives", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
   const rows = waitingRoomRows(state, [], catalog, {
     inventoryStatus: "loading",
@@ -378,7 +382,7 @@ test("waiting room shows loading rows before inventory arrives", () => {
 })
 
 test("a failed first inventory attempt keeps placeholders while retrying", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
   const rows = waitingRoomRows(state, [], catalog, {
     inventoryStatus: "error",
@@ -390,7 +394,7 @@ test("a failed first inventory attempt keeps placeholders while retrying", () =>
 })
 
 test("waiting room shows relay kernels as selectable targets", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
   const remote = {
     relay: {
@@ -432,7 +436,7 @@ test("waiting room shows relay kernels as selectable targets", () => {
 })
 
 test("waiting room makes inactive machines and kernels selectable for deletion", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
   const remote = {
     relay: {
@@ -479,7 +483,7 @@ test("waiting room makes inactive machines and kernels selectable for deletion",
 })
 
 test("waiting room keeps session metadata column widths stable across scroll windows", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const sessions = Array.from({ length: 12 }, (_, index) => ({
     id: `session-${index + 1}`,
     alias: null,

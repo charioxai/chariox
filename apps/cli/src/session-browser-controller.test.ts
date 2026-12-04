@@ -1,7 +1,8 @@
+import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import { createSessionBrowserController, type SessionBrowserControllerDeps } from "./session-browser-controller.js"
 import { clampSessionBrowserIndex, sessionBrowserVisibleSessions } from "@chariox/kernel-client/session-browser-policy"
 import type { SessionListEntry } from "./sessions.js"
@@ -88,7 +89,7 @@ function createHarness(options: {
   applyLifecycleAction?: SessionBrowserControllerDeps["applyLifecycleAction"]
   archivedProject?: boolean
 } = {}) {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   let sessions = options.archivedProject
     ? [session("session-ended", { alias: "Ended", status: "Ended", created_at_ms: 3 })]
     : [
