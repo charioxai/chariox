@@ -389,7 +389,7 @@ impl KernelRuntimeState {
     }
 
     #[cfg(test)]
-    pub(super) async fn settle_unexpected_provider_run_exit(
+    pub(crate) async fn settle_unexpected_provider_run_exit(
         &self,
         session_id: &str,
         provider_run_id: &str,

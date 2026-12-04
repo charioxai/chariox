@@ -155,13 +155,20 @@ impl KernelRuntimeState {
     ) -> Result<LocalDaemonResponse, DaemonError> {
         // The label is read before the session, so a state is never older than its revision.
         let agent_activity_revision = self.owned.session_projection.change_sequence();
-        let session = self.session_for_state_read(&request.session_id)?;
+        let mut session = self.session_for_state_read(&request.session_id)?;
+        let agent_activity = self.agent_activity_for_session(&session);
+        let mut projected_agents = session.agents().to_vec();
+        crate::runtime::projection::apply_runtime_activity_to_agents(
+            &mut projected_agents,
+            &agent_activity,
+        );
+        session.set_agents(projected_agents);
         Ok(LocalDaemonResponse::SessionState {
             room_workflows: crate::runtime::projection::RoomWorkflowInventory::project(
                 &session,
                 crate::session::DEFAULT_LOCAL_USER_ID,
             ),
-            agent_activity: self.agent_activity_for_session(&session),
+            agent_activity,
             agent_activity_revision,
             jobs: self.session_jobs(session.id()),
             processes: self.session_agent_processes(&session),
@@ -190,14 +197,20 @@ impl KernelRuntimeState {
         &self,
         request: crate::local::ListAgentsRequest,
     ) -> LocalDaemonResponse {
-        LocalDaemonResponse::AgentsListed {
-            agents: self
-                .owned
-                .agent_store
-                .get_session_agents(&request.session_id)
-                .into_iter()
-                .filter(|agent| !agent.archived())
-                .collect(),
+        let mut agents: Vec<_> = self
+            .owned
+            .agent_store
+            .get_session_agents(&request.session_id)
+            .into_iter()
+            .filter(|agent| !agent.archived())
+            .collect();
+        if let Ok(session) = self
+            .owned
+            .session_snapshot_without_projection_update(&request.session_id)
+        {
+            let activity = self.agent_activity_status_for_session(&session);
+            crate::runtime::projection::apply_runtime_activity_to_agents(&mut agents, &activity);
         }
+        LocalDaemonResponse::AgentsListed { agents }
     }
 }

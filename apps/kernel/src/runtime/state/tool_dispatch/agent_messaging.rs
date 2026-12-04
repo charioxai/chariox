@@ -637,7 +637,7 @@ pub(super) fn session_agent_description(
             crate::agent::AgentOperatingMode::Meta => "meta",
         },
         "state": state,
-        "is_processing": agent.is_processing(),
+        "is_processing": activity.map_or_else(|| agent.is_processing(), |activity| activity.busy),
         "has_active_prompt": session.active_prompt_for_agent(agent.id()).is_some(),
         "queued_prompt_count": session
             .queued_prompts_for_agent(agent.id())
