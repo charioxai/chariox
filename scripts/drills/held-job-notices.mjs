@@ -17,18 +17,64 @@ import {fileURLToPath} from 'node:url';
 import {join,resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 const tree=fileURLToPath(new URL('../../',import.meta.url)).replace(/\/$/,'');
+export const HELD_WAIT_NOTICE_RE=/waiting to start for memory \(about .+ needed, .+ free\) on its kernel/;
+export const HELD_DEADLINE_RE=/did not start before the deadline: it was last seen waiting for memory \(about .+ needed, .+ free\)/;
+
+export function validateDrillFlags(flags,repoTree=tree){
+  const binary=flags.get('--kernel-binary'),cli=flags.get('--cli'),label=flags.get('--label');
+  const rawStateRoot=flags.get('--state-root'),rawEvidence=flags.get('--evidence-dir');
+  assert(typeof rawStateRoot==='string'&&rawStateRoot.trim().length>0,'--state-root is required');
+  assert(typeof rawEvidence==='string'&&rawEvidence.trim().length>0,'--evidence-dir is required');
+  assert(binary&&cli&&label,'kernel binary, CLI, label and evidence directory required');
+  assert(!rawStateRoot.split('/').includes('..'),'--state-root must not contain ..');
+  assert(!rawEvidence.split('/').includes('..'),'--evidence-dir must not contain ..');
+  const parent=resolve(rawStateRoot),evidence=resolve(rawEvidence),resolvedTree=resolve(repoTree);
+  assert(parent.startsWith('/root/.chariox/dev/')&&parent!=='/root/.chariox/dev','a lane directory under /root/.chariox/dev/ is required');
+  assert(evidence!==parent,'evidence directory must not equal --state-root');
+  assert(evidence!==resolvedTree&&!evidence.startsWith(resolvedTree+'/'),'evidence directory must stay outside the repository checkout');
+  return {binary,cli,label,parent,evidence};
+}
+
+export async function observeHeldNoticeWhileWaiting({holderDir,readStep,pollMs=100,timeoutMs=180000,onTick}){
+  const errPath=join(holderDir,'held.err'),donePath=join(holderDir,'done');
+  const startedAt=Date.now(),deadline=startedAt+timeoutMs;
+  let sawNoticeWhileWaiting=false,noticeWhileWaitingMs=null;
+  while(Date.now()<deadline){
+    onTick?.();
+    const doneNow=existsSync(donePath);
+    if(!doneNow&&!sawNoticeWhileWaiting&&existsSync(errPath)){
+      const errText=readFileSync(errPath,'utf8');
+      if(HELD_WAIT_NOTICE_RE.test(errText)){
+        sawNoticeWhileWaiting=true;
+        noticeWhileWaitingMs=Date.now()-startedAt;
+      }
+    }
+    if(doneNow)break;
+    await delay(pollMs);
+  }
+  if(!existsSync(donePath))throw Error('held exec ended deadline');
+  const heldExec=readStep('held');
+  return {
+    sawNoticeWhileWaiting,
+    noticeWhileWaitingMs,
+    heldExec,
+    heldPass:sawNoticeWhileWaiting
+      &&heldExec.code!==0
+      &&HELD_WAIT_NOTICE_RE.test(heldExec.stderr??'')
+      &&HELD_DEADLINE_RE.test(heldExec.stderr??''),
+  };
+}
+
+async function main(){
 const {LocalIpcClient}=await import(tree+'/packages/kernel-client/dist/ipc.js');
 const requests=await import(tree+'/packages/kernel-client/dist/ipc-requests.js');
 const {bindProviderMcpFixture}=await import(tree+'/apps/cli/scripts/lib/provider-mcp-fixture.mjs');
 const flags=new Map();for(let i=2;i<process.argv.length;i+=2)flags.set(process.argv[i],process.argv[i+1]);
-const binary=flags.get('--kernel-binary'),cli=flags.get('--cli'),label=flags.get('--label');
 // --state-root names a lane directory; the drill makes its own fresh child there and removes only that.
-const parent=resolve(flags.get('--state-root')??''),evidence=resolve(flags.get('--evidence-dir')??'');
-assert(parent.startsWith('/root/.chariox/dev/')&&parent!=='/root/.chariox/dev'&&!flags.get('--state-root').split('/').includes('..'),'a lane directory under /root/.chariox/dev/ is required');
+const {binary,cli,label,parent,evidence}=validateDrillFlags(flags,tree);
 mkdirSync(parent,{recursive:true,mode:0o700});
 const root=mkdtempSync(join(parent,'held-job-notices-'));
 assert(!evidence.startsWith(root+'/')&&evidence!==root,'evidence stays outside the drill state');
-assert(binary&&cli&&label&&evidence,'kernel binary, CLI, label and evidence directory required');
 // The unit is the kernel's limited ancestor cgroup (Delegate + DelegateSubgroup=supervisor, as run-admission-holds.sh).
 const ownCgroup=readFileSync('/proc/self/cgroup','utf8').trim().replace(/^0::/,'');
 const limits=[];for(let dir='/sys/fs/cgroup'+ownCgroup;dir!=='/sys/fs/cgroup';dir=join(dir,'..')){try{const v=Number(readFileSync(join(dir,'memory.max'),'utf8').trim());if(Number.isFinite(v))limits.push(v)}catch{}}
@@ -146,12 +192,16 @@ while [ ! -e stop ]; do sleep 0.5; done
 
  // 526 (c): with the reservation still running, the same heavy command is held; the owner's exec names the hold.
  writeFileSync(join(holderDir,'go'),'');
- await until(async()=>existsSync(join(holderDir,'done')),'held exec ended',180000);
- const heldExec=step('held');
- out.cells['526'].held_exec=heldExec;
- out.cells['526'].held_pass=heldExec.code!==0
-  &&/waiting to start for memory \(about .+ needed, .+ free\) on its kernel/.test(heldExec.stderr)
-  &&/did not start before the deadline: it was last seen waiting for memory \(about .+ needed, .+ free\)/.test(heldExec.stderr);
+ const observed=await observeHeldNoticeWhileWaiting({
+  holderDir,
+  readStep:step,
+  timeoutMs:180000,
+  onTick:()=>assert(child.exitCode===null&&child.signalCode===null,'kernel exited while held exec waiting'),
+ });
+ out.cells['526'].saw_notice_while_waiting=observed.sawNoticeWhileWaiting;
+ out.cells['526'].notice_while_waiting_ms=observed.noticeWhileWaitingMs;
+ out.cells['526'].held_exec=observed.heldExec;
+ out.cells['526'].held_pass=observed.heldPass;
  out.cells['526'].pass=out.cells['526'].trivial_pass&&out.cells['526'].held_pass;save();
 
  for(const id of [held,reserving])await tool('chariox.jobs.cancel',{job_id:id}).catch(e=>out.cancel_error=String(e.message));
@@ -166,4 +216,9 @@ finally{
  await stop();
  try{cpSync(join(root,'logs'),join(evidence,'logs'),{recursive:true})}catch{}
  rmSync(root,{recursive:true,force:true});rmSync(tempRoot,{recursive:true,force:true});
+}
+}
+
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+ await main();
 }
