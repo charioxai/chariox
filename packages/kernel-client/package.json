@@ -31,6 +31,7 @@
     "./display-stream": "./dist/display-stream.js",
     "./kernel-transport-requests": "./dist/kernel-transport-requests.js",
     "./kernel-types": "./dist/kernel-types.js",
+    "./person-doc": "./dist/person-doc.js",
     "./prompt-origin": "./dist/prompt-origin.js",
     "./prompt-history": "./dist/prompt-history.js",
     "./prompt-meta": "./dist/prompt-meta.js",

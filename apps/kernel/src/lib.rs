@@ -45,6 +45,7 @@ pub mod managed_context;
 pub mod mcp;
 pub(crate) mod outbound_dial;
 pub mod owner_managed_bootstrap;
+pub mod person_doc;
 pub(crate) mod process_spawn;
 pub mod project_environment;
 pub(crate) mod prompt_assembly;
