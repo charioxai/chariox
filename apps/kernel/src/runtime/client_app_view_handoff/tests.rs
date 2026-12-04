@@ -745,3 +745,138 @@ fn superseding_a_to_b_to_c_covers_all_five_head_classification_branches() {
         HeadClassification::ManualRecovery { .. }
     ));
 }
+
+#[test]
+fn reopening_durable_store_reclaims_orphaned_pending_receipts_and_unblocks_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("handoff-recovery.db");
+    let key = OperationKey {
+        owner_id: "alice".into(),
+        scope_id: "scope-crash".into(),
+        installation_id: "app-todo".into(),
+        generation: 1,
+        operation_id: "op-interrupted".into(),
+    };
+    {
+        let store = HandoffStore::open(&db_path).unwrap();
+        let coord = ClientAppViewHandoffCoordinator::new(store.clone());
+        coord.register_installation("alice", "app-todo", 1).unwrap();
+        let decision = coord
+            .admit_mutation(
+                &MutationAdmissionRequest {
+                    key: key.clone(),
+                    view_id: "v1".into(),
+                    method: "save".into(),
+                    input_digest: sha256_hex(b"{}"),
+                    prepare_save: false,
+                    expected_state_revision: None,
+                    draft_ref: None,
+                },
+                100,
+            )
+            .unwrap();
+        assert!(matches!(decision, AdmissionDecision::Admitted(_)));
+        assert_eq!(store.pending_count("alice", "app-todo", 1).unwrap(), 1);
+    }
+
+    // Simulated kernel restart reopens the durable handoff store: orphaned Pending
+    // rows are reclaimed to UpdatePreempted { effect_none: false } and updates proceed.
+    let reopened = HandoffStore::open(&db_path).unwrap();
+    assert_eq!(reopened.pending_count("alice", "app-todo", 1).unwrap(), 0);
+    let receipt = reopened.get_operation(&key).unwrap().unwrap();
+    assert_eq!(
+        receipt.state,
+        OperationState::UpdatePreempted {
+            reason: "KERNEL_RESTART_AMBIGUOUS".into(),
+            effect_none: false,
+        }
+    );
+
+    let coord = ClientAppViewHandoffCoordinator::new(reopened);
+    coord.register_installation("alice", "app-todo", 1).unwrap();
+    let notice = coord
+        .begin_prepare_update("alice", "app-todo", 2, 200, None)
+        .unwrap();
+    assert!(coord
+        .check_quiescence_ready("alice", "app-todo", &notice.handoff_id)
+        .unwrap());
+    let committed = coord
+        .commit_update("alice", "app-todo", &notice.handoff_id)
+        .unwrap();
+    assert_eq!(committed.active_generation, 2);
+}
+
+#[test]
+fn prepare_ready_requires_view_id_for_participating_views_and_unkeyed_calls_respect_fence() {
+    let store = HandoffStore::open_in_memory().unwrap();
+    let coord = ClientAppViewHandoffCoordinator::new(store);
+    coord.register_installation("alice", "app-docs", 1).unwrap();
+    coord.register_open_view("alice", "app-docs", "v1").unwrap();
+    coord.register_open_view("alice", "app-docs", "v2").unwrap();
+
+    // Unkeyed call admitted before PreparingUpdate holds quiescence until dropped.
+    let in_flight = coord
+        .admit_unkeyed_call("alice", "app-docs", 1)
+        .unwrap()
+        .expect("unkeyed call admitted before PreparingUpdate");
+
+    let notice = coord
+        .begin_prepare_update("alice", "app-docs", 2, 100, None)
+        .unwrap();
+
+    // New unkeyed call during PreparingUpdate is refused immediately.
+    assert_eq!(
+        coord
+            .admit_unkeyed_call("alice", "app-docs", 1)
+            .unwrap()
+            .err(),
+        Some(REASON_APP_UPDATE_PREPARING)
+    );
+
+    // Omitting view_id while views participate is rejected so one window cannot close another.
+    assert!(matches!(
+        coord.mark_prepare_ready_for_owner(
+            "alice",
+            "app-docs",
+            &notice.handoff_id,
+            None,
+            None,
+            110,
+        ),
+        Err(HandoffError::InvalidRequest(_))
+    ));
+    let r1 = coord
+        .mark_prepare_ready_for_owner(
+            "alice",
+            "app-docs",
+            &notice.handoff_id,
+            Some("v1"),
+            None,
+            120,
+        )
+        .unwrap();
+    assert_eq!(r1.remaining_views, 1);
+    assert!(!r1.prepare_saves_closed);
+
+    let r2 = coord
+        .mark_prepare_ready_for_owner(
+            "alice",
+            "app-docs",
+            &notice.handoff_id,
+            Some("v2"),
+            None,
+            130,
+        )
+        .unwrap();
+    assert_eq!(r2.remaining_views, 0);
+    assert!(r2.prepare_saves_closed);
+
+    // Still blocked while the pre-barrier unkeyed call is in flight.
+    assert!(!coord
+        .check_quiescence_ready("alice", "app-docs", &notice.handoff_id)
+        .unwrap());
+    drop(in_flight);
+    assert!(coord
+        .check_quiescence_ready("alice", "app-docs", &notice.handoff_id)
+        .unwrap());
+}

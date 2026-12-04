@@ -284,8 +284,32 @@ struct InstallationBarrier {
     fenced_generations: BTreeSet<u64>,
     fenced_storage_error: Option<String>,
     open_views: BTreeSet<String>,
+    in_flight_unkeyed: usize,
     preparing: Option<PreparingState>,
     latest_notice: Option<crate::local::AppViewHandoffNotice>,
+}
+
+/// RAII drain guard for an admitted non-meta `CallUserAppView` without an `operation_id`.
+/// Decrements `in_flight_unkeyed` and wakes any quiescence waiter on drop.
+pub struct UnkeyedCallGuard {
+    installations: Arc<Mutex<BTreeMap<(String, String), InstallationBarrier>>>,
+    owner_id: String,
+    installation_id: String,
+}
+
+impl Drop for UnkeyedCallGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.installations.lock() {
+            if let Some(state) = map.get_mut(&(self.owner_id.clone(), self.installation_id.clone()))
+            {
+                state.in_flight_unkeyed = state.in_flight_unkeyed.saturating_sub(1);
+                if let Some(prep) = &state.preparing {
+                    let next = prep.progress_tx.borrow().wrapping_add(1);
+                    let _ = prep.progress_tx.send(next);
+                }
+            }
+        }
+    }
 }
 
 type ChangeNotifier = Arc<dyn Fn(&str) + Send + Sync>;
@@ -358,6 +382,7 @@ impl ClientAppViewHandoffCoordinator {
                 fenced_generations: BTreeSet::new(),
                 fenced_storage_error: None,
                 open_views: BTreeSet::new(),
+                in_flight_unkeyed: 0,
                 preparing: None,
                 latest_notice: None,
             });
@@ -447,7 +472,7 @@ impl ClientAppViewHandoffCoordinator {
             .participants
             .iter()
             .all(|view_id| prep.ready_views.contains_key(view_id));
-        if !all_ready {
+        if !all_ready || state.in_flight_unkeyed > 0 {
             return Ok(false);
         }
         Ok(self
@@ -483,7 +508,7 @@ impl ClientAppViewHandoffCoordinator {
                 .participants
                 .iter()
                 .all(|view_id| prep.ready_views.contains_key(view_id));
-            if !all_ready {
+            if !all_ready || state.in_flight_unkeyed > 0 {
                 return Ok(true);
             }
             return Ok(self.store.pending_count(
@@ -492,7 +517,40 @@ impl ClientAppViewHandoffCoordinator {
                 prep.from_generation,
             )? > 0);
         }
-        Ok(!state.open_views.is_empty())
+        Ok(!state.open_views.is_empty() || state.in_flight_unkeyed > 0)
+    }
+
+    /// Atomically gates a non-meta `CallUserAppView` without an `operation_id` against
+    /// `PreparingUpdate` and fenced generations, tracking it in `in_flight_unkeyed` until
+    /// the returned RAII guard drops so quiescence drains every in-flight call.
+    pub fn admit_unkeyed_call(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        generation: u64,
+    ) -> Result<Result<UnkeyedCallGuard, &'static str>, HandoffError> {
+        let mut map = self
+            .installations
+            .lock()
+            .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+        let Some(state) = map.get_mut(&(owner_id.to_owned(), installation_id.to_owned())) else {
+            return Err(HandoffError::NotFound("installation not registered".into()));
+        };
+        if let Some(reason) = &state.fenced_storage_error {
+            return Err(HandoffError::Storage(reason.clone()));
+        }
+        if state.fenced_generations.contains(&generation) || generation != state.active_generation {
+            return Ok(Err(REASON_APP_VIEW_STALE));
+        }
+        if state.preparing.is_some() {
+            return Ok(Err(REASON_APP_UPDATE_PREPARING));
+        }
+        state.in_flight_unkeyed += 1;
+        Ok(Ok(UnkeyedCallGuard {
+            installations: Arc::clone(&self.installations),
+            owner_id: owner_id.to_owned(),
+            installation_id: installation_id.to_owned(),
+        }))
     }
 
     /// Records an admitted open view so it is included in the next `PreparingUpdate`
@@ -859,9 +917,9 @@ impl ClientAppViewHandoffCoordinator {
         })
     }
 
-    /// Records `prepareReady` either for a specific participant `view_id` or,
-    /// when `view_id` is omitted, for all remaining snapshotted participants of
-    /// `(owner_id, installation_id)` matching `handoff_id`.
+    /// Records `prepareReady` for a specific participating `view_id`.
+    /// Omitting `view_id` is rejected whenever any view is participating so one window
+    /// or device can never close prepare-save admission for another window.
     pub fn mark_prepare_ready_for_owner(
         &self,
         owner_id: &str,
@@ -880,18 +938,6 @@ impl ClientAppViewHandoffCoordinator {
                 draft_ref,
                 now_ms,
             );
-        }
-        if let Some(ref pinned) = draft_ref {
-            let stored = self
-                .store
-                .read_pinned_draft(owner_id, installation_id, &pinned.ref_id)?;
-            if stored.draft_ref.sha256 != pinned.sha256
-                || stored.draft_ref.total_bytes != pinned.total_bytes
-            {
-                return Err(HandoffError::IntegrityMismatch(
-                    "prepareReady draft_ref failed verification".into(),
-                ));
-            }
         }
         let mut map = self
             .installations
@@ -913,10 +959,10 @@ impl ClientAppViewHandoffCoordinator {
                 "prepareReady arrived after the prepare deadline expired".into(),
             ));
         }
-        for participant in prep.participants.clone() {
-            prep.ready_views
-                .entry(participant)
-                .or_insert_with(|| draft_ref.clone());
+        if !prep.participants.is_empty() {
+            return Err(HandoffError::InvalidRequest(
+                "view_id is required to acknowledge prepareReady for participating views".into(),
+            ));
         }
         prep.prepare_saves_open = false;
         let next = prep.progress_tx.borrow().wrapping_add(1);
@@ -929,7 +975,7 @@ impl ClientAppViewHandoffCoordinator {
     }
 
     /// Phase 3: atomically verifies both ordinary and prepare-save admission are closed AND
-    /// zero unsettled (`Pending`) operations remain for `from_generation`.
+    /// zero unsettled (`Pending`) operations or unkeyed calls remain for `from_generation`.
     pub fn check_quiescence_ready(
         &self,
         owner_id: &str,
@@ -951,7 +997,7 @@ impl ClientAppViewHandoffCoordinator {
         if prep.handoff_id != handoff_id {
             return Err(HandoffError::Conflict("handoff_id mismatch".into()));
         }
-        if prep.prepare_saves_open {
+        if prep.prepare_saves_open || state.in_flight_unkeyed > 0 {
             return Ok(false);
         }
         Ok(self
@@ -1013,6 +1059,7 @@ impl ClientAppViewHandoffCoordinator {
                 return Err(HandoffError::Conflict("handoff_id mismatch".into()));
             }
             if prep.prepare_saves_open
+                || state.in_flight_unkeyed > 0
                 || self
                     .store
                     .pending_count(owner_id, installation_id, prep.from_generation)?
@@ -1275,6 +1322,7 @@ impl ClientAppViewHandoffCoordinator {
                 fenced_generations: BTreeSet::new(),
                 fenced_storage_error: None,
                 open_views: BTreeSet::new(),
+                in_flight_unkeyed: 0,
                 preparing: None,
                 latest_notice: None,
             });
@@ -1291,7 +1339,7 @@ impl ClientAppViewHandoffCoordinator {
                 .participants
                 .iter()
                 .all(|view_id| prep.ready_views.contains_key(view_id));
-            if !all_ready {
+            if !all_ready || state.in_flight_unkeyed > 0 {
                 return Ok(LifecycleHandoffClaim::Busy);
             }
             if self
@@ -1309,7 +1357,7 @@ impl ClientAppViewHandoffCoordinator {
         if state.active_generation >= expected_generation {
             return Ok(LifecycleHandoffClaim::AlreadyCommitted);
         }
-        if !state.open_views.is_empty() {
+        if !state.open_views.is_empty() || state.in_flight_unkeyed > 0 {
             return Ok(LifecycleHandoffClaim::Busy);
         }
         let from_generation = state.active_generation.max(base_generation);
@@ -1478,6 +1526,7 @@ impl ClientAppViewHandoffCoordinator {
                     fenced_generations: BTreeSet::new(),
                     fenced_storage_error: None,
                     open_views: BTreeSet::new(),
+                    in_flight_unkeyed: 0,
                     preparing: None,
                     latest_notice: None,
                 });

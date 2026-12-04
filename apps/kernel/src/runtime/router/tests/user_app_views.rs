@@ -1511,7 +1511,53 @@ fn native_user_app_view_handoff_protocol_and_inspection_end_to_end() {
                     assert_eq!(refused_receipt["state"]["kind"], "not_admitted");
                     assert_eq!(refused_receipt["state"]["reason"], "APP_UPDATE_PREPARING");
 
-                    // Acknowledge prepareReady over the public protocol (without view_id, as Desktop sends it).
+                    // Non-meta call WITHOUT operation_id during PreparingUpdate is also refused.
+                    let LocalDaemonResponse::UserAppViewCallResult {
+                        result: None,
+                        error: Some(unkeyed_refusal),
+                    } = request(
+                        &router,
+                        "alice",
+                        LocalDaemonRequest::CallUserAppView(CallUserAppViewRequest {
+                            view_id: view.view_id.clone(),
+                            method: "echo".into(),
+                            input: serde_json::json!({"text": "unkeyed-blocked"}),
+                            operation_id: None,
+                            scope_id: None,
+                            prepare_save: None,
+                            expected_state_revision: None,
+                            draft_ref: None,
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected APP_UPDATE_PREPARING refusal for unkeyed call");
+                    };
+                    assert_eq!(unkeyed_refusal.code, "APP_UPDATE_PREPARING");
+                    assert_eq!(observed.tool_invocations(), 1);
+
+                    // Omitting view_id while views participate is rejected so one window cannot
+                    // prematurely close prepare-saves for another window.
+                    assert!(matches!(
+                        request(
+                            &router,
+                            "alice",
+                            LocalDaemonRequest::AppViewPrepareReady(AppViewPrepareReadyRequest {
+                                installation_id: "installed".into(),
+                                handoff_id: notice.handoff_id.clone(),
+                                view_id: None,
+                                draft_ref: None,
+                            }),
+                        )
+                        .await
+                        .unwrap(),
+                        LocalDaemonResponse::AppRequestFailed {
+                            code: AppRequestErrorCode::InvalidRequest
+                        }
+                    ));
+
+                    // Acknowledge prepareReady over the public protocol with the participating view_id.
                     let LocalDaemonResponse::AppViewPrepareReadyAck {
                         handoff_id,
                         remaining_views,
@@ -1522,7 +1568,7 @@ fn native_user_app_view_handoff_protocol_and_inspection_end_to_end() {
                         LocalDaemonRequest::AppViewPrepareReady(AppViewPrepareReadyRequest {
                             installation_id: "installed".into(),
                             handoff_id: notice.handoff_id.clone(),
-                            view_id: None,
+                            view_id: Some(view.view_id.clone()),
                             draft_ref: None,
                         }),
                     )
@@ -1566,6 +1612,168 @@ fn native_user_app_view_handoff_protocol_and_inspection_end_to_end() {
                         AppViewHandoffNoticeKind::GenerationChanged
                     );
                     assert_eq!(handoffs[0].next_generation.as_deref(), Some("2"));
+                })
+                .catch_unwind()
+                .await;
+                let _ = router.runtime_state.shutdown_cleanup().await;
+                outcome
+            });
+            drop(worker);
+            if let Err(payload) = outcome {
+                std::panic::resume_unwind(payload);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn dropped_in_flight_keyed_view_call_settles_pending_receipt_via_drop_guard() {
+    std::thread::Builder::new()
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let scratch = Scratch(
+                std::env::temp_dir()
+                    .join(format!("chariox-drop-guard-{:016x}", rand::random::<u64>())),
+            );
+            std::fs::create_dir(&scratch.0).unwrap();
+            let root = scratch.0.canonicalize().unwrap();
+            let mut config =
+                DaemonConfig::for_tests().with_session_history_root(root.join("history"));
+            config.user_config_path = root.join("config.toml");
+            config.local_socket_path = root.join("kernel.sock");
+            config.user_config.state.path = Some(root.join("state.db").display().to_string());
+            config.user_config.history.operational.path =
+                Some(root.join("events.db").display().to_string());
+            config.user_config.artifacts.operational.root =
+                Some(root.join("artifacts").display().to_string());
+            config.user_config.artifacts.operational.index_path =
+                Some(root.join("artifacts.db").display().to_string());
+            let app = DaemonApp::bootstrap(config).unwrap();
+            let store = app.durable_state_store();
+            let catalog = crate::durable_state::app_state::fixture_tool_catalog(&store);
+            let (bytes, publisher) = crate::durable_state::app_state::fixture_tool_package();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 2);
+            let fixture = Fixture::compile().unwrap();
+            let package = verify(
+                &bytes,
+                &VerificationPolicy::new(LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
+            )
+            .unwrap();
+            ReleaseStore::open_or_create(store.path())
+                .unwrap()
+                .stage(
+                    &package,
+                    &bytes,
+                    StageBudget {
+                        max_stage_bytes: 1024 * 1024,
+                        reserved_bytes: 1024 * 1024,
+                        host_reserve_bytes: 1024 * 1024,
+                    },
+                )
+                .unwrap();
+            let (process, observed) = fixture.spawn_blocking(Mode::ToolStall, &package).unwrap();
+            let (starting, _events) = crate::runtime::app_worker::AppWorkerOwner::start_blocking(
+                process,
+                &package,
+                catalog,
+                Arc::new(RejectBroker),
+                PeerLimits::default(),
+                runtime.handle().clone(),
+            )
+            .unwrap();
+            let mut registered = starting
+                .await_registered_blocking(std::time::Duration::from_secs(3))
+                .unwrap();
+            let proof = store
+                .confirm_app_activation(
+                    "alice",
+                    registered.catalog().clone(),
+                    registered.take_activation_budget().unwrap(),
+                )
+                .unwrap();
+            let (worker, handle) = registered.activate_blocking(proof).unwrap();
+            router
+                .runtime_state
+                .app_control()
+                .publish_app_worker("alice", handle)
+                .unwrap();
+            let outcome = runtime.block_on(async {
+                use futures_util::FutureExt;
+                let outcome = std::panic::AssertUnwindSafe(async {
+                    let LocalDaemonResponse::UserAppViewOpened { view, .. } = request(
+                        &router,
+                        "alice",
+                        LocalDaemonRequest::OpenUserAppView(OpenUserAppViewRequest {
+                            installation_id: "installed".into(),
+                            host: Some(UserAppViewHost::ClientNative),
+                        }),
+                    )
+                    .await
+                    .unwrap() else {
+                        panic!("expected UserAppViewOpened");
+                    };
+                    let call_router = router.clone();
+                    let stalled = LocalDaemonRequest::CallUserAppView(CallUserAppViewRequest {
+                        view_id: view.view_id.clone(),
+                        method: "echo".into(),
+                        input: serde_json::json!({"text": "drop-me"}),
+                        operation_id: Some("op-dropped".into()),
+                        scope_id: Some("scope-drop".into()),
+                        prepare_save: None,
+                        expected_state_revision: None,
+                        draft_ref: None,
+                    });
+                    let handle =
+                        tokio::spawn(async move { request(&call_router, "alice", stalled).await });
+                    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                        while observed.tool_invocations() == 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    handle.abort();
+                    let _ = handle.await;
+                    let LocalDaemonResponse::AppViewOperation {
+                        receipt: Some(receipt),
+                    } = request(
+                        &router,
+                        "alice",
+                        LocalDaemonRequest::GetAppViewOperation(GetAppViewOperationRequest {
+                            installation_id: "installed".into(),
+                            scope_id: "scope-drop".into(),
+                            generation: 1,
+                            operation_id: "op-dropped".into(),
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected settled receipt after dropped future");
+                    };
+                    assert_eq!(receipt["state"]["kind"], "update_preempted");
+                    assert_eq!(receipt["state"]["reason"], "CALL_DROPPED_AMBIGUOUS");
+                    assert_eq!(receipt["state"]["effect_none"], false);
+                    let handoff = router
+                        .runtime_state
+                        .app_control()
+                        .handoff_handle()
+                        .get_or_reopen()
+                        .unwrap();
+                    assert_eq!(
+                        handoff
+                            .store()
+                            .pending_count("alice", "installed", 1)
+                            .unwrap(),
+                        0
+                    );
                 })
                 .catch_unwind()
                 .await;

@@ -112,6 +112,27 @@ impl HandoffStore {
              );",
         )
         .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        // Any `Pending` receipt persisted by an earlier kernel process belongs to a
+        // worker/request that no longer exists after crash or restart. Settle it to an
+        // ambiguous manual-recovery outcome so it never permanently blocks future updates.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64);
+        let recovered_json = serde_json::to_string(&OperationState::UpdatePreempted {
+            reason: "KERNEL_RESTART_AMBIGUOUS".into(),
+            effect_none: false,
+        })
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
+        let retain_until = now_ms.saturating_add(RECEIPT_RETENTION_MS);
+        conn.execute(
+            "UPDATE app_view_operation_receipts
+             SET state_json = ?1,
+                 updated_ms = CASE WHEN updated_ms > ?2 THEN updated_ms ELSE ?2 END,
+                 retain_until_ms = CASE WHEN retain_until_ms > ?3 THEN retain_until_ms ELSE ?3 END
+             WHERE state_json = '{\"kind\":\"pending\"}'",
+            params![recovered_json, now_ms as i64, retain_until as i64],
+        )
+        .map_err(|err| HandoffError::Storage(err.to_string()))?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             uploads: Arc::new(Mutex::new(BTreeMap::new())),

@@ -146,10 +146,10 @@ impl KernelRuntimeState {
                 instances.renew(owner, &request.view_id, Instant::now());
                 let is_meta_method =
                     request.method == "chariox.lease" || request.method == "chariox.panel";
-                let mut admitted_op: Option<(
-                    crate::runtime::client_app_view_handoff::ClientAppViewHandoffCoordinator,
-                    crate::runtime::client_app_view_handoff::OperationKey,
-                )> = None;
+                let mut pending_guard: Option<PendingOperationGuard> = None;
+                let mut _unkeyed_guard: Option<
+                    crate::runtime::client_app_view_handoff::UnkeyedCallGuard,
+                > = None;
                 if let Some(operation_id) = request.operation_id.as_deref() {
                     if operation_id.is_empty()
                         || operation_id.len() > 128
@@ -204,7 +204,7 @@ impl KernelRuntimeState {
                         Ok(crate::runtime::client_app_view_handoff::AdmissionDecision::Admitted(
                             _,
                         )) => {
-                            admitted_op = Some((handoff, op_key));
+                            pending_guard = Some(PendingOperationGuard::new(handoff, op_key));
                         }
                         Ok(
                             crate::runtime::client_app_view_handoff::AdmissionDecision::Deduplicated(
@@ -234,27 +234,32 @@ impl KernelRuntimeState {
                         return Ok(failed(AppRequestErrorCode::InvalidRequest));
                     }
                     if !is_meta_method {
-                        if let Some(handoff) = self.app_control().handoff_handle().get_existing() {
-                            if handoff
-                                .is_generation_fenced(
-                                    owner,
-                                    &binding.installation,
-                                    binding.generation,
-                                )
-                                .unwrap_or(false)
-                            {
+                        let handoff = match self.app_control().handoff_handle().get_or_reopen() {
+                            Ok(handoff) => handoff,
+                            Err(_) => return Ok(failed(AppRequestErrorCode::StorageUnavailable)),
+                        };
+                        if handoff
+                            .register_installation(owner, &binding.installation, binding.generation)
+                            .is_err()
+                        {
+                            return Ok(failed(AppRequestErrorCode::StorageUnavailable));
+                        }
+                        match handoff.admit_unkeyed_call(
+                            owner,
+                            &binding.installation,
+                            binding.generation,
+                        ) {
+                            Ok(Ok(guard)) => _unkeyed_guard = Some(guard),
+                            Ok(Err(reason)) => {
                                 return Ok(LocalDaemonResponse::UserAppViewCallResult {
                                     result: None,
                                     error: Some(AppViewChannelError {
-                                        code: crate::runtime::client_app_view_handoff::REASON_APP_VIEW_STALE
-                                            .to_owned(),
-                                        message: handoff_refusal_message(
-                                            crate::runtime::client_app_view_handoff::REASON_APP_VIEW_STALE,
-                                        )
-                                        .to_owned(),
+                                        code: reason.to_owned(),
+                                        message: handoff_refusal_message(reason).to_owned(),
                                     }),
                                 });
                             }
+                            Err(err) => return Ok(failed(map_handoff_error(err))),
                         }
                     }
                 }
@@ -264,15 +269,17 @@ impl KernelRuntimeState {
                         .track_call(&request.view_id, &request.view_id, None);
                 // A Close between lookup and tracking wins, too.
                 if instances.get(owner, &request.view_id).is_none() {
-                    if let Some((handoff, op_key)) = admitted_op {
-                        let _ = handoff.settle_mutation(
-                            &op_key,
-                            crate::runtime::client_app_view_handoff::OperationState::TerminalOutcome {
-                                status: crate::runtime::client_app_view_handoff::TerminalOutcomeStatus::UserCanceled,
-                                reason: "CANCELLED".to_owned(),
-                            },
-                            unix_now_ms(),
-                        );
+                    if let Some(guard) = pending_guard.take() {
+                        if guard
+                            .settle(
+                                crate::runtime::client_app_view_handoff::OperationState::NotAdmitted {
+                                    reason: "CANCELLED".to_owned(),
+                                },
+                            )
+                            .is_err()
+                        {
+                            return Ok(failed(AppRequestErrorCode::StorageUnavailable));
+                        }
                     }
                     self.app_control().views().forget_session(&request.view_id);
                     self.app_control().views().keep_pumping(&request.view_id);
@@ -289,21 +296,18 @@ impl KernelRuntimeState {
                         super::app_view_runtime::ViewCaller::Owner(None),
                     )
                     .await;
-                if let Some((handoff, op_key)) = admitted_op {
+                if let Some(guard) = pending_guard.take() {
                     let settled = match &result {
                         Ok(value) => {
                             crate::runtime::client_app_view_handoff::OperationState::Committed {
                                 result: value.clone(),
                             }
                         }
-                        Err(err) => {
-                            crate::runtime::client_app_view_handoff::OperationState::TerminalOutcome {
-                                status: crate::runtime::client_app_view_handoff::TerminalOutcomeStatus::DomainRefusal,
-                                reason: err.code.clone(),
-                            }
-                        }
+                        Err(err) => classify_view_call_error(&err.code),
                     };
-                    let _ = handoff.settle_mutation(&op_key, settled, unix_now_ms());
+                    if guard.settle(settled).is_err() {
+                        return Ok(failed(AppRequestErrorCode::StorageUnavailable));
+                    }
                 }
                 match result {
                     Ok(result) => Ok(LocalDaemonResponse::UserAppViewCallResult {
@@ -836,6 +840,149 @@ fn receipt_to_call_result(
     }
 }
 
+struct PendingOperationGuard {
+    handoff: crate::runtime::client_app_view_handoff::ClientAppViewHandoffCoordinator,
+    key: crate::runtime::client_app_view_handoff::OperationKey,
+    settled: bool,
+}
+
+impl PendingOperationGuard {
+    fn new(
+        handoff: crate::runtime::client_app_view_handoff::ClientAppViewHandoffCoordinator,
+        key: crate::runtime::client_app_view_handoff::OperationKey,
+    ) -> Self {
+        Self {
+            handoff,
+            key,
+            settled: false,
+        }
+    }
+
+    fn settle(
+        mut self,
+        state: crate::runtime::client_app_view_handoff::OperationState,
+    ) -> Result<(), crate::runtime::client_app_view_handoff::HandoffError> {
+        self.settled = true;
+        if let Err(err) = self
+            .handoff
+            .settle_mutation(&self.key, state, unix_now_ms())
+        {
+            let _ = self.handoff.fence_storage_error(
+                &self.key.owner_id,
+                &self.key.installation_id,
+                None,
+                format!("failed to persist settled operation receipt: {err}"),
+            );
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingOperationGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            let state = crate::runtime::client_app_view_handoff::OperationState::UpdatePreempted {
+                reason: "CALL_DROPPED_AMBIGUOUS".to_owned(),
+                effect_none: false,
+            };
+            if let Err(err) = self
+                .handoff
+                .settle_mutation(&self.key, state, unix_now_ms())
+            {
+                let _ = self.handoff.fence_storage_error(
+                    &self.key.owner_id,
+                    &self.key.installation_id,
+                    None,
+                    format!("failed to settle dropped operation receipt: {err}"),
+                );
+            }
+        }
+    }
+}
+
+fn classify_view_call_error(code: &str) -> crate::runtime::client_app_view_handoff::OperationState {
+    use crate::runtime::client_app_view_handoff::{OperationState, TerminalOutcomeStatus};
+    match code {
+        // Zero-effect transient/capacity refusals before execution: safe to retry with attempt += 1.
+        "APP_BUSY" | "APP_UNAVAILABLE" | "BUSY" | "OVERLOADED" | "QUEUE_FULL" => {
+            OperationState::NotAdmitted {
+                reason: code.to_owned(),
+            }
+        }
+        // Mid-call interruptions where side-effect completion is indeterminate: manual recovery.
+        "CANCELLED" | "TIMEOUT" | "WORKER_EXITED" | "CHANNEL_CLOSED" => {
+            OperationState::UpdatePreempted {
+                reason: code.to_owned(),
+                effect_none: false,
+            }
+        }
+        "USER_CANCELED" => OperationState::TerminalOutcome {
+            status: TerminalOutcomeStatus::UserCanceled,
+            reason: code.to_owned(),
+        },
+        "APPROVAL_DENIED" => OperationState::TerminalOutcome {
+            status: TerminalOutcomeStatus::ApprovalDenied,
+            reason: code.to_owned(),
+        },
+        "CONFIRMATION_DECLINED" => OperationState::TerminalOutcome {
+            status: TerminalOutcomeStatus::ConfirmationDeclined,
+            reason: code.to_owned(),
+        },
+        "CONFIRMATION_EXPIRED" => OperationState::TerminalOutcome {
+            status: TerminalOutcomeStatus::ConfirmationExpired,
+            reason: code.to_owned(),
+        },
+        _ => OperationState::TerminalOutcome {
+            status: TerminalOutcomeStatus::DomainRefusal,
+            reason: code.to_owned(),
+        },
+    }
+}
+
 #[cfg(test)]
 #[path = "user_app_view_lease_tests.rs"]
 mod lease_tests;
+
+#[cfg(test)]
+mod handoff_error_classification_tests {
+    use super::classify_view_call_error;
+    use crate::runtime::client_app_view_handoff::{OperationState, TerminalOutcomeStatus};
+
+    #[test]
+    fn maps_transient_interrupted_and_domain_errors_to_distinct_receipt_states() {
+        assert_eq!(
+            classify_view_call_error("APP_BUSY"),
+            OperationState::NotAdmitted {
+                reason: "APP_BUSY".into()
+            }
+        );
+        assert_eq!(
+            classify_view_call_error("APP_UNAVAILABLE"),
+            OperationState::NotAdmitted {
+                reason: "APP_UNAVAILABLE".into()
+            }
+        );
+        assert_eq!(
+            classify_view_call_error("CANCELLED"),
+            OperationState::UpdatePreempted {
+                reason: "CANCELLED".into(),
+                effect_none: false
+            }
+        );
+        assert_eq!(
+            classify_view_call_error("APPROVAL_DENIED"),
+            OperationState::TerminalOutcome {
+                status: TerminalOutcomeStatus::ApprovalDenied,
+                reason: "APPROVAL_DENIED".into()
+            }
+        );
+        assert_eq!(
+            classify_view_call_error("VALIDATION_FAILED"),
+            OperationState::TerminalOutcome {
+                status: TerminalOutcomeStatus::DomainRefusal,
+                reason: "VALIDATION_FAILED".into()
+            }
+        );
+    }
+}
