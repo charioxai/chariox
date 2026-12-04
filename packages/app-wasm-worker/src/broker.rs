@@ -642,13 +642,40 @@ impl<T: Send> schedules::HostWithStore<T> for HasSelf<Host> {
             "attestationRef": spec.attestation_ref,
         });
         let value = call(accessor, "schedules.upsert_schedule", params).await?;
-        Ok(schedules::Schedule {
-            schedule_id: text(&value, "scheduleId")?,
-            event_name: text(&value, "eventName")?,
-            enabled: value["enabled"].as_bool().ok_or_else(invalid)?,
-            next_fire_at_ms: value["nextFireAtMs"].as_i64().ok_or_else(invalid)?,
-        })
+        schedule_record(&value)
     }
+
+    async fn remove_schedule(
+        accessor: &Accessor<T, Self>,
+        schedule_id: String,
+    ) -> Result<(), types::AppError> {
+        call(
+            accessor,
+            "schedules.remove_schedule",
+            json!({ "scheduleId": schedule_id }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn list_schedules(
+        accessor: &Accessor<T, Self>,
+    ) -> Result<Vec<schedules::Schedule>, types::AppError> {
+        let value = call(accessor, "schedules.list_schedules", json!({})).await?;
+        list(&value, "schedules")?
+            .iter()
+            .map(schedule_record)
+            .collect()
+    }
+}
+
+fn schedule_record(value: &Value) -> Result<schedules::Schedule, types::AppError> {
+    Ok(schedules::Schedule {
+        schedule_id: text(value, "scheduleId")?,
+        event_name: text(value, "eventName")?,
+        enabled: value["enabled"].as_bool().ok_or_else(invalid)?,
+        next_fire_at_ms: value["nextFireAtMs"].as_i64().ok_or_else(invalid)?,
+    })
 }
 
 impl workspace::Host for Host {}

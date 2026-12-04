@@ -493,6 +493,18 @@ pub(super) fn upsert_schedule(
                 max: row.max_per_installation,
             });
         }
+    } else if row.enabled {
+        let other_enabled: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM app_event_schedules
+             WHERE owner_id = ?1 AND installation_id = ?2 AND enabled = 1 AND schedule_id != ?3",
+            params![row.owner_id, row.installation_id, row.schedule_id],
+            |r| r.get(0),
+        )?;
+        if (other_enabled as usize) >= row.max_per_installation {
+            return Err(ScheduledEventError::ScheduleLimitExceeded {
+                max: row.max_per_installation,
+            });
+        }
     }
 
     tx.execute(
@@ -578,6 +590,200 @@ pub(super) fn list_schedules(
         out.push(row?);
     }
     Ok(out)
+}
+
+pub(super) fn remove_schedule(
+    conn: &mut Connection,
+    owner_id: &str,
+    installation_id: &str,
+    schedule_id: &str,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "DELETE FROM app_event_schedule_outbox
+         WHERE owner_id = ?1 AND installation_id = ?2 AND schedule_id = ?3",
+        params![owner_id, installation_id, schedule_id],
+    )?;
+    let deleted = tx.execute(
+        "DELETE FROM app_event_schedules
+         WHERE owner_id = ?1 AND installation_id = ?2 AND schedule_id = ?3",
+        params![owner_id, installation_id, schedule_id],
+    )?;
+    if deleted == 0 {
+        return Err(ScheduledEventError::ScheduleNotFound);
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn has_schedule_state(
+    conn: &Connection,
+    owner_id: &str,
+    installation_id: &str,
+) -> Result<bool> {
+    let has_schedule: bool = conn
+        .query_row(
+            "SELECT 1 FROM app_event_schedules
+             WHERE owner_id = ?1 AND installation_id = ?2
+             LIMIT 1",
+            params![owner_id, installation_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if has_schedule {
+        return Ok(true);
+    }
+    let has_outbox: bool = conn
+        .query_row(
+            "SELECT 1 FROM app_event_schedule_outbox
+             WHERE owner_id = ?1 AND installation_id = ?2 AND acked_at_ms IS NULL
+             LIMIT 1",
+            params![owner_id, installation_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(has_outbox)
+}
+
+/// Reconciles an installation's durable schedules and unacknowledged outbox rows against its
+/// active signed release's `capabilities.schedules` grant (`allowed_events` + `max_schedules`):
+/// - When `allowed_events` is `None` or `max_schedules == 0`, disables every enabled schedule and
+///   terminally settles any unacked outbox rows as `schedule_capability_revoked`.
+/// - When `allowed_events` is `Some(allowed)`, disables any schedule whose `event_name` is no
+///   longer in `allowed` (settling its unacked outbox rows as `schedule_event_undeclared`), and
+///   keeps at most the earliest `max_schedules` remaining enabled schedules in deterministic
+///   `(created_at_ms ASC, schedule_id ASC)` order, disabling any excess (settling their unacked
+///   outbox rows as `schedule_cap_exceeded`).
+pub(super) fn reconcile_installation_schedule_grant(
+    conn: &mut Connection,
+    owner_id: &str,
+    installation_id: &str,
+    allowed_events: Option<&HashSet<String>>,
+    max_schedules: usize,
+    now_ms: i64,
+) -> Result<usize> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut disabled = 0usize;
+
+    match allowed_events {
+        None => {
+            disabled = tx.execute(
+                "UPDATE app_event_schedules
+                 SET enabled = 0
+                 WHERE owner_id = ?1 AND installation_id = ?2 AND enabled = 1",
+                params![owner_id, installation_id],
+            )?;
+            tx.execute(
+                "UPDATE app_event_schedule_outbox
+                 SET acked_at_ms = ?1, terminal_failure_reason = 'schedule_capability_revoked'
+                 WHERE owner_id = ?2 AND installation_id = ?3 AND acked_at_ms IS NULL",
+                params![now_ms, owner_id, installation_id],
+            )?;
+        }
+        Some(_) if max_schedules == 0 => {
+            disabled = tx.execute(
+                "UPDATE app_event_schedules
+                 SET enabled = 0
+                 WHERE owner_id = ?1 AND installation_id = ?2 AND enabled = 1",
+                params![owner_id, installation_id],
+            )?;
+            tx.execute(
+                "UPDATE app_event_schedule_outbox
+                 SET acked_at_ms = ?1, terminal_failure_reason = 'schedule_cap_exceeded'
+                 WHERE owner_id = ?2 AND installation_id = ?3 AND acked_at_ms IS NULL",
+                params![now_ms, owner_id, installation_id],
+            )?;
+        }
+        Some(allowed) => {
+            let enabled_rows: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT schedule_id, event_name
+                     FROM app_event_schedules
+                     WHERE owner_id = ?1 AND installation_id = ?2 AND enabled = 1
+                     ORDER BY created_at_ms ASC, schedule_id ASC",
+                )?;
+                let rows = stmt.query_map(params![owner_id, installation_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+                let mut list = Vec::new();
+                for row in rows {
+                    list.push(row?);
+                }
+                list
+            };
+
+            let mut kept_ids = HashSet::new();
+            let mut cap_exceeded_ids = HashSet::new();
+            for (schedule_id, event_name) in enabled_rows {
+                let reason = if !allowed.contains(&event_name) {
+                    Some("schedule_event_undeclared")
+                } else if kept_ids.len() >= max_schedules {
+                    cap_exceeded_ids.insert(schedule_id.clone());
+                    Some("schedule_cap_exceeded")
+                } else {
+                    kept_ids.insert(schedule_id.clone());
+                    None
+                };
+                if let Some(reason) = reason {
+                    let changed = tx.execute(
+                        "UPDATE app_event_schedules
+                         SET enabled = 0
+                         WHERE owner_id = ?1 AND installation_id = ?2 AND schedule_id = ?3 AND enabled = 1",
+                        params![owner_id, installation_id, schedule_id],
+                    )?;
+                    disabled += changed;
+                    tx.execute(
+                        "UPDATE app_event_schedule_outbox
+                         SET acked_at_ms = ?1, terminal_failure_reason = ?2
+                         WHERE owner_id = ?3 AND installation_id = ?4 AND schedule_id = ?5 AND acked_at_ms IS NULL",
+                        params![now_ms, reason, owner_id, installation_id, schedule_id],
+                    )?;
+                }
+            }
+
+            // Settle any remaining unacked outbox rows whose event_name is no longer declared
+            // or whose schedule exceeded `max_schedules`. Legitimate historical outbox rows of
+            // previously-paused schedules whose event is still authorized are preserved so
+            // at-least-once handoff/dedupe completes cleanly.
+            let pending_outbox: Vec<(String, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT occurrence_id, schedule_id, event_name
+                     FROM app_event_schedule_outbox
+                     WHERE owner_id = ?1 AND installation_id = ?2 AND acked_at_ms IS NULL",
+                )?;
+                let rows = stmt.query_map(params![owner_id, installation_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+                let mut list = Vec::new();
+                for row in rows {
+                    list.push(row?);
+                }
+                list
+            };
+            for (occurrence_id, schedule_id, event_name) in pending_outbox {
+                let reason = if !allowed.contains(&event_name) {
+                    Some("schedule_event_undeclared")
+                } else if cap_exceeded_ids.contains(&schedule_id) {
+                    Some("schedule_cap_exceeded")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    tx.execute(
+                        "UPDATE app_event_schedule_outbox
+                         SET acked_at_ms = ?1, terminal_failure_reason = ?2
+                         WHERE owner_id = ?3 AND installation_id = ?4 AND occurrence_id = ?5 AND acked_at_ms IS NULL",
+                        params![now_ms, reason, owner_id, installation_id, occurrence_id],
+                    )?;
+                }
+            }
+        }
+    }
+
+    tx.commit()?;
+    Ok(disabled)
 }
 
 pub(super) fn remove_installation(

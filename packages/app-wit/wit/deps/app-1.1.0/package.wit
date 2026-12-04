@@ -118,6 +118,10 @@ interface schedules {
 
   /// Registers or updates a durable cadence schedule.
   upsert-schedule: async func(spec: schedule-spec) -> result<schedule, app-error>;
+  /// Removes a durable cadence schedule and frees its slot against `maxSchedules`.
+  remove-schedule: async func(schedule-id: string) -> result<_, app-error>;
+  /// Lists durable cadence schedules belonging to this installation.
+  list-schedules: async func() -> result<list<schedule>, app-error>;
 }
 
 /// An App commits and pushes a Room's worktree as one of the owner's

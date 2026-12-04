@@ -739,6 +739,51 @@ impl ScheduledEventStore {
         store::list_schedules(&conn, owner_id, installation_id)
     }
 
+    /// Removes a single durable schedule and any of its outbox rows, freeing its slot against
+    /// `maxSchedules`. Returns [`ScheduledEventError::ScheduleNotFound`] if the schedule does not exist.
+    pub fn remove_schedule(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        schedule_id: &str,
+    ) -> Result<()> {
+        validate_identifier(owner_id, "owner_id")?;
+        validate_identifier(installation_id, "installation_id")?;
+        validate_identifier_max(schedule_id, "schedule_id", MAX_SCHEDULE_ID_LEN)?;
+        let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::remove_schedule(&mut conn, owner_id, installation_id, schedule_id)
+    }
+
+    /// Reports whether `(owner_id, installation_id)` has any schedules or unacked schedule outbox rows.
+    pub fn has_schedule_state(&self, owner_id: &str, installation_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::has_schedule_state(&conn, owner_id, installation_id)
+    }
+
+    /// Reconciles `(owner_id, installation_id)`'s enabled schedules and unacked outbox rows
+    /// against its active signed release's `capabilities.schedules` grant (`allowed_events` and
+    /// `max_schedules`). Disables any schedule whose grant/event was removed or exceeds the
+    /// lowered cap (keeping the earliest `max_schedules` enabled schedules by
+    /// `(created_at_ms ASC, schedule_id ASC)`).
+    pub fn reconcile_installation_schedule_grant(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        allowed_events: Option<&HashSet<String>>,
+        max_schedules: usize,
+        now_ms: i64,
+    ) -> Result<usize> {
+        let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::reconcile_installation_schedule_grant(
+            &mut conn,
+            owner_id,
+            installation_id,
+            allowed_events,
+            max_schedules,
+            now_ms,
+        )
+    }
+
     /// Deletes all schedules, outbox entries, filter rules, and subscription state for an installation.
     pub fn remove_installation(&self, owner_id: &str, installation_id: &str) -> Result<()> {
         let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
@@ -1179,4 +1224,125 @@ pub fn validate_attestation_ref(value: Option<&str>) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod grant_reconciliation_tests {
+    use super::*;
+
+    fn req(schedule_id: &str, event_name: &str) -> UpsertScheduleRequest {
+        UpsertScheduleRequest {
+            owner_id: "alice".into(),
+            installation_id: "inst-1".into(),
+            schedule_id: schedule_id.into(),
+            event_name: event_name.into(),
+            spec: ScheduleSpec::Interval {
+                interval_ms: 60_000,
+            },
+            enabled: true,
+            attestation_ref: None,
+        }
+    }
+
+    #[test]
+    fn remove_schedule_frees_slot_and_clears_outbox() {
+        let store = ScheduledEventStore::open_in_memory(ScheduleLimits::default()).unwrap();
+        store
+            .set_subscription_active("alice", "inst-1", true, 1_000)
+            .unwrap();
+        store
+            .upsert_schedule_with_cap(req("sched-a", "tick"), 1_000, Some(1))
+            .unwrap();
+        assert!(matches!(
+            store.upsert_schedule_with_cap(req("sched-b", "tick"), 1_000, Some(1)),
+            Err(ScheduledEventError::ScheduleLimitExceeded { max: 1 })
+        ));
+        // Poll once to create an unacked outbox row, then remove the schedule.
+        let due = store.poll_due_occurrences(62_000).unwrap();
+        assert_eq!(due.len(), 1);
+        store.remove_schedule("alice", "inst-1", "sched-a").unwrap();
+        assert!(store.list_schedules("alice", "inst-1").unwrap().is_empty());
+        assert!(store.list_pending_occurrences().unwrap().is_empty());
+        assert!(matches!(
+            store.remove_schedule("alice", "inst-1", "sched-a"),
+            Err(ScheduledEventError::ScheduleNotFound)
+        ));
+        // Slot is now free for `sched-b`.
+        store
+            .upsert_schedule_with_cap(req("sched-b", "tick"), 62_000, Some(1))
+            .unwrap();
+        assert_eq!(store.list_schedules("alice", "inst-1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reconcile_installation_schedule_grant_enforces_event_set_cap_and_revocation() {
+        let store = ScheduledEventStore::open_in_memory(ScheduleLimits::default()).unwrap();
+        store
+            .set_subscription_active("alice", "inst-1", true, 1_000)
+            .unwrap();
+        store
+            .upsert_schedule(req("sched-1", "tick_a"), 1_000)
+            .unwrap();
+        store
+            .upsert_schedule(req("sched-2", "tick_b"), 2_000)
+            .unwrap();
+        store
+            .upsert_schedule(req("sched-3", "tick_a"), 3_000)
+            .unwrap();
+
+        // Drop `tick_b` from allowed events while keeping `tick_a` and cap=2.
+        let allow_a: HashSet<String> = ["tick_a".to_string()].into_iter().collect();
+        let disabled = store
+            .reconcile_installation_schedule_grant("alice", "inst-1", Some(&allow_a), 2, 4_000)
+            .unwrap();
+        assert_eq!(disabled, 1);
+        let list = store.list_schedules("alice", "inst-1").unwrap();
+        assert!(
+            list.iter()
+                .find(|s| s.schedule_id == "sched-1")
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            !list
+                .iter()
+                .find(|s| s.schedule_id == "sched-2")
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            list.iter()
+                .find(|s| s.schedule_id == "sched-3")
+                .unwrap()
+                .enabled
+        );
+
+        // Lower maxSchedules to 1 -> keeps earliest enabled (`sched-1`), disables `sched-3`.
+        let disabled = store
+            .reconcile_installation_schedule_grant("alice", "inst-1", Some(&allow_a), 1, 5_000)
+            .unwrap();
+        assert_eq!(disabled, 1);
+        let list = store.list_schedules("alice", "inst-1").unwrap();
+        assert!(
+            list.iter()
+                .find(|s| s.schedule_id == "sched-1")
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            !list
+                .iter()
+                .find(|s| s.schedule_id == "sched-3")
+                .unwrap()
+                .enabled
+        );
+
+        // Revoke `capabilities.schedules` entirely (`None`) -> disables remaining schedule.
+        let disabled = store
+            .reconcile_installation_schedule_grant("alice", "inst-1", None, 0, 6_000)
+            .unwrap();
+        assert_eq!(disabled, 1);
+        let list = store.list_schedules("alice", "inst-1").unwrap();
+        assert!(list.iter().all(|s| !s.enabled));
+    }
 }

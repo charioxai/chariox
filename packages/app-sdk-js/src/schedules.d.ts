@@ -4,5 +4,7 @@ export interface Schedule { scheduleId: string; eventName: string; enabled: bool
 type ImportPromise<T> = Promise<T>;
 export const schedules: {
   upsertSchedule(spec: ScheduleSpec): ImportPromise<Schedule>;
+  removeSchedule(scheduleId: string): ImportPromise<void>;
+  listSchedules(): ImportPromise<Schedule[]>;
 };
 export type { AppError };

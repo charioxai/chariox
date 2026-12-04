@@ -201,6 +201,13 @@ export function createAppSdk({ transport, generation, paths, declarations = {}, 
       export: (path, options) => call('files.export', { path: relativePath(path) }, options),
     }),
     http: createHttp(call),
+    // Durable cadence schedules against declared incoming events (kernel protocol 1024;
+    // requires signed `capabilities.schedules`).
+    schedules: Object.freeze({
+      upsert: (spec, options) => call('schedules.upsert_schedule', record(spec, 'schedule request'), options),
+      remove: (scheduleId, options) => call('schedules.remove_schedule', { scheduleId: name(scheduleId, 'schedule identity') }, options),
+      list: (options) => call('schedules.list_schedules', {}, options),
+    }),
     // Owner-granted event generator connections (kernel protocol 359). Only
     // actions the signed manifest declares for that generator are accepted.
     connections: Object.freeze({
