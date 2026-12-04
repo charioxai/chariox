@@ -50,6 +50,20 @@ pub(crate) use authority::{
 const REGISTRY_VERSION: u32 = 1;
 const SUPPORTED_PROVIDERS: [&str; 4] = ["codex", "claude", "opencode", "antigravity"];
 const MAX_MATERIALIZATION_BYTES: usize = 64 * 1024 * 1024;
+
+/// Relative paths (under `materialization_destination`) that hold a provider's
+/// portable native login. Adding a file-login provider is one entry here.
+pub(crate) fn native_login_relative_paths(provider: &str) -> Option<&'static [&'static str]> {
+    match provider {
+        "codex" => Some(&["auth.json"]),
+        "opencode" => Some(&["data/opencode/auth.json"]),
+        "antigravity" => Some(&[
+            "antigravity/oauth_creds.json",
+            "antigravity/user_settings.pb",
+        ]),
+        _ => None,
+    }
+}
 #[cfg(test)]
 #[path = "account_profile_authority_tests.rs"]
 mod authority_tests;
@@ -174,15 +188,15 @@ pub struct ProviderAccountMaterialization {
     pub generated_at_ms: u64,
 }
 
-/// The native auth store OpenCode keeps its logins in; it is the only file an OpenCode profile exports.
-const OPENCODE_AUTH_STORE: &str = "data/opencode/auth.json";
-
 impl ProviderAccountMaterialization {
     /// A signed-out OpenCode profile exports no login: no auth store at all, or one that lists no service.
     pub(crate) fn is_credentialless_opencode(&self) -> bool {
+        let auth_store = native_login_relative_paths("opencode")
+            .and_then(|paths| paths.first().copied())
+            .expect("opencode native path");
         self.profile.provider == "opencode"
             && self.files.iter().all(|file| {
-                file.relative_path == OPENCODE_AUTH_STORE
+                file.relative_path == auth_store
                     && base64::engine::general_purpose::STANDARD
                         .decode(&file.contents_base64)
                         .is_ok_and(|contents| opencode_auth_store_lists_no_service(&contents))
@@ -1103,6 +1117,15 @@ impl ProviderAccountLocator {
                 opencode_config_dir,
             ],
             Self::Antigravity { gemini_dir } => vec![gemini_dir],
+        }
+    }
+
+    fn provider_id(&self) -> &'static str {
+        match self {
+            Self::Codex { .. } => "codex",
+            Self::Claude { .. } => "claude",
+            Self::Opencode { .. } => "opencode",
+            Self::Antigravity { .. } => "antigravity",
         }
     }
 
@@ -3057,11 +3080,12 @@ impl ProviderAccountProfileRegistry {
         }
         let locator = ProviderAccountLocator::home_relative(provider, source_home)?;
         let files = materialization_files(&locator)?;
-        let credential_path = match provider {
-            "codex" => "auth.json",
-            "claude" => ".credentials.json",
-            "opencode" => "data/opencode/auth.json",
-            _ => return Err(unsupported_provider(provider)),
+        let credential_path = if provider == "claude" {
+            ".credentials.json"
+        } else {
+            native_login_relative_paths(provider)
+                .and_then(|paths| paths.first().copied())
+                .ok_or_else(|| unsupported_provider(provider))?
         };
         require_materialization_file(&files, credential_path, provider, profile_id)?;
         self.materialize_replica(
@@ -3093,17 +3117,6 @@ impl ProviderAccountProfileRegistry {
         let stored = resolve_stored_profile(&document, owner_user_id, provider, profile_id)?;
         let mut files = Vec::new();
         match &stored.locator {
-            ProviderAccountLocator::Codex { codex_home } => {
-                validate_materialization_root(codex_home)?;
-                collect_optional_file_bounded(
-                    codex_home,
-                    "auth.json",
-                    "auth.json",
-                    &mut files,
-                    MAX_MANAGED_CONTEXT_MATERIALIZATION_BYTES,
-                )?;
-                require_managed_materialization_file(&files, "auth.json", provider, profile_id)?;
-            }
             ProviderAccountLocator::Claude {
                 claude_config_dir,
                 ambient_default,
@@ -3131,35 +3144,14 @@ impl ProviderAccountProfileRegistry {
                     profile_id,
                 )?;
             }
-            ProviderAccountLocator::Opencode { xdg_data_home, .. } => {
-                let auth_root = xdg_data_home.join("opencode");
-                validate_materialization_root(&auth_root)?;
-                collect_optional_file_bounded(
-                    &auth_root,
-                    "auth.json",
-                    "data/opencode/auth.json",
-                    &mut files,
-                    MAX_MANAGED_CONTEXT_MATERIALIZATION_BYTES,
-                )?;
-                require_managed_materialization_file(
-                    &files,
-                    "data/opencode/auth.json",
+            locator => {
+                let paths = collect_native_login_files_bounded(
+                    locator,
                     provider,
-                    profile_id,
+                    MAX_MANAGED_CONTEXT_MATERIALIZATION_BYTES,
+                    &mut files,
                 )?;
-            }
-            ProviderAccountLocator::Antigravity { gemini_dir } => {
-                let auth_root = gemini_dir.join("antigravity");
-                validate_materialization_root(&auth_root)?;
-                for name in ["oauth_creds.json", "user_settings.pb"] {
-                    collect_optional_file_bounded(
-                        &auth_root,
-                        name,
-                        &format!("antigravity/{name}"),
-                        &mut files,
-                        MAX_MANAGED_CONTEXT_MATERIALIZATION_BYTES,
-                    )?;
-                }
+                require_managed_materialization_file(&files, paths[0], provider, profile_id)?;
             }
         }
         files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
@@ -3666,16 +3658,15 @@ impl ProviderAccountProfileRegistry {
         let provider_account_id =
             identity::imported_claude_account_id(provider, &materialization.profile)?;
         let profile_id = validate_profile_id(&materialization.profile.profile_id)?;
-        let allowed = match provider {
-            "codex" => "auth.json",
-            "claude" => ".credentials.json",
-            "opencode" => "data/opencode/auth.json",
-            _ => unreachable!(),
+        let allowed: &[&str] = if provider == "claude" {
+            &[".credentials.json"]
+        } else {
+            native_login_relative_paths(provider).ok_or_else(|| unsupported_provider(provider))?
         };
         if materialization
             .files
             .iter()
-            .any(|file| file.relative_path != allowed)
+            .any(|file| !allowed.contains(&file.relative_path.as_str()))
         {
             return Err(registry_error(
                 "materialize account profile",
@@ -4291,11 +4282,12 @@ fn validate_managed_context_materialization_shape(
     provider: &str,
     materialization: &ProviderAccountMaterialization,
 ) -> Result<(), DaemonError> {
-    let (required, allowed): (&str, &[&str]) = match provider {
-        "codex" => ("auth.json", &["auth.json"]),
-        "claude" => (".credentials.json", &[".credentials.json"]),
-        "opencode" => ("data/opencode/auth.json", &["data/opencode/auth.json"]),
-        _ => return Err(unsupported_provider(provider)),
+    let (required, allowed): (&str, &[&str]) = if provider == "claude" {
+        (".credentials.json", &[".credentials.json"])
+    } else {
+        let paths =
+            native_login_relative_paths(provider).ok_or_else(|| unsupported_provider(provider))?;
+        (paths[0], paths)
     };
     if !materialization
         .files
@@ -5166,9 +5158,6 @@ fn materialization_files(
 ) -> Result<Vec<ProviderAccountMaterializationFile>, DaemonError> {
     let mut files = Vec::new();
     match locator {
-        ProviderAccountLocator::Codex { codex_home } => {
-            collect_optional_file(codex_home, "auth.json", "auth.json", &mut files)?;
-        }
         ProviderAccountLocator::Claude {
             claude_config_dir,
             ambient_default,
@@ -5186,21 +5175,13 @@ fn materialization_files(
                 )?;
             }
         }
-        ProviderAccountLocator::Opencode { xdg_data_home, .. } => {
-            // Account transfer is not provider-session migration. In particular,
-            // never traverse databases, prompt history, locks, or node_modules.
-            collect_optional_profile_files(
-                &xdg_data_home.join("opencode"),
-                "data/opencode",
-                &["auth.json"],
-                &mut files,
-            )?;
-        }
-        ProviderAccountLocator::Antigravity { gemini_dir } => {
-            collect_optional_profile_files(
-                &gemini_dir.join("antigravity"),
-                "antigravity",
-                &["oauth_creds.json", "user_settings.pb"],
+        other => {
+            // Account transfer is not provider-session migration. Never traverse
+            // databases, prompt history, locks, or node_modules.
+            collect_native_login_files_bounded(
+                other,
+                other.provider_id(),
+                MAX_MATERIALIZATION_BYTES,
                 &mut files,
             )?;
         }
@@ -5357,27 +5338,29 @@ fn require_materialization_file(
     ))
 }
 
-fn collect_optional_profile_files(
-    root: &Path,
-    transfer_prefix: &str,
-    names: &[&str],
+fn collect_native_login_files_bounded(
+    locator: &ProviderAccountLocator,
+    provider: &str,
+    maximum_bytes: usize,
     files: &mut Vec<ProviderAccountMaterializationFile>,
-) -> Result<(), DaemonError> {
-    let metadata = match fs::symlink_metadata(root) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(registry_error("export account profile", error.to_string())),
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(registry_error(
-            "export account profile",
-            "provider account materialization root must be a regular directory",
-        ));
+) -> Result<&'static [&'static str], DaemonError> {
+    let paths =
+        native_login_relative_paths(provider).ok_or_else(|| unsupported_provider(provider))?;
+    for relative_path in paths {
+        let source = materialization_destination(locator, relative_path)?;
+        let auth_root = source.parent().ok_or_else(|| {
+            registry_error("export account profile", "credential path has no parent")
+        })?;
+        validate_materialization_root(auth_root)?;
+        let file_name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                registry_error("export account profile", "credential file name is invalid")
+            })?;
+        collect_optional_file_bounded(auth_root, file_name, relative_path, files, maximum_bytes)?;
     }
-    for name in names {
-        collect_optional_file(root, name, &format!("{transfer_prefix}/{name}"), files)?;
-    }
-    Ok(())
+    Ok(paths)
 }
 
 fn materialization_has_file(

@@ -28,15 +28,15 @@ pub struct ProviderAccountCopyBinding {
 
 impl ProviderAccountCopyBinding {
     pub(crate) fn validate(&self) -> Result<(), crate::error::DaemonError> {
-        if !["claude", "codex", "opencode", "antigravity"].contains(&self.provider.as_str())
-            || ![
-                &self.operation_id,
-                &self.source_profile_id,
-                &self.source_kernel_id,
-                &self.target_kernel_id,
-            ]
-            .into_iter()
-            .all(|value| valid_id(value))
+        if ![
+            self.provider.as_str(),
+            self.operation_id.as_str(),
+            self.source_profile_id.as_str(),
+            self.source_kernel_id.as_str(),
+            self.target_kernel_id.as_str(),
+        ]
+        .into_iter()
+        .all(valid_id)
             || ![&self.source_key_thumbprint, &self.target_key_thumbprint]
                 .into_iter()
                 .all(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -56,6 +56,44 @@ impl ProviderAccountCopyBinding {
             &self.source_profile_id,
             &self.target_kernel_id,
         )
+    }
+}
+
+pub(crate) fn provider_supports_account_copy(provider: &str) -> bool {
+    provider == "claude" || crate::account_profile::native_login_relative_paths(provider).is_some()
+}
+
+/// Whether installing a copy of `provider` stores a credential record in the target Vault.
+/// Native OpenCode and Antigravity logins live only in their isolated native file stores.
+pub(crate) fn copy_uses_target_vault(provider: &str) -> bool {
+    matches!(provider, "claude" | "codex")
+}
+
+pub(crate) fn provider_display_name(provider: &str) -> std::borrow::Cow<'_, str> {
+    match provider {
+        "codex" => std::borrow::Cow::Borrowed("Codex"),
+        "claude" => std::borrow::Cow::Borrowed("Claude"),
+        "opencode" => std::borrow::Cow::Borrowed("OpenCode"),
+        "antigravity" => std::borrow::Cow::Borrowed("Antigravity"),
+        other => match other.chars().next() {
+            Some(first) if first.is_ascii_lowercase() => std::borrow::Cow::Owned(format!(
+                "{}{}",
+                first.to_ascii_uppercase(),
+                &other[first.len_utf8()..]
+            )),
+            _ => std::borrow::Cow::Borrowed(other),
+        },
+    }
+}
+
+pub(crate) fn unsupported_provider_copy(provider: &str) -> crate::error::DaemonError {
+    crate::error::DaemonError::ProviderAccountCopy {
+        code: "provider_account_copy_provider_unsupported",
+        message: format!(
+            "copying {} accounts is not supported yet",
+            provider_display_name(provider)
+        ),
+        retryable: false,
     }
 }
 
@@ -105,7 +143,8 @@ impl ProviderAccountCopyReceipt {
 }
 
 /// Serialized only inside the encrypted kernel-to-kernel request. The binding's
-/// provider identifies a Claude setup token or a base64-encoded native auth file.
+/// provider identifies a Claude setup token, a single native auth file, or a
+/// versioned bundle of native login files.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProviderAccountCopyCredential(String);
@@ -132,7 +171,7 @@ impl Drop for ProviderAccountCopyCredential {
 pub(crate) fn failure(code: &'static str) -> crate::error::DaemonError {
     crate::error::DaemonError::ProviderAccountCopy {
         code,
-        message: failure_message(code),
+        message: failure_message(code).to_string(),
         retryable: matches!(
             code,
             "provider_account_copy_unavailable"
@@ -168,6 +207,7 @@ pub(crate) fn failure_message(code: &str) -> &'static str {
 
         "provider_account_copy_unavailable" => "The target kernel is unavailable; reconnect it and retry the same operation.",
         "provider_account_copy_unsupported" => "Upgrade the target kernel to support provider account copy before retrying.",
+        "provider_account_copy_provider_unsupported" => "Copying accounts for this provider is not supported yet.",
         "provider_account_copy_vault_locked" => "Unlock the kernel Vault through Chariox, then retry the same account copy.",
         "provider_account_copy_target_vault_locked" => "The receiving kernel's Vault is locked; unlock it, then retry the same account copy. Nothing was copied.",
         "provider_account_copy_vault_unreadable" => "The kernel Vault could not be read; check that its file is present and readable, then retry the same account copy.",
@@ -206,6 +246,7 @@ pub(crate) fn is_public_code(code: &str) -> bool {
             | "provider_account_copy_cancelled"
             | "provider_account_copy_unavailable"
             | "provider_account_copy_unsupported"
+            | "provider_account_copy_provider_unsupported"
             | "provider_account_copy_vault_locked"
             | "provider_account_copy_target_vault_locked"
             | "provider_account_copy_vault_unreadable"
