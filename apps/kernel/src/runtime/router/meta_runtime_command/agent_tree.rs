@@ -122,6 +122,7 @@ impl CommandRouter {
                     Ok(response) => super::result::meta_command_success_result(
                         command,
                         &response,
+                        session,
                         caller,
                         self.runtime_state.room_agent_tools_enabled(),
                     ),
@@ -168,6 +169,7 @@ impl CommandRouter {
                     Ok(response) => super::result::meta_command_success_result(
                         command,
                         &response,
+                        session,
                         caller,
                         self.runtime_state.room_agent_tools_enabled(),
                     ),
@@ -248,6 +250,7 @@ impl CommandRouter {
                     Ok(response) => super::result::meta_command_success_result(
                         command,
                         &response,
+                        session,
                         caller,
                         self.runtime_state.room_agent_tools_enabled(),
                     ),
@@ -422,6 +425,7 @@ impl CommandRouter {
                 let mut result = super::result::meta_command_success_result(
                     command,
                     &response,
+                    session,
                     caller,
                     self.runtime_state.room_agent_tools_enabled(),
                 );
@@ -528,6 +532,7 @@ impl CommandRouter {
             Ok(response) => Ok(super::result::meta_command_success_result(
                 command,
                 &response,
+                session,
                 parent,
                 self.runtime_state.room_agent_tools_enabled(),
             )),

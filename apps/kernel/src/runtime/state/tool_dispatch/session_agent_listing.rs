@@ -71,10 +71,12 @@ impl KernelRuntimeState {
             let page = list_page::page_with_budget(
                 agents.iter().filter_map(|agent| {
                     let key = CreationKey(agent.created_at_ms(), agent.id().into());
-                    // A hidden agent was put away by its owner: it is history until it comes back.
-                    if agent_cursor.as_ref().is_some_and(|before| &key >= before)
-                        || (agent.hidden() && !include_history)
-                    {
+                    // Only idle hidden agents (no active or queued prompt) are left out by default;
+                    // a hidden agent that is still working stays listed with `hidden: true`.
+                    let omit_hidden = agent.hidden()
+                        && !include_history
+                        && !session.has_prompt_work_for_agent(agent.id());
+                    if agent_cursor.as_ref().is_some_and(|before| &key >= before) || omit_hidden {
                         return None;
                     }
                     match self.session_agent_description(

@@ -114,7 +114,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "owned and visible session agents",
         routed: true,
-        description: "List agents in the current session so the metaagent can pick a regular worker to prompt or supervise. Hidden agents are left out; `--hidden` lists them too, flagged hidden.",
+        description: "List agents in the current session so the metaagent can pick a regular worker to prompt or supervise. Idle hidden agents are left out (working ones stay listed, flagged hidden); `--hidden` lists idle hidden agents too.",
     },
     MetaCommandDoc {
         name: "agent spawn",
@@ -249,7 +249,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "owned agents only",
         routed: true,
-        description: "Hide one of your owner's agents in your Room, as the owner does in the web app: it leaves `agent list` and chariox.list_session_agents (include_history and `agent list --hidden` still show it) and the Room's panes. Nothing stops or is deleted: its history stays readable, and it comes back by itself when work it still has ends or it needs a decision. `agent show <agent-ref>` brings it back. It refuses another owner's agent.",
+        description: "Hide one of your owner's agents in your Room, as the owner does in the web app: it leaves the Room's panes, and when idle leaves `agent list` and chariox.list_session_agents (working hidden agents stay listed, flagged hidden; include_history and `agent list --hidden` show idle hidden ones too). Nothing stops or is deleted: its history stays readable, and it comes back by itself when work it still has ends or it needs a decision. `agent show <agent-ref>` brings it back. It refuses another owner's agent.",
     },
     MetaCommandDoc {
         name: "agent show",

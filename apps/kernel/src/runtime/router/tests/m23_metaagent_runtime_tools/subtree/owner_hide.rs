@@ -164,3 +164,128 @@ async fn refuses_another_owner() {
         "{usage:?}"
     );
 }
+
+#[test]
+fn a_hidden_agent_with_active_or_queued_prompt_stays_listed_and_flagged_hidden() {
+    run_large_stack_async_test("owner-hide-working", working_hidden_stays_listed);
+}
+
+async fn working_hidden_stays_listed() {
+    let mut world = world("owner-hide-working").await;
+    for alias in ["idle-room", "queued-room"] {
+        let mut app = world.app.lock().await;
+        let agent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(CreateAgentRequest::new(&world.room, "dev-stub").with_alias(alias))
+            .unwrap();
+        drop(app);
+        world.ids.insert(alias, agent.id().to_owned());
+    }
+    // Give `peer` (room agent) and `b` (child) real active prompts through `prompt`.
+    for working in ["peer", "b"] {
+        let sent = room_command(&world, "a", &format!("prompt {working} keep working")).await;
+        assert!(sent.ok, "{working}: {sent:?}");
+    }
+    // Hide the two working agents and the two idle ones (`idle-room` and child `s`).
+    for who in ["peer", "b", "idle-room", "s", "queued-room"] {
+        let hidden = room_command(&world, "a", &format!("agent hide {who}")).await;
+        assert!(hidden.ok, "{who}: {hidden:?}");
+        assert!(hidden_in_room(&world, who).await, "{who} is hidden");
+    }
+
+    // Working hidden agents stay in default lists, flagged `hidden: true`.
+    assert_eq!(
+        listed(&session_agents(&world, false).await, &world.ids["peer"]),
+        Some(true),
+        "busy hidden room agent must stay in list_session_agents"
+    );
+    assert_eq!(
+        listed(&agent_list(&world, "agent list").await, &world.ids["peer"]),
+        Some(true),
+        "busy hidden room agent must stay in agent list"
+    );
+    assert_eq!(
+        listed(&session_agents(&world, false).await, &world.ids["b"]),
+        Some(true),
+        "busy hidden child must stay in list_session_agents"
+    );
+
+    // Idle hidden agents stay out of default lists, and appear in history / --hidden.
+    assert_eq!(
+        listed(
+            &session_agents(&world, false).await,
+            &world.ids["idle-room"]
+        ),
+        None
+    );
+    assert_eq!(
+        listed(
+            &agent_list(&world, "agent list").await,
+            &world.ids["idle-room"]
+        ),
+        None
+    );
+    assert_eq!(
+        listed(&session_agents(&world, true).await, &world.ids["idle-room"]),
+        Some(true)
+    );
+    assert_eq!(
+        listed(
+            &agent_list(&world, "agent list --hidden").await,
+            &world.ids["idle-room"]
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        listed(&session_agents(&world, false).await, &world.ids["s"]),
+        None
+    );
+    assert_eq!(
+        listed(&session_agents(&world, true).await, &world.ids["s"]),
+        Some(true)
+    );
+
+    // A hidden agent with a queued prompt (and no active prompt) also stays listed, flagged hidden.
+    assert_eq!(
+        listed(
+            &session_agents(&world, false).await,
+            &world.ids["queued-room"]
+        ),
+        None
+    );
+    {
+        let app = world.app.lock().await;
+        let queued = crate::session::PromptQueueItem::new(
+            "prompt-queued-hidden",
+            "att-queued-hidden",
+            &world.ids["queued-room"],
+            "queued work",
+            crate::session::PromptStatus::Queued,
+        );
+        let session = app
+            .session_state_store()
+            .mirror_agent_prompt_state(
+                &world.room,
+                &world.ids["queued-room"],
+                None,
+                std::collections::VecDeque::from([queued]),
+            )
+            .unwrap();
+        app.prompt_state_owner().restore_session_state(&session);
+    }
+    assert_eq!(
+        listed(
+            &session_agents(&world, false).await,
+            &world.ids["queued-room"]
+        ),
+        Some(true),
+        "hidden agent with queued prompt must stay in list_session_agents"
+    );
+    assert_eq!(
+        listed(
+            &agent_list(&world, "agent list").await,
+            &world.ids["queued-room"]
+        ),
+        Some(true),
+        "hidden agent with queued prompt must stay in agent list"
+    );
+}
