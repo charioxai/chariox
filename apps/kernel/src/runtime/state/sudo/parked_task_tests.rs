@@ -1052,6 +1052,31 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once_as_a_
             told, 1,
             "next turn must read exactly one cancellation notice"
         );
+        let notices = inbox["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["source"]["id"] == wake_id)
+            .collect::<Vec<_>>();
+        assert_eq!(notices.len(), 1, "{inbox}");
+        assert_eq!(notices[0]["kind"], "task_cancelled");
+        assert_eq!(
+            notices[0]["payload"]["wait_task_id"], original_prompt,
+            "the notice belongs to the cancelled wait's task"
+        );
+        let next_turn = f
+            .state
+            .owned
+            .agent_task_context_hint(room, agent, next_prompt)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next_turn
+                .matches("The person cancelled your wait on `Unsubscribed review timer`")
+                .count(),
+            1,
+            "the agent's next turn carries the cancel once: {next_turn}"
+        );
         cancel_request(&f, request.clone()).await.unwrap();
     }
 }
