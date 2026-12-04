@@ -154,7 +154,6 @@ impl AgentPromptCommandService {
         request: &crate::local::CancelActivePromptRequest,
         agent: &str,
     ) -> Result<(), DaemonError> {
-        self.authorize_command()?;
         self.state
             .cancel_listed_parked_agent_tasks(request, agent)
             .await

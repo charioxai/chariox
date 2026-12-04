@@ -274,6 +274,9 @@ impl KernelRuntimeState {
         {
             return Ok(());
         }
+        // Checked only once there is listed work: the turn's cancel is already committed, and a
+        // revocation since then refuses what is left, never the Stop of the turn alone.
+        self.authorize_current_external_command()?;
         let ended = self
             .end_parked_agent_tasks(
                 &request.session_id,
