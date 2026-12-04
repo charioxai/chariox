@@ -105,6 +105,7 @@ mod web_bot_auth;
 mod workflow_code;
 mod workflow_gate;
 mod workflow_notifications;
+mod workflow_node_ran_on;
 mod workflow_responsible;
 mod workspace_history_external;
 

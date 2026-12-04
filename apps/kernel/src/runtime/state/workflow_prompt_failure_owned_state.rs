@@ -285,8 +285,14 @@ impl KernelRuntimeOwnedState {
                     message,
                 ),
             );
+            let ran_on = self.workflow_node_ran_on(provider_run_id);
             let mut session_store = self.session_store.write();
-            session_store.fail_workflow_node_run(session_id, workflow_run_id, workflow_node_run_id)
+            session_store.fail_workflow_node_run(
+                session_id,
+                workflow_run_id,
+                workflow_node_run_id,
+                ran_on,
+            )
         };
         let workflow_run = match workflow_run {
             Ok(workflow_run) => workflow_run,
@@ -1387,6 +1393,8 @@ mod tests {
             durable_run.status(),
             crate::session::WorkflowRunStatus::Failed,
         );
+        // Row 723 C4: no provider run served this step, so none is named.
+        assert_eq!(durable_run.node_runs()[0].ran_on(), None);
     }
 
     /// The step as the Room admitted it.

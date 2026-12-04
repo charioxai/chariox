@@ -712,4 +712,6 @@ pub use workspace::*;
 /// per Room Browser pane) and `snapshot` (one JPEG answering `snapshot_wanted`, a new count on `OwnerViewStatus`).
 /// Local 1023 (relay peer 460, Landing 17): one number for the union's members; the "1017" notes above
 /// (Antigravity, service tiers, row 582 managed logins, typed machine `reason`) describe its changes.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;
+/// Local 1028 (row 723): a workflow node run carries `ran_on`, the provider run that ended its turn
+/// (`provider_run_id`, `provider`, `model`, `account_profile`); a node no provider run served has none.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1028;

@@ -552,7 +552,7 @@ fn workflow_notice_uses_current_run_after_dispatch_failure() {
     let stale_workflow_run = invoke_workflow_node(&mut app, session.id(), &workflow_id, &node_id);
     let node_run_id = stale_workflow_run.node_runs()[0].id().to_string();
     app.sessions_mut()
-        .fail_workflow_node_run(session.id(), stale_workflow_run.id(), &node_run_id)
+        .fail_workflow_node_run(session.id(), stale_workflow_run.id(), &node_run_id, None)
         .expect("workflow node should fail");
 
     let current = super::lifecycle::current_workflow_run_for_notice(

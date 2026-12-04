@@ -52,7 +52,7 @@ impl Runs {
             )
             .unwrap();
         self.service
-            .fail_workflow_node_run(&self.session_id, run.id(), &node_run)
+            .fail_workflow_node_run(&self.session_id, run.id(), &node_run, None)
             .unwrap();
     }
 }

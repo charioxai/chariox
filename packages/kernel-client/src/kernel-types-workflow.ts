@@ -1019,6 +1019,13 @@ export type WorkflowMessage = {
   created_at_ms: number
 }
 
+export type WorkflowNodeRunProvider = {
+  provider_run_id: string
+  provider: string
+  model: string
+  account_profile: string
+}
+
 export type WorkflowNodeRun = {
   id: string
   node_id: string
@@ -1030,6 +1037,8 @@ export type WorkflowNodeRun = {
   waiting_account?: string
   waiting_until_ms?: number
   summary: string | null
+  /** The provider run that ended this node run's turn; absent when no provider run served it. */
+  ran_on?: WorkflowNodeRunProvider
   completion?: {
     summary: string
     output?: {

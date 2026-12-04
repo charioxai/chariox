@@ -14,6 +14,16 @@ impl KernelRuntimeOwnedState {
             .filter(|message| !message.trim().is_empty())
     }
 
+    /// What the provider run whose turn settles a node ran on. A run this
+    /// kernel does not hold (a leased node's) names nothing.
+    pub(super) fn workflow_node_ran_on(
+        &self,
+        provider_run_id: Option<&str>,
+    ) -> Option<crate::session::WorkflowNodeRunProvider> {
+        let run = self.provider_store.get_run(provider_run_id?).ok()?;
+        Some((&run).into())
+    }
+
     #[allow(dead_code)]
     pub(super) fn workflow_completion_snapshot(
         &self,

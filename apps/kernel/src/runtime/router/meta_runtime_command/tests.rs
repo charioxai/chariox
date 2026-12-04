@@ -346,3 +346,48 @@ fn account_copy_commands_are_discovered_and_admitted() {
         assert!(crate::runtime::room_tool_admission::command(&tokens).is_ok());
     }
 }
+
+// Row 723 C8: `workflow run get` shows each node run's provider run, as
+// GetWorkflowRun returns it.
+#[test]
+fn workflow_run_get_names_the_provider_run_each_node_ran_on() {
+    let ran_on = serde_json::json!({
+        "provider_run_id": "provider-run-1",
+        "provider": "codex",
+        "model": "gpt-6-luna",
+        "account_profile": "substitute-profile",
+    });
+    let node_run: crate::session::WorkflowNodeRun = serde_json::from_value(serde_json::json!({
+        "id": "node-run-1",
+        "node_id": "node-1",
+        "agent_id": "agent-1",
+        "status": "Completed",
+        "summary": null,
+        "created_at_ms": 1,
+        "started_at_ms": null,
+        "completed_at_ms": null,
+        "ran_on": ran_on,
+    }))
+    .expect("a node run with its provider run should deserialize");
+    let workflow_run = crate::session::WorkflowRun::new(
+        "run-1",
+        "workflow-1",
+        "endpoint-1",
+        "node-1",
+        None,
+        None,
+        vec![node_run],
+        Vec::new(),
+    );
+    let result = super::result::meta_command_success_result(
+        "workflow run get run-1",
+        &LocalDaemonResponse::WorkflowRun { workflow_run },
+        &spawned_agent(),
+        false,
+    );
+    assert!(result.ok);
+    assert_eq!(
+        result.payload["response"]["workflow_run"]["node_runs"][0]["ran_on"],
+        ran_on
+    );
+}

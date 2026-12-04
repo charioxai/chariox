@@ -44,7 +44,7 @@ fn sent_binding(agent: crate::agent::AgentInstance) -> serde_json::Value {
 fn mp11_remote_agent_binding_worktree_1000_snapshot_and_hash() {
     assert_eq!(
         format!("{:x}", Sha256::digest(FIXTURE)),
-        "1cbbe7814ffb2fdc31c5fd574dc3d54a4d45c6bca233c9bc5197e1b023e1c439"
+        "9ea186df1dad1ec388f478b6e44682764e61dc7952652abf67493f8a531f2f0b"
     );
     let fixture: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

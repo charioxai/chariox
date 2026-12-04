@@ -238,6 +238,7 @@ impl KernelRuntimeOwnedState {
                         session_id,
                         &active_run_id,
                         &node_run_id,
+                        None,
                     );
                 } else {
                     let _ = self
@@ -1355,6 +1356,7 @@ impl KernelRuntimeOwnedState {
                         session_id,
                         workflow_run.id(),
                         node_run.id(),
+                        None,
                     );
                 }
                 let released_claim = failed_node_run_id.is_some_and(|node_run_id| {
