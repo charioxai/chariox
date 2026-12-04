@@ -7,11 +7,17 @@ use crate::error::DaemonError;
 use crate::session::{RuntimeSession, SessionStatus};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
+/// The `session.ended` reason of a Room a project archive ended; only those Rooms reopen on the project's restore.
+pub(crate) const PROJECT_ARCHIVE_END_REASON: &str = "runtime_archive_project";
+
 pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch("CREATE TABLE IF NOT EXISTS retired_sessions (
         owner_id TEXT NOT NULL, session_id TEXT NOT NULL, project_id TEXT NOT NULL,
         payload TEXT NOT NULL, PRIMARY KEY(owner_id, session_id)
-    ); CREATE INDEX IF NOT EXISTS retired_sessions_project ON retired_sessions(owner_id, project_id);")
+    ); CREATE INDEX IF NOT EXISTS retired_sessions_project ON retired_sessions(owner_id, project_id);
+    CREATE TABLE IF NOT EXISTS project_archive_ended_sessions (
+        owner_id TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY(owner_id, session_id)
+    );")
 }
 
 pub(super) fn apply_event(
@@ -33,7 +39,24 @@ pub(super) fn apply_event(
               AND session_id=json_extract(?1,'$.session.id')",
             [payload],
         )?;
+    } else {
+        return Ok(());
     }
+    // Marked in the archive's own end write, spent by the Room's next lifecycle event.
+    transaction.execute(
+        "DELETE FROM project_archive_ended_sessions
+        WHERE owner_id=json_extract(?1,'$.session.host_daemon_id')
+          AND session_id=json_extract(?1,'$.session.id')",
+        [payload],
+    )?;
+    transaction.execute(
+        "INSERT INTO project_archive_ended_sessions(owner_id,session_id)
+        SELECT owner_id, session_id FROM retired_sessions
+        WHERE owner_id=json_extract(?1,'$.session.host_daemon_id')
+          AND session_id=json_extract(?1,'$.session.id')
+          AND json_extract(?1,'$.reason')=?2",
+        params![payload, PROJECT_ARCHIVE_END_REASON],
+    )?;
     Ok(())
 }
 
@@ -84,6 +107,30 @@ impl DurableKernelStateStore {
             message: error.to_string(),
         };
         let mut query = connection.prepare("SELECT payload FROM retired_sessions WHERE owner_id=?1 AND project_id=?2 ORDER BY session_id").map_err(read_error)?;
+        let rows = query
+            .query_map(params![owner, project], |row| row.get::<_, String>(0))
+            .map_err(read_error)?;
+        rows.map(|row| decode(row.map_err(read_error)?)).collect()
+    }
+
+    pub(crate) fn project_archive_ended_sessions(
+        &self,
+        owner: &str,
+        project: &str,
+    ) -> Result<Vec<RuntimeSession>, DaemonError> {
+        let connection =
+            self.lock_connection("durable_state.read_project_archive_ended_sessions")?;
+        let read_error = |error: rusqlite::Error| DaemonError::LocalTransport {
+            operation: "durable_state.read_project_archive_ended_sessions",
+            message: error.to_string(),
+        };
+        let mut query = connection
+            .prepare(
+                "SELECT retired.payload FROM retired_sessions retired
+                JOIN project_archive_ended_sessions marked USING(owner_id, session_id)
+                WHERE retired.owner_id=?1 AND retired.project_id=?2 ORDER BY retired.session_id",
+            )
+            .map_err(read_error)?;
         let rows = query
             .query_map(params![owner, project], |row| row.get::<_, String>(0))
             .map_err(read_error)?;
