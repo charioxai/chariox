@@ -17,13 +17,140 @@
 import { execFileSync } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { setTimeout as delay } from "node:timers/promises"
 import { bindProviderMcpFixture } from "../../apps/cli/scripts/lib/provider-mcp-fixture.mjs"
 import { LocalIpcClient } from "../../packages/kernel-client/dist/ipc.js"
 import * as requests from "../../packages/kernel-client/dist/ipc-requests.js"
 import { drillFlags, startDrillKernel, until } from "./own-kernel.mjs"
 
+function parseToolPayload(raw) {
+  if (raw == null) return null
+  if (typeof raw === "string") {
+    try { return parseToolPayload(JSON.parse(raw)) } catch { return null }
+  }
+  if (Array.isArray(raw)) {
+    for (const block of raw) {
+      const parsed = parseToolPayload(typeof block === "object" && block ? (block.text ?? block) : block)
+      if (parsed && typeof parsed === "object") return parsed
+    }
+    return null
+  }
+  return typeof raw === "object" ? raw : null
+}
+
+/** The chariox tools an agent called, in order, from the provider tool entries of its history outline. */
+export function chariToolCalls(outline, promptId = null) {
+  const byId = new Map()
+  const recordEntry = value => {
+    if (!value || typeof value !== "object") return
+    if (value.kind !== "provider_tool" || typeof value.text !== "string") return
+    let tool
+    try { tool = JSON.parse(value.text) } catch { return }
+    if (!tool.tool?.startsWith("mcp__chariox__chariox_") || !tool.id) return
+    const prev = byId.get(tool.id)
+    const status = tool.status ?? prev?.status ?? "running"
+    // Prefer completed/error snapshot fields over the initial running snapshot.
+    const preferNew = !prev || (prev.status === "running" && status !== "running") || (tool.output !== undefined && prev.output === undefined) || (tool.error !== undefined && prev.error === undefined)
+    byId.set(tool.id, {
+      id: tool.id,
+      at: Math.min(prev?.at ?? Infinity, Number.isFinite(tool.started_at_ms) ? tool.started_at_ms : Infinity),
+      name: tool.tool.slice("mcp__chariox__chariox_".length),
+      status: preferNew ? status : prev.status,
+      input: (preferNew ? tool.input : prev.input) ?? prev?.input ?? tool.input ?? null,
+      output: (preferNew ? tool.output : prev.output) ?? prev?.output ?? tool.output ?? null,
+      error: (preferNew ? tool.error : prev.error) ?? prev?.error ?? tool.error ?? null,
+    })
+  }
+  const walk = value => {
+    if (Array.isArray(value)) return value.forEach(walk)
+    if (!value || typeof value !== "object") return
+    recordEntry(value)
+    Object.values(value).forEach(walk)
+  }
+  if (promptId && Array.isArray(outline?.agents)) {
+    for (const agent of outline.agents) {
+      const blobsById = new Map((agent.prefetched_blobs ?? []).map(b => [b.blob_id, b.entries ?? []]))
+      for (const turn of agent.turns ?? []) {
+        if (turn.prompt_id !== promptId) continue
+        walk(turn.entries ?? [])
+        for (const blob of turn.blobs ?? []) walk(blobsById.get(blob.blob_id) ?? [])
+      }
+    }
+  } else {
+    walk(outline)
+  }
+  return [...byId.values()].sort((a, b) => a.at - b.at)
+}
+
+function inboxOutputContainsSequence(output, sequence) {
+  const target = Number(sequence)
+  const payload = parseToolPayload(output)
+  if (!payload) return false
+  if (Array.isArray(payload.events)) return payload.events.some(e => Number(e?.sequence) === target)
+  if (Number(payload.sequence) === target) return true
+  return false
+}
+
+function ackTargetsSequence(call, sequence) {
+  if (call.status === "error") return false
+  const target = Number(sequence)
+  const input = call.input ?? {}
+  if (input.handled !== true) return false
+  const targeted = Number(input.sequence) === target || (Number.isFinite(Number(input.through)) && Number(input.through) >= target)
+  if (!targeted) return false
+  if (call.output == null) return call.status === "completed"
+  const parsed = parseToolPayload(call.output)
+  if (!parsed) return false
+  if (Number(parsed.acknowledged) === target) return true
+  if (Array.isArray(parsed.acknowledged)) return parsed.acknowledged.some(n => Number(n) === target)
+  return false
+}
+
+export function verifyReplyScript(outline, { variant, sequence, promptId = null }) {
+  const detailed = chariToolCalls(outline, promptId)
+  const called = detailed.map(t => t.name)
+  const readExactRequest = detailed.some(
+    c => c.name === "events_inbox" && c.status !== "error" && inboxOutputContainsSequence(c.output, sequence),
+  )
+  const ackCalls = detailed.filter(c => c.name === "events_ack")
+  const ackOk = variant === "515"
+    ? ackCalls.some(c => ackTargetsSequence(c, sequence))
+    : ackCalls.length === 0
+  return { followed: readExactRequest && ackOk, readExactRequest, ackOk, called }
+}
+
+export function verifyDismissOutcome({ dismissed, first, second, sequence, after = null, cardAfter = null }) {
+  const target = Number(sequence)
+  return dismissed?.InteractionResponded?.outcome === "answered"
+    && Boolean(first?.ok && Number(first.value?.acknowledged) === target)
+    && Boolean(second?.ok && Number(second.value?.acknowledged) === target)
+    && after === null
+    && cardAfter === null
+}
+
+export function computeExitCode(results, caughtError = false) {
+  return caughtError || results.some(r => r.result !== "PASS") ? 1 : 0
+}
+
+export async function runDrillLifecycle({ start, setup, run, onError, closeClients }) {
+  const k = await start()
+  let caughtError = false
+  try {
+    await setup(k)
+    await run(k)
+  } catch (error) {
+    caughtError = true
+    onError?.(k, error)
+  } finally {
+    await closeClients?.()
+    await k.stop()
+  }
+  return { k, caughtError }
+}
+
+async function main() {
 const { flags, need } = drillFlags(process.argv)
 const evidence = need("--evidence-dir")
 const cell = flags.get("--cell")
@@ -31,24 +158,10 @@ if (!["31", "515", "780", "684"].includes(cell)) throw new Error("--cell must be
 const model = flags.get("--model") ?? "claude-haiku-5-5"
 const FIXTURE = "runtime-mcp-fixture"
 const kernelBinary = need("--kernel-binary")
-const k = await startDrillKernel({
-  label: `rad${cell}`, binary: kernelBinary, stateRoot: need("--state-root"), evidence,
-  extraEnv: { CHARIOX_PROVIDER_DEV_STUB: "1", CHARIOX_ROOM_AGENT_TOOLS: "1" },
-})
-const home = k.env.CHARIOX_HOME
-writeFileSync(join(home, "config.toml"), `[credential_vault]\nbackend = "chariox_encrypted"\npath = "${home}/vault.json"\nunlock_policy = "kernel_init"\n[workflow]\nsession_default_max_agents = 64\n[state]\npath = "${home}/state.db"\n`, { mode: 0o600 })
-await k.coldRestart()
-const builtFrom = join(dirname(kernelBinary), "HEAD")
-writeFileSync(join(evidence, "driver.mjs"), readFileSync(new URL(import.meta.url)))
-writeFileSync(join(evidence, "provenance.json"), JSON.stringify({ cell, model, kernel_sha256: createHash("sha256").update(readFileSync(kernelBinary)).digest("hex"), built_from: existsSync(builtFrom) ? readFileSync(builtFrom, "utf8").trim() : null }, null, 1) + "\n")
-const save = (name, value) => writeFileSync(join(evidence, name), JSON.stringify(value, null, 1) + "\n", { mode: 0o600 })
+const stateRoot = need("--state-root")
 const results = []
-const verdict = (name, pass, data = {}) => { results.push({ cell: name, result: pass ? "PASS" : "FAIL", ...data }); save("results.json", results); k.note(`cell ${name} ${pass ? "PASS" : "FAIL"}`, data) }
-const query = sql => JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", join(home, "state.db"), sql]).toString() || "[]")
-const session = async room => (await k.rpc({ GetSessionState: { session_id: room } })).SessionState.session
-const tasks = async room => (await session(room)).agent_work ?? []
 const clients = []
-let exitCode = 0
+let k, home, save, verdict, query, session, tasks
 
 /** A dev-stub fixture agent with a turn that stays open, driven through its own attachment and runtime MCP endpoint. */
 async function fixtureAgent(room, agent, label, startTurn = null) {
@@ -147,24 +260,6 @@ async function spawnFixture(room, alias) {
   return (await k.rpc(requests.spawnAgentRequest(room, "dev-stub", alias, FIXTURE, undefined, "low", "build", "yolo", undefined, undefined, undefined, "default"))).AgentSpawned.agent.id
 }
 
-/** The chariox tools an agent called, in order, from the provider tool entries of its history outline. */
-function chariToolCalls(outline) {
-  const byId = new Map()
-  const walk = value => {
-    if (Array.isArray(value)) return value.forEach(walk)
-    if (!value || typeof value !== "object") return
-    if (value.kind === "provider_tool" && typeof value.text === "string") {
-      try {
-        const tool = JSON.parse(value.text)
-        if (tool.tool?.startsWith("mcp__chariox__chariox_") && !byId.has(tool.id)) byId.set(tool.id, { at: tool.started_at_ms, name: tool.tool.slice("mcp__chariox__chariox_".length) })
-      } catch {}
-    }
-    Object.values(value).forEach(walk)
-  }
-  walk(outline)
-  return [...byId.values()].sort((a, b) => a.at - b.at).map(t => t.name)
-}
-
 /** Rows 31 and 515: a real Claude receiver reads a reply request during its own turn. */
 async function replyCells(variants) {
   const passphrase = randomBytes(24).toString("hex")
@@ -188,7 +283,7 @@ async function replyCells(variants) {
     }[variant]
     const brief = `This is a scripted test. Do exactly these steps and nothing else. 1) Run the shell command \`sleep 20\` with your Bash tool in the foreground (not in the background) and wait for it to finish. 2) Call the chariox events inbox tool (chariox.events.inbox) once, with the work_id and origin_prompt_id from this turn's context. ${middle} Then end your turn with the single word DONE.`
     await k.rpc(requests.submitPromptRequest(room, owner, receiver, brief, []))
-    await until(async () => (await tasks(room)).find(t => t.agent_id === receiver && t.state === "working"), `${alias} working`, 180000)
+    const receiverTask = await until(async () => (await tasks(room)).find(t => t.agent_id === receiver && t.state === "working"), `${alias} working`, 180000)
     await delay(3000)
     const sent = await asker.must("chariox.send_agent_message", { agent: receiver, message: `What is 2+2? (${variant})`, reply_requested: true, idempotency_key: `ask-${variant}` })
     const source = `agent-event-${receiver}-${sent.sequence}`
@@ -208,15 +303,16 @@ async function replyCells(variants) {
     const outline = (await k.rpc({ GetSessionHistoryOutline: { session_id: room, agent_ids: [receiver], latest_prompt_count: 4, include_prefetched_content: true } })).SessionHistoryOutline
     save(`${variant}-receiver-history.json`, outline)
     // What the receiver really did: its chariox tool calls, in order, from its history.
-    const called = chariToolCalls(outline)
-    const followed = variant === "515" ? called.includes("events_ack") : !called.includes("events_ack")
+    const check = verifyReplyScript(outline, { variant, sequence: sent.sequence, promptId: receiverTask.prompt_id })
+    const called = check.called
+    const followed = check.followed
     const reply = occurrences.find(o => o.occurrence_id === `reply-terminal-${sent.sequence}`)
     const publicAnswer = reply?.public_answer ?? ""
     const outcome = !reply ? "open" : publicAnswer.includes(answer) ? "answered" : publicAnswer.includes("no_answer") || publicAnswer.includes("No answer") ? "no_answer" : "other"
     const seen = askerEvents.filter(e => JSON.stringify(e).includes(source) || JSON.stringify(e).includes(answer)).map(e => ({ sequence: e.sequence, kind: e.kind, text: JSON.stringify(e.payload ?? e).slice(0, 400) }))
     const expected = variant === "31b" ? "no_answer" : "answered"
-    save(`${variant}.json`, { receiver, sent, source, request, occurrences, obligation, askerEvents: seen, outcome, expected, receiver_called: called })
-    verdict(`${cell}-${variant}`, followed && outcome === expected, { outcome, expected, receiver_called: called, receiver_followed_script: followed, request_state: request?.state, obligation_status: obligation?.status, asker_saw: seen.map(e => e.kind) })
+    save(`${variant}.json`, { receiver, sent, source, request, occurrences, obligation, askerEvents: seen, outcome, expected, receiver_called: called, receiver_read_request: check.readExactRequest, receiver_ack_ok: check.ackOk })
+    verdict(`${cell}-${variant}`, followed && outcome === expected, { outcome, expected, receiver_called: called, receiver_read_request: check.readExactRequest, receiver_ack_ok: check.ackOk, receiver_followed_script: followed, request_state: request?.state, obligation_status: obligation?.status, asker_saw: seen.map(e => e.kind) })
   }
 }
 
@@ -275,20 +371,48 @@ async function dismissCell() {
   const kidNode = JSON.stringify(tree).includes(kidId) ? tree : null
   const cardAfter = (await session(card.room)).active_interactions?.find(c => c.id === card.id) ?? null
   save("684.json", { decision, card, dismissed, first, second, after, tree: kidNode, cardAfter })
-  verdict("684", dismissed.InteractionResponded?.outcome === "answered" && first.ok && first.value?.acknowledged === decision.sequence, { dismissed: dismissed.InteractionResponded?.outcome, first: first.ok ? first.value : first.error, second: second.ok ? second.value : second.error, event_after: after && { state: after.state, needs_answer: after.needs_answer } })
+  verdict("684", verifyDismissOutcome({ dismissed, first, second, sequence: decision.sequence, after, cardAfter }), { dismissed: dismissed.InteractionResponded?.outcome, first: first.ok ? first.value : first.error, second: second.ok ? second.value : second.error, event_after: after && { state: after.state, needs_answer: after.needs_answer } })
 }
 
-try {
-  if (cell === "31") await replyCells(["31a", "31b"])
-  else if (cell === "515") await replyCells(["515"])
-  else if (cell === "780") await ackCell()
-  else await dismissCell()
-} catch (error) {
-  exitCode = 1
-  k.note("drill-error", { message: String(error?.stack ?? error).slice(0, 2000) })
-} finally {
-  for (const c of clients) await c.close().catch(() => {})
-  await k.stop()
-}
+const { caughtError } = await runDrillLifecycle({
+  start: async () => {
+    k = await startDrillKernel({
+      label: `rad${cell}`, binary: kernelBinary, stateRoot, evidence,
+      extraEnv: { CHARIOX_PROVIDER_DEV_STUB: "1", CHARIOX_ROOM_AGENT_TOOLS: "1" },
+    })
+    home = k.env.CHARIOX_HOME
+    save = (name, value) => writeFileSync(join(evidence, name), JSON.stringify(value, null, 1) + "\n", { mode: 0o600 })
+    verdict = (name, pass, data = {}) => { results.push({ cell: name, result: pass ? "PASS" : "FAIL", ...data }); save("results.json", results); k.note(`cell ${name} ${pass ? "PASS" : "FAIL"}`, data) }
+    query = sql => JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", join(home, "state.db"), sql]).toString() || "[]")
+    session = async room => (await k.rpc({ GetSessionState: { session_id: room } })).SessionState.session
+    tasks = async room => (await session(room)).agent_work ?? []
+    return k
+  },
+  setup: async () => {
+    writeFileSync(join(home, "config.toml"), `[credential_vault]\nbackend = "chariox_encrypted"\npath = "${home}/vault.json"\nunlock_policy = "kernel_init"\n[workflow]\nsession_default_max_agents = 64\n[state]\npath = "${home}/state.db"\n`, { mode: 0o600 })
+    await k.coldRestart()
+    const builtFrom = join(dirname(kernelBinary), "HEAD")
+    writeFileSync(join(evidence, "driver.mjs"), readFileSync(new URL(import.meta.url)))
+    writeFileSync(join(evidence, "provenance.json"), JSON.stringify({ cell, model, kernel_sha256: createHash("sha256").update(readFileSync(kernelBinary)).digest("hex"), built_from: existsSync(builtFrom) ? readFileSync(builtFrom, "utf8").trim() : null }, null, 1) + "\n")
+  },
+  run: async () => {
+    if (cell === "31") await replyCells(["31a", "31b"])
+    else if (cell === "515") await replyCells(["515"])
+    else if (cell === "780") await ackCell()
+    else await dismissCell()
+  },
+  onError: (kernel, error) => {
+    kernel.note("drill-error", { message: String(error?.stack ?? error).slice(0, 2000) })
+  },
+  closeClients: async () => {
+    for (const c of clients) await c.close().catch(() => {})
+  },
+})
+const exitCode = computeExitCode(results, caughtError)
 console.log(JSON.stringify(results))
 process.exit(exitCode)
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main()
+}
