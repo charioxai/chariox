@@ -1535,8 +1535,14 @@ while IFS= read -r line; do :; done
         }
     }
 
-    /// A run whose real Claude child is in a long turn, and that child's pid.
-    fn claude_run_in_a_turn(run_id: &str) -> (RuntimeProviderRun, ProviderRunRuntimeRegistry, u32) {
+    /// A run whose real Claude child is in a long turn, and that child's process identity.
+    fn claude_run_in_a_turn(
+        run_id: &str,
+    ) -> (
+        RuntimeProviderRun,
+        ProviderRunRuntimeRegistry,
+        crate::runtime::kernel_access::process::ProcessIdentity,
+    ) {
         let run = RuntimeProviderRun::new(
             run_id,
             &LaunchProviderRequest::new("s", "claude", "claude", "default", "default"),
@@ -1566,17 +1572,99 @@ while IFS= read -r line; do :; done
         .unwrap();
         let registry = ProviderRunRuntimeRegistry::default();
         registry.insert_claude_runtime(run.id().into(), binding.state);
-        let pid = registry.claude_process_identities()[0].1.pid;
-        (run, registry, pid)
+        let identity = registry.claude_process_identities()[0].1.clone();
+        (run, registry, identity)
     }
 
-    /// Ends the test's Claude child by its exact pid, whatever the test left.
-    struct EndChild(u32);
+    /// Identity-checked cleanup guard for a test's Claude child process.
+    struct EndChild {
+        identity: crate::runtime::kernel_access::process::ProcessIdentity,
+        signals: crate::runtime::owned_process_signals::OwnedProcessSignals,
+        reaped: bool,
+    }
+
+    impl EndChild {
+        fn capture(identity: crate::runtime::kernel_access::process::ProcessIdentity) -> Self {
+            assert!(
+                identity.alive(),
+                "fixture Claude child must be alive when capturing its witness"
+            );
+            let signals =
+                crate::runtime::owned_process_signals::OwnedProcessSignals::for_pid(identity.pid)
+                    .expect("fixture Claude child witness should be captured while alive");
+            Self {
+                identity,
+                signals,
+                reaped: false,
+            }
+        }
+
+        fn wait_exited(&mut self, timeout: std::time::Duration) {
+            let pid = self.identity.pid as libc::pid_t;
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let mut status = 0;
+                let res = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                if res > 0 {
+                    self.reaped = true;
+                    assert!(
+                        self.identity.exited(),
+                        "reaped Claude child identity should report exited"
+                    );
+                    return;
+                }
+                if res == -1 {
+                    let error = std::io::Error::last_os_error();
+                    match error.raw_os_error() {
+                        Some(libc::EINTR) => continue,
+                        Some(libc::ECHILD) => {
+                            self.reaped = true;
+                            assert!(
+                                self.identity.exited(),
+                                "waitpid returned ECHILD while the original Claude process still appeared alive"
+                            );
+                            return;
+                        }
+                        _ => panic!("waitpid({pid}) failed with unexpected error: {error}"),
+                    }
+                }
+                assert_eq!(res, 0, "unexpected waitpid return value: {res}");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the deleted agent's Claude process still runs during the prepared reload"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+
     impl Drop for EndChild {
         fn drop(&mut self) {
-            unsafe {
-                libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
-                libc::waitpid(self.0 as libc::pid_t, std::ptr::null_mut(), 0);
+            if self.reaped {
+                return;
+            }
+            if !self.identity.exited() {
+                let _ = self.signals.kill_owned_processes();
+            }
+            let pid = self.identity.pid as libc::pid_t;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let mut status = 0;
+                let res = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                if res > 0 {
+                    self.reaped = true;
+                    break;
+                }
+                if res == -1 {
+                    match std::io::Error::last_os_error().raw_os_error() {
+                        Some(libc::EINTR) => continue,
+                        _ => break,
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
     }
@@ -1584,8 +1672,8 @@ while IFS= read -r line; do :; done
     #[test]
     fn a_claude_turn_handed_over_to_a_hot_reload_outlives_the_runs_retirement() {
         crate::test_support::isolated_env_test!();
-        let (run, registry, pid) = claude_run_in_a_turn("handed-over-turn");
-        let _end = EndChild(pid);
+        let (run, registry, identity) = claude_run_in_a_turn("handed-over-turn");
+        let end = EndChild::capture(identity);
 
         // The kernel stops for a prepared hot reload: the run's termination hands the running
         // turn over, and the actor then clears the run as for any stop.
@@ -1607,39 +1695,116 @@ while IFS= read -r line; do :; done
         std::thread::sleep(std::time::Duration::from_millis(500));
         let mut status = 0;
         assert_eq!(
-            unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) },
+            unsafe { libc::waitpid(end.identity.pid as libc::pid_t, &mut status, libc::WNOHANG) },
             0,
             "the handed-over Claude process keeps running for the next program"
+        );
+        assert!(
+            end.identity.alive(),
+            "the original handed-over Claude process is still alive"
         );
         drop(prepared);
     }
 
-    // Review P1 on #1873: a prepared reload still serves requests for a moment. Deleting an
-    // agent then is a stop, not a handover, so its Claude turn ends with it.
+    // Review P1 & P2 on #1873: a prepared reload still serves requests for a moment. Deleting an
+    // agent through DestroyAgent is a stop, not a handover, so its Claude turn ends with it.
     #[test]
     fn an_agent_deleted_while_a_reload_is_prepared_ends_its_claude_turn() {
         crate::test_support::isolated_env_test!();
-        let (run, registry, pid) = claude_run_in_a_turn("deleted-during-reload");
-        let _end = EndChild(pid);
-
-        let prepared = crate::hot_reload::PreparedForTests::new();
-        super::super::command_execution::execute_terminate_command(
-            &registry,
-            run.clone(),
-            super::super::RunEnding::Ended,
-        )
-        .unwrap();
-        registry.clear_runtime(run.id(), false);
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut status = 0;
-        while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the deleted agent's Claude process still runs during the prepared reload"
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime should build");
+        rt.block_on(async {
+            let worktree = crate::test_support::TestWorktree::new("claude-delete-during-reload");
+            let mut app =
+                crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+                    .expect("daemon should boot");
+            let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(worktree.session_request())
+                .expect("session should be created");
+            let session_id = session.id().to_string();
+            let agent_id = agent.id().to_string();
+            let launch =
+                LaunchProviderRequest::new(&session_id, "claude", "claude", "default", "default")
+                    .with_agent_id(&agent_id);
+            let mut run = RuntimeProviderRun::new(
+                "deleted-during-reload",
+                &launch,
+                ProviderLaunchResult {
+                    endpoint_mode: AgentEndpointMode::External,
+                    process_label: "fixture-pipe".into(),
+                    pty_target: None,
+                    pty_program: Some("/bin/sh".into()),
+                    pty_args: vec!["-c".into(), "while IFS= read -r line; do :; done".into()],
+                    pty_env: Default::default(),
+                    pty_env_remove: vec![],
+                    working_directory: Some(worktree.path().to_path_buf()),
+                    structured_endpoint: Some("stdio://claude".into()),
+                },
             );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        drop(prepared);
+            run.mark_running();
+            app.providers_mut().insert_run_for_test(run.clone());
+            app.update_provider_run_projection(run.clone());
+            let mut binding = crate::provider::initialize_claude_runtime(&run).unwrap();
+            crate::provider::claude_runtime::submit_claude_prompt(
+                &run,
+                &mut binding.state,
+                &crate::prompt_assembly::PromptEnvelope::new(
+                    "a long turn",
+                    "",
+                    vec![],
+                    crate::prompt_assembly::PromptManifest::current(),
+                ),
+            )
+            .unwrap();
+            app.providers()
+                .apply_runtime_binding(
+                    run.id(),
+                    crate::provider::ProviderRuntimeBinding::Claude(binding),
+                )
+                .unwrap();
+            let identity = app
+                .providers()
+                .read()
+                .launched_process_identities()
+                .into_iter()
+                .find(|(id, _)| id == run.id())
+                .expect("the live Claude run should publish its process identity")
+                .1;
+            let mut end = EndChild::capture(identity);
+
+            let app = std::sync::Arc::new(tokio::sync::Mutex::new(app));
+            let router =
+                crate::runtime::router::CommandRouter::with_interactive_capacity(app.clone(), 4);
+
+            let prepared = crate::hot_reload::PreparedForTests::new();
+            let request =
+                crate::local::LocalDaemonRequest::DestroyAgent(crate::local::DestroyAgentRequest {
+                    session_id: session_id.clone(),
+                    agent_id: agent_id.clone(),
+                });
+            let command = crate::runtime::command::KernelCommand::from_local_request(
+                "destroy-agent-during-reload",
+                None,
+                None,
+                &request,
+            );
+            let response = router
+                .dispatch(command, request)
+                .await
+                .expect("DestroyAgent should succeed during a prepared reload");
+            assert!(
+                matches!(
+                    response,
+                    crate::local::LocalDaemonResponse::AgentDestroyed { .. }
+                ),
+                "expected AgentDestroyed, got {response:?}"
+            );
+
+            end.wait_exited(std::time::Duration::from_secs(10));
+            drop(prepared);
+        });
     }
 }
