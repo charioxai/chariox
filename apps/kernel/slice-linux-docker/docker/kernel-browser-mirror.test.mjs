@@ -447,3 +447,34 @@ test('MP-08/MP-10/MP-11: an App capture waits for a successful DOM input before 
  input.resolve();await editing;await new Promise(resolve=>setImmediate(resolve));assert(saving);assert.equal(published,false);
  commit.resolve();await packet;assert(published);
 });
+
+test('V2/V3: v2 subscribe marks activeTarget knownVisible and honors 500ms inline_wait_ms cap', async () => {
+  const { service, host } = fixture();
+  const holdOpts = [];
+  host.activeTarget = 'target';
+  host.browser.documentIdsByTarget = new Map([['target', 'd']]);
+  host.browser.inputCapture = {
+    async hold(_conn, _sessionId, opts) {
+      holdOpts.push(opts);
+      return async () => {};
+    },
+  };
+  let releaseEarly;
+  service.v2.begin = (stream) => {
+    stream.earlyPolicy = host.protection;
+    stream.earlyLayout = service.v2.layoutKey(stream.tab_id);
+    stream.early = new Promise(resolve => { releaseEarly = resolve; });
+    setTimeout(() => releaseEarly({ wire: 2, sequence: 1, reset: true }), 320);
+  };
+  try {
+    const sub = await service.subscribe(
+      { tab_id: 't', generation: 1, device_scale_factor: 1, wire: 2, inline_initial_packet: true, inline_wait_ms: 500 },
+      'a',
+    );
+    assert.deepEqual(holdOpts, [{ knownVisible: true }], 'activeTarget subscribe skips redundant visibility probes');
+    assert.equal(sub.initial_packet?.sequence, 1, 'inline_wait_ms cap allows 320ms snapshot to return inline within 500ms');
+  } finally {
+    clearInterval(service.expiry);
+    service.clear();
+  }
+});

@@ -99,7 +99,7 @@ export class MirrorService {
         return tab.document_id;
       };
       await current();
-      const releaseRender=await this.host.browser.inputCapture.hold(connection,sessionId,{knownVisible:command._known_visible===true});
+      const releaseRender=await this.host.browser.inputCapture.hold(connection,sessionId,{knownVisible:command._known_visible===true||tab.target_id===this.host.activeTarget});
       try{const initialDocument=await current();this.streams.set(subscription_id,this.v2.stream({id:subscription_id,scope,audience,tab_id:tab.tab_id,expires:Date.now()+lifetime,policy:null,releaseRender,initialDocument,density:command.device_scale_factor,fontRequirements:command.font_requirements===true,fontAbsent:command.font_absent===true,viewportFirst:command.viewport_first===true,visitedLinks:command.visited_links===true,layoutDelta:command.layout_delta===true,navigationPreview:command.navigation_preview===true&&featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY')}));}
 
       catch(error){await releaseRender().catch(()=>{});throw error;}
@@ -108,7 +108,7 @@ export class MirrorService {
       let initial_packet;
       if(command.inline_initial_packet===true&&stream.early){
         const early=stream.early;
-        const inlineWaitMs=Number.isFinite(command.inline_wait_ms)?Math.max(0,Math.min(250,Math.floor(command.inline_wait_ms))):250;
+        const inlineWaitMs=Number.isFinite(command.inline_wait_ms)?Math.max(0,Math.min(500,Math.floor(command.inline_wait_ms))):500;
         let timer;
         const settled=inlineWaitMs>0?await Promise.race([early.catch(()=>null),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),inlineWaitMs);})]):null;
         clearTimeout(timer);
