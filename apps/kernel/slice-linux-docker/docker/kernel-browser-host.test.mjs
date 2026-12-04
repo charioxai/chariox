@@ -610,10 +610,15 @@ test("MD-4 reviewer R3: discovery and legacy restoration stay within the durable
 
 test("F-5 a restarted browser opens at the size its last viewer gave the window, before any viewer attaches", () => using(async ({ host, chromium, connection }, root) => {
   const opened = await host.request({ op: "open", url: "https://example.com/kept" });
-  const send = connection.send, bounds = { width: 1280, height: 888, windowState: "normal" }, moves = [];
+  const send = connection.send, bounds = { width: 1280, height: 888, windowState: "normal" }, keepaliveBounds = { width: 1280, height: 921, windowState: "normal" }, moves = [];
   connection.send = async (method, params, session) => {
-    if (method === "Browser.getWindowForTarget") return { windowId: 7, bounds: { ...bounds } };
-    if (method === "Browser.setWindowBounds") { moves.push(params.bounds); Object.assign(bounds, params.bounds); return {}; }
+    if (method === "Browser.getWindowForTarget") return fixture.popups.includes(params.targetId)
+      ? { windowId: 8, bounds: { ...keepaliveBounds } }
+      : { windowId: 7, bounds: { ...bounds } };
+    if (method === "Browser.setWindowBounds") {
+      if (params.windowId === 8) { Object.assign(keepaliveBounds, params.bounds); return {}; }
+      moves.push(params.bounds); Object.assign(bounds, params.bounds); return {};
+    }
     if (method === "Page.getLayoutMetrics") return { cssVisualViewport: { scale: 1, zoom: 1, pageX: 0, pageY: 0 }, cssLayoutViewport: { clientWidth: bounds.width, clientHeight: bounds.height - 88 } };
     return send(method, params, session);
   };
@@ -627,6 +632,7 @@ test("F-5 a restarted browser opens at the size its last viewer gave the window,
   const recovered = await host.request({ op: "start" });
   assert.deepEqual(host.pageSize(recovered.tabs.find(entry => entry.url === "https://example.com/kept").tab_id), { width: 900, height: 600 }, "the page has the viewer's size before a viewer attaches");
   assert.deepEqual(moves, [{ width: 900, height: 688 }]);
+  assert.equal(keepaliveBounds.windowState, "minimized");
 }));
 
 test("MD-3 b220: cancelled pending input never inserts text", () => using(async ({ host, sent, connection }) => {
@@ -3959,4 +3965,148 @@ test('row 548: three launches in a row that fail continue on a new Chromium obje
   assert.equal(host.chromium, replacement, 'the third failure builds a new Chromium object, as a restarted controller would have');
   await host.start(); assert.equal(host.launchFailures, 0);
   chromium.start = start;
+}));
+
+// Row 667 (popup664 2026-11-26): after a browser restart, Chrome opens the internal keepalive popup
+// at the profile's saved popup placement (e.g. 1280x921), focused and on top of the person's window.
+test('row 667: openKeepalive shrinks and minimizes the keepalive popup window, and handles unsupported CDP gracefully', () => using(async ({ host, connection, sent }) => {
+  const send = connection.send;
+  const popupBounds = { left: 1, top: 22, width: 1280, height: 921, windowState: 'maximized' };
+  const moves = [];
+  connection.send = async (method, params, session) => {
+    if (method === 'Browser.getWindowForTarget') {
+      sent.push({ method, params, session });
+      return fixture.popups.includes(params.targetId) ? { windowId: 9, bounds: { ...popupBounds } } : { windowId: 7, bounds: { width: 1280, height: 888, windowState: 'normal' } };
+    }
+    if (method === 'Browser.setWindowBounds') {
+      sent.push({ method, params, session });
+      moves.push(params);
+      if (params.windowId === 9) Object.assign(popupBounds, params.bounds);
+      return {};
+    }
+    return send(method, params, session);
+  };
+  await host.request({ op: 'start' });
+  assert.deepEqual(moves, [
+    { windowId: 9, bounds: { windowState: 'normal' } },
+    { windowId: 9, bounds: { left: 0, top: 0, width: 64, height: 64 } },
+    { windowId: 9, bounds: { windowState: 'minimized' } },
+  ]);
+  assert.equal(popupBounds.windowState, 'minimized');
+  assert.equal(popupBounds.width, 64);
+  assert.equal(popupBounds.height, 64);
+
+  // Unsupported or failing Browser.getWindowForTarget never aborts browser startup.
+  connection.send = async (method, params, session) => {
+    if (method === 'Browser.getWindowForTarget') throw new Error('unsupported');
+    return send(method, params, session);
+  };
+  await host.stop();
+  await host.request({ op: 'start' });
+  assert.ok(host.keepaliveTarget);
+}));
+
+test('row 667: cold restart minimizes the keepalive popup and activates the person tab even when tabGroups already reports it active', () => using(async ({ host, chromium, connection, sent }, root) => {
+  const send = connection.send;
+  const windows = new Map();
+  const windowOf = targetId => fixture.popups.includes(targetId) ? 9 : 7;
+  const boundsOf = id => {
+    if (!windows.has(id)) windows.set(id, id === 9 ? { left: 0, top: 0, width: 1280, height: 921, windowState: 'normal' } : { left: 0, top: 0, width: 1280, height: 888, windowState: 'normal' });
+    return windows.get(id);
+  };
+  connection.send = async (method, params, session) => {
+    if (method === 'Browser.getWindowForTarget') {
+      const windowId = windowOf(params.targetId);
+      return { windowId, bounds: { ...boundsOf(windowId) } };
+    }
+    if (method === 'Browser.setWindowBounds') {
+      sent.push({ method, params, session });
+      Object.assign(boundsOf(params.windowId), params.bounds);
+      return {};
+    }
+    return send(method, params, session);
+  };
+
+  // Case 1: saved active_tab_id matches the tab Chrome already considers active inside its backgrounded normal window.
+  await writeFile(path.join(root, 'tabs.json'), JSON.stringify({
+    generation: 2,
+    active_tab_id: 'host-tab-person-1',
+    tabs: [
+      { tab_id: 'host-tab-person-1', url: 'https://example.com/one' },
+      { tab_id: 'host-tab-person-2', url: 'https://example.com/two' },
+    ],
+  }));
+  // Simulate Chrome's tab-groups extension reporting tab 1 as active inside the unfocused normal window.
+  const reconcile = host.reconcile.bind(host);
+  host.reconcile = async options => {
+    const firstTarget = host.tabs.get('host-tab-person-1')?.target_id ?? null;
+    host.tabGroups = { active: async () => firstTarget, sync: async () => true, close() {}, keepalive: async () => {}, viewport: () => null };
+    return reconcile(options);
+  };
+  await host.request({ op: 'start' });
+  const restoredTarget = host.tabs.get('host-tab-person-1').target_id;
+  assert.equal(boundsOf(9).windowState, 'minimized', 'keepalive popup is minimized on cold restart');
+  assert.equal(boundsOf(9).width, 64);
+  assert.equal(boundsOf(9).height, 64);
+  assert.equal(boundsOf(7).windowState, 'normal', 'person window stays normal');
+  assert.ok(sent.some(call => call.method === 'Target.activateTarget' && call.params.targetId === restoredTarget),
+    'person tab is activated so the tabbed window regains OS focus over the keepalive popup');
+
+  // Case 2: saved tabs with no active_tab_id still focus a restored person tab after restart.
+  sent.length = 0;
+  windows.clear();
+  await writeFile(path.join(root, 'tabs.json'), JSON.stringify({
+    generation: 5,
+    active_tab_id: null,
+    tabs: [{ tab_id: 'host-tab-person-3', url: 'https://example.com/three' }],
+  }));
+  chromium.child.exitCode = 1;
+  host.reconcile = reconcile;
+  await host.request({ op: 'start' });
+  const fallbackTarget = host.tabs.get('host-tab-person-3').target_id;
+  assert.equal(boundsOf(9).windowState, 'minimized');
+  assert.ok(sent.some(call => call.method === 'Target.activateTarget' && call.params.targetId === fallbackTarget),
+    'first restored person tab is activated even when active_tab_id was unset');
+}));
+
+test('row 667: keepalive replacement minimizes an isolated window without touching a shared user window', () => using(async ({ host, connection, pages }) => {
+  const send = connection.send;
+  const bounds = new Map();
+  let isolatedReplacement = true;
+  const windowOf = targetId => {
+    if (fixture.popups.includes(targetId)) return 9;
+    if (isolatedReplacement && targetId === host.keepaliveTarget) return 10;
+    return 7;
+  };
+  connection.send = async (method, params, session) => {
+    if (method === 'Browser.getWindowForTarget') {
+      const windowId = windowOf(params.targetId);
+      if (!bounds.has(windowId)) bounds.set(windowId, { width: 1280, height: 921, windowState: 'normal' });
+      return { windowId, bounds: { ...bounds.get(windowId) } };
+    }
+    if (method === 'Browser.setWindowBounds') {
+      const current = bounds.get(params.windowId) ?? { width: 1280, height: 921, windowState: 'normal' };
+      bounds.set(params.windowId, { ...current, ...params.bounds });
+      return {};
+    }
+    return send(method, params, session);
+  };
+  await host.request({ op: 'start' });
+  // Subcase A: replacement opens in its own isolated window (10) -> minimized, adopted tab's window (9) untouched.
+  const firstKeepalive = host.keepaliveTarget;
+  bounds.set(9, { width: 1280, height: 888, windowState: 'normal' });
+  pages.set(firstKeepalive, { url: 'https://example.com/adopted', document_id: 'doc-adopted' });
+  await host.request({ op: 'state' });
+  assert.equal(bounds.get(10)?.windowState, 'minimized', 'isolated replacement keepalive window is minimized');
+  assert.equal(bounds.get(10)?.width, 64);
+  assert.equal(bounds.get(9)?.windowState, 'normal', 'adopted user tab window is not minimized');
+
+  // Subcase B: replacement shares the tabbed user window (7) -> must NOT minimize the person's window.
+  isolatedReplacement = false;
+  const secondKeepalive = host.keepaliveTarget;
+  bounds.set(7, { width: 1280, height: 888, windowState: 'normal' });
+  pages.set(secondKeepalive, { url: 'https://example.com/adopted-2', document_id: 'doc-adopted-2' });
+  await host.request({ op: 'state' });
+  assert.equal(bounds.get(7)?.windowState, 'normal', 'shared user window is never minimized');
+  assert.equal(bounds.get(7)?.width, 1280);
 }));
