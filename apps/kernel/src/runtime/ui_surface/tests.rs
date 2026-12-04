@@ -334,6 +334,38 @@ fn the_target_is_the_named_screen_else_the_origin_else_the_only_open_one() {
 }
 
 #[test]
+fn a_kind_is_matched_per_tab_like_a_name() {
+    let surfaces = UiSurfaces::default();
+    let _desk = open(&surfaces, "desk", "client-a");
+    let _phone = open(&surfaces, "phone", "client-a");
+    let _tablet = open(&surfaces, "tablet", "client-a");
+    let desk = surfaces
+        .register(&ui_client("client-a"), registration("desk", "Mac · Chrome", UiSurfaceKind::Desktop, 30))
+        .unwrap();
+    let phone = surfaces
+        .register(&ui_client("client-a"), registration("phone", "iPhone", UiSurfaceKind::Phone, 20))
+        .unwrap();
+    let tablet = surfaces
+        .register(&ui_client("client-a"), registration("tablet", "Mac · Chrome", UiSurfaceKind::Tablet, 10))
+        .unwrap();
+    let target = |value: Value| -> UiTarget { serde_json::from_value(value).unwrap() };
+
+    assert_eq!(resolve(&surfaces, &target(json!({"kind": "phone"})), None).unwrap(), phone, "a phone tab behind the front tab");
+    assert_eq!(resolve(&surfaces, &target(json!({"kind": "desktop"})), None).unwrap(), desk);
+    assert_eq!(
+        resolve(&surfaces, &target(json!({"name": "Mac · Chrome", "kind": "tablet"})), None).unwrap(),
+        tablet,
+        "the tab matching both name and kind, not the front tab of that name"
+    );
+    assert_eq!(
+        resolve(&surfaces, &target(json!({"name": "iPhone", "kind": "desktop"})), None).unwrap_err().code,
+        "UI_CLIENT_NOT_OPEN",
+        "no tab is both"
+    );
+    assert_eq!(resolve(&surfaces, &UiTarget::default(), None).unwrap(), desk, "unnamed: the front tab");
+}
+
+#[test]
 fn only_a_persons_connection_gives_a_prompt_an_origin() {
     use crate::local::{KernelConnectionClass, LocalDaemonRequest, SubmitPromptRequest};
     use crate::runtime::command::KernelCaller;

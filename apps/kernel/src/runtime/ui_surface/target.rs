@@ -41,15 +41,17 @@ impl UiTarget {
         format!("the screen {}", parts.join(", "))
     }
 
+    /// Whether a tab is one the target names: its name and its kind, where given.
+    fn names_tab(&self, surface: &Surface) -> bool {
+        self.name
+            .as_ref()
+            .is_none_or(|name| surface.name.trim().eq_ignore_ascii_case(name.trim()))
+            && self.kind.is_none_or(|kind| kind == surface.kind)
+    }
+
     fn matches(&self, client: &OpenClient<'_>) -> bool {
         self.client.as_ref().is_none_or(|wanted| wanted == client.id)
-            && self.kind.is_none_or(|kind| kind == client.front.kind)
-            && self.name.as_ref().is_none_or(|name| {
-                client
-                    .surfaces
-                    .iter()
-                    .any(|surface| surface.name.trim().eq_ignore_ascii_case(name.trim()))
-            })
+            && client.surfaces.iter().any(|surface| self.names_tab(surface))
     }
 }
 
@@ -191,17 +193,13 @@ impl UiSurfaces {
                 }
             }
         };
-        // A name picks that tab among the client's tabs; otherwise its most recently focused tab.
-        let surface = target
-            .name
-            .as_ref()
-            .and_then(|name| {
-                chosen
-                    .surfaces
-                    .iter()
-                    .filter(|surface| surface.name.trim().eq_ignore_ascii_case(name.trim()))
-                    .max_by_key(|surface| surface.focused_at_ms)
-            })
+        // The most recently focused of the client's tabs the target names (by name and kind); with neither, its
+        // most recently focused tab.
+        let surface = chosen
+            .surfaces
+            .iter()
+            .filter(|surface| target.names_tab(surface))
+            .max_by_key(|surface| surface.focused_at_ms)
             .copied()
             .unwrap_or(chosen.front);
         Ok(surface.id.clone())
