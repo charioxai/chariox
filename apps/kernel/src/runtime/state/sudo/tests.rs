@@ -1468,10 +1468,14 @@ async fn the_sudo_card_states_scope_and_lifetime_for_each_room_configuration() {
         );
         let (scope, request) = prompt.message.split_once("\n\n").unwrap();
         assert!(
-            scope.starts_with("Sudo allows critical approvals across this kernel ")
+            !scope.contains("critical approvals")
+                && scope.starts_with(
+                    "Sudo covers privileged operations and covered provider gates across this kernel "
+                )
                 && scope.contains(lifetime)
                 && scope.contains("the window expires or the owner revokes it")
-                && scope.ends_with("Unrelated prompts stay outside it."),
+                && scope.contains("The owner still answers approval cards")
+                && scope.ends_with("unrelated prompts stay outside it."),
             "room tools {room_tools}: {scope}"
         );
         assert!(request.starts_with("Agent: "), "{request}");
