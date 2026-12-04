@@ -165,6 +165,7 @@ struct Inner {
     /// 1011); attached once when the kernel starts.
     routing_host: crate::runtime::app_event_routing_broker::RoutingHostSlot,
     store: DurableKernelStateStore,
+    folder_grants: crate::runtime::app_folder_grants::AppFolderGrantsControl,
     publisher: AppWorkerPublisher,
     admission: Arc<Semaphore>,
     preparation: Arc<Semaphore>,
@@ -269,12 +270,14 @@ impl AppLifecycleService {
         store: DurableKernelStateStore,
         admission: Arc<Semaphore>,
         publisher: AppWorkerPublisher,
+        folder_grants: crate::runtime::app_folder_grants::AppFolderGrantsControl,
     ) -> Self {
         Self(Arc::new(Inner {
             http_limits: Arc::new(crate::runtime::app_http::HttpLimits::default()),
             event_config: EventConfig::default(),
             routing_host: Default::default(),
             store,
+            folder_grants,
             publisher,
             admission,
             preparation: Arc::new(Semaphore::new(1)),

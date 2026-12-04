@@ -125,6 +125,9 @@ impl AppControlService {
             store.clone(),
             admission.clone(),
         );
+        let folder_grants = super::app_folder_grants::AppFolderGrantsControl::new(
+            store.path().with_extension("app-folder-grants.sqlite"),
+        );
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let workers = workers::ActiveWorkers::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -132,6 +135,7 @@ impl AppControlService {
             store.clone(),
             admission.clone(),
             AppWorkerPublisher::new(workers.clone(), event_pump.clone()),
+            folder_grants.clone(),
         );
         let preparation = super::app_package_preparation::AppPackagePreparation::new(
             store.clone(),
@@ -148,9 +152,6 @@ impl AppControlService {
         );
         let request_receipts = request_receipts::AppRequestReceipts::new(
             store.path().with_extension("app-command-results.jsonl"),
-        );
-        let folder_grants = super::app_folder_grants::AppFolderGrantsControl::new(
-            store.path().with_extension("app-folder-grants.sqlite"),
         );
         Self {
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]

@@ -8,25 +8,28 @@ use crate::local::{
 };
 
 const PAGE: usize = 64;
+const MAX_CARD_RETRIES: usize = 5;
 
 pub(crate) fn folder_request_interaction_id(operation_id: &str) -> String {
     format!("app_folder_request_{operation_id}")
 }
 
-pub(crate) struct FolderRequestCardSpec {
-    pub owner: String,
-    pub installation_id: String,
-    pub session_id: String,
-    pub operation_id: String,
-    pub reason: String,
-    pub suggested_path: Option<String>,
-    pub mode: AppFolderAccessMode,
+struct FolderRequestCardSpec {
+    owner: String,
+    installation_id: String,
+    app_name: String,
+    session_id: String,
+    operation_id: String,
+    reason: String,
+    suggested_path: Option<String>,
+    mode: AppFolderAccessMode,
 }
 
 impl KernelRuntimeState {
     /// Surfaces any pending durable folder-access requests as kernel-owned
     /// interaction cards (`card_action`) in the owner's active session.
     pub(super) async fn app_folder_request_pass(&self) {
+        self.close_ended_folder_request_prompts().await;
         let folder_grants = self.app_control().folder_grants().clone();
         let Ok(Ok(pending)) =
             tokio::task::spawn_blocking(move || folder_grants.pending_requests(PAGE)).await
@@ -34,12 +37,53 @@ impl KernelRuntimeState {
             return;
         };
         for req in pending {
+            let store = self.owned.durable_state_store.clone();
+            let owner_lookup = req.owner_id.clone();
+            let inst_lookup = req.installation_id.clone();
+            let active_name = tokio::task::spawn_blocking(move || {
+                store
+                    .get_app_installation(&owner_lookup, &inst_lookup)
+                    .ok()
+                    .and_then(|inst| {
+                        let active = inst.active?;
+                        let display = active
+                            .release
+                            .display_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or(inst.app_id);
+                        Some(display)
+                    })
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(app_name) = active_name else {
+                // Installation was uninstalled or has no active release: decline stale request.
+                let fg = self.app_control().folder_grants().clone();
+                let owner_decline = req.owner_id.clone();
+                let inst_decline = req.installation_id.clone();
+                let op_decline = req.operation_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    fg.decline_request(
+                        &owner_decline,
+                        &inst_decline,
+                        &op_decline,
+                        crate::session::unix_epoch_ms(),
+                    )
+                })
+                .await;
+                continue;
+            };
             let Some(session_id) = self.validation_session(&req.owner_id) else {
                 continue;
             };
             self.admit_folder_request_card(FolderRequestCardSpec {
                 owner: req.owner_id,
                 installation_id: req.installation_id,
+                app_name,
                 session_id,
                 operation_id: req.operation_id,
                 reason: req.reason,
@@ -50,10 +94,42 @@ impl KernelRuntimeState {
         }
     }
 
+    async fn close_ended_folder_request_prompts(&self) {
+        for (operation_id, session) in self.app_control().shown_validation_prompts("folder-pick-") {
+            let fg = self.app_control().folder_grants().clone();
+            let id = operation_id.clone();
+            let pending = tokio::task::spawn_blocking(move || fg.is_request_pending(&id)).await;
+            if matches!(pending, Ok(Ok(false))) {
+                let _ = self
+                    .timeout_runtime_interaction(
+                        &session,
+                        &folder_request_interaction_id(&operation_id),
+                    )
+                    .await;
+                self.app_control().end_validation_prompt(&operation_id);
+            }
+        }
+    }
+
+    pub(super) async fn close_folder_request_prompts(&self, operation_ids: &[String]) {
+        for operation_id in operation_ids {
+            if let Some(session) = self.app_control().validation_prompt_session(operation_id) {
+                let _ = self
+                    .timeout_runtime_interaction(
+                        &session,
+                        &folder_request_interaction_id(operation_id),
+                    )
+                    .await;
+                self.app_control().end_validation_prompt(operation_id);
+            }
+        }
+    }
+
     async fn admit_folder_request_card(&self, spec: FolderRequestCardSpec) {
         let FolderRequestCardSpec {
             owner,
             installation_id,
+            app_name,
             session_id,
             operation_id,
             reason,
@@ -63,111 +139,161 @@ impl KernelRuntimeState {
         let card = crate::runtime::state::runtime_interaction_owned_state::app_folder_request_card(
             &operation_id,
             &installation_id,
+            &app_name,
             &reason,
             suggested_path,
             mode,
         );
-        if self
+        if !self
             .app_control()
             .begin_validation_prompt(&operation_id, &owner)
         {
-            self.app_control()
-                .show_validation_prompt(&operation_id, &session_id);
-            match self
-                .create_kernel_operation_interaction(
-                    crate::runtime::state::InteractionSurface::named("card_action"),
-                    &session_id,
-                    &owner,
-                    card,
-                )
-                .await
-            {
-                Ok(receiver) => {
-                    let runtime = self.clone();
-                    let op_bg = operation_id.clone();
-                    let owner_bg = owner.clone();
-                    let inst_bg = installation_id.clone();
-                    tokio::spawn(async move {
-                        if let Ok(resolution) = receiver.await {
-                            if resolution.status == "answered" {
-                                let fg = runtime.app_control().folder_grants().clone();
-                                match resolution.choice_id.as_deref() {
-                                    Some("decline") => {
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            fg.decline_request(
-                                                &owner_bg,
-                                                &inst_bg,
-                                                &op_bg,
-                                                crate::session::unix_epoch_ms(),
-                                            )
-                                        })
-                                        .await;
-                                    }
-                                    Some("approve_folder") => {
-                                        if let Some(reply_path) = resolution.reply {
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                fg.grant_folder(
-                                                    &owner_bg,
-                                                    &inst_bg,
-                                                    Some(&op_bg),
-                                                    &reply_path,
-                                                    mode,
-                                                    crate::session::unix_epoch_ms(),
-                                                )
-                                            })
-                                            .await;
-                                        }
-                                    }
-                                    _ => {}
-                                }
+            return;
+        }
+        self.app_control()
+            .show_validation_prompt(&operation_id, &session_id);
+        let initial_receiver = match self
+            .create_kernel_operation_interaction(
+                crate::runtime::state::InteractionSurface::named("card_action"),
+                &session_id,
+                &owner,
+                card,
+            )
+            .await
+        {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    operation_id = %operation_id,
+                    "app folder request card admission failed"
+                );
+                self.app_control().end_validation_prompt(&operation_id);
+                return;
+            }
+        };
+
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let mut receiver = initial_receiver;
+            let mut retries = 0usize;
+            while let Ok(resolution) = receiver.await {
+                if resolution.status != "answered" {
+                    break;
+                }
+                match resolution.choice_id.as_deref() {
+                    Some("decline") => {
+                        let fg = runtime.app_control().folder_grants().clone();
+                        let (o, i, op) =
+                            (owner.clone(), installation_id.clone(), operation_id.clone());
+                        let _ = tokio::task::spawn_blocking(move || {
+                            fg.decline_request(&o, &i, &op, crate::session::unix_epoch_ms())
+                        })
+                        .await;
+                        break;
+                    }
+                    Some("approve_folder") => {
+                        // Verify the App installation is still active before granting.
+                        let store = runtime.owned.durable_state_store.clone();
+                        let (o_check, i_check) = (owner.clone(), installation_id.clone());
+                        let still_active = tokio::task::spawn_blocking(move || {
+                            store
+                                .get_app_installation(&o_check, &i_check)
+                                .ok()
+                                .is_some_and(|inst| inst.active.is_some())
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !still_active {
+                            let fg = runtime.app_control().folder_grants().clone();
+                            let (o, i, op) =
+                                (owner.clone(), installation_id.clone(), operation_id.clone());
+                            let _ = tokio::task::spawn_blocking(move || {
+                                fg.decline_request(&o, &i, &op, crate::session::unix_epoch_ms())
+                            })
+                            .await;
+                            break;
+                        }
+
+                        let reply_path = resolution.reply.unwrap_or_default();
+                        let fg = runtime.app_control().folder_grants().clone();
+                        let (o, i, op, path_for_grant) = (
+                            owner.clone(),
+                            installation_id.clone(),
+                            operation_id.clone(),
+                            reply_path.clone(),
+                        );
+                        let grant_result = tokio::task::spawn_blocking(move || {
+                            fg.grant_folder_detailed(
+                                &o,
+                                &i,
+                                Some(&op),
+                                &path_for_grant,
+                                mode,
+                                crate::session::unix_epoch_ms(),
+                            )
+                        })
+                        .await;
+                        let err = match grant_result {
+                            Ok(Ok(_)) => break,
+                            Ok(Err(err))
+                                if matches!(
+                                    err.code,
+                                    AppRequestErrorCode::NotFound | AppRequestErrorCode::Conflict
+                                ) =>
+                            {
+                                break;
+                            }
+                            Ok(Err(err)) => err.message,
+                            Err(_) => {
+                                "Could not save the folder grant because kernel storage is unavailable. Try again."
+                                    .to_string()
+                            }
+                        };
+                        tracing::warn!(
+                            operation_id = %operation_id,
+                            reason = %err,
+                            "folder request card approval rejected"
+                        );
+                        if retries >= MAX_CARD_RETRIES {
+                            break;
+                        }
+                        retries += 1;
+                        let retry_card =
+                            crate::runtime::state::runtime_interaction_owned_state::app_folder_request_card(
+                                &operation_id,
+                                &installation_id,
+                                &app_name,
+                                &reason,
+                                (!reply_path.trim().is_empty()).then_some(reply_path),
+                                mode,
+                            )
+                            .showing_problem(&err);
+                        match runtime
+                            .create_kernel_operation_interaction(
+                                crate::runtime::state::InteractionSurface::named("card_action"),
+                                &session_id,
+                                &owner,
+                                retry_card,
+                            )
+                            .await
+                        {
+                            Ok(next_receiver) => receiver = next_receiver,
+                            Err(admit_err) => {
+                                tracing::warn!(
+                                    %admit_err,
+                                    operation_id = %operation_id,
+                                    "folder request card retry admission failed"
+                                );
+                                break;
                             }
                         }
-                        runtime.app_control().end_validation_prompt(&operation_id);
-                    });
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        operation_id = %operation_id,
-                        "app folder request card admission failed"
-                    );
-                    self.app_control().end_validation_prompt(&operation_id);
+                    }
+                    _ => break,
                 }
             }
-        }
-    }
-
-    /// Registers a pending `host.pick_folder` request and admits its kernel-owned
-    /// interaction card (`card_action`) into the owner's session.
-    #[cfg(test)]
-    pub(crate) async fn request_app_folder_access(
-        &self,
-        spec: FolderRequestCardSpec,
-    ) -> Result<crate::local::AppFolderGrantRequestSummary, AppRequestErrorCode> {
-        let folder_grants = self.app_control().folder_grants().clone();
-        let permit = self.app_control().try_admit()?;
-        let op_clone = spec.operation_id.clone();
-        let owner_clone = spec.owner.clone();
-        let inst_clone = spec.installation_id.clone();
-        let reason_clone = spec.reason.clone();
-        let mode = spec.mode;
-        let summary = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            folder_grants.create_pending_request(
-                &owner_clone,
-                &inst_clone,
-                &op_clone,
-                &reason_clone,
-                mode,
-                crate::session::unix_epoch_ms(),
-            )
-        })
-        .await
-        .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
-
-        self.admit_folder_request_card(spec).await;
-
-        Ok(summary)
+            runtime.app_control().end_validation_prompt(&operation_id);
+        });
     }
 
     pub(super) async fn list_app_folder_grants(

@@ -589,14 +589,17 @@ impl KernelRuntimeState {
             let folder_grants = self.app_control().folder_grants().clone();
             let fg_owner = view_owner.clone();
             let fg_inst = view_installation.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let declined_operation_ids = tokio::task::spawn_blocking(move || {
                 folder_grants.revoke_for_installation(
                     &fg_owner,
                     &fg_inst,
                     crate::session::unix_epoch_ms(),
                 )
             })
-            .await;
+            .await
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
+            self.close_folder_request_prompts(&declined_operation_ids)
+                .await;
         }
         let crate::durable_state::apps::AppRegistryOutcome::Installation(mut installation) =
             outcome

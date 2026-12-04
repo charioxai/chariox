@@ -331,11 +331,12 @@ async fn open_app_external_files_admits_usable_grants_and_enforces_owner_and_lim
 async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_path() {
     use crate::local::{
         AppFolderAccessMode, AppFolderGrantStatus, AppFolderRequestPresentation,
-        AppRequestErrorCode, DeclineAppFolderRequest, GrantAppFolderRequest,
-        ListAppFolderGrantsRequest, LocalDaemonRequest, LocalDaemonResponse,
-        RevokeAppFolderGrantRequest,
+        AppRequestErrorCode, DeclineAppFolderRequest, ListAppFolderGrantsRequest,
+        LocalDaemonRequest, LocalDaemonResponse, RevokeAppFolderGrantRequest,
     };
+    use crate::runtime::app_file_grant_broker::AppFolderGrantBroker;
     use crate::runtime::command::{KernelCommand, KernelCommandSource};
+    use chariox_app_runtime::worker_peer::{BrokerCancellation, BrokerRequest};
 
     let worktree = crate::test_support::TestWorktree::new("folder-grants-control");
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
@@ -345,7 +346,7 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
     let owner = session.owner_user_id().to_owned();
     let session_id = session.id().to_owned();
     let store = app.durable_state_store();
-    seed_active_app_installation(&store, &owner, "docs");
+    seed_active_app_installation(&store, &owner, "docs-inst-id");
 
     let notes_dir = worktree.path().join("Notes");
     std::fs::create_dir_all(&notes_dir).unwrap();
@@ -354,40 +355,81 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
 
-    // 1. Register a pending folder request and verify the kernel-owned card is admitted
-    //    through the card registry with canonical title, choices, installation_id, and subject.
-    runtime
-        .request_app_folder_access(
-            crate::runtime::state::app_folder_grants_runtime::FolderRequestCardSpec {
-                owner: owner.clone(),
-                installation_id: "docs".into(),
-                session_id: session_id.clone(),
-                operation_id: "folder-op-1".into(),
-                reason: "Read and edit your notes".into(),
-                suggested_path: Some("~/Notes".into()),
-                mode: AppFolderAccessMode::ReadWrite,
-            },
-        )
-        .await
-        .expect("request folder access");
+    let folder_broker = AppFolderGrantBroker::new(
+        store.clone(),
+        runtime.app_control().folder_grants().clone(),
+        owner.clone(),
+        "docs-inst-id".into(),
+        3,
+        Arc::new(tokio::sync::Semaphore::new(4)),
+        true,
+    );
+    let make_req = |id: &str, method: &str, params: serde_json::Value| {
+        let (_signal, cancellation) = BrokerCancellation::fixture();
+        BrokerRequest {
+            id: id.into(),
+            method: method.into(),
+            params,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            cancellation,
+            callers: Vec::new(),
+            open_calls: Vec::new(),
+        }
+    };
 
+    // 1. Production App broker `host.pick_folder` creates a durable pending request;
+    //    `app_folder_request_pass` admits the kernel-owned card using the App's display_name ("Docs")
+    //    rather than raw `installation_id`.
+    let pick_reply = folder_broker
+        .dispatch(make_req(
+            "req-1",
+            "host.pick_folder",
+            serde_json::json!({
+                "reason": "Read and edit your notes",
+                "mode": "read_write"
+            }),
+        ))
+        .await
+        .expect("host.pick_folder succeeds for active installation");
+    let op_1 = pick_reply["operationId"]
+        .as_str()
+        .expect("operationId")
+        .to_string();
+    assert_eq!(pick_reply["state"], "pending");
+
+    runtime.app_folder_request_pass().await;
+
+    let card_id_1 = format!("app_folder_request_{op_1}");
     {
         let snapshot = runtime.owned.session_snapshot(&session_id).unwrap();
         let card = snapshot
             .active_interactions()
             .iter()
-            .find(|interaction| interaction.id() == "app_folder_request_folder-op-1")
+            .find(|interaction| interaction.id() == card_id_1)
             .expect("folder request card must be admitted into session");
         assert_eq!(card.card_type(), "card_action");
         assert_eq!(card.title(), Some("Folder access request"));
-        assert_eq!(card.kernel_operation_id(), Some("folder_grant:folder-op-1"));
-        assert_eq!(card.installation_id(), Some("docs"));
+        assert_eq!(
+            card.kernel_operation_id(),
+            Some(format!("folder_grant:{op_1}").as_str())
+        );
+        assert_eq!(card.installation_id(), Some("docs-inst-id"));
+        assert!(
+            card.message().contains("Docs"),
+            "card copy must display App display_name, got: {}",
+            card.message()
+        );
+        assert!(
+            !card.message().contains("docs-inst-id"),
+            "card copy must not show raw installation_id, got: {}",
+            card.message()
+        );
         assert_eq!(
             card.folder_request(),
             Some(&AppFolderRequestPresentation {
-                operation_id: "folder-op-1".into(),
-                installation_id: "docs".into(),
-                path: Some("~/Notes".into()),
+                operation_id: op_1.clone(),
+                installation_id: "docs-inst-id".into(),
+                path: None,
                 mode: AppFolderAccessMode::ReadWrite,
             })
         );
@@ -400,7 +442,7 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
 
     // 2. ListAppFolderGrants reports 0 active grants and 1 pending request.
     let list_req = LocalDaemonRequest::ListAppFolderGrants(ListAppFolderGrantsRequest {
-        installation_id: "docs".into(),
+        installation_id: "docs-inst-id".into(),
     });
     let list_cmd = KernelCommand::from_local_request("cmd-list-1", None, None, &list_req);
     let listed = runtime
@@ -417,47 +459,106 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
     };
     assert!(grants.is_empty());
     assert_eq!(pending_requests.len(), 1);
-    assert_eq!(pending_requests[0].operation_id, "folder-op-1");
+    assert_eq!(pending_requests[0].operation_id, op_1);
 
-    // 3. GrantAppFolder approves `folder-op-1`, creates a real pinned grant in FolderGrantStore,
-    //    returns redacted leaf label/display_path (zero raw host path), and closes the card.
-    let grant_req = LocalDaemonRequest::GrantAppFolder(GrantAppFolderRequest {
-        installation_id: "docs".into(),
-        operation_id: Some("folder-op-1".into()),
-        path: notes_dir.to_string_lossy().into_owned(),
-        mode: AppFolderAccessMode::ReadWrite,
-    });
-    let grant_cmd = KernelCommand::from_local_request("cmd-grant-1", None, None, &grant_req);
-    let granted = runtime
-        .execute_app_control_request(&grant_cmd, &grant_req)
-        .await
-        .expect("grant handled");
-    let LocalDaemonResponse::AppFolderGranted {
-        installation_id,
-        operation_id,
-        grant,
-    } = granted
-    else {
-        panic!("expected AppFolderGranted, got {granted:?}");
-    };
-    assert_eq!(installation_id, "docs");
-    assert_eq!(operation_id.as_deref(), Some("folder-op-1"));
-    assert_eq!(grant.label, "Notes");
-    assert_eq!(grant.display_path, "Notes");
-    assert!(!grant.display_path.contains('/'));
-    assert_eq!(grant.access_mode, AppFolderAccessMode::ReadWrite);
-    assert_eq!(grant.status, AppFolderGrantStatus::Active);
-    assert!(grant.pinned_identity_valid);
+    // 3. Answering `approve_folder` on the card with a relative path MUST NOT fail silently:
+    //    it re-presents the card with an actionable error message explaining what to fix.
+    runtime
+        .owned
+        .resolve_runtime_interaction(
+            &session_id,
+            &card_id_1,
+            "approve_folder",
+            Some("relative/not-allowed"),
+            Some(&owner),
+            false,
+        )
+        .expect("owner answer accepted");
 
-    // Card closed automatically upon grant.
+    let mut reprompt_message = None;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let snapshot = runtime.owned.session_snapshot(&session_id).unwrap();
+        if let Some(card) = snapshot
+            .active_interactions()
+            .iter()
+            .find(|i| i.id() == card_id_1)
+        {
+            if card.message().contains("absolute") {
+                reprompt_message = Some(card.message().to_string());
+                break;
+            }
+        }
+    }
+    assert!(
+        reprompt_message.is_some(),
+        "invalid folder path must re-present the card with an actionable error reason"
+    );
+
+    // 4. Answering the re-presented card with a valid absolute folder path grants it,
+    //    persists a pinned grant in FolderGrantStore, and updates `host.pick_folder_status`.
+    runtime
+        .owned
+        .resolve_runtime_interaction(
+            &session_id,
+            &card_id_1,
+            "approve_folder",
+            Some(&notes_dir.to_string_lossy()),
+            Some(&owner),
+            false,
+        )
+        .expect("owner valid path answer accepted");
+
+    let mut granted_id = None;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let status_reply = folder_broker
+            .dispatch(make_req(
+                "status-1",
+                "host.pick_folder_status",
+                serde_json::json!({ "operationId": op_1 }),
+            ))
+            .await
+            .expect("host.pick_folder_status");
+        if status_reply["state"] == "granted" {
+            granted_id = status_reply["grantId"].as_str().map(str::to_owned);
+            break;
+        }
+    }
+    let grant_id = granted_id.expect("host.pick_folder_status must report granted with grantId");
+
+    // Card closed once granted.
     let snapshot = runtime.owned.session_snapshot(&session_id).unwrap();
     assert!(
         !snapshot
             .active_interactions()
             .iter()
-            .any(|i| i.id() == "app_folder_request_folder-op-1"),
+            .any(|i| i.id() == card_id_1),
         "folder-request card must close once granted"
     );
+
+    // ListAppFolderGrants returns redacted leaf label/display_path (zero raw host path).
+    let listed_granted = runtime
+        .execute_app_control_request(&list_cmd, &list_req)
+        .await
+        .expect("list after grant");
+    let LocalDaemonResponse::AppFolderGrantsListed {
+        grants: grants_now,
+        pending_requests: pending_now,
+        ..
+    } = listed_granted
+    else {
+        panic!("expected AppFolderGrantsListed, got {listed_granted:?}");
+    };
+    assert!(pending_now.is_empty());
+    assert_eq!(grants_now.len(), 1);
+    assert_eq!(grants_now[0].grant_id, grant_id);
+    assert_eq!(grants_now[0].label, "Notes");
+    assert_eq!(grants_now[0].display_path, "Notes");
+    assert!(!grants_now[0].display_path.contains('/'));
+    assert_eq!(grants_now[0].access_mode, AppFolderAccessMode::ReadWrite);
+    assert_eq!(grants_now[0].status, AppFolderGrantStatus::Active);
+    assert!(grants_now[0].pinned_identity_valid);
 
     // Broker reads through the real pinned folder grant.
     let fg_store = runtime
@@ -466,28 +567,28 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
         .store_for_test()
         .unwrap();
     let content = fg_store
-        .read_file(&owner, "docs", &grant.grant_id, "readme.md")
+        .read_file(&owner, "docs-inst-id", &grant_id, "readme.md")
         .expect("pinned folder grant must be readable");
     assert_eq!(content, b"hello folder");
 
-    // 4. DeclineAppFolderRequest declines a second pending request and closes its card.
-    runtime
-        .request_app_folder_access(
-            crate::runtime::state::app_folder_grants_runtime::FolderRequestCardSpec {
-                owner: owner.clone(),
-                installation_id: "docs".into(),
-                session_id: session_id.clone(),
-                operation_id: "folder-op-2".into(),
-                reason: "Read backups".into(),
-                suggested_path: None,
-                mode: AppFolderAccessMode::ReadOnly,
-            },
-        )
+    // 5. DeclineAppFolderRequest declines a second broker-created request and closes its card.
+    let pick_reply_2 = folder_broker
+        .dispatch(make_req(
+            "req-2",
+            "host.pick_folder",
+            serde_json::json!({ "reason": "Read backups", "mode": "read_only" }),
+        ))
         .await
-        .expect("second folder request");
+        .expect("second host.pick_folder");
+    let op_2 = pick_reply_2["operationId"]
+        .as_str()
+        .expect("op_2")
+        .to_string();
+    runtime.app_folder_request_pass().await;
+
     let decline_req = LocalDaemonRequest::DeclineAppFolderRequest(DeclineAppFolderRequest {
-        installation_id: "docs".into(),
-        operation_id: "folder-op-2".into(),
+        installation_id: "docs-inst-id".into(),
+        operation_id: op_2.clone(),
     });
     let decline_cmd = KernelCommand::from_local_request("cmd-decline-1", None, None, &decline_req);
     assert_eq!(
@@ -495,8 +596,8 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
             .execute_app_control_request(&decline_cmd, &decline_req)
             .await,
         Some(LocalDaemonResponse::AppFolderRequestDeclined {
-            installation_id: "docs".into(),
-            operation_id: "folder-op-2".into(),
+            installation_id: "docs-inst-id".into(),
+            operation_id: op_2.clone(),
         })
     );
     let snapshot = runtime.owned.session_snapshot(&session_id).unwrap();
@@ -504,14 +605,23 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
         !snapshot
             .active_interactions()
             .iter()
-            .any(|i| i.id() == "app_folder_request_folder-op-2"),
+            .any(|i| i.id() == format!("app_folder_request_{op_2}")),
         "folder-request card must close once declined"
     );
+    let status_2 = folder_broker
+        .dispatch(make_req(
+            "status-2",
+            "host.pick_folder_status",
+            serde_json::json!({ "operationId": op_2 }),
+        ))
+        .await
+        .expect("status after decline");
+    assert_eq!(status_2["state"], "declined");
 
-    // 5. RevokeAppFolderGrant revokes the active grant and immediately fences broker access.
+    // 6. RevokeAppFolderGrant revokes the active grant and immediately fences broker access.
     let revoke_req = LocalDaemonRequest::RevokeAppFolderGrant(RevokeAppFolderGrantRequest {
-        installation_id: "docs".into(),
-        grant_id: grant.grant_id.clone(),
+        installation_id: "docs-inst-id".into(),
+        grant_id: grant_id.clone(),
     });
     let revoke_cmd = KernelCommand::from_local_request("cmd-revoke-1", None, None, &revoke_req);
     assert_eq!(
@@ -519,13 +629,13 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
             .execute_app_control_request(&revoke_cmd, &revoke_req)
             .await,
         Some(LocalDaemonResponse::AppFolderGrantRevoked {
-            installation_id: "docs".into(),
-            grant_id: grant.grant_id.clone(),
+            installation_id: "docs-inst-id".into(),
+            grant_id: grant_id.clone(),
         })
     );
     assert!(
         fg_store
-            .read_file(&owner, "docs", &grant.grant_id, "readme.md")
+            .read_file(&owner, "docs-inst-id", &grant_id, "readme.md")
             .is_err(),
         "revoked folder grant must refuse subsequent broker reads"
     );
@@ -547,7 +657,7 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
     assert_eq!(grants_after[0].status, AppFolderGrantStatus::Revoked);
     assert!(!grants_after[0].pinned_identity_valid);
 
-    // 6. Non-owner caller cannot list or mutate owner's folder grants.
+    // 7. Non-owner caller cannot list or mutate owner's folder grants.
     let mut non_owner_cmd = KernelCommand::from_local_request_with_source(
         "cmd-non-owner-folder",
         KernelCommandSource::RelayClient,
@@ -563,5 +673,174 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
         Some(LocalDaemonResponse::AppRequestFailed {
             code: AppRequestErrorCode::NotFound,
         })
+    );
+}
+
+#[tokio::test]
+async fn uninstall_app_propagates_folder_revocation_failure_and_closes_open_folder_cards() {
+    use crate::local::{
+        AppRequestErrorCode, LocalDaemonRequest, LocalDaemonResponse, UninstallAppRequest,
+    };
+    use crate::runtime::app_file_grant_broker::AppFolderGrantBroker;
+    use crate::runtime::command::KernelCommand;
+    use chariox_app_runtime::worker_peer::{BrokerCancellation, BrokerRequest};
+
+    let worktree = crate::test_support::TestWorktree::new("folder-grants-uninstall");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let owner = session.owner_user_id().to_owned();
+    let session_id = session.id().to_owned();
+    let store = app.durable_state_store();
+    seed_active_app_installation(&store, &owner, "docs-a");
+    seed_active_app_installation(&store, &owner, "docs-b");
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    let make_broker = |inst: &str| {
+        AppFolderGrantBroker::new(
+            store.clone(),
+            runtime.app_control().folder_grants().clone(),
+            owner.clone(),
+            inst.into(),
+            3,
+            Arc::new(tokio::sync::Semaphore::new(4)),
+            true,
+        )
+    };
+    let make_req = |id: &str, method: &str, params: serde_json::Value| {
+        let (_signal, cancellation) = BrokerCancellation::fixture();
+        BrokerRequest {
+            id: id.into(),
+            method: method.into(),
+            params,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            cancellation,
+            callers: Vec::new(),
+            open_calls: Vec::new(),
+        }
+    };
+
+    // 1. Uninstall failure propagation: when folder-grant revocation fails, UninstallApp
+    //    MUST return StorageUnavailable instead of reporting silent uninstall success.
+    let op_a = make_broker("docs-a")
+        .dispatch(make_req(
+            "req-a",
+            "host.pick_folder",
+            serde_json::json!({ "reason": "Access project", "mode": "read_only" }),
+        ))
+        .await
+        .unwrap()["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    runtime.app_folder_request_pass().await;
+
+    runtime
+        .app_control()
+        .folder_grants()
+        .set_fail_revoke_for_tests(true);
+    let uninstall_a = LocalDaemonRequest::UninstallApp(UninstallAppRequest {
+        installation_id: "docs-a".into(),
+        expected_generation: "3".into(),
+        delete_data: false,
+    });
+    let cmd_a = KernelCommand::from_local_request("cmd-uninstall-a", None, None, &uninstall_a);
+    assert_eq!(
+        runtime
+            .execute_app_control_request(&cmd_a, &uninstall_a)
+            .await,
+        Some(LocalDaemonResponse::AppRequestFailed {
+            code: AppRequestErrorCode::StorageUnavailable,
+        })
+    );
+    runtime
+        .app_control()
+        .folder_grants()
+        .set_fail_revoke_for_tests(false);
+
+    // 2. Answering `approve_folder` on a card whose installation is now uninstalled MUST refuse
+    //    to grant and instead decline the request cleanly.
+    let notes_dir = worktree.path().join("Notes");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    runtime
+        .owned
+        .resolve_runtime_interaction(
+            &session_id,
+            &format!("app_folder_request_{op_a}"),
+            "approve_folder",
+            Some(&notes_dir.to_string_lossy()),
+            Some(&owner),
+            false,
+        )
+        .expect("card answer delivered");
+    let mut declined_after_uninstall = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        if let Ok(Some(status)) = runtime
+            .app_control()
+            .folder_grants()
+            .request_status(&owner, "docs-a", &op_a)
+        {
+            if status.state == "declined" && status.grant_id.is_none() {
+                declined_after_uninstall = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        declined_after_uninstall,
+        "approving a card after installation uninstall must decline instead of granting"
+    );
+
+    // 3. Normal UninstallApp revokes folder grants AND immediately dismisses open folder cards.
+    let op_b = make_broker("docs-b")
+        .dispatch(make_req(
+            "req-b",
+            "host.pick_folder",
+            serde_json::json!({ "reason": "Access notes", "mode": "read_only" }),
+        ))
+        .await
+        .unwrap()["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    runtime.app_folder_request_pass().await;
+    let card_id_b = format!("app_folder_request_{op_b}");
+    assert!(
+        runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .any(|i| i.id() == card_id_b),
+        "card must be open before uninstall"
+    );
+
+    let uninstall_b = LocalDaemonRequest::UninstallApp(UninstallAppRequest {
+        installation_id: "docs-b".into(),
+        expected_generation: "3".into(),
+        delete_data: false,
+    });
+    let cmd_b = KernelCommand::from_local_request("cmd-uninstall-b", None, None, &uninstall_b);
+    assert!(matches!(
+        runtime
+            .execute_app_control_request(&cmd_b, &uninstall_b)
+            .await,
+        Some(LocalDaemonResponse::AppInstallation { installation })
+            if installation.active_release.is_none()
+    ));
+    assert!(
+        !runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .any(|i| i.id() == card_id_b),
+        "UninstallApp must dismiss open folder-request cards immediately"
     );
 }

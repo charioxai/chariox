@@ -91,6 +91,7 @@ pub(crate) fn antigravity_native_question_card(
 pub(crate) fn app_folder_request_card(
     operation_id: &str,
     installation_id: &str,
+    app_name: &str,
     reason: &str,
     path: Option<String>,
     mode: crate::local::AppFolderAccessMode,
@@ -99,13 +100,19 @@ pub(crate) fn app_folder_request_card(
         crate::local::AppFolderAccessMode::ReadOnly => "read-only",
         crate::local::AppFolderAccessMode::ReadWrite => "read-write",
     };
+    let display_name = {
+        let trimmed = app_name.trim();
+        if trimmed.is_empty() {
+            installation_id
+        } else {
+            trimmed
+        }
+    };
     let trimmed_reason = reason.trim();
     let message = if trimmed_reason.is_empty() {
-        format!(
-            "An App asks for {mode_label} access to a folder on this machine.\n\nInstallation: {installation_id}"
-        )
+        format!("{display_name} asks for {mode_label} access to a folder on this machine.")
     } else {
-        format!("{trimmed_reason}\n\nInstallation: {installation_id}\nRequested mode: {mode_label}")
+        format!("{display_name} asks for {mode_label} access to a folder on this machine.\n\n{trimmed_reason}")
     };
     RuntimeInteraction::for_kernel_operation(
         format!("app_folder_request_{operation_id}"),

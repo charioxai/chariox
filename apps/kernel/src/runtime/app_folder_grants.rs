@@ -20,9 +20,7 @@ use crate::local::{
     AppRequestErrorCode,
 };
 
-#[cfg(test)]
 const MAX_REQUEST_REASON_BYTES: usize = 512;
-#[cfg(test)]
 const MAX_PENDING_REQUESTS_PER_INSTALLATION: i64 = 16;
 
 #[derive(Debug, Clone)]
@@ -34,10 +32,27 @@ pub(crate) struct PendingFolderRequestRecord {
     pub requested_mode: AppFolderAccessMode,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FolderRequestStatusRecord {
+    pub operation_id: String,
+    pub state: String,
+    pub grant_id: Option<String>,
+    pub requested_mode: AppFolderAccessMode,
+    pub requested_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FolderGrantActionError {
+    pub code: AppRequestErrorCode,
+    pub message: String,
+}
+
 struct Inner {
     db_path: PathBuf,
     store: Option<FolderGrantStore>,
     requests_conn: Option<Connection>,
+    #[cfg(test)]
+    fail_revoke: bool,
 }
 
 #[derive(Clone)]
@@ -52,7 +67,16 @@ impl AppFolderGrantsControl {
                 db_path,
                 store: None,
                 requests_conn: None,
+                #[cfg(test)]
+                fail_revoke: false,
             })),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_revoke_for_tests(&self, fail: bool) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.fail_revoke = fail;
         }
     }
 
@@ -91,6 +115,7 @@ impl AppFolderGrantsControl {
                 reason TEXT NOT NULL,
                 requested_mode TEXT NOT NULL CHECK (requested_mode IN ('read_only', 'read_write')),
                 status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'declined')),
+                grant_id TEXT,
                 requested_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
@@ -147,7 +172,6 @@ impl AppFolderGrantsControl {
     }
 
     /// Creates a pending folder-access request for an owned installation.
-    #[cfg(test)]
     pub(crate) fn create_pending_request(
         &self,
         owner_id: &str,
@@ -224,6 +248,114 @@ impl AppFolderGrantsControl {
         }
     }
 
+    /// Looks up a folder-access request's current status for `(owner_id, installation_id)`.
+    pub(crate) fn request_status(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<FolderRequestStatusRecord>, AppRequestErrorCode> {
+        if operation_id.trim().is_empty()
+            || operation_id.len() > 128
+            || operation_id.chars().any(char::is_control)
+        {
+            return Err(AppRequestErrorCode::InvalidRequest);
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        Self::ensure_initialized(&mut inner)?;
+        let conn = inner
+            .requests_conn
+            .as_ref()
+            .ok_or(AppRequestErrorCode::StorageUnavailable)?;
+        conn.query_row(
+            "SELECT status, grant_id, requested_mode, requested_at_ms
+             FROM app_folder_requests
+             WHERE operation_id=?1 AND owner_id=?2 AND installation_id=?3",
+            params![operation_id, owner_id, installation_id],
+            |row| {
+                let status: String = row.get(0)?;
+                let grant_id: Option<String> = row.get(1)?;
+                let mode_str: String = row.get(2)?;
+                let requested_at_ms = row.get::<_, i64>(3)?.max(0) as u64;
+                let state = match status.as_str() {
+                    "approved" => "granted",
+                    other => other,
+                };
+                Ok(FolderRequestStatusRecord {
+                    operation_id: operation_id.to_string(),
+                    state: state.to_string(),
+                    grant_id,
+                    requested_mode: parse_wire_mode(&mode_str)
+                        .unwrap_or(AppFolderAccessMode::ReadOnly),
+                    requested_at_ms,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| AppRequestErrorCode::StorageUnavailable)
+    }
+
+    /// Cancels a pending folder-access request from the requesting App worker.
+    /// Already-resolved requests remain unchanged.
+    pub(crate) fn cancel_request(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        operation_id: &str,
+        now_ms: u64,
+    ) -> Result<(), AppRequestErrorCode> {
+        if operation_id.trim().is_empty()
+            || operation_id.len() > 128
+            || operation_id.chars().any(char::is_control)
+        {
+            return Err(AppRequestErrorCode::InvalidRequest);
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        Self::ensure_initialized(&mut inner)?;
+        let conn = inner
+            .requests_conn
+            .as_ref()
+            .ok_or(AppRequestErrorCode::StorageUnavailable)?;
+        conn.execute(
+            "UPDATE app_folder_requests SET status='declined', updated_at_ms=?4
+             WHERE operation_id=?1 AND owner_id=?2 AND installation_id=?3 AND status='pending'",
+            params![operation_id, owner_id, installation_id, now_ms as i64],
+        )
+        .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        Ok(())
+    }
+
+    /// Reports whether `operation_id` is still in `pending` state.
+    pub(crate) fn is_request_pending(
+        &self,
+        operation_id: &str,
+    ) -> Result<bool, AppRequestErrorCode> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        Self::ensure_initialized(&mut inner)?;
+        let conn = inner
+            .requests_conn
+            .as_ref()
+            .ok_or(AppRequestErrorCode::StorageUnavailable)?;
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM app_folder_requests WHERE operation_id=?1",
+                params![operation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        Ok(status.as_deref() == Some("pending"))
+    }
+
     /// Lists owner-approved folder grants (with redacted leaf labels and live identity status)
     /// and pending folder requests for `(owner_id, installation_id)`.
     pub(crate) fn list_for_installation(
@@ -296,25 +428,55 @@ impl AppFolderGrantsControl {
         mode: AppFolderAccessMode,
         now_ms: u64,
     ) -> Result<AppFolderGrantSummary, AppRequestErrorCode> {
+        self.grant_folder_detailed(
+            owner_id,
+            installation_id,
+            operation_id,
+            raw_path,
+            mode,
+            now_ms,
+        )
+        .map_err(|err| err.code)
+    }
+
+    /// Owner approves a kernel-local folder grant, returning an actionable error reason on failure.
+    pub(crate) fn grant_folder_detailed(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        operation_id: Option<&str>,
+        raw_path: &str,
+        mode: AppFolderAccessMode,
+        now_ms: u64,
+    ) -> Result<AppFolderGrantSummary, FolderGrantActionError> {
         let (root_path, label) = validate_and_expand_folder_path(raw_path)?;
         if let Some(op_id) = operation_id {
             if op_id.trim().is_empty() || op_id.len() > 128 || op_id.chars().any(char::is_control) {
-                return Err(AppRequestErrorCode::InvalidRequest);
+                return Err(FolderGrantActionError {
+                    code: AppRequestErrorCode::InvalidRequest,
+                    message: "Invalid folder request identifier.".into(),
+                });
             }
         }
 
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
+        let mut inner = self.inner.lock().map_err(|_| FolderGrantActionError {
+            code: AppRequestErrorCode::StorageUnavailable,
+            message: "Folder grant storage is temporarily unavailable. Try again.".into(),
+        })?;
+        Self::ensure_initialized(&mut inner).map_err(|code| FolderGrantActionError {
+            code,
+            message: "Folder grant storage is temporarily unavailable. Try again.".into(),
+        })?;
         let Inner {
             store: Some(store),
             requests_conn: Some(conn),
             ..
         } = &mut *inner
         else {
-            return Err(AppRequestErrorCode::StorageUnavailable);
+            return Err(FolderGrantActionError {
+                code: AppRequestErrorCode::StorageUnavailable,
+                message: "Folder grant storage is temporarily unavailable. Try again.".into(),
+            });
         };
 
         if let Some(op_id) = operation_id {
@@ -326,11 +488,24 @@ impl AppFolderGrantsControl {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+                .map_err(|_| FolderGrantActionError {
+                    code: AppRequestErrorCode::StorageUnavailable,
+                    message: "Folder grant storage is temporarily unavailable. Try again.".into(),
+                })?;
             match status.as_deref() {
-                None => return Err(AppRequestErrorCode::NotFound),
+                None => {
+                    return Err(FolderGrantActionError {
+                        code: AppRequestErrorCode::NotFound,
+                        message: "This folder access request no longer exists.".into(),
+                    })
+                }
                 Some("pending") => {}
-                Some(_) => return Err(AppRequestErrorCode::Conflict),
+                Some(_) => {
+                    return Err(FolderGrantActionError {
+                        code: AppRequestErrorCode::Conflict,
+                        message: "This folder access request was already resolved.".into(),
+                    })
+                }
             }
         }
 
@@ -342,19 +517,31 @@ impl AppFolderGrantsControl {
                 root_path,
                 access_mode: to_runtime_mode(mode),
             })
-            .map_err(map_folder_error)?;
+            .map_err(map_folder_error_detailed)?;
 
         if let Some(op_id) = operation_id {
             let updated = conn
                 .execute(
-                    "UPDATE app_folder_requests SET status='approved', updated_at_ms=?4
+                    "UPDATE app_folder_requests SET status='approved', grant_id=?4, updated_at_ms=?5
                      WHERE operation_id=?1 AND owner_id=?2 AND installation_id=?3 AND status='pending'",
-                    params![op_id, owner_id, installation_id, now_ms as i64],
+                    params![
+                        op_id,
+                        owner_id,
+                        installation_id,
+                        &record.grant_id,
+                        now_ms as i64
+                    ],
                 )
-                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+                .map_err(|_| FolderGrantActionError {
+                    code: AppRequestErrorCode::StorageUnavailable,
+                    message: "Could not save folder approval. Try again.".into(),
+                })?;
             if updated == 0 {
                 let _ = store.revoke(owner_id, &record.grant_id);
-                return Err(AppRequestErrorCode::Conflict);
+                return Err(FolderGrantActionError {
+                    code: AppRequestErrorCode::Conflict,
+                    message: "This folder access request was already resolved.".into(),
+                });
             }
         }
 
@@ -439,17 +626,22 @@ impl AppFolderGrantsControl {
     }
 
     /// Revokes every folder grant and declines every pending folder request for an installation
-    /// (called on `UninstallApp`).
+    /// (called on `UninstallApp`). Returns every declined pending request ID so open interaction
+    /// cards can be dismissed immediately.
     pub(crate) fn revoke_for_installation(
         &self,
         owner_id: &str,
         installation_id: &str,
         now_ms: u64,
-    ) -> Result<usize, AppRequestErrorCode> {
+    ) -> Result<Vec<String>, AppRequestErrorCode> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        #[cfg(test)]
+        if inner.fail_revoke {
+            return Err(AppRequestErrorCode::StorageUnavailable);
+        }
         Self::ensure_initialized(&mut inner)?;
         let Inner {
             store: Some(store),
@@ -459,15 +651,28 @@ impl AppFolderGrantsControl {
         else {
             return Err(AppRequestErrorCode::StorageUnavailable);
         };
-        let revoked = store
+        store
             .revoke_for_installation(owner_id, installation_id)
             .map_err(map_folder_error)?;
-        let _ = conn.execute(
+        let mut stmt = conn
+            .prepare(
+                "SELECT operation_id FROM app_folder_requests
+                 WHERE owner_id=?1 AND installation_id=?2 AND status='pending'",
+            )
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        let declined_operation_ids = stmt
+            .query_map(params![owner_id, installation_id], |row| row.get(0))
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        drop(stmt);
+        conn.execute(
             "UPDATE app_folder_requests SET status='declined', updated_at_ms=?3
              WHERE owner_id=?1 AND installation_id=?2 AND status='pending'",
             params![owner_id, installation_id, now_ms as i64],
-        );
-        Ok(revoked)
+        )
+        .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        Ok(declined_operation_ids)
     }
 
     #[cfg(test)]
@@ -544,20 +749,30 @@ fn project_grant_summary(record: &FolderGrantRecord) -> AppFolderGrantSummary {
     }
 }
 
-fn validate_and_expand_folder_path(raw: &str) -> Result<(PathBuf, String), AppRequestErrorCode> {
+fn validate_and_expand_folder_path(raw: &str) -> Result<(PathBuf, String), FolderGrantActionError> {
+    let invalid = |message: &str| FolderGrantActionError {
+        code: AppRequestErrorCode::InvalidRequest,
+        message: message.to_string(),
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
-        return Err(AppRequestErrorCode::InvalidRequest);
+        return Err(invalid(
+            "Enter an absolute folder path on this machine (for example ~/Documents/Notes).",
+        ));
     }
     let normalized = trimmed.replace('\\', "/");
     if normalized.split('/').any(|segment| segment == "..") {
-        return Err(AppRequestErrorCode::InvalidRequest);
+        return Err(invalid(
+            "Folder path cannot contain '..' segments. Enter an absolute folder path.",
+        ));
     }
     let expanded = if normalized == "~" {
-        let home = std::env::var_os("HOME").ok_or(AppRequestErrorCode::InvalidRequest)?;
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| invalid("Could not expand '~': HOME is not set on this kernel."))?;
         PathBuf::from(home)
     } else if let Some(rest) = normalized.strip_prefix("~/") {
-        let home = std::env::var_os("HOME").ok_or(AppRequestErrorCode::InvalidRequest)?;
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| invalid("Could not expand '~': HOME is not set on this kernel."))?;
         PathBuf::from(home).join(rest.trim_end_matches('/'))
     } else if normalized.starts_with('/') {
         let stripped = if normalized.len() > 1 {
@@ -567,13 +782,34 @@ fn validate_and_expand_folder_path(raw: &str) -> Result<(PathBuf, String), AppRe
         };
         PathBuf::from(stripped)
     } else {
-        return Err(AppRequestErrorCode::InvalidRequest);
+        return Err(invalid(
+            "Folder path must be absolute (starting with '/' or '~/').",
+        ));
     };
     if !expanded.is_absolute() {
-        return Err(AppRequestErrorCode::InvalidRequest);
+        return Err(invalid(
+            "Folder path must be absolute (starting with '/' or '~/').",
+        ));
     }
     let label = redacted_leaf_label(&expanded);
     Ok((expanded, label))
+}
+
+fn map_folder_error_detailed(err: FolderGrantError) -> FolderGrantActionError {
+    let code = map_folder_error(err);
+    let message = match code {
+        AppRequestErrorCode::InvalidRequest => {
+            "Folder path must point to an existing, non-symlinked directory on this machine."
+        }
+        AppRequestErrorCode::NotFound => "That folder or grant could not be found.",
+        AppRequestErrorCode::Conflict => "That folder grant conflicts with an existing state.",
+        AppRequestErrorCode::LimitExceeded => "Folder grant limit reached for this App.",
+        _ => "Could not save the folder grant because kernel storage is unavailable. Try again.",
+    };
+    FolderGrantActionError {
+        code,
+        message: message.to_string(),
+    }
 }
 
 fn map_folder_error(err: FolderGrantError) -> AppRequestErrorCode {
