@@ -525,6 +525,9 @@ impl CommandRouter {
                     &command.caller,
                 )
             }),
+            LocalDaemonRequest::SyncPersonDoc(request) => {
+                boxed_handler(|| async move { self.sync_person_doc(&command, request) })
+            }
             LocalDaemonRequest::SetInboxCardState(request) => boxed_handler(|| async move {
                 crate::runtime::person_inbox::execute_set_inbox_card_state(
                     &self.runtime_state,

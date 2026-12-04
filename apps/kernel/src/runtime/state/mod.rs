@@ -173,6 +173,7 @@ mod metadata_utility_scratch;
 mod native_catalog_refresh;
 mod owner_context_review;
 mod owner_view;
+mod person_doc;
 mod project_environment;
 mod project_environment_check;
 mod project_environment_draft;
@@ -495,6 +496,7 @@ struct KernelRuntimeOwnedState {
     settled_worker_runs: Arc<skills_settled_worker_runs::SettledWorkerRuns>,
     owner_view: Arc<owner_view::OwnerView>,
     person_inbox_changes: Arc<RuntimeChangeSignal>,
+    person_doc_changes: Arc<RuntimeChangeSignal>,
     workflow_design_events: WorkflowDesignEventStore,
     workspace_coordinator: crate::runtime::workspace_coordinator::WorkspaceCoordinator,
     workspace_live_sync_coordinator: Arc<Mutex<crate::io::ArtifactEditCoordinator>>,
@@ -1483,6 +1485,7 @@ impl KernelRuntimeState {
                 settled_worker_runs: Arc::default(),
                 owner_view: Arc::new(owner_view::OwnerView::default()),
                 person_inbox_changes: Arc::new(RuntimeChangeSignal::default()),
+                person_doc_changes: Arc::new(RuntimeChangeSignal::default()),
                 workflow_design_events,
                 workspace_coordinator,
                 workspace_live_sync_coordinator: Arc::new(Mutex::new(

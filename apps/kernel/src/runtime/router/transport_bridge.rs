@@ -157,6 +157,16 @@ impl CommandRouter {
             .await;
     }
 
+    pub(crate) fn person_doc_change_sequence(&self) -> u64 {
+        self.runtime_state.person_doc_change_sequence()
+    }
+
+    pub(crate) async fn wait_for_person_doc_change_after(&self, sequence: u64) {
+        self.runtime_state
+            .wait_for_person_doc_change_after(sequence)
+            .await;
+    }
+
     pub(crate) async fn wait_for_session_projection_change_after(&self, sequence: u64) {
         self.runtime_state
             .wait_for_session_projection_change_after(sequence)

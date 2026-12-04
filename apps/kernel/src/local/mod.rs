@@ -1,3 +1,4 @@
+pub use api::SyncPersonDocRequest;
 pub use api::{
     AgentContextUsage, AgentExecutionRoute, AgentModelUsage, AgentUsageSnapshot,
     GetAgentUsageSnapshotRequest, GetProviderUsageSnapshotRequest, ProviderUsageAccount,

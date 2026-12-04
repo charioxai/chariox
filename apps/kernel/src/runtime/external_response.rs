@@ -389,6 +389,7 @@ response_policies! {
         RoomListSnapshot,
         PaneFeed,
         PersonInbox,
+        PersonDocSynced,
         NotificationSubscriptions,
         NotificationSubscriptionTested,
         NotificationTrace,

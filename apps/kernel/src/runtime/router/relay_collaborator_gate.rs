@@ -37,6 +37,10 @@ impl CommandRouter {
         if acts_for_owner {
             return Ok(());
         }
+        // A client tries every kernel it is linked to and stops at this answer.
+        if matches!(request, LocalDaemonRequest::SyncPersonDoc(_)) {
+            return Err(super::person_doc::not_owner());
+        }
         Err(DaemonError::OwnershipAccessDenied {
             user_id: command.caller.user_id.clone().unwrap_or_default(),
             owner_user_id,

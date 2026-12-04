@@ -356,6 +356,12 @@ pub enum LocalDaemonResponse {
         cards: Vec<PersonInboxCard>,
         mutes: Vec<PersonInboxOrigin>,
     },
+    /// The kernel's person document entries after the request's `after`, less the ones it brought, and
+    /// the kernel's newest sequence: the caller's next `after`.
+    PersonDocSynced {
+        entries: Vec<serde_json::Value>,
+        sequence: u64,
+    },
     NotificationSubscriptions {
         subscriptions: Vec<NotificationSubscriptionRow>,
         responsibilities: Vec<PersonResponsibilityRow>,

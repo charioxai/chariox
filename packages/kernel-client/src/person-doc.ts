@@ -26,3 +26,11 @@ export {
   observePersonDocStamp,
   type PersonDocStamp,
 } from "./person-doc-stamp.js"
+export {
+  PERSON_DOC_ENTRY_REFUSED,
+  PERSON_DOC_NOT_OWNER,
+  PERSON_DOC_RESOURCE,
+  readPersonDocSynced,
+  syncPersonDocRequest,
+  type PersonDocSynced,
+} from "./person-doc-sync.js"

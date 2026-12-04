@@ -3048,8 +3048,8 @@ Resources (v1): `vault_status`, `vault_entries`, `provider_accounts`,
 `provider_catalog`, `provider_commands`, `terminal_commands`, `app_installations`,
 `user_app_views`, `extensions`, `notification_sources`, `session_processes`,
 `room_terminals`, `slices`, `user_config`, `dictation_status`,
-`project_environment`, `person_inbox` and `pane_feed` (`{ session_id, agent_id }`, section
-3.3.2.1). `provider_catalog` and `provider_commands` take the
+`project_environment`, `person_inbox`, `person_doc` (section "The person document") and `pane_feed`
+(`{ session_id, agent_id }`, section 3.3.2.1). `provider_catalog` and `provider_commands` take the
 scope params `{ provider?, account_profiles?, execution_location? }` of
 `GetProviderCatalog`; the params are part of the watch key and of the revision; later `room_list`, which replaces the
 `room_list` scope and its `room_list_changed` /
@@ -9135,3 +9135,25 @@ outside the agent sandbox, typing the sudo password from the Vault entry `id` on
 with the same fields. Refusals name the next step (`wrong_password`, `not_in_sudoers`, `command_not_allowed`,
 `needs_terminal`, `kernel_cannot_elevate`, `sudo_missing`, `timeout_missing`, `machine_unknown`, `entry_wrong_machine`).
 `fixtures/owner-vault-protocol.json` and its SHA-256 test pin the shapes.
+
+### The person document — local 1024
+
+The person document (themes, appearance, layout) has one copy on every client and on every kernel the person
+owns; every write is one entry, merged by the engine in `apps/kernel/src/person_doc` and
+`packages/kernel-client` (`person-doc*.ts`), which share `fixtures/person-doc/merge-vectors.json`.
+
+`SyncPersonDoc{after, entries}` is one exchange in both directions. The client sends the entries this kernel has
+not had from it and the newest kernel sequence it saw (`after`, 0 the first time); the kernel checks every entry
+with the engine, merges them into its copy (a table of its durable store) and answers
+`PersonDocSynced{entries, sequence}`: its entries with a sequence after `after`, less the ones the request
+brought, and its newest sequence, the client's next `after`. The kernel numbers an entry with its own sequence
+when the entry first changes its copy; an entry it already holds changes nothing and takes no sequence. The
+client keeps one cursor per kernel; the kernel keeps nothing about clients. One refused entry refuses the
+request, `person_doc_entry_refused`, naming each refused entry by its index, path and refusal code (`shape`,
+`stamp`, `by`, `path`, `seen`, `value`), and nothing is stored. Only the kernel's owner may sync; anyone else,
+including a Room collaborator over the relay, is answered `not_owner`, and the client stops syncing with that
+kernel for the session.
+
+The `person_doc` kernel resource (no params) is `{sequence}` and its revision is that sequence; it moves when
+the kernel stores a new entry, and the client then syncs. `person-doc-1024.json` and its SHA-256 test pin the
+shape. Local 1024 also removes the unwired user config key `ui.theme`.

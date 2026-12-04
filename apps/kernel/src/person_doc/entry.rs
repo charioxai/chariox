@@ -155,6 +155,11 @@ impl Entry {
         &self.stamp
     }
 
+    /// The entry as a client sends it, in its canonical form.
+    pub fn to_json(&self) -> Value {
+        serde_json::from_str(&self.canonical_json()).expect("canonical JSON is JSON")
+    }
+
     /// The bytes an entry hashes as: keys in code point order, and `seen`
     /// (a set) sorted.
     pub(crate) fn canonical_json(&self) -> String {

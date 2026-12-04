@@ -25,6 +25,7 @@ use crate::local::{
     GetCredentialVaultStatusRequest, GetMachineRoomResourcesRequest, GetPaneFeedRequest,
     GetPersonInboxRequest, KernelResourceRefusal, KernelResourceWatch, ListAppInstallationsRequest,
     ListCredentialsRequest, ListProviderAccountProfilesRequest, LocalDaemonRequest,
+    SyncPersonDocRequest,
 };
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
@@ -135,6 +136,9 @@ enum FeedResource {
     OwnerView,
     /// Changes with the Rooms' pending interactions, which no request signals.
     PersonInbox,
+    /// The owner's person document; its revision is the kernel's sequence, so a client
+    /// syncs when it moves.
+    PersonDoc,
     MachineRoomResources {
         session_id: String,
     },
@@ -166,6 +170,7 @@ impl FeedResource {
             "provider_account_copies" => allow_only(&[]).map(|()| Self::ProviderAccountCopies),
 
             "person_inbox" => allow_only(&[]).map(|()| Self::PersonInbox),
+            "person_doc" => allow_only(&[]).map(|()| Self::PersonDoc),
             "machine_room_resources" => {
                 allow_only(&["session_id"])?;
                 let session_id = params
@@ -359,9 +364,10 @@ impl Feed {
         let mark = matches!(resource, FeedResource::PersonInbox)
             .then(|| self.router.person_inbox_change_sequence());
         let data = self.read(resource).await?;
-        let revision = match mark {
-            Some(mark) => revision_of(&serde_json::json!([data, mark])),
-            None => revision_of(&data),
+        let revision = match (resource, mark) {
+            (FeedResource::PersonDoc, _) => data["sequence"].to_string(),
+            (_, Some(mark)) => revision_of(&serde_json::json!([data, mark])),
+            (_, None) => revision_of(&data),
         };
         Ok((data, revision))
     }
@@ -413,6 +419,16 @@ impl Feed {
             FeedResource::PersonInbox => {
                 self.read_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
                     .await
+            }
+            FeedResource::PersonDoc => {
+                // Nothing is after the greatest sequence: a read that brings and returns no entry.
+                let synced = self
+                    .read_request(LocalDaemonRequest::SyncPersonDoc(SyncPersonDocRequest {
+                        after: u64::MAX,
+                        entries: Vec::new(),
+                    }))
+                    .await?;
+                Ok(serde_json::json!({ "sequence": synced["sequence"] }))
             }
             FeedResource::MachineRoomResources { session_id } => {
                 self.read_request(LocalDaemonRequest::GetMachineRoomResources(
@@ -569,6 +585,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let owner_view = owner_view_runtime.owner_view_changes();
     let mut owner_view_seen = owner_view.sequence();
     let mut inbox_seen = sessions.person_inbox_change_sequence();
+    let mut person_doc_seen = sessions.person_doc_change_sequence();
     let mut feed = Feed {
         router,
         source,
@@ -611,6 +628,10 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             () = sessions.wait_for_person_inbox_change_after(inbox_seen), if !feed.session_followers().is_empty() => {
                 inbox_seen = sessions.person_inbox_change_sequence();
                 feed.refresh_resources(feed.session_followers()).await
+            }
+            () = sessions.wait_for_person_doc_change_after(person_doc_seen), if feed.watched.contains_key(&FeedResource::PersonDoc) => {
+                person_doc_seen = sessions.person_doc_change_sequence();
+                feed.refresh_resources(vec![FeedResource::PersonDoc]).await
             }
             () = owner_view.wait_for_change_after(owner_view_seen), if feed.watched.contains_key(&FeedResource::OwnerView) => {
                 owner_view_seen = owner_view.sequence();

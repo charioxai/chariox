@@ -1,0 +1,66 @@
+{
+  "local": 1024,
+  "requests": [
+    {
+      "SyncPersonDoc": {
+        "after": 0,
+        "entries": []
+      }
+    },
+    {
+      "SyncPersonDoc": {
+        "after": 7,
+        "entries": [
+          {
+            "by": "you",
+            "op": "add",
+            "path": "themes.dusk",
+            "stamp": { "ms": 1764806400000, "n": 0, "r": "0123456789abcdef" }
+          },
+          {
+            "by": "you",
+            "op": "set",
+            "path": "themes.dusk.name",
+            "stamp": { "ms": 1764806400000, "n": 1, "r": "0123456789abcdef" },
+            "value": "Dusk"
+          },
+          {
+            "by": "designer",
+            "op": "remove",
+            "path": "layout.desktop.dock.apps.files",
+            "seen": [{ "ms": 1764806300000, "n": 0, "r": "fedcba9876543210" }],
+            "stamp": { "ms": 1764806400001, "n": 0, "r": "0123456789abcdef" }
+          }
+        ]
+      }
+    }
+  ],
+  "responses": [
+    {
+      "PersonDocSynced": {
+        "entries": [
+          {
+            "by": "you",
+            "op": "set",
+            "path": "appearance.active",
+            "stamp": { "ms": 1764806500000, "n": 0, "r": "fedcba9876543210" },
+            "value": "dusk"
+          }
+        ],
+        "sequence": 9
+      }
+    },
+    {
+      "PersonDocSynced": {
+        "entries": [],
+        "sequence": 0
+      }
+    }
+  ],
+  "resource": {
+    "resource": "person_doc",
+    "params": {},
+    "revision": "9",
+    "data": { "sequence": 9 }
+  }
+}
