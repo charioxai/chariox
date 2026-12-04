@@ -1,0 +1,143 @@
+// Row 482: an owner's agent puts away a stale finished or errored agent with `agent hide`, as the
+// owner does in the web app. A hidden agent leaves the Room's agent lists unless the caller asks
+// for it, and stays readable.
+
+use super::*;
+use crate::agent::AgentState;
+
+async fn tool(world: &World, who: &str, name: &str, args: serde_json::Value) -> RuntimeToolResult {
+    world
+        .router
+        .dispatch_authenticated_runtime_tool_call(&world.tokens[who], name, args)
+        .await
+        .unwrap()
+}
+
+/// The hidden flag of `who` in a listing, `None` when it is not listed.
+fn listed(rows: &serde_json::Value, id: &str) -> Option<bool> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .map(|row| row["hidden"] == true)
+}
+
+async fn session_agents(world: &World, include_history: bool) -> serde_json::Value {
+    let args = if include_history {
+        serde_json::json!({"include_history": true})
+    } else {
+        serde_json::json!({})
+    };
+    let result = tool(world, "a", "chariox.list_session_agents", args).await;
+    assert!(result.ok, "{result:?}");
+    result.payload["agents"].clone()
+}
+
+async fn agent_list(world: &World, command: &str) -> serde_json::Value {
+    let result = room_command(world, "a", command).await;
+    assert!(result.ok, "{result:?}");
+    assert_eq!(result.payload["response"]["type"], "AgentsListed", "{result:?}");
+    result.payload["response"]["agents"].clone()
+}
+
+async fn hidden_in_room(world: &World, who: &str) -> bool {
+    world
+        .app
+        .lock()
+        .await
+        .agents()
+        .get_agent(&world.ids[who])
+        .unwrap()
+        .hidden()
+}
+
+#[test]
+fn an_agent_hides_a_finished_or_errored_agent_and_the_lists_leave_it_out() {
+    run_large_stack_async_test("owner-hide-finished", hides_finished_and_errored);
+}
+
+async fn hides_finished_and_errored() {
+    let world = world("owner-hide-finished").await;
+    // s finished its turn (idle, no prompt); b's turn errored.
+    world
+        .app
+        .lock()
+        .await
+        .agents()
+        .set_agent_state(&world.ids["b"], AgentState::Error)
+        .unwrap();
+    for who in ["s", "b"] {
+        let id = world.ids[who].clone();
+        let hidden = room_command(&world, "a", &format!("agent hide {who}")).await;
+        assert!(hidden.ok, "{hidden:?}");
+        assert_eq!(hidden.payload["response"]["agent"]["id"], id, "{hidden:?}");
+        assert!(hidden_in_room(&world, who).await, "{who} is hidden");
+
+        assert_eq!(listed(&session_agents(&world, false).await, &id), None);
+        assert_eq!(listed(&session_agents(&world, true).await, &id), Some(true));
+        assert_eq!(listed(&agent_list(&world, "agent list").await, &id), None);
+        assert_eq!(
+            listed(&agent_list(&world, "agent list --hidden").await, &id),
+            Some(true)
+        );
+        let read = tool(
+            &world,
+            "a",
+            "chariox.get_session_agent",
+            serde_json::json!({"agent": id}),
+        )
+        .await;
+        assert!(read.ok, "a hidden agent stays readable: {read:?}");
+    }
+    // Agents nobody hid stay in the default lists.
+    for stays in ["a", "d", "peer"] {
+        assert_eq!(
+            listed(&session_agents(&world, false).await, &world.ids[stays]),
+            Some(false)
+        );
+    }
+
+    let shown = room_command(&world, "a", "agent show s").await;
+    assert!(shown.ok, "{shown:?}");
+    assert!(!hidden_in_room(&world, "s").await);
+    assert_eq!(
+        listed(&session_agents(&world, false).await, &world.ids["s"]),
+        Some(false)
+    );
+    assert_eq!(
+        listed(&agent_list(&world, "agent list").await, &world.ids["s"]),
+        Some(false)
+    );
+    let unhidden = room_command(&world, "a", "agent unhide b").await;
+    assert!(unhidden.ok, "{unhidden:?}");
+    assert!(!hidden_in_room(&world, "b").await);
+}
+
+#[test]
+fn an_agent_never_hides_another_owners_agent() {
+    run_large_stack_async_test("owner-hide-guest", refuses_another_owner);
+}
+
+async fn refuses_another_owner() {
+    let mut world = world("owner-hide-guest").await;
+    let guest = {
+        let mut app = world.app.lock().await;
+        let mut room = app.session_state_store().get_session(&world.room).unwrap();
+        room.add_member("guest", None, crate::session::CollaborationLevel::Full);
+        app.sessions_mut().restore_session(room);
+        crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(&world.room, "dev-stub")
+                    .with_alias("guest-agent")
+                    .with_owner_user_id("guest"),
+            )
+            .unwrap()
+    };
+    world.ids.insert("guest", guest.id().to_owned());
+    let refused = room_command(&world, "a", &format!("agent hide {}", guest.id())).await;
+    assert!(!refused.ok, "{refused:?}");
+    assert!(!hidden_in_room(&world, "guest").await);
+    let usage = room_command(&world, "a", "agent hide").await;
+    assert!(!usage.ok, "{usage:?}");
+    assert!(error_text(&usage).contains("usage: agent hide"), "{usage:?}");
+}
