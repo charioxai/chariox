@@ -42,7 +42,7 @@ impl DaemonApp {
         self.turn_substitute_launch = Some(TurnSubstituteLaunch {
             agent_id: agent_id.to_string(),
             turn: TurnSubstitute {
-                prompt_id: prompt.id().to_string(),
+                prompt_id: TurnSubstitute::turn_of(prompt),
                 tried,
             },
             profile,
@@ -268,7 +268,7 @@ impl DaemonApp {
         };
         if self
             .prompt_owner_active_prompt_for_agent(session_id, agent_id)?
-            .is_some_and(|active| active.id() == turn.prompt_id)
+            .is_some_and(|active| turn.serves(&active))
         {
             return Ok(());
         }

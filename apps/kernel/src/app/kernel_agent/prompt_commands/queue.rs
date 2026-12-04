@@ -30,6 +30,21 @@ impl<'a> KernelAgentService<'a> {
         agent_id: &str,
         prompt: &PromptQueueItem,
     ) -> Result<String, DaemonError> {
+        // A substitute admitted for this turn already serves it: that run is the
+        // turn's run, never admitted again on the agent's configured account.
+        if let Some(run) = self
+            .app
+            .providers
+            .get_run_for_agent(session_id, agent_id)
+            .filter(|run| {
+                run.state() != ProviderRunState::Ended
+                    && run
+                        .turn_substitute()
+                        .is_some_and(|turn| turn.serves(prompt))
+            })
+        {
+            return Ok(run.id().to_string());
+        }
         if crate::app::workflow_runtime::is_workflow_prompt_source(prompt.source_attachment_id()) {
             crate::app::workflow_runtime::ensure_workflow_provider_run_for_prompt_from_runtime(
                 self.app, session_id, agent_id, prompt,
@@ -44,7 +59,7 @@ impl<'a> KernelAgentService<'a> {
             )
         } else {
             self.app
-                .ensure_prompt_provider_run_for_agent(session_id, agent_id)
+                .ensure_prompt_provider_run_for_turn(session_id, agent_id, prompt.id())
         }
     }
 

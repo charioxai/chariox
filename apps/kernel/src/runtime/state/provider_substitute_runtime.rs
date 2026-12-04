@@ -28,7 +28,7 @@ impl KernelRuntimeState {
             || !failed_run.client_interface().is_chariox()
             || failed_run
                 .turn_substitute()
-                .is_some_and(|turn| turn.prompt_id != active_prompt.id())
+                .is_some_and(|turn| !turn.serves(active_prompt))
         {
             return Ok(SubstituteRerun::NotApplicable);
         }
