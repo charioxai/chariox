@@ -1599,6 +1599,7 @@ impl ProviderAccountProfileRegistry {
                     reason,
                     provider: profile.provider.clone(),
                     account_name: profile.label.clone(),
+                    requester: None,
                 }
             }
         };
@@ -1667,6 +1668,11 @@ impl ProviderAccountProfileRegistry {
             agent.model(),
             operation,
         )
+        .map_err(|error| {
+            error.for_provider_profile_requester(
+                crate::error::provider_profile_refusal::agent_requester(agent),
+            )
+        })
     }
 
     /// The one policy for whether `model` may run on the account: an account that is signed in

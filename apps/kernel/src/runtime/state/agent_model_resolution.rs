@@ -151,7 +151,15 @@ impl KernelRuntimeState {
                 defaults.service_tier.take(),
                 tier_source,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                error.for_provider_profile_requester(
+                    crate::error::provider_profile_refusal::room_default_requester(
+                        &defaults.provider,
+                        defaults.account_profile.as_deref(),
+                    ),
+                )
+            })?;
         defaults.model = model;
         defaults.effort = effort;
         defaults.service_tier = service_tier;

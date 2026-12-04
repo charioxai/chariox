@@ -52,7 +52,19 @@ pub(crate) fn dispatch_interactive_command<'a>(
             // The selection is checked before anything is saved: a refused request changes nothing.
             let explicit_defaults = inner.agent_defaults.clone();
             inner.agent_defaults = runtime_state.seed_session_agent_defaults(inner.agent_defaults);
-            if inner.kernel_ref.is_none() && inner.slice_ref.is_none() {
+            // A plain session with no agent selection must never depend on provider sign-in or catalogs.
+            let has_explicit_agent_selection = explicit_defaults.as_ref().is_some_and(|defaults| {
+                let provider = defaults.provider.trim();
+                (!provider.is_empty() && provider != "default")
+                    || defaults.model.is_some()
+                    || defaults.effort.is_some()
+                    || defaults.service_tier.is_some()
+                    || defaults.account_profile.is_some()
+            });
+            if has_explicit_agent_selection
+                && inner.kernel_ref.is_none()
+                && inner.slice_ref.is_none()
+            {
                 inner.agent_defaults = runtime_state
                     .resolve_new_session_defaults(&inner.owner_user_id, inner.agent_defaults)
                     .await?;

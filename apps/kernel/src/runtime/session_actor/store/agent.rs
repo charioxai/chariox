@@ -461,7 +461,18 @@ impl SessionRuntimeStore {
                 .await
             {
                 Ok(selection) => selection,
-                Err(error) => return self.with_session_projection_action_result(Err(error)).await,
+                Err(error) => {
+                    return self
+                        .with_session_projection_action_result(Err(error
+                            .for_provider_profile_requester(
+                                crate::error::provider_profile_refusal::spawn_requester(
+                                    request.alias.as_deref(),
+                                    &spawn_provider,
+                                    account_profile.as_deref(),
+                                ),
+                            )))
+                        .await;
+                }
             }
         } else {
             (model, effort, service_tier)
@@ -864,7 +875,16 @@ impl SessionRuntimeStore {
                 {
                     Ok(selection) => selection,
                     Err(error) => {
-                        return self.with_session_projection_action_result(Err(error)).await;
+                        return self
+                            .with_session_projection_action_result(Err(error
+                                .for_provider_profile_requester(
+                                    crate::error::provider_profile_refusal::spawn_requester(
+                                        item.alias.as_deref(),
+                                        &item_provider,
+                                        item_account_profile.as_deref(),
+                                    ),
+                                )))
+                            .await;
                     }
                 }
             } else {

@@ -196,7 +196,12 @@ impl DaemonApp {
                             &request.account_profile,
                         )?
                     }
-                    other => other?,
+                    other => other.map_err(|error| match agent.as_ref() {
+                        Some(agent) => error.for_provider_profile_requester(
+                            crate::error::provider_profile_refusal::agent_requester(agent),
+                        ),
+                        None => error,
+                    })?,
                 }
             } else {
                 self.provider_account_profiles.get(

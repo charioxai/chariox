@@ -51,7 +51,9 @@ impl KernelRuntimeOwnedState {
             {
                 Ok(true)
             }
-            Err(refusal) => Err(refusal),
+            Err(refusal) => Err(refusal.for_provider_profile_requester(
+                crate::error::provider_profile_refusal::agent_requester(agent),
+            )),
         }
     }
 
@@ -260,7 +262,11 @@ impl KernelRuntimeState {
                     Err(refusal)
                         if crate::substitute_admission::substitute_can_answer(&refusal)
                             && self.owned.has_usable_substitute(&agent)? => {}
-                    verified => verified?,
+                    verified => verified.map_err(|error| {
+                        error.for_provider_profile_requester(
+                            crate::error::provider_profile_refusal::agent_requester(&agent),
+                        )
+                    })?,
                 }
             }
             return Ok(());

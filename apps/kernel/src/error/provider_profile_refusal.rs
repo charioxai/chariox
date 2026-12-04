@@ -26,3 +26,67 @@ impl ProviderProfileRefusal {
         }
     }
 }
+
+pub(crate) fn format_local_message(
+    requester: Option<&str>,
+    provider: &str,
+    account_name: &str,
+    reason: ProviderProfileRefusal,
+) -> String {
+    match requester {
+        Some(requester) => format!(
+            "{requester} needs {provider} account `{account_name}`: {}",
+            reason.local_message()
+        ),
+        None => format!(
+            "{provider} account `{account_name}`: {}",
+            reason.local_message()
+        ),
+    }
+}
+
+fn uses_default_account(account_profile: Option<&str>) -> bool {
+    account_profile
+        .map(str::trim)
+        .is_none_or(|profile| profile.is_empty() || profile == "default")
+}
+
+pub(crate) fn agent_requester(agent: &crate::agent::AgentInstance) -> String {
+    let name = agent
+        .alias()
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+        .unwrap_or_else(|| agent.agent_ref());
+    if uses_default_account(Some(agent.provider_account_profile())) {
+        format!(
+            "agent `{name}` (using the default {} account)",
+            agent.provider()
+        )
+    } else {
+        format!("agent `{name}`")
+    }
+}
+
+pub(crate) fn spawn_requester(
+    alias: Option<&str>,
+    provider: &str,
+    account_profile: Option<&str>,
+) -> String {
+    let subject = match alias.map(str::trim).filter(|alias| !alias.is_empty()) {
+        Some(alias) => format!("agent `{alias}`"),
+        None => "the new agent".to_string(),
+    };
+    if uses_default_account(account_profile) {
+        format!("{subject} (using the default {provider} account)")
+    } else {
+        subject
+    }
+}
+
+pub(crate) fn room_default_requester(provider: &str, account_profile: Option<&str>) -> String {
+    if uses_default_account(account_profile) {
+        format!("the room's default agent (using the default {provider} account)")
+    } else {
+        "the room's default agent".to_string()
+    }
+}
