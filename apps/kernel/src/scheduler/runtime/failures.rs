@@ -5,6 +5,16 @@ use crate::session::{WorkflowFailureEvent, WorkflowFailurePolicy, WorkflowFailur
 
 use super::control_mailbox::write_workflow_control_mailbox_entry;
 
+/// What the provider run whose turn settles a node ran on. A run this kernel
+/// does not hold (a leased node's) names nothing.
+pub(super) fn workflow_node_ran_on(
+    app: &DaemonApp,
+    provider_run_id: Option<&str>,
+) -> Option<crate::session::WorkflowNodeRunProvider> {
+    let run = app.providers().get_run(provider_run_id?).ok()?;
+    Some((&run).into())
+}
+
 pub(super) fn provider_run_terminal_diagnostic(
     app: &DaemonApp,
     provider_run_id: &str,

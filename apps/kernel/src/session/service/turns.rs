@@ -871,11 +871,14 @@ impl SessionService {
         Ok(node_run.held_wait() != before)
     }
 
+    /// Fails the node run; `ran_on` names the provider run whose turn failed
+    /// it, none when it failed before any provider run served it.
     pub fn fail_workflow_node_run(
         &mut self,
         session_id: &str,
         workflow_run_id: &str,
         workflow_node_run_id: &str,
+        ran_on: Option<WorkflowNodeRunProvider>,
     ) -> Result<WorkflowRun, DaemonError> {
         let session =
             self.store
@@ -901,6 +904,9 @@ impl SessionService {
                 message: "workflow node run was not found",
             })?;
         node_run.set_status(WorkflowNodeRunStatus::Failed);
+        if let Some(ran_on) = ran_on {
+            node_run.set_ran_on(ran_on);
+        }
         if let Some(envelope) = node_run.turn_envelope_mut() {
             envelope.mark_failed();
         }

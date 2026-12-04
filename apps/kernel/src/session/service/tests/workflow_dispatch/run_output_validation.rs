@@ -72,6 +72,7 @@ fn missing_terminal_output_fails_without_automatic_retry() {
             &node_run_id,
             None,
             None,
+            None,
         )
         .expect("missing output should become a visible failure");
 
@@ -165,6 +166,7 @@ fn provider_completion_after_valid_tool_submission_is_idempotent() {
             session.id(),
             run.id(),
             &node_run_id,
+            None,
             None,
             None,
         )

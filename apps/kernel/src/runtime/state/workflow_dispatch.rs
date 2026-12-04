@@ -231,6 +231,7 @@ impl KernelRuntimeOwnedState {
             session_id,
             workflow_run_id,
             workflow_node_run_id,
+            None,
         );
         if let Err(persist_error) = self.persist_workflow_runtime_session_with_activity_mutation(
             session_id,
