@@ -180,9 +180,7 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
     }
     let lease_id = lease.id.clone();
     let mut materialized_account = None;
-    if crate::provider::canonical_provider_family(plan.agent.provider())
-        .is_some()
-    {
+    if crate::provider::canonical_provider_family(plan.agent.provider()).is_some() {
         let materialization_target_kind = if plan.slice_recovery.is_some() {
             crate::account_profile::ProviderAccountMaterializationTargetKind::Slice
         } else {

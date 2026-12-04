@@ -88,7 +88,9 @@ fn request_provider_refresh(
         // tools/list, not this branch, acknowledges freshness.
         provider
             if crate::provider::provider_descriptor(provider).is_some_and(|descriptor| {
-                descriptor.capabilities.refreshes_mcp_catalog_by_notification
+                descriptor
+                    .capabilities
+                    .refreshes_mcp_catalog_by_notification
             }) =>
         {
             Ok(())

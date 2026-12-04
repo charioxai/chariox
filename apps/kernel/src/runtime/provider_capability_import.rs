@@ -7,7 +7,6 @@ use crate::local::{
     ProviderCapabilityImportEntry, ProviderCapabilityImportReport, ProviderCapabilityImportSummary,
 };
 
-
 pub(crate) fn execute_import_provider_capabilities_request(
     request: ImportProviderCapabilitiesRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {

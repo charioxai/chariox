@@ -86,9 +86,7 @@ pub(crate) fn provider_descriptor(id: &str) -> Option<&'static ProviderDescripto
 }
 
 /// The provider an id belongs to, naming it directly or through a launch variant.
-pub(crate) fn provider_descriptor_for_launch_id(
-    id: &str,
-) -> Option<&'static ProviderDescriptor> {
+pub(crate) fn provider_descriptor_for_launch_id(id: &str) -> Option<&'static ProviderDescriptor> {
     let id = id.trim().to_ascii_lowercase();
     PROVIDERS
         .iter()
@@ -133,7 +131,11 @@ mod tests {
         let registry = crate::provider::ProviderRegistry::new();
         let advertised = registry.advertised_provider_ids();
         for descriptor in &PROVIDERS {
-            assert!(registry.resolve(descriptor.id).is_some(), "{}", descriptor.id);
+            assert!(
+                registry.resolve(descriptor.id).is_some(),
+                "{}",
+                descriptor.id
+            );
             assert!(advertised.iter().any(|id| id == descriptor.id));
             for variant in descriptor.launch_variants {
                 assert!(advertised.iter().any(|id| id == variant), "{variant}");
