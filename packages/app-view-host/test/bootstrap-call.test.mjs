@@ -22,7 +22,7 @@ test('window.chariox is a frozen surface of the call, change feed, chrome UI, na
   assert.equal(Object.isFrozen(chariox), true);
   assert.equal(Object.isFrozen(chariox.ui), true);
   assert.equal(Object.isFrozen(chariox.view), true);
-  assert.deepEqual(Object.keys(chariox.ui), ['setFooter', 'onFooterAction', 'setAgentPane', 'setAgentPanel']);
+  assert.deepEqual(Object.keys(chariox.ui), ['setFooter', 'onFooterAction', 'setAgentPane', 'setAgentPanel', 'onExternalFiles']);
   assert.deepEqual(Object.keys(chariox.view), ['initialDraft', 'beforeUpdate', 'onHandoff', 'onHandoffRestore', 'onHandoffInput', 'onHandoffAbort', 'handoffApplied', 'draftConflict']);
   assert.equal(chariox.view.initialDraft, null);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').configurable, false);
@@ -239,6 +239,7 @@ test('chariox.call normalizes bounded snake_case and camelCase call options and 
     { expectedStateRevision: 'r'.repeat(257) },
     { draftRef: { refId: 'r', totalBytes: 2 * 1024 * 1024 + 1, sha256: 'a'.repeat(64), entityId: 'e', baseRevision: '1' } },
     { draftRef: { refId: 'r', totalBytes: 10, sha256: 'not-hex', entityId: 'e', baseRevision: '1' } },
+    { draftRef: { refId: 'bad/ref', totalBytes: 10, sha256: 'a'.repeat(64), entityId: 'e', baseRevision: '1' } },
     { draftRef: { refId: 'r', totalBytes: 10, sha256: 'a'.repeat(64), entityId: 'e', baseRevision: '1', extra: true } },
   ];
   for (const bad of badOptions) {

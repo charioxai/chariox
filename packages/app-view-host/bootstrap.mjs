@@ -45,6 +45,8 @@ export function bootstrap() {
   const MAX_BEFORE_UPDATE_HANDLERS = 8;
   const DEFAULT_PREPARE_DEADLINE_MS = 5000;
   const MAX_BUFFERED_EVENTS = 16;
+  const MAX_EXTERNAL_FILES = 64;
+  const MAX_EXTERNAL_FILE_NAME_CHARS = 255;
   const MAX_CALL_OPERATION_ID_CHARS = 128;
   const MAX_CALL_ENTITY_ID_CHARS = 256;
   const MAX_CALL_REVISION_CHARS = 256;
@@ -266,6 +268,8 @@ export function bootstrap() {
   let port = null, next = 0, nextDraftSeq = 0;
 
   const footerListeners = new Set();
+  const externalFilesListeners = new Set();
+  const bufferedExternalFiles = [];
   const navigateListeners = new Set();
   const bufferedNavigations = [];
   const beforeUpdateHandlers = new Set();
@@ -378,8 +382,8 @@ export function bootstrap() {
     const sha256Value = pickAlias(raw, 'sha256', null, 'draft_ref.sha256');
     const entityId = pickAlias(raw, 'entity_id', 'entityId', 'draft_ref.entity_id');
     const baseRevision = pickAlias(raw, 'base_revision', 'baseRevision', 'draft_ref.base_revision');
-    if (typeof refId !== 'string' || !refId.trim() || refId.length > MAX_CALL_OPERATION_ID_CHARS || hasControlChar(refId)) {
-      throw coded('INVALID_CALL', 'draft_ref.ref_id must be a non-empty string up to 128 characters');
+    if (typeof refId !== 'string' || !SAFE_ID_RE.test(refId)) {
+      throw coded('INVALID_CALL', 'draft_ref.ref_id must be 1 to 128 safe characters');
     }
     if (!Number.isSafeInteger(totalBytes) || totalBytes < 0 || totalBytes > MAX_HOST_DRAFT_BYTES) {
       throw coded('INVALID_CALL', `draft_ref.total_bytes must be an integer between 0 and ${MAX_HOST_DRAFT_BYTES}`);
@@ -752,6 +756,34 @@ export function bootstrap() {
         }
         return;
       }
+      if (data.type === 'chariox.app-view.external-files') {
+        if (!Array.isArray(data.grant_ids) || data.grant_ids.length < 1 || data.grant_ids.length > MAX_EXTERNAL_FILES) return;
+        const grantIds = [];
+        for (const id of data.grant_ids) {
+          if (typeof id !== 'string' || !id.trim() || id.length > MAX_CALL_OPERATION_ID_CHARS || hasControlChar(id)) return;
+          grantIds.push(id);
+        }
+        if (!Array.isArray(data.files) || data.files.length > MAX_EXTERNAL_FILES) return;
+        const files = [];
+        for (const file of data.files) {
+          if (!plain(file) || typeof file.name !== 'string' || !file.name.trim()
+              || file.name.length > MAX_EXTERNAL_FILE_NAME_CHARS || hasControlChar(file.name)
+              || file.name === '.' || file.name.includes('..') || file.name.includes('/') || file.name.includes('\\')
+              || !Number.isSafeInteger(file.bytes) || file.bytes < 0) return;
+          files.push(Object.freeze({ name: file.name, bytes: file.bytes }));
+        }
+        const payload = Object.freeze({
+          grantIds: Object.freeze(grantIds),
+          files: Object.freeze(files),
+        });
+        if (externalFilesListeners.size === 0) {
+          if (bufferedExternalFiles.length >= MAX_BUFFERED_EVENTS) bufferedExternalFiles.shift();
+          bufferedExternalFiles.push(payload);
+        } else {
+          notifyListeners(externalFilesListeners, payload);
+        }
+        return;
+      }
       if (data.type === 'chariox.app-view.handoff-draft-chunk') {
         pushIncomingChunk(data);
         return;
@@ -815,6 +847,17 @@ export function bootstrap() {
     footerListeners.add(fn);
     return () => { footerListeners.delete(fn); };
   };
+  const onExternalFiles = fn => {
+    if (typeof fn !== 'function') throw new TypeError('onExternalFiles requires a callback function');
+    const wasEmpty = externalFilesListeners.size === 0;
+    externalFilesListeners.add(fn);
+    if (wasEmpty && bufferedExternalFiles.length > 0) {
+      for (const item of bufferedExternalFiles.splice(0)) {
+        try { fn(item); } catch { /* isolate subscriber errors */ }
+      }
+    }
+    return () => { externalFilesListeners.delete(fn); };
+  };
   const setAgentPane = async hint => {
     const normalized = parseAgentPane(hint);
     return call('chariox.ui.setAgentPane', normalized);
@@ -824,6 +867,7 @@ export function bootstrap() {
     onFooterAction,
     setAgentPane,
     setAgentPanel: setAgentPane,
+    onExternalFiles,
   });
 
   const onNavigate = fn => {

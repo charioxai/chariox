@@ -198,24 +198,39 @@ the general report-only policy. Other Cloud pages retain their own policies.
 
 ## Page-to-backend call (AV3-AV6 slice 1)
 
-`window.chariox.call(method, input)` is the page's only service surface, installed
-by the bootstrap before any App script as a frozen, non-configurable global. It
-returns a promise for the JSON result, or rejects with an `Error` carrying `code`.
+`window.chariox.call(method, input, options?)` is the page's only service surface,
+installed by the bootstrap before any App script as a frozen, non-configurable global.
+It returns a promise for the JSON result, or rejects with an `Error` carrying `code`.
 The call travels page -> host -> embedding client over two private MessagePorts:
 
 1. After the App frame loads, the host transfers one port to it (`chariox.app-view.port`,
    accepted once, only from the host window). Calls made earlier wait for it.
-2. The page sends `{type:"chariox.app-view.call", id, method, input}` on that port.
-   The host reads it with `readCall` (method 1-256 characters, input JSON of at most
-   1 MiB, at most 16 calls in flight, else an `INVALID_CALL` or `TOO_MANY_CALLS`
-   answer), renumbers it and relays it to the client port from the attach message.
-3. The client's `call(method, input)` runs under the client's own authority and
-   answers `{type:"chariox.app-view.result", id, ok, result | error:{code,message}}`.
+2. The page sends `{type:"chariox.app-view.call", id, method, input, options?}` on that
+   port. `options` is optional and may carry only four validated, bounded keys (camelCase
+   aliases are accepted on the guest API and normalized to canonical snake_case on the
+   wire; duplicate aliases, unknown keys such as `scope_id` or `prepare_save`, ASCII
+   control characters, or out-of-bounds values are rejected with `INVALID_CALL`):
+   - `handoff_replay` (`handoffReplay`): optional boolean.
+   - `operation_id` (`operationId`): optional non-empty string up to 128 characters.
+   - `expected_state_revision` (`expectedStateRevision`): optional string up to 256 characters.
+   - `draft_ref` (`draftRef`): optional object `{ref_id, total_bytes, sha256, entity_id, base_revision}`
+     (`ref_id` 1-128 safe characters matching `[A-Za-z0-9_.:-]`, `total_bytes` integer
+     `0..=2 MiB`, `sha256` 64 lowercase hex characters, `entity_id` 1-256 characters,
+     `base_revision` up to 256 characters).
+   The host reads the frame with `readCall` (method 1-256 characters, input JSON of at
+   most 1 MiB, bounded allow-listed `options` if present, at most 16 calls in flight,
+   else an `INVALID_CALL` or `TOO_MANY_CALLS` answer), renumbers it and relays it to the
+   client port from the attach message.
+3. The client's `call(method, input, options?)` runs under the client's own authority
+   (receiving `options` as the 3rd argument only when present, keeping 2-argument callers
+   compatible) and answers `{type:"chariox.app-view.result", id, ok, result | error:{code,message}}`.
    Only a code and a sentence the client names reach the page; any other failure
    becomes `CALL_FAILED` without detail. Stopping the host answers `VIEW_CLOSED`.
 
-The client holds the connection and the view lease; the page never does. Declared
-methods, input schemas and admission stay the kernel's: Web sends `CallUserAppView`
+The client holds the connection and the view lease; the page never does. The host and
+embedding client treat page-supplied `options` as untrusted hints verified by the kernel
+(never allowing the page to spoof host-owned fields like `scope_id` or `prepare_save`).
+Declared methods, input schemas and admission stay the kernel's: Web sends `CallUserAppView`
 over its existing link and the kernel refuses an unknown method or a wrong input.
 
 ## Stage 1 Chrome, Deep-Link & Handoff Bridge (`window.chariox`)
@@ -243,6 +258,15 @@ non-configurable guest APIs validated at both the guest boundary and the trusted
   - `onNavigate(fn)` delivers frozen `{route, params}` payloads from host
     `chariox.app-view.navigate` messages, buffering initial route(s) emitted before the
     first listener registers and flushing them in order on attachment.
+- **External file grants (`window.chariox.ui.onExternalFiles`):**
+  - The host pushes validated `chariox.app-view.external-files` messages
+    (`{type, grant_ids, files}`) via `sendExternalFiles` (`1..=64` non-empty `grant_ids`
+    of `<= 128` chars, `0..=64` `{name, bytes}` entries where `name` is a sanitized leaf
+    basename `<= 255` chars with no `/`, `\`, `..`, `.`, or ASCII control characters and
+    `bytes` is a non-negative safe integer; invalid payloads fail with `INVALID_HOST_EVENT`).
+  - `onExternalFiles(fn)` delivers frozen `{grantIds, files}` payloads, buffering up to
+    16 events emitted before the first listener attaches and returning an idempotent
+    unsubscribe function.
 - **Pre-quiescence capture, chunked draft handoff & host-paced replay (`window.chariox.view`):**
   - `beforeUpdate(fn)` registers up to 8 handlers (`TOO_MANY_HANDLERS` beyond 8) run
     under the bounded deadline (`<= 5000 ms`) when the host sends

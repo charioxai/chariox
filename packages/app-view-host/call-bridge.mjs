@@ -5,6 +5,7 @@ export const CALL = 'chariox.app-view.call';
 export const RESULT = 'chariox.app-view.result';
 export const FOOTER_ACTION = 'chariox.app-view.footer-action';
 export const NAVIGATE = 'chariox.app-view.navigate';
+export const EXTERNAL_FILES = 'chariox.app-view.external-files';
 export const BEFORE_UPDATE = 'chariox.app-view.before-update';
 export const HANDOFF_RESTORE = 'chariox.app-view.handoff-restore';
 export const HANDOFF_INPUT = 'chariox.app-view.handoff-input';
@@ -42,6 +43,8 @@ export const DEFAULT_PREPARE_DEADLINE_MS = 5000;
 export const MAX_NAVIGATE_ROUTE_CHARS = 512;
 export const MAX_NAVIGATE_PARAMS = 32;
 export const MAX_NAVIGATE_PARAM_CHARS = 512;
+export const MAX_EXTERNAL_FILES = 64;
+export const MAX_EXTERNAL_FILE_NAME_CHARS = 255;
 
 const SHA256_PATTERN = /^sha256:[a-f0-9]{64}$/;
 const HEX_SHA256_PATTERN = /^[a-f0-9]{64}$/;
@@ -462,6 +465,49 @@ function readNavigateParams(raw) {
   return clean;
 }
 
+function isSafeExternalFileName(name) {
+  return typeof name === 'string' && name.trim().length > 0 && name.length <= MAX_EXTERNAL_FILE_NAME_CHARS
+      && !hasAsciiControlChar(name) && name !== '.' && !name.includes('..')
+      && !name.includes('/') && !name.includes('\\');
+}
+
+function readExternalFilesEvent(data) {
+  if (!sameKeys(data, 'files,grant_ids,type')) return null;
+  if (!Array.isArray(data.grant_ids) || data.grant_ids.length < 1 || data.grant_ids.length > MAX_EXTERNAL_FILES) return null;
+  const grantIds = [];
+  for (const id of data.grant_ids) {
+    if (typeof id !== 'string' || !id.trim() || id.length > MAX_CALL_OPERATION_ID_CHARS || hasAsciiControlChar(id)) return null;
+    grantIds.push(id);
+  }
+  if (!Array.isArray(data.files) || data.files.length > MAX_EXTERNAL_FILES) return null;
+  const files = [];
+  for (const file of data.files) {
+    if (!plain(file) || !sameKeys(file, 'bytes,name')) return null;
+    if (!isSafeExternalFileName(file.name) || !Number.isSafeInteger(file.bytes) || file.bytes < 0) return null;
+    files.push({ name: file.name, bytes: file.bytes });
+  }
+  return { type: EXTERNAL_FILES, grant_ids: grantIds, files };
+}
+
+export function normalizeExternalFilesPayload(input) {
+  if (!plain(input)) throw coded('INVALID_HOST_EVENT', 'External files payload must be an object');
+  for (const key of Object.keys(input)) {
+    if (key !== 'grantIds' && key !== 'grant_ids' && key !== 'files') {
+      throw coded('INVALID_HOST_EVENT', `Unknown external-files field: ${key}`);
+    }
+  }
+  const hasCamel = Object.prototype.hasOwnProperty.call(input, 'grantIds');
+  const hasSnake = Object.prototype.hasOwnProperty.call(input, 'grant_ids');
+  if (hasCamel && hasSnake) throw coded('INVALID_HOST_EVENT', 'Duplicate grant_ids field in external-files payload');
+  const envelope = readHostEvent({
+    type: EXTERNAL_FILES,
+    grant_ids: hasSnake ? input.grant_ids : input.grantIds,
+    files: input.files,
+  });
+  if (!envelope) throw coded('INVALID_HOST_EVENT', 'Invalid external-files event');
+  return envelope;
+}
+
 export function readHostEvent(data) {
   if (!plain(data) || typeof data.type !== 'string') return null;
   if (data.type === FOOTER_ACTION) {
@@ -479,6 +525,9 @@ export function readHostEvent(data) {
     const params = readNavigateParams(data.params);
     if (!params) return null;
     return { type: NAVIGATE, route: data.route, params };
+  }
+  if (data.type === EXTERNAL_FILES) {
+    return readExternalFilesEvent(data);
   }
   if (data.type === BEFORE_UPDATE) {
     if (!sameKeys(data, 'deadline_ms,generation,handoff_id,next_generation,type')) return null;
@@ -557,7 +606,7 @@ function readCallDraftRef(raw) {
   if (keys.length !== CALL_DRAFT_REF_KEYS.size) return null;
   for (const key of keys) if (!CALL_DRAFT_REF_KEYS.has(key)) return null;
   const { ref_id, total_bytes, sha256, entity_id, base_revision } = raw;
-  if (typeof ref_id !== 'string' || !ref_id.trim() || ref_id.length > MAX_CALL_OPERATION_ID_CHARS || hasAsciiControlChar(ref_id)) return null;
+  if (typeof ref_id !== 'string' || !SAFE_ID_PATTERN.test(ref_id)) return null;
   if (!Number.isSafeInteger(total_bytes) || total_bytes < 0 || total_bytes > MAX_HOST_DRAFT_BYTES) return null;
   if (typeof sha256 !== 'string' || !HEX_SHA256_PATTERN.test(sha256)) return null;
   if (typeof entity_id !== 'string' || !entity_id.trim() || entity_id.length > MAX_CALL_ENTITY_ID_CHARS || hasAsciiControlChar(entity_id)) return null;
@@ -721,6 +770,12 @@ export async function sendHostEvent(port, event) {
   const validated = readHostEvent(event);
   if (!validated) throw coded('INVALID_HOST_EVENT', `Invalid host event: ${event.type}`);
   port.postMessage(validated);
+}
+
+/** Client side: validate and push an external-files grant event to the page over `port`. */
+export async function sendExternalFiles(port, payload) {
+  const envelope = normalizeExternalFilesPayload(payload);
+  return sendHostEvent(port, envelope);
 }
 
 /** Client side: answer each call on `port` with `call(method, input, options?)` and reassemble/verify chunked drafts. Returns a function that stops serving. */

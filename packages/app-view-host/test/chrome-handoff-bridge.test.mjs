@@ -19,6 +19,7 @@ import {
   readDraftChunk,
   readHostEvent,
   relayCalls,
+  sendExternalFiles,
   sendHostEvent,
   serveCalls,
   sha256Digest,
@@ -1123,4 +1124,56 @@ test('guest chariox.call forwards bounded call options end-to-end through relayC
       options: undefined,
     },
   ]);
+});
+
+test('sendExternalFiles roundtrips through relayCalls into chariox.ui.onExternalFiles with buffering and frozen payloads', async t => {
+  const rig = createWiredPage(t, async () => ({ ok: true }));
+
+  // First event arrives before the guest registers onExternalFiles and must be buffered in order.
+  await sendExternalFiles(rig.clientPort, {
+    grantIds: ['g-1'],
+    files: [{ name: 'notes.txt', bytes: 42 }],
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  const received = [];
+  const off = rig.chariox.ui.onExternalFiles(event => received.push(event));
+  assert.equal(received.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(received[0])), {
+    grantIds: ['g-1'],
+    files: [{ name: 'notes.txt', bytes: 42 }],
+  });
+  assert.equal(Object.isFrozen(received[0]), true);
+  assert.equal(Object.isFrozen(received[0].grantIds), true);
+  assert.equal(Object.isFrozen(received[0].files), true);
+  assert.equal(Object.isFrozen(received[0].files[0]), true);
+
+  // Subsequent event arrives immediately once a listener is attached.
+  await sendExternalFiles(rig.clientPort, {
+    grant_ids: ['g-2', 'g-3'],
+    files: [
+      { name: 'budget.csv', bytes: 8 },
+      { name: 'empty.md', bytes: 0 },
+    ],
+  });
+  await waitFor(() => received.length === 2, 'second external-files event delivered');
+  assert.deepEqual(JSON.parse(JSON.stringify(received[1])), {
+    grantIds: ['g-2', 'g-3'],
+    files: [
+      { name: 'budget.csv', bytes: 8 },
+      { name: 'empty.md', bytes: 0 },
+    ],
+  });
+
+  // Unsubscribe stops delivery cleanly.
+  off();
+  await sendExternalFiles(rig.clientPort, { grantIds: ['g-4'], files: [] });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(received.length, 2);
+
+  // Invalid external-files payloads are rejected before reaching the page.
+  await assert.rejects(
+    sendExternalFiles(rig.clientPort, { grantIds: ['g-bad'], files: [{ name: '/Users/owner/secret.txt', bytes: 10 }] }),
+    error => error.code === 'INVALID_HOST_EVENT',
+  );
 });

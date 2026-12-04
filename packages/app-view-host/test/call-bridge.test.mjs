@@ -3,16 +3,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import {
+  EXTERNAL_FILES,
   MAX_CALL_ENTITY_ID_CHARS,
   MAX_CALL_OPERATION_ID_CHARS,
   MAX_CALL_REVISION_CHARS,
+  MAX_EXTERNAL_FILES,
+  MAX_EXTERNAL_FILE_NAME_CHARS,
   MAX_HOST_DRAFT_BYTES,
   MAX_INPUT_BYTES,
   MAX_METHOD_LENGTH,
   MAX_PENDING_CALLS,
   readAnswer,
   readCall,
+  readHostEvent,
   relayCalls,
+  sendExternalFiles,
   serveCalls,
 } from '../call-bridge.mjs';
 
@@ -171,6 +176,8 @@ test('readCall validates bounded allow-listed call options and rejects unknown o
     { draft_ref: null },
     { draft_ref: { ...validDraftRef, extra: 1 } },
     { draft_ref: { ...validDraftRef, ref_id: '' } },
+    { draft_ref: { ...validDraftRef, ref_id: 'bad/ref' } },
+    { draft_ref: { ...validDraftRef, ref_id: 'bad ref' } },
     { draft_ref: { ...validDraftRef, ref_id: 'r'.repeat(MAX_CALL_OPERATION_ID_CHARS + 1) } },
     { draft_ref: { ...validDraftRef, total_bytes: -1 } },
     { draft_ref: { ...validDraftRef, total_bytes: 1.5 } },
@@ -233,4 +240,67 @@ test('relayCalls and serveCalls forward validated call options as a 3rd arg and 
   stopServe();
   stopRelay();
   close(app.port1, app.port2, client.port1, client.port2);
+});
+
+test('readHostEvent and sendExternalFiles validate bounded external-files envelopes and reject paths or malformed payloads', async () => {
+  assert.deepEqual(
+    readHostEvent({ type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'notes.txt', bytes: 42 }] }),
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'notes.txt', bytes: 42 }] },
+  );
+  assert.deepEqual(
+    readHostEvent({ type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [] }),
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [] },
+  );
+
+  const invalidEnvelopes = [
+    { type: EXTERNAL_FILES, grant_ids: [], files: [] },
+    { type: EXTERNAL_FILES, grant_ids: Array.from({ length: MAX_EXTERNAL_FILES + 1 }, (_, i) => `g-${i}`), files: [] },
+    { type: EXTERNAL_FILES, grant_ids: [''], files: [] },
+    { type: EXTERNAL_FILES, grant_ids: ['   '], files: [] },
+    { type: EXTERNAL_FILES, grant_ids: ['g'.repeat(MAX_CALL_OPERATION_ID_CHARS + 1)], files: [] },
+    { type: EXTERNAL_FILES, grant_ids: ['g\n1'], files: [] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: Array.from({ length: MAX_EXTERNAL_FILES + 1 }, (_, i) => ({ name: `f${i}.txt`, bytes: 1 })) },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: '/Users/owner/secret.txt', bytes: 10 }] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'dir\\secret.txt', bytes: 10 }] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: '../secret.txt', bytes: 10 }] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'a..b.txt', bytes: 10 }] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: '.', bytes: 10 }] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'bad\x00.txt', bytes: 10 }] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'x'.repeat(MAX_EXTERNAL_FILE_NAME_CHARS + 1), bytes: 10 }] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'notes.txt', bytes: -1 }] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'notes.txt', bytes: 1.5 }] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'notes.txt', bytes: 42, extra: true }] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [], extra: true },
+  ];
+  for (const bad of invalidEnvelopes) {
+    assert.equal(readHostEvent(bad), null, `expected rejection for ${JSON.stringify(bad)}`);
+  }
+
+  const { port1: host, port2: peer } = new MessageChannel();
+  const seen = [];
+  peer.onmessage = event => seen.push(event.data);
+
+  await sendExternalFiles(host, { grantIds: ['g-1'], files: [{ name: 'notes.txt', bytes: 42 }] });
+  await sendExternalFiles(host, { grant_ids: ['g-2'], files: [{ name: 'budget.csv', bytes: 0 }] });
+  while (seen.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(seen, [
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'notes.txt', bytes: 42 }] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-2'], files: [{ name: 'budget.csv', bytes: 0 }] },
+  ]);
+
+  const badPayloads = [
+    null,
+    { grantIds: [], files: [] },
+    { grantIds: ['g-1'], grant_ids: ['g-1'], files: [] },
+    { grantIds: ['g-1'], files: [{ name: '/etc/passwd', bytes: 1 }] },
+    { grantIds: ['g-1'], files: [{ name: 'a.txt', bytes: -5 }] },
+    { grantIds: ['g-1'], files: [], extra: 1 },
+  ];
+  for (const bad of badPayloads) {
+    await assert.rejects(sendExternalFiles(host, bad), error => error.code === 'INVALID_HOST_EVENT');
+  }
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(seen.length, 2, 'rejected external-files payloads must not post any message');
+
+  close(host, peer);
 });

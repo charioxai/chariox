@@ -6,6 +6,7 @@ import {
   HANDOFF_INPUT,
   HANDOFF_RESTORE,
   NAVIGATE,
+  normalizeExternalFilesPayload,
   sendHostEvent,
   serveCalls,
 } from './call-bridge.mjs';
@@ -87,6 +88,13 @@ export function mountAppView(container, { hostUrl, bundle, trust, call, timeoutM
     send,
     sendFooterAction: ({ id, pressed }) => send(pressed !== undefined ? { type: FOOTER_ACTION, id, pressed } : { type: FOOTER_ACTION, id }),
     navigate: ({ route, params = {} }) => send({ type: NAVIGATE, route, params }),
+    sendExternalFiles: payload => {
+      try {
+        return send(normalizeExternalFilesPayload(payload));
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    },
     requestBeforeUpdate: ({ handoffId, generation, nextGeneration = null, deadlineMs = DEFAULT_PREPARE_DEADLINE_MS }) => send({
       type: BEFORE_UPDATE,
       handoff_id: handoffId,
