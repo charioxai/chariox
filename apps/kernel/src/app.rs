@@ -200,6 +200,7 @@ pub struct DaemonApp {
     pub(crate) runtime_tool_call_activity: crate::runtime::state::RuntimeToolCallActivity,
     // MP-08 / MP-10 / MP-11: one authority across independently built runtime actors.
     pub(crate) kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
+    pub(crate) calls: Arc<crate::calls::CallService>,
     pub(crate) dictation: Arc<crate::dictation::DictationService>,
     pub(crate) voice: Arc<crate::voice::VoiceService>,
     pub(crate) private_assessment_dispatch:
@@ -458,6 +459,9 @@ impl DaemonApp {
                     field: "durable_state_path",
                     message: "must be an absolute file path for private App storage",
                 })?,
+            calls: crate::calls::CallService::new_with_mmcli(
+                config.private_runtime_state_root().join("calls"),
+            ),
             dictation: crate::dictation::DictationService::new(
                 config.private_runtime_state_root().join("dictation"),
             ),
@@ -627,6 +631,10 @@ impl DaemonApp {
 
     pub fn voice(&self) -> &Arc<crate::voice::VoiceService> {
         &self.voice
+    }
+
+    pub fn calls(&self) -> Arc<crate::calls::CallService> {
+        Arc::clone(&self.calls)
     }
 
     pub(crate) fn set_runtime_mcp_port(&mut self, port: u16) {
