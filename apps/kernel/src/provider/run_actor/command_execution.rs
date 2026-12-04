@@ -72,15 +72,22 @@ pub(super) fn execute_submit_command(
             resume_state: run.resume_state().clone(),
         });
     }
-    if run.adapter_key() == "antigravity" {
-        if envelope.steering {
+    if envelope.steering {
+        if let Some(descriptor) = crate::provider::provider_descriptor(run.adapter_key())
+            .filter(|descriptor| !descriptor.capabilities.supports_mid_turn_steering)
+        {
             return Err(DaemonError::ProviderProtocol {
                 provider_run_id: run_id,
-                operation: "antigravity_steer",
-                message: "Antigravity ACP does not support mid-turn steering; wait for the active turn to settle or cancel it first".to_string(),
+                operation: "provider_steer_unsupported",
+                message: format!(
+                    "{} does not support mid-turn steering; wait for the active turn to settle or cancel it first",
+                    descriptor.display_name
+                ),
             }
             .steer_not_submitted(true));
         }
+    }
+    if run.adapter_key() == "antigravity" {
         let (slot, mut state) = runtime_registry
             .take_antigravity_runtime(&run_id)
             .map_err(|error| error.steer_not_submitted(envelope.steering))?;

@@ -174,3 +174,38 @@ fn opencode_steer_leaves_the_running_assistant_output_intact() {
         }
     }
 }
+
+#[test]
+fn steering_is_refused_before_runtime_lookup_for_providers_without_mid_turn_steering() {
+    let registry = ProviderRunRuntimeRegistry::default();
+    let mut checked = 0;
+    for descriptor in &crate::provider::PROVIDERS {
+        if descriptor.capabilities.supports_mid_turn_steering {
+            continue;
+        }
+        checked += 1;
+        let error = execute_submit_command(
+            &registry,
+            run_for(descriptor.id, "http://127.0.0.1:1"),
+            envelope(true),
+            "steer-1",
+        )
+        .expect_err("steering must be refused for providers without mid-turn steering");
+        assert!(
+            matches!(
+                &error,
+                DaemonError::ProviderPromptSteerRejected { source }
+                    if matches!(
+                        source.as_ref(),
+                        DaemonError::ProviderProtocol {
+                            operation: "provider_steer_unsupported",
+                            message,
+                            ..
+                        } if message.contains(descriptor.display_name)
+                    )
+            ),
+            "{error:?}"
+        );
+    }
+    assert!(checked > 0);
+}

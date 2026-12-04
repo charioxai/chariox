@@ -361,9 +361,8 @@ pub use api::{
 };
 pub use api::{
     HandoffOutcome, HandoffResponseAction, HandoffStatus, HandoffValue, InteractionOutcome,
-    KernelAccessProviderHarness, KernelAccessRequester, KernelAccessTerm, KernelConnectionClass,
-    PasskeyPrompt, PasskeyPromptClosure, PasskeyPromptClosureReason, PasskeyPromptKind,
-    SudoRequestPresentation,
+    KernelAccessRequester, KernelAccessTerm, KernelConnectionClass, PasskeyPrompt,
+    PasskeyPromptClosure, PasskeyPromptClosureReason, PasskeyPromptKind, SudoRequestPresentation,
 };
 pub use api::{
     KernelBrowserCommand, KernelBrowserDisplayTarget, KernelBrowserInput,

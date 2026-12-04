@@ -799,7 +799,7 @@ impl KernelRuntimeState {
         };
         let standing = agent.is_none()
             && term == KernelAccessTerm::UntilHolderExits
-            && summary.holder_harness.is_some_and(|harness| {
+            && summary.holder_harness.as_deref().is_some_and(|harness| {
                 crate::config::read_standing_holders(daemon_config.user_config_path())
                     .iter()
                     .any(|entry| entry.harness == harness && entry.executable == holder.executable)
@@ -1083,7 +1083,7 @@ impl KernelRuntimeState {
             .div_ceil(60_000);
         let requester = crate::runtime::kernel_access::requester::project(holder);
         let (title, message) = crate::runtime::kernel_access::requester::popup_copy(
-            requester.provider_harness,
+            requester.provider_harness.as_deref(),
             action == "grant",
             remaining,
         );
