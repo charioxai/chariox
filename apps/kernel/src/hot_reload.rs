@@ -2830,7 +2830,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(25), "{diagnostic}");
         let stop = diagnostic.find("stop-requested").expect(&diagnostic);
         assert!(diagnostic[stop..].contains("abandoning"), "{diagnostic}");
-        assert!(diagnostic.contains("exiting 0"), "{diagnostic}");
+        assert!(
+            diagnostic.contains("ending every provider process and the kernel"),
+            "{diagnostic}"
+        );
         // The stop exits the child without its drops: what it made is here, for this test to end.
         let left: Vec<_> = std::fs::read_dir(temp.path())
             .unwrap()

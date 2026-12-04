@@ -621,7 +621,10 @@ mod tests {
             diagnostic[stop..].contains("abandoning kernel browser"),
             "{diagnostic}"
         );
-        assert!(diagnostic.contains("exiting 0"), "{diagnostic}");
+        assert!(
+            diagnostic.contains("ending every provider process and the kernel"),
+            "{diagnostic}"
+        );
     }
 
     #[test]
