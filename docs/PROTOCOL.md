@@ -2990,12 +2990,19 @@ Event    ui_action_cancelled { surface_id, call_id, code }                      
 - The surface's client is the requester's authenticated identity (`KernelCaller.client_id`). A person relay connection's
   `SubmitPrompt`/`SubmitPrompts` records that identity for the prompt's attachment, which is the origin the turn's UI tools use.
   Only relay clients hold surfaces, so a prompt from the local TUI or CLI records none.
-- Runtime tools `chariox.ui_clients`, `ui_state`, `ui_catalog`, `ui_invoke`, `ui_point`, `ui_highlight`. Target: named
+- Runtime tools `chariox.ui_clients`, `ui_state`, `ui_changes`, `ui_catalog`, `ui_invoke`, `ui_point`, `ui_highlight`. Target: named
   (`client`, `name`, `kind`, each tab matched on both name and kind), else the origin client, else the only open client;
   `UI_CLIENT_NOT_OPEN`, `AMBIGUOUS_CLIENT`. A turn lists, reads and drives only the surfaces of one person (the surface's
   `KernelCaller.user_id`): its origin's person, or with no origin the Room's owner (the enrolled owner and `local` are one).
   One queue per surface, a 20 s deadline counted from the call (queue wait included), the agent's Stop withdraws the
-  call (`CANCELLED`), and an answer that arrives with the deadline or the Stop wins. Acting tools need a turn (`no_active_turn`). Focused check:
+  call (`CANCELLED`), and an answer that arrives with the deadline or the Stop wins. Acting tools need a turn (`no_active_turn`).
+- `chariox.ui_changes {target?, since, wait_ms?}` (C1) is built in the kernel from the client's `UpdateUiState`: each newer
+  revision is compared with the state before it, top-level key by key. It answers `{client, name, kind, revision,
+  reset: false, changes: [{revision, changed: {key: new value}, removed: [key]}]}` with the changes after `since`, or
+  `{client, name, kind, revision, reset: true, state}` when they are not all kept: 256 changes per surface, a change over
+  16 KiB is not kept, and a `since` past the surface's revision (another tab's, an earlier registration's) resets too. An
+  update that changes no key records nothing. With nothing newer it waits up to `wait_ms` (at most 30000) outside the
+  surface's queue; a surface that ends meanwhile answers `UI_CLIENT_GONE`. Focused check:
   `cargo test -p chariox-kernel --lib -- ui_surface ui_agent`.
 
 ## 4.1.1 Kernel Resource Subscription

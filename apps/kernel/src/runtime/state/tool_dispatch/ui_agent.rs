@@ -13,17 +13,26 @@ use super::*;
 use crate::local::UiActionAgent;
 use crate::runtime::ui_surface::{
     self, refusal, UiAudience, UiClient, UiSurfaceError, UiSurfaces, UiTarget, CALL_DEADLINE,
-    HIGHLIGHT, POINT,
+    CHANGES_MAX_WAIT_MS, HIGHLIGHT, POINT,
 };
 use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 
 const CLIENTS: &str = "chariox.ui_clients";
 const STATE: &str = "chariox.ui_state";
+const CHANGES: &str = "chariox.ui_changes";
 const CATALOG: &str = "chariox.ui_catalog";
 const INVOKE: &str = "chariox.ui_invoke";
 const POINT_TOOL: &str = "chariox.ui_point";
 const HIGHLIGHT_TOOL: &str = "chariox.ui_highlight";
-const TOOLS: [&str; 6] = [CLIENTS, STATE, CATALOG, INVOKE, POINT_TOOL, HIGHLIGHT_TOOL];
+const TOOLS: [&str; 7] = [
+    CLIENTS,
+    STATE,
+    CHANGES,
+    CATALOG,
+    INVOKE,
+    POINT_TOOL,
+    HIGHLIGHT_TOOL,
+];
 /// How often a waiting call looks whether the agent's turn was stopped.
 const STOP_POLL: Duration = Duration::from_millis(100);
 
@@ -46,6 +55,12 @@ pub(super) fn specs() -> Vec<RuntimeToolSpec> {
             name: STATE.into(),
             description: "Read a screen's current shell state: windows, desks, dock, agents panel, selection, viewport, theme.".into(),
             input_schema: json!({"type": "object", "properties": {"target": target}, "additionalProperties": false}),
+        },
+        RuntimeToolSpec {
+            name: CHANGES.into(),
+            description: "Read what changed on a screen after a revision (0: since it opened): per newer revision, the top-level state keys changed (with their new values) or removed. With wait_ms, wait for the next change. reset: true answers the whole state instead, when those changes are no longer kept.".into(),
+            input_schema: json!({"type": "object", "properties": {"target": target, "since": {"type": "integer", "minimum": 0},
+                "wait_ms": {"type": "integer", "minimum": 0, "maximum": CHANGES_MAX_WAIT_MS}}, "required": ["since"], "additionalProperties": false}),
         },
         RuntimeToolSpec {
             name: CATALOG.into(),
@@ -76,6 +91,16 @@ pub(super) fn specs() -> Vec<RuntimeToolSpec> {
 struct TargetArguments {
     #[serde(default)]
     target: UiTarget,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangesArguments {
+    #[serde(default)]
+    target: UiTarget,
+    since: u64,
+    #[serde(default)]
+    wait_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -287,6 +312,14 @@ impl KernelRuntimeState {
             STATE => {
                 let call: TargetArguments = serde_json::from_value(arguments).map_err(malformed)?;
                 surfaces.state(&surfaces.resolve(&call.target, &audience)?)
+            }
+            CHANGES => {
+                let call: ChangesArguments =
+                    serde_json::from_value(arguments).map_err(malformed)?;
+                let surface = surfaces.resolve(&call.target, &audience)?;
+                surfaces
+                    .changes(&surface, call.since, Duration::from_millis(call.wait_ms))
+                    .await
             }
             CATALOG => {
                 let call: TargetArguments = serde_json::from_value(arguments).map_err(malformed)?;

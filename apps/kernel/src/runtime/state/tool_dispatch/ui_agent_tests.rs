@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::local::{
     AnswerUiActionRequest, CancelActivePromptRequest, KernelConnectionClass, LocalDaemonRequest,
-    RegisterUiSurfaceRequest, SubmitPromptRequest, UiSurfaceKind,
+    RegisterUiSurfaceRequest, SubmitPromptRequest, UiSurfaceKind, UpdateUiStateRequest,
 };
 use crate::provider::{
     AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
@@ -637,5 +637,90 @@ fn a_call_with_no_active_turn_is_not_reported_as_stopped() {
         let (ok, read) = world.tool("chariox.ui_state", json!({})).await;
         assert!(ok, "{read}");
         assert_eq!(read["client"], "relay-client-9", "reads see the queued prompt's sender");
+    });
+}
+
+impl World {
+    /// The Room owner's browser `client` pushes the whole state of its tab at `revision`.
+    fn push_state(&self, client: &str, surface: &str, revision: u64, state: Value) {
+        self.router
+            .runtime_state()
+            .ui_surfaces()
+            .update_state(&owners_client(client), UpdateUiStateRequest { surface_id: surface.into(), revision, state })
+            .unwrap();
+    }
+}
+
+#[test]
+fn ui_changes_answers_what_changed_since_a_revision_and_waits_for_the_next() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mine, surface) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.push_state("relay-client-7", &surface, 1, json!({"focused_at_ms": 1, "windows": ["vault"], "theme": "dark"}));
+        world.push_state("relay-client-7", &surface, 2, json!({"focused_at_ms": 1, "windows": ["vault"]}));
+        world.push_state("relay-client-7", &surface, 2, json!({"focused_at_ms": 1, "stale": true}));
+
+        let (ok, read) = world.tool("chariox.ui_changes", json!({"target": {"name": "mac · chrome"}, "since": 0})).await;
+        assert!(ok, "{read}");
+        assert_eq!((&read["client"], &read["revision"], &read["reset"]), (&json!("relay-client-7"), &json!(2), &json!(false)));
+        assert_eq!(
+            read["changes"],
+            json!([
+                {"revision": 1, "changed": {"windows": ["vault"], "theme": "dark"}, "removed": []},
+                {"revision": 2, "changed": {}, "removed": ["theme"]},
+            ]),
+            "the top-level keys each newer state changed; an older revision changes nothing"
+        );
+        let started = tokio::time::Instant::now();
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 1, "wait_ms": 30000})).await;
+        assert_eq!(read["changes"].as_array().map(Vec::len), Some(1), "{read}");
+        assert!(started.elapsed() < Duration::from_secs(5), "a newer change answers at once");
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 2})).await;
+        assert_eq!((&read["revision"], &read["changes"]), (&json!(2), &json!([])), "up to date and no wait: nothing");
+
+        // A wait ends with the next change.
+        let wait = world.tool("chariox.ui_changes", json!({"since": 2, "wait_ms": 10000}));
+        let person = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            world.push_state("relay-client-7", &surface, 3, json!({"focused_at_ms": 1, "windows": ["vault", "files"]}));
+        };
+        let ((ok, read), ()) = tokio::join!(wait, person);
+        assert!(ok, "{read}");
+        assert_eq!(read["changes"], json!([{"revision": 3, "changed": {"windows": ["vault", "files"]}, "removed": []}]));
+        let started = tokio::time::Instant::now();
+        let (ok, read) = world.tool("chariox.ui_changes", json!({"since": 3, "wait_ms": 300})).await;
+        assert!(ok && read["changes"] == json!([]), "{read}");
+        assert!(started.elapsed() >= Duration::from_millis(300), "it waited wait_ms for a change");
+
+        // 256 changes are kept: a `since` older than them answers the whole state.
+        for revision in 4..260 {
+            world.push_state("relay-client-7", &surface, revision, json!({"focused_at_ms": 1, "count": revision}));
+        }
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 3})).await;
+        assert_eq!((read["reset"].clone(), read["changes"].as_array().map(Vec::len)), (json!(false), Some(256)));
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 2})).await;
+        assert_eq!(read["reset"], true, "{read}");
+        assert_eq!((&read["revision"], &read["state"]), (&json!(259), &json!({"focused_at_ms": 1, "count": 259})));
+        assert!(read.get("changes").is_none());
+
+        // A change over 16 KiB is not kept: reads from before it answer the whole state.
+        world.push_state("relay-client-7", &surface, 260, json!({"focused_at_ms": 1, "count": 259, "draft": "x".repeat(17 * 1024)}));
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 259})).await;
+        assert_eq!((&read["reset"], &read["revision"]), (&json!(true), &json!(260)));
+        world.push_state("relay-client-7", &surface, 261, json!({"focused_at_ms": 1, "count": 259}));
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 260})).await;
+        assert_eq!(read["changes"], json!([{"revision": 261, "changed": {}, "removed": ["draft"]}]));
+        let (_, read) = world.tool("chariox.ui_changes", json!({"since": 9000})).await;
+        assert_eq!(read["reset"], true, "a revision this tab never had (another tab's, an earlier registration's)");
+
+        // The screen closes during the wait.
+        let wait = world.tool("chariox.ui_changes", json!({"since": 261, "wait_ms": 10000}));
+        let close = async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(mine);
+        };
+        let ((ok, read), ()) = tokio::join!(wait, close);
+        assert!(!ok);
+        assert_eq!(read["code"], "UI_CLIENT_GONE", "{read}");
     });
 }
