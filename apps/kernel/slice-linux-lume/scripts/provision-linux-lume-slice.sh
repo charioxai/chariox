@@ -209,8 +209,15 @@ if ! command -v node >/dev/null || [[ "$(node -p 'Number(process.versions.node.s
   need_sudo apt-get install -y nodejs
 fi
 
+log "unpacking Chariox source"
+rm -rf "$REMOTE_ROOT/src"
+mkdir -p "$REMOTE_ROOT/src" "$REMOTE_ROOT/bin" "$REMOTE_ROOT/logs"
+tar -xzf /tmp/chariox-slice-source.tgz -C "$REMOTE_ROOT/src"
+
 log "installing provider CLIs"
-need_sudo npm install -g @openai/codex opencode-ai @anthropic-ai/claude-code
+# shellcheck disable=SC2046
+need_sudo npm install -g $(node "$REMOTE_ROOT/src/scripts/lib/provider-cli-install.mjs")
+node "$REMOTE_ROOT/src/scripts/lib/provider-cli-install.mjs" --verify
 
 if ! command -v cargo >/dev/null; then
   log "installing Rust toolchain"
@@ -219,11 +226,6 @@ fi
 
 # shellcheck disable=SC1090
 source "$HOME/.cargo/env"
-
-log "unpacking Chariox source"
-rm -rf "$REMOTE_ROOT/src"
-mkdir -p "$REMOTE_ROOT/src" "$REMOTE_ROOT/bin" "$REMOTE_ROOT/logs"
-tar -xzf /tmp/chariox-slice-source.tgz -C "$REMOTE_ROOT/src"
 
 log "building chariox-kernel"
 cargo build --manifest-path "$REMOTE_ROOT/src/apps/kernel/Cargo.toml" --bin chariox-kernel
@@ -297,7 +299,7 @@ package_chariox_source() {
     -C "$REPO_ROOT" \
     --exclude='apps/kernel/target' \
     --exclude='apps/relay/target' \
-    apps/kernel apps/relay
+    apps/kernel apps/relay fixtures/provider-clis.json scripts/lib/provider-cli-install.mjs
 }
 
 provision_guest() {

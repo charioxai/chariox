@@ -2,6 +2,9 @@
 set -euo pipefail
 
 worker="${1:-chariox-worker-a}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+provider_packages="$(node "$REPO_ROOT/scripts/lib/provider-cli-install.mjs" --providers codex,opencode)"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "docker is required to install providers in a lab worker" >&2
@@ -20,13 +23,14 @@ if [[ -t 0 ]]; then
 fi
 docker_exec+=("$worker" sh -lc)
 
+# shellcheck disable=SC2086
 "${docker_exec[@]}" '
   set -eu
-  npm install -g @openai/codex opencode-ai
+  npm install -g "$@"
   echo "installed provider CLIs:"
   command -v codex && codex --version || true
   command -v opencode && opencode --version || true
-'
+' sh $provider_packages
 
 cat <<MSG
 Provider CLIs are installed in $worker.

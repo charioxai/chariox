@@ -254,7 +254,7 @@ test('the committed slice Dockerfile resolves every COPY and ADD source in the e
     }
   }
   assert.deepEqual(missing, [], 'packaged distribution context must resolve every local Dockerfile input');
-  const pinPath = 'deploy/runtime-release/provider-versions.env';
+  const pinPath = 'fixtures/provider-clis.json';
   const committedPin = execFileSync('git', ['-C', repository, 'show', `${sourceCommit}:${pinPath}`]);
   assert.equal(sha256(await readFile(join(output, pinPath))), sha256(committedPin));
 });

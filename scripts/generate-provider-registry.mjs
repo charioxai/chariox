@@ -4,6 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  CLIS_FIXTURE_PATH,
   DESCRIPTORS_PATH,
   DOC_BLOCK_START,
   REGENERATE_COMMAND,
@@ -11,6 +12,7 @@ import {
   formatProviderRegistryJson,
   parseProviderDescriptors,
   refreshProviderRegistryDocBlocks,
+  validateProviderClisManifest,
 } from './lib/provider-registry-source.mjs'
 
 const repositoryRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -50,4 +52,13 @@ for (const docPath of trackedMarkdownFiles(repositoryRoot)) {
   const text = readFileSync(fullPath, 'utf8')
   if (!text.includes(DOC_BLOCK_START)) continue
   update(docPath, refreshProviderRegistryDocBlocks(text, registry))
+}
+
+if (check) {
+  const clisFullPath = resolve(repositoryRoot, CLIS_FIXTURE_PATH)
+  const clisText = existsSync(clisFullPath) ? readFileSync(clisFullPath, 'utf8') : null
+  const cliFindings = validateProviderClisManifest(clisText, registry)
+  if (cliFindings.length > 0) {
+    throw new Error(cliFindings.map((finding) => `${finding.file}:${finding.line}: ${finding.what}`).join('\n'))
+  }
 }

@@ -6,15 +6,12 @@ RUN echo 'a3413a37a8e09cc21b2c11c9ffb23d92d2fc9d1933c9e7617f5c4fba4f72d37d  /etc
 FROM node:22-bookworm-slim@sha256:d649c27dae7ba0137b3cef5dd75baa422c08dc3d9e3fc0c23dfb172dc3cc6436 AS js-toolchain
 WORKDIR /opt/chariox-toolchain
 COPY docker/publication/toolchain/package.json docker/publication/toolchain/package-lock.json ./
-COPY deploy/runtime-release/provider-versions.env ./
+COPY fixtures/provider-clis.json scripts/lib/provider-cli-install.mjs ./
 COPY docker/publication/toolchain/canonicalize-sbom.mjs ./
-RUN . ./provider-versions.env \
-  && npm ci --omit=dev \
+RUN npm ci --omit=dev \
   && npm sbom --sbom-format cyclonedx | node canonicalize-sbom.mjs > toolchain-sbom.cdx.json \
   && test "$(node_modules/.bin/pnpm --version)" = "9.15.0" \
-  && test "$(node_modules/.bin/codex --version)" = "codex-cli ${CHARIOX_CODEX_VERSION}" \
-  && test "$(node_modules/.bin/opencode --version)" = "${CHARIOX_OPENCODE_VERSION}" \
-  && test "$(node_modules/.bin/claude --version)" = "${CHARIOX_CLAUDE_VERSION} (Claude Code)"
+  && node ./provider-cli-install.mjs --verify --file ./provider-clis.json --bin-dir node_modules/.bin
 
 FROM js-toolchain AS js-builder
 ENV PATH=/opt/chariox-toolchain/node_modules/.bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin

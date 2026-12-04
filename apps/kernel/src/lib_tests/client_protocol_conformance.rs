@@ -97,11 +97,20 @@ fn client_protocol_conformance_gate_covers_required_surfaces_and_axes() {
         ".github/workflows/ci.yml",
         &[
             "Client protocol conformance gate",
-            "@anthropic-ai/claude-code@2.1.296",
-            "test \"$(claude --version)\" = \"2.1.296 (Claude Code)\"",
+            "npm install --global $(node scripts/lib/provider-cli-install.mjs)",
+            "node scripts/lib/provider-cli-install.mjs --verify",
             "cargo test -p chariox-kernel client_protocol_conformance",
             "cargo test --workspace",
             "pnpm test",
+        ],
+        &mut failures,
+    );
+    assert_file_contains(
+        "fixtures/provider-clis.json",
+        &[
+            "\"@anthropic-ai/claude-code\"",
+            "\"2.1.296\"",
+            "\"{version} (Claude Code)\"",
         ],
         &mut failures,
     );
