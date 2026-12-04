@@ -1123,43 +1123,100 @@ impl KernelRuntimeState {
                 attachments,
             )
             .await?;
-            // Acknowledged like any dispatch: the successor's delivery, its worker run and the
-            // agent state it leaves (out of a failed predecessor's Error) commit at once under
-            // the ending's ownership locks.
-            use super::remote_prompt_owned_state::RemotePromptDispatchSettlement;
-            match owned.settle_remote_dispatch_if_current(&dispatch, Ok(&provider_run_id))? {
-                RemotePromptDispatchSettlement::Settled(delivered) => {
-                    owned.settle_prompt_delivery(
-                        &owned.session_store.get_session(session_id)?,
-                        target_agent_id,
-                        &delivered,
-                    );
-                    owned.provider_process_projection.invalidate();
-                    let _ = owned.session_snapshot(session_id)?;
-                    let projected_provider_run_id =
-                        crate::provider::projected_leased_provider_run_id(
-                            &dispatch.leased_agent_id,
-                            &provider_run_id,
-                        );
-                    owned.echo_promoted_queued_prompt_to_attachments(
-                        session_id,
-                        &projected_provider_run_id,
-                        started_next.id(),
-                        started_next.source_attachment_id(),
-                        started_next.prompt(),
-                        started_next.attachments(),
-                    );
-                }
-                RemotePromptDispatchSettlement::BindingChanged(prompt) => {
-                    self.report_uncertain_remote_dispatch(&dispatch, &prompt);
-                }
-                // The successor already ended or was cancelled; that path carries it.
-                RemotePromptDispatchSettlement::Superseded
-                | RemotePromptDispatchSettlement::Rejected(_) => {}
+            // The worker accepted the successor: its acknowledgement retries on the same run
+            // until it is written, without another submission.
+            if let Err(error) = self.acknowledge_inline_successor(&dispatch, &provider_run_id) {
+                crate::logging::warn_with_fields(
+                    "daemon.remote_prompt_dispatch",
+                    "worker accepted the next prompt but its acknowledgement could not be written yet; retrying",
+                    serde_json::json!({
+                        "session_id": dispatch.session_id,
+                        "agent_id": dispatch.agent_id,
+                        "prompt_id": dispatch.prompt_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                self.retry_inline_successor_acknowledgement(dispatch, provider_run_id);
             }
         }
         finished?;
         Ok(completion)
+    }
+
+    /// Acknowledged like any dispatch: the successor's delivery, its worker run and the agent
+    /// state it leaves (out of a failed predecessor's Error) commit in one write under the
+    /// ending's ownership locks.
+    fn acknowledge_inline_successor(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+        provider_run_id: &str,
+    ) -> Result<(), DaemonError> {
+        use super::remote_prompt_owned_state::RemotePromptDispatchSettlement;
+        let owned = &self.owned;
+        match owned.settle_remote_dispatch_if_current(dispatch, Ok(provider_run_id))? {
+            RemotePromptDispatchSettlement::Settled(delivered) => {
+                owned.settle_prompt_delivery(
+                    &owned.session_store.get_session(&dispatch.session_id)?,
+                    &dispatch.agent_id,
+                    &delivered,
+                );
+                owned.provider_process_projection.invalidate();
+                let _ = owned.session_snapshot(&dispatch.session_id)?;
+                let projected_provider_run_id = crate::provider::projected_leased_provider_run_id(
+                    &dispatch.leased_agent_id,
+                    provider_run_id,
+                );
+                owned.echo_promoted_queued_prompt_to_attachments(
+                    &dispatch.session_id,
+                    &projected_provider_run_id,
+                    &dispatch.prompt_id,
+                    &dispatch.source_attachment_id,
+                    &dispatch.prompt,
+                    &dispatch.attachments,
+                );
+            }
+            RemotePromptDispatchSettlement::BindingChanged(prompt) => {
+                self.report_uncertain_remote_dispatch(dispatch, &prompt);
+            }
+            // The successor already ended or was cancelled; that path carries it.
+            RemotePromptDispatchSettlement::Superseded
+            | RemotePromptDispatchSettlement::Rejected(_) => {}
+        }
+        Ok(())
+    }
+
+    fn retry_inline_successor_acknowledgement(
+        &self,
+        dispatch: crate::app::KernelRemotePromptDispatch,
+        provider_run_id: String,
+    ) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut attempt = 0_u32;
+            loop {
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(
+                    super::remote_prompt_claim_runtime::remote_prompt_recovery_delay(attempt),
+                )
+                .await;
+                match state.acknowledge_inline_successor(&dispatch, &provider_run_id) {
+                    Ok(()) => return,
+                    Err(error) if attempt.is_multiple_of(12) => {
+                        crate::logging::warn_with_fields(
+                            "daemon.remote_prompt_dispatch",
+                            "an accepted prompt's acknowledgement could not be written yet; retrying",
+                            serde_json::json!({
+                                "session_id": dispatch.session_id,
+                                "prompt_id": dispatch.prompt_id,
+                                "attempt": attempt,
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
     }
 }
 

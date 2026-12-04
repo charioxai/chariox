@@ -646,8 +646,12 @@ impl AgentServiceStore {
             .set_remote_execution_active_worker_provider_run_id(agent_id, provider_run_id)
     }
 
-    pub fn clear_ended_remote_worker_run(&self, agent_id: &str) {
-        self.write().clear_ended_remote_worker_run(agent_id);
+    pub(crate) fn apply_committed_agent_fields(
+        &self,
+        agent_id: &str,
+        fields: &crate::durable_prompt_state::CommittedAgentFields,
+    ) -> Result<(), DaemonError> {
+        self.write().apply_committed_agent_fields(agent_id, fields)
     }
 
     pub fn clear_remote_execution(&self, agent_id: &str) -> Result<AgentInstance, DaemonError> {

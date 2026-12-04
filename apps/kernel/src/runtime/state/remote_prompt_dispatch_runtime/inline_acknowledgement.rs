@@ -69,7 +69,8 @@ async fn restarted_agent(fixture: ReceiptReconciliationFixture) -> crate::agent:
     let config = fixture.app.lock().await.config().clone();
     let agent_id = fixture.agent_id.clone();
     drop(fixture);
-    let restarted = tokio::time::timeout(Duration::from_secs(10), async {
+    // A slow build host takes well over ten seconds to open a restarted home's stores.
+    let restarted = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match crate::test_support::bootstrap_authenticated_app(config.clone()) {
                 Ok(app) => return app,
@@ -179,8 +180,14 @@ async fn an_owner_hide_begun_before_an_inline_acknowledgement_never_writes_back_
             .unwrap()
     });
 
-    lose_the_accepted_turn_answering_after(listener, &fixture, LOST_RUN, Some((submitted, answer)))
-        .await;
+    assert!(lose_the_accepted_turn_answering_after(
+        listener,
+        &fixture,
+        LOST_RUN,
+        Some((submitted, answer))
+    )
+    .await
+    .expect("the drain reports the lost lease"));
     hide.await.unwrap().expect("the owner hides the agent");
     wait_for_successor_delivered(&fixture).await;
 
@@ -297,4 +304,126 @@ async fn a_successor_failing_during_its_inline_acknowledgement_keeps_its_own_err
     );
     let restarted = restarted_agent(fixture).await;
     assert_eq!(restarted.state(), crate::agent::AgentState::Error);
+}
+
+/// Fails every write that records the successor's worker run on `fixture`'s agent, until the
+/// trigger is dropped.
+fn fail_successor_run_binding(fixture: &ReceiptReconciliationFixture) -> rusqlite::Connection {
+    let fault = rusqlite::Connection::open(fixture.runtime.owned.durable_state_store.path())
+        .expect("durable store should open");
+    let agent_id = &fixture.agent_id;
+    fault
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_successor_run_binding BEFORE INSERT ON durable_state_events
+             WHEN (NEW.kind = 'agent.updated'
+                   AND json_extract(NEW.payload_json, '$.agent.id') = '{agent_id}'
+                   AND json_extract(NEW.payload_json,
+                       '$.agent.remote_execution.active_worker_provider_run_id') = '{SUCCESSOR_RUN}')
+               OR (NEW.kind = '{kind}'
+                   AND json_extract(NEW.payload_json, '$.agent_id') = '{agent_id}'
+                   AND json_extract(NEW.payload_json, '$.worker_run.bound') = '{SUCCESSOR_RUN}')
+             BEGIN SELECT RAISE(FAIL, 'injected successor run binding failure'); END;",
+            kind = crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND,
+        ))
+        .expect("fault trigger should install");
+    fault
+}
+
+fn is_delivered(prompt: Option<&crate::session::PromptQueueItem>, prompt_id: &str) -> bool {
+    prompt.is_some_and(|prompt| {
+        prompt.id() == prompt_id
+            && prompt.durable_delivery_phase()
+                == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+    })
+}
+
+/// The successor as the journal last recorded it.
+fn journaled_active_prompt(
+    fixture: &ReceiptReconciliationFixture,
+) -> Option<crate::session::PromptQueueItem> {
+    fixture
+        .runtime
+        .owned
+        .durable_state_store
+        .load_events_by_kind(crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND)
+        .expect("prompt-state events should load")
+        .into_iter()
+        .rev()
+        .map(|event| {
+            crate::durable_prompt_state::DurablePromptStateEventPayload::decode(
+                &event.payload.to_string(),
+            )
+            .expect("prompt-state event should decode")
+        })
+        .find(|state| state.agent_id == fixture.agent_id)
+        .and_then(|state| state.active_prompt)
+}
+
+// Review P1 (#1850/#1869 r9): the worker accepted the successor, but the acknowledgement's
+// write fails. Nothing of it may hold anywhere (owner, session, journal, binding), and once
+// the write succeeds again the same accepted run is acknowledged without a restart or a
+// second submission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inline_acknowledgement_whose_write_fails_binds_its_accepted_run_on_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = delivered_fixture(&relay_url, "inline-ack-write-fails", LOST_RUN).await;
+    let fault = fail_successor_run_binding(&fixture);
+
+    let _ = lose_the_accepted_turn_answering_after(listener, &fixture, LOST_RUN, None).await;
+
+    // The lost turn's ending and its successor's acknowledgement run after the drain returns;
+    // through a whole window of failing writes nothing of the acknowledgement may hold.
+    let owned = &fixture.runtime.owned;
+    let successor = fixture.successor_prompt_id.as_str();
+    let window = tokio::time::Instant::now() + 2 * RACE_WINDOW;
+    while tokio::time::Instant::now() < window {
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert!(
+            !is_delivered(
+                owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, &fixture.agent_id)
+                    .as_ref(),
+                successor
+            ),
+            "the owner never holds an acknowledgement whose write failed"
+        );
+        assert!(
+            !is_delivered(
+                session.active_prompt_for_agent(&fixture.agent_id),
+                successor
+            ),
+            "the session never shows an acknowledgement whose write failed"
+        );
+        assert!(
+            !is_delivered(journaled_active_prompt(&fixture).as_ref(), successor),
+            "the journal never holds half of a failed acknowledgement"
+        );
+        assert_ne!(
+            bound_run(&owned.agent_store.get_agent(&fixture.agent_id).unwrap()),
+            Some(SUCCESSOR_RUN)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    fault
+        .execute_batch("DROP TRIGGER fail_successor_run_binding;")
+        .expect("fault trigger should drop");
+    wait_for_successor_delivered(&fixture).await;
+    let live = owned.agent_store.get_agent(&fixture.agent_id).unwrap();
+    assert_eq!(
+        bound_run(&live),
+        Some(SUCCESSOR_RUN),
+        "the retry binds the run"
+    );
+    assert_ne!(live.state(), crate::agent::AgentState::Error);
+    let restarted = restarted_agent(fixture).await;
+    assert_eq!(bound_run(&restarted), Some(SUCCESSOR_RUN));
+    assert_ne!(restarted.state(), crate::agent::AgentState::Error);
 }

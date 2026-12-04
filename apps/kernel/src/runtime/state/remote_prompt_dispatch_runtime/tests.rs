@@ -7779,17 +7779,21 @@ mod lost_worker_run {
         fixture: &ReceiptReconciliationFixture,
         lost_run: &'static str,
     ) {
-        lose_the_accepted_turn_answering_after(listener, fixture, lost_run, None).await;
+        assert!(
+            lose_the_accepted_turn_answering_after(listener, fixture, lost_run, None)
+                .await
+                .expect("the drain reports the lost lease")
+        );
     }
 
-    /// The same; with `hold`, the fake worker notifies its first `Notify` once it has the
-    /// successor and answers it only after the second.
+    /// The same, returning the drain's result; with `hold`, the fake worker notifies its first
+    /// `Notify` once it has the successor and answers it only after the second.
     pub(super) async fn lose_the_accepted_turn_answering_after(
         listener: TcpListener,
         fixture: &ReceiptReconciliationFixture,
         lost_run: &'static str,
         hold: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
-    ) {
+    ) -> Result<bool, DaemonError> {
         let worker_id = fixture.worker_id.clone();
         let worker_machine_id = fixture.worker_machine_id.clone();
         let worker_public_key = fixture.worker_public_key.clone();
@@ -7854,15 +7858,15 @@ mod lost_worker_run {
             .await;
         });
 
-        assert!(fixture
+        let drained = fixture
             .runtime
             .drain_remote_prompt_projection_once(&fixture.session_id, &fixture.agent_id)
-            .await
-            .expect("the drain reports the lost lease"));
+            .await;
         tokio::time::timeout(std::time::Duration::from_secs(10), server)
             .await
             .expect("fake worker should see the drain and the successor")
             .expect("fake worker assertions should hold");
+        drained
     }
 
     // MP-08 / MP-10 / MP-11 A10-S02: a tool the worker was running when it lost

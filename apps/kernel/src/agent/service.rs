@@ -1147,12 +1147,29 @@ impl AgentService {
         Ok(updated)
     }
 
-    /// A leased turn ended: its worker run leaves the agent's binding, in memory only. The
-    /// ending's own durable event records it, and a restart replays it in event order.
-    pub fn clear_ended_remote_worker_run(&mut self, agent_id: &str) {
-        if let Some(agent) = self.store.get_mut(agent_id) {
-            agent.set_remote_execution_active_worker_provider_run_id(None);
+    /// Applies what a prompt commit left on the agent, in memory only: the commit's own
+    /// prompt-state event records it, and a restart replays it in event order.
+    pub(crate) fn apply_committed_agent_fields(
+        &mut self,
+        agent_id: &str,
+        fields: &crate::durable_prompt_state::CommittedAgentFields,
+    ) -> Result<(), DaemonError> {
+        let agent = self
+            .store
+            .get_mut(agent_id)
+            .ok_or_else(|| DaemonError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        if let Some(state) = fields.state {
+            agent.set_state(state);
         }
+        if let Some(run) = &fields.worker_run {
+            agent.set_remote_execution_active_worker_provider_run_id(match run {
+                crate::durable_prompt_state::CommittedWorkerRun::Bound(run) => Some(run.clone()),
+                crate::durable_prompt_state::CommittedWorkerRun::Unbound => None,
+            });
+        }
+        Ok(())
     }
 
     pub fn clear_remote_execution(&mut self, agent_id: &str) -> Result<AgentInstance, DaemonError> {
