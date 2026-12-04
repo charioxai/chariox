@@ -710,10 +710,10 @@ pub use workspace::*;
 /// `GatewayCommandStatus` (`not_run`, `running`, `ran` with the original result, `interrupted`, `expired`).
 /// Local 1016 (additive, row 652): the owner view's `Publish` may carry `browser` (the viewer's delivered frames/s, path and input-to-paint
 /// per Room Browser pane) and `snapshot` (one JPEG answering `snapshot_wanted`, a new count on `OwnerViewStatus`).
-/// Local 1023: adds generic TCP/TLS App account binding fields (`auth_kind`, `tcp_endpoints`,
+/// Local 1027 (the Mail stack, one number): adds generic TCP/TLS App account binding fields (`auth_kind`, `tcp_endpoints`,
 /// `vault_binding_id`) on `GrantAppAccountRequest`/`AppAccountSummary`, `StandingClass::SendMessage`
 /// (account-scoped standing permission), and read-only paginated `InspectAppConfirmationInput` ->
 /// `AppConfirmationInputChunk` for inspecting oversized `person_confirmed` payloads before Confirm.
-/// Local 1024: adds generic kernel-owned OAuth 2.0 PKCE flow requests (`StartAppOAuth`,
+/// Also 1027: generic kernel-owned OAuth 2.0 PKCE flow requests (`StartAppOAuth`,
 /// `GetAppOAuthStatus`) -> `AppOAuthFlow` for Vault-backed App accounts.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1027;
