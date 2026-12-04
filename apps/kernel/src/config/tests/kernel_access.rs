@@ -170,9 +170,21 @@ fn standing_holders_are_read_from_the_file_each_time_and_a_malformed_entry_is_ig
     assert_eq!(
         read_standing_holders(&path),
         [StandingHolder {
-            harness: crate::local::KernelAccessProviderHarness::Claude,
+            harness: "claude".into(),
             executable: "/bin/h".into()
         }]
+    );
+    let all_entries: String = crate::provider::PROVIDER_IDS
+        .iter()
+        .map(|id| entry(id))
+        .collect();
+    fs::write(&path, all_entries).unwrap();
+    assert_eq!(
+        read_standing_holders(&path)
+            .into_iter()
+            .map(|holder| holder.harness)
+            .collect::<Vec<_>>(),
+        crate::provider::PROVIDER_IDS
     );
     fs::write(&path, "").unwrap();
     assert!(

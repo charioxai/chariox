@@ -324,7 +324,7 @@ export type KernelAccessRequester = {
   pid: number
   process_start_id: string
   process_exec_version: number
-  provider_harness?: "codex" | "claude" | "opencode" | "antigravity" | null
+  provider_harness?: string | null
 }
 
 /** Protocol 568: how long an access grant lasts. `until_holder_exits` has no deadline;
@@ -723,7 +723,7 @@ export type KernelAccessGrant = {
   holder_pid: number
   holder_executable: string
   /** Which provider's harness the kernel recognised the holder as; display only. */
-  holder_harness?: "codex" | "claude" | "opencode" | "antigravity"
+  holder_harness?: string
   /** Protocol 568: replaces `lifetime_minutes`. */
   term: KernelAccessTerm
   /** Absent for `until_holder_exits`. */
@@ -739,7 +739,7 @@ export type KernelAccessStatus = {
   state: "granted" | "pending" | "ended" | "not_requested"
   holder_pid: number
   holder_executable: string
-  holder_harness?: "codex" | "claude" | "opencode" | "antigravity"
+  holder_harness?: string
   grant?: KernelAccessGrant
   /** Protocol 1012: how many targets and sources the granted holder's event subscription follows; absent without a grant. */
   follows?: number

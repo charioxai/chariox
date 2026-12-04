@@ -621,9 +621,12 @@ impl SkillDispatchService {
                 context_generation: generation.clone(),
                 delivered_at_ms: 0,
             });
-            if matches!(
-                crate::provider::canonical_provider_family(&provider),
-                Some("codex" | "claude")
+            if crate::provider::provider_descriptor_for_launch_id(&provider).is_some_and(
+                |descriptor| {
+                    descriptor
+                        .capabilities
+                        .confirms_native_skill_selection_on_prompt
+                },
             ) {
                 authority.prompt_delivery_skill_ids.insert(entry_id);
             }
@@ -1086,9 +1089,9 @@ impl SkillPromptBridge for SkillDispatchService {
             authority.pending_loads = previous.pending_loads.clone();
             authority.prompt_delivery_skill_ids = previous.prompt_delivery_skill_ids.clone();
         }
-        let opencode =
-            crate::provider::canonical_provider_family(run.provider()) == Some("opencode");
-        if opencode {
+        if crate::provider::provider_descriptor_for_launch_id(run.provider())
+            .is_some_and(|descriptor| descriptor.capabilities.confirms_native_skill_by_tool_call)
+        {
             authority.native_tool_loads =
                 native_tool_loads(&context.loaded, &context.native_selections, native);
         }
@@ -1150,11 +1153,12 @@ impl SkillPromptBridge for SkillDispatchService {
                     delivered_at_ms: 0,
                 });
             }
-            // Codex acknowledges the skill input item; Claude runs the selection as the
-            // `/name` command of the submitted prompt, which its prompt hook receipt confirms.
-            if matches!(
-                crate::provider::canonical_provider_family(run.provider()),
-                Some("codex" | "claude")
+            if crate::provider::provider_descriptor_for_launch_id(run.provider()).is_some_and(
+                |descriptor| {
+                    descriptor
+                        .capabilities
+                        .confirms_native_skill_selection_on_prompt
+                },
             ) {
                 authority.prompt_delivery_skill_ids.insert(entry_id);
             }

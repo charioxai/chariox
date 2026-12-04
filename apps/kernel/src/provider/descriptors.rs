@@ -12,6 +12,22 @@ pub(crate) struct ProviderCapabilities {
     /// A running provider learns of a changed MCP catalog from the standard
     /// `tools/list_changed` notification, so the kernel makes no provider call.
     pub(crate) refreshes_mcp_catalog_by_notification: bool,
+    /// The provider's utility assessment path does not persist private evidence in a durable session.
+    pub(crate) nonpersistent_private_assessment: bool,
+    /// A running turn accepts mid-turn steering input.
+    pub(crate) supports_mid_turn_steering: bool,
+    /// Model resolution waits for a fresh native catalog instead of using a stale bundled list.
+    pub(crate) requires_fresh_model_catalog: bool,
+    /// Native-only skill selections are confirmed by prompt submission or its prompt hook receipt.
+    pub(crate) confirms_native_skill_selection_on_prompt: bool,
+    /// Prompt submission confirms pipe delivery only; a hook receipt settles prompt skill loads.
+    pub(crate) settles_prompt_skill_receipts_by_hook: bool,
+    /// Native skill loads are reported as completed native skill tool calls rather than prompt submission.
+    pub(crate) confirms_native_skill_by_tool_call: bool,
+    /// Reloading MCP servers during continuation reuses the running provider process.
+    pub(crate) reuses_run_for_mcp_continuation_reload: bool,
+    /// Context handoff briefs can run as a blocking metadata-only utility prompt on this provider.
+    pub(crate) blocking_handoff_brief_utility: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +72,14 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             native_login_command: true,
             waits_for_workflow_publication_completion: true,
             refreshes_mcp_catalog_by_notification: true,
+            nonpersistent_private_assessment: true,
+            supports_mid_turn_steering: true,
+            requires_fresh_model_catalog: false,
+            confirms_native_skill_selection_on_prompt: true,
+            settles_prompt_skill_receipts_by_hook: true,
+            confirms_native_skill_by_tool_call: false,
+            reuses_run_for_mcp_continuation_reload: false,
+            blocking_handoff_brief_utility: false,
         },
     },
     ProviderDescriptor {
@@ -70,6 +94,14 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             native_login_command: false,
             waits_for_workflow_publication_completion: true,
             refreshes_mcp_catalog_by_notification: false,
+            nonpersistent_private_assessment: true,
+            supports_mid_turn_steering: true,
+            requires_fresh_model_catalog: false,
+            confirms_native_skill_selection_on_prompt: true,
+            settles_prompt_skill_receipts_by_hook: false,
+            confirms_native_skill_by_tool_call: false,
+            reuses_run_for_mcp_continuation_reload: false,
+            blocking_handoff_brief_utility: true,
         },
     },
     ProviderDescriptor {
@@ -84,6 +116,14 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             native_login_command: true,
             waits_for_workflow_publication_completion: false,
             refreshes_mcp_catalog_by_notification: true,
+            nonpersistent_private_assessment: false,
+            supports_mid_turn_steering: true,
+            requires_fresh_model_catalog: true,
+            confirms_native_skill_selection_on_prompt: false,
+            settles_prompt_skill_receipts_by_hook: false,
+            confirms_native_skill_by_tool_call: true,
+            reuses_run_for_mcp_continuation_reload: true,
+            blocking_handoff_brief_utility: false,
         },
     },
     ProviderDescriptor {
@@ -98,6 +138,14 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             native_login_command: true,
             waits_for_workflow_publication_completion: true,
             refreshes_mcp_catalog_by_notification: true,
+            nonpersistent_private_assessment: false,
+            supports_mid_turn_steering: false,
+            requires_fresh_model_catalog: false,
+            confirms_native_skill_selection_on_prompt: false,
+            settles_prompt_skill_receipts_by_hook: false,
+            confirms_native_skill_by_tool_call: false,
+            reuses_run_for_mcp_continuation_reload: false,
+            blocking_handoff_brief_utility: false,
         },
     },
 ];
@@ -119,13 +167,11 @@ pub(crate) fn provider_descriptor(id: &str) -> Option<&'static ProviderDescripto
 }
 
 /// The provider an id belongs to, naming it directly or through a launch variant.
-pub(crate) fn provider_descriptor_for_launch_id(
-    id: &str,
-) -> Option<&'static ProviderDescriptor> {
+pub(crate) fn provider_descriptor_for_launch_id(id: &str) -> Option<&'static ProviderDescriptor> {
     let id = id.trim().to_ascii_lowercase();
-    PROVIDERS
-        .iter()
-        .find(|descriptor| descriptor.id == id || descriptor.backends.iter().any(|backend| backend.id == id))
+    PROVIDERS.iter().find(|descriptor| {
+        descriptor.id == id || descriptor.backends.iter().any(|backend| backend.id == id)
+    })
 }
 
 /// The position of a provider in the default account order; unknown ids come last.
@@ -134,6 +180,37 @@ pub(crate) fn provider_default_rank(id: &str) -> usize {
         .iter()
         .position(|descriptor| descriptor.id == id)
         .unwrap_or(usize::MAX)
+}
+
+/// Validates a serialized provider harness id against `PROVIDERS`.
+pub(crate) fn deserialize_provider_harness<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let id = <String as serde::Deserialize>::deserialize(deserializer)?;
+    if provider_descriptor(&id).is_some() {
+        Ok(id)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "unknown provider harness `{id}`"
+        )))
+    }
+}
+
+/// Validates an optional serialized provider harness id against `PROVIDERS`.
+pub(crate) fn deserialize_optional_provider_harness<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match <Option<String> as serde::Deserialize>::deserialize(deserializer)? {
+        Some(id) if provider_descriptor(&id).is_some() => Ok(Some(id)),
+        Some(id) => Err(serde::de::Error::custom(format!(
+            "unknown provider harness `{id}`"
+        ))),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -145,7 +222,11 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for descriptor in &PROVIDERS {
             assert!(seen.insert(descriptor.id), "{}", descriptor.id);
-            for backend in descriptor.backends.iter().filter(|backend| backend.id != descriptor.id) {
+            for backend in descriptor
+                .backends
+                .iter()
+                .filter(|backend| backend.id != descriptor.id)
+            {
                 assert!(seen.insert(backend.id), "{}", backend.id);
             }
         }
@@ -166,11 +247,52 @@ mod tests {
         let registry = crate::provider::ProviderRegistry::new();
         let advertised = registry.advertised_provider_ids();
         for descriptor in &PROVIDERS {
-            assert!(registry.resolve(descriptor.id).is_some(), "{}", descriptor.id);
+            assert!(
+                registry.resolve(descriptor.id).is_some(),
+                "{}",
+                descriptor.id
+            );
             assert!(advertised.iter().any(|id| id == descriptor.id));
             for backend in descriptor.backends {
-                assert!(advertised.iter().any(|id| id == backend.id), "{}", backend.id);
+                assert!(
+                    advertised.iter().any(|id| id == backend.id),
+                    "{}",
+                    backend.id
+                );
             }
         }
+    }
+
+    #[test]
+    fn provider_harness_deserialization_validates_against_table() {
+        #[derive(serde::Deserialize)]
+        struct Required {
+            #[serde(deserialize_with = "deserialize_provider_harness")]
+            harness: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Optional {
+            #[serde(default, deserialize_with = "deserialize_optional_provider_harness")]
+            harness: Option<String>,
+        }
+        for id in PROVIDER_IDS {
+            let req: Required =
+                serde_json::from_value(serde_json::json!({ "harness": id })).unwrap();
+            assert_eq!(req.harness, id);
+            let opt: Optional =
+                serde_json::from_value(serde_json::json!({ "harness": id })).unwrap();
+            assert_eq!(opt.harness.as_deref(), Some(id));
+        }
+        assert!(
+            serde_json::from_value::<Required>(serde_json::json!({ "harness": "vim" })).is_err()
+        );
+        assert!(
+            serde_json::from_value::<Optional>(serde_json::json!({ "harness": "vim" })).is_err()
+        );
+        let absent: Optional = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(absent.harness, None);
+        let null_value: Optional =
+            serde_json::from_value(serde_json::json!({ "harness": null })).unwrap();
+        assert_eq!(null_value.harness, None);
     }
 }
