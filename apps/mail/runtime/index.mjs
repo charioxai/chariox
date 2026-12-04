@@ -91,6 +91,7 @@ export default {
       } catch (err) {
         log.write('warn', 'startup outbox reconciliation failed', JSON.stringify({ error: err?.message ?? String(err) }));
       }
+      outbox.armScheduledTimer();
       const accounts = db.listAccounts();
       for (const acc of accounts) {
         sync.startIdle(acc.id);
@@ -101,6 +102,7 @@ export default {
       return { status: 'ok', accounts: db.listAccounts().length };
     },
     async shutdown() {
+      outbox.stopScheduledTimer();
       sync.stopAllIdle();
       db.close();
       return { stopped: true };

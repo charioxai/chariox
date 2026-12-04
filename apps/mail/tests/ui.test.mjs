@@ -345,11 +345,21 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
       const outbox = new MailOutboxService({
         db,
         createSmtpTransport: () => ({
-          sendMail: async (msg) => {
-            smtpSent.push(msg);
-            return { accepted: ['bob@example.test'], rejected: [], messageId: '<sent@test>' };
+          transporter: {
+            sendMail: async (msg) => {
+              smtpSent.push(msg);
+              return { accepted: ['bob@example.test'], rejected: [], messageId: '<sent@test>' };
+            },
+            close: () => {},
           },
+          authState: {},
+        }),
+        createImapClient: () => ({
+          connect: async () => {},
+          logout: async () => {},
           close: () => {},
+          list: async () => [],
+          append: async () => {},
         }),
       });
       const uiActions = loadUiActionsFromDisk(path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'));
@@ -467,8 +477,13 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
       assert.equal(draft.sendSnapshot.from, 'Alice CEO <ceo@example.test>');
       assert.ok(draft.undoToken.startsWith('draft:'));
 
-      // 5. Schedule send defers delivery instead of sending immediately
+      // 5. Schedule send defers delivery, surfaces Scheduled for in preview, and auto-dispatches when due
       const futureMs = Date.now() + 3_600_000;
+      const preview = actions.mailSendPreview({ ...draft.sendSnapshot, sendAfterMs: futureMs });
+      assert.ok(
+        preview.rows.some((r) => r.label === 'Scheduled for' && r.value.includes('T')),
+        'mailSendPreview must display Scheduled for timestamp',
+      );
       const schedRes = await actions.mailSend({ ...draft.sendSnapshot, sendAfterMs: futureMs });
       assert.equal(schedRes.sent, false);
       assert.equal(schedRes.scheduled, true);
@@ -476,6 +491,25 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
       assert.equal(smtpSent.length, 0);
       await outbox.reconcileOutbox({ retryQueued: true, ignoreBackoff: true });
       assert.equal(smtpSent.length, 0, 'reconcileOutbox must not prematurely send future-scheduled mail');
+
+      // Short scheduled delay dispatches automatically via outbox due timer with NO manual reconcile call
+      const dueDraft = actions.mailDraft({
+        accountId: 'acct-1',
+        identityId: 'id-work',
+        to: ['bob@example.test'],
+        subject: 'Auto-dispatched scheduled hello',
+        textBody: 'Sent when timer expires!',
+      });
+      const dueMs = Date.now() + 75;
+      const dueRes = await actions.mailSend({ ...dueDraft.sendSnapshot, sendAfterMs: dueMs });
+      assert.equal(dueRes.scheduled, true);
+      assert.equal(smtpSent.length, 0);
+      for (let i = 0; i < 30 && smtpSent.length === 0; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(smtpSent.length, 1, 'due scheduled message must send automatically without manual reconcile');
+      assert.equal(db.getOutboxRow(dueRes.outboxId)?.status, 'sent');
+      outbox.stopScheduledTimer();
 
       // 6. Discarding a saved draft deletes it from SQLite via mailUndo
       const draft2 = actions.mailDraft({

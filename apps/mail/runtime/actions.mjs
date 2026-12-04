@@ -139,6 +139,10 @@ export class MailActions {
     }
     const bodyPreview = String(input?.textBody || '(empty body)').replace(/[\r\n\t]+/g, ' ').trim();
     rows.push({ label: 'Body preview', value: clip(bodyPreview || '(empty)', 380) });
+    const sendAfterMs = Number(input?.sendAfterMs ?? 0);
+    if (Number.isFinite(sendAfterMs) && sendAfterMs > 0) {
+      rows.push({ label: 'Scheduled for', value: clip(new Date(sendAfterMs).toISOString(), 380) });
+    }
     rows.push({ label: 'Digest', value: clip(String(input?.messageDigest || ''), 380) });
     return { rows: rows.slice(0, 12) };
   }
@@ -749,6 +753,7 @@ export class MailActions {
       if (input.draftId && input.draftVersion != null) {
         this.db.deleteDraftIfVersion(input.draftId, input.draftVersion);
       }
+      this.outbox?.armScheduledTimer?.();
       this.recordChange('mail_scheduled', { outboxId, sendAfterMs, status: 'queued' });
       return {
         outboxId,
@@ -1195,11 +1200,13 @@ export class MailActions {
           retryRejectedOnly: resolution === 'retry_rejected',
           confirmRebind: row.status === 'paused_rebind',
         });
+        this.outbox?.armScheduledTimer?.();
         this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: res.status });
         return { resolved: true, ...res };
       }
       const next = resolution === 'mark_sent' ? 'sent' : 'failed';
       this.db.updateOutboxStatus(resolveOutboxId, next, { lastErrorCode: null });
+      this.outbox?.armScheduledTimer?.();
       this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: next });
       return { resolved: true, outboxId: resolveOutboxId, status: next };
     }
