@@ -291,7 +291,10 @@ fn completed_kernel_calls(
         let Some((id, request)) = (|| {
             let tool: serde_json::Value = serde_json::from_str(&entry.text).ok()?;
             let name = tool.get("tool")?.as_str()?;
-            let name = name.strip_prefix("mcp__chariox__").unwrap_or(name);
+            let name = name
+                .strip_prefix("mcp__chariox__")
+                .or_else(|| name.strip_prefix("mcp_chariox_"))
+                .unwrap_or(name);
             if name != "chariox_kernel_request" || tool["status"] != "completed" {
                 return None;
             }

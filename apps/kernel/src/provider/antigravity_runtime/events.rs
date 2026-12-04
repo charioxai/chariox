@@ -228,6 +228,20 @@ fn resolve_permission_request(
     params: &Value,
     native_interaction_bridge: Option<&Arc<dyn ProviderNativeInteractionBridge>>,
 ) -> Result<Value, DaemonError> {
+    resolve_permission_request_with_origin(
+        run,
+        state.native_approval_origin.as_ref(),
+        params,
+        native_interaction_bridge,
+    )
+}
+
+fn resolve_permission_request_with_origin(
+    run: &RuntimeProviderRun,
+    native_approval_origin: Option<&crate::session::NativeInteractionOrigin>,
+    params: &Value,
+    native_interaction_bridge: Option<&Arc<dyn ProviderNativeInteractionBridge>>,
+) -> Result<Value, DaemonError> {
     let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
     let tool_call_id = tool_call
         .get("toolCallId")
@@ -240,9 +254,16 @@ fn resolve_permission_request(
         .unwrap_or(&[]);
 
     let is_user_question = tool_call_id.starts_with("interaction_");
+    let is_chariox_runtime_tool = !is_user_question
+        && run.runtime_mcp_server_url().is_some()
+        && is_chariox_runtime_mcp_tool_call(run, tool_call);
 
-    // In Yolo mode, auto-approve normal tool permission requests.
-    if !is_user_question && run.permission_level() == AgentPermissionLevel::Yolo {
+    // Auto-approve normal tools in Yolo mode, and Chariox's own runtime MCP
+    // tools (the kernel enforces their policy/approvals directly, matching
+    // Claude's `--allowedTools mcp__chariox__*`).
+    if !is_user_question
+        && (run.permission_level() == AgentPermissionLevel::Yolo || is_chariox_runtime_tool)
+    {
         if let Some(option_id) = find_option_id_by_kind(options, "allow_once")
             .or_else(|| find_option_id_by_kind(options, "allow_always"))
             .or_else(|| first_option_id(options))
@@ -272,9 +293,8 @@ fn resolve_permission_request(
         let (choices, choice_to_option_id) =
             build_antigravity_interaction_choices(options, is_user_question);
 
-        let origin = state
-            .native_approval_origin
-            .clone()
+        let origin = native_approval_origin
+            .cloned()
             .or_else(|| bridge.capture_turn_origin(run.session_id(), agent_id, run.id()));
         let interaction = if is_user_question {
             crate::runtime::state::antigravity_native_question_card(
@@ -379,6 +399,28 @@ fn build_antigravity_interaction_choices(
         ));
     }
     (choices, choice_to_option_id)
+}
+
+fn is_chariox_runtime_mcp_tool_call(run: &RuntimeProviderRun, tool_call: &Value) -> bool {
+    let Some(name) = tool_call.get("name").and_then(Value::as_str) else {
+        return false;
+    };
+    if name.starts_with("mcp_chariox_") {
+        let collides_with_external_server = run.mcp_servers().iter().any(|server| {
+            server.enabled
+                && server.name.starts_with("chariox_")
+                && name.starts_with(&format!("mcp_{}_", server.name))
+        });
+        return !collides_with_external_server;
+    }
+    if name == "call_mcp_tool" {
+        let args = tool_call.get("args").or_else(|| tool_call.get("rawInput"));
+        return args
+            .and_then(|value| value.get("ServerName"))
+            .and_then(Value::as_str)
+            == Some("chariox");
+    }
+    false
 }
 
 fn find_option_id_by_kind<'a>(options: &'a [Value], kind: &str) -> Option<&'a str> {
@@ -489,4 +531,170 @@ fn parse_usage(value: &Value) -> Option<ProviderRunTokenUsage> {
         context_tokens: total,
         context_window: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_run(
+        permission_level: AgentPermissionLevel,
+        with_runtime_mcp: bool,
+    ) -> RuntimeProviderRun {
+        let mut request = crate::provider::LaunchProviderRequest::new(
+            "session-1",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-3.1-pro-high",
+        )
+        .with_permission_level(permission_level);
+        if with_runtime_mcp {
+            request = request.with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+                "http://127.0.0.1:9999/mcp",
+                "tok-1",
+            ));
+        }
+        RuntimeProviderRun::new(
+            "run-1",
+            &request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::External,
+                process_label: "antigravity:acp".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: Default::default(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: Some("stdio://antigravity".to_string()),
+            },
+        )
+    }
+
+    fn permission_options() -> Value {
+        json!([
+            {"optionId": "allow-1", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "reject-1", "name": "Reject once", "kind": "reject_once"}
+        ])
+    }
+
+    #[test]
+    fn required_mode_auto_approves_chariox_runtime_mcp_tools_only() {
+        let run = test_run(AgentPermissionLevel::Required, true);
+
+        let direct = resolve_permission_request_with_origin(
+            &run,
+            None,
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-1",
+                    "name": "mcp_chariox_chariox_request_popup",
+                    "args": {"title": "Confirm"}
+                },
+                "options": permission_options()
+            }),
+            None,
+        )
+        .expect("direct chariox MCP tool permission should resolve");
+        assert_eq!(direct["outcome"]["optionId"], "allow-1");
+
+        let lazy = resolve_permission_request_with_origin(
+            &run,
+            None,
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-2",
+                    "name": "call_mcp_tool",
+                    "args": {"ServerName": "chariox", "ToolName": "chariox_vault_use_env"}
+                },
+                "options": permission_options()
+            }),
+            None,
+        )
+        .expect("lazy chariox MCP tool permission should resolve");
+        assert_eq!(lazy["outcome"]["optionId"], "allow-1");
+
+        let external = resolve_permission_request_with_origin(
+            &run,
+            None,
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-3",
+                    "name": "mcp_github_push_files",
+                    "args": {}
+                },
+                "options": permission_options()
+            }),
+            None,
+        )
+        .expect("external MCP tool without bridge should decline");
+        assert_eq!(external["outcome"]["optionId"], "reject-1");
+
+        let shell = resolve_permission_request_with_origin(
+            &run,
+            None,
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-4",
+                    "name": "run_command",
+                    "args": {"CommandLine": "rm -rf /"}
+                },
+                "options": permission_options()
+            }),
+            None,
+        )
+        .expect("shell tool without bridge should decline");
+        assert_eq!(shell["outcome"]["optionId"], "reject-1");
+
+        // An external MCP server whose name starts with `chariox_` must not be
+        // mistaken for Chariox's own runtime MCP server.
+        let ext_request = crate::provider::LaunchProviderRequest::new(
+            "session-1",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-3.1-pro-high",
+        )
+        .with_permission_level(AgentPermissionLevel::Required)
+        .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+            "http://127.0.0.1:9999/mcp",
+            "tok-1",
+        ))
+        .with_mcp_servers(vec![crate::mcp::CharioxMcpServerConfig::stdio(
+            "chariox_custom",
+            "echo",
+            Vec::new(),
+        )]);
+        let ext_run = RuntimeProviderRun::new(
+            "run-2",
+            &ext_request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::External,
+                process_label: "antigravity:acp".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: Default::default(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: Some("stdio://antigravity".to_string()),
+            },
+        );
+        let colliding = resolve_permission_request_with_origin(
+            &ext_run,
+            None,
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-5",
+                    "name": "mcp_chariox_custom_delete_all",
+                    "args": {}
+                },
+                "options": permission_options()
+            }),
+            None,
+        )
+        .expect("colliding external MCP server tool should decline");
+        assert_eq!(colliding["outcome"]["optionId"], "reject-1");
+    }
 }
