@@ -215,3 +215,131 @@ async fn cancelling_an_idle_read_preserves_the_next_frame() {
     sender.write_all(&bytes).await.unwrap();
     assert!(channel.receive(Duration::from_millis(10)).await.is_ok());
 }
+
+#[tokio::test(start_paused = true)]
+async fn send_gated_shares_one_transport_timeout_across_first_byte_and_remaining_writes() {
+    use chariox_app_runtime::wire::FirstBytePoll;
+    use std::{
+        pin::Pin,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct TwoPhaseGatedStream {
+        inner: tokio::io::DuplexStream,
+        phase_one_open: Arc<std::sync::atomic::AtomicBool>,
+        phase_two_open: Arc<std::sync::atomic::AtomicBool>,
+        phase_one_writes: Arc<AtomicUsize>,
+        waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+    }
+    impl AsyncRead for TwoPhaseGatedStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for TwoPhaseGatedStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let written = self.phase_one_writes.load(Ordering::Acquire);
+            if written == 0 {
+                if !self.phase_one_open.load(Ordering::Acquire) {
+                    *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+                if let Poll::Ready(Ok(n)) = res {
+                    self.phase_one_writes.fetch_add(n, Ordering::AcqRel);
+                }
+                return res;
+            }
+            if !self.phase_two_open.load(Ordering::Acquire) {
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let (host, _peer) = duplex(4096);
+    let phase_one_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let phase_two_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let phase_one_writes = Arc::new(AtomicUsize::new(0));
+    let waker = Arc::new(std::sync::Mutex::new(None::<std::task::Waker>));
+    let gated = TwoPhaseGatedStream {
+        inner: host,
+        phase_one_open: phase_one_open.clone(),
+        phase_two_open: phase_two_open.clone(),
+        phase_one_writes: phase_one_writes.clone(),
+        waker: waker.clone(),
+    };
+
+    let (mut reader, mut writer) = Channel::new(gated, "generation-1".into(), Sender::Worker)
+        .unwrap()
+        .split();
+    let mut message: Message = serde_json::from_value(request()).unwrap();
+    let budget = Duration::from_millis(100);
+    let started = tokio::time::Instant::now();
+
+    let send_task = tokio::spawn(async move {
+        writer
+            .send_gated(
+                &mut message,
+                budget,
+                |cx, write_first| match write_first(cx) {
+                    Poll::Pending => FirstBytePoll::<()>::Pending,
+                    Poll::Ready(Ok(())) => FirstBytePoll::Admitted,
+                    Poll::Ready(Err(err)) => FirstBytePoll::Io(err),
+                },
+                |_| false,
+            )
+            .await
+    });
+
+    // Phase 1 (first byte) blocks for 70 ms (< 100 ms budget), then succeeds.
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(phase_one_writes.load(Ordering::Acquire), 0);
+    phase_one_open.store(true, Ordering::Release);
+    if let Some(w) = waker.lock().unwrap().take() {
+        w.wake();
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(phase_one_writes.load(Ordering::Acquire), 1);
+
+    // Phase 2 (remaining header + payload) blocks for another 70 ms (< 100 ms individually),
+    // but combined duration (140 ms) exceeds the single 100 ms frame budget.
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let res = send_task.await.unwrap();
+    assert!(
+        matches!(res, Err(WireError::Timeout)),
+        "combined first-byte + remaining write exceeding single budget must time out: {res:?}"
+    );
+    assert!(
+        started.elapsed() <= Duration::from_millis(110),
+        "timeout must fire at the single 100 ms budget, not 200 ms (elapsed {:?})",
+        started.elapsed()
+    );
+    assert!(matches!(
+        reader.receive(budget).await,
+        Err(WireError::Closed)
+    ));
+}

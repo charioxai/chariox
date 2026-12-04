@@ -88,6 +88,10 @@ static int fixture_lifecycle_run(const struct cx_launch_record* record, const ch
         !fixture_inbox_emit(response)) { close(file); return 148; }
     if (!strcmp(event,"incoming") && !strcmp(mode,"sdk_lifecycle_inbox_automations") &&
         !fixture_inbox_emit_all(response)) { close(file); return 148; }
+    if (!strcmp(event,"incoming") && strstr(response,"\"text\":\"slow\"")) {
+      struct timespec remaining={0,200000000};
+      while (nanosleep(&remaining,&remaining)<0 && errno==EINTR) {}
+    }
     if (fixture_health_reply(id,(!strcmp(mode,"sdk_lifecycle_fail_prepare") && !strcmp(event,"prepare_update")) ||
         (!strcmp(mode,"sdk_lifecycle_fail_configuration_change") && !strcmp(event,"configuration_change")))!=1) {
       close(file); return 146;

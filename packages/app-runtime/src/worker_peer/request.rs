@@ -5,6 +5,7 @@ use std::{
     future::Future,
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::{
     sync::{oneshot, OwnedSemaphorePermit},
@@ -35,6 +36,8 @@ pub struct RequestSlot {
     id: String,
     deadline_ms: u64,
     deadline: Instant,
+    timeout: Duration,
+    dispatch_deadline: Option<Instant>,
     permit: OwnedSemaphorePermit,
 }
 impl RequestSlot {
@@ -43,6 +46,7 @@ impl RequestSlot {
         id: String,
         deadline_ms: u64,
         deadline: Instant,
+        timeout: Duration,
         permit: OwnedSemaphorePermit,
     ) -> Self {
         Self {
@@ -50,8 +54,19 @@ impl RequestSlot {
             id,
             deadline_ms,
             deadline,
+            timeout,
+            dispatch_deadline: None,
             permit,
         }
+    }
+    /// Bounds how long this request may wait in the peer's queues (including
+    /// the transport writer queue) before being written to the worker. While
+    /// queued, only this dispatch deadline applies; once dispatched, the full
+    /// call timeout starts from dispatch (updating both the peer's response
+    /// deadline and wire `deadline_ms`).
+    pub fn with_dispatch_deadline(mut self, deadline: Instant) -> Self {
+        self.dispatch_deadline = Some(deadline);
+        self
     }
     pub fn id(&self) -> &str {
         &self.id
@@ -96,7 +111,14 @@ impl RequestSlot {
         if self.peer.is_closed() {
             return Err(PeerError::Closed);
         }
-        if Instant::now() >= self.deadline {
+        let now = Instant::now();
+        if self
+            .dispatch_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            return Err(PeerError::DispatchExpired);
+        }
+        if self.dispatch_deadline.is_none() && now >= self.deadline {
             return Err(PeerError::Deadline);
         }
         match &message {
@@ -121,6 +143,8 @@ impl RequestSlot {
             .try_send(Call {
                 message,
                 deadline: self.deadline,
+                timeout: self.timeout,
+                dispatch_deadline: self.dispatch_deadline,
                 reply,
                 permit: self.permit,
             })

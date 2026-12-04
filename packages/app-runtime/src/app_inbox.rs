@@ -40,6 +40,12 @@ pub enum InboxError {
     Conflict,
     #[error("app_inbox_limit")]
     Limit,
+    /// Permanent: occurrence payload exceeds `MAX_PAYLOAD_BYTES` and can never be accepted.
+    #[error("app_inbox_payload_too_large")]
+    PayloadTooLarge,
+    /// Retryable backpressure: installation inbox reached `MAX_PENDING` active occurrences.
+    #[error("app_inbox_full")]
+    Full,
     #[error("app_inbox_corrupt")]
     Corrupt,
 }
@@ -240,6 +246,33 @@ pub fn initialize(connection: &Connection) -> Result<()> {
             ))?;
         }
     }
+    for (column, definition) in [
+        ("overflow_rejected", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_overflow_at_ms", "INTEGER"),
+    ] {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('app_inbox_routes') WHERE name=?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            connection.execute_batch(&format!(
+                "ALTER TABLE app_inbox_routes ADD COLUMN {column} {definition};"
+            ))?;
+        }
+    }
+    let has_in_flight: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('app_inbox') WHERE name='in_flight')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_in_flight {
+        connection.execute_batch(
+            "ALTER TABLE app_inbox ADD COLUMN in_flight INTEGER NOT NULL DEFAULT 0 CHECK(in_flight IN (0,1));",
+        )?;
+    }
+    // Clear any in-flight claims left behind by a prior kernel crash: no handler is running at startup.
+    connection.execute("UPDATE app_inbox SET in_flight=0 WHERE in_flight!=0", [])?;
     connection.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS app_inbox_routes_binding ON app_inbox_routes(binding_id);
          CREATE INDEX IF NOT EXISTS app_inbox_routes_generator ON app_inbox_routes(generator_id);",
@@ -265,6 +298,7 @@ fn initialize_tables(connection: &Connection) -> Result<()> {
             state TEXT NOT NULL CHECK(state IN ('accepted','retryable','delivered','failed','expired')),
             attempts INTEGER NOT NULL CHECK(attempts>=0 AND attempts<=8),
             next_attempt_at_ms INTEGER NOT NULL,
+            in_flight INTEGER NOT NULL DEFAULT 0 CHECK(in_flight IN (0,1)),
             UNIQUE(owner_id,installation_id,route_id,occurrence_id)
          );
          CREATE INDEX IF NOT EXISTS app_inbox_due ON app_inbox(state,next_attempt_at_ms,sequence);
@@ -543,7 +577,7 @@ pub fn accept_in(
     }
     let payload_json = serde_json::to_string(payload).map_err(|_| InboxError::Invalid)?;
     if payload_json.len() > MAX_PAYLOAD_BYTES {
-        return Err(InboxError::Limit);
+        return Err(InboxError::PayloadTooLarge);
     }
     // Settled occurrences past the dedupe window go, a bounded batch at a time.
     tx.execute(
@@ -579,14 +613,42 @@ pub fn accept_in(
             Err(InboxError::Conflict)
         };
     }
-    let pending: i64 = tx.query_row(
+    let mut pending: i64 = tx.query_row(
         "SELECT count(*) FROM app_inbox WHERE owner_id=?1 AND installation_id=?2
          AND state IN ('accepted','retryable')",
         params![route.owner_id, route.installation_id],
         |row| row.get(0),
     )?;
     if pending as usize >= MAX_PENDING {
-        return Err(InboxError::Limit);
+        // Expire overdue unclaimed pending occurrences only when at capacity so
+        // stale rows never pin the inbox full, while leaving claimed in-flight
+        // rows untouched through handler settlement.
+        tx.execute(
+            "UPDATE app_inbox SET state='expired',payload_json=NULL
+             WHERE owner_id=?1 AND installation_id=?2
+               AND state IN ('accepted','retryable') AND in_flight=0 AND expires_at_ms<=?3",
+            params![route.owner_id, route.installation_id, now_ms as i64],
+        )?;
+        pending = tx.query_row(
+            "SELECT count(*) FROM app_inbox WHERE owner_id=?1 AND installation_id=?2
+             AND state IN ('accepted','retryable')",
+            params![route.owner_id, route.installation_id],
+            |row| row.get(0),
+        )?;
+    }
+    if pending as usize >= MAX_PENDING {
+        tx.execute(
+            "UPDATE app_inbox_routes
+             SET overflow_rejected = overflow_rejected + 1, last_overflow_at_ms = ?4
+             WHERE owner_id=?1 AND installation_id=?2 AND route_id=?3",
+            params![
+                route.owner_id,
+                route.installation_id,
+                route.route_id,
+                now_ms as i64
+            ],
+        )?;
+        return Err(InboxError::Full);
     }
     tx.execute(
         "INSERT INTO app_inbox(owner_id,installation_id,route_id,event_name,occurrence_id,
@@ -609,12 +671,12 @@ pub fn accept_in(
     Ok(Accepted::New(tx.last_insert_rowid()))
 }
 
-/// Pending occurrences due for delivery, oldest first. Expired ones are
+/// Pending occurrences due for delivery, oldest first. Expired unclaimed ones are
 /// settled first so they are never delivered.
 pub fn due(tx: &Connection, now_ms: u64, limit: usize) -> Result<Vec<InboxItem>> {
     tx.execute(
         "UPDATE app_inbox SET state='expired',payload_json=NULL
-         WHERE state IN ('accepted','retryable') AND expires_at_ms<=?1",
+         WHERE state IN ('accepted','retryable') AND in_flight=0 AND expires_at_ms<=?1",
         [now_ms as i64],
     )?;
     // Every pass also prunes a bounded batch of settled occurrences past the
@@ -630,7 +692,8 @@ pub fn due(tx: &Connection, now_ms: u64, limit: usize) -> Result<Vec<InboxItem>>
     let mut statement = tx.prepare(
         "SELECT sequence,owner_id,installation_id,route_id,event_name,occurrence_id,
             payload_json,attempts,accepted_generation
-         FROM app_inbox WHERE state IN ('accepted','retryable') AND next_attempt_at_ms<=?1
+         FROM app_inbox
+         WHERE state IN ('accepted','retryable') AND in_flight=0 AND next_attempt_at_ms<=?1
          ORDER BY sequence LIMIT ?2",
     )?;
     let rows = statement.query_map(params![now_ms as i64, limit as i64], |row| {
@@ -682,11 +745,52 @@ fn pending_update(tx: &Connection, sql: &str, args: impl rusqlite::Params) -> Re
     Ok(())
 }
 
-/// The App's handler returned for this occurrence.
+/// Claims one unclaimed pending occurrence immediately before invoking its handler.
+/// Marks the row `in_flight=1` while strictly before `expires_at_ms` and returns
+/// `Ok(Some(expires_at_ms))` so concurrent capacity sweeps cannot expire or clear
+/// its payload while the handler runs.
+/// If `expires_at_ms <= now_ms`, settles the unclaimed row as `expired` and returns `Ok(None)`.
+/// Any failure reading or decoding `expires_at_ms` returns `Err(...)` so the caller's
+/// transaction rolls back and never commits a leaked `in_flight=1` claim.
+pub fn claim_delivery_in(tx: &Connection, sequence: i64, now_ms: u64) -> Result<Option<u64>> {
+    tx.execute(
+        "UPDATE app_inbox SET state='expired',payload_json=NULL,in_flight=0
+         WHERE sequence=?1 AND state IN ('accepted','retryable') AND in_flight=0 AND expires_at_ms<=?2",
+        params![sequence, now_ms as i64],
+    )?;
+    let expires_at_ms: Option<i64> = tx
+        .query_row(
+            "UPDATE app_inbox SET in_flight=1
+             WHERE sequence=?1 AND state IN ('accepted','retryable') AND in_flight=0 AND expires_at_ms>?2
+             RETURNING expires_at_ms",
+            params![sequence, now_ms as i64],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match expires_at_ms {
+        Some(value) => Ok(Some(u64::try_from(value).map_err(|_| InboxError::Corrupt)?)),
+        None => Ok(None),
+    }
+}
+
+/// Expires a claimed in-flight occurrence whose deadline passed before
+/// its handler was actually dispatched.
+pub fn expire_claimed_in(tx: &Connection, sequence: i64) -> Result<()> {
+    pending_update(
+        tx,
+        "UPDATE app_inbox SET state='expired',payload_json=NULL,in_flight=0
+         WHERE sequence=?1 AND state IN ('accepted','retryable') AND in_flight=1",
+        params![sequence],
+    )
+}
+
+/// The App's handler returned for this occurrence. Claimed in-flight rows stay
+/// protected from expiry sweeps through settlement, so completed work always
+/// settles cleanly while expired unclaimed rows can never be marked delivered.
 pub fn delivered_in(tx: &Connection, sequence: i64, generation: u64) -> Result<()> {
     pending_update(
         tx,
-        "UPDATE app_inbox SET state='delivered',payload_json=NULL,delivered_generation=?2
+        "UPDATE app_inbox SET state='delivered',payload_json=NULL,delivered_generation=?2,in_flight=0
          WHERE sequence=?1 AND state IN ('accepted','retryable')",
         params![sequence, generation as i64],
     )
@@ -707,7 +811,7 @@ pub fn failed_attempt_in(tx: &Connection, sequence: i64, now_ms: u64) -> Result<
     if attempts >= MAX_ATTEMPTS {
         pending_update(
             tx,
-            "UPDATE app_inbox SET state='failed',payload_json=NULL,attempts=?2 WHERE sequence=?1",
+            "UPDATE app_inbox SET state='failed',payload_json=NULL,attempts=?2,in_flight=0 WHERE sequence=?1",
             params![sequence, attempts],
         )?;
         return Ok(InboxState::Failed);
@@ -715,7 +819,7 @@ pub fn failed_attempt_in(tx: &Connection, sequence: i64, now_ms: u64) -> Result<
     let backoff = (1_000u64 << attempts.min(6)).min(MAX_BACKOFF_MS);
     pending_update(
         tx,
-        "UPDATE app_inbox SET state='retryable',attempts=?2,next_attempt_at_ms=?3 WHERE sequence=?1",
+        "UPDATE app_inbox SET state='retryable',attempts=?2,next_attempt_at_ms=?3,in_flight=0 WHERE sequence=?1",
         params![sequence, attempts, now_ms.saturating_add(backoff) as i64],
     )?;
     Ok(InboxState::Retryable)
@@ -726,7 +830,7 @@ pub fn failed_attempt_in(tx: &Connection, sequence: i64, now_ms: u64) -> Result<
 pub fn undeliverable_in(tx: &Connection, sequence: i64) -> Result<()> {
     pending_update(
         tx,
-        "UPDATE app_inbox SET state='failed',payload_json=NULL
+        "UPDATE app_inbox SET state='failed',payload_json=NULL,in_flight=0
          WHERE sequence=?1 AND state IN ('accepted','retryable')",
         params![sequence],
     )
@@ -736,7 +840,7 @@ pub fn undeliverable_in(tx: &Connection, sequence: i64) -> Result<()> {
 pub fn postpone_in(tx: &Connection, sequence: i64, until_ms: u64) -> Result<()> {
     pending_update(
         tx,
-        "UPDATE app_inbox SET next_attempt_at_ms=?2
+        "UPDATE app_inbox SET next_attempt_at_ms=?2,in_flight=0
          WHERE sequence=?1 AND state IN ('accepted','retryable')",
         params![sequence, until_ms as i64],
     )
@@ -795,6 +899,10 @@ pub struct InboxCounts {
     pub delivered: u64,
     pub failed: u64,
     pub expired: u64,
+    /// Cumulative delivery attempts refused with retryable backpressure because
+    /// the installation inbox was full (each retry while full increments this).
+    pub overflow_rejected: u64,
+    pub last_overflow_at_ms: Option<u64>,
 }
 
 pub fn counts(connection: &Connection, route: &InboxRoute) -> Result<InboxCounts> {
@@ -814,6 +922,24 @@ pub fn counts(connection: &Connection, route: &InboxRoute) -> Result<InboxCounts
             InboxState::Failed => counts.failed += count,
             InboxState::Expired => counts.expired += count,
         }
+    }
+    if let Some((overflow_rejected, last_overflow_at_ms)) = connection
+        .query_row(
+            "SELECT overflow_rejected, last_overflow_at_ms FROM app_inbox_routes
+             WHERE owner_id=?1 AND installation_id=?2 AND route_id=?3",
+            params![route.owner_id, route.installation_id, route.route_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.max(0) as u64,
+                    row.get::<_, Option<i64>>(1)?
+                        .and_then(|value| u64::try_from(value).ok()),
+                ))
+            },
+        )
+        .optional()?
+    {
+        counts.overflow_rejected = overflow_rejected;
+        counts.last_overflow_at_ms = last_overflow_at_ms;
     }
     Ok(counts)
 }

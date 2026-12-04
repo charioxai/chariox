@@ -292,11 +292,15 @@ impl KernelRuntimeState {
             ),
             Err(InvalidRequest) => refused(
                 &delivery,
-                "the occurrence does not fit the App's incoming schema or inbox limits",
+                "the occurrence does not fit the App's incoming schema or exceeds the inbox payload size limit",
             ),
             Err(Conflict) => refused(
                 &delivery,
                 "the occurrence differs from an earlier one, or the App's release cannot be verified",
+            ),
+            Err(LimitExceeded) => Err(
+                "App inbox is full (backpressure active); leaving delivery unacknowledged for retry"
+                    .to_string(),
             ),
             Err(code) => Err(format!("App inbox did not accept the occurrence: {code:?}")),
         }
