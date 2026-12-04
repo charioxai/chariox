@@ -13,10 +13,14 @@ use crate::provider::{
 };
 use crate::runtime::command::KernelCommand;
 use crate::runtime::router::CommandRouter;
-use crate::runtime::ui_surface::{catalogue, UiSurfaceStream};
+use crate::runtime::ui_surface::{catalogue, UiClient, UiSurfaceStream};
 use crate::transport::kernel_protocol::KernelEvent;
 
 const BEARER: &str = "ui-agent-bearer";
+/// The owner of the Room of `world()`.
+const OWNER: &str = crate::session::DEFAULT_LOCAL_USER_ID;
+/// A person invited to the owner's Room.
+const MEMBER: &str = "user-b";
 
 struct World {
     router: CommandRouter,
@@ -25,6 +29,8 @@ struct World {
     attachment: String,
     /// The person's phone in the same Room: its own attachment.
     phone_attachment: String,
+    /// Another person invited to the Room, with an attachment of their own.
+    member_attachment: String,
     run: RuntimeProviderRun,
     _worktree: crate::test_support::TestWorktree,
 }
@@ -38,20 +44,25 @@ fn world() -> World {
         .create_session(worktree.session_request())
         .unwrap();
     let owner = room.owner_user_id().to_string();
-    let mut attach = |client: &str| {
+    assert_eq!(owner, OWNER, "the person whose browser `from_person` is");
+    let mut invited = app.session_state_store().get_session(room.id()).unwrap();
+    invited.add_member(MEMBER, None, crate::session::CollaborationLevel::Full);
+    app.sessions_mut().restore_session(invited);
+    let mut attach = |client: &str, user: &str| {
         crate::app::KernelSessionService::new(&mut app)
             .attach(crate::attachment::AttachRequest::for_user(
                 room.id(),
                 client,
                 crate::attachment::ClientCapabilityLevel::FullTerminal,
-                owner.clone(),
+                user.to_owned(),
             ))
             .unwrap()
             .id()
             .to_owned()
     };
-    let attachment = attach("prompt-bar-1");
-    let phone_attachment = attach("prompt-bar-phone");
+    let attachment = attach("prompt-bar-1", &owner);
+    let phone_attachment = attach("prompt-bar-phone", &owner);
+    let member_attachment = attach("prompt-bar-member", MEMBER);
     let request = LaunchProviderRequest::new(room.id(), "dev-stub", "dev-stub", "default", "default")
         .with_agent_id(actor.id());
     let mut run = RuntimeProviderRun::new(
@@ -81,19 +92,35 @@ fn world() -> World {
         agent: actor.id().to_owned(),
         attachment,
         phone_attachment,
+        member_attachment,
         run,
         _worktree: worktree,
     }
 }
 
-/// A command from a person's connection with this authenticated client identity.
+/// A command from the Room owner's browser with this authenticated client identity.
 fn from_person(client: &str, request: &LocalDaemonRequest) -> KernelCommand {
-    let mut command = KernelCommand::from_local_request(
-        &format!("ui-person-{:016x}", rand::random::<u64>()),
+    from_user(OWNER, client, request)
+}
+
+/// The Room owner's browser `client`, as its surfaces are registered.
+fn owners_client(client: &str) -> UiClient {
+    UiClient {
+        id: client.into(),
+        person: OWNER.into(),
+    }
+}
+
+/// A command from `user`'s browser, over the relay, with this authenticated client identity.
+fn from_user(user: &str, client: &str, request: &LocalDaemonRequest) -> KernelCommand {
+    let mut command = KernelCommand::from_local_request_with_source(
+        format!("ui-person-{:016x}", rand::random::<u64>()),
+        crate::runtime::command::KernelCommandSource::RelayClient,
         None,
         None,
         request,
     );
+    command.caller.user_id = Some(user.into());
     command.caller.client_id = Some(client.into());
     command.caller.connection_class = Some(KernelConnectionClass::Terminal);
     command.caller.metaagent_id = None;
@@ -102,26 +129,41 @@ fn from_person(client: &str, request: &LocalDaemonRequest) -> KernelCommand {
 
 impl World {
     async fn person_prompts(&self, client: &str) {
+        self.prompts_as(OWNER, client, &self.attachment).await;
+    }
+
+    /// `user` prompts the agent from `client` on `attachment`, and the prompt starts the agent's turn.
+    async fn prompts_as(&self, user: &str, client: &str, attachment: &str) {
         let request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
             session_id: self.room.clone(),
-            attachment_id: self.attachment.clone(),
+            attachment_id: attachment.to_owned(),
             target_agent_id: Some(self.agent.clone()),
             prompt: "open the Vault".into(),
             attachments: Vec::new(),
         });
         self.router
-            .dispatch(from_person(client, &request), request)
+            .dispatch(from_user(user, client, &request), request)
             .await
             .unwrap();
         let session = self.router.runtime_state().owned.session_store.get_session(&self.room).unwrap();
         let active = session.active_prompt_for_agent(&self.agent).expect("the prompt started a turn");
-        assert_eq!(active.source_attachment_id(), self.attachment);
+        assert_eq!(active.source_attachment_id(), attachment);
     }
 
+    /// A shell tab of the Room owner's browser `client`.
     fn surface(&self, subscription: &str, client: &str, name: &str) -> (UiSurfaceStream, String) {
+        self.surface_of(OWNER, subscription, client, name)
+    }
+
+    /// A shell tab of `user`'s browser `client`.
+    fn surface_of(&self, user: &str, subscription: &str, client: &str, name: &str) -> (UiSurfaceStream, String) {
+        let client = UiClient {
+            id: client.into(),
+            person: user.into(),
+        };
         let surfaces = self.router.runtime_state().ui_surfaces().clone();
         let stream = surfaces
-            .open_stream(subscription, client, &format!("key-{subscription}"))
+            .open_stream(subscription, &client, &format!("key-{subscription}"))
             .unwrap();
         let registrations = catalogue()
             .iter()
@@ -130,7 +172,7 @@ impl World {
             .collect();
         let surface = surfaces
             .register(
-                client,
+                &client,
                 RegisterUiSurfaceRequest {
                     subscription_request_id: subscription.into(),
                     name: name.into(),
@@ -210,7 +252,7 @@ fn the_persons_prompt_routes_ui_calls_to_their_own_screen_only() {
                 .router
                 .runtime_state()
                 .ui_surfaces()
-                .answer("relay-client-7", AnswerUiActionRequest { call_id, ok: true, value: Some(json!({"opened": "vault"})), code: None, message: None })
+                .answer(&owners_client("relay-client-7"), AnswerUiActionRequest { call_id, ok: true, value: Some(json!({"opened": "vault"})), code: None, message: None })
                 .unwrap();
         };
         let ((ok, payload), ()) = tokio::join!(invoke, screen);
@@ -240,6 +282,54 @@ fn the_persons_prompt_routes_ui_calls_to_their_own_screen_only() {
         assert!(!ok);
         assert_eq!(payload["code"], "UI_CLIENT_NOT_OPEN", "the origin screen closed: no fallback to the other one");
         assert!(other.events.try_recv().is_err());
+    });
+}
+
+fn listed_clients(clients: &Value) -> Vec<&str> {
+    clients.as_array().unwrap().iter().filter_map(|row| row["client"].as_str()).collect()
+}
+
+#[test]
+fn a_turn_sees_and_drives_only_the_screens_of_its_person() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mut owners, _) = world.surface_of(OWNER, "sub-owner", "relay-client-7", "Mac · Chrome");
+        let (mut members, _) = world.surface_of(MEMBER, "sub-member", "relay-client-b", "Bea · Firefox");
+
+        // No prompt, so no origin: the Room owner's screens only, and the owner's one tab is the only open client.
+        let (ok, state) = world.tool("chariox.ui_state", json!({})).await;
+        assert!(ok, "the owner's only tab, not AMBIGUOUS with the member's: {state}");
+        assert_eq!(state["client"], "relay-client-7");
+        let (_, clients) = world.tool("chariox.ui_clients", json!({})).await;
+        assert_eq!(listed_clients(&clients), ["relay-client-7"]);
+        let (ok, refused) = world.tool("chariox.ui_state", json!({"target": {"client": "relay-client-b"}})).await;
+        assert!(!ok);
+        assert_eq!(refused["code"], "UI_CLIENT_NOT_OPEN");
+        let (_, open) = refused["message"].as_str().unwrap().split_once("Open screens:").unwrap();
+        assert!(!open.contains("relay-client-b") && open.contains("relay-client-7"), "{refused}");
+
+        // The member prompts the owner's agent from their own tab: the turn sees and drives only the member's screens.
+        world.prompts_as(MEMBER, "relay-client-b", &world.member_attachment).await;
+        let (_, clients) = world.tool("chariox.ui_clients", json!({})).await;
+        assert_eq!(listed_clients(&clients), ["relay-client-b"]);
+        let (ok, state) = world.tool("chariox.ui_state", json!({})).await;
+        assert!(ok, "{state}");
+        assert_eq!(state["client"], "relay-client-b");
+        for (tool, arguments) in [
+            ("chariox.ui_state", json!({"target": {"client": "relay-client-7"}})),
+            ("chariox.ui_state", json!({"target": {"name": "Mac · Chrome"}})),
+            ("chariox.ui_catalog", json!({"target": {"client": "relay-client-7"}})),
+            ("chariox.ui_invoke", json!({"target": {"client": "relay-client-7"}, "action": "app.open", "input": {"app": "vault"}})),
+            ("chariox.ui_highlight", json!({"target": {"name": "Mac · Chrome"}, "control": "dock"})),
+        ] {
+            let (ok, refused) = world.tool(tool, arguments).await;
+            assert!(!ok, "{tool} reached the owner's tab for the member: {refused}");
+            assert_eq!(refused["code"], "UI_CLIENT_NOT_OPEN", "{tool}");
+            let (_, open) = refused["message"].as_str().unwrap().split_once("Open screens:").unwrap();
+            assert!(!open.contains("relay-client-7") && open.contains("relay-client-b"), "{refused}");
+        }
+        assert!(owners.events.try_recv().is_err(), "nothing was pushed to the owner's tab");
+        assert!(members.events.try_recv().is_err());
     });
 }
 
@@ -299,7 +389,7 @@ fn the_persons_own_prompt_never_cancels_a_call_in_flight() {
                 .router
                 .runtime_state()
                 .ui_surfaces()
-                .answer("relay-client-7", AnswerUiActionRequest { call_id, ok: true, value: Some(json!("files")), code: None, message: None })
+                .answer(&owners_client("relay-client-7"), AnswerUiActionRequest { call_id, ok: true, value: Some(json!("files")), code: None, message: None })
                 .unwrap();
         };
         let ((ok, payload), ()) = tokio::join!(invoke, person);
@@ -323,7 +413,7 @@ fn a_refused_prompt_does_not_change_the_origin() {
         });
         assert!(world.router.dispatch(from_person("relay-client-9", &refused), refused).await.is_err());
         assert_eq!(
-            world.router.runtime_state().ui_surfaces().origin_client(&world.attachment).as_deref(),
+            world.router.runtime_state().ui_surfaces().origin_client(&world.attachment).map(|origin| origin.id).as_deref(),
             Some("relay-client-7"),
             "only an accepted prompt records its sender"
         );
@@ -481,7 +571,7 @@ fn a_late_call_of_a_stopped_turn_is_withdrawn_and_the_next_turn_acts_for_its_sen
             let (call_id, _, _) = pushed_call(&mut phone).await;
             state
                 .ui_surfaces()
-                .answer("relay-client-9", AnswerUiActionRequest { call_id, ok: true, value: Some(json!("files")), code: None, message: None })
+                .answer(&owners_client("relay-client-9"), AnswerUiActionRequest { call_id, ok: true, value: Some(json!("files")), code: None, message: None })
                 .unwrap();
         };
         let ((ok, payload), ()) = tokio::join!(invoke, screen);

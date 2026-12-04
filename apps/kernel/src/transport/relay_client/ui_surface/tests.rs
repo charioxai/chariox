@@ -166,6 +166,14 @@ impl Rig {
     }
 }
 
+/// Every open client, whoever's.
+fn all_clients(surfaces: &UiSurfaces) -> Value {
+    surfaces.clients(&crate::runtime::ui_surface::UiAudience {
+        origin: None,
+        person: &|_: &str| true,
+    })
+}
+
 fn register(subscription: &str) -> Value {
     let registrations: Vec<_> = catalogue().iter().filter(|action| action.name == "app.open").cloned().collect();
     json!({"RegisterUiSurface": {
@@ -240,7 +248,7 @@ async fn a_relay_ui_surface_serves_its_owner_only() {
         .await
         .unwrap();
     assert_eq!(gone, json!({"UiSurfaceUnregistered": {"surface_id": surface}}));
-    assert_eq!(rig.surfaces().clients(None), json!([]));
+    assert_eq!(all_clients(&rig.surfaces()), json!([]));
     rig.router.runtime_state().shutdown_cleanup().await.unwrap();
 }
 
@@ -258,7 +266,7 @@ async fn unsubscribe_and_a_lost_connection_end_the_surface_and_its_call() {
         .unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
     assert_eq!(ended.unwrap_err().code, "UI_CLIENT_GONE");
-    assert_eq!(rig.surfaces().clients(None), json!([]), "no dead surface is left to pick");
+    assert_eq!(all_clients(&rig.surfaces()), json!([]), "no dead surface is left to pick");
 
     rig.subscribe("sub-b", person("alice"), &alice).await.unwrap();
     let registered = rig.request(person("alice"), &alice, register("sub-b")).await.unwrap();
@@ -269,7 +277,7 @@ async fn unsubscribe_and_a_lost_connection_end_the_surface_and_its_call() {
     super::super::subscriptions::abort_subscription_tasks(&rig.router, &rig.tasks).await;
     let ended = tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
     assert_eq!(ended.unwrap_err().code, "UI_CLIENT_GONE");
-    assert_eq!(rig.surfaces().clients(None), json!([]));
+    assert_eq!(all_clients(&rig.surfaces()), json!([]));
     rig.router.runtime_state().shutdown_cleanup().await.unwrap();
 }
 

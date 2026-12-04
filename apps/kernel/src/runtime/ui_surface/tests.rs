@@ -32,10 +32,32 @@ fn agent() -> UiActionAgent {
     }
 }
 
+/// The person every client of these tests is signed in as.
+const PERSON: &str = "alice";
+
+fn ui_client(id: &str) -> UiClient {
+    UiClient {
+        id: id.into(),
+        person: PERSON.into(),
+    }
+}
+
+/// The surface a call of a turn of `PERSON`'s, prompted from `origin`, goes to.
+fn resolve(surfaces: &UiSurfaces, target: &UiTarget, origin: Option<&str>) -> Result<String, UiSurfaceError> {
+    let origin = origin.map(ui_client);
+    surfaces.resolve(target, &UiAudience { origin: origin.as_ref(), person: &|person: &str| person == PERSON })
+}
+
+/// `chariox.ui_clients` for a turn of `PERSON`'s, prompted from `origin`.
+fn clients(surfaces: &UiSurfaces, origin: Option<&str>) -> Value {
+    let origin = origin.map(ui_client);
+    surfaces.clients(&UiAudience { origin: origin.as_ref(), person: &|person: &str| person == PERSON })
+}
+
 /// A `ui_surface` subscription opened by `owner` with a key of its own.
 fn open(surfaces: &UiSurfaces, subscription: &str, owner: &str) -> UiSurfaceStream {
     surfaces
-        .open_stream(subscription, owner, &format!("key-{owner}"))
+        .open_stream(subscription, &ui_client(owner), &format!("key-{owner}"))
         .unwrap()
 }
 
@@ -78,32 +100,32 @@ fn a_registration_must_match_the_compiled_catalogue() {
     let mut invented = declared("app.open");
     invented.name = "vault.unlock".into();
     undeclared.registrations.push(invented);
-    let error = surfaces.register("client-a", undeclared).unwrap_err();
+    let error = surfaces.register(&ui_client("client-a"), undeclared).unwrap_err();
     assert_eq!(error.code, "ui_action_mismatch");
     assert!(error.message.contains("vault.unlock"), "{}", error.message);
 
     let mut differing = registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1);
     differing.registrations[0].input_schema = json!({"type": "object"});
-    let error = surfaces.register("client-a", differing).unwrap_err();
+    let error = surfaces.register(&ui_client("client-a"), differing).unwrap_err();
     assert_eq!(error.code, "ui_action_mismatch");
     assert!(error.message.contains("input schema") && error.message.contains("app.open"), "{}", error.message);
 
     let mut twice = registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1);
     twice.registrations.push(declared("app.open"));
-    assert_eq!(surfaces.register("client-a", twice).unwrap_err().code, "ui_action_mismatch");
+    assert_eq!(surfaces.register(&ui_client("client-a"), twice).unwrap_err().code, "ui_action_mismatch");
 
     let no_subscription = registration("sub-unknown", "Mac · Chrome", UiSurfaceKind::Desktop, 1);
     assert_eq!(
-        surfaces.register("client-a", no_subscription).unwrap_err().code,
+        surfaces.register(&ui_client("client-a"), no_subscription).unwrap_err().code,
         "ui_surface_subscription_required"
     );
 
     let mut too_large = registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1);
     too_large.state = json!({"blob": "x".repeat(70 * 1024)});
-    assert_eq!(surfaces.register("client-a", too_large).unwrap_err().code, "ui_state_too_large");
+    assert_eq!(surfaces.register(&ui_client("client-a"), too_large).unwrap_err().code, "ui_state_too_large");
 
     let surface = surfaces
-        .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+        .register(&ui_client("client-a"), registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
     assert!(surface.starts_with("uis-"));
     assert_eq!(surfaces.registrations(&surface).unwrap().len(), 2);
@@ -115,24 +137,24 @@ async fn a_call_reaches_only_the_target_surface_and_returns_its_answer() {
     let mut desk = open(&surfaces, "sub-desk", "client-a");
     let mut other = open(&surfaces, "sub-other", "client-b");
     let target = surfaces
-        .register("client-a", registration("sub-desk", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+        .register(&ui_client("client-a"), registration("sub-desk", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
     surfaces
-        .register("client-b", registration("sub-other", "Office", UiSurfaceKind::Desktop, 2))
+        .register(&ui_client("client-b"), registration("sub-other", "Office", UiSurfaceKind::Desktop, 2))
         .unwrap();
 
     let call = surfaces.call(&target, agent(), "app.open", json!({"app": "vault"}), CALL_DEADLINE, never());
     let client = async {
         let (call_id, action) = next_call(&mut desk).await;
         assert_eq!(action, "app.open");
-        surfaces.answer("client-a", answer_ok(&call_id, json!({"opened": "vault"}))).unwrap();
+        surfaces.answer(&ui_client("client-a"), answer_ok(&call_id, json!({"opened": "vault"}))).unwrap();
         call_id
     };
     let (result, call_id) = tokio::join!(call, client);
     assert_eq!(result.unwrap(), json!({"opened": "vault"}));
     assert!(other.events.try_recv().is_err(), "the other surface got nothing");
     assert_eq!(
-        surfaces.answer("client-a", answer_ok(&call_id, Value::Null)).unwrap_err().code,
+        surfaces.answer(&ui_client("client-a"), answer_ok(&call_id, Value::Null)).unwrap_err().code,
         "unknown_ui_call",
         "an answered call is not answered twice"
     );
@@ -141,7 +163,7 @@ async fn a_call_reaches_only_the_target_surface_and_returns_its_answer() {
     let client = async {
         let (call_id, _) = next_call(&mut desk).await;
         surfaces
-            .answer("client-a", AnswerUiActionRequest {
+            .answer(&ui_client("client-a"), AnswerUiActionRequest {
                 call_id,
                 ok: false,
                 value: None,
@@ -159,7 +181,7 @@ async fn a_closed_subscription_ends_its_call_gone_and_it_never_runs_again() {
     let surfaces = UiSurfaces::default();
     let mut stream = open(&surfaces, "sub-1", "client-a");
     let surface = surfaces
-        .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+        .register(&ui_client("client-a"), registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
     let call = surfaces.call(&surface, agent(), "app.open", json!({"app": "files"}), CALL_DEADLINE, never());
     let close = async {
@@ -169,10 +191,10 @@ async fn a_closed_subscription_ends_its_call_gone_and_it_never_runs_again() {
     };
     let (result, call_id) = tokio::join!(call, close);
     assert_eq!(result.unwrap_err().code, "UI_CLIENT_GONE");
-    assert_eq!(surfaces.answer("client-a", answer_ok(&call_id, Value::Null)).unwrap_err().code, "unknown_ui_call");
+    assert_eq!(surfaces.answer(&ui_client("client-a"), answer_ok(&call_id, Value::Null)).unwrap_err().code, "unknown_ui_call");
     assert_eq!(surfaces.state(&surface).unwrap_err().code, "UI_CLIENT_GONE");
     assert_eq!(
-        surfaces.resolve(&UiTarget::default(), None).unwrap_err().code,
+        resolve(&surfaces, &UiTarget::default(), None).unwrap_err().code,
         "UI_CLIENT_NOT_OPEN",
         "a reloaded tab starts with no surface and no pending call"
     );
@@ -183,13 +205,13 @@ async fn registering_again_mid_call_ends_the_old_call_gone() {
     let surfaces = UiSurfaces::default();
     let mut stream = open(&surfaces, "sub-1", "client-a");
     let surface = surfaces
-        .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+        .register(&ui_client("client-a"), registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
     let call = surfaces.call(&surface, agent(), "app.open", json!({"app": "files"}), CALL_DEADLINE, never());
     let reload = async {
         next_call(&mut stream).await;
         surfaces
-            .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 2))
+            .register(&ui_client("client-a"), registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 2))
             .unwrap()
     };
     let (result, fresh) = tokio::join!(call, reload);
@@ -203,7 +225,7 @@ async fn a_call_past_its_deadline_is_withdrawn_from_the_surface() {
     let surfaces = UiSurfaces::default();
     let mut stream = open(&surfaces, "sub-1", "client-a");
     let surface = surfaces
-        .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+        .register(&ui_client("client-a"), registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
     let result = surfaces
         .call(&surface, agent(), "app.open", json!({"app": "files"}), Duration::from_millis(50), never())
@@ -216,7 +238,7 @@ async fn a_call_past_its_deadline_is_withdrawn_from_the_surface() {
         }
         other => panic!("expected ui_action_cancelled, got {other:?}"),
     }
-    assert_eq!(surfaces.answer("client-a", answer_ok(&call_id, Value::Null)).unwrap_err().code, "unknown_ui_call");
+    assert_eq!(surfaces.answer(&ui_client("client-a"), answer_ok(&call_id, Value::Null)).unwrap_err().code, "unknown_ui_call");
 }
 
 #[tokio::test]
@@ -224,7 +246,7 @@ async fn the_agents_stop_cancels_the_call_and_tells_the_surface() {
     let surfaces = UiSurfaces::default();
     let mut stream = open(&surfaces, "sub-1", "client-a");
     let surface = surfaces
-        .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+        .register(&ui_client("client-a"), registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let call = surfaces.call(&surface, agent(), "app.open", json!({"app": "files"}), CALL_DEADLINE, async {
@@ -247,7 +269,7 @@ async fn the_agents_stop_cancels_the_call_and_tells_the_surface() {
     let next = surfaces.call(&surface, agent(), "app.open", json!({"app": "vault"}), CALL_DEADLINE, never());
     let client = async {
         let (call_id, _) = next_call(&mut stream).await;
-        surfaces.answer("client-a", answer_ok(&call_id, json!(true))).unwrap();
+        surfaces.answer(&ui_client("client-a"), answer_ok(&call_id, json!(true))).unwrap();
     };
     let (result, ()) = tokio::join!(next, client);
     assert_eq!(result.unwrap(), json!(true));
@@ -257,54 +279,54 @@ async fn the_agents_stop_cancels_the_call_and_tells_the_surface() {
 fn the_target_is_the_named_screen_else_the_origin_else_the_only_open_one() {
     let surfaces = UiSurfaces::default();
     let none = UiTarget::default();
-    let error = surfaces.resolve(&none, None).unwrap_err();
+    let error = resolve(&surfaces, &none, None).unwrap_err();
     assert_eq!(error.code, "UI_CLIENT_NOT_OPEN");
 
     let _a1 = open(&surfaces, "a1", "client-a");
     let _a2 = open(&surfaces, "a2", "client-a");
     let _b = open(&surfaces, "b", "client-b");
     let a_old = surfaces
-        .register("client-a", registration("a1", "Mac · Chrome", UiSurfaceKind::Desktop, 10))
+        .register(&ui_client("client-a"), registration("a1", "Mac · Chrome", UiSurfaceKind::Desktop, 10))
         .unwrap();
     let a_focused = surfaces
-        .register("client-a", registration("a2", "Mac · Chrome", UiSurfaceKind::Desktop, 20))
+        .register(&ui_client("client-a"), registration("a2", "Mac · Chrome", UiSurfaceKind::Desktop, 20))
         .unwrap();
-    assert_eq!(surfaces.resolve(&none, None).unwrap(), a_focused, "one client: its last focused tab");
+    assert_eq!(resolve(&surfaces, &none, None).unwrap(), a_focused, "one client: its last focused tab");
     let b = surfaces
-        .register("client-b", registration("b", "Office desktop", UiSurfaceKind::Desktop, 5))
+        .register(&ui_client("client-b"), registration("b", "Office desktop", UiSurfaceKind::Desktop, 5))
         .unwrap();
 
-    assert_eq!(surfaces.resolve(&none, Some("client-b")).unwrap(), b, "the origin client");
-    assert_eq!(surfaces.resolve(&none, Some("client-a")).unwrap(), a_focused);
+    assert_eq!(resolve(&surfaces, &none, Some("client-b")).unwrap(), b, "the origin client");
+    assert_eq!(resolve(&surfaces, &none, Some("client-a")).unwrap(), a_focused);
     surfaces
-        .update_state("client-a", UpdateUiStateRequest { surface_id: a_old.clone(), revision: 1, state: json!({"focused_at_ms": 30}) })
+        .update_state(&ui_client("client-a"), UpdateUiStateRequest { surface_id: a_old.clone(), revision: 1, state: json!({"focused_at_ms": 30}) })
         .unwrap();
-    assert_eq!(surfaces.resolve(&none, Some("client-a")).unwrap(), a_old, "focus moved to the other tab");
+    assert_eq!(resolve(&surfaces, &none, Some("client-a")).unwrap(), a_old, "focus moved to the other tab");
     assert_eq!(
         surfaces
-            .update_state("client-a", UpdateUiStateRequest { surface_id: a_old.clone(), revision: 1, state: json!({"focused_at_ms": 1}) })
+            .update_state(&ui_client("client-a"), UpdateUiStateRequest { surface_id: a_old.clone(), revision: 1, state: json!({"focused_at_ms": 1}) })
             .unwrap(),
         1,
         "an equal revision is ignored"
     );
-    assert_eq!(surfaces.resolve(&none, Some("client-a")).unwrap(), a_old);
+    assert_eq!(resolve(&surfaces, &none, Some("client-a")).unwrap(), a_old);
 
-    let ambiguous = surfaces.resolve(&none, None).unwrap_err();
+    let ambiguous = resolve(&surfaces, &none, None).unwrap_err();
     assert_eq!(ambiguous.code, "AMBIGUOUS_CLIENT");
     assert!(ambiguous.message.contains("Office desktop") && ambiguous.message.contains("Mac · Chrome"));
 
     let desktops: UiTarget = serde_json::from_value(json!({"kind": "desktop"})).unwrap();
-    assert_eq!(surfaces.resolve(&desktops, Some("client-a")).unwrap_err().code, "AMBIGUOUS_CLIENT");
+    assert_eq!(resolve(&surfaces, &desktops, Some("client-a")).unwrap_err().code, "AMBIGUOUS_CLIENT");
     let office: UiTarget = serde_json::from_value(json!({"name": "office desktop"})).unwrap();
-    assert_eq!(surfaces.resolve(&office, Some("client-a")).unwrap(), b);
+    assert_eq!(resolve(&surfaces, &office, Some("client-a")).unwrap(), b);
 
     let phone: UiTarget = serde_json::from_value(json!({"kind": "phone"})).unwrap();
-    let not_open = surfaces.resolve(&phone, Some("client-b")).unwrap_err();
+    let not_open = resolve(&surfaces, &phone, Some("client-b")).unwrap_err();
     assert_eq!(not_open.code, "UI_CLIENT_NOT_OPEN");
     assert!(not_open.message.contains("phone") && not_open.message.contains("Office desktop"), "{}", not_open.message);
-    assert_eq!(surfaces.resolve(&none, Some("client-gone")).unwrap_err().code, "UI_CLIENT_NOT_OPEN");
+    assert_eq!(resolve(&surfaces, &none, Some("client-gone")).unwrap_err().code, "UI_CLIENT_NOT_OPEN");
 
-    let clients = surfaces.clients(Some("client-gone"));
+    let clients = clients(&surfaces, Some("client-gone"));
     let rows = clients.as_array().unwrap();
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().any(|row| row["client"] == "client-a" && row["tabs"] == 2 && row["focused"] == true));
@@ -330,9 +352,10 @@ fn only_a_persons_connection_gives_a_prompt_an_origin() {
     .unwrap();
     let mut person = KernelCaller::default();
     person.client_id = Some("relay-client-7".into());
+    person.user_id = Some(PERSON.into());
     person.connection_class = Some(KernelConnectionClass::Terminal);
     surfaces.note_prompt_origin(&person, &submit("att-person"), &accepted);
-    assert_eq!(surfaces.origin_client("att-person").as_deref(), Some("relay-client-7"));
+    assert_eq!(surfaces.origin_client("att-person"), Some(ui_client("relay-client-7")));
 
     let mut agent = person.clone();
     agent.connection_class = Some(KernelConnectionClass::KernelAgent);
@@ -354,42 +377,42 @@ async fn only_the_owning_client_uses_its_subscription_surface_and_calls() {
     let mut stream = open(&surfaces, "sub-a", "client-a");
     let _foreign_stream = open(&surfaces, "sub-b", "client-b");
     assert_eq!(
-        surfaces.open_stream("sub-a", "client-b", "key-client-b").err().unwrap().code,
+        surfaces.open_stream("sub-a", &ui_client("client-b"), "key-client-b").err().unwrap().code,
         "ui_surface_not_yours",
         "another subscriber cannot take over the id"
     );
     assert_eq!(
         surfaces
-            .register("client-b", registration("sub-a", "Stolen", UiSurfaceKind::Desktop, 1))
+            .register(&ui_client("client-b"), registration("sub-a", "Stolen", UiSurfaceKind::Desktop, 1))
             .unwrap_err()
             .code,
         "ui_surface_not_yours"
     );
     let surface = surfaces
-        .register("client-a", registration("sub-a", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+        .register(&ui_client("client-a"), registration("sub-a", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
     let call = surfaces.call(&surface, agent(), "app.open", json!({"app": "files"}), CALL_DEADLINE, never());
     let clients = async {
         let (call_id, _) = next_call(&mut stream).await;
         let foreign = [
-            surfaces.answer("client-b", answer_ok(&call_id, json!("forged"))).unwrap_err(),
+            surfaces.answer(&ui_client("client-b"), answer_ok(&call_id, json!("forged"))).unwrap_err(),
             surfaces
-                .update_state("client-b", UpdateUiStateRequest { surface_id: surface.clone(), revision: 9, state: json!({}) })
+                .update_state(&ui_client("client-b"), UpdateUiStateRequest { surface_id: surface.clone(), revision: 9, state: json!({}) })
                 .unwrap_err(),
-            surfaces.unregister("client-b", &surface).unwrap_err(),
+            surfaces.unregister(&ui_client("client-b"), &surface).unwrap_err(),
             surfaces
-                .register("client-b", registration("sub-a", "Stolen", UiSurfaceKind::Desktop, 1))
+                .register(&ui_client("client-b"), registration("sub-a", "Stolen", UiSurfaceKind::Desktop, 1))
                 .unwrap_err(),
         ];
         for refused in foreign {
             assert_eq!(refused.code, "ui_surface_not_yours");
         }
-        surfaces.answer("client-a", answer_ok(&call_id, json!("mine"))).unwrap();
+        surfaces.answer(&ui_client("client-a"), answer_ok(&call_id, json!("mine"))).unwrap();
     };
     let (result, ()) = tokio::join!(call, clients);
     assert_eq!(result.unwrap(), json!("mine"), "the owner's call was untouched by the foreign requests");
     assert_eq!(surfaces.state(&surface).unwrap()["revision"], 0);
-    surfaces.unregister("client-a", &surface).unwrap();
+    surfaces.unregister(&ui_client("client-a"), &surface).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -398,12 +421,12 @@ async fn an_answer_that_meets_the_deadline_is_reported_as_run() {
         let surfaces = UiSurfaces::default();
         let mut stream = open(&surfaces, "sub-1", "client-a");
         let surface = surfaces
-            .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+            .register(&ui_client("client-a"), registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
             .unwrap();
         let call = surfaces.call(&surface, agent(), "app.open", json!({"app": "files"}), Duration::from_millis(50), never());
         let client = async {
             let (call_id, _) = next_call(&mut stream).await;
-            surfaces.answer("client-a", answer_ok(&call_id, json!("ran"))).unwrap();
+            surfaces.answer(&ui_client("client-a"), answer_ok(&call_id, json!("ran"))).unwrap();
             tokio::time::advance(Duration::from_millis(100)).await;
         };
         let (result, ()) = tokio::join!(call, client);
@@ -416,7 +439,7 @@ async fn the_deadline_counts_the_wait_for_the_screens_queue() {
     let surfaces = UiSurfaces::default();
     let mut stream = open(&surfaces, "sub-1", "client-a");
     let surface = surfaces
-        .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+        .register(&ui_client("client-a"), registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
         .unwrap();
     let busy = surfaces.call(&surface, agent(), "app.open", json!({"app": "files"}), CALL_DEADLINE, never());
     let queued = async {
@@ -424,7 +447,7 @@ async fn the_deadline_counts_the_wait_for_the_screens_queue() {
         let waited = surfaces
             .call(&surface, agent(), "app.open", json!({"app": "vault"}), Duration::from_millis(100), never())
             .await;
-        surfaces.answer("client-a", answer_ok(&first, json!(1))).unwrap();
+        surfaces.answer(&ui_client("client-a"), answer_ok(&first, json!(1))).unwrap();
         waited
     };
     let (first, waited) = tokio::join!(busy, queued);
@@ -442,7 +465,7 @@ async fn a_call_already_stopped_or_out_of_time_is_never_pushed() {
         let surfaces = UiSurfaces::default();
         let mut stream = open(&surfaces, "sub-1", "client-a");
         let surface = surfaces
-            .register("client-a", registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
+            .register(&ui_client("client-a"), registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1))
             .unwrap();
         let stopped = surfaces
             .call(&surface, agent(), "app.open", json!({"app": "files"}), CALL_DEADLINE, std::future::ready(()))

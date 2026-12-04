@@ -1,13 +1,14 @@
 //! Which surface an agent's call goes to (Q7): a named target, else the turn's origin client, else the only
 //! open client. A client is one authenticated identity; its tabs are its surfaces, and its most recently
-//! focused one takes the call. Nothing is queued for a client that is not open.
+//! focused one takes the call. Nothing is queued for a client that is not open. A turn sees only the clients of
+//! the person it acts for: names, the only-open fallback and the lists in refusals count no one else's.
 
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{refusal, Surface, UiSurfaceError, UiSurfaces};
+use super::{refusal, Surface, UiClient, UiSurfaceError, UiSurfaces};
 use crate::local::UiSurfaceKind;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -52,6 +53,19 @@ impl UiTarget {
     }
 }
 
+/// Whose screens a turn sees and drives: the client its prompt came from, and the person it acts for (that
+/// client's person, or with no origin the Room's owner). `person` says whether a client's person is that person.
+pub(crate) struct UiAudience<'a> {
+    pub(crate) origin: Option<&'a UiClient>,
+    pub(crate) person: &'a (dyn Fn(&str) -> bool + Sync),
+}
+
+impl UiAudience<'_> {
+    fn origin_id(&self) -> Option<&str> {
+        self.origin.map(|origin| origin.id.as_str())
+    }
+}
+
 /// One open client: its surfaces, and the most recently focused one.
 struct OpenClient<'a> {
     id: &'a str,
@@ -65,10 +79,14 @@ impl OpenClient<'_> {
     }
 }
 
-fn open_clients<'a>(surfaces: impl Iterator<Item = &'a Surface>) -> Vec<OpenClient<'a>> {
+/// The open clients of the audience's person.
+fn open_clients<'a>(
+    surfaces: impl Iterator<Item = &'a Surface>,
+    audience: &UiAudience<'_>,
+) -> Vec<OpenClient<'a>> {
     let mut by_client: BTreeMap<&str, Vec<&Surface>> = BTreeMap::new();
-    for surface in surfaces {
-        by_client.entry(&surface.client).or_default().push(surface);
+    for surface in surfaces.filter(|surface| (audience.person)(&surface.client.person)) {
+        by_client.entry(&surface.client.id).or_default().push(surface);
     }
     by_client
         .into_iter()
@@ -91,10 +109,11 @@ fn listed(clients: &[&OpenClient<'_>]) -> String {
 }
 
 impl UiSurfaces {
-    /// `chariox.ui_clients`: every open client, plus the origin client when it is not open.
-    pub(crate) fn clients(&self, origin: Option<&str>) -> Value {
+    /// `chariox.ui_clients`: every open client of the audience's person, plus the origin client when it is not open.
+    pub(crate) fn clients(&self, audience: &UiAudience<'_>) -> Value {
+        let origin = audience.origin_id();
         let registry = self.lock();
-        let clients = open_clients(registry.live());
+        let clients = open_clients(registry.live(), audience);
         let focused = clients
             .iter()
             .max_by_key(|client| client.front.focused_at_ms)
@@ -123,10 +142,11 @@ impl UiSurfaces {
     pub(crate) fn resolve(
         &self,
         target: &UiTarget,
-        origin: Option<&str>,
+        audience: &UiAudience<'_>,
     ) -> Result<String, UiSurfaceError> {
+        let origin = audience.origin_id();
         let registry = self.lock();
-        let clients = open_clients(registry.live());
+        let clients = open_clients(registry.live(), audience);
         let all: Vec<&OpenClient<'_>> = clients.iter().collect();
         let not_open = |what: String| {
             refusal(

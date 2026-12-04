@@ -22,7 +22,7 @@ use crate::local::{
 };
 use crate::transport::kernel_protocol::KernelEvent;
 
-pub(crate) use target::UiTarget;
+pub(crate) use target::{UiAudience, UiTarget};
 
 pub(crate) const UI_SURFACE_SUBSCRIPTION_SCOPE: &str = "ui_surface";
 pub(crate) const UI_SURFACE_SENTINEL_ID: &str = "__ui_surface__";
@@ -74,6 +74,14 @@ fn cancelled() -> UiSurfaceError {
     )
 }
 
+/// A person's client: its authenticated identity, and the person (user id) it is signed in as. Agents see and drive
+/// only the clients of the person their turn acts for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UiClient {
+    pub(crate) id: String,
+    pub(crate) person: String,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct UiSurfaces {
     inner: Arc<Mutex<Registry>>,
@@ -85,14 +93,14 @@ struct Registry {
     /// By relay subscription id.
     streams: BTreeMap<String, Stream>,
     calls: BTreeMap<String, PendingCall>,
-    origins: BTreeMap<String, String>,
+    origins: BTreeMap<String, UiClient>,
     origin_order: VecDeque<String>,
 }
 
 struct Stream {
     generation: u64,
     /// The person client that opened the subscription, and the key it signed it with: only they may use it.
-    owner: String,
+    owner: UiClient,
     key: String,
     push: mpsc::UnboundedSender<KernelEvent>,
     surface: Option<Surface>,
@@ -100,7 +108,7 @@ struct Stream {
 
 struct Surface {
     id: String,
-    client: String,
+    client: UiClient,
     name: String,
     kind: UiSurfaceKind,
     registrations: Vec<UiActionDeclaration>,
@@ -245,7 +253,7 @@ impl UiSurfaces {
     pub(crate) fn open_stream(
         &self,
         subscription_id: &str,
-        owner: &str,
+        owner: &UiClient,
         key: &str,
     ) -> Result<UiSurfaceStream, UiSurfaceError> {
         let (push, events) = mpsc::unbounded_channel();
@@ -253,7 +261,7 @@ impl UiSurfaces {
         if registry
             .streams
             .get(subscription_id)
-            .is_some_and(|stream| stream.owner != owner || stream.key != key)
+            .is_some_and(|stream| stream.owner != *owner || stream.key != key)
         {
             return Err(not_yours());
         }
@@ -263,7 +271,7 @@ impl UiSurfaces {
             subscription_id.to_owned(),
             Stream {
                 generation,
-                owner: owner.to_owned(),
+                owner: owner.clone(),
                 key: key.to_owned(),
                 push,
                 surface: None,
@@ -283,11 +291,11 @@ impl UiSurfaces {
     /// Registers the surface of `client` on its subscription, replacing the one there before.
     pub(crate) fn register(
         &self,
-        client: &str,
+        client: &UiClient,
         request: RegisterUiSurfaceRequest,
     ) -> Result<String, UiSurfaceError> {
         let name = request.name.trim();
-        if client.is_empty() || name.is_empty() || name.chars().count() > NAME_LIMIT {
+        if client.id.is_empty() || client.person.is_empty() || name.is_empty() || name.chars().count() > NAME_LIMIT {
             return Err(refusal(
                 "invalid_ui_surface",
                 format!("a surface needs an authenticated client and a name of 1 to {NAME_LIMIT} characters"),
@@ -304,12 +312,12 @@ impl UiSurfaces {
                 "open a ui_surface subscription on this kernel link, then register with its relay subscription id",
             ));
         };
-        if stream.owner != client {
+        if stream.owner != *client {
             return Err(not_yours());
         }
         let previous = stream.surface.replace(Surface {
             id: id.clone(),
-            client: client.to_owned(),
+            client: client.clone(),
             name: name.to_owned(),
             kind: request.kind,
             registrations: request.registrations,
@@ -325,7 +333,7 @@ impl UiSurfaces {
     /// Keeps the newer state; answers the revision the kernel now holds.
     pub(crate) fn update_state(
         &self,
-        client: &str,
+        client: &UiClient,
         request: UpdateUiStateRequest,
     ) -> Result<u64, UiSurfaceError> {
         let focused_at_ms = checked_state(&request.state)?;
@@ -333,7 +341,7 @@ impl UiSurfaces {
         let surface = registry
             .surface_mut(&request.surface_id)
             .ok_or_else(unknown_surface)?;
-        if surface.client != client {
+        if surface.client != *client {
             return Err(not_yours());
         }
         if request.revision > surface.revision {
@@ -344,10 +352,10 @@ impl UiSurfaces {
         Ok(surface.revision)
     }
 
-    pub(crate) fn unregister(&self, client: &str, surface_id: &str) -> Result<(), UiSurfaceError> {
+    pub(crate) fn unregister(&self, client: &UiClient, surface_id: &str) -> Result<(), UiSurfaceError> {
         let mut registry = self.lock();
         let (_, surface) = registry.surface(surface_id).ok_or_else(unknown_surface)?;
-        if surface.client != client {
+        if surface.client != *client {
             return Err(not_yours());
         }
         let surface = registry
@@ -362,7 +370,7 @@ impl UiSurfaces {
 
     pub(crate) fn answer(
         &self,
-        client: &str,
+        client: &UiClient,
         answer: AnswerUiActionRequest,
     ) -> Result<(), UiSurfaceError> {
         let size = serde_json::to_vec(&answer).map_or(usize::MAX, |bytes| bytes.len());
@@ -385,7 +393,7 @@ impl UiSurfaces {
             })?;
         if registry
             .surface(&surface_id)
-            .is_none_or(|(_, surface)| surface.client != client)
+            .is_none_or(|(_, surface)| surface.client != *client)
         {
             return Err(not_yours());
         }
@@ -396,11 +404,11 @@ impl UiSurfaces {
     }
 
     /// A person's connection submitted a prompt on this attachment: its turns originate from that client.
-    pub(crate) fn note_origin(&self, attachment_id: &str, client: &str) {
+    pub(crate) fn note_origin(&self, attachment_id: &str, client: &UiClient) {
         let mut registry = self.lock();
         if registry
             .origins
-            .insert(attachment_id.to_owned(), client.to_owned())
+            .insert(attachment_id.to_owned(), client.clone())
             .is_none()
         {
             registry.origin_order.push_back(attachment_id.to_owned());
@@ -412,7 +420,7 @@ impl UiSurfaces {
         }
     }
 
-    pub(crate) fn origin_client(&self, attachment_id: &str) -> Option<String> {
+    pub(crate) fn origin_client(&self, attachment_id: &str) -> Option<UiClient> {
         self.lock().origins.get(attachment_id).cloned()
     }
 
@@ -420,7 +428,7 @@ impl UiSurfaces {
         let registry = self.lock();
         let (_, surface) = registry.surface(surface_id).ok_or_else(gone)?;
         Ok(json!({
-            "client": surface.client,
+            "client": surface.client.id,
             "name": surface.name,
             "kind": surface.kind,
             "revision": surface.revision,
@@ -564,12 +572,12 @@ impl Drop for Withdrawal<'_> {
     }
 }
 
-/// The client a person's connection is: its authenticated identity. Agents, workflows and other kernels are none.
-pub(crate) fn person_client(caller: &crate::runtime::command::KernelCaller) -> Option<String> {
-    caller
-        .is_terminal_caller()
-        .then(|| caller.client_id.clone().unwrap_or_else(|| caller.caller_id.clone()))
-        .filter(|client| !client.is_empty())
+/// The client a person's connection is: its authenticated identity and the person it is signed in as. Agents,
+/// workflows, other kernels and connections without a person are none.
+pub(crate) fn person_client(caller: &crate::runtime::command::KernelCaller) -> Option<UiClient> {
+    let id = caller.client_id.clone().unwrap_or_else(|| caller.caller_id.clone());
+    let person = caller.user_id.clone()?;
+    (caller.is_terminal_caller() && !id.is_empty() && !person.is_empty()).then_some(UiClient { id, person })
 }
 
 impl UiSurfaces {

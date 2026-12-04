@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use super::*;
 use crate::local::UiActionAgent;
 use crate::runtime::ui_surface::{
-    self, refusal, UiSurfaceError, UiSurfaces, UiTarget, CALL_DEADLINE, HIGHLIGHT, POINT,
+    self, refusal, UiAudience, UiClient, UiSurfaceError, UiSurfaces, UiTarget, CALL_DEADLINE,
+    HIGHLIGHT, POINT,
 };
 use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 
@@ -133,7 +134,9 @@ struct UiTurn {
     session_id: String,
     state: TurnState,
     /// For reads: the active turn's sender, or between turns the sender of the prompt queued next.
-    origin: Option<String>,
+    origin: Option<UiClient>,
+    /// The person whose screens the turn sees and drives: the sender's, or with no sender the Room's owner.
+    person: Option<String>,
 }
 
 fn stopped_turn() -> UiSurfaceError {
@@ -205,7 +208,7 @@ impl KernelRuntimeState {
                 "agent": turn.agent.id,
                 "action": action,
                 "target": target,
-                "origin": turn.origin.as_deref().unwrap_or("-"),
+                "origin": turn.origin.as_ref().map_or("-", |origin| origin.id.as_str()),
                 "outcome": result.as_ref().map_or_else(|error| error.code.as_str(), |_| "ok"),
             }),
         );
@@ -240,6 +243,10 @@ impl KernelRuntimeState {
             (None, next) => (TurnState::None, next),
         };
         let origin = sender.and_then(|prompt| self.ui_surfaces.origin_client(prompt.source_attachment_id()));
+        let person = match &origin {
+            Some(origin) => Some(origin.person.clone()),
+            None => self.owned.session_store.session_owner_user_id(run.session_id()),
+        };
         let actor = crate::session::EnvironmentActor::new(
             crate::session::agent_environment_actor_id(agent_id),
             crate::session::EnvironmentActorKind::Agent,
@@ -254,6 +261,7 @@ impl KernelRuntimeState {
             session_id: run.session_id().to_owned(),
             state,
             origin,
+            person,
         })
     }
 
@@ -264,16 +272,25 @@ impl KernelRuntimeState {
         arguments: Value,
     ) -> Result<Value, UiSurfaceError> {
         let surfaces = &self.ui_surfaces;
-        let origin = turn.origin.as_deref();
+        // The enrolled owner and the `local` owner of a Room made before enrollment are one person.
+        let persons_screen = |person: &str| {
+            turn.person
+                .as_deref()
+                .is_some_and(|turns_person| self.same_owner(person, turns_person))
+        };
+        let audience = UiAudience {
+            origin: turn.origin.as_ref(),
+            person: &persons_screen,
+        };
         match name {
-            CLIENTS => Ok(surfaces.clients(origin)),
+            CLIENTS => Ok(surfaces.clients(&audience)),
             STATE => {
                 let call: TargetArguments = serde_json::from_value(arguments).map_err(malformed)?;
-                surfaces.state(&surfaces.resolve(&call.target, origin)?)
+                surfaces.state(&surfaces.resolve(&call.target, &audience)?)
             }
             CATALOG => {
                 let call: TargetArguments = serde_json::from_value(arguments).map_err(malformed)?;
-                let registered = surfaces.registrations(&surfaces.resolve(&call.target, origin)?)?;
+                let registered = surfaces.registrations(&surfaces.resolve(&call.target, &audience)?)?;
                 Ok(json!({"actions": registered}))
             }
             INVOKE => {
@@ -282,8 +299,8 @@ impl KernelRuntimeState {
                     .map_err(|error| refusal(error.code, error.message))?;
                 declared_actions::check_input(declared, &call.input)
                     .map_err(|error| refusal(error.code, error.message))?;
-                let (prompt, origin) = self.acting_turn(turn)?;
-                let surface = surfaces.resolve(&call.target, origin.as_deref())?;
+                let prompt = self.acting_turn(turn)?;
+                let surface = surfaces.resolve(&call.target, &audience)?;
                 if surfaces
                     .registrations(&surface)?
                     .iter()
@@ -299,26 +316,26 @@ impl KernelRuntimeState {
             POINT_TOOL => {
                 let call: PointArguments = serde_json::from_value(arguments).map_err(malformed)?;
                 let input = point_input(&call)?;
-                let (prompt, origin) = self.acting_turn(turn)?;
-                let surface = surfaces.resolve(&call.target, origin.as_deref())?;
+                let prompt = self.acting_turn(turn)?;
+                let surface = surfaces.resolve(&call.target, &audience)?;
                 self.ui_call(turn, &prompt, &surface, POINT, input).await
             }
             _ => {
                 let call: HighlightArguments =
                     serde_json::from_value(arguments).map_err(malformed)?;
-                let (prompt, origin) = self.acting_turn(turn)?;
-                let surface = surfaces.resolve(&call.target, origin.as_deref())?;
+                let prompt = self.acting_turn(turn)?;
+                let surface = surfaces.resolve(&call.target, &audience)?;
                 self.ui_call(turn, &prompt, &surface, HIGHLIGHT, json!({"control": call.control}))
                     .await
             }
         }
     }
 
-    /// The active prompt an acting call belongs to, and its sender. A late call of a stopped turn was withdrawn by
-    /// the Stop (`CANCELLED`) and is never sent, whatever turn comes next.
-    fn acting_turn(&self, turn: &UiTurn) -> Result<(String, Option<String>), UiSurfaceError> {
+    /// The active prompt an acting call belongs to; its sender is the turn's origin. A late call of a stopped turn
+    /// was withdrawn by the Stop (`CANCELLED`) and is never sent, whatever turn comes next.
+    fn acting_turn(&self, turn: &UiTurn) -> Result<String, UiSurfaceError> {
         match &turn.state {
-            TurnState::Active(prompt) => Ok((prompt.clone(), turn.origin.clone())),
+            TurnState::Active(prompt) => Ok(prompt.clone()),
             TurnState::Between => Err(stopped_turn()),
             TurnState::None => Err(refusal(
                 "no_active_turn",
