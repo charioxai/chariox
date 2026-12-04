@@ -42,6 +42,10 @@ pub struct AgentLiveness {
     /// Every client confirms a Stop with this list; empty means Stop ends nothing else.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop_ends: Vec<AgentStopTarget>,
+    /// The sub-agents `stop_ends` names, by agent id, so a viewer's copy can drop those the viewer
+    /// may not see. Never sent.
+    #[serde(skip)]
+    pub(crate) stop_sub_agents: Vec<(String, AgentStopTarget)>,
 }
 
 /// One thing a Stop of the agent ends.
@@ -80,6 +84,13 @@ impl AgentLiveness {
         }
         self.waiting_events
             .retain(|event| !hidden.iter().any(|wait| wait.event_ids.contains(&event.id)));
+        for (agent, end) in &self.stop_sub_agents {
+            if hidden.iter().any(|wait| wait.child.agent_id == *agent) {
+                if let Some(at) = self.stop_ends.iter().position(|listed| listed == end) {
+                    self.stop_ends.remove(at);
+                }
+            }
+        }
         let named_by_hidden = self.waiting_on.as_ref().is_some_and(|on| {
             on.kind == AgentWaitKind::Source
                 && hidden.iter().any(|wait| {
@@ -395,7 +406,12 @@ pub(crate) fn annotate_waits(
         events.sort_by(|a, b| a.since_ms.cmp(&b.since_ms).then_with(|| a.id.cmp(&b.id)));
         activity.liveness.waiting_events = events;
         activity.liveness.child_waits = child_waits;
-        activity.liveness.stop_ends = stop_ends(agent_id, yielded, labels);
+        let ends = stop_end_items(agent_id, yielded, labels);
+        activity.liveness.stop_sub_agents = ends
+            .iter()
+            .filter_map(|(agent, end)| Some((agent.clone()?, end.clone())))
+            .collect();
+        activity.liveness.stop_ends = ends.into_iter().map(|(_, end)| end).collect();
     }
 }
 
@@ -407,7 +423,19 @@ pub(crate) fn stop_ends(
     yielded: &YieldedSources,
     labels: &SourceLabels,
 ) -> Vec<AgentStopTarget> {
-    let mut ends: Vec<(u64, AgentStopTarget)> = Vec::new();
+    stop_end_items(agent_id, yielded, labels)
+        .into_iter()
+        .map(|(_, end)| end)
+        .collect()
+}
+
+/// [`stop_ends`], each sub-agent with its agent id.
+fn stop_end_items(
+    agent_id: &str,
+    yielded: &YieldedSources,
+    labels: &SourceLabels,
+) -> Vec<(Option<String>, AgentStopTarget)> {
+    let mut ends: Vec<(u64, Option<String>, AgentStopTarget)> = Vec::new();
     for task in yielded
         .tasks
         .iter()
@@ -423,6 +451,7 @@ pub(crate) fn stop_ends(
             };
             ends.push((
                 task.last_progress_at_ms,
+                Some(child.to_owned()),
                 AgentStopTarget {
                     kind: AgentStopTargetKind::SubAgent,
                     label: labels.of(child),
@@ -447,10 +476,12 @@ pub(crate) fn stop_ends(
         } else {
             wake.label.clone()
         };
-        ends.push((wake.created_at_ms, AgentStopTarget { kind, label }));
+        ends.push((wake.created_at_ms, None, AgentStopTarget { kind, label }));
     }
-    ends.sort_by_key(|(since, _)| *since);
-    ends.into_iter().map(|(_, end)| end).collect()
+    ends.sort_by_key(|(since, _, _)| *since);
+    ends.into_iter()
+        .map(|(_, agent, end)| (agent, end))
+        .collect()
 }
 
 /// Names the decision cards each agent's turn is held on, by the title the card shows and never
