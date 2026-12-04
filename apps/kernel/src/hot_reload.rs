@@ -2805,6 +2805,8 @@ mod tests {
         );
         if std::env::var_os(CHILD).is_some() {
             use std::os::unix::ffi::OsStrExt as _;
+            // A kernel of its own, as the service starts it: the stop deadline ends it whole.
+            crate::runtime::containment::establish().expect("the test kernel's own cgroup");
             let _watchdog = crate::shutdown::ShutdownWatchdog::install().unwrap();
             start_a_program_that_reports_it_replaced_the_kernel();
             // The handover write waits for a reader that never comes, as on a stalled filesystem.
@@ -2826,7 +2828,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let started = Instant::now();
         let (output, diagnostic) = run_child(name, CHILD, temp.path());
-        assert!(output.status.success(), "{diagnostic}");
+        // The deadline's one write ended the kernel with all it started (`runtime::containment`).
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&output.status),
+            Some(libc::SIGKILL),
+            "{diagnostic}"
+        );
         assert!(started.elapsed() < Duration::from_secs(25), "{diagnostic}");
         let stop = diagnostic.find("stop-requested").expect(&diagnostic);
         assert!(diagnostic[stop..].contains("abandoning"), "{diagnostic}");
