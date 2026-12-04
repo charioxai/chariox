@@ -20,6 +20,10 @@
             "browser",
             "settings"
           ]
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 200
         }
       },
       "required": [
@@ -1235,7 +1239,12 @@
     "description": "Show the keyboard shortcuts, as the Keyboard shortcuts key and Settings do.",
     "inputSchema": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "query": {
+          "type": "string",
+          "maxLength": 200
+        }
+      },
       "required": [],
       "additionalProperties": false
     },
@@ -2682,6 +2691,2371 @@
       "required": [
         "action"
       ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.choose_room",
+    "description": "Choose the Room for an open empty New Workflow canvas, or open New Room from it, as the Room chooser on an empty workflow canvas does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "new_room": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.select",
+    "description": "Select a workflow in the focused Room window Workflows view, as clicking a workflow row in the Room Workflows panel does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "workflow": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "workflow"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.surface",
+    "description": "Switch the workflow workbench surface between Canvas, Runs, Live, and Code, as the workflow command bar tabs and view menu do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "surface": {
+          "type": "string",
+          "enum": [
+            "canvas",
+            "runs",
+            "live",
+            "code"
+          ]
+        }
+      },
+      "required": [
+        "surface"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.logs",
+    "description": "Open, close, or toggle the workflow workbench Kernel logs console, as its Logs toggle button does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "open": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.inspect",
+    "description": "Open or close the workflow canvas inspector for the workflow, a node, node extensions, an edge, an entry point, or an exit, and optionally select its Configuration or Traces tab.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "target": {
+          "type": "string",
+          "enum": [
+            "none",
+            "workflow",
+            "node",
+            "node_extensions",
+            "edge",
+            "endpoint",
+            "exit"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "tab": {
+          "type": "string",
+          "enum": [
+            "configuration",
+            "traces"
+          ]
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.run",
+    "description": "Start, pause, resume, or stop a workflow run from the focused workflow workbench or an entry point, as the Run, Pause/Resume, Stop, and Run from entry point controls do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "start",
+            "pause",
+            "resume",
+            "stop"
+          ]
+        },
+        "endpoint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "prompt": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "queue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.configure",
+    "description": "Update workflow-level prompt or flush-agent-context-before-run setting, as the Workflow Configuration inspector does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "prompt": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "flush_agent_context_before_run": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.responsible",
+    "description": "Set who is responsible for a workflow: the person (target \"person\") or a specific agent (target \"agent\" with target_room and target_agent, optional target_machine), as the Responsible picker does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "workflow": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "target": {
+          "type": "string",
+          "enum": [
+            "person",
+            "agent"
+          ]
+        },
+        "target_machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "target_room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "target_agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.node",
+    "description": "Add a node (creating a new Room agent or attaching an existing Room agent), update a node alias, instructions, max_turns (0 clears the limit), or completion/output flags (including removing an exit by setting can_complete_workflow_run to false), or delete a node.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "add",
+            "update",
+            "delete"
+          ]
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "node": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "instructions": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "max_turns": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "can_complete_workflow_run": {
+          "type": "boolean"
+        },
+        "can_emit_intermediate_run_output": {
+          "type": "boolean"
+        },
+        "wait_for_all_inputs": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.node_steer",
+    "description": "Steer a workflow node agent with a prompt, stop its active turn, or clear pending draft attachments, as the Node Traces inspector does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "steer",
+            "stop",
+            "clear_attachments"
+          ]
+        },
+        "node": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "prompt": {
+          "type": "string",
+          "maxLength": 16000
+        }
+      },
+      "required": [
+        "action",
+        "node"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.edge",
+    "description": "Add an edge between two nodes, update an edge validation policy (none, warn, halt), or remove an edge, as the workflow canvas and Edge inspector do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "add",
+            "update",
+            "delete"
+          ]
+        },
+        "edge": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "from_node": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "to_node": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "source_side": {
+          "type": "string",
+          "enum": [
+            "top",
+            "right",
+            "bottom",
+            "left"
+          ]
+        },
+        "target_side": {
+          "type": "string",
+          "enum": [
+            "top",
+            "right",
+            "bottom",
+            "left"
+          ]
+        },
+        "validation_policy": {
+          "type": "string",
+          "enum": [
+            "none",
+            "warn",
+            "halt"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.endpoint",
+    "description": "Add an entry point to a node, update its entry node or alias, select its active queue, or delete it, as the Node and Entry point inspectors do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "add",
+            "update",
+            "delete",
+            "select_queue"
+          ]
+        },
+        "node": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "endpoint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "alias": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "queue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.queue",
+    "description": "Refresh, create, update, clear, or delete prompt queues on the focused workflow, as the Queues section in Workflow Configuration does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "refresh",
+            "create",
+            "update",
+            "clear",
+            "delete"
+          ]
+        },
+        "queue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "alias": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.schema",
+    "description": "Assign (or unassign with schema_id \"none\"), create, update, delete, or test a JSON schema on workflow final output, node intermediate output, or edge handoff, as the Schema control does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "assign",
+            "create",
+            "update",
+            "delete",
+            "test"
+          ]
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "final_output",
+            "intermediate_output",
+            "handoff"
+          ]
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "schema_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "schema_json": {
+          "type": "string",
+          "maxLength": 65536
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.schedule",
+    "description": "Create, preview, enable, disable, or delete a schedule trigger on the focused workflow, as the Entry point Schedule trigger section and Live surface do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "create",
+            "preview",
+            "enable",
+            "disable",
+            "delete"
+          ]
+        },
+        "endpoint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "schedule": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "queue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "every-minute",
+            "every-5-minutes",
+            "hourly",
+            "daily",
+            "weekdays",
+            "weekly",
+            "monthly",
+            "custom-interval",
+            "advanced-cron"
+          ]
+        },
+        "cron": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "time": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "weekdays": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "0",
+              "1",
+              "2",
+              "3",
+              "4",
+              "5",
+              "6"
+            ]
+          },
+          "maxItems": 7
+        },
+        "month_day": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2
+        },
+        "interval_value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "interval_unit": {
+          "type": "string",
+          "enum": [
+            "minutes",
+            "hours"
+          ]
+        },
+        "overlap": {
+          "type": "string",
+          "enum": [
+            "skip",
+            "queue"
+          ]
+        },
+        "max_runs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "prompt": {
+          "type": "string",
+          "maxLength": 16000
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.publication",
+    "description": "Create an HTTP trigger publication on an entry point, or start, stop, or disable an existing workflow publication, as the HTTP trigger form and Publication controls do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "create",
+            "start",
+            "stop",
+            "disable"
+          ]
+        },
+        "endpoint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "queue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "publication": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "route": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "GET",
+            "POST",
+            "GET_POST"
+          ]
+        },
+        "parser": {
+          "type": "string",
+          "enum": [
+            "path_template",
+            "json",
+            "query_params",
+            "webhook"
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "async",
+            "sync"
+          ]
+        },
+        "input_schema": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "trace_exposure": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "sync_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600000
+        },
+        "poll_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60000
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.notification",
+    "description": "Subscribe an entry point to a workflow or app notification source, unsubscribe a binding, or enable/disable notifications emitted by an exit node.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "subscribe",
+            "unsubscribe",
+            "set_exit_enabled"
+          ]
+        },
+        "endpoint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "queue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "source_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "installation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "event_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "binding_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "node": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.code",
+    "description": "Rebuild a workflow from its bound code source, update the bound code source from the workflow, copy the generated code, or download it, as the Code surface buttons do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "rebuild",
+            "update",
+            "copy",
+            "download"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "kernel.restart",
+    "description": "Restart (hot-reload) a connected kernel, as its Restart button does. Terminals, running agents and an unlocked Vault stay up while open views reconnect.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "machine"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "kernel.remove",
+    "description": "Remove (unlink) a kernel from this account, as its Remove or Unlink button does. Removed kernels can be restored within 24 hours with kernel.undo_remove.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "machine"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "kernel.undo_remove",
+    "description": "Undo the recent removal of a kernel within its 24-hour undo window, as the Removed kernels Undo button in Machines does. Omit machine when only one removal is pending.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "kernel.select",
+    "description": "Select a listed kernel in an open kernel picker or Settings > Machines & kernels, as choosing a row in KernelChooser does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "machine"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "kernel.copy",
+    "description": "Open, start, answer the export review for, or cancel copying a kernel's context or Project into another connected kernel, as the Copy a kernel here dialog does. Unlocking a locked target Vault (unlock_vault) requires the person.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "open",
+            "start",
+            "answer_review",
+            "cancel",
+            "unlock_vault"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "project": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "include_context": {
+          "type": "boolean"
+        },
+        "choice": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "kernel.offload_retry",
+    "description": "Retry saving a failed offload-and-rent setting change in Settings > Machines & kernels, as its Retry button does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "key": {
+          "type": "string",
+          "enum": [
+            "enabled",
+            "classes",
+            "max_machines",
+            "daily_cap_micros"
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "machine.view",
+    "description": "Control the Machines window view: switch between the Machines and Images tabs, expand/collapse/toggle a machine, tree node or Offline group, or set disk-usage sorting.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tab": {
+          "type": "string",
+          "enum": [
+            "machines",
+            "images"
+          ]
+        },
+        "expand": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "collapse": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "toggle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "sort_by_disk": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "machine.action",
+    "description": "Run a row action on a managed machine, own/offline machine or saved image in the Machines window, or confirm/cancel its confirmation dialog. Creating a Vault (create_vault) requires the person.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "start",
+            "stop",
+            "restart",
+            "delete",
+            "keep_running",
+            "retry",
+            "start_fresh",
+            "retry_copy",
+            "create_vault",
+            "remove",
+            "launch_image",
+            "delete_image",
+            "confirm",
+            "cancel_confirm"
+          ]
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "image": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "confirm": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "machine.process",
+    "description": "Control a queued terminal launch, waiting/running process or agent's processes in the Machines tree (or directly on a named Room): start_now, cancel, run_anyway, stop, kill_all, run_on, confirm_kill_all or cancel_kill_all.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "start_now",
+            "cancel",
+            "run_anyway",
+            "stop",
+            "kill_all",
+            "run_on",
+            "confirm_kill_all",
+            "cancel_kill_all"
+          ]
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "process_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "exec_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "destination": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "machine.rent",
+    "description": "Open, configure, submit, cancel, cancel an active rental, settle an unfinished billing machine, draft a missing Project Environment, or retry loading Cloud machine views in Machines Rent / New managed machine. Entering a locked source Vault passphrase requires the person.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "open",
+            "configure",
+            "submit",
+            "cancel",
+            "cancel_rental",
+            "keep_unfinished",
+            "delete_unfinished",
+            "draft_environment",
+            "retry_load"
+          ]
+        },
+        "region": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "compute_class": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "start_from": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "projects": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "maxItems": 64
+        },
+        "auto_stop": {
+          "type": "string",
+          "enum": [
+            "time_limit",
+            "last_work_finished",
+            "manual"
+          ]
+        },
+        "project": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "settings.theme",
+    "description": "Choose the shell appearance theme, as the Theme cards in Settings > Appearance do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "theme": {
+          "type": "string",
+          "enum": [
+            "original",
+            "neutral",
+            "catppuccin-latte",
+            "catppuccin-mocha",
+            "tokyonight",
+            "gruvbox",
+            "nord",
+            "dracula"
+          ]
+        }
+      },
+      "required": [
+        "theme"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "settings.add_machine",
+    "description": "Open or close the Add this machine dialog in Settings > Machines & kernels. Submitting pairing links or relay client tokens requires the person and is refused.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "open",
+            "close",
+            "pair"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "settings.kernel",
+    "description": "Remove a kernel from Settings > Machines & kernels, confirm or cancel a pending removal dialog, undo a pending kernel removal, or retry a failed kernel removal/undo.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "remove",
+            "confirm_remove",
+            "cancel_remove",
+            "undo_remove",
+            "retry"
+          ]
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "confirm": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "settings.restart_browser",
+    "description": "Restart a machine's browser and display, as Restart in Settings > Apps does. machine is a kernel id or name; the current machine if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "dictation.configure",
+    "description": "Configure dictation on a machine (choose the dictation service or download the local Whisper speech model), as Settings > Dictation does. Unlocking the Vault and saving dictation API keys require the person and are refused.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "set_service",
+            "download_model",
+            "unlock_vault",
+            "save_key"
+          ]
+        },
+        "service": {
+          "type": "string",
+          "enum": [
+            "none",
+            "local",
+            "openai",
+            "elevenlabs"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "notifications.view",
+    "description": "Switch the Notification center tab (Inbox, Subscriptions or Sources), toggle grouping by machine and Room, or retry loading the Notification center chunk.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tab": {
+          "type": "string",
+          "enum": [
+            "inbox",
+            "subscriptions",
+            "sources"
+          ]
+        },
+        "grouped": {
+          "type": "boolean"
+        },
+        "retry": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "notifications.card",
+    "description": "Act on a Notification center Inbox card or agent pane notice: mark read/unread, mark all read, snooze for 1 hour or until tomorrow, mute/unmute the notice's agent, open in Room, or open/close a notice's full text.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "mark_read",
+            "mark_unread",
+            "mark_all_read",
+            "snooze_hour",
+            "snooze_tomorrow",
+            "mute",
+            "unmute",
+            "open_in_room",
+            "read_detail",
+            "close_detail"
+          ]
+        },
+        "card_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "notifications.start_machine",
+    "description": "Start a stopped rented machine listed in the Notification center's Stopped section.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "machine"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "notifications.subscription",
+    "description": "Inspect or manage a notification subscription in the Notification center's Subscriptions tab: inspect, close_inspector, pause, resume, test, set_mode (queue/steer), change_subscriber, remove, or open_turn.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "inspect",
+            "close_inspector",
+            "pause",
+            "resume",
+            "test",
+            "set_mode",
+            "change_subscriber",
+            "remove",
+            "open_turn"
+          ]
+        },
+        "subscription_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "queue",
+            "steer"
+          ]
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "occurrence_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "notifications.source",
+    "description": "Create or finish building a notification watcher source in the Notification center's Sources tab: open new source prompt, fill an example, start building, send a change, turn on/keep it, discard a draft, or return to the sources list.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "new",
+            "example",
+            "start",
+            "cancel",
+            "send_change",
+            "turn_on",
+            "discard"
+          ]
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "example": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "subscribers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "notifications.subscribe_source",
+    "description": "Subscribe an agent in a Room to a notification source (App event or Workflow source), as picking a source in the Notification source menu does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "room",
+        "agent",
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "extensions.open_app",
+    "description": "Open an installed App in its own window, as choosing a row in Extensions does. app is an installation id or name; machine is a kernel id or name, the current machine if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "app": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "app"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "skills.view",
+    "description": "Switch tabs in the Skills window (Chariox, Project or Providers), inspect a skill's details, or close the detail panel.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tab": {
+          "type": "string",
+          "enum": [
+            "chariox",
+            "project",
+            "providers"
+          ]
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "inspect",
+            "close_detail"
+          ]
+        },
+        "skill": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "skills.manage",
+    "description": "Open a Skills form or stage a Skills catalog change for kernel review (install, update, remove, move, set_state, create_package, set_package_state, update_package, remove_package, find_repository, clear_repository, import_repository, import_native).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "open_form",
+            "close_form",
+            "install",
+            "update",
+            "remove",
+            "move",
+            "set_state",
+            "create_package",
+            "set_package_state",
+            "update_package",
+            "remove_package",
+            "find_repository",
+            "clear_repository",
+            "import_repository",
+            "import_native"
+          ]
+        },
+        "form": {
+          "type": "string",
+          "enum": [
+            "install",
+            "update",
+            "repository",
+            "package",
+            "native"
+          ]
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "chariox",
+            "project"
+          ]
+        },
+        "skill": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "package": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "source_kind": {
+          "type": "string",
+          "enum": [
+            "folder",
+            "url",
+            "content"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32768
+        },
+        "collision": {
+          "type": "string",
+          "enum": [
+            "reject",
+            "rename",
+            "replace"
+          ]
+        },
+        "replacement": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "manual",
+            "off",
+            "inherit"
+          ]
+        },
+        "destination": {
+          "type": "string",
+          "enum": [
+            "chariox",
+            "project"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "excluded": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "maxItems": 200
+        },
+        "remove_skills": {
+          "type": "boolean"
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "skills.review",
+    "description": "Confirm or cancel a staged Skills catalog change currently shown in the Skills review panel.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "confirm",
+            "cancel"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "provider.usage",
+    "description": "Open or close a provider's usage menu in the system bar (e.g., claude, codex or opencode).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "open": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "developer.inspector",
+    "description": "Close an open App or Link developer tool inspector panel.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "enum": [
+            "app",
+            "link"
+          ]
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "close"
+          ]
+        }
+      },
+      "required": [
+        "target",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "developer.link_carrier",
+    "description": "Choose the link carrier mode (auto, direct or relay) for a machine, as the Link developer tool does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "direct",
+            "relay"
+          ]
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "files.machine",
+    "description": "Switch the machine shown in a Files window, as its machine selector does. machine is a kernel id or name; window is the id ui_state lists, or the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "machine"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "files.view",
+    "description": "Switch a Files window between Finder and Editor views or change its Finder layout (columns, list or icons). window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "view": {
+          "type": "string",
+          "enum": [
+            "finder",
+            "editor"
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "columns",
+            "list",
+            "icons"
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "files.navigate",
+    "description": "Navigate a Files window to a folder path, or reveal and open a file path (optionally at a line number). window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "open": {
+          "type": "boolean"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "files.tab",
+    "description": "Select or close an open file tab in a Files window's Editor view. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "select",
+            "close"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        }
+      },
+      "required": [
+        "action",
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "files.entry",
+    "description": "Run a file action in a Files window: open, copy, cut, paste, download, trash or undo_trash (upload opens the OS file picker and requires the person). paths defaults to the current selection or open file; folder defaults to the current folder. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "open",
+            "copy",
+            "cut",
+            "paste",
+            "download",
+            "trash",
+            "undo_trash",
+            "upload"
+          ]
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
+          "maxItems": 100
+        },
+        "folder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "files.conflict",
+    "description": "Answer or cancel an open paste or upload name-conflict prompt in a Files window, as Replace, Keep both, Skip or Apply to all does. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "choice": {
+          "type": "string",
+          "enum": [
+            "replace",
+            "keep_both",
+            "skip",
+            "cancel"
+          ]
+        },
+        "all": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "choice"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "files.transfers",
+    "description": "Open, close or toggle the Transfers panel of a Files window, or cancel a running transfer. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "open",
+            "close",
+            "toggle",
+            "cancel"
+          ]
+        },
+        "transfer_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "files.viewer",
+    "description": "Control the active file viewer in a Files window: switch Markdown between rendered and source tabs, or jump to an offered line or the end of a paged text file. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "rendered",
+            "source"
+          ]
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "go_to_line",
+            "go_to_end"
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "environment.machine",
+    "description": "Switch the machine shown in an Environment window, as its machine menu does. machine is a kernel id or name; window is the id ui_state lists, or the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "machine"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "environment.operation",
+    "description": "Run or stop an Environment operation: run_setup, stop, update (import all missing entries from a peer machine), draft (draft with agent) or check (check if up to date with agent). window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "run_setup",
+            "stop",
+            "update",
+            "draft",
+            "check"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "environment.entry",
+    "description": "Manage Environment entries: add a file path, declare a secret name (optionally linked from a Vault entry id without exposing secret values), remove an entry, import a missing entry from a peer machine, or cancel an open add row. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "add_file",
+            "add_secret",
+            "remove",
+            "import",
+            "cancel_add"
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "secret",
+            "file",
+            "mcp",
+            "skill"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "vault_entry_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "environment.proposal",
+    "description": "Accept or dismiss an agent-proposed Environment change in an Environment window. window is the id ui_state lists; the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "proposal_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "accept",
+            "dismiss"
+          ]
+        }
+      },
+      "required": [
+        "proposal_id",
+        "decision"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "vault.machine",
+    "description": "Switch which machine a Vault window displays, as its machine selector does. Does not unlock the Vault or expose any secret. machine is a kernel id or name; window is the id ui_state lists, or the focused window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "machine"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "pane.find",
+    "description": "Open, search, step through matches (next/previous), or close Find in thread in the active agent pane of a Room window, as Ctrl/Cmd+F does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "open",
+            "close",
+            "next",
+            "previous"
+          ]
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "required": [],
       "additionalProperties": false
     },
     "effect": "write"

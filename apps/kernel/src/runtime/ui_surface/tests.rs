@@ -87,7 +87,7 @@ fn answer_ok(call_id: &str, value: Value) -> AnswerUiActionRequest {
 #[test]
 fn the_shell_catalogue_parses_with_unique_names() {
     let names: BTreeSet<&str> = catalogue().iter().map(|action| action.name.as_str()).collect();
-    assert_eq!(catalogue().len(), 113);
+    assert_eq!(catalogue().len(), 173);
     assert_eq!(names.len(), catalogue().len(), "every catalogue name is unique");
 }
 
