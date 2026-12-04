@@ -5,6 +5,7 @@ import { createHash } from "node:crypto"
 import { mkdir, readFile, readdir, readlink, realpath, writeFile } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 
+import { SORTED_PROVIDER_IDS, formatProviderChoices } from "../../../scripts/lib/provider-registry.mjs"
 import { startManagedOrdinaryLiveKernelBinding } from "./lib/managed-ordinary-live-kernel-binding.mjs"
 import { signalOwnedChild } from "./lib/managed-ordinary-owned-child.mjs"
 import { prepareManagedOrdinaryProbeEnvironment } from "./lib/managed-ordinary-kernel-endpoint.mjs"
@@ -22,7 +23,7 @@ import {
 } from "./managed-ordinary-parity-matrix.mjs"
 
 export const DEFAULT_TIMEOUT_MS = 45_000
-export const OFFICIAL_PROVIDERS = Object.freeze(["claude", "codex", "opencode"])
+export const OFFICIAL_PROVIDERS = SORTED_PROVIDER_IDS
 export const COLLECTOR_CHECKS = Object.freeze(
   Object.fromEntries(ROW_DEFINITIONS.map(({ id, checks }) => [id, [...checks]])),
 )
@@ -1016,7 +1017,7 @@ export function usage() {
   return [
     "node <reviewed-checkout>/apps/cli/scripts/managed-ordinary-parity-collector.mjs capture \\",
     "  --topology ordinary|path1 --reviewed-commit <40-hex> --build-id <kernel-version> \\",
-    "  --kernel-protocol <n> --relay-protocol <n> --provider codex|claude|opencode \\",
+    `  --kernel-protocol <n> --relay-protocol <n> --provider ${formatProviderChoices()} \\`,
     "  --provider-command <official-provider> --kernel-binary <chariox-kernel> \\",
     "  --kernel-release-root <verified-rootfs> --kernel-release-digest <sha256:digest> \\",
     "  --kernel-release-public-key <trusted-public-key> --boundary official-provider-turn \\",

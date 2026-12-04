@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { SORTED_PROVIDER_IDS, partitionDrillProviders } from "../../../scripts/lib/provider-registry.mjs"
 import {
   defaultDrillMatrixArtifactIndexPath,
   defaultDrillMatrixReportPath,
@@ -19,6 +20,8 @@ const repoRoot = path.resolve(scriptDir, "..", "..", "..")
 const sliceLifecycleDrill = path.join(scriptDir, "live-slice-lifecycle-drill.mjs")
 const claudeHeadlessSliceDrill = path.join(scriptDir, "live-claude-headless-slice-drill.mjs")
 const dockerBrowserStateDrill = path.join(scriptDir, "live-docker-slice-browser-state-drill.mjs")
+
+const SLICE_AUTH_IMPLEMENTED_PROVIDERS = Object.freeze(["claude", "codex", "opencode"])
 
 const MATRIX = [
   scenario({
@@ -40,9 +43,9 @@ const MATRIX = [
     classification: "slice-auth",
     runtimeSignals: ["slice-auth-state"],
     deployment: "local",
-    providers: ["claude", "codex", "opencode"],
+    providers: [...SLICE_AUTH_IMPLEMENTED_PROVIDERS],
     exitCriteria: [
-      "Codex, OpenCode, and Claude account summaries are extracted for a slice",
+      "Registered provider account summaries are extracted for a slice",
       "provider account login, profile-specific import, and removal flow through kernel requests",
     ],
   }),
@@ -203,13 +206,17 @@ function commandForScenario(scenarioItem) {
   }
 }
 
-function metadataFor(selected, options) {
+function metadataFor(selected, options, skippedProviders) {
   const providers = [...new Set(selected.flatMap((scenarioItem) => scenarioItem.providers ?? []))].sort()
   return {
     includeBrowserState: options.includeBrowserState,
     includeSelfHostedRelay: options.includeSelfHostedRelay,
     generatedMatrixNames: "slice-runtime-matrix",
     generatedMatrixRepos: "oss",
+    ...(skippedProviders.length > 0 ? {
+      skippedProviders: skippedProviders.map((entry) => entry.provider).sort().join(","),
+      skippedProviderReasons: Object.fromEntries(skippedProviders.map((entry) => [entry.provider, entry.reason])),
+    } : {}),
     ...providerProfileMetadata({ providers, defaultModel: "provider-default", providerAccounts: options.providerAccounts }),
     ...drillDeploymentPresetMetadata([
       "local",
@@ -224,6 +231,14 @@ async function main() {
     printHelp()
     return
   }
+  const { skipped } = partitionDrillProviders(
+    SORTED_PROVIDER_IDS,
+    SLICE_AUTH_IMPLEMENTED_PROVIDERS,
+    { reason: (provider) => `${provider}: no slice auth drill implemented` },
+  )
+  for (const entry of skipped) {
+    console.log(`[slice-runtime-matrix] skip provider ${entry.provider}: ${entry.reason}`)
+  }
   const selected = selectScenarios(options)
   const reportPath = options.reportPath ?? defaultDrillMatrixReportPath("slice-runtime-matrix", { rootDir: repoRoot })
   const artifactIndexPath = options.artifactIndexPath ?? defaultDrillMatrixArtifactIndexPath(reportPath)
@@ -236,7 +251,7 @@ async function main() {
     dryRun: options.dryRun,
     reportPath,
     artifactIndexPath,
-    metadata: metadataFor(selected, options),
+    metadata: metadataFor(selected, options, skipped),
   })
   if (results.some((result) => !result.ok)) process.exitCode = 1
 }

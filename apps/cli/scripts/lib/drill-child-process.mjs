@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { providerErrorPattern } from '../../../../scripts/lib/provider-registry.mjs'
 import { redactDrillSecretText } from './drill-secrets.mjs'
 
 const PROVIDER_ACCOUNT_PATTERNS = [
@@ -229,7 +230,7 @@ export function classifyDrillChildFailure(text) {
   if (RUNTIME_TIMEOUT_PATTERNS.some((pattern) => pattern.test(text))) {
     return 'runtime-timeout'
   }
-  if (/provider_error|OpenCode error|Codex error|Claude error/i.test(text)) {
+  if (providerErrorPattern().test(text)) {
     return 'provider-error'
   }
   return 'child-process'

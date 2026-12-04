@@ -1,3 +1,5 @@
+import { SORTED_PROVIDER_IDS } from "../../../../scripts/lib/provider-registry.mjs"
+
 const DEFAULT_STARTED_AT = "2026-06-13T00:00:00.000Z"
 const DEFAULT_COMPLETED_AT = "2026-06-13T00:00:01.000Z"
 
@@ -8,7 +10,7 @@ export function runtimeAuthorityMatrixReportFixtures() {
       report: focusedRuntimeMatrixReport({
         matrix: "native-provider-tui-matrix",
         deploymentPresets: ["local", "remote-kernel", "same-host-remote", "self-hosted-relay"],
-        providers: ["claude", "codex", "opencode"],
+        providers: [...SORTED_PROVIDER_IDS],
         scenarios: [
           focusedRuntimeScenario("local-native-tui", "kernel-authority", ["provider-run-lifecycle", "session-authority"]),
           focusedRuntimeScenario("permission-visibility", "kernel-authority", ["permission-interaction", "session-authority"]),
@@ -23,7 +25,7 @@ export function runtimeAuthorityMatrixReportFixtures() {
       report: focusedRuntimeMatrixReport({
         matrix: "remote-agent-runtime-matrix",
         deploymentPresets: ["hosted-cloud", "remote-kernel", "same-host-remote", "self-hosted-relay"],
-        providers: ["claude", "codex", "opencode"],
+        providers: [...SORTED_PROVIDER_IDS],
         scenarios: [
           focusedRuntimeScenario("collab-remote-agent", "kernel-authority", ["lease-health", "session-authority"]),
           focusedRuntimeScenario("remote-kernel-collab-remote-agent", "kernel-authority", ["lease-health", "session-authority"]),
@@ -42,7 +44,7 @@ export function runtimeAuthorityMatrixReportFixtures() {
       report: focusedRuntimeMatrixReport({
         matrix: "slice-runtime-matrix",
         deploymentPresets: ["local", "self-hosted-relay"],
-        providers: ["claude", "codex", "opencode"],
+        providers: [...SORTED_PROVIDER_IDS],
         scenarios: [
           focusedRuntimeScenario("agent-reuse", "kernel-authority", ["agent-lifecycle", "session-authority"]),
           focusedRuntimeScenario("provider-auth", "slice-auth", ["provider-run-lifecycle", "slice-auth-state"]),
@@ -57,7 +59,7 @@ export function runtimeAuthorityMatrixReportFixtures() {
       report: focusedRuntimeMatrixReport({
         matrix: "browser-terminal-resilience-matrix",
         deploymentPresets: ["hosted-cloud", "local", "self-hosted-relay"],
-        providers: ["claude", "codex", "opencode"],
+        providers: [...SORTED_PROVIDER_IDS],
         scenarios: [
           focusedRuntimeScenario("local-browser-relay-kernel-reconnect", "relay-target-freshness", ["relay-target-freshness", "runtime-projection-health"]),
         ],
@@ -68,7 +70,7 @@ export function runtimeAuthorityMatrixReportFixtures() {
       report: focusedRuntimeMatrixReport({
         matrix: "cloud-slice-runtime-matrix",
         deploymentPresets: ["hosted-cloud", "local", "self-hosted-relay"],
-        providers: ["claude", "codex", "opencode"],
+        providers: [...SORTED_PROVIDER_IDS],
         scenarios: [
           focusedRuntimeScenario("provider-auth", "slice-auth", ["provider-run-lifecycle", "slice-auth-state"]),
           focusedRuntimeScenario("slice-lifecycle", "slice-runtime", ["runtime-projection-health", "slice-runtime-state"]),

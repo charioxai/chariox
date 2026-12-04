@@ -1,0 +1,52 @@
+{
+  "providers": [
+    {
+      "id": "claude",
+      "display_name": "Claude",
+      "backends": [
+        {
+          "id": "claude-p",
+          "label": "Claude -p"
+        },
+        {
+          "id": "claude-headless",
+          "label": "Claude headless"
+        }
+      ],
+      "hosts_third_party_models": false
+    },
+    {
+      "id": "codex",
+      "display_name": "Codex",
+      "backends": [
+        {
+          "id": "codex",
+          "label": "Codex"
+        }
+      ],
+      "hosts_third_party_models": false
+    },
+    {
+      "id": "opencode",
+      "display_name": "OpenCode",
+      "backends": [
+        {
+          "id": "opencode",
+          "label": "OpenCode"
+        }
+      ],
+      "hosts_third_party_models": true
+    },
+    {
+      "id": "antigravity",
+      "display_name": "Antigravity",
+      "backends": [
+        {
+          "id": "antigravity",
+          "label": "Antigravity"
+        }
+      ],
+      "hosts_third_party_models": false
+    }
+  ]
+}

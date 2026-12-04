@@ -15,8 +15,13 @@ install()
 
 from harbor.agents.base import BaseAgent
 from harbor.agents.options import AgentOptions
-from pydantic import Field
+from pydantic import Field, field_validator
 from typing import Literal
+
+PROVIDER_IDS = tuple(
+    entry['id']
+    for entry in json.loads((Path(__file__).resolve().parents[5] / 'fixtures/provider-registry.json').read_text())['providers']
+)
 
 
 class CharioxOptions(AgentOptions):
@@ -34,8 +39,15 @@ class CharioxOptions(AgentOptions):
     source_commit: str = Field(pattern=r'^[0-9a-f]{40}$')
     kernel_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     local_protocol: int = Field(gt=0)
-    provider: Literal['codex', 'claude', 'opencode'] = 'codex'
+    provider: str = 'codex'
     profile_probe_only: bool = False
+
+    @field_validator('provider')
+    @classmethod
+    def validate_provider(cls, value: str) -> str:
+        if value not in PROVIDER_IDS:
+            raise ValueError(f'provider must be one of {PROVIDER_IDS}')
+        return value
 
 
 class CharioxAgent(BaseAgent):

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { SORTED_PROVIDER_IDS, partitionDrillProviders } from "../../../scripts/lib/provider-registry.mjs"
 import {
   defaultDrillMatrixArtifactIndexPath,
   defaultDrillMatrixReportPath,
@@ -24,7 +25,8 @@ const localCommandDrill = path.join(scriptDir, "live-native-tui-provider-command
 const localPermissionDrill = path.join(scriptDir, "live-native-tui-permission-drill.mjs")
 const remoteNativeDrill = path.join(scriptDir, "live-remote-native-tui-drill.mjs")
 
-const ALL_PROVIDERS = "opencode,codex,claude"
+const IMPLEMENTED_PROVIDERS = Object.freeze(["claude", "codex", "opencode"])
+const ALL_PROVIDERS = IMPLEMENTED_PROVIDERS.join(",")
 const LOCAL_COMMAND_PROVIDERS = "codex,opencode"
 
 const MATRIX = [
@@ -50,7 +52,7 @@ const MATRIX = [
     classification: "kernel-authority",
     runtimeSignals: ["permission-interaction", "session-authority"],
     deployment: "local",
-    providers: ["claude", "codex", "opencode"],
+    providers: [...IMPLEMENTED_PROVIDERS],
     exitCriteria: [
       "provider-native permission requests create kernel-owned runtime interactions",
       "Chariox observers can resolve the interaction without a provider-specific client path",
@@ -64,7 +66,7 @@ const MATRIX = [
     classification: "provider-auth",
     runtimeSignals: ["provider-run-lifecycle"],
     deployment: "local",
-    providers: ["claude", "codex", "opencode"],
+    providers: [...IMPLEMENTED_PROVIDERS],
     exitCriteria: [
       "provider profiles selected by native TUI drills are authenticated",
       "auth failures are classified before native runtime behavior is treated as failed",
@@ -78,7 +80,7 @@ const MATRIX = [
     classification: "relay-runtime",
     runtimeSignals: ["provider-run-lifecycle", "session-authority"],
     deployment: "same-host-remote",
-    providers: ["claude", "codex", "opencode"],
+    providers: [...IMPLEMENTED_PROVIDERS],
     exitCriteria: [
       "remote native TUIs attach to the home kernel session",
       "worker provider runs execute through the leased-agent relay protocol",
@@ -92,7 +94,7 @@ const MATRIX = [
     classification: "worker-execution",
     runtimeSignals: ["provider-run-lifecycle", "session-authority"],
     deployment: "local",
-    providers: ["claude", "codex", "opencode"],
+    providers: [...IMPLEMENTED_PROVIDERS],
     exitCriteria: [
       "slice selection remains a home-managed worker execution environment",
       "native TUIs still attach through the normal home kernel session path",
@@ -106,7 +108,7 @@ const MATRIX = [
     classification: "ui-client-projection",
     runtimeSignals: ["client-projection-health", "runtime-projection-health", "session-authority"],
     deployment: "same-host-remote",
-    providers: ["claude", "codex", "opencode"],
+    providers: [...IMPLEMENTED_PROVIDERS],
     exitCriteria: [
       "native-origin and Chariox-origin turns render in one session transcript",
       "attachment and output projection are observed through normal terminal events",
@@ -120,7 +122,7 @@ const MATRIX = [
     classification: "worker-execution",
     runtimeSignals: ["provider-run-lifecycle", "session-authority"],
     deployment: "remote-kernel",
-    providers: ["claude", "codex", "opencode"],
+    providers: [...IMPLEMENTED_PROVIDERS],
     requires: ["remote-kernel"],
     exitCriteria: [
       "remote worker on remote kernel accepts native TUI leased-agent execution",
@@ -210,22 +212,30 @@ function parseArgs(argv) {
   return options
 }
 
-function selectScenarios(options) {
+function resolveRequestedProviders(requested) {
+  return partitionDrillProviders(
+    requested ?? SORTED_PROVIDER_IDS,
+    IMPLEMENTED_PROVIDERS,
+    { reason: (provider) => `${provider}: no native TUI drill implemented` },
+  )
+}
+
+function selectScenarios(options, runnableProviders) {
   const selected = selectDrillMatrixScenarios({
     scenarios: MATRIX,
     requestedIds: options.only,
     enabledRequirements: new Set(options.includeRemoteKernel ? ["remote-kernel"] : []),
     requirementLabels: { "remote-kernel": "--include-remote-kernel" },
   })
-  return options.providers ? selected.map((scenarioItem) => selectScenarioProviders(scenarioItem, options.providers)) : selected
+  return options.providers
+    ? selected.map((scenarioItem) => selectScenarioProviders(scenarioItem, runnableProviders))
+    : selected
 }
 
 function parseProviders(value) {
   const providers = [...new Set(String(value).split(",").map((provider) => provider.trim()).filter(Boolean))].sort()
   if (providers.length === 0) throw new Error("--providers requires at least one provider")
-  for (const provider of providers) {
-    if (!ALL_PROVIDERS.split(",").includes(provider)) throw new Error(`unsupported native TUI provider: ${provider}`)
-  }
+  partitionDrillProviders(providers, IMPLEMENTED_PROVIDERS)
   return providers
 }
 
@@ -254,7 +264,7 @@ function commandForScenario(scenarioItem, passthrough) {
   }
 }
 
-function metadataFor(selected, options) {
+function metadataFor(selected, options, skippedProviders) {
   const providers = [...new Set(selected.flatMap((scenarioItem) => scenarioItem.providers ?? []))].sort()
   const deploymentPresets = [
     "local",
@@ -266,6 +276,10 @@ function metadataFor(selected, options) {
     includeRemoteKernel: options.includeRemoteKernel,
     generatedMatrixNames: "native-provider-tui-matrix",
     generatedMatrixRepos: "oss",
+    ...(skippedProviders.length > 0 ? {
+      skippedProviders: skippedProviders.map((entry) => entry.provider).sort().join(","),
+      skippedProviderReasons: Object.fromEntries(skippedProviders.map((entry) => [entry.provider, entry.reason])),
+    } : {}),
     ...providerProfileMetadata({ providers, defaultModel: "provider-default", providerAccounts: options.providerAccounts }),
     ...drillDeploymentPresetMetadata(deploymentPresets, { remoteKernelPassthrough: options.passthrough }),
   }
@@ -277,7 +291,14 @@ async function main() {
     printHelp()
     return
   }
-  const selected = selectScenarios(options)
+  const { runnable, skipped } = resolveRequestedProviders(options.providers)
+  for (const entry of skipped) {
+    console.log(`[native-provider-tui-matrix] skip provider ${entry.provider}: ${entry.reason}`)
+  }
+  if (runnable.length === 0) {
+    return
+  }
+  const selected = selectScenarios(options, runnable)
   const reportPath = options.reportPath ?? defaultDrillMatrixReportPath("native-provider-tui-matrix", { rootDir: repoRoot })
   const artifactIndexPath = options.artifactIndexPath ?? defaultDrillMatrixArtifactIndexPath(reportPath)
   const results = await runDrillMatrix({
@@ -289,7 +310,7 @@ async function main() {
     dryRun: options.dryRun,
     reportPath,
     artifactIndexPath,
-    metadata: metadataFor(selected, options),
+    metadata: metadataFor(selected, options, skipped),
   })
   if (results.some((result) => !result.ok)) process.exitCode = 1
 }
