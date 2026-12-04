@@ -208,7 +208,13 @@ impl TurnOutcome {
             }
             (TurnOutcomeKind::StreamEnded, _)
             | (TurnOutcomeKind::Other | TurnOutcomeKind::Unknown, true) => "Send the request again.",
-            (TurnOutcomeKind::ModelRefused, _) => "Change the request or choose another model.",
+            (TurnOutcomeKind::ModelRefused, _) => {
+                if is_tool_schema_refusal(&self.reason.to_lowercase()) {
+                    "The model rejected a tool input schema; disable the incompatible tool or choose another model, then send the request again."
+                } else {
+                    "Change the request or choose another model."
+                }
+            }
             (TurnOutcomeKind::Other | TurnOutcomeKind::Unknown, false) => {
                 "Check the provider account and model settings, then send the request again."
             }
@@ -333,7 +339,7 @@ impl TurnOutcome {
             (TurnOutcomeKind::SignInRequired, false)
         } else if super::prompt_signals::text_reports_resource_limit(message) {
             (TurnOutcomeKind::UsageLimit, rate_limit_clears(&normalized))
-        } else if model_refusal(&normalized) {
+        } else if model_refusal(&normalized) || is_tool_schema_refusal(&normalized) {
             (TurnOutcomeKind::ModelRefused, false)
         } else if has(&[
             "stream ended before",
@@ -406,6 +412,22 @@ impl TurnOutcome {
     }
 }
 
+fn is_tool_schema_refusal(normalized: &str) -> bool {
+    normalized.contains("custom.input_schema")
+        || (normalized.contains("input_schema")
+            && [
+                "invalid",
+                "schema",
+                "oneof",
+                "anyof",
+                "allof",
+                "draft 2020-12",
+                "unsupported",
+            ]
+            .iter()
+            .any(|needle| normalized.contains(needle)))
+}
+
 fn model_refusal(normalized: &str) -> bool {
     [
         "model refused",
@@ -474,7 +496,12 @@ fn failure_for_code(code: &str, message: &str) -> Option<(TurnOutcomeKind, bool)
         }
         return Some(match status {
             408 | 500..=599 => (Network, true),
-            400 | 403 if model_refusal(&message.to_lowercase()) => (ModelRefused, false),
+            400 | 403
+                if model_refusal(&message.to_lowercase())
+                    || is_tool_schema_refusal(&message.to_lowercase()) =>
+            {
+                (ModelRefused, false)
+            }
             _ => (Other, false),
         });
     }
@@ -516,12 +543,17 @@ fn failure_for_code(code: &str, message: &str) -> Option<(TurnOutcomeKind, bool)
         | "cyber_policy"
         | "misalignment_policy_violation" => (ModelRefused, false),
         "stream_ended_early" => (StreamEnded, true),
+        "bad_request" | "invalid_request" => {
+            if is_tool_schema_refusal(&message.to_lowercase()) {
+                (ModelRefused, false)
+            } else {
+                (Other, false)
+            }
+        }
         "context_window_exceeded"
         | "invalid_prompt"
         | "active_turn_not_steerable"
         | "max_output_tokens"
-        | "bad_request"
-        | "invalid_request"
         | "sandbox_error"
         | "thread_rollback_failed" => (Other, false),
         _ => return None,
@@ -656,5 +688,29 @@ mod tests {
         );
         let bounded = TurnOutcome::classify("claude", &long);
         assert_eq!(bounded.reason.chars().count(), 512);
+    }
+
+    #[test]
+    fn tool_schema_refusal_keeps_schema_detail_and_does_not_blame_account_settings() {
+        let outcome = TurnOutcome::classify(
+            "opencode",
+            "Upstream request failed: [invalid_request_error] tools.62.custom.input_schema: JSON schema is invalid. It must match JSON Schema draft 2020-12",
+        );
+        assert_eq!(outcome.kind, TurnOutcomeKind::ModelRefused);
+        assert!(!outcome.retryable);
+        assert!(
+            outcome
+                .reason
+                .contains("tools.62.custom.input_schema: JSON schema is invalid"),
+            "{}",
+            outcome.reason
+        );
+        assert!(!outcome.reason.contains("[redacted]"), "{}", outcome.reason);
+        let notice = outcome.notice();
+        assert!(notice.contains("rejected a tool input schema"), "{notice}");
+        assert!(
+            !notice.contains("Check the provider account and model settings"),
+            "{notice}"
+        );
     }
 }

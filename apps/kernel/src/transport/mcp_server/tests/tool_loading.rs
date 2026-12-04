@@ -396,3 +396,24 @@ async fn an_opencode_worker_starts_with_its_inbox_tools_and_find() {
     core.sort_unstable();
     assert_eq!(listed_names(&start), core);
 }
+
+#[tokio::test]
+async fn every_listed_mcp_tool_schema_satisfies_strict_provider_rules() {
+    let (_, tools) = claude_catalog(false).await;
+    assert!(!tools.is_empty());
+    let mut failures = Vec::new();
+    for tool in &tools {
+        let name = tool["name"].as_str().unwrap_or("<missing-name>");
+        if let Err(error) = crate::transport::runtime_tools::validate_provider_tool_input_schema(
+            name,
+            &tool["inputSchema"],
+        ) {
+            failures.push(error);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "MCP tools/list emitted schemas rejected by strict providers:\n{}",
+        failures.join("\n")
+    );
+}

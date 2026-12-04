@@ -964,3 +964,48 @@ fn popup_tool_tells_agents_a_reply_line_wakes_nobody() {
         .contains("A `FOR <name>:` reply wakes nobody."));
     assert!(spec.input_schema["properties"]["idempotency_key"].is_object());
 }
+
+#[test]
+fn every_runtime_tool_schema_satisfies_strict_provider_json_schema_rules() {
+    let mut specs = Vec::new();
+    specs.extend(agent_event_tool_specs());
+    specs.extend(agent_messaging_runtime_tool_specs());
+    specs.extend(agent_peek_runtime_tool_specs());
+    specs.extend(agent_run_tool_specs());
+    specs.extend(credential_runtime_tool_specs());
+    specs.extend(extension_runtime_tool_specs());
+    specs.extend(meta_runtime_tool_specs());
+    specs.push(permission_prompt_runtime_tool_spec());
+    specs.extend(recall_runtime_tool_specs());
+    specs.extend(room_runtime_tool_specs());
+    specs.extend(skill_runtime_tool_specs());
+    specs.extend(slice_runtime_tool_specs());
+    specs.extend(terminal_runtime_tool_specs());
+    specs.extend(workflow_runtime_tool_specs());
+    specs.extend(workspace_live_sync_runtime_tool_specs());
+
+    assert!(!specs.is_empty());
+    let mut failures = Vec::new();
+    for spec in &specs {
+        if let Err(error) = validate_provider_tool_input_schema(&spec.name, &spec.input_schema) {
+            failures.push(error);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "tool schemas rejected by strict provider validation:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn normalize_provider_tool_input_schema_fills_minimal_object_shapes() {
+    assert_eq!(
+        normalize_provider_tool_input_schema(serde_json::json!({})),
+        serde_json::json!({"type": "object", "properties": {}})
+    );
+    assert_eq!(
+        normalize_provider_tool_input_schema(serde_json::json!({"type": "object"})),
+        serde_json::json!({"type": "object", "properties": {}})
+    );
+}
