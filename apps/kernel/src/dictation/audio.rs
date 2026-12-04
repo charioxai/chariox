@@ -6,8 +6,8 @@ use base64::Engine as _;
 
 use crate::local::{DICTATION_MAX_AUDIO_BYTES, DICTATION_MAX_CHUNK_BYTES};
 
-const MAX_UPLOADS: usize = 4;
-const UPLOAD_TTL: Duration = Duration::from_secs(120);
+pub(crate) const MAX_UPLOADS: usize = 4;
+pub(crate) const UPLOAD_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AudioError {
@@ -78,6 +78,33 @@ impl AudioUploads {
         upload.pcm.extend_from_slice(&chunk);
         upload.touched = now;
         Ok(upload.pcm.len() as u64)
+    }
+
+    /// Evicts expired uploads, refreshes this upload's timestamp, and clones its held
+    /// PCM bytes without consuming the upload.
+    pub(crate) fn snapshot(&mut self, owner: &str, upload_id: &str) -> Result<Vec<u8>, AudioError> {
+        self.snapshot_at(owner, upload_id, Instant::now())
+    }
+
+    pub(crate) fn snapshot_at(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        now: Instant,
+    ) -> Result<Vec<u8>, AudioError> {
+        self.uploads
+            .retain(|_, upload| now.duration_since(upload.touched) < UPLOAD_TTL);
+        let upload = self
+            .uploads
+            .get_mut(&(owner.to_string(), upload_id.to_string()))
+            .ok_or(AudioError::Unknown)?;
+        upload.touched = now;
+        Ok(upload.pcm.clone())
+    }
+
+    pub(crate) fn contains(&self, owner: &str, upload_id: &str) -> bool {
+        self.uploads
+            .contains_key(&(owner.to_string(), upload_id.to_string()))
     }
 
     pub(crate) fn take(&mut self, owner: &str, upload_id: &str) -> Result<Vec<u8>, AudioError> {
