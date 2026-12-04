@@ -87,7 +87,7 @@ fn answer_ok(call_id: &str, value: Value) -> AnswerUiActionRequest {
 #[test]
 fn the_shell_catalogue_parses_with_unique_names() {
     let names: BTreeSet<&str> = catalogue().iter().map(|action| action.name.as_str()).collect();
-    assert_eq!(catalogue().len(), 65);
+    assert_eq!(catalogue().len(), 66);
     assert_eq!(names.len(), catalogue().len(), "every catalogue name is unique");
 }
 
@@ -101,12 +101,14 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
         "window.float", "window.float_move", "window.float_resize", "tab.detach", "desk.remove", "desk.overview",
         "dock.reorder", "panel.group", "room.pane_next", "room.views_arrange", "room.archive", "room.delete",
         "workflow.open", "environment.open", "settings.open", "shortcuts.open", "bar.fixed", "headers.show",
+        // Owner 12-04: an agent's settings are an ordinary owner action, not the person's alone.
+        "agent.setting",
     ] {
         assert!(names.contains(name), "{name} is in the catalogue");
     }
     let person_only = [
         "prompt.", "vault.unlock", "vault.reveal", "vault.copy", "vault.fill", "passkey.", "payment.", "card.",
-        "account.", "sign_out", "agent.settings", "model.", "app_view.", "browser.",
+        "account.", "sign_out", "app_view.", "browser.",
     ];
     for action in catalogue() {
         assert_eq!(action.effect, UiActionEffect::Write, "{} runs with no card", action.name);

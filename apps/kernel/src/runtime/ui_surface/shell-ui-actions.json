@@ -945,6 +945,54 @@
     "effect": "write"
   },
   {
+    "name": "agent.setting",
+    "description": "Change one setting of an agent, as its settings menu does: provider, account, model, variant (effort), mode or permissions. value is one of the choices the menu offers (its value or its label); a change made while the agent works applies after its turn. room is an id or a name, agent an id or a name in that Room; machine is a kernel id or name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "field": {
+          "type": "string",
+          "enum": [
+            "provider",
+            "account",
+            "model",
+            "effort",
+            "mode",
+            "permissions"
+          ]
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "room",
+        "agent",
+        "field",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
     "name": "room.overview",
     "description": "Show all agents of the focused Room window, or return to the canvas, as its key does.",
     "inputSchema": {
