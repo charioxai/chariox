@@ -1092,7 +1092,7 @@ impl RoomTerminalService {
             let notified = owner.output_changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let (ready, sweep) = {
+            let (ready, sweep, epoch) = {
                 let state = owner.lock();
                 let terminal = &state.terminal;
                 let prompt_ready =
@@ -1100,10 +1100,12 @@ impl RoomTerminalService {
                 let idle = prompt_ready
                     && !terminal.is_busy(&state.pty)
                     && !terminal.driver.has_submission();
-                (idle, terminal.session_sweep)
+                (idle, terminal.session_sweep, owner.work_epoch())
             };
-            if ready && !sweep.is_some_and(|sweep| sweep.has_jobs()) {
-                owner.record_busy(false);
+            if ready
+                && !sweep.is_some_and(|sweep| sweep.has_jobs())
+                && !owner.record_sweep_work(epoch, false)
+            {
                 self.report_work();
                 return;
             }

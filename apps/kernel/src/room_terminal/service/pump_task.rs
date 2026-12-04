@@ -93,13 +93,13 @@ impl RoomTerminalService {
                 *active_until = Instant::now() + ACTIVE_PUMP_WINDOW;
             }
             if !terminal.is_running() {
-                owner.record_busy(false);
+                owner.mark_exited();
                 sweep_if_idle = None;
             } else if output_changed || terminal.is_busy(pty) || terminal.driver.has_submission() {
                 owner.mark_busy();
                 sweep_if_idle = None;
             } else {
-                sweep_if_idle = Some(terminal.session_sweep);
+                sweep_if_idle = Some((terminal.session_sweep, owner.work_epoch()));
             }
             interval = if Instant::now() < *active_until {
                 ACTIVE_PUMP_INTERVAL
@@ -107,8 +107,8 @@ impl RoomTerminalService {
                 PUMP_INTERVAL
             };
         }
-        if let Some(sweep) = sweep_if_idle {
-            owner.record_busy(sweep.is_some_and(|sweep| sweep.has_jobs()));
+        if let Some((sweep, epoch)) = sweep_if_idle {
+            owner.record_sweep_work(epoch, sweep.is_some_and(|sweep| sweep.has_jobs()));
         }
         if full {
             self.report_work();
@@ -179,6 +179,9 @@ impl RoomTerminalService {
         if removed {
             waiters.clear();
         }
+        if state.removed || !state.terminal.is_running() {
+            owner.mark_exited();
+        }
         let terminal_id = state.terminal.record.terminal_id.clone();
         drop(state);
         owner.pump_wake.notify_one();
@@ -243,6 +246,7 @@ impl RoomTerminalService {
                     }
                     terminal.end(RoomTerminalOutcome::KernelRestarted);
                 }
+                owner.mark_exited();
                 terminal.unsaved_since = None;
                 // Enqueue under the owner's lock so close cannot enqueue a
                 // deletion before this final save and then be resurrected.
