@@ -160,6 +160,7 @@ pub use codex_client::{
 pub use codex_runtime::CodexRuntimeState;
 #[cfg(unix)]
 pub(crate) use codex_runtime::{hand_over_codex_turn, CodexHandover};
+#[cfg(test)]
 pub(crate) use command_catalog::provider_command_catalogs_from;
 pub use command_catalog::{
     default_provider_command_catalogs, ProviderCommandCatalog, ProviderCommandCatalogDiscovery,
