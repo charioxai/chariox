@@ -1447,3 +1447,228 @@ async fn user_folder_capability_enforced_in_broker_grant_and_upgrade_revocation(
         })
     );
 }
+
+#[tokio::test]
+async fn app_folder_request_pass_caches_verified_digest_and_preserves_grants_on_read_or_trust_errors(
+) {
+    use crate::durable_state::app_publishers::AppPublisherMutation;
+    use crate::local::{
+        AppFolderAccessMode, GrantAppFolderRequest, LocalDaemonRequest, LocalDaemonResponse,
+    };
+    use crate::runtime::command::KernelCommand;
+    use chariox_app_package::ExternalFileAccess;
+    use chariox_app_runtime::publisher_trust::TrustDecision;
+
+    let worktree = crate::test_support::TestWorktree::new("folder-cap-cache-and-preservation");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let owner = session.owner_user_id().to_owned();
+    let store = app.durable_state_store();
+
+    let (_, publisher) = install_or_upgrade_signed_docs_app(
+        &store,
+        &owner,
+        "folder-cache-app",
+        "1.0.0",
+        None,
+        vec![ExternalFileAccess::UserFolder],
+    );
+    install_or_upgrade_signed_docs_app(
+        &store,
+        &owner,
+        "folder-untrusted-app",
+        "1.0.0",
+        None,
+        vec![ExternalFileAccess::UserFolder],
+    );
+
+    let notes_dir = worktree.path().join("Notes");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    std::fs::write(notes_dir.join("doc.txt"), b"folder content").unwrap();
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let folder_grants = runtime.app_control().folder_grants().clone();
+
+    // Grant folder on `folder-cache-app` (verifies once and populates digest cache) + queue a pending request.
+    let grant_req = LocalDaemonRequest::GrantAppFolder(GrantAppFolderRequest {
+        installation_id: "folder-cache-app".into(),
+        operation_id: None,
+        path: notes_dir.to_string_lossy().into_owned(),
+        mode: AppFolderAccessMode::ReadOnly,
+    });
+    let grant_cmd = KernelCommand::from_local_request("cmd-grant-cache", None, None, &grant_req);
+    let LocalDaemonResponse::AppFolderGranted { grant, .. } = runtime
+        .execute_app_control_request(&grant_cmd, &grant_req)
+        .await
+        .expect("grant handled")
+    else {
+        panic!("expected AppFolderGranted");
+    };
+    let op_pending = "folder-pick-cache-pending";
+    folder_grants
+        .create_pending_request(
+            &owner,
+            "folder-cache-app",
+            op_pending,
+            "Keep pending during cache hits and read errors",
+            AppFolderAccessMode::ReadOnly,
+            crate::session::unix_epoch_ms(),
+        )
+        .unwrap();
+
+    let verify_count_after_grant = folder_grants.capability_verify_count_for_tests();
+    assert_eq!(verify_count_after_grant, 1);
+
+    // 1. Repeated `app_folder_request_pass` hits the digest cache without re-verifying the archive.
+    for _ in 0..3 {
+        runtime.app_folder_request_pass().await;
+    }
+    assert_eq!(
+        folder_grants.capability_verify_count_for_tests(),
+        verify_count_after_grant,
+        "repeated validation passes with unchanged digest must hit cache and skip archive verification"
+    );
+    let fg_store = folder_grants.store_for_test().unwrap();
+    assert_eq!(
+        fg_store
+            .read_file(&owner, "folder-cache-app", &grant.grant_id, "doc.txt")
+            .expect("folder grant remains active after cached passes"),
+        b"folder content"
+    );
+    assert_eq!(
+        folder_grants
+            .request_status(&owner, "folder-cache-app", op_pending)
+            .unwrap()
+            .unwrap()
+            .state,
+        "pending"
+    );
+
+    // 2. A failed durable registry read (`active_app_release_identity` returns NotActive on SQLite
+    //    error and `get_app_installation` fails with a database error) MUST preserve grants and requests.
+    {
+        let db = rusqlite::Connection::open(store.path()).unwrap();
+        db.execute_batch("ALTER TABLE app_installations RENAME TO app_installations_hidden;")
+            .unwrap();
+    }
+    runtime.app_folder_request_pass().await;
+    {
+        let db = rusqlite::Connection::open(store.path()).unwrap();
+        db.execute_batch("ALTER TABLE app_installations_hidden RENAME TO app_installations;")
+            .unwrap();
+    }
+    assert_eq!(
+        fg_store
+            .read_file(&owner, "folder-cache-app", &grant.grant_id, "doc.txt")
+            .expect("transient registry read error must preserve active folder grant"),
+        b"folder content"
+    );
+    assert_eq!(
+        folder_grants
+            .request_status(&owner, "folder-cache-app", op_pending)
+            .unwrap()
+            .unwrap()
+            .state,
+        "pending"
+    );
+
+    // 3. Upgrading `folder-cache-app` to a new digest that drops `user_folder` invalidates the
+    //    digest cache, re-verifies once, and revokes active grants + declines pending requests.
+    install_or_upgrade_signed_docs_app(
+        &store,
+        &owner,
+        "folder-cache-app",
+        "2.0.0",
+        Some(1),
+        vec![ExternalFileAccess::UserSelected],
+    );
+    runtime.app_folder_request_pass().await;
+    assert_eq!(
+        folder_grants.capability_verify_count_for_tests(),
+        verify_count_after_grant + 1,
+        "digest change on upgrade must invalidate cache and verify the new archive once"
+    );
+    assert!(
+        fg_store
+            .read_file(&owner, "folder-cache-app", &grant.grant_id, "doc.txt")
+            .is_err(),
+        "upgrade dropping user_folder must revoke active folder grant"
+    );
+    assert_eq!(
+        folder_grants
+            .request_status(&owner, "folder-cache-app", op_pending)
+            .unwrap()
+            .unwrap()
+            .state,
+        "declined"
+    );
+
+    // 4. Publisher revocation without uninstall (cold cache -> `ActiveReleaseError::Untrusted`
+    //    while `get_app_installation` still has `active.is_some()`) MUST preserve existing grants
+    //    and pending requests instead of permanently revoking them.
+    let grant_u_req = LocalDaemonRequest::GrantAppFolder(GrantAppFolderRequest {
+        installation_id: "folder-untrusted-app".into(),
+        operation_id: None,
+        path: notes_dir.to_string_lossy().into_owned(),
+        mode: AppFolderAccessMode::ReadOnly,
+    });
+    let grant_u_cmd =
+        KernelCommand::from_local_request("cmd-grant-untrusted", None, None, &grant_u_req);
+    let LocalDaemonResponse::AppFolderGranted { grant: grant_u, .. } = runtime
+        .execute_app_control_request(&grant_u_cmd, &grant_u_req)
+        .await
+        .expect("grant handled")
+    else {
+        panic!("expected AppFolderGranted");
+    };
+    let op_untrusted_pending = "folder-pick-untrusted-pending";
+    folder_grants
+        .create_pending_request(
+            &owner,
+            "folder-untrusted-app",
+            op_untrusted_pending,
+            "Keep pending on publisher revoke without uninstall",
+            AppFolderAccessMode::ReadOnly,
+            crate::session::unix_epoch_ms(),
+        )
+        .unwrap();
+    folder_grants.clear_cached_user_folder_capability(&owner, "folder-untrusted-app");
+    store
+        .mutate_app_publisher(
+            &owner,
+            AppPublisherMutation::Revoke {
+                publisher_id: publisher.publisher_id,
+                key_id: publisher.key_id,
+                expected_revision: 1,
+                decision: TrustDecision {
+                    decision_id: "revoke-folder-trust".into(),
+                    authority_ref: "kernel-test".into(),
+                },
+                now_ms: 50,
+            },
+        )
+        .unwrap();
+    let count_before_untrusted = folder_grants.capability_verify_count_for_tests();
+    runtime.app_folder_request_pass().await;
+    assert!(
+        folder_grants.capability_verify_count_for_tests() > count_before_untrusted,
+        "cold cache pass must attempt verification and observe Untrusted"
+    );
+    assert_eq!(
+        fg_store
+            .read_file(&owner, "folder-untrusted-app", &grant_u.grant_id, "doc.txt")
+            .expect("publisher revoke without uninstall must not permanently revoke folder grant"),
+        b"folder content"
+    );
+    assert_eq!(
+        folder_grants
+            .request_status(&owner, "folder-untrusted-app", op_untrusted_pending)
+            .unwrap()
+            .unwrap()
+            .state,
+        "pending"
+    );
+}

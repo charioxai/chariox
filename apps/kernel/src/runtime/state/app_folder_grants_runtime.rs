@@ -28,53 +28,159 @@ struct FolderRequestCardSpec {
 }
 
 impl KernelRuntimeState {
-    /// Checks the installation's active signed release for `externalFiles: ["user_folder"]`.
-    /// When the installation is inactive/untrusted/invalid or its active release no longer
-    /// declares `user_folder`, revokes all active folder grants, declines pending folder
-    /// requests, closes open folder-request cards, and returns `Ok(false)`.
-    /// Preserves grants on transient storage/archive unavailability (`Err(StorageUnavailable)`).
-    async fn reconcile_installation_folder_capability(
+    async fn is_installation_confirmed_inactive(
         &self,
         owner: &str,
         installation: &str,
     ) -> Result<bool, AppRequestErrorCode> {
         let store = self.owned.durable_state_store.clone();
+        let owner = owner.to_owned();
+        let inst = installation.to_owned();
+        tokio::task::spawn_blocking(move || match store.get_app_installation(&owner, &inst) {
+            Ok(installation) => Ok(installation.active.is_none()),
+            Err(crate::durable_state::apps::AppRegistryError::Registry(
+                chariox_app_runtime::installation::InstallationError::NotFound,
+            )) => Ok(true),
+            Err(_) => Err(AppRequestErrorCode::StorageUnavailable),
+        })
+        .await
+        .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
+    }
+
+    async fn revoke_installation_folder_grants_and_prompts(
+        &self,
+        owner: &str,
+        installation: &str,
+    ) -> Result<(), AppRequestErrorCode> {
+        let folder_grants = self.app_control().folder_grants().clone();
+        let fg_owner = owner.to_owned();
+        let fg_inst = installation.to_owned();
+        let declined_operation_ids = tokio::task::spawn_blocking(move || {
+            folder_grants.revoke_for_installation(
+                &fg_owner,
+                &fg_inst,
+                crate::session::unix_epoch_ms(),
+            )
+        })
+        .await
+        .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
+        self.close_folder_request_prompts(&declined_operation_ids)
+            .await;
+        Ok(())
+    }
+
+    /// Checks the installation's active signed release for `externalFiles: ["user_folder"]`.
+    ///
+    /// Uses cheap SQLite metadata (`active_app_release_identity`) plus a digest-keyed cache on
+    /// `AppFolderGrantsControl` when `use_cache` is true so periodic validation passes skip
+    /// re-reading and re-verifying stored App archives while the active digest is unchanged.
+    ///
+    /// Permanently revokes active folder grants / declines pending requests / closes open cards
+    /// ONLY when:
+    /// - the active signed release was definitely read and verified and omits `user_folder`, OR
+    /// - `get_app_installation` definitely confirms the installation has no active release
+    ///   (`active.is_none()` or `NotFound`).
+    ///
+    /// On any transient storage/registry/archive error or untrusted publisher read where the
+    /// installation still has an active release, preserves all existing grants and pending
+    /// requests untouched.
+    async fn reconcile_installation_folder_capability(
+        &self,
+        owner: &str,
+        installation: &str,
+        use_cache: bool,
+    ) -> Result<bool, AppRequestErrorCode> {
+        let store = self.owned.durable_state_store.clone();
+        let folder_grants = self.app_control().folder_grants().clone();
         let owner_check = owner.to_owned();
         let inst_check = installation.to_owned();
+
+        let identity = tokio::task::spawn_blocking({
+            let store = store.clone();
+            let owner = owner_check.clone();
+            let inst = inst_check.clone();
+            move || store.active_app_release_identity(&owner, &inst)
+        })
+        .await
+        .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+
+        let package_digest = match identity {
+            Ok((digest, _)) => digest,
+            Err(ActiveReleaseError::NotActive) => {
+                // `active_app_release_identity` folds SQLite read errors into `NotActive`;
+                // confirm inactivity explicitly via `get_app_installation` before revoking.
+                if self
+                    .is_installation_confirmed_inactive(owner, installation)
+                    .await?
+                {
+                    folder_grants.clear_cached_user_folder_capability(owner, installation);
+                    self.revoke_installation_folder_grants_and_prompts(owner, installation)
+                        .await?;
+                    return Ok(false);
+                }
+                return Err(AppRequestErrorCode::StorageUnavailable);
+            }
+            Err(_) => {
+                return Err(AppRequestErrorCode::StorageUnavailable);
+            }
+        };
+
+        if use_cache {
+            if let Some(has_user_folder) =
+                folder_grants.cached_user_folder_capability(owner, installation, &package_digest)
+            {
+                if has_user_folder {
+                    return Ok(true);
+                }
+                self.revoke_installation_folder_grants_and_prompts(owner, installation)
+                    .await?;
+                return Ok(false);
+            }
+        }
+
+        #[cfg(test)]
+        folder_grants.record_capability_verify_for_tests();
         let cap_check = tokio::task::spawn_blocking(move || {
             store.active_app_connection_capabilities(&owner_check, &inst_check)
         })
         .await
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
         match cap_check {
-            Ok(caps)
-                if caps
+            Ok(caps) => {
+                let has_user_folder = caps
                     .external_files
-                    .contains(&ExternalFileAccess::UserFolder) =>
-            {
-                Ok(true)
+                    .contains(&ExternalFileAccess::UserFolder);
+                folder_grants.cache_user_folder_capability(
+                    owner,
+                    installation,
+                    package_digest,
+                    has_user_folder,
+                );
+                if has_user_folder {
+                    Ok(true)
+                } else {
+                    self.revoke_installation_folder_grants_and_prompts(owner, installation)
+                        .await?;
+                    Ok(false)
+                }
             }
-            Ok(_)
-            | Err(
-                ActiveReleaseError::NotActive
-                | ActiveReleaseError::Untrusted
-                | ActiveReleaseError::Invalid,
-            ) => {
-                let folder_grants = self.app_control().folder_grants().clone();
-                let fg_owner = owner.to_owned();
-                let fg_inst = installation.to_owned();
-                let declined_operation_ids = tokio::task::spawn_blocking(move || {
-                    folder_grants.revoke_for_installation(
-                        &fg_owner,
-                        &fg_inst,
-                        crate::session::unix_epoch_ms(),
-                    )
-                })
-                .await
-                .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
-                self.close_folder_request_prompts(&declined_operation_ids)
-                    .await;
-                Ok(false)
+            Err(ActiveReleaseError::NotActive) => {
+                if self
+                    .is_installation_confirmed_inactive(owner, installation)
+                    .await?
+                {
+                    folder_grants.clear_cached_user_folder_capability(owner, installation);
+                    self.revoke_installation_folder_grants_and_prompts(owner, installation)
+                        .await?;
+                    Ok(false)
+                } else {
+                    Err(AppRequestErrorCode::StorageUnavailable)
+                }
+            }
+            // Untrusted/invalid publisher or transient archive/storage error: never permanently
+            // revoke existing grants; return an error so no new grants or cards are issued.
+            Err(ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid) => {
+                Err(AppRequestErrorCode::Conflict)
             }
             Err(ActiveReleaseError::Unavailable | ActiveReleaseError::Storage) => {
                 Err(AppRequestErrorCode::StorageUnavailable)
@@ -97,7 +203,7 @@ impl KernelRuntimeState {
         {
             for (owner_id, installation_id) in active_installations {
                 let _ = self
-                    .reconcile_installation_folder_capability(&owner_id, &installation_id)
+                    .reconcile_installation_folder_capability(&owner_id, &installation_id, true)
                     .await;
             }
         }
@@ -108,7 +214,7 @@ impl KernelRuntimeState {
         };
         for req in pending {
             match self
-                .reconcile_installation_folder_capability(&req.owner_id, &req.installation_id)
+                .reconcile_installation_folder_capability(&req.owner_id, &req.installation_id, true)
                 .await
             {
                 Ok(true) => {}
@@ -260,7 +366,11 @@ impl KernelRuntimeState {
                         // Verify the App installation is still active AND its signed release still
                         // declares `externalFiles: ["user_folder"]` before granting.
                         match runtime
-                            .reconcile_installation_folder_capability(&owner, &installation_id)
+                            .reconcile_installation_folder_capability(
+                                &owner,
+                                &installation_id,
+                                false,
+                            )
                             .await
                         {
                             Ok(true) => {}
@@ -361,7 +471,7 @@ impl KernelRuntimeState {
         installation: String,
     ) -> Result<LocalDaemonResponse, AppRequestErrorCode> {
         let _ = self
-            .reconcile_installation_folder_capability(&owner, &installation)
+            .reconcile_installation_folder_capability(&owner, &installation, true)
             .await;
         let folder_grants = self.app_control().folder_grants().clone();
         let permit = self.app_control().try_admit()?;
@@ -390,7 +500,7 @@ impl KernelRuntimeState {
             return Err(AppRequestErrorCode::NotFound);
         }
         if !self
-            .reconcile_installation_folder_capability(&owner, &installation)
+            .reconcile_installation_folder_capability(&owner, &installation, false)
             .await?
         {
             return Err(AppRequestErrorCode::Conflict);

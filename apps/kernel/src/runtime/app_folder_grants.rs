@@ -6,7 +6,10 @@
 //! `app_folder_requests` table in the same SQLite database. Never exposes raw
 //! host filesystem paths in owner summaries or wire responses.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chariox_app_runtime::folder_grants::{
@@ -22,6 +25,7 @@ use crate::local::{
 
 const MAX_REQUEST_REASON_BYTES: usize = 512;
 const MAX_PENDING_REQUESTS_PER_INSTALLATION: i64 = 16;
+const MAX_CAPABILITY_CACHE_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingFolderRequestRecord {
@@ -55,9 +59,16 @@ struct Inner {
     fail_revoke: bool,
 }
 
+type UserFolderCapabilityCache = HashMap<(String, String), (String, bool)>;
+
 #[derive(Clone)]
 pub(crate) struct AppFolderGrantsControl {
     inner: Arc<Mutex<Inner>>,
+    /// Bounded cache of verified `externalFiles.contains(UserFolder)` keyed by
+    /// `(owner_id, installation_id) -> (package_digest, has_user_folder)`.
+    capability_cache: Arc<Mutex<UserFolderCapabilityCache>>,
+    #[cfg(test)]
+    capability_verify_count: Arc<AtomicUsize>,
 }
 
 impl AppFolderGrantsControl {
@@ -70,7 +81,59 @@ impl AppFolderGrantsControl {
                 #[cfg(test)]
                 fail_revoke: false,
             })),
+            capability_cache: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            capability_verify_count: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub(crate) fn cached_user_folder_capability(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        package_digest: &str,
+    ) -> Option<bool> {
+        let cache = self.capability_cache.lock().ok()?;
+        cache
+            .get(&(owner_id.to_owned(), installation_id.to_owned()))
+            .filter(|(cached_digest, _)| cached_digest == package_digest)
+            .map(|(_, has_user_folder)| *has_user_folder)
+    }
+
+    pub(crate) fn cache_user_folder_capability(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        package_digest: String,
+        has_user_folder: bool,
+    ) {
+        if let Ok(mut cache) = self.capability_cache.lock() {
+            let key = (owner_id.to_owned(), installation_id.to_owned());
+            if !cache.contains_key(&key) && cache.len() >= MAX_CAPABILITY_CACHE_ENTRIES {
+                cache.clear();
+            }
+            cache.insert(key, (package_digest, has_user_folder));
+        }
+    }
+
+    pub(crate) fn clear_cached_user_folder_capability(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+    ) {
+        if let Ok(mut cache) = self.capability_cache.lock() {
+            cache.remove(&(owner_id.to_owned(), installation_id.to_owned()));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_capability_verify_for_tests(&self) {
+        self.capability_verify_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capability_verify_count_for_tests(&self) -> usize {
+        self.capability_verify_count.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
