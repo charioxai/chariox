@@ -26,10 +26,14 @@ fn setup() -> (Scratch, DurableKernelStateStore) {
 }
 
 fn install(store: &DurableKernelStateStore) {
+    install_for(store, "alice", "installed");
+}
+
+fn install_for(store: &DurableKernelStateStore, owner: &str, installation_id: &str) {
     let (bytes, publisher) = crate::runtime::app_package_preparation::test_package::package();
     store
         .mutate_app_publisher(
-            "alice",
+            owner,
             AppPublisherMutation::Enroll {
                 publisher: publisher.clone(),
                 expected_revision: 0,
@@ -39,7 +43,7 @@ fn install(store: &DurableKernelStateStore) {
         )
         .unwrap();
     let trust = store
-        .trusted_app_publisher("alice", "com.example", "developer-1")
+        .trusted_app_publisher(owner, "com.example", "developer-1")
         .unwrap();
     let verified = chariox_app_package::verify_app(
         &bytes,
@@ -64,9 +68,9 @@ fn install(store: &DurableKernelStateStore) {
     let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).unwrap();
     let AppRegistryOutcome::Update(update) = store
         .mutate_verified_app_installation(
-            "alice",
+            owner,
             Install::CreateAndStage {
-                installation_id: "installed".into(),
+                installation_id: installation_id.into(),
                 candidate,
                 now_ms: 2,
             },
@@ -95,11 +99,11 @@ fn install(store: &DurableKernelStateStore) {
             now_ms: 5,
         },
     ] {
-        store.mutate_app_installation("alice", mutation).unwrap();
+        store.mutate_app_installation(owner, mutation).unwrap();
     }
     store
         .mutate_verified_app_installation(
-            "alice",
+            owner,
             Install::Commit {
                 token: update.token,
                 now_ms: 6,
@@ -113,10 +117,17 @@ fn decision(id: &str) -> TrustDecision {
         authority_ref: "kernel-test".into(),
     }
 }
+fn test_vault_config() -> UserCredentialVaultConfig {
+    UserCredentialVaultConfig {
+        backend: crate::config::CredentialVaultBackend::ProcessMemory,
+        ..Default::default()
+    }
+}
 fn open(views: &ClientAppViews, store: &DurableKernelStateStore) -> Descriptor {
     let Response::Opened(view) = views
         .handle(
             store,
+            &test_vault_config(),
             "alice",
             Request::Open {
                 installation_id: "installed".into(),
@@ -160,6 +171,7 @@ async fn client_app_view_delivery_uses_signed_controls_and_bounded_generation_le
             &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
         )
         .unwrap();
+    let vault_cfg = test_vault_config();
     let mut bytes = Vec::new();
     loop {
         let Response::Chunk {
@@ -168,7 +180,12 @@ async fn client_app_view_delivery_uses_signed_controls_and_bounded_generation_le
             eof,
             ..
         } = views
-            .handle(&store, "alice", read(&view.view_id, bytes.len() as u32, 7))
+            .handle(
+                &store,
+                &vault_cfg,
+                "alice",
+                read(&view.view_id, bytes.len() as u32, 7),
+            )
             .unwrap()
         else {
             panic!("chunk")
@@ -183,24 +200,35 @@ async fn client_app_view_delivery_uses_signed_controls_and_bounded_generation_le
     }
     assert_eq!(bytes, b"<!doctype html><title>prepared</title>");
     assert!(matches!(
-        views.handle(&store, "alice", read(&view.view_id, 0, 0)),
+        views.handle(&store, &vault_cfg, "alice", read(&view.view_id, 0, 0)),
         Err(Error::InvalidRequest)
     ));
     assert!(matches!(
-        views.handle(&store, "alice", read(&view.view_id, 0, MAX_CHUNK_BYTES + 1)),
+        views.handle(
+            &store,
+            &vault_cfg,
+            "alice",
+            read(&view.view_id, 0, MAX_CHUNK_BYTES + 1)
+        ),
         Err(Error::InvalidRequest)
     ));
     assert!(matches!(
-        views.handle(&store, "alice", read(&view.view_id, bytes.len() as u32, 1)),
+        views.handle(
+            &store,
+            &vault_cfg,
+            "alice",
+            read(&view.view_id, bytes.len() as u32, 1)
+        ),
         Err(Error::InvalidRequest)
     ));
     assert!(matches!(
-        views.handle(&store, "bob", read(&view.view_id, 0, 1)),
+        views.handle(&store, &vault_cfg, "bob", read(&view.view_id, 0, 1)),
         Err(Error::NotFound)
     ));
     assert!(matches!(
         views.handle(
             &store,
+            &vault_cfg,
             "bob",
             Request::Close {
                 view_id: view.view_id.clone()
@@ -211,6 +239,7 @@ async fn client_app_view_delivery_uses_signed_controls_and_bounded_generation_le
     views
         .handle(
             &store,
+            &vault_cfg,
             "alice",
             Request::Check {
                 view_id: view.view_id.clone(),
@@ -218,7 +247,7 @@ async fn client_app_view_delivery_uses_signed_controls_and_bounded_generation_le
         )
         .unwrap();
     let expiration = views
-        .0
+        .deliveries
         .lock()
         .unwrap()
         .get(&view.view_id)
@@ -228,6 +257,7 @@ async fn client_app_view_delivery_uses_signed_controls_and_bounded_generation_le
     views
         .handle(
             &store,
+            &vault_cfg,
             "alice",
             Request::Close {
                 view_id: view.view_id.clone(),
@@ -239,9 +269,9 @@ async fn client_app_view_delivery_uses_signed_controls_and_bounded_generation_le
         expiration.is_finished(),
         "Close cancels the lease timer instead of accumulating tasks"
     );
-    assert!(views.0.lock().unwrap().is_empty());
+    assert!(views.deliveries.lock().unwrap().is_empty());
     assert!(matches!(
-        views.handle(&store, "alice", read(&view.view_id, 0, 1)),
+        views.handle(&store, &vault_cfg, "alice", read(&view.view_id, 0, 1)),
         Err(Error::NotFound)
     ));
 }
@@ -250,8 +280,24 @@ async fn client_app_view_delivery_uses_signed_controls_and_bounded_generation_le
 async fn client_app_view_delivery_revocation_uninstall_and_expiry_reject_cached_authority() {
     for cause in ["revoke", "uninstall", "expiry"] {
         let (_scratch, store) = setup();
+        let vault_cfg = test_vault_config();
         let views = ClientAppViews::default();
         let view = open(&views, &store);
+        let Response::VaultFieldRegistered { field_handle, .. } = views
+            .handle(
+                &store,
+                &vault_cfg,
+                "alice",
+                Request::RegisterVaultField {
+                    view_id: view.view_id.clone(),
+                    field_name: "pin".into(),
+                    field_kind: crate::local::ClientAppViewVaultFieldKind::PaymentSecret,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("vault field registered")
+        };
         match cause {
             "revoke" => {
                 store
@@ -280,7 +326,7 @@ async fn client_app_view_delivery_revocation_uninstall_and_expiry_reject_cached_
                     .unwrap();
             }
             _ => {
-                let mut registry = views.0.lock().unwrap();
+                let mut registry = views.deliveries.lock().unwrap();
                 Arc::get_mut(registry.get_mut(&view.view_id).unwrap())
                     .unwrap()
                     .expires = Instant::now();
@@ -288,14 +334,28 @@ async fn client_app_view_delivery_revocation_uninstall_and_expiry_reject_cached_
         }
         assert!(
             matches!(
-                views.handle(&store, "alice", read(&view.view_id, 0, 1)),
+                views.handle(&store, &vault_cfg, "alice", read(&view.view_id, 0, 1)),
                 Err(Error::Conflict)
             ),
             "{cause}"
         );
         assert!(
-            views.0.lock().unwrap().is_empty(),
+            views.deliveries.lock().unwrap().is_empty(),
             "{cause} drops its release lease"
+        );
+        // Vault field handles are automatically invalidated on revoke, uninstall, and expiry.
+        let scope = AppViewVaultScope {
+            owner_id: "alice".into(),
+            installation_id: "installed".into(),
+            view_id: view.view_id.clone(),
+            generation: view.generation.parse().unwrap(),
+        };
+        assert!(
+            matches!(
+                views.vault.validate_handle_for_scope(&scope, &field_handle),
+                Err(AppViewVaultError::UnknownFieldHandle)
+            ),
+            "{cause} clears Vault field handles"
         );
     }
 }
@@ -384,20 +444,387 @@ async fn a_dev_install_of_a_room_opens_in_the_window_like_an_installed_app() {
         )
         .unwrap();
     let views = ClientAppViews::default();
+    let vault_cfg = test_vault_config();
     let view = open(&views, &store);
     assert!(matches!(
-        views.handle(&store, "alice", read(&view.view_id, 0, 1)),
+        views.handle(&store, &vault_cfg, "alice", read(&view.view_id, 0, 1)),
         Ok(Response::Chunk { .. })
     ));
     // The installation is still its owner's alone.
     assert!(matches!(
         views.handle(
             &store,
+            &vault_cfg,
             "bob",
             Request::Open {
                 installation_id: "installed".into()
             }
         ),
         Err(Error::NotFound | Error::Conflict)
+    ));
+}
+
+struct CapabilityIsolationEnvGuard {
+    prev_iso: Option<std::ffi::OsString>,
+    prev_volatile: Option<std::ffi::OsString>,
+}
+
+impl CapabilityIsolationEnvGuard {
+    fn set(path: &std::path::Path) -> Self {
+        let prev_iso = std::env::var_os("CHARIOX_CAPABILITY_ISOLATION_ROOT");
+        let prev_volatile = std::env::var_os("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT");
+        std::env::set_var("CHARIOX_CAPABILITY_ISOLATION_ROOT", path);
+        std::env::set_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", "1");
+        Self {
+            prev_iso,
+            prev_volatile,
+        }
+    }
+}
+
+impl Drop for CapabilityIsolationEnvGuard {
+    fn drop(&mut self) {
+        match &self.prev_iso {
+            Some(prev) => std::env::set_var("CHARIOX_CAPABILITY_ISOLATION_ROOT", prev),
+            None => std::env::remove_var("CHARIOX_CAPABILITY_ISOLATION_ROOT"),
+        }
+        match &self.prev_volatile {
+            Some(prev) => std::env::set_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", prev),
+            None => std::env::remove_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT"),
+        }
+    }
+}
+
+fn seed_test_vault_credential(vault_cfg: &UserCredentialVaultConfig, id: &str, secret_value: &str) {
+    let registry = CharioxCredentialRegistry::user().unwrap();
+    let service = RuntimeSecretService::with_vault_config(Vec::new(), vault_cfg).unwrap();
+    service
+        .upsert_vault_backed_credential_with_secret(
+            &registry,
+            crate::config::UserCredentialConfig {
+                id: id.into(),
+                description: None,
+                source: UserCredentialSourceConfig::Vault { key: id.into() },
+                allowed_hosts: vec!["127.0.0.1:8123".into()],
+                allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+                injection: crate::config::UserCredentialInjectionConfig::Browser,
+                metadata: None,
+            },
+            secret_value,
+            true,
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn client_app_view_vault_register_fill_and_invalidation_through_router_and_app_control() {
+    use crate::{
+        app::DaemonApp,
+        config::DaemonConfig,
+        local::{
+            ClientAppViewVaultFieldKind, KernelConnectionClass, LocalDaemonRequest,
+            LocalDaemonResponse,
+        },
+        runtime::{
+            client_app_view_vault::VAULT_MASK_PLACEHOLDER,
+            command::{KernelCaller, KernelCallerKind, KernelCommand, KernelCommandSource},
+            router::CommandRouter,
+        },
+        session::DEFAULT_LOCAL_USER_ID,
+    };
+
+    let _env_lock = crate::env_lock::lock();
+    let root = std::env::temp_dir().join(format!("cv-vault-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir(&root).unwrap();
+    let _scratch = Scratch(root.clone());
+    let _iso = CapabilityIsolationEnvGuard::set(&root);
+
+    let mut config = DaemonConfig::for_tests().with_session_history_root(root.join("history"));
+    config.user_config_path = root.join("config.toml");
+    let socket = crate::test_support::TestSocketDirectory::new();
+    config.local_socket_path = socket.path().join("kernel.sock");
+    config.user_config.state.path = Some(root.join("kernel.db").display().to_string());
+    config.user_config.history.operational.path =
+        Some(root.join("events.db").display().to_string());
+    config.user_config.artifacts.operational.root =
+        Some(root.join("artifacts").display().to_string());
+    config.user_config.artifacts.operational.index_path =
+        Some(root.join("artifacts.db").display().to_string());
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::ProcessMemory;
+    let vault_cfg = config.user_config.credential_vault.clone();
+
+    seed_test_vault_credential(&vault_cfg, "desktop-vault-pin", "4829");
+    seed_test_vault_credential(
+        &vault_cfg,
+        "desktop-vault-pass",
+        "desktop-vault-live-secret",
+    );
+
+    let app = DaemonApp::bootstrap(config).unwrap();
+    let store = app.durable_state_store();
+    let app_control = app.app_control_service();
+    install_for(&store, DEFAULT_LOCAL_USER_ID, "installed");
+    install_for(&store, "bob", "bob-installed");
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 2);
+
+    let dispatch = |owner: &str, class: KernelConnectionClass, req: Request| {
+        let router = router.clone();
+        let owner = owner.to_owned();
+        async move {
+            let request = LocalDaemonRequest::ClientAppView(req);
+            let command = KernelCommand::from_local_request_with_caller(
+                format!("client-view-vault-{:032x}", rand::random::<u128>()),
+                KernelCommandSource::RelayClient,
+                KernelCaller {
+                    caller_kind: KernelCallerKind::RemoteClient,
+                    caller_id: "client".into(),
+                    client_id: Some("client".into()),
+                    user_id: Some(owner),
+                    connection_class: Some(class),
+                    ..Default::default()
+                },
+                None,
+                None,
+                &request,
+            );
+            router.dispatch(command, request).await
+        }
+    };
+
+    // 1. Owner opens a ClientAppView and registers Vault field handles.
+    let Ok(LocalDaemonResponse::ClientAppView(Response::Opened(opened))) = dispatch(
+        DEFAULT_LOCAL_USER_ID,
+        KernelConnectionClass::Terminal,
+        Request::Open {
+            installation_id: "installed".into(),
+        },
+    )
+    .await
+    else {
+        panic!("owner opened client app view");
+    };
+
+    let Ok(LocalDaemonResponse::ClientAppView(Response::VaultFieldRegistered {
+        field_handle: pin_handle,
+        ..
+    })) = dispatch(
+        DEFAULT_LOCAL_USER_ID,
+        KernelConnectionClass::Terminal,
+        Request::RegisterVaultField {
+            view_id: opened.view_id.clone(),
+            field_name: "pin".into(),
+            field_kind: ClientAppViewVaultFieldKind::PaymentSecret,
+        },
+    )
+    .await
+    else {
+        panic!("registered pin field handle");
+    };
+    let Ok(LocalDaemonResponse::ClientAppView(Response::VaultFieldRegistered {
+        field_handle: pass_handle,
+        ..
+    })) = dispatch(
+        DEFAULT_LOCAL_USER_ID,
+        KernelConnectionClass::Terminal,
+        Request::RegisterVaultField {
+            view_id: opened.view_id.clone(),
+            field_name: "password".into(),
+            field_kind: ClientAppViewVaultFieldKind::Password,
+        },
+    )
+    .await
+    else {
+        panic!("registered password field handle");
+    };
+
+    // 2. Agents are strictly refused on both RegisterVaultField and FillVaultField.
+    let agent_reg = dispatch(
+        DEFAULT_LOCAL_USER_ID,
+        KernelConnectionClass::KernelAgent,
+        Request::RegisterVaultField {
+            view_id: opened.view_id.clone(),
+            field_name: "pin".into(),
+            field_kind: ClientAppViewVaultFieldKind::PaymentSecret,
+        },
+    )
+    .await;
+    assert!(!matches!(
+        agent_reg,
+        Ok(LocalDaemonResponse::ClientAppView(_))
+    ));
+    let agent_fill = dispatch(
+        DEFAULT_LOCAL_USER_ID,
+        KernelConnectionClass::KernelAgent,
+        Request::FillVaultField {
+            view_id: opened.view_id.clone(),
+            field_handle: pin_handle.clone(),
+            vault_credential_id: "desktop-vault-pin".into(),
+            filling_agent_id: Some("agent-helper".into()),
+        },
+    )
+    .await;
+    assert!(!matches!(
+        agent_fill,
+        Ok(LocalDaemonResponse::ClientAppView(_))
+    ));
+
+    // 3. A collaborator terminal (`"bob"`) with his own installation still cannot read the owner's Vault.
+    let Ok(LocalDaemonResponse::ClientAppView(Response::Opened(bob_view))) = dispatch(
+        "bob",
+        KernelConnectionClass::Terminal,
+        Request::Open {
+            installation_id: "bob-installed".into(),
+        },
+    )
+    .await
+    else {
+        panic!("bob opened own view");
+    };
+    let Ok(LocalDaemonResponse::ClientAppView(Response::VaultFieldRegistered {
+        field_handle: bob_handle,
+        ..
+    })) = dispatch(
+        "bob",
+        KernelConnectionClass::Terminal,
+        Request::RegisterVaultField {
+            view_id: bob_view.view_id.clone(),
+            field_name: "pin".into(),
+            field_kind: ClientAppViewVaultFieldKind::PaymentSecret,
+        },
+    )
+    .await
+    else {
+        panic!("bob registered own field");
+    };
+    let bob_fill = dispatch(
+        "bob",
+        KernelConnectionClass::Terminal,
+        Request::FillVaultField {
+            view_id: bob_view.view_id.clone(),
+            field_handle: bob_handle,
+            vault_credential_id: "desktop-vault-pin".into(),
+            filling_agent_id: None,
+        },
+    )
+    .await;
+    assert!(
+        !matches!(bob_fill, Ok(LocalDaemonResponse::ClientAppView(_))),
+        "collaborator must be refused Vault fill: {bob_fill:?}"
+    );
+
+    // 4. Owner fills both fields through the live authenticated ClientAppView route.
+    let pin_resp = dispatch(
+        DEFAULT_LOCAL_USER_ID,
+        KernelConnectionClass::Terminal,
+        Request::FillVaultField {
+            view_id: opened.view_id.clone(),
+            field_handle: pin_handle.clone(),
+            vault_credential_id: "desktop-vault-pin".into(),
+            filling_agent_id: Some("agent-helper".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!format!("{pin_resp:?}").contains("4829"));
+    let LocalDaemonResponse::ClientAppView(Response::VaultFieldFilled {
+        secret_value: pin_secret,
+        claimed_agent_input,
+        filling_agent_id,
+        ..
+    }) = pin_resp
+    else {
+        panic!("expected VaultFieldFilled");
+    };
+    assert_eq!(pin_secret.expose_secret(), "4829");
+    assert!(claimed_agent_input);
+    assert_eq!(filling_agent_id.as_deref(), Some("agent-helper"));
+
+    let pass_resp = dispatch(
+        DEFAULT_LOCAL_USER_ID,
+        KernelConnectionClass::Terminal,
+        Request::FillVaultField {
+            view_id: opened.view_id.clone(),
+            field_handle: pass_handle.clone(),
+            vault_credential_id: "desktop-vault-pass".into(),
+            filling_agent_id: Some("agent-helper".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!format!("{pass_resp:?}").contains("desktop-vault-live-secret"));
+    let LocalDaemonResponse::ClientAppView(Response::VaultFieldFilled {
+        secret_value: pass_secret,
+        ..
+    }) = pass_resp
+    else {
+        panic!("expected VaultFieldFilled");
+    };
+    assert_eq!(pass_secret.expose_secret(), "desktop-vault-live-secret");
+
+    // 5. Attribution and model-observation masking are live on AppControlService::client_view_vault().
+    let vault_registry = app_control.client_view_vault();
+    let attr = vault_registry
+        .attribution_for_handle(&pin_handle)
+        .expect("filling-agent attribution recorded");
+    assert!(attr.claimed_agent_input);
+    assert_eq!(attr.filling_agent_id.as_deref(), Some("agent-helper"));
+
+    let mut payload = serde_json::json!({
+        "pin": "PIN4829",
+        "order_id": "4829",
+        "detail": "Invalid desktop-vault-live-secret",
+    });
+    vault_registry.mask_json_for_installation(DEFAULT_LOCAL_USER_ID, "installed", &mut payload);
+    assert_eq!(payload["pin"], format!("PIN{VAULT_MASK_PLACEHOLDER}"));
+    assert_eq!(payload["order_id"], "4829");
+    assert_eq!(
+        payload["detail"],
+        format!("Invalid {VAULT_MASK_PLACEHOLDER}")
+    );
+    assert_eq!(
+        vault_registry.mask_text_for_installation(
+            DEFAULT_LOCAL_USER_ID,
+            "installed",
+            "Invalid value: desktop-vault-live-secret",
+        ),
+        format!("Invalid value: {VAULT_MASK_PLACEHOLDER}")
+    );
+
+    // 6. Closing the view clears its Vault handles, attributions, and masking records.
+    let Ok(LocalDaemonResponse::ClientAppView(Response::Closed { .. })) = dispatch(
+        DEFAULT_LOCAL_USER_ID,
+        KernelConnectionClass::Terminal,
+        Request::Close {
+            view_id: opened.view_id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("closed view");
+    };
+    assert!(vault_registry.attribution_for_handle(&pin_handle).is_none());
+    assert_eq!(
+        vault_registry.mask_text_for_installation(
+            DEFAULT_LOCAL_USER_ID,
+            "installed",
+            "Invalid value: desktop-vault-live-secret",
+        ),
+        "Invalid value: desktop-vault-live-secret"
+    );
+    assert!(matches!(
+        app_control
+            .client_view_request(
+                DEFAULT_LOCAL_USER_ID,
+                Request::FillVaultField {
+                    view_id: opened.view_id,
+                    field_handle: pin_handle,
+                    vault_credential_id: "desktop-vault-pin".into(),
+                    filling_agent_id: None,
+                },
+            )
+            .await,
+        Err(Error::NotFound)
     ));
 }

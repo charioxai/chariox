@@ -104,14 +104,7 @@ struct ViewKey {
 }
 
 /// Kind of sensitive input registered by the trusted Desktop view host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VaultFieldKind {
-    Password,
-    ApiToken,
-    PaymentSecret,
-    GenericSecret,
-}
+pub use crate::local::ClientAppViewVaultFieldKind as VaultFieldKind;
 
 /// Opaque field handle returned to the App view and agent tool surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,6 +381,41 @@ impl ClientAppViewVaultRegistry {
                 view_id: view_id.to_string(),
             });
         }
+    }
+
+    /// Verifies that `field_handle` is registered for `scope` and matches the view's active
+    /// generation before resolving any secret from the kernel Vault.
+    pub fn validate_handle_for_scope(
+        &self,
+        scope: &AppViewVaultScope,
+        field_handle: &str,
+    ) -> Result<RegisteredFieldHandle, AppViewVaultError> {
+        validate_scope(scope)?;
+        let inner = self.inner.lock().expect("app view vault registry poisoned");
+        let handle = inner
+            .handles
+            .get(field_handle)
+            .cloned()
+            .ok_or(AppViewVaultError::UnknownFieldHandle)?;
+        if handle.owner_id != scope.owner_id {
+            return Err(AppViewVaultError::ForeignOwner);
+        }
+        if handle.installation_id != scope.installation_id || handle.view_id != scope.view_id {
+            return Err(AppViewVaultError::UnknownFieldHandle);
+        }
+        let vkey = scope.view_key();
+        let active_gen = inner
+            .active_generations
+            .get(&vkey)
+            .copied()
+            .unwrap_or(handle.generation);
+        if handle.generation != active_gen || handle.generation != scope.generation {
+            return Err(AppViewVaultError::StaleGeneration {
+                handle_generation: handle.generation,
+                active_generation: active_gen,
+            });
+        }
+        Ok(handle)
     }
 
     /// Resolves a Vault fill for owner-authenticated Desktop chrome delivery:

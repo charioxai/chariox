@@ -166,8 +166,18 @@ impl KernelRuntimeState {
     }
 
     pub(super) fn forget_user_app_view(&self, owner: &str, id: &str) {
+        let installation = self
+            .app_control()
+            .user_views()
+            .get(owner, id)
+            .map(|(binding, _)| binding.installation);
         if self.app_control().user_views().close(owner, id) {
             self.remember_user_app_tabs(owner);
+        }
+        if let Some(installation) = installation {
+            self.app_control()
+                .client_view_vault()
+                .close_view(owner, &installation, id, true);
         }
         self.app_control().views().forget_session(id);
         self.app_control().views().keep_pumping(id);

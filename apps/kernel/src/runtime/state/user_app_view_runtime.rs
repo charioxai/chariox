@@ -80,10 +80,24 @@ impl KernelRuntimeState {
         let failed = crate::runtime::app_control::failed;
         let response = match request {
             LocalDaemonRequest::ClientAppView(request) => {
+                if matches!(request, ClientAppViewRequest::FillVaultField { .. }) {
+                    self.owner_client_user_id(command)?;
+                    self.require_unlocked_vault()?;
+                }
+                let vault_config = self
+                    .owned
+                    .config_projection
+                    .snapshot()
+                    .user_config
+                    .credential_vault;
                 return Ok(
                     match self
                         .app_control()
-                        .client_view_request(owner, request.clone())
+                        .client_view_request_with_vault_config(
+                            owner,
+                            request.clone(),
+                            &vault_config,
+                        )
                         .await
                     {
                         Ok(response) => LocalDaemonResponse::ClientAppView(response),

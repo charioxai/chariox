@@ -1843,3 +1843,269 @@ async fn tabless_desktop_view_enforces_vault_masking_contract_for_short_pins_and
         .unwrap_err();
     assert_eq!(other_view_err.message, "Invalid value: my-secret-pass");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_attribution() {
+    use crate::local::{
+        AppRequestErrorCode, ClientAppViewRequest, ClientAppViewResponse,
+        ClientAppViewVaultFieldKind,
+    };
+    use crate::runtime::client_app_view_vault::VAULT_MASK_PLACEHOLDER;
+
+    struct IsolationGuard {
+        prev_iso: Option<std::ffi::OsString>,
+        prev_volatile: Option<std::ffi::OsString>,
+        root: std::path::PathBuf,
+    }
+    impl Drop for IsolationGuard {
+        fn drop(&mut self) {
+            match &self.prev_iso {
+                Some(prev) => std::env::set_var("CHARIOX_CAPABILITY_ISOLATION_ROOT", prev),
+                None => std::env::remove_var("CHARIOX_CAPABILITY_ISOLATION_ROOT"),
+            }
+            match &self.prev_volatile {
+                Some(prev) => {
+                    std::env::set_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", prev)
+                }
+                None => std::env::remove_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT"),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const DESKTOP_LIVE_APP: &str = "desktop-live-vault";
+    let _env_lock = crate::env_lock::lock();
+    let iso_root = std::env::temp_dir().join(format!(
+        "chariox-view-agent-vault-{:016x}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir(&iso_root).unwrap();
+    let prev_iso = std::env::var_os("CHARIOX_CAPABILITY_ISOLATION_ROOT");
+    let prev_volatile = std::env::var_os("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT");
+    std::env::set_var("CHARIOX_CAPABILITY_ISOLATION_ROOT", &iso_root);
+    std::env::set_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", "1");
+    let _iso_guard = IsolationGuard {
+        prev_iso,
+        prev_volatile,
+        root: iso_root,
+    };
+
+    let mut rig = rig_with_installation(false);
+    install_signed_desktop_confirm_app(&rig, DESKTOP_LIVE_APP);
+    rig.agent = rig
+        .runtime
+        .grant_agent_extension(
+            rig.agent.id(),
+            ExtensionGrant::app(DESKTOP_LIVE_APP),
+            "alice",
+        )
+        .await
+        .unwrap();
+
+    let vault_cfg = crate::config::UserCredentialVaultConfig {
+        backend: crate::config::CredentialVaultBackend::ProcessMemory,
+        ..Default::default()
+    };
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let secret_svc =
+        crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &vault_cfg).unwrap();
+    for (id, value) in [
+        ("live-desktop-pin", "4829"),
+        ("live-desktop-token", "vault-live-token-8821"),
+    ] {
+        secret_svc
+            .upsert_vault_backed_credential_with_secret(
+                &registry,
+                crate::config::UserCredentialConfig {
+                    id: id.into(),
+                    description: None,
+                    source: crate::config::UserCredentialSourceConfig::Vault { key: id.into() },
+                    allowed_hosts: vec!["127.0.0.1:8123".into()],
+                    allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+                    injection: crate::config::UserCredentialInjectionConfig::Browser,
+                    metadata: None,
+                },
+                value,
+                true,
+            )
+            .unwrap();
+    }
+
+    // 1. Open, register, and fill through the live AppControlService::client_view_request path.
+    let app_control = rig.runtime.app_control();
+    let ClientAppViewResponse::Opened(opened) = app_control
+        .client_view_request_with_vault_config(
+            "alice",
+            ClientAppViewRequest::Open {
+                installation_id: DESKTOP_LIVE_APP.into(),
+            },
+            &vault_cfg,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("opened client view");
+    };
+    let ClientAppViewResponse::VaultFieldRegistered {
+        field_handle: pin_handle,
+        ..
+    } = app_control
+        .client_view_request_with_vault_config(
+            "alice",
+            ClientAppViewRequest::RegisterVaultField {
+                view_id: opened.view_id.clone(),
+                field_name: "pin".into(),
+                field_kind: ClientAppViewVaultFieldKind::PaymentSecret,
+            },
+            &vault_cfg,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("registered pin");
+    };
+    let ClientAppViewResponse::VaultFieldRegistered {
+        field_handle: token_handle,
+        ..
+    } = app_control
+        .client_view_request_with_vault_config(
+            "alice",
+            ClientAppViewRequest::RegisterVaultField {
+                view_id: opened.view_id.clone(),
+                field_name: "api_token".into(),
+                field_kind: ClientAppViewVaultFieldKind::ApiToken,
+            },
+            &vault_cfg,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("registered api_token");
+    };
+
+    let pin_fill = app_control
+        .client_view_request_with_vault_config(
+            "alice",
+            ClientAppViewRequest::FillVaultField {
+                view_id: opened.view_id.clone(),
+                field_handle: pin_handle.clone(),
+                vault_credential_id: "live-desktop-pin".into(),
+                filling_agent_id: Some(rig.agent.id().to_owned()),
+            },
+            &vault_cfg,
+        )
+        .await
+        .unwrap();
+    assert!(!format!("{pin_fill:?}").contains("4829"));
+    let ClientAppViewResponse::VaultFieldFilled {
+        secret_value: pin_secret,
+        claimed_agent_input,
+        filling_agent_id,
+        ..
+    } = pin_fill
+    else {
+        panic!("filled pin");
+    };
+    assert_eq!(pin_secret.expose_secret(), "4829");
+    assert!(claimed_agent_input);
+    assert_eq!(filling_agent_id.as_deref(), Some(rig.agent.id()));
+
+    let token_fill = app_control
+        .client_view_request_with_vault_config(
+            "alice",
+            ClientAppViewRequest::FillVaultField {
+                view_id: opened.view_id.clone(),
+                field_handle: token_handle,
+                vault_credential_id: "live-desktop-token".into(),
+                filling_agent_id: Some(rig.agent.id().to_owned()),
+            },
+            &vault_cfg,
+        )
+        .await
+        .unwrap();
+    assert!(!format!("{token_fill:?}").contains("vault-live-token-8821"));
+
+    // 2. Filling-agent attribution is immediately readable for backend submission handlers.
+    let attr = app_control
+        .client_view_vault()
+        .attribution_for_handle(&pin_handle)
+        .expect("handler attribution recorded");
+    assert!(attr.claimed_agent_input);
+    assert_eq!(attr.filling_agent_id.as_deref(), Some(rig.agent.id()));
+
+    // 3. Real `view_agent` (`chariox.app_view_state`) enforces the masking contract end-to-end.
+    backend::test_backend::serve(
+        &rig.session,
+        "view_state",
+        json!({
+            "pin": "PIN4829",
+            "order_id": "4829",
+            "detail": "Token vault-live-token-8821",
+        }),
+    );
+    let state = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            STATE,
+            json!({ "view": DESKTOP_LIVE_APP }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state["pin"], format!("PIN{VAULT_MASK_PLACEHOLDER}"));
+    assert_eq!(state["order_id"], "4829");
+    assert_eq!(state["detail"], format!("Token {VAULT_MASK_PLACEHOLDER}"));
+
+    backend::test_backend::serve_error(
+        &rig.session,
+        "view_state",
+        "validation_error",
+        "Invalid value: vault-live-token-8821",
+    );
+    let state_err = rig
+        .runtime
+        .app_view_tool(
+            &rig.run,
+            &rig.agent,
+            STATE,
+            json!({ "view": DESKTOP_LIVE_APP }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        state_err.message,
+        format!("Invalid value: {VAULT_MASK_PLACEHOLDER}")
+    );
+
+    // 4. Closing the ClientAppView clears handles, attributions, and masking state immediately.
+    app_control
+        .client_view_request_with_vault_config(
+            "alice",
+            ClientAppViewRequest::Close {
+                view_id: opened.view_id.clone(),
+            },
+            &vault_cfg,
+        )
+        .await
+        .unwrap();
+    assert!(app_control
+        .client_view_vault()
+        .attribution_for_handle(&pin_handle)
+        .is_none());
+    assert!(matches!(
+        app_control
+            .client_view_request_with_vault_config(
+                "alice",
+                ClientAppViewRequest::FillVaultField {
+                    view_id: opened.view_id,
+                    field_handle: pin_handle,
+                    vault_credential_id: "live-desktop-pin".into(),
+                    filling_agent_id: None,
+                },
+                &vault_cfg,
+            )
+            .await,
+        Err(AppRequestErrorCode::NotFound)
+    ));
+}

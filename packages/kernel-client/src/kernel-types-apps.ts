@@ -236,12 +236,20 @@ export type AppViewInspection = {
   installation_id: string; target_id: string; generation: string; development: boolean; catalog_json: string
 }
 
-/** MP-08/09/10/11: read-only App-view delivery; no backend authority. */
+export type ClientAppViewVaultFieldKind =
+  | "password"
+  | "api_token"
+  | "payment_secret"
+  | "generic_secret"
+
+/** MP-08/09/10/11: client App-view delivery and owner-authenticated Desktop Vault fill. */
 export type ClientAppViewRequest =
   | { Open: { installation_id: string } }
   | { Read: { view_id: string; offset: number; max_bytes: number } }
   | { Check: { view_id: string } }
   | { Close: { view_id: string } }
+  | { RegisterVaultField: { view_id: string; field_name: string; field_kind: ClientAppViewVaultFieldKind } }
+  | { FillVaultField: { view_id: string; field_handle: string; vault_credential_id: string; filling_agent_id?: string } }
 
 export type ClientAppViewDescriptor = {
   view_id: string
@@ -257,3 +265,25 @@ export type ClientAppViewResponse =
   | { Chunk: { view_id: string; offset: number; body_base64: string; eof: boolean } }
   | { Valid: { view_id: string; generation: string } }
   | { Closed: { view_id: string } }
+  | {
+      VaultFieldRegistered: {
+        view_id: string
+        installation_id: string
+        generation: string
+        field_handle: string
+        field_name: string
+        field_kind: ClientAppViewVaultFieldKind
+      }
+    }
+  | {
+      VaultFieldFilled: {
+        view_id: string
+        installation_id: string
+        generation: string
+        field_handle: string
+        field_name: string
+        secret_value: string
+        claimed_agent_input: boolean
+        filling_agent_id?: string
+      }
+    }

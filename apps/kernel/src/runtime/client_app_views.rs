@@ -1,10 +1,18 @@
-//! MP-08/09/10/11: bounded delivery leases, without a worker or managed activity fence.
+//! MP-08/09/10/11: bounded delivery leases and owner-authenticated Desktop App Vault fill,
+//! without a worker or managed activity fence.
 use crate::{
+    config::{UserCredentialSourceConfig, UserCredentialVaultConfig},
+    credential::CharioxCredentialRegistry,
     durable_state::DurableKernelStateStore,
     local::{
         AppRequestErrorCode as Error, ClientAppViewDescriptor as Descriptor,
         ClientAppViewRequest as Request, ClientAppViewResponse as Response, ClientAppViewTrust,
+        VaultPassphrase,
     },
+    runtime::client_app_view_vault::{
+        AppViewVaultError, AppViewVaultScope, ClientAppViewVaultRegistry, OwnerVaultFillRequest,
+    },
+    secret::{is_chariox_vault_locked_error, RuntimeSecretService},
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chariox_app_package::{VerifiedApp, VerifiedAppPackage};
@@ -35,12 +43,23 @@ impl Drop for Delivery {
     }
 }
 #[derive(Clone, Default)]
-pub(crate) struct ClientAppViews(Arc<Mutex<BTreeMap<String, Arc<Delivery>>>>);
+pub(crate) struct ClientAppViews {
+    deliveries: Arc<Mutex<BTreeMap<String, Arc<Delivery>>>>,
+    vault: ClientAppViewVaultRegistry,
+}
 
 impl ClientAppViews {
+    pub(crate) fn new(vault: ClientAppViewVaultRegistry) -> Self {
+        Self {
+            deliveries: Arc::new(Mutex::new(BTreeMap::new())),
+            vault,
+        }
+    }
+
     pub(crate) fn handle(
         &self,
         store: &DurableKernelStateStore,
+        vault_config: &UserCredentialVaultConfig,
         owner: &str,
         request: Request,
     ) -> Result<Response, Error> {
@@ -50,11 +69,13 @@ impl ClientAppViews {
         let id = match &request {
             Request::Read { view_id, .. }
             | Request::Check { view_id }
-            | Request::Close { view_id } => view_id,
+            | Request::Close { view_id }
+            | Request::RegisterVaultField { view_id, .. }
+            | Request::FillVaultField { view_id, .. } => view_id,
             Request::Open { .. } => unreachable!(),
         };
         let view = self
-            .0
+            .deliveries
             .lock()
             .map_err(|_| Error::StorageUnavailable)?
             .get(id)
@@ -95,6 +116,88 @@ impl ClientAppViews {
                 view_id,
                 generation: view.descriptor.generation.clone(),
             }),
+            Request::RegisterVaultField {
+                view_id,
+                field_name,
+                field_kind,
+            } => {
+                let scope = AppViewVaultScope {
+                    owner_id: owner.to_owned(),
+                    installation_id: view.descriptor.installation_id.clone(),
+                    view_id: view_id.clone(),
+                    generation: view.generation,
+                };
+                let registered = self
+                    .vault
+                    .register_field_handle(&scope, &field_name, field_kind)
+                    .map_err(map_vault_error)?;
+                self.check(store, owner, &view_id, &view)?;
+                Ok(Response::VaultFieldRegistered {
+                    view_id,
+                    installation_id: registered.installation_id,
+                    generation: registered.generation.to_string(),
+                    field_handle: registered.field_handle,
+                    field_name: registered.field_name,
+                    field_kind: registered.field_kind,
+                })
+            }
+            Request::FillVaultField {
+                view_id,
+                field_handle,
+                vault_credential_id,
+                filling_agent_id,
+            } => {
+                if let Some(agent_id) = filling_agent_id.as_deref() {
+                    if agent_id.trim().is_empty()
+                        || agent_id.len() > 128
+                        || agent_id.chars().any(char::is_control)
+                    {
+                        return Err(Error::InvalidRequest);
+                    }
+                }
+                let scope = AppViewVaultScope {
+                    owner_id: owner.to_owned(),
+                    installation_id: view.descriptor.installation_id.clone(),
+                    view_id: view_id.clone(),
+                    generation: view.generation,
+                };
+                // Fail closed before reading the Vault if the handle does not match this view/generation.
+                self.vault
+                    .validate_handle_for_scope(&scope, &field_handle)
+                    .map_err(map_vault_error)?;
+                let activity_note = match filling_agent_id.as_deref() {
+                    Some(agent_id) => format!(
+                        "Filled into App view {} for agent {agent_id}",
+                        view.descriptor.installation_id
+                    ),
+                    None => format!("Filled into App view {}", view.descriptor.installation_id),
+                };
+                let secret =
+                    resolve_owner_vault_secret(vault_config, &vault_credential_id, &activity_note)?;
+                let delivery = self
+                    .vault
+                    .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+                        owner_id: owner,
+                        field_handle: &field_handle,
+                        vault_credential_id: &vault_credential_id,
+                        resolved_secret_value: secret.as_str(),
+                        filling_agent_id: filling_agent_id.as_deref(),
+                    })
+                    .map_err(map_vault_error)?;
+                // Recheck active binding/lease so a concurrent Close/uninstall/revocation cannot leak a fill.
+                self.check(store, owner, &view_id, &view)?;
+                let payload = delivery.owner_chrome_payload;
+                Ok(Response::VaultFieldFilled {
+                    view_id,
+                    installation_id: payload.installation_id.clone(),
+                    generation: payload.generation.to_string(),
+                    field_handle: payload.field_handle.clone(),
+                    field_name: payload.field_name.clone(),
+                    secret_value: VaultPassphrase::new(payload.secret_value()),
+                    claimed_agent_input: payload.attribution.claimed_agent_input,
+                    filling_agent_id: payload.attribution.filling_agent_id,
+                })
+            }
             _ => unreachable!(),
         }
     }
@@ -108,7 +211,7 @@ impl ClientAppViews {
     ) -> Result<(), Error> {
         let current = store.check_owned_app_binding(owner, &view.descriptor.installation_id);
         let present = self
-            .0
+            .deliveries
             .lock()
             .map_err(|_| Error::StorageUnavailable)?
             .contains_key(id);
@@ -126,8 +229,18 @@ impl ClientAppViews {
     }
 
     fn remove(&self, id: &str) {
-        if let Ok(mut views) = self.0.lock() {
-            views.remove(id);
+        let removed = self
+            .deliveries
+            .lock()
+            .ok()
+            .and_then(|mut views| views.remove(id));
+        if let Some(view) = removed {
+            self.vault.close_view(
+                &view.owner,
+                &view.descriptor.installation_id,
+                &view.descriptor.view_id,
+                true,
+            );
         }
     }
 
@@ -179,13 +292,23 @@ impl ClientAppViews {
             },
         };
         let expired_id = id.clone();
-        let weak = Arc::downgrade(&self.0);
+        let weak = Arc::downgrade(&self.deliveries);
+        let vault = self.vault.clone();
         let expiration = tokio::spawn(async move {
             tokio::time::sleep(LEASE_DURATION).await;
-            if let Some(views) = weak.upgrade() {
-                if let Ok(mut views) = views.lock() {
-                    views.remove(&expired_id);
-                }
+            let removed = weak.upgrade().and_then(|views| {
+                views
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&expired_id))
+            });
+            if let Some(view) = removed {
+                vault.close_view(
+                    &view.owner,
+                    &view.descriptor.installation_id,
+                    &view.descriptor.view_id,
+                    true,
+                );
             }
         });
         let view = Arc::new(Delivery {
@@ -198,18 +321,100 @@ impl ClientAppViews {
             expires: Instant::now() + LEASE_DURATION,
             expiration: expiration.abort_handle(),
         });
-        {
-            let mut views = self.0.lock().map_err(|_| Error::StorageUnavailable)?;
-            views.retain(|_, view| view.expires > Instant::now());
-            if views.len() >= 128 || views.values().filter(|view| view.owner == owner).count() >= 32
+        let expired: Vec<Arc<Delivery>> = {
+            let mut views = self
+                .deliveries
+                .lock()
+                .map_err(|_| Error::StorageUnavailable)?;
+            let now = Instant::now();
+            let mut expired = Vec::new();
+            views.retain(|_, existing| {
+                if existing.expires > now {
+                    true
+                } else {
+                    expired.push(existing.clone());
+                    false
+                }
+            });
+            if views.len() >= 128
+                || views
+                    .values()
+                    .filter(|existing| existing.owner == owner)
+                    .count()
+                    >= 32
             {
+                drop(views);
+                for existing in expired {
+                    self.vault.close_view(
+                        &existing.owner,
+                        &existing.descriptor.installation_id,
+                        &existing.descriptor.view_id,
+                        true,
+                    );
+                }
                 return Err(Error::LimitExceeded);
             }
             views.insert(id.clone(), view.clone());
+            expired
+        };
+        for existing in expired {
+            self.vault.close_view(
+                &existing.owner,
+                &existing.descriptor.installation_id,
+                &existing.descriptor.view_id,
+                true,
+            );
         }
         self.check(store, owner, &id, &view)?;
         Ok(Response::Opened(Box::new(descriptor)))
     }
+}
+
+fn map_vault_error(err: AppViewVaultError) -> Error {
+    match err {
+        AppViewVaultError::InvalidField(_) | AppViewVaultError::InvalidSecret => {
+            Error::InvalidRequest
+        }
+        AppViewVaultError::HandleLimitExceeded { .. } => Error::LimitExceeded,
+        AppViewVaultError::UnknownFieldHandle => Error::NotFound,
+        AppViewVaultError::StaleGeneration { .. } => Error::Conflict,
+        AppViewVaultError::ForeignOwner => Error::Unauthorized,
+    }
+}
+
+fn resolve_owner_vault_secret(
+    vault_config: &UserCredentialVaultConfig,
+    vault_credential_id: &str,
+    activity_note: &str,
+) -> Result<zeroize::Zeroizing<String>, Error> {
+    if vault_credential_id.trim().is_empty()
+        || vault_credential_id.len() > 128
+        || vault_credential_id.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidRequest);
+    }
+    let registry = CharioxCredentialRegistry::user().map_err(|_| Error::StorageUnavailable)?;
+    let entry = registry
+        .get(vault_credential_id)
+        .map_err(|_| Error::StorageUnavailable)?
+        .ok_or(Error::NotFound)?;
+    let UserCredentialSourceConfig::Vault { key } = &entry.source else {
+        return Err(Error::InvalidRequest);
+    };
+    let service = RuntimeSecretService::with_vault_config(vec![entry.clone()], vault_config)
+        .map_err(|_| Error::StorageUnavailable)?;
+    let value = service
+        .vault_secret_for_dictation(key)
+        .map_err(|err| {
+            if is_chariox_vault_locked_error(&err) {
+                Error::Unauthorized
+            } else {
+                Error::StorageUnavailable
+            }
+        })?
+        .ok_or(Error::NotFound)?;
+    let _ = service.record_vault_activity(vault_credential_id, activity_note);
+    Ok(value)
 }
 
 #[cfg(test)]
