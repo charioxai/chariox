@@ -234,3 +234,86 @@ fn outside_session_reads_do_not_wait_for_run_state_commits() {
         .join()
         .unwrap();
 }
+
+#[tokio::test]
+async fn finish_outside_waits_on_shutdown_returns_immediately_without_active_waits() {
+    let app =
+        crate::test_support::bootstrap_authenticated_app(crate::config::DaemonConfig::for_tests())
+            .unwrap();
+    let runtime = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+        32,
+    )
+    .runtime_state();
+    runtime
+        .admit_owner_shell_access(std::process::id())
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    runtime.finish_outside_waits_on_shutdown().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "shutdown with an active owner-shell grant and no in-flight outside waits must not sleep 500 ms (took {elapsed:?})"
+    );
+}
+
+#[tokio::test]
+async fn finish_outside_waits_on_shutdown_wakes_and_drains_active_wait_promptly() {
+    let app =
+        crate::test_support::bootstrap_authenticated_app(crate::config::DaemonConfig::for_tests())
+            .unwrap();
+    let runtime = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+        32,
+    )
+    .runtime_state();
+    runtime
+        .admit_owner_shell_access(std::process::id())
+        .unwrap();
+    let grant_id = runtime
+        .owned
+        .kernel_access
+        .lock()
+        .unwrap()
+        .grants
+        .keys()
+        .next()
+        .cloned()
+        .expect("owner shell grant admitted");
+
+    let wait_runtime = runtime.clone();
+    let wait_grant = grant_id.clone();
+    let waiter = tokio::spawn(async move {
+        wait_runtime
+            .outside_wait(
+                &wait_grant,
+                &WaitEventsRequest {
+                    since: None,
+                    limit: 16,
+                    timeout_ms: 30_000,
+                },
+                Some(&wait_grant),
+                None,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let started = std::time::Instant::now();
+    runtime.finish_outside_waits_on_shutdown().await;
+    let elapsed = started.elapsed();
+    let wait_result = tokio::time::timeout(Duration::from_millis(500), waiter)
+        .await
+        .expect("active outside wait finishes on shutdown")
+        .unwrap();
+    let err = wait_result.expect_err("retained grant wait ends with shutdown notice");
+    assert!(
+        err.to_string().contains("shutting down"),
+        "unexpected wait shutdown error: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "shutdown must wake and drain active outside waits promptly instead of sleeping 500 ms (took {elapsed:?})"
+    );
+}

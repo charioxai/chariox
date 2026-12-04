@@ -445,7 +445,8 @@ struct ConnectionState {
     >,
     subscription: Option<KernelSubscription>,
     watch_task: Option<JoinHandle<()>>,
-    outside_wait_requests: std::collections::BTreeSet<String>,
+    outside_wait_requests:
+        std::collections::BTreeMap<String, crate::runtime::state::OutsideWaitGuard>,
 }
 
 #[derive(Debug, Clone)]
@@ -1659,11 +1660,10 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             }
             if peer.is_some() && matches!(&request, crate::local::LocalDaemonRequest::WaitEvents(_))
             {
-                connection_state
-                    .lock()
-                    .await
-                    .outside_wait_requests
-                    .insert(request_id.clone());
+                connection_state.lock().await.outside_wait_requests.insert(
+                    request_id.clone(),
+                    router.runtime_state().track_outside_wait(),
+                );
             }
             if let Ok(context) = router
                 .runtime_state()
