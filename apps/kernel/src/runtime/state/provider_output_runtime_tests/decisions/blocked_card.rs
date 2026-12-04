@@ -654,6 +654,15 @@ async fn a_parents_notice_stored_before_the_work_rename_answers_the_one_card_aft
         ],
     )
     .unwrap();
+    // Simulate a database created before the rename migration ever ran.
+    db.execute(
+        "DELETE FROM durable_state_metadata WHERE owner_id=?1 AND metadata_key=?2",
+        rusqlite::params![
+            crate::durable_state::agent_lifecycle::INBOX_RENAME_MIGRATION_OWNER,
+            crate::durable_state::agent_lifecycle::INBOX_RENAME_MIGRATION_KEY,
+        ],
+    )
+    .unwrap();
     drop(db);
     t.runtime
         .alias_agent(

@@ -4423,6 +4423,12 @@ fn a_cancellation_notice_stored_before_the_rename_stays_passive_after_a_reload()
         rusqlite::params![sequence, stored.to_string()],
     )
     .unwrap();
+    // Simulate a database created before the rename migration ever ran.
+    db.execute(
+        "DELETE FROM durable_state_metadata WHERE owner_id=?1 AND metadata_key=?2",
+        rusqlite::params![INBOX_RENAME_MIGRATION_OWNER, INBOX_RENAME_MIGRATION_KEY],
+    )
+    .unwrap();
     drop(db);
     let reopened = DurableKernelStateStore::open(f.root.join("state.sqlite")).unwrap();
     let notices = reopened
