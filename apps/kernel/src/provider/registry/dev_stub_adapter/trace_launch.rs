@@ -47,11 +47,7 @@ pub(super) fn plan(request: &LaunchProviderRequest) -> Result<ProviderLaunchResu
     Ok(ProviderLaunchResult {
         endpoint_mode: AgentEndpointMode::Managed,
         process_label: "dev-stub:trace".into(),
-        pty_target: Some(format!(
-            "stub-pty:trace:{}:{}",
-            request.session_id,
-            request.agent_id.as_deref().unwrap_or("session")
-        )),
+        pty_target: None,
         pty_program: Some("node".into()),
         pty_args: vec!["-e".into(), script.into(), port.to_string()],
         pty_env: env,

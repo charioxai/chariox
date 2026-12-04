@@ -42,24 +42,15 @@ impl AgentEndpointAdapter for DevStubAdapter {
         }
         let pty_args = dev_stub_pty_args(request.model.as_str());
         let pty_env = dev_stub_pty_env(request);
-        let pty_target = if request.model == DISTRIBUTED_SCALE_SHARED_PTY_MODEL {
-            // The distributed scale drill measures Chariox's run/lease/relay overhead, not the
-            // host's PTY limit. Each worker multiplexes its synthetic runs through one process,
-            // matching structured providers that multiplex many logical sessions per server.
-            "stub-pty:distributed-scale".to_string()
-        } else {
-            request.agent_id.as_deref().map_or_else(
-                || format!("stub-pty:{}", request.session_id),
-                |agent_id| format!("stub-pty:{}:{agent_id}", request.session_id),
-            )
-        };
+        let pty_target = (request.model == DISTRIBUTED_SCALE_SHARED_PTY_MODEL)
+            .then(|| "stub-pty:distributed-scale".to_string());
         Ok(ProviderLaunchResult {
             endpoint_mode: AgentEndpointMode::Managed,
             process_label: format!(
                 "dev-stub:{}:{}:{}",
                 request.provider, request.account_profile, request.model
             ),
-            pty_target: Some(pty_target),
+            pty_target,
             pty_program: Some("/bin/sh".to_string()),
             pty_args,
             pty_env,
@@ -107,14 +98,10 @@ mod tests {
             )
             .expect("second stub launch should plan");
 
-        assert_eq!(
-            first.pty_target.as_deref(),
-            Some("stub-pty:session-1:agent-1")
-        );
-        assert_eq!(
-            second.pty_target.as_deref(),
-            Some("stub-pty:session-1:agent-2")
-        );
+        // Ordinary runs omit a shared pty_target so each run gets its own fresh target
+        // keyed by run ID, matching real providers and avoiding collisions with retiring runs.
+        assert_eq!(first.pty_target, None);
+        assert_eq!(second.pty_target, None);
     }
 
     #[test]

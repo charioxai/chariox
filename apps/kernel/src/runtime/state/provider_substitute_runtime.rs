@@ -76,13 +76,17 @@ impl KernelRuntimeState {
                     reason.trim_end_matches('.')
                 ),
             );
+            let session_for_launch = session_id.to_owned();
+            let agent_for_launch = attempt.agent_id.to_owned();
+            let prompt_for_launch = active_prompt.clone();
+            let tried_for_launch = tried.clone();
             let launched = self
-                .with_app_side_effect(|app| {
+                .retry_process_retirement(move |app| {
                     app.launch_turn_substitute_run(
-                        session_id,
-                        attempt.agent_id,
-                        active_prompt,
-                        tried.clone(),
+                        &session_for_launch,
+                        &agent_for_launch,
+                        &prompt_for_launch,
+                        tried_for_launch.clone(),
                     )
                 })
                 .await;

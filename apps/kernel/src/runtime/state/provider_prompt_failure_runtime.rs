@@ -426,10 +426,12 @@ impl KernelRuntimeState {
             .peek_next_queued_prompt(&owned.session_store.get_session(session_id)?, &agent_id)
             .is_some();
         if queued_prompt_pending {
+            let session_for_retry = session_id.to_owned();
+            let agent_for_retry = agent_id.clone();
             let started_next = self
-                .with_app_side_effect(|app| {
-                    app.ensure_prompt_provider_run_for_agent(session_id, &agent_id)?;
-                    app.advance_next_queued_prompt(session_id, &agent_id)
+                .retry_process_retirement(move |app| {
+                    app.ensure_prompt_provider_run_for_agent(&session_for_retry, &agent_for_retry)?;
+                    app.advance_next_queued_prompt(&session_for_retry, &agent_for_retry)
                 })
                 .await?;
             if started_next.is_some() {
@@ -599,30 +601,37 @@ impl KernelRuntimeState {
             }
             owned.provider_run_projection.update(outcome.into_run());
         }
+        let owned_for_retry = owned.clone();
+        let session_id_for_retry = session_id.to_owned();
+        let run_id_for_retry = provider_run_id.to_owned();
         let removal = self
-            .with_app_side_effect(|app| {
-                let run = owned.provider_store.get_run(provider_run_id)?;
-                let session = owned.session_store.get_session(session_id)?;
+            .retry_process_retirement(move |app| {
+                let run = owned_for_retry.provider_store.get_run(&run_id_for_retry)?;
+                let session = owned_for_retry
+                    .session_store
+                    .get_session(&session_id_for_retry)?;
                 let Some(agent_id) = run.agent_instance_id() else {
                     return crate::app::ProviderLaunchProcessRuntime::new(app)
-                        .remove_run(provider_run_id)
+                        .remove_run(&run_id_for_retry)
                         .map(Some);
                 };
-                owned
-                    .prompt_state_owner
-                    .with_active_prompt(&session, agent_id, |prompt| {
+                owned_for_retry.prompt_state_owner.with_active_prompt(
+                    &session,
+                    agent_id,
+                    |prompt| {
                         if prompt.is_some_and(|prompt| {
                             prompt.status() == crate::session::PromptStatus::Cancelling
                                 && prompt
                                     .durable_delivery_provider_run_id()
-                                    .is_none_or(|id| id == provider_run_id)
+                                    .is_none_or(|id| id == run_id_for_retry)
                         }) {
                             return Ok(None);
                         }
                         crate::app::ProviderLaunchProcessRuntime::new(app)
-                            .remove_run(provider_run_id)
+                            .remove_run(&run_id_for_retry)
                             .map(Some)
-                    })
+                    },
+                )
             })
             .await;
         let process_key = match removal {

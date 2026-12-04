@@ -981,33 +981,25 @@ mod tests {
                 Some("entry".to_string()),
             )
             .expect("workflow endpoint should be created");
-        // The flush ends the idle process and the fresh launch shares its target: until that
-        // retirement finishes the launch is refused and the claim fails; the next prompt launches.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let launched = loop {
-            let queued = app
-                .sessions_mut()
-                .enqueue_workflow_prompt(
-                    session.id(),
-                    workflow.id(),
-                    endpoint.id(),
-                    Some("review a new event".to_string()),
-                    None,
-                    WorkflowQueuedPromptSource::Manual,
-                    None,
-                )
-                .expect("workflow prompt should queue");
-            match app.invoke_queued_workflow_prompt(session.id(), queued) {
-                Err(error)
-                    if crate::pty::cleanup_retained_for_retry(&error)
-                        && std::time::Instant::now() < deadline =>
-                {
-                    crate::test_support::finish_provider_retirements(&mut app);
-                }
-                result => break result,
-            }
-        };
-        launched.expect("workflow should launch with fresh context");
+        let hold = app
+            .pty_mut()
+            .hold_retirement_for_test(&stale_run_id)
+            .expect("retirement hold should attach to stale workflow provider");
+        let queued = app
+            .sessions_mut()
+            .enqueue_workflow_prompt(
+                session.id(),
+                workflow.id(),
+                endpoint.id(),
+                Some("review a new event".to_string()),
+                None,
+                WorkflowQueuedPromptSource::Manual,
+                None,
+            )
+            .expect("workflow prompt should queue");
+
+        app.invoke_queued_workflow_prompt(session.id(), queued)
+            .expect("workflow should launch with fresh context on first attempt even while stale process retires");
 
         let fresh_run = app
             .providers()
@@ -1022,6 +1014,12 @@ mod tests {
                 .expect("stale run should remain auditable")
                 .state(),
             crate::provider::ProviderRunState::Ended
+        );
+        hold.release();
+        crate::test_support::finish_provider_retirements(&mut app);
+        assert!(
+            !app.pty().has_process(stale_run.id()),
+            "stale provider process should finish retiring once released"
         );
     }
 

@@ -843,18 +843,23 @@ impl KernelRuntimeState {
                         .is_some();
                     authorize()?;
                     let mut starting_workflow_run = None;
+                    let mut workflow_run_retirement = None;
                     if crate::scheduler::runtime::is_workflow_prompt_attachment(&attachment_id) {
                         let fresh_context = owned.workflow_prompt_requires_fresh_provider_context(
                             &session_id,
                             &target_agent_id,
                             &prepared.prompt,
                         )?;
-                        let (provider_run_id, _) = owned.workflow_ensure_provider_run(
-                            &session_id,
-                            &target_agent_id,
-                            fresh_context,
-                            prepared.prompt.workflow_node_run_id(),
-                        )?;
+                        let (provider_run_id, retired_provider_run_id) = owned
+                            .workflow_ensure_provider_run(
+                                &session_id,
+                                &target_agent_id,
+                                fresh_context,
+                                prepared.prompt.workflow_node_run_id(),
+                            )?;
+                        if let Some(retired) = retired_provider_run_id {
+                            workflow_run_retirement = Some((provider_run_id.clone(), retired));
+                        }
                         // A workflow prompt waits in the queue for the cold process it just
                         // asked for, and the detached launch below starts it.
                         starting_workflow_run = owned
@@ -921,9 +926,14 @@ impl KernelRuntimeState {
                     {
                         self.finish_owned_prompt_submission(&mut submission, prepared.force_queue)
                             .await?;
-                        if let Some(provider_run_id) = starting_workflow_run {
+                        if starting_workflow_run.is_some() || workflow_run_retirement.is_some() {
                             let mut dispatches = WorkflowPromptDispatches::default();
-                            dispatches.starting_provider_runs.push(provider_run_id);
+                            if let Some((provider_run_id, retired)) = workflow_run_retirement {
+                                dispatches.retire_provider_before_launch(provider_run_id, retired);
+                            }
+                            if let Some(provider_run_id) = starting_workflow_run {
+                                dispatches.starting_provider_runs.push(provider_run_id);
+                            }
                             self.spawn_workflow_prompt_dispatches(dispatches);
                         }
                         return Ok(submission);

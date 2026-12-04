@@ -664,7 +664,7 @@ impl KernelRuntimeState {
             .environment_store()
             .load(session.project_id())?
             .is_some_and(|record| !record.secrets.is_empty());
-        let _vault = if has_secrets {
+        let mut _vault = if has_secrets {
             Some(
                 self.ensure_vault_unlocked_for_agent(session_id, agent_id, vault_use)
                     .await?,
@@ -672,16 +672,25 @@ impl KernelRuntimeState {
         } else {
             None
         };
-        match self.with_authorized_app_side_effect(&mut operation).await {
-            Err(error)
-                if _vault.is_none() && crate::secret::is_chariox_vault_locked_error(&error) =>
-            {
-                let _vault = self
-                    .ensure_vault_unlocked_for_agent(session_id, agent_id, vault_use)
-                    .await?;
-                self.with_authorized_app_side_effect(operation).await
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match self.with_authorized_app_side_effect(&mut operation).await {
+                Err(error)
+                    if _vault.is_none() && crate::secret::is_chariox_vault_locked_error(&error) =>
+                {
+                    _vault = Some(
+                        self.ensure_vault_unlocked_for_agent(session_id, agent_id, vault_use)
+                            .await?,
+                    );
+                }
+                Err(error)
+                    if crate::pty::cleanup_retained_for_retry(&error)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                result => return result,
             }
-            result => result,
         }
     }
 
