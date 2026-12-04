@@ -441,6 +441,7 @@ export class MailSyncEngine {
       account: account.id,
       accountId: account.id,
       folder: folder.path,
+      folderSpecialUse: folder.specialUse || null,
       messageId: id,
       occurrenceId,
       threadId,

@@ -245,6 +245,17 @@ export function normalizeStandingRuleInput(input) {
   };
 }
 
+const NON_INBOX_SPECIAL_USES = new Set(['sent', 'drafts', 'all', 'archive', 'trash', 'spam', 'junk']);
+
+function isIncomingInboxFolder(folder, specialUse = null) {
+  const su = String(specialUse || '').trim().toLowerCase();
+  if (su === 'inbox') return true;
+  if (su && NON_INBOX_SPECIAL_USES.has(su)) return false;
+  const f = String(folder || '').trim().toLowerCase();
+  if (!f) return true; // Direct unit/event callers that omit folder default to incoming mail
+  return f === 'inbox';
+}
+
 /**
  * Pure matcher checking whether a normalized `mail_received` event matches a standing rule.
  */
@@ -260,6 +271,8 @@ export function matchesStandingRule(rule, messageEvent) {
   if (m.folder) {
     const msgFolder = String(messageEvent.folder || '').trim().toLowerCase();
     if (msgFolder !== m.folder.toLowerCase()) return false;
+  } else if (!isIncomingInboxFolder(messageEvent.folder, messageEvent.folderSpecialUse)) {
+    return false;
   }
 
   const sender = extractSenderParts(messageEvent.from, messageEvent.fromDomain);

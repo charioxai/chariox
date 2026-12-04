@@ -12,7 +12,7 @@ import {
   mail_send_permission_status,
   normalizeStandingRuleInput,
 } from '../runtime/standing-rules.mjs';
-import { createTriageDrawerView } from '../ui/components/triage-drawer.mjs';
+import { createTriageDrawerView, describeRuleMatch } from '../ui/components/triage-drawer.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -157,6 +157,29 @@ describe('M5 Standing Rules schema parity, sync-engine idempotency, real Undo & 
         parsed,
       });
 
+      // Messages synced in Sent or [Gmail]/All Mail must NOT trigger rules without explicit match.folder
+      const sentFolder = { id: 'acct-work::Sent', path: 'Sent', specialUse: 'sent', notifyEnabled: false };
+      const allMailFolder = { id: 'acct-work::[Gmail]/All Mail', path: '[Gmail]/All Mail', specialUse: 'all', notifyEnabled: false };
+      await sync.emitMailReceived(account, sentFolder, {
+        id: 'msg-sent-copy',
+        occurrenceId: 'evt1.1700000000001.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        occurredAtMs: 1700000000001,
+        threadId: 'thr-bill-1',
+        parsed,
+      });
+      await sync.emitMailReceived(account, allMailFolder, {
+        id: 'msg-allmail-copy',
+        occurrenceId: 'evt1.1700000000002.cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+        occurredAtMs: 1700000000002,
+        threadId: 'thr-bill-1',
+        parsed,
+      });
+      assert.equal(
+        rulesEngine.mail_rules_list({ accountId: 'acct-work' }).rules[0].runCount,
+        1,
+        'rules without explicit folder must skip Sent and All Mail',
+      );
+
       // Rule ran exactly ONCE despite duplicate event and notifyEnabled=false
       const rulesAfter = rulesEngine.mail_rules_list({ accountId: 'acct-work' }).rules;
       assert.equal(rulesAfter[0].runCount, 1);
@@ -287,5 +310,14 @@ describe('M5 Standing Rules schema parity, sync-engine idempotency, real Undo & 
     const undoRes = await drawer.handleUndo('tok-missing');
     assert.equal(undoRes.undone, false);
     assert.ok(toasts.some((t) => /could not undo/i.test(t)));
+
+    // describeRuleMatch renders toContains, hasAttachments, and matchAll accurately
+    assert.equal(describeRuleMatch({ toContains: 'billing@' }), 'To contains "billing@"');
+    assert.equal(
+      describeRuleMatch({ toContains: 'billing@', hasAttachments: true }),
+      'To contains "billing@" · Has attachments',
+    );
+    assert.equal(describeRuleMatch({ hasAttachments: false }), 'No attachments');
+    assert.equal(describeRuleMatch({ matchAll: true }), 'All incoming messages');
   });
 });

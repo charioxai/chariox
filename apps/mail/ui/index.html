@@ -87,7 +87,6 @@
           <button id="btn-settings" type="button" class="btn-ghost" title="Mail settings">Settings</button>
         </footer>
       </aside>
-      <aside id="triage-drawer-host" class="triage-drawer-host" aria-label="Agent triage and standing rules"></aside>
 
       <!-- PANE 2: MESSAGE / THREAD LIST -->
       <section class="mail-list-pane" aria-label="Message list">
@@ -230,6 +229,9 @@
 
     <!-- Phone Compose FAB -->
     <button id="btn-mobile-fab" type="button" class="mobile-fab" aria-label="Compose message">✎ Compose</button>
+
+    <!-- Collapsible M5 Agent Triage & Standing Rules Drawer (fixed overlay, outside .mail-shell grid) -->
+    <div id="triage-drawer-host" class="triage-drawer-host" aria-label="Agent triage and standing rules"></div>
   </div>
 
   <!-- ========== COMPOSER MODAL (No <form> submit per sandbox without allow-forms) ========== -->

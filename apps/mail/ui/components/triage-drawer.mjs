@@ -27,10 +27,14 @@ export function describeRuleMatch(match = {}) {
   if (match.folder) parts.push(`Folder: ${match.folder}`);
   if (match.fromDomain) parts.push(`From @${match.fromDomain}`);
   if (match.fromContains) parts.push(`From contains "${match.fromContains}"`);
+  if (match.toContains) parts.push(`To contains "${match.toContains}"`);
   if (match.subjectContains) parts.push(`Subject contains "${match.subjectContains}"`);
-  if (match.hasAttachment === true) parts.push('Has attachment');
-  if (match.hasAttachment === false) parts.push('No attachment');
-  return parts.length > 0 ? parts.join(' · ') : 'All incoming messages';
+  const wantAttachments =
+    typeof match.hasAttachments === 'boolean' ? match.hasAttachments : match.hasAttachment;
+  if (wantAttachments === true) parts.push('Has attachments');
+  if (wantAttachments === false) parts.push('No attachments');
+  if (parts.length > 0) return parts.join(' · ');
+  return match.matchAll === true ? 'All incoming messages' : 'Custom filter';
 }
 
 export function describeRuleActions(actions = []) {
