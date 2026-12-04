@@ -2931,6 +2931,7 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
         let context_file = context_file.to_string();
         let output_ready = self.app.providers.output_ready_signal();
         let provider_run_id = provider_run_id.to_string();
+        let closes_at = std::time::Instant::now() + std::time::Duration::from_secs(300);
         std::thread::spawn(move || {
             let input = match bridge.request_blocking(&session_id, interaction) {
                 Ok(resolution)
@@ -2943,6 +2944,16 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                             claude_workspace_trust_approval_input(&text).map(|input| input.to_vec())
                         })
                         .unwrap_or_default()
+                }
+                // A withdrawn card (e.g. kernel shutdown or an already-stopped turn) is not a
+                // user denial: leave the turn alone so shutdown/restart recovery owns it.
+                Ok(resolution)
+                    if claude_card_withdrawn(&resolution, closes_at)
+                        || (resolution.status == "timed_out"
+                            && resolution.choice_id.is_none()
+                            && resolution.reply.is_none()) =>
+                {
+                    return;
                 }
                 Ok(_) => vec![0x03],
                 Err(error) => {

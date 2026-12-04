@@ -451,3 +451,236 @@ fn declined_dispatch_with_queued_successor(workflow_successor: bool) {
     }
     let _ = fs::remove_dir_all(root);
 }
+
+struct AgentMessageStartupTrustFixture {
+    _worktree: crate::test_support::TestWorktree,
+    _tmp: crate::test_support::TestTempDir,
+    root: std::path::PathBuf,
+    app: Arc<Mutex<DaemonApp>>,
+    executor: tokio::runtime::Runtime,
+    runtime: KernelRuntimeState,
+    session_id: String,
+    agent_id: String,
+    run_id: String,
+    prompt_id: String,
+    attachment_id: String,
+    bridge: StartupTrustBridge,
+    _bridge_ref: std::sync::Arc<dyn ProviderNativeInteractionBridge>,
+    _cleanup: InertPtyCleanup,
+}
+
+fn agent_message_startup_trust_fixture(label: &str) -> AgentMessageStartupTrustFixture {
+    let worktree = crate::test_support::TestWorktree::new(label);
+    let tmp = crate::test_support::TestTempDir::new(label);
+    let root = tmp.join(format!(
+        "{label}-{}-{}",
+        std::process::id(),
+        crate::session::unix_epoch_ms()
+    ));
+    fs::create_dir_all(&root).expect("test root should be created");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon should bootstrap");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::for_user(
+            session.id(),
+            format!("agent:{}:messages", agent.id()),
+            crate::attachment::ClientCapabilityLevel::AutomationOnly,
+            agent.owner_user_id(),
+        ))
+        .expect("agent message attachment should attach");
+    let context_file = root.join("hidden-context.txt");
+    let events_file = root.join("events.jsonl");
+    fs::write(&context_file, "").expect("context file should be created");
+    fs::write(&events_file, "").expect("events file should be created");
+    let trust_frame =
+        "Quick safety check\nDo you trust this folder?\n1. No, exit\n2. Yes, I trust this folder";
+    let mut run = startup_readiness_run(
+        session.id(),
+        agent.id(),
+        &format!("provider-run-{label}"),
+        &context_file,
+        &events_file,
+        format!("printf '%s' '{trust_frame}'; sleep 30"),
+    );
+    run.mark_running();
+    app.pty_mut()
+        .spawn_for_run(&run)
+        .expect("test provider PTY should start");
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.sessions_mut()
+        .set_active_provider_run(session.id(), Some(run.id().to_string()))
+        .expect("active provider run should be set");
+    let prompt_id = format!("agent-event-{}-16", agent.id());
+    let prompt = crate::session::PromptQueueItem::new(
+        &prompt_id,
+        attachment.id(),
+        agent.id(),
+        "pong746 please: reply with exactly pong746",
+        crate::session::PromptStatus::Queued,
+    );
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+        .expect("agent message prompt should start")
+    else {
+        panic!("agent message prompt should become active");
+    };
+    app.durable_state_store()
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+            owner: session.owner_user_id().into(),
+            room: session.id().into(),
+            agent: agent.id().into(),
+            prompt: prompt.id().into(),
+            run: Some(run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .expect("agent message task should be admitted");
+    let bridge = StartupTrustBridge::default();
+    let bridge_ref: std::sync::Arc<dyn ProviderNativeInteractionBridge> =
+        std::sync::Arc::new(bridge.clone());
+    app.providers()
+        .set_native_interaction_bridge(bridge_ref.clone());
+    let app = Arc::new(Mutex::new(app));
+    let cleanup = InertPtyCleanup {
+        app: Arc::clone(&app),
+        provider_run_id: run.id().into(),
+    };
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    let runtime = executor.block_on(owned_runtime_state(&app));
+    let _interaction = bridge.wait_for_interaction_with_pump(|| {
+        executor
+            .block_on(runtime.pump_owned_provider_output(
+                session.id(),
+                run.id(),
+                vec![attachment.id().to_string()],
+                false,
+            ))
+            .expect("trust prompt should be projected");
+    });
+    AgentMessageStartupTrustFixture {
+        _worktree: worktree,
+        _tmp: tmp,
+        root,
+        app,
+        executor,
+        runtime,
+        session_id: session.id().to_string(),
+        agent_id: agent.id().to_string(),
+        run_id: run.id().to_string(),
+        prompt_id: prompt.id().to_string(),
+        attachment_id: attachment.id().to_string(),
+        bridge,
+        _bridge_ref: bridge_ref,
+        _cleanup: cleanup,
+    }
+}
+
+/// Row 746: withdrawing the workspace-trust card during kernel shutdown is not a denial;
+/// the pump must not cancel the turn or stamp "Stopped by an agent" before the restart finishes.
+#[test]
+fn a_withdrawn_workspace_trust_card_at_shutdown_does_not_cancel_an_agent_message_turn() {
+    let f = agent_message_startup_trust_fixture("claude-trust-withdrawn-shutdown");
+    f.bridge.resolve_withdrawn();
+    for _ in 0..40 {
+        f.executor
+            .block_on(f.runtime.pump_owned_provider_output(
+                &f.session_id,
+                &f.run_id,
+                vec![f.attachment_id.clone()],
+                false,
+            ))
+            .expect("withdrawn trust card must not fail the pump");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let active = f
+        .runtime
+        .owned
+        .session_snapshot(&f.session_id)
+        .unwrap()
+        .active_prompt_for_agent(&f.agent_id)
+        .cloned();
+    assert_eq!(
+        active.as_ref().map(|p| p.id()),
+        Some(f.prompt_id.as_str()),
+        "a withdrawn trust card must leave the active prompt for restart recovery"
+    );
+    let task = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(&f.session_id, &f.agent_id, &f.prompt_id)
+        .unwrap()
+        .expect("task exists");
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Working,
+        "a withdrawn trust card must not cancel the task: {task:?}"
+    );
+    assert_ne!(task.reason, "Stopped by an agent");
+    let _ = f
+        .executor
+        .block_on(f.app.lock())
+        .pty_mut()
+        .remove_process_retrying(&f.run_id);
+    let _ = fs::remove_dir_all(f.root);
+}
+
+/// Row 746: when the person declines Claude workspace trust on a turn started by an agent message,
+/// the stop is the owner's, never "Stopped by an agent".
+#[test]
+fn declining_workspace_trust_on_an_agent_message_turn_is_never_stopped_by_an_agent() {
+    let f = agent_message_startup_trust_fixture("claude-trust-declined-agent-msg");
+    f.bridge.resolve_default_no();
+    let mut settled = false;
+    for _ in 0..500 {
+        f.executor
+            .block_on(f.runtime.pump_owned_provider_output(
+                &f.session_id,
+                &f.run_id,
+                vec![f.attachment_id.clone()],
+                false,
+            ))
+            .expect("declined trust should settle cleanly");
+        let active = f
+            .runtime
+            .owned
+            .session_snapshot(&f.session_id)
+            .unwrap()
+            .active_prompt_for_agent(&f.agent_id)
+            .cloned();
+        if active.is_none_or(|p| p.id() != f.prompt_id) {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(settled, "declined workspace trust should settle the prompt");
+    let task = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(&f.session_id, &f.agent_id, &f.prompt_id)
+        .unwrap()
+        .expect("task exists");
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+    );
+    assert_ne!(
+        task.reason, "Stopped by an agent",
+        "no agent stopped this turn: {task:?}"
+    );
+    assert!(
+        task.stopped_by_owner(),
+        "declining workspace trust is the person's stop: {task:?}"
+    );
+    let _ = f
+        .executor
+        .block_on(f.app.lock())
+        .pty_mut()
+        .remove_process_retrying(&f.run_id);
+    let _ = fs::remove_dir_all(f.root);
+}

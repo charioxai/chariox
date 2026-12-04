@@ -633,6 +633,16 @@ impl KernelRuntimeState {
                         log_restart_recovery_failure(&session_id, &agent_id, &prompt_id, &error);
                     }
                     if let Err(error) = self
+                        .settle_interrupted_inbox_delivery_after_restart(
+                            &session_id,
+                            &agent_id,
+                            &prompt_id,
+                        )
+                        .await
+                    {
+                        log_restart_recovery_failure(&session_id, &agent_id, &prompt_id, &error);
+                    }
+                    if let Err(error) = self
                         .announce_child_interrupted(&session_id, &agent_id, &prompt_id, reason)
                         .await
                     {
@@ -658,6 +668,63 @@ impl KernelRuntimeState {
                 }
             }
         }
+    }
+
+    /// When restart recovery ends an interrupted prompt whose inbox delivery was never confirmed
+    /// accepted by its provider, fail that delivery so the sweep cannot later mark it accepted,
+    /// and wake any local message sender that was notified.
+    async fn settle_interrupted_inbox_delivery_after_restart(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<(), DaemonError> {
+        let store = &self.owned.durable_state_store;
+        let Some(lead) = store.agent_event_for_prompt(session_id, agent_id, prompt_id)? else {
+            return Ok(());
+        };
+        if !matches!(lead.state.as_str(), "submitting" | "uncertain" | "blocked") {
+            return Ok(());
+        }
+        let senders: BTreeSet<(String, String)> = store
+            .agent_work_inbox(session_id, agent_id, lead.sequence.saturating_sub(1), None)?
+            .into_iter()
+            .filter(|row| {
+                row.kind == "message"
+                    && row.prompt_id.as_deref() == Some(prompt_id)
+                    && matches!(row.state.as_str(), "submitting" | "uncertain" | "blocked")
+            })
+            .map(|row| {
+                let sender_room = row.payload["sender_room_id"]
+                    .as_str()
+                    .unwrap_or(session_id)
+                    .to_string();
+                (sender_room, row.source_id)
+            })
+            .collect();
+        store.agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Receipt {
+            room: session_id.to_string(),
+            agent: agent_id.to_string(),
+            sequence: lead.sequence,
+            state: "failed".into(),
+            now: crate::session::unix_epoch_ms(),
+        })?;
+        for (sender_room, sender_agent) in senders {
+            let local_sender = self
+                .owned
+                .agent_store
+                .get_agent(&sender_agent)
+                .is_ok_and(|agent| agent.session_id() == sender_room);
+            if !local_sender {
+                continue;
+            }
+            if let Err(error) =
+                Box::pin(self.deliver_agent_inbox(&sender_room, &sender_agent)).await
+            {
+                log_restart_recovery_failure(&sender_room, &sender_agent, prompt_id, &error);
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1603,7 +1670,13 @@ impl KernelRuntimeState {
             .recover_local_prompt_provider(session_id, agent_id, prompt)
             .await?;
         let dispatch = restart_recovery_dispatch(session_id, agent_id, provider_run_id, prompt);
-        self.enqueue_prompt_dispatch(&dispatch).await
+        let accepted = self
+            .enqueue_prompt_dispatch_with_acceptance(&dispatch)
+            .await?;
+        if accepted {
+            self.record_agent_event_dispatch_result(&dispatch, &Ok(true))?;
+        }
+        Ok(())
     }
 
     async fn reconcile_uncertain_local_prompt(
@@ -3752,6 +3825,441 @@ mod tests {
             crate::session::RuntimeInteractionKind::Permission,
         )
         .await;
+    }
+
+    /// Row 746 (2nd half): an agent message to an idle peer interrupted by a cold restart
+    /// while waiting on a startup permission (such as Claude workspace trust) must end as
+    /// interrupted by the restart (not "Stopped by an agent"), fail its unsettled inbox
+    /// delivery instead of silently marking it accepted, and notify the sender.
+    #[tokio::test]
+    async fn a_cold_restart_interrupting_a_starting_agent_message_fails_the_delivery_and_tells_the_sender(
+    ) {
+        use crate::durable_state::agent_lifecycle::{
+            occurrence, DelegateGoneReason, ExecutionState, Operation, Outcome, DELIVERY_TIMEOUT_MS,
+        };
+        use crate::session::{
+            DurablePromptDeliveryPhase, NativeInteractionOrigin, RuntimeInteractionKind,
+        };
+
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let workspace = std::env::current_dir()
+            .expect("test workspace should resolve")
+            .to_string_lossy()
+            .into_owned();
+        let (runtime, session_id, recipient_id, _initial_prompt_id) =
+            runtime_with_active_prompt_config(
+                DurablePromptDeliveryPhase::Dispatching,
+                &workspace,
+                config,
+            );
+        // Clear the fixture's generic active prompt so we can admit the real agent-event prompt.
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session");
+        let _ = runtime
+            .owned
+            .prompt_state_owner
+            .complete_active_prompt_only(&session, &recipient_id);
+        let sender = runtime
+            .owned
+            .agent_store
+            .create_agent(
+                crate::agent::CreateAgentRequest::new(&session_id, "dev-stub")
+                    .with_alias("sender-746"),
+                &mut runtime.owned.session_store.write(),
+            )
+            .expect("peer sender agent should be created");
+        let sender_id = sender.id().to_string();
+        let store = &runtime.owned.durable_state_store;
+        let now = crate::session::unix_epoch_ms();
+        // Give the peer sender a finished task so delivery_failure::tell_sender knows it.
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: sender_id.clone(),
+                prompt: "sender-turn-1".into(),
+                run: Some("sender-run-1".into()),
+                now,
+            })
+            .expect("sender task should admit");
+        store
+            .agent_lifecycle(Operation::Settle {
+                room: session_id.clone(),
+                agent: sender_id.clone(),
+                prompt: "sender-turn-1".into(),
+                run: "sender-run-1".into(),
+                has_answer: true,
+                cancelled: false,
+                now,
+            })
+            .expect("sender task should finish");
+        let Outcome::Event(message) = store
+            .agent_lifecycle(Operation::Occur(occurrence(
+                &session_id,
+                &recipient_id,
+                &sender_id,
+                "pong746-occurrence",
+                "message",
+                serde_json::json!({
+                    "sender_agent_id": sender_id,
+                    "sender_room_id": session_id,
+                    "message": "pong746 please: reply with exactly pong746",
+                }),
+            )))
+            .expect("message should enter recipient inbox")
+        else {
+            panic!("message event expected");
+        };
+        let prompt_id = message.transport_prompt_id(false);
+        let run_id = runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&session_id, &recipient_id)
+            .expect("recipient has a provider run")
+            .id()
+            .to_owned();
+        store
+            .agent_lifecycle(Operation::Attempt {
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                sequence: message.sequence,
+                prompt: prompt_id.clone(),
+                target: None,
+                run: Some(run_id.clone()),
+                now,
+                work: None,
+                through: message.sequence,
+            })
+            .expect("message delivery attempt should be recorded");
+        let recipient = runtime
+            .owned
+            .agent_store
+            .get_agent(&recipient_id)
+            .expect("recipient");
+        let msg_attachment = runtime
+            .ensure_agent_message_attachment(&session_id, &recipient)
+            .expect("message attachment");
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session");
+        let _ = runtime
+            .owned
+            .prompt_state_owner
+            .complete_active_prompt_only(&session, &recipient_id);
+        let prompt = crate::session::PromptQueueItem::new(
+            &prompt_id,
+            &msg_attachment,
+            &recipient_id,
+            "pong746 please: reply with exactly pong746",
+            crate::session::PromptStatus::Queued,
+        );
+        let crate::session::PromptSubmissionOutcome::Started { .. } = runtime
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, prompt, false)
+            .expect("agent message prompt should start")
+        else {
+            panic!("agent message prompt should become active");
+        };
+        let (active_prompt, queued_prompts) = runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &recipient_id);
+        runtime
+            .owned
+            .mirror_prompt_owner_agent_state(
+                &session_id,
+                &recipient_id,
+                active_prompt,
+                queued_prompts,
+            )
+            .expect("prompt state should mirror");
+        runtime
+            .owned
+            .mark_active_prompt_delivery(
+                &session_id,
+                &recipient_id,
+                &prompt_id,
+                DurablePromptDeliveryPhase::Dispatching,
+                Some(run_id.clone()),
+                None,
+            )
+            .expect("delivery phase should mark Dispatching");
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                prompt: prompt_id.clone(),
+                run: Some(run_id.clone()),
+                now,
+            })
+            .expect("recipient task should admit");
+        let trust_card = crate::session::RuntimeInteraction::new(
+            "trust-before-restart",
+            recipient_id.clone(),
+            RuntimeInteractionKind::Permission,
+            crate::session::RuntimeInteractionLevel::Warning,
+            Some("Trust this Claude Code workspace?".into()),
+            "Trust folder?",
+            vec![crate::session::RuntimeInteractionChoice::new(
+                "allow_once",
+                "Trust workspace",
+                "allow",
+                None,
+            )],
+            None,
+            Some(300),
+            Some("deny".into()),
+        )
+        .with_native_origin(Some(NativeInteractionOrigin::ProviderStartup {
+            provider_run_id: run_id.clone(),
+        }));
+        let _pending = runtime
+            .create_runtime_interaction(
+                crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+                &session_id,
+                trust_card,
+            )
+            .await
+            .expect("startup trust card should register");
+
+        // Waiting past DELIVERY_TIMEOUT_MS on startup must not mark the message accepted.
+        runtime
+            .settle_interrupted_deliveries(now + DELIVERY_TIMEOUT_MS + 1_000)
+            .expect("sweep while waiting on startup");
+        let after_wait = store
+            .agent_inbox_event(message.sequence)
+            .expect("load event")
+            .expect("event exists")
+            .0;
+        assert_eq!(
+            after_wait.state, "submitting",
+            "an in-flight startup delivery must not be marked accepted before provider acceptance"
+        );
+
+        // Cold stop withdraws the card and marks question_wait_stopped.
+        runtime
+            .close_provider_decisions_for_shutdown()
+            .expect("shutdown withdraws startup permission");
+
+        // Even if the lifecycle sweep runs after boot before restart recovery, it must not
+        // prematurely mark the interrupted delivery accepted.
+        runtime
+            .settle_interrupted_deliveries(now + DELIVERY_TIMEOUT_MS + 2_000)
+            .expect("boot sweep before recovery");
+        let before_recovery = store
+            .agent_inbox_event(message.sequence)
+            .expect("load event")
+            .expect("event exists")
+            .0;
+        assert_eq!(
+            before_recovery.state, "submitting",
+            "boot sweep must leave interrupted startup delivery for restart recovery"
+        );
+
+        let targets = runtime.durable_restart_recovery_targets();
+        runtime
+            .drive_durable_restart_recovery(
+                &targets,
+                &BTreeSet::new(),
+                std::time::Duration::from_millis(20),
+                std::time::Duration::from_millis(1),
+            )
+            .await;
+
+        let settlement = runtime
+            .owned
+            .operational_history_store
+            .load_prompt_settlement_event(&session_id, &recipient_id, &prompt_id)
+            .expect("history loads")
+            .expect("turn has settlement history");
+        assert_eq!(
+            settlement.metadata["turn_outcome"]["kind"], "interrupted_by_restart",
+            "{:?}",
+            settlement.metadata
+        );
+        let task = store
+            .agent_turn_task(&session_id, &recipient_id, &prompt_id)
+            .expect("task loads")
+            .expect("task exists");
+        assert_eq!(
+            task.state,
+            ExecutionState::Blocked,
+            "interrupted turn task should be Blocked, not Stopped by an agent: {task:?}"
+        );
+        assert_ne!(task.reason, "Stopped by an agent");
+
+        let final_event = store
+            .agent_inbox_event(message.sequence)
+            .expect("load event")
+            .expect("event exists")
+            .0;
+        assert_eq!(
+            final_event.state, "failed",
+            "undelivered message interrupted by restart must be failed, not accepted: {final_event:?}"
+        );
+
+        let sender_inbox = store
+            .agent_inbox(&session_id, &sender_id, 0)
+            .expect("sender inbox loads");
+        assert!(
+            sender_inbox.iter().any(|event| {
+                event.kind == "source_lost"
+                    && event.occurrence_id == format!("undelivered-{}", message.sequence)
+                    && event.payload["public_answer"]
+                        == DelegateGoneReason::FailedStart.answer(&recipient_id)
+            }),
+            "the sender must be told its message was not delivered: {sender_inbox:?}"
+        );
+    }
+
+    /// Row 746 (2nd half): when a cold restart interrupts an idle agent's starting message
+    /// before provider submission (phase Accepted, no blocking question), restart recovery
+    /// redispatches the turn and settles its inbox event as accepted.
+    #[tokio::test]
+    async fn a_cold_restart_of_an_accepted_starting_agent_message_redispatches_and_accepts_its_inbox_event(
+    ) {
+        use crate::durable_state::agent_lifecycle::{occurrence, Operation, Outcome};
+        use crate::session::DurablePromptDeliveryPhase;
+
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let workspace = std::env::current_dir()
+            .expect("test workspace should resolve")
+            .to_string_lossy()
+            .into_owned();
+        let (runtime, session_id, recipient_id, _initial_prompt_id) =
+            runtime_with_active_prompt_config(
+                DurablePromptDeliveryPhase::Accepted,
+                &workspace,
+                config,
+            );
+        let store = &runtime.owned.durable_state_store;
+        let now = crate::session::unix_epoch_ms();
+        let Outcome::Event(message) = store
+            .agent_lifecycle(Operation::Occur(occurrence(
+                &session_id,
+                &recipient_id,
+                "peer-sender",
+                "pong746-accepted-occurrence",
+                "message",
+                serde_json::json!({
+                    "sender_agent_id": "peer-sender",
+                    "sender_room_id": session_id,
+                    "message": "pong746 please: reply with exactly pong746",
+                }),
+            )))
+            .expect("message should enter recipient inbox")
+        else {
+            panic!("message event expected");
+        };
+        let prompt_id = message.transport_prompt_id(false);
+        store
+            .agent_lifecycle(Operation::Attempt {
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                sequence: message.sequence,
+                prompt: prompt_id.clone(),
+                target: None,
+                run: None,
+                now,
+                work: None,
+                through: message.sequence,
+            })
+            .expect("attempt should be recorded");
+        let recipient = runtime
+            .owned
+            .agent_store
+            .get_agent(&recipient_id)
+            .expect("recipient");
+        let msg_attachment = runtime
+            .ensure_agent_message_attachment(&session_id, &recipient)
+            .expect("message attachment");
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session");
+        let _ = runtime
+            .owned
+            .prompt_state_owner
+            .complete_active_prompt_only(&session, &recipient_id);
+        let prompt = crate::session::PromptQueueItem::new(
+            &prompt_id,
+            &msg_attachment,
+            &recipient_id,
+            "pong746 please: reply with exactly pong746",
+            crate::session::PromptStatus::Queued,
+        );
+        let crate::session::PromptSubmissionOutcome::Started { .. } = runtime
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, prompt, false)
+            .expect("agent message prompt should start")
+        else {
+            panic!("agent message prompt should become active");
+        };
+        let (active_prompt, queued_prompts) = runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &recipient_id);
+        runtime
+            .owned
+            .mirror_prompt_owner_agent_state(
+                &session_id,
+                &recipient_id,
+                active_prompt,
+                queued_prompts,
+            )
+            .expect("prompt state should mirror");
+        runtime
+            .owned
+            .mark_active_prompt_delivery(
+                &session_id,
+                &recipient_id,
+                &prompt_id,
+                DurablePromptDeliveryPhase::Accepted,
+                None,
+                None,
+            )
+            .expect("delivery phase should mark Accepted");
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                prompt: prompt_id.clone(),
+                run: None,
+                now,
+            })
+            .expect("recipient task should admit");
+
+        let targets = runtime.durable_restart_recovery_targets();
+        let summary = runtime
+            .drive_durable_restart_recovery(
+                &targets,
+                &BTreeSet::new(),
+                std::time::Duration::from_millis(50),
+                std::time::Duration::from_millis(1),
+            )
+            .await;
+        assert_eq!(summary.accepted_local_redispatched, 1, "{summary:?}");
+        let after = store
+            .agent_inbox_event(message.sequence)
+            .expect("load event")
+            .expect("event exists")
+            .0;
+        assert!(
+            matches!(after.state.as_str(), "accepted" | "acknowledged"),
+            "redispatched agent message must settle its inbox event immediately: {after:?}"
+        );
     }
 
     #[tokio::test]
