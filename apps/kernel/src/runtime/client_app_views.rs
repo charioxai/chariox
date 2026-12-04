@@ -3,14 +3,14 @@
 use crate::{
     config::{UserCredentialSourceConfig, UserCredentialVaultConfig},
     credential::CharioxCredentialRegistry,
-    durable_state::DurableKernelStateStore,
+    durable_state::{app_bindings::AppBindingError, DurableKernelStateStore},
     local::{
         AppRequestErrorCode as Error, ClientAppViewDescriptor as Descriptor,
         ClientAppViewRequest as Request, ClientAppViewResponse as Response, ClientAppViewTrust,
         VaultPassphrase,
     },
     runtime::{
-        app_views::AppViewBinding,
+        app_views::{AppViewBinding, AppViews},
         client_app_view_vault::{
             AppViewVaultError, AppViewVaultScope, ClientAppViewVaultRegistry, OwnerVaultFillRequest,
         },
@@ -20,7 +20,11 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chariox_app_package::{VerifiedApp, VerifiedAppPackage};
-use chariox_app_runtime::release_store::{ReleaseStore, VerifiedReleaseLease};
+use chariox_app_runtime::{
+    installation::{InstallationError, VerifiedStageError},
+    publisher_trust::PublisherTrustError,
+    release_store::{ReleaseStore, VerifiedReleaseLease},
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -49,14 +53,20 @@ impl Drop for Delivery {
 #[derive(Clone, Default)]
 pub(crate) struct ClientAppViews {
     deliveries: Arc<Mutex<BTreeMap<String, Arc<Delivery>>>>,
+    views: AppViews,
     user_views: UserAppViews,
     vault: ClientAppViewVaultRegistry,
 }
 
 impl ClientAppViews {
-    pub(crate) fn new(user_views: UserAppViews, vault: ClientAppViewVaultRegistry) -> Self {
+    pub(crate) fn new(
+        views: AppViews,
+        user_views: UserAppViews,
+        vault: ClientAppViewVaultRegistry,
+    ) -> Self {
         Self {
             deliveries: Arc::new(Mutex::new(BTreeMap::new())),
+            views,
             user_views,
             vault,
         }
@@ -266,6 +276,12 @@ impl ClientAppViews {
         })
     }
 
+    fn close_user_view_session(&self, owner: &str, view_id: &str) {
+        self.user_views.close(owner, view_id);
+        self.views.forget_session(view_id);
+        self.views.keep_pumping(view_id);
+    }
+
     fn check_user_view_vault_binding(
         &self,
         store: &DurableKernelStateStore,
@@ -282,22 +298,24 @@ impl ClientAppViews {
             .user_views
             .lease_deadline(view_id)
             .is_some_and(|deadline| deadline <= tokio::time::Instant::now());
-        let active_binding = store.check_owned_app_binding(owner, &binding.installation);
-        match active_binding {
-            Ok(active)
-                if active.generation == binding.generation
-                    && live_view.is_some()
-                    && !lease_expired =>
-            {
-                Ok(())
-            }
+        if live_view.is_none() || lease_expired {
+            self.close_user_view_session(owner, view_id);
+            self.vault
+                .close_view(owner, &binding.installation, view_id, true);
+            return Err(Error::Conflict);
+        }
+        match store.check_owned_app_binding(owner, &binding.installation) {
+            Ok(active) if active.generation == binding.generation => Ok(()),
+            // Transient durable-state/SQLite failures must never tear down live views
+            // or drop Vault model-masking state for the installation.
+            Err(ref err) if is_binding_storage_error(err) => Err(Error::StorageUnavailable),
             Err(_) => {
-                self.user_views.close(owner, view_id);
+                self.close_user_view_session(owner, view_id);
                 self.vault.close_installation(owner, &binding.installation);
                 Err(Error::Conflict)
             }
             Ok(_) => {
-                self.user_views.close(owner, view_id);
+                self.close_user_view_session(owner, view_id);
                 self.vault
                     .close_view(owner, &binding.installation, view_id, true);
                 Err(Error::Conflict)
@@ -427,6 +445,19 @@ impl ClientAppViews {
         self.check(store, owner, &id, &view)?;
         Ok(Response::Opened(Box::new(descriptor)))
     }
+}
+
+fn is_binding_storage_error(err: &AppBindingError) -> bool {
+    matches!(
+        err,
+        AppBindingError::Storage(_)
+            | AppBindingError::Verified(VerifiedStageError::Installation(
+                InstallationError::Database(_),
+            ))
+            | AppBindingError::Verified(VerifiedStageError::Trust(PublisherTrustError::Database(
+                _
+            ),))
+    )
 }
 
 fn map_vault_error(err: AppViewVaultError) -> Error {

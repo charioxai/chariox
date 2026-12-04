@@ -150,9 +150,11 @@ impl AppControlService {
         let request_receipts = request_receipts::AppRequestReceipts::new(
             store.path().with_extension("app-command-results.jsonl"),
         );
+        let views = super::app_views::AppViews::default();
         let user_views = super::user_app_views::UserAppViews::default();
         let client_view_vault = super::client_app_view_vault::ClientAppViewVaultRegistry::new();
         let client_views = super::client_app_views::ClientAppViews::new(
+            views.clone(),
             user_views.clone(),
             client_view_vault.clone(),
         );
@@ -174,7 +176,7 @@ impl AppControlService {
             event_pump,
             wake_pump: Default::default(),
             wake_scheduler: Arc::new(Semaphore::new(1)),
-            views: Default::default(),
+            views,
             user_views,
             client_views,
             client_view_vault,

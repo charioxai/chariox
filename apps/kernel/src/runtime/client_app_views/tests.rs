@@ -921,3 +921,300 @@ async fn client_app_view_vault_register_fill_and_invalidation_through_router_and
         Err(Error::NotFound)
     ));
 }
+
+#[tokio::test]
+async fn client_app_view_vault_storage_error_preserves_open_views_and_installation_masking() {
+    use crate::local::ClientAppViewVaultFieldKind;
+    use crate::runtime::client_app_view_vault::{
+        OwnerVaultFillRequest, VaultMaskScopeKey, VAULT_MASK_PLACEHOLDER,
+    };
+
+    let (_scratch, store) = setup();
+    let vault_cfg = test_vault_config();
+    let views = ClientAppViews::default();
+    let generation = store
+        .check_owned_app_binding("alice", "installed")
+        .unwrap()
+        .generation;
+    let binding = AppViewBinding {
+        owner: "alice".into(),
+        installation: "installed".into(),
+        generation,
+        panel: Default::default(),
+        logical_tab: None,
+    };
+    let view_a = views
+        .user_views
+        .open("alice", binding.clone(), "desktop")
+        .unwrap();
+    let view_b = views
+        .user_views
+        .open("alice", binding.clone(), "desktop")
+        .unwrap();
+    views
+        .views
+        .register(&view_a.view_id, &view_a.view_id, binding.clone());
+    views
+        .views
+        .register(&view_b.view_id, &view_b.view_id, binding.clone());
+    views
+        .user_views
+        .lease("alice", &view_a.view_id, tokio::time::Instant::now());
+    views
+        .user_views
+        .lease("alice", &view_b.view_id, tokio::time::Instant::now());
+    let tracked_a = views
+        .views
+        .track_call(&view_a.view_id, &view_a.view_id, None);
+
+    let Response::VaultFieldRegistered {
+        field_handle: pin_handle_a,
+        ..
+    } = views
+        .handle(
+            &store,
+            &vault_cfg,
+            "alice",
+            Request::RegisterVaultField {
+                view_id: view_a.view_id.clone(),
+                field_name: "pin".into(),
+                field_kind: ClientAppViewVaultFieldKind::PaymentSecret,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("registered pin handle on view A");
+    };
+    let Response::VaultFieldRegistered {
+        field_handle: pin_handle_b,
+        ..
+    } = views
+        .handle(
+            &store,
+            &vault_cfg,
+            "alice",
+            Request::RegisterVaultField {
+                view_id: view_b.view_id.clone(),
+                field_name: "pin".into(),
+                field_kind: ClientAppViewVaultFieldKind::PaymentSecret,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("registered pin handle on view B");
+    };
+    let Response::VaultFieldRegistered {
+        field_handle: pass_handle_b,
+        ..
+    } = views
+        .handle(
+            &store,
+            &vault_cfg,
+            "alice",
+            Request::RegisterVaultField {
+                view_id: view_b.view_id.clone(),
+                field_name: "password".into(),
+                field_kind: ClientAppViewVaultFieldKind::Password,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("registered password handle on view B");
+    };
+
+    views
+        .vault
+        .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+            owner_id: "alice",
+            field_handle: &pin_handle_b,
+            vault_credential_id: "vault-pin",
+            resolved_secret_value: "4829",
+            filling_agent_id: Some("agent-b"),
+        })
+        .unwrap();
+    views
+        .vault
+        .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+            owner_id: "alice",
+            field_handle: &pass_handle_b,
+            vault_credential_id: "vault-pass",
+            resolved_secret_value: "storage-vault-secret-99",
+            filling_agent_id: Some("agent-b"),
+        })
+        .unwrap();
+
+    let scope_b = AppViewVaultScope {
+        owner_id: "alice".into(),
+        installation_id: "installed".into(),
+        view_id: view_b.view_id.clone(),
+        generation,
+    };
+    let mask_scope_b = VaultMaskScopeKey {
+        owner_id: "alice".into(),
+        installation_id: "installed".into(),
+        view_id: view_b.view_id.clone(),
+    };
+    let assert_view_b_intact = || {
+        assert!(views.user_views.get("alice", &view_a.view_id).is_some());
+        assert!(views.user_views.get("alice", &view_b.view_id).is_some());
+        assert!(!tracked_a.is_cancelled());
+        assert!(views
+            .vault
+            .validate_handle_for_scope(&scope_b, &pin_handle_b)
+            .is_ok());
+        assert!(views.vault.attribution_for_handle(&pin_handle_b).is_some());
+        let mut payload = serde_json::json!({
+            "pin": "PIN4829",
+            "order_id": "4829",
+            "detail": "Invalid storage-vault-secret-99",
+        });
+        views.vault.mask_json_for_model(&mask_scope_b, &mut payload);
+        assert_eq!(payload["pin"], format!("PIN{VAULT_MASK_PLACEHOLDER}"));
+        assert_eq!(payload["order_id"], "4829");
+        assert_eq!(
+            payload["detail"],
+            format!("Invalid {VAULT_MASK_PLACEHOLDER}")
+        );
+    };
+
+    // Fence the durable writer so `check_owned_app_binding` fails with `AppBindingError::Storage`.
+    store.fence_writer().unwrap();
+    assert!(matches!(
+        store.check_owned_app_binding("alice", "installed"),
+        Err(AppBindingError::Storage(_))
+    ));
+
+    // RegisterVaultField on view A returns StorageUnavailable and preserves both views and masking.
+    assert!(matches!(
+        views.handle(
+            &store,
+            &vault_cfg,
+            "alice",
+            Request::RegisterVaultField {
+                view_id: view_a.view_id.clone(),
+                field_name: "code".into(),
+                field_kind: ClientAppViewVaultFieldKind::Password,
+            },
+        ),
+        Err(Error::StorageUnavailable)
+    ));
+    assert_view_b_intact();
+
+    // FillVaultField on view A also returns StorageUnavailable and preserves both views and masking.
+    assert!(matches!(
+        views.handle(
+            &store,
+            &vault_cfg,
+            "alice",
+            Request::FillVaultField {
+                view_id: view_a.view_id.clone(),
+                field_handle: pin_handle_a,
+                vault_credential_id: "vault-pin".into(),
+                filling_agent_id: None,
+            },
+        ),
+        Err(Error::StorageUnavailable)
+    ));
+    assert_view_b_intact();
+
+    // Contrast: a genuine binding refusal (publisher revocation) closes view A, cancels its
+    // tracked call, and clears installation Vault handles and masking.
+    let (_scratch2, store2) = setup();
+    let views2 = ClientAppViews::default();
+    let view_a2 = views2
+        .user_views
+        .open("alice", binding.clone(), "desktop")
+        .unwrap();
+    let view_b2 = views2
+        .user_views
+        .open("alice", binding.clone(), "desktop")
+        .unwrap();
+    views2
+        .views
+        .register(&view_a2.view_id, &view_a2.view_id, binding.clone());
+    views2
+        .user_views
+        .lease("alice", &view_a2.view_id, tokio::time::Instant::now());
+    views2
+        .user_views
+        .lease("alice", &view_b2.view_id, tokio::time::Instant::now());
+    let tracked_a2 = views2
+        .views
+        .track_call(&view_a2.view_id, &view_a2.view_id, None);
+    let Response::VaultFieldRegistered {
+        field_handle: handle_b2,
+        ..
+    } = views2
+        .handle(
+            &store2,
+            &vault_cfg,
+            "alice",
+            Request::RegisterVaultField {
+                view_id: view_b2.view_id.clone(),
+                field_name: "password".into(),
+                field_kind: ClientAppViewVaultFieldKind::Password,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("registered handle on view B2");
+    };
+    views2
+        .vault
+        .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+            owner_id: "alice",
+            field_handle: &handle_b2,
+            vault_credential_id: "vault-pass",
+            resolved_secret_value: "storage-vault-secret-99",
+            filling_agent_id: None,
+        })
+        .unwrap();
+    store2
+        .mutate_app_publisher(
+            "alice",
+            AppPublisherMutation::Revoke {
+                publisher_id: "com.example".into(),
+                key_id: "developer-1".into(),
+                expected_revision: 1,
+                decision: decision("revoke"),
+                now_ms: 9,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        views2.handle(
+            &store2,
+            &vault_cfg,
+            "alice",
+            Request::RegisterVaultField {
+                view_id: view_a2.view_id.clone(),
+                field_name: "code".into(),
+                field_kind: ClientAppViewVaultFieldKind::Password,
+            },
+        ),
+        Err(Error::Conflict)
+    ));
+    assert!(views2.user_views.get("alice", &view_a2.view_id).is_none());
+    assert!(tracked_a2.is_cancelled());
+    let scope_b2 = AppViewVaultScope {
+        owner_id: "alice".into(),
+        installation_id: "installed".into(),
+        view_id: view_b2.view_id.clone(),
+        generation,
+    };
+    assert!(views2
+        .vault
+        .validate_handle_for_scope(&scope_b2, &handle_b2)
+        .is_err());
+    let mask_scope_b2 = VaultMaskScopeKey {
+        owner_id: "alice".into(),
+        installation_id: "installed".into(),
+        view_id: view_b2.view_id.clone(),
+    };
+    assert_eq!(
+        views2
+            .vault
+            .mask_vault_values_for_model(&mask_scope_b2, "Invalid storage-vault-secret-99"),
+        "Invalid storage-vault-secret-99"
+    );
+}
