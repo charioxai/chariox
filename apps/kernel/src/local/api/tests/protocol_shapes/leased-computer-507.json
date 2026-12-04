@@ -21,7 +21,7 @@
       }
     }
   ],
-  "local_protocol": 1024,
+  "local_protocol": 1027,
   "peer": [
     {
       "epoch": "epoch",

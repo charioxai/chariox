@@ -9,7 +9,7 @@ fn files_watch_1011_448_snapshot_and_hash() {
     let bytes = include_bytes!("files-watch-1011.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "80202c5a75df3a59857d11ac62dab255026a088fcb156f3915ac243fcd0b5c8c"
+        "f606169932208a4b2d6407f5926cb7bd0c6635e8a8f361a4ae6d881b93071f1b"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
