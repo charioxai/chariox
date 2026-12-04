@@ -183,6 +183,7 @@ mod event_follow;
 mod owner_vault;
 mod owner_view;
 mod pane_feed;
+mod person_assets;
 mod person_doc;
 mod person_inbox;
 mod totp;

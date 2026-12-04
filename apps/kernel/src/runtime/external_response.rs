@@ -390,6 +390,8 @@ response_policies! {
         PaneFeed,
         PersonInbox,
         PersonDocSynced,
+        PersonAssetChunk,
+        PersonAssetWritten,
         NotificationSubscriptions,
         NotificationSubscriptionTested,
         NotificationTrace,

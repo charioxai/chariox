@@ -1,3 +1,4 @@
+use super::assets::{self, AssetKind};
 use super::position::is_position;
 use serde_json::Value;
 
@@ -31,6 +32,12 @@ pub(crate) enum Target {
         theme: String,
         service: Option<String>,
         token: String,
+    },
+    /// `themes.<id>.assets.<fonts|cursors|tiles>.<name>`: a file of the theme.
+    ThemeAsset {
+        theme: String,
+        kind: AssetKind,
+        name: String,
     },
     Active,
     Override {
@@ -83,7 +90,8 @@ impl Target {
             Target::Theme { theme }
             | Target::ThemeName { theme }
             | Target::ThemeBase { theme }
-            | Target::ThemeToken { theme, .. } => Some(Element::Theme(theme.clone())),
+            | Target::ThemeToken { theme, .. }
+            | Target::ThemeAsset { theme, .. } => Some(Element::Theme(theme.clone())),
             Target::DockApp { device, app } | Target::DockPosition { device, app } => {
                 Some(Element::DockApp(*device, app.clone()))
             }
@@ -97,7 +105,9 @@ impl Target {
                 value.is_null() || value.is_string()
             }
             Target::DockPosition { .. } => value.as_str().is_some_and(is_position),
-            _ => true,
+            Target::ThemeToken { .. } | Target::Override { .. } => assets::token_fits(value),
+            Target::ThemeAsset { kind, .. } => kind.fits(value),
+            Target::Theme { .. } | Target::DockApp { .. } | Target::LayoutField { .. } => true,
         }
     }
 }
@@ -123,6 +133,11 @@ fn match_path(segments: &[&str]) -> Option<Target> {
             theme: owned(theme),
             service: Some(owned(service)),
             token: owned(token),
+        }),
+        ["themes", theme, "assets", kind, name] => Some(Target::ThemeAsset {
+            theme: owned(theme),
+            kind: AssetKind::of(kind)?,
+            name: owned(name),
         }),
         ["appearance", "active"] => Some(Target::Active),
         ["appearance", "overrides", theme, token] => Some(Target::Override {

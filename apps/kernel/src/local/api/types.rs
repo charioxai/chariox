@@ -717,4 +717,9 @@ pub use workspace::*;
 /// Local 1026 (relay peer unchanged): the person document. `SyncPersonDoc` → `PersonDocSynced` exchanges entries with
 /// the kernel's own copy in both directions, owner only (`not_owner`); the `person_doc` kernel resource carries the
 /// kernel's sequence; the unwired user config key `ui.theme` is gone (docs/PROTOCOL.md, "The person document").
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1026;
+/// Local 1031 (relay peer unchanged): the person's files. Theme files and image tokens are asset references
+/// `{sha256, size, type}`; `ReadPersonAsset` → `PersonAssetChunk` and `WritePersonAsset` → `PersonAssetWritten` move
+/// them in 1 MiB chunks with resume, owner only (`not_owner`), at most 64 MiB a file and 2 GiB in all;
+/// `PersonDocSynced.missing` names the files the kernel's document refers to that it lacks (docs/PROTOCOL.md,
+/// "Person assets").
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1031;

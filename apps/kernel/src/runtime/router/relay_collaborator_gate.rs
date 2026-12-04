@@ -38,7 +38,12 @@ impl CommandRouter {
             return Ok(());
         }
         // A client tries every kernel it is linked to and stops at this answer.
-        if matches!(request, LocalDaemonRequest::SyncPersonDoc(_)) {
+        if matches!(
+            request,
+            LocalDaemonRequest::SyncPersonDoc(_)
+                | LocalDaemonRequest::ReadPersonAsset(_)
+                | LocalDaemonRequest::WritePersonAsset(_)
+        ) {
             return Err(super::person_doc::not_owner());
         }
         Err(DaemonError::OwnershipAccessDenied {

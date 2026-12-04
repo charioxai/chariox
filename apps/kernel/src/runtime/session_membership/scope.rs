@@ -940,6 +940,8 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::OwnerView(_)
         | LocalDaemonRequest::GetPersonInbox(_)
         | LocalDaemonRequest::SyncPersonDoc(_)
+        | LocalDaemonRequest::ReadPersonAsset(_)
+        | LocalDaemonRequest::WritePersonAsset(_)
         | LocalDaemonRequest::SetInboxCardState(_)
         | LocalDaemonRequest::SetInboxMute(_)
         | LocalDaemonRequest::ListNotificationSubscriptions(_)

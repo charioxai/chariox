@@ -126,6 +126,7 @@ mod tests {
     mod history_trace_owner;
     mod metaagent_task_owner;
     mod native_interaction_owner;
+    mod person_assets;
     mod person_doc;
     mod prompt_input_history_owner;
     mod provider_run_read_owner;

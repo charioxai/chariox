@@ -1,3 +1,9 @@
+import {
+  isPersonDocAssetKind,
+  personDocAssetFits,
+  personDocTokenFits,
+  type PersonDocAssetKind,
+} from "./person-doc-assets.js"
 import { isPersonDocPosition } from "./person-doc-position.js"
 
 export type PersonDocOp = "set" | "add" | "remove"
@@ -10,6 +16,8 @@ export type PersonDocTarget =
   | { readonly kind: "theme-name"; readonly theme: string }
   | { readonly kind: "theme-base"; readonly theme: string }
   | { readonly kind: "theme-token"; readonly theme: string; readonly service: string | null; readonly token: string }
+  // `themes.<id>.assets.<fonts|cursors|tiles>.<name>`: a file of the theme.
+  | { readonly kind: "theme-asset"; readonly theme: string; readonly asset: PersonDocAssetKind; readonly name: string }
   | { readonly kind: "active" }
   | { readonly kind: "override"; readonly theme: string; readonly token: string }
   | { readonly kind: "dock-app"; readonly device: PersonDocDevice; readonly app: string }
@@ -35,6 +43,7 @@ export function personDocElement(target: PersonDocTarget): string | null {
     case "theme-name":
     case "theme-base":
     case "theme-token":
+    case "theme-asset":
       return `themes.${target.theme}`
     case "dock-app":
     case "dock-position":
@@ -54,7 +63,14 @@ export function personDocValueFits(target: PersonDocTarget, value: unknown): boo
       return value === null || typeof value === "string"
     case "dock-position":
       return isPersonDocPosition(value)
-    default:
+    case "theme-token":
+    case "override":
+      return personDocTokenFits(value)
+    case "theme-asset":
+      return personDocAssetFits(target.asset, value)
+    case "theme":
+    case "dock-app":
+    case "layout-field":
       return true
   }
 }
@@ -72,6 +88,9 @@ function matchPath(segments: readonly string[]): PersonDocTarget | null {
     }
     if (length === 6 && third === "tokens" && fourth === "services" && fifth !== undefined && sixth !== undefined) {
       return { kind: "theme-token", theme, service: fifth, token: sixth }
+    }
+    if (length === 5 && third === "assets" && isPersonDocAssetKind(fourth) && fifth !== undefined) {
+      return { kind: "theme-asset", theme, asset: fourth, name: fifth }
     }
     return null
   }

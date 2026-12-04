@@ -1,3 +1,4 @@
+import { isPersonAssetSha256 } from "./person-doc-assets.js"
 import { validatePersonDocEntry, type PersonDocEntry } from "./person-doc-entry.js"
 
 // Local 1026 (docs/PROTOCOL.md, "The person document"): one exchange with a kernel's copy, both
@@ -11,6 +12,9 @@ export interface PersonDocSynced {
   // The kernel's entries after `after`, less the ones the request brought, in the kernel's order.
   readonly entries: readonly PersonDocEntry[]
   readonly sequence: number
+  // Local 1031: the sha256 of each file the kernel's document refers to that it does not hold, sorted. Upload the
+  // ones this client has (`writePersonAssetRequest`), or read them first from another kernel that has them.
+  readonly missing: readonly string[]
 }
 
 // The kernel resource of the person document: sync when its sequence moves past the one this client synced.
@@ -59,13 +63,21 @@ export const PERSON_DOC_ENTRY_REFUSED = "person_doc_entry_refused"
 // The fields of a `PersonDocSynced` answer, each entry checked by the engine.
 export function readPersonDocSynced(answer: unknown): PersonDocSynced {
   if (typeof answer !== "object" || answer === null) throw new Error("PersonDocSynced is an object")
-  const { entries, sequence } = answer as { readonly entries?: unknown; readonly sequence?: unknown }
+  const { entries, sequence, missing } = answer as {
+    readonly entries?: unknown
+    readonly sequence?: unknown
+    readonly missing?: unknown
+  }
   if (!Number.isSafeInteger(sequence) || (sequence as number) < 0) {
     throw new Error("PersonDocSynced.sequence is a non-negative integer")
   }
   if (!Array.isArray(entries)) throw new Error("PersonDocSynced.entries is a list")
+  if (!Array.isArray(missing) || !missing.every(isPersonAssetSha256)) {
+    throw new Error("PersonDocSynced.missing lists sha256 hashes")
+  }
   return {
     sequence: sequence as number,
+    missing: [...missing],
     entries: entries.map((input, index) => {
       const checked = validatePersonDocEntry(input)
       if (!checked.ok) throw new Error(`PersonDocSynced entry ${index} refused (${checked.refusal}): ${checked.reason}`)

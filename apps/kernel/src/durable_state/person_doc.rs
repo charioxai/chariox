@@ -16,7 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 
 use super::{DurableKernelStateStore, DurableWriterRequest};
 use crate::error::DaemonError;
-use crate::person_doc::{merge, Entry};
+use crate::person_doc::{merge, resolve, Entry};
 
 pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
@@ -51,6 +51,8 @@ pub(crate) struct PersonDocMerged {
     pub(crate) unseen: Vec<Entry>,
     /// The newest sequence of this copy; 0 while it holds nothing.
     pub(crate) sequence: u64,
+    /// The sha256 of every file this copy's live entries refer to, after the merge.
+    pub(crate) referenced: BTreeSet<String>,
 }
 
 /// What an agent's appearance tool needs of this copy before it writes.
@@ -81,6 +83,9 @@ pub(super) enum PersonDocRequest {
     AgentView {
         agent_id: String,
         response: mpsc::Sender<Result<PersonDocAgentView, String>>,
+    },
+    Referenced {
+        response: mpsc::Sender<Result<BTreeSet<String>, String>>,
     },
 }
 
@@ -133,6 +138,20 @@ impl DurableKernelStateStore {
     }
 }
 
+impl DurableKernelStateStore {
+    /// The sha256 of every file this copy's live entries refer to: the files the asset sweep keeps.
+    pub(crate) fn person_doc_referenced_assets(&self) -> Result<BTreeSet<String>, DaemonError> {
+        let (response, receiver) = mpsc::channel();
+        self.writer
+            .enqueue(DurableWriterRequest::PersonDoc(Box::new(
+                PersonDocRequest::Referenced { response },
+            )))?;
+        super::await_writer_response(receiver)
+            .map_err(|error| state_error(error.to_string()))?
+            .map_err(state_error)
+    }
+}
+
 pub(super) fn execute(connection: &mut Connection, request: PersonDocRequest) {
     match request {
         PersonDocRequest::Merge {
@@ -158,6 +177,10 @@ pub(super) fn execute(connection: &mut Connection, request: PersonDocRequest) {
             let result = agent_view(connection, &agent_id).map_err(|error| error.0);
             let _ = response.send(result);
         }
+        PersonDocRequest::Referenced { response } => {
+            let result = referenced(connection).map_err(|error| error.0);
+            let _ = response.send(result);
+        }
     }
 }
 
@@ -179,7 +202,8 @@ fn record_agent_change(
     Ok(())
 }
 
-fn agent_view(connection: &Connection, agent_id: &str) -> Result<PersonDocAgentView, StoreError> {
+/// Every entry this copy holds, in sequence order.
+fn held_entries(connection: &Connection) -> Result<Vec<Entry>, StoreError> {
     let mut statement =
         connection.prepare("SELECT entry_json FROM person_doc_entries ORDER BY sequence")?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
@@ -187,6 +211,15 @@ fn agent_view(connection: &Connection, agent_id: &str) -> Result<PersonDocAgentV
     for row in rows {
         entries.push(held_entry(&row?)?);
     }
+    Ok(entries)
+}
+
+fn referenced(connection: &Connection) -> Result<BTreeSet<String>, StoreError> {
+    Ok(resolve(&held_entries(connection)?).asset_hashes())
+}
+
+fn agent_view(connection: &Connection, agent_id: &str) -> Result<PersonDocAgentView, StoreError> {
+    let entries = held_entries(connection)?;
     let replica = connection.query_row(
         "SELECT replica FROM person_doc_replica WHERE id = 1",
         [],
@@ -268,6 +301,7 @@ fn merge_and_read(
         stored,
         unseen,
         sequence: u64::try_from(sequence).unwrap_or_default(),
+        referenced: referenced(transaction)?,
     })
 }
 

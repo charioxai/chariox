@@ -528,6 +528,12 @@ impl CommandRouter {
             LocalDaemonRequest::SyncPersonDoc(request) => {
                 boxed_handler(|| async move { self.sync_person_doc(&command, request) })
             }
+            LocalDaemonRequest::ReadPersonAsset(request) => {
+                boxed_handler(|| async move { self.read_person_asset(&command, request).await })
+            }
+            LocalDaemonRequest::WritePersonAsset(request) => {
+                boxed_handler(|| async move { self.write_person_asset(&command, request).await })
+            }
             LocalDaemonRequest::SetInboxCardState(request) => boxed_handler(|| async move {
                 crate::runtime::person_inbox::execute_set_inbox_card_state(
                     &self.runtime_state,

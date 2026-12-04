@@ -1,3 +1,4 @@
+import { personDocReferencedHash } from "./person-doc-assets.js"
 import type { PersonDocEntry } from "./person-doc-entry.js"
 import type { PersonDocJson } from "./person-doc-json.js"
 import { mergePersonDocEntries } from "./person-doc-merge.js"
@@ -17,6 +18,12 @@ export interface ResolvedPersonDocTheme {
   readonly tokens: {
     readonly global: PersonDocValues
     readonly services: Readonly<Record<string, PersonDocValues>>
+  }
+  // The theme's files by name: fonts `{family, file, weight?}`, cursors `{file, hotspot}`, tiles a reference per app.
+  readonly assets: {
+    readonly fonts: PersonDocValues
+    readonly cursors: PersonDocValues
+    readonly tiles: PersonDocValues
   }
 }
 
@@ -95,10 +102,13 @@ function buildDocument(
     switch (target.kind) {
       case "theme-name":
       case "theme-base":
-      case "theme-token": {
+      case "theme-token":
+      case "theme-asset": {
         const theme = themes.get(target.theme)
         if (theme === undefined) break
-        if (target.kind === "theme-token") {
+        if (target.kind === "theme-asset") {
+          theme.assets[target.asset].set(target.name, value)
+        } else if (target.kind === "theme-token") {
           const tokens = target.service === null ? theme.global : mapIn(theme.services, target.service)
           tokens.set(target.token, value)
         } else if (target.kind === "theme-name") {
@@ -142,6 +152,7 @@ interface ThemeDraft {
   base?: string
   readonly global: Map<string, PersonDocJson>
   readonly services: Map<string, Map<string, PersonDocJson>>
+  readonly assets: Readonly<Record<"fonts" | "cursors" | "tiles", Map<string, PersonDocJson>>>
 }
 
 interface LayoutDraft {
@@ -150,7 +161,7 @@ interface LayoutDraft {
 }
 
 function themeDraft(): ThemeDraft {
-  return { global: new Map(), services: new Map() }
+  return { global: new Map(), services: new Map(), assets: { fonts: new Map(), cursors: new Map(), tiles: new Map() } }
 }
 
 function layoutDraft(): LayoutDraft {
@@ -175,6 +186,11 @@ function finishTheme(theme: ThemeDraft): ResolvedPersonDocTheme {
       global: Object.fromEntries(theme.global),
       services: Object.fromEntries([...theme.services].map(([service, tokens]) => [service, Object.fromEntries(tokens)])),
     },
+    assets: {
+      fonts: Object.fromEntries(theme.assets.fonts),
+      cursors: Object.fromEntries(theme.assets.cursors),
+      tiles: Object.fromEntries(theme.assets.tiles),
+    },
   }
 }
 
@@ -183,4 +199,23 @@ function finishLayout(layout: LayoutDraft): ResolvedPersonDocLayout {
     ...Object.fromEntries(layout.fields),
     dock: { apps: Object.fromEntries(layout.apps) },
   }
+}
+
+// The sha256 of every file this document refers to, sorted: its themes' image tokens and files, and the image
+// overrides. A client holds the active theme's; a kernel holds all of them and names the ones it lacks in
+// `PersonDocSynced.missing`.
+export function personDocAssetHashes(document: ResolvedPersonDoc): string[] {
+  const values: PersonDocJson[] = []
+  for (const theme of Object.values(document.themes)) {
+    values.push(...Object.values(theme.tokens.global))
+    for (const tokens of Object.values(theme.tokens.services)) values.push(...Object.values(tokens))
+    for (const files of Object.values(theme.assets)) values.push(...Object.values(files))
+  }
+  for (const tokens of Object.values(document.appearance.overrides)) values.push(...Object.values(tokens))
+  const hashes = new Set<string>()
+  for (const value of values) {
+    const hash = personDocReferencedHash(value)
+    if (hash !== null) hashes.add(hash)
+  }
+  return [...hashes].sort()
 }

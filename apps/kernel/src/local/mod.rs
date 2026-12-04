@@ -1,4 +1,3 @@
-pub use api::SyncPersonDocRequest;
 pub use api::{
     AgentContextUsage, AgentExecutionRoute, AgentModelUsage, AgentUsageSnapshot,
     GetAgentUsageSnapshotRequest, GetProviderUsageSnapshotRequest, ProviderUsageAccount,
@@ -44,6 +43,10 @@ pub use api::{
     OwnerViewBrowser, OwnerViewLatency, OwnerViewPane, OwnerViewPaneTotals, OwnerViewPath,
     OwnerViewRequest, OwnerViewRows, OwnerViewSnapshot, OwnerViewSnapshotSource, OwnerViewViewer,
     OwnerViewViewerKind, OwnerViewWatcher,
+};
+pub use api::{
+    ReadPersonAssetRequest, SyncPersonDocRequest, WritePersonAssetRequest,
+    PERSON_ASSETS_MAX_TOTAL_BYTES, PERSON_ASSET_CHUNK_BYTES, PERSON_ASSET_MAX_BYTES,
 };
 mod api;
 #[doc(hidden)]
