@@ -286,6 +286,7 @@ fn collect_candidates(
                     }
                     candidates.push(NativeSkillCandidate { name: metadata.name, description: metadata.description, skill_file: file,
                         exposure: NativeSkillExposure::Unverified, supports_load_ack: false, observed_body_digest: None,
+                        built_in_body: None,
                         discovery_error: Some("directory candidate; effective harness exposure and precedence have not been confirmed".into()), plugin: None });
                 }
             }

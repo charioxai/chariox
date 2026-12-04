@@ -726,12 +726,19 @@ fn verified_native_source(
     let digest = details.manifest_digest.ok_or_else(|| {
         skill_error("native source files are unavailable; refresh Details before importing")
     })?;
-    let root = details
-        .root
-        .ok_or_else(|| skill_error("native source root is unavailable"))?;
+    let payload = if let Some(root) = details.root {
+        crate::skill::service::VerifiedNativeSkillPayload::Directory(root)
+    } else if let Some(package) = details.built_in_package {
+        crate::skill::service::VerifiedNativeSkillPayload::BuiltIn {
+            package,
+            locator: "built-in".into(),
+        }
+    } else {
+        return Err(skill_error("native source root is unavailable"));
+    };
     Ok(crate::skill::service::VerifiedNativeSkillSource {
         selection: selection.clone(),
-        root,
+        payload,
         digest,
         source_machine: Some(host_machine_id.to_string()),
     })
