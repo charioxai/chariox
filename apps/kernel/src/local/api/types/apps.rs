@@ -596,7 +596,7 @@ pub struct AppInboxRouteSummary {
     pub delivered: u64,
     pub failed: u64,
     pub expired: u64,
-    /// Protocol 1023: delivery attempts refused with retryable backpressure because the inbox was
+    /// Protocol 1024: delivery attempts refused with retryable backpressure because the inbox was
     /// full (each retry attempted while full increments this counter).
     #[serde(default)]
     pub overflow_rejected: u64,
