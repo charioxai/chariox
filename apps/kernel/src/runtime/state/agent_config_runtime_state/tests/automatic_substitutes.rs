@@ -105,7 +105,8 @@ impl FailingTurn {
             .get_agent(&self.agent_id)
             .unwrap();
         let turn = run.turn_substitute().expect("the run is a substitute's");
-        assert_eq!(turn.prompt_id, self.prompt_id);
+        assert_eq!(turn.prompt_id, TurnSubstitute::turn_of(&prompt));
+        assert!(turn.serves(&prompt));
         assert_eq!(
             turn.tried.last(),
             agent.substitutes().get(substitute_index),
@@ -673,6 +674,148 @@ async fn a_failed_workflow_turn_reruns_without_failing_its_workflow_run() {
     assert_ne!(
         workflow_run.status(),
         crate::session::WorkflowRunStatus::Failed
+    );
+}
+
+#[tokio::test]
+async fn a_failed_workflow_turn_keeps_its_output_follow_up_on_the_substitute_run() {
+    let turn = failing_turn_with(
+        &[("dev-stub", SUBSTITUTE_A, None)],
+        true,
+        "dev-stub",
+        crate::config::DaemonConfig::for_tests(),
+    )
+    .await;
+    let prompt = turn.active_prompt().expect("workflow turn is active");
+    let workflow_run_id = prompt
+        .workflow_run_id()
+        .expect("workflow run id")
+        .to_string();
+    let workflow_node_run_id = prompt
+        .workflow_node_run_id()
+        .expect("workflow node run id")
+        .to_string();
+    {
+        let mut sessions = turn.runtime.owned.session_store.write();
+        sessions
+            .prepare_workflow_turn(
+                &turn.session_id,
+                &workflow_run_id,
+                &workflow_node_run_id,
+                format!("workflow-ack:{workflow_node_run_id}"),
+                "review this change".to_string(),
+                None,
+                None,
+            )
+            .expect("workflow turn should prepare");
+        sessions
+            .start_workflow_node_run(&turn.session_id, &workflow_run_id, &workflow_node_run_id)
+            .expect("workflow node run should start");
+    }
+
+    turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await;
+
+    let substitute_id = turn
+        .live_run()
+        .expect("the substitute rerun is live")
+        .id()
+        .to_string();
+    assert_ne!(substitute_id, turn.failed_run_id);
+
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &substitute_id,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("substitute-without-output".to_string()),
+                    bytes: b"Done without structured output.".to_vec(),
+                }],
+                completions: vec![crate::provider::ProviderAssistantCompletion {
+                    message_id: "substitute-without-output".to_string(),
+                    completed_at_ms: crate::session::unix_epoch_ms(),
+                }],
+                prompt_completed: false,
+                ..crate::provider::ProviderPromptSignalBatch::default()
+            },
+        )
+        .await
+        .expect("plain completion should be accepted while output drains");
+    tokio::time::sleep(std::time::Duration::from_millis(
+        crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 75,
+    ))
+    .await;
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &substitute_id,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                prompt_completed: true,
+                ..crate::provider::ProviderPromptSignalBatch::default()
+            },
+        )
+        .await
+        .expect("quiet drain should dispatch the output follow-up");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let follow_up = loop {
+        if let Some(active) = turn.active_prompt().filter(|active| {
+            active
+                .id()
+                .starts_with(crate::app::workflow_output_follow_up::FOLLOW_UP_PREFIX)
+                && active.durable_delivery_provider_run_id().is_some()
+        }) {
+            break active;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the output follow-up was never dispatched; active={:?}",
+            turn.active_prompt().map(|p| (
+                p.id().to_string(),
+                p.durable_delivery_provider_run_id().map(str::to_string)
+            ))
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+
+    assert_eq!(
+        follow_up.workflow_node_run_id(),
+        Some(workflow_node_run_id.as_str())
+    );
+    assert_eq!(
+        follow_up.durable_delivery_provider_run_id(),
+        Some(substitute_id.as_str()),
+        "the output follow-up must stay on the rerun substitute run"
+    );
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&substitute_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Running,
+        "the rerun substitute run must not be retired for the node's own output follow-up"
+    );
+    let agent_runs: Vec<_> = turn
+        .runtime
+        .owned
+        .provider_store
+        .list_runs()
+        .into_iter()
+        .filter(|run| run.agent_instance_id() == Some(turn.agent_id.as_str()))
+        .collect();
+    assert_eq!(
+        agent_runs.len(),
+        2,
+        "one provider run after the rerun (failed primary + one substitute): {:?}",
+        agent_runs
+            .iter()
+            .map(|r| (r.id().to_string(), r.model().to_string(), r.state()))
+            .collect::<Vec<_>>()
     );
 }
 

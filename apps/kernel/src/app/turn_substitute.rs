@@ -42,7 +42,7 @@ impl DaemonApp {
         self.turn_substitute_launch = Some(TurnSubstituteLaunch {
             agent_id: agent_id.to_string(),
             turn: TurnSubstitute {
-                prompt_id: prompt.id().to_string(),
+                prompt_id: TurnSubstitute::turn_of(prompt),
                 tried,
             },
             profile,
