@@ -744,3 +744,72 @@ async fn a_start_confirmed_while_a_list_waits_for_an_ask_is_not_asked_again() {
     );
     assert_eq!(target.asks.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn overlapping_list_does_not_wait_on_unrelated_silent_peer_probes() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let mut ids = (0..=PLACED_STATE_ASKS)
+        .map(|_| open_held(&first, home.path(), "true", None))
+        .collect::<Vec<_>>();
+    for id in &ids {
+        queued(&first, id).await;
+    }
+    ids.sort();
+    let responsive = ids.pop().unwrap();
+    for silent_id in &ids {
+        let target = Arc::new(SecondKernel {
+            service: limited(0, u64::MAX / 2),
+            cwd: away.path().to_path_buf(),
+            refuse: false,
+            silent: true,
+        });
+        first.place("room", silent_id, "kernel-a", target).unwrap();
+    }
+    let answering = limited(0, u64::MAX / 2);
+    let responsive_target = Arc::new(SecondKernel {
+        service: answering.clone(),
+        cwd: away.path().to_path_buf(),
+        refuse: false,
+        silent: false,
+    });
+    first
+        .place("room", &responsive, "kernel-a", responsive_target)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !answering
+            .list("room")
+            .iter()
+            .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+            || first
+                .list("room")
+                .iter()
+                .any(|exec| exec.state != ExecState::Running)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("every launch is taken by its other kernel");
+
+    // Start an earlier list that locks all 8 silent peer probes for PLACED_STATE_WAIT.
+    let first_list = first.clone();
+    let background = tokio::spawn(async move { first_list.list_with_placed("room").await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // An overlapping list with a tight caller deadline shorter than PLACED_STATE_WAIT
+    // must still observe the responsive 9th placement's hold promptly.
+    let tight_deadline = Duration::from_secs(2);
+    assert!(tight_deadline < PLACED_STATE_WAIT);
+    let listed = tokio::time::timeout(tight_deadline, first.list_with_placed("room"))
+        .await
+        .expect("overlapping list must not time out waiting behind unrelated silent peer probes");
+    assert!(
+        listed.iter().any(|exec| {
+            exec.exec_id == responsive && matches!(exec.state, ExecState::Queued { .. })
+        }),
+        "responsive hold must be named: {listed:?}"
+    );
+    background.abort();
+}
