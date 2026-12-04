@@ -1016,7 +1016,31 @@
   },
   {
     "name": "room.archive",
-    "description": "Archive a Room, as Archive in its menu does; the person restores it from the archive. room is an id or a name; machine is a kernel id or name.",
+    "description": "Archive a Room, as Archive in its menu does; it is listed in Settings > Archived Rooms, where room.restore brings it back. room is an id or a name; machine is a kernel id or name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "room"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.restore",
+    "description": "Restore an archived Room with its agents, as Restore on its row in Settings > Archived Rooms does. room is an id or a name of an archived Room; machine is a kernel id or name.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1215,6 +1239,7 @@
             "apps",
             "accounts",
             "dictation",
+            "archived",
             "extensions",
             "skills",
             "slices"

@@ -87,7 +87,7 @@ fn answer_ok(call_id: &str, value: Value) -> AnswerUiActionRequest {
 #[test]
 fn the_shell_catalogue_parses_with_unique_names() {
     let names: BTreeSet<&str> = catalogue().iter().map(|action| action.name.as_str()).collect();
-    assert_eq!(catalogue().len(), 66);
+    assert_eq!(catalogue().len(), 67);
     assert_eq!(names.len(), catalogue().len(), "every catalogue name is unique");
 }
 
@@ -103,6 +103,8 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
         "workflow.open", "environment.open", "settings.open", "shortcuts.open", "bar.fixed", "headers.show",
         // Owner 12-04: an agent's settings are an ordinary owner action, not the person's alone.
         "agent.setting",
+        // Owner 12-04 (Q3): an archived Room comes back from Settings > Archived Rooms.
+        "room.restore",
     ] {
         assert!(names.contains(name), "{name} is in the catalogue");
     }
