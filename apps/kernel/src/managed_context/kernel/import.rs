@@ -1378,11 +1378,13 @@ fn probe_runtime_version(
         &mut child,
         &run,
         "probe target runtime version",
-        &root,
+        &TreeBudget {
+            root: &root,
+            maximum_bytes: MAX_RUNTIME_PROBE_BYTES,
+            maximum_entries: MAX_RUNTIME_PROBE_ENTRIES,
+            allow_python_venv_symlink: false,
+        },
         RUNTIME_PROBE_TIMEOUT,
-        MAX_RUNTIME_PROBE_BYTES,
-        MAX_RUNTIME_PROBE_ENTRIES,
-        false,
     )?;
     let stdout = read_bounded_regular_file(
         &stdout_path,
@@ -1469,11 +1471,13 @@ fn run_install_command(
         &mut child,
         &run,
         operation,
-        budget_root,
+        &TreeBudget {
+            root: budget_root,
+            maximum_bytes: MAX_MATERIALIZED_CONTEXT_BYTES,
+            maximum_entries: MAX_MATERIALIZED_CONTEXT_ENTRIES,
+            allow_python_venv_symlink: true,
+        },
         INSTALL_TIMEOUT,
-        MAX_MATERIALIZED_CONTEXT_BYTES,
-        MAX_MATERIALIZED_CONTEXT_ENTRIES,
-        true,
     )?;
     if !status.success() {
         return Err(import_error(format!("{operation} failed")));
@@ -1537,15 +1541,31 @@ fn create_private_output_file(path: &Path) -> Result<File, DaemonError> {
         .map_err(|error| import_io_error("create runtime probe output", error))
 }
 
+/// The tree a child process writes into and what it may grow to while it runs.
+struct TreeBudget<'a> {
+    root: &'a Path,
+    maximum_bytes: u64,
+    maximum_entries: u64,
+    allow_python_venv_symlink: bool,
+}
+
+impl TreeBudget<'_> {
+    fn ensure(&self) -> Result<(), DaemonError> {
+        ensure_tree_within_limits(
+            self.root,
+            self.maximum_bytes,
+            self.maximum_entries,
+            self.allow_python_venv_symlink,
+        )
+    }
+}
+
 fn wait_for_child(
     child: &mut Child,
     run: &crate::runtime::process_resources::Run,
     operation: &'static str,
-    budget_root: &Path,
+    budget: &TreeBudget<'_>,
     timeout: Duration,
-    maximum_bytes: u64,
-    maximum_entries: u64,
-    allow_python_venv_symlink: bool,
 ) -> Result<ExitStatus, DaemonError> {
     let started = std::time::Instant::now();
     loop {
@@ -1562,12 +1582,7 @@ fn wait_for_child(
                 let status = child
                     .bounded_wait()
                     .map_err(|error| import_io_error(operation, error))?;
-                ensure_tree_within_limits(
-                    budget_root,
-                    maximum_bytes,
-                    maximum_entries,
-                    allow_python_venv_symlink,
-                )?;
+                budget.ensure()?;
                 return Ok(status);
             }
             Ok(false) => {}
@@ -1576,12 +1591,7 @@ fn wait_for_child(
                 return Err(import_io_error(operation, error));
             }
         }
-        if let Err(error) = ensure_tree_within_limits(
-            budget_root,
-            maximum_bytes,
-            maximum_entries,
-            allow_python_venv_symlink,
-        ) {
+        if let Err(error) = budget.ensure() {
             terminate_child_tree(child, run);
             return Err(error);
         }
@@ -2108,11 +2118,13 @@ mod tests {
             &mut cleanup.0,
             &run,
             "test exited parent",
-            &root,
+            &TreeBudget {
+                root: &root,
+                maximum_bytes: 1024 * 1024,
+                maximum_entries: 100,
+                allow_python_venv_symlink: false,
+            },
             Duration::from_secs(5),
-            1024 * 1024,
-            100,
-            false,
         )
         .unwrap();
         assert!(status.success());
