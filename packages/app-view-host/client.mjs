@@ -1,7 +1,18 @@
-import { serveCalls } from './call-bridge.mjs';
+import {
+  BEFORE_UPDATE,
+  DEFAULT_PREPARE_DEADLINE_MS,
+  FOOTER_ACTION,
+  HANDOFF_ABORT,
+  HANDOFF_INPUT,
+  HANDOFF_RESTORE,
+  NAVIGATE,
+  normalizeExternalFilesPayload,
+  sendHostEvent,
+  serveCalls,
+} from './call-bridge.mjs';
 
-// Shared by Web and the future TUI default-browser host. The verified frontend bytes attach to the static host;
-// `call(method, input)` is the client's own authority over the App's backend, served to the page over a private port.
+// Shared by Web and Desktop hosts. The verified frontend bytes attach to the static host;
+// `call(method, input, options?)` is the client's own authority over the App's backend, served to the page over a private port.
 export function mountAppView(container, { hostUrl, bundle, trust, call, timeoutMs = 10000 }) {
   if (typeof call !== 'function') throw new Error('An App view needs the call that serves its backend');
   // The container may sit in a window the page popped out; its messages arrive there, not here.
@@ -12,13 +23,51 @@ export function mountAppView(container, { hostUrl, bundle, trust, call, timeoutM
   host.style.cssText = 'display:block;width:100%;height:100%;border:0';
   const channel = new MessageChannel();
   let finish, stopServing = () => {};
+  let mounted = false, closed = false;
+  const pendingEvents = [];
+  let sendChain = Promise.resolve();
+
+  const rejectPending = reason => {
+    for (const item of pendingEvents.splice(0)) item.reject(reason);
+  };
+  const enqueueSend = event => {
+    const run = async () => {
+      if (closed) throw Object.assign(new Error('App view closed'), { code: 'VIEW_CLOSED' });
+      if (event?.type === HANDOFF_ABORT && typeof event.handoff_id === 'string') {
+        stopServing.abortHandoff?.(event.handoff_id);
+      }
+      await sendHostEvent(channel.port1, event);
+    };
+    const next = sendChain.then(run, run);
+    sendChain = next.catch(() => { /* keep send chain alive for subsequent callers */ });
+    return next;
+  };
+  const send = event => {
+    if (closed) return Promise.reject(Object.assign(new Error('App view closed'), { code: 'VIEW_CLOSED' }));
+    if (!mounted) {
+      return new Promise((resolve, reject) => {
+        pendingEvents.push({ event, resolve, reject });
+      });
+    }
+    return enqueueSend(event);
+  };
+
   const ready = new Promise((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => finish(new Error('App host did not mount')), timeoutMs);
     finish = error => {
       if (settled) return; settled = true;
       clearTimeout(timer); view.removeEventListener('message', attached);
-      if (error) { stopServing(); channel.port1.close(); channel.port2.close(); host.remove(); reject(error); } else resolve();
+      if (error) {
+        closed = true;
+        rejectPending(error);
+        stopServing(); channel.port1.close(); channel.port2.close(); host.remove();
+        reject(error);
+      } else {
+        mounted = true;
+        for (const item of pendingEvents.splice(0)) enqueueSend(item.event).then(item.resolve, item.reject);
+        resolve();
+      }
     };
     const attached = event => {
       if (event.source !== host.contentWindow || event.origin !== url.origin || event.data?.type !== 'chariox.app-host.ready') return;
@@ -33,5 +82,52 @@ export function mountAppView(container, { hostUrl, bundle, trust, call, timeoutM
     });
     container.append(host);
   });
-  return { ready, close: () => { finish(new Error('App view closed')); stopServing(); channel.port1.close(); host.remove(); } };
+
+  return {
+    ready,
+    send,
+    sendFooterAction: ({ id, pressed }) => send(pressed !== undefined ? { type: FOOTER_ACTION, id, pressed } : { type: FOOTER_ACTION, id }),
+    navigate: ({ route, params = {} }) => send({ type: NAVIGATE, route, params }),
+    sendExternalFiles: payload => {
+      try {
+        return send(normalizeExternalFilesPayload(payload));
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    },
+    requestBeforeUpdate: ({ handoffId, generation, nextGeneration = null, deadlineMs = DEFAULT_PREPARE_DEADLINE_MS }) => send({
+      type: BEFORE_UPDATE,
+      handoff_id: handoffId,
+      generation,
+      next_generation: nextGeneration,
+      deadline_ms: deadlineMs,
+    }),
+    restoreHandoff: ({ handoffId, entityId, baseRevision, draft = null, draftRef = null, sha256, draftLocalStep, settledSteps, terminalOutcome }) => send({
+      type: HANDOFF_RESTORE,
+      handoff_id: handoffId,
+      entity_id: entityId,
+      base_revision: baseRevision,
+      draft,
+      draft_ref: draftRef,
+      ...(sha256 !== undefined ? { sha256 } : {}),
+      ...(draftLocalStep !== undefined ? { draft_local_step: draftLocalStep } : {}),
+      ...(settledSteps !== undefined ? { settled_steps: settledSteps } : {}),
+      ...(terminalOutcome !== undefined ? { terminal_outcome: terminalOutcome } : {}),
+    }),
+    sendHandoffInput: ({ handoffId, seq, payload }) => send({
+      type: HANDOFF_INPUT,
+      handoff_id: handoffId,
+      seq,
+      payload,
+    }),
+    abortHandoff: handoffId => send({ type: HANDOFF_ABORT, handoff_id: handoffId }),
+    close: () => {
+      closed = true;
+      rejectPending(Object.assign(new Error('App view closed'), { code: 'VIEW_CLOSED' }));
+      finish(new Error('App view closed'));
+      stopServing();
+      channel.port1.close();
+      host.remove();
+    },
+  };
 }
