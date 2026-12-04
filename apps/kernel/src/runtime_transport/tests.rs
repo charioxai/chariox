@@ -2811,4 +2811,45 @@ async fn md3_transport_disconnect_fences_input_queued_behind_vault_barrier() {
     state.shutdown_cleanup().await.unwrap();
 }
 
+#[tokio::test]
+async fn stalled_tcp_websocket_handshake_closes_socket_after_timeout() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap(),
+    ));
+    let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+        app,
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    ));
+    let runtime = Arc::new(KernelTransportRuntime::new(router.transport_health_store()));
+    let admission = InboundRequestAdmission::new(process_inbound_request_limit());
+
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (server_stream, _) = listener.accept().await.unwrap();
+    let handler = tokio::spawn(handle_kernel_connection(
+        runtime,
+        Arc::clone(&router),
+        admission,
+        KernelLocalAuth::Unconfigured,
+        server_stream,
+    ));
+
+    let finished = timeout(Duration::from_secs(12), handler).await;
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+    assert!(
+        finished.is_ok(),
+        "stalled TCP WebSocket handshake leaked socket past handshake timeout"
+    );
+    assert!(finished.unwrap().unwrap().is_err());
+    let mut byte = [0_u8; 1];
+    let eof = timeout(Duration::from_secs(2), client.read(&mut byte)).await;
+    assert!(
+        matches!(eof, Ok(Ok(0))),
+        "client did not observe EOF after stalled TCP handshake timeout: {eof:?}"
+    );
+}
+
 mod provider_account_portability;

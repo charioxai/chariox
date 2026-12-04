@@ -80,6 +80,7 @@ const RELAY_DISCOVERY_INTERVAL_TICKS: u64 = 150;
 const ROOM_LIST_INTERVAL_TICKS: u64 = 100;
 const DURABLE_SNAPSHOT_POLL_INTERVAL_MS: u64 = 5_000;
 const WEBSOCKET_PING_INTERVAL_MS: u64 = 5_000;
+pub(super) const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_KERNEL_LOCAL_AUTH_TOKEN_BYTES: u64 = 8 * 1024;
 pub const KERNEL_LOCAL_AUTH_TOKEN_ENV: &str = "CHARIOX_KERNEL_LOCAL_AUTH_TOKEN";
 pub const KERNEL_LOCAL_AUTH_TOKEN_FILE_ENV: &str = "CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE";
@@ -1007,42 +1008,49 @@ async fn handle_kernel_connection(
     );
     let mut local_credential = None;
     let mut agent_holder = None;
-    let socket = accept_hdr_async(
-        stream,
-        |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-            // Browsers reach the kernel through the relay, never over loopback.
-            if request.headers().contains_key("origin") {
-                let mut error = ErrorResponse::new(Some("Forbidden".to_string()));
-                *error.status_mut() = StatusCode::FORBIDDEN;
-                return Err(error);
-            }
-            let authorization = request.headers().get("authorization");
-            if peer_addr.is_some_and(|address| address.ip().is_loopback()) {
-                agent_holder = authorization
-                    .and_then(|header| header.to_str().ok())
-                    .and_then(|authorization| agent_cli::admit(&router, authorization));
-                if agent_holder.is_some() {
-                    return Ok(response);
+    let socket = tokio::time::timeout(
+        WEBSOCKET_HANDSHAKE_TIMEOUT,
+        accept_hdr_async(
+            stream,
+            |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+                // Browsers reach the kernel through the relay, never over loopback.
+                if request.headers().contains_key("origin") {
+                    let mut error = ErrorResponse::new(Some("Forbidden".to_string()));
+                    *error.status_mut() = StatusCode::FORBIDDEN;
+                    return Err(error);
                 }
-            }
-            let Some(credential) = local_auth.admit(authorization) else {
-                local_auth.record(
-                    if request.headers().contains_key("authorization") {
-                        local_auth::KernelLocalCredential::Wrong
-                    } else {
-                        local_auth::KernelLocalCredential::Missing
-                    },
-                    peer_addr,
-                );
-                let mut error = ErrorResponse::new(Some(unauthorized_message.clone()));
-                *error.status_mut() = StatusCode::UNAUTHORIZED;
-                return Err(error);
-            };
-            local_credential = Some(credential);
-            Ok(response)
-        },
+                let authorization = request.headers().get("authorization");
+                if peer_addr.is_some_and(|address| address.ip().is_loopback()) {
+                    agent_holder = authorization
+                        .and_then(|header| header.to_str().ok())
+                        .and_then(|authorization| agent_cli::admit(&router, authorization));
+                    if agent_holder.is_some() {
+                        return Ok(response);
+                    }
+                }
+                let Some(credential) = local_auth.admit(authorization) else {
+                    local_auth.record(
+                        if request.headers().contains_key("authorization") {
+                            local_auth::KernelLocalCredential::Wrong
+                        } else {
+                            local_auth::KernelLocalCredential::Missing
+                        },
+                        peer_addr,
+                    );
+                    let mut error = ErrorResponse::new(Some(unauthorized_message.clone()));
+                    *error.status_mut() = StatusCode::UNAUTHORIZED;
+                    return Err(error);
+                };
+                local_credential = Some(credential);
+                Ok(response)
+            },
+        ),
     )
     .await
+    .map_err(|_| DaemonError::LocalTransport {
+        operation: "accept kernel websocket handshake",
+        message: "timed out waiting for websocket upgrade request".to_string(),
+    })?
     .map_err(|error| DaemonError::LocalTransport {
         operation: "accept kernel websocket handshake",
         message: error.to_string(),

@@ -36,6 +36,12 @@ impl OpenCodeEventSubscription {
     }
 }
 
+impl Drop for OpenCodeEventSubscription {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl OpenCodeClient {
     pub fn subscribe_events(&self) -> Result<OpenCodeEventSubscription, DaemonError> {
         let address = self.base_url.strip_prefix("http://").ok_or_else(|| {

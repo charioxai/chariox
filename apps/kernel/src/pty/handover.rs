@@ -37,6 +37,7 @@ enum Gate {
     Open,
     HoldRequested,
     Held,
+    Stopped,
     Finished,
 }
 
@@ -56,7 +57,8 @@ impl ReaderGate {
     }
 
     /// Reader side, between reads: wait here while a hot reload holds the output.
-    pub(crate) fn checkpoint(&self) {
+    /// Returns `false` once the owner stopped the reader.
+    pub(crate) fn checkpoint(&self) -> bool {
         let mut state = self.lock();
         if *state == Gate::HoldRequested {
             *state = Gate::Held;
@@ -68,6 +70,15 @@ impl ReaderGate {
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+        *state != Gate::Stopped
+    }
+
+    pub(crate) fn stop(&self) {
+        let mut state = self.lock();
+        if *state != Gate::Finished {
+            *state = Gate::Stopped;
+        }
+        self.changed.notify_all();
     }
 
     pub(crate) fn finish(&self) {
@@ -277,7 +288,7 @@ mod reader_gate_tests {
         let reader_gate = Arc::clone(&gate);
         let (resumed, received) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
-            reader_gate.checkpoint();
+            assert!(reader_gate.checkpoint());
             resumed.send(()).unwrap();
         });
         assert!(gate.wait_held(Duration::from_secs(2)));
