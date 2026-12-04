@@ -58,10 +58,16 @@ pub(crate) fn projected_session_state_response(
         caller_user_id,
         Some(runtime_state.durable_state_store()),
     )?;
-    let redacted_session = session.redacted_for_user_with_workflow_history(
+    let mut redacted_session = session.redacted_for_user_with_workflow_history(
         caller_user_id,
         runtime_state.durable_state_store(),
     )?;
+    let mut projected_agents = redacted_session.agents().to_vec();
+    crate::runtime::projection::apply_runtime_activity_to_agents(
+        &mut projected_agents,
+        &agent_activity,
+    );
+    redacted_session.set_agents(projected_agents);
     Ok(LocalDaemonResponse::SessionState {
         room_workflows,
         agent_activity: redact_agent_activity_for_session(
@@ -336,6 +342,7 @@ fn machine_room_resources_response(
 }
 
 pub(crate) fn projected_session_inspection_response(
+    runtime_state: &KernelRuntimeState,
     session_projection: &SessionStateProjectionStore,
     request: &LocalDaemonRequest,
     caller_user_id: &str,
@@ -348,15 +355,16 @@ pub(crate) fn projected_session_inspection_response(
                     Ok(session) => session,
                     Err(error) => return Some(Err(error)),
                 };
+            let activity = runtime_state.agent_activity_status_for_session(&session);
             let session = session.redacted_for_user(caller_user_id);
-            Some(Ok(LocalDaemonResponse::AgentsListed {
-                agents: session
-                    .agents()
-                    .iter()
-                    .filter(|agent| !agent.archived())
-                    .cloned()
-                    .collect(),
-            }))
+            let mut agents: Vec<_> = session
+                .agents()
+                .iter()
+                .filter(|agent| !agent.archived())
+                .cloned()
+                .collect();
+            crate::runtime::projection::apply_runtime_activity_to_agents(&mut agents, &activity);
+            Some(Ok(LocalDaemonResponse::AgentsListed { agents }))
         }
         LocalDaemonRequest::ListWorkflows(request) => {
             let session =

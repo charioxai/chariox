@@ -124,6 +124,7 @@ fn a_queued_event_is_published_to_the_session_read_projection() {
     // Clients list queued prompts from the projection, warm before the event.
     runtime.owned.session_snapshot(&session).unwrap();
     let listed = || match projected_session_inspection_response(
+        &runtime,
         &runtime.owned.session_projection,
         &LocalDaemonRequest::ListQueuedWorkflowPrompts(ListQueuedWorkflowPromptsRequest {
             session_id: session.clone(),

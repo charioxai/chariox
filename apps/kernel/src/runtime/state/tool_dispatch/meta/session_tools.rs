@@ -62,6 +62,11 @@ impl KernelRuntimeState {
             .cloned()
             .collect::<Vec<_>>();
         let agent_activity = self.agent_activity_for_session(&session);
+        let mut projected_metaagent = agent.clone();
+        crate::runtime::projection::apply_runtime_activity_to_agent(
+            &mut projected_metaagent,
+            agent_activity.get(agent.id()),
+        );
         let owned_agent_refs = owned_agents
             .iter()
             .map(|agent| meta_owned_agent_ref_json(agent))
@@ -86,14 +91,14 @@ impl KernelRuntimeState {
                     "focused_agent_id": session.focused_agent_id(),
                 },
                 "metaagent": {
-                    "id": agent.id(),
-                    "agent_ref": agent.agent_ref(),
-                    "alias": agent.alias(),
-                    "provider": agent.provider(),
-                    "model": agent.model(),
-                    "owner_user_id": agent.owner_user_id(),
-                    "status": agent.state(),
-                    "is_processing": agent.is_processing(),
+                    "id": projected_metaagent.id(),
+                    "agent_ref": projected_metaagent.agent_ref(),
+                    "alias": projected_metaagent.alias(),
+                    "provider": projected_metaagent.provider(),
+                    "model": projected_metaagent.model(),
+                    "owner_user_id": projected_metaagent.owner_user_id(),
+                    "status": projected_metaagent.state(),
+                    "is_processing": projected_metaagent.is_processing(),
                 },
                 "task": metaagent_task_payload(&session, agent),
                 "agents": {

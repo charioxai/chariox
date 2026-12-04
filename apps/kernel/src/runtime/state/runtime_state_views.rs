@@ -112,6 +112,39 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Lightweight runtime busyness/status projection without durable wait or
+    /// process queries, safe for synchronous pre-lane reads like `ListAgents`.
+    pub(crate) fn agent_activity_status_for_session(
+        &self,
+        session: &crate::session::RuntimeSession,
+    ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
+        let prompt_activity = self.owned.prompt_activity.read();
+        let active_turns = self.owned.active_turns.snapshot();
+        let mut activity = crate::runtime::projection::agent_activity_for_session_projection(
+            session,
+            |agent_id| {
+                self.owned
+                    .provider_store
+                    .try_get_agent_run_for_projection(session.id(), agent_id)
+                    .or_else(|| {
+                        self.owned
+                            .provider_run_projection
+                            .get_for_agent(session.id(), agent_id)
+                    })
+            },
+            &prompt_activity,
+            &active_turns,
+            crate::session::unix_epoch_ms(),
+            None,
+            |_| None,
+        );
+        drop(prompt_activity);
+        self.owned
+            .session_projection
+            .project_external_observed_activity(session.id(), &mut activity);
+        activity
+    }
+
     pub(crate) fn agent_activity_for_session(
         &self,
         session: &crate::session::RuntimeSession,

@@ -21,7 +21,8 @@ mod transport_health;
 #[cfg(test)]
 pub(crate) use agent_liveness::ChildAgent;
 pub(crate) use agent_liveness::{
-    agent_state_label, annotate_cards, annotate_waits, annotate_worker_waits, silent_agents,
+    agent_state_label, annotate_cards, annotate_waits, annotate_worker_waits,
+    apply_runtime_activity_to_agent, apply_runtime_activity_to_agents, silent_agents,
     AwaitedWorker, SourceLabels, YieldedSources, STALLED_AFTER_MS,
 };
 pub use agent_liveness::{
