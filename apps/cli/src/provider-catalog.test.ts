@@ -5,13 +5,16 @@ import { kernelShapedCatalog } from "./kernel-shaped-catalog.fixture.js"
 import {
   backendProviderLabel,
   catalogModelOptions,
-  fallbackProviderCatalog,
+  unavailableProviderCatalog,
   normalizeBackendProviderId,
   providerCatalogIsLocalFallback,
   providerDisplayName,
   selectConfiguredModel,
   type ProviderCatalog,
 } from "./provider-catalog.js"
+import { registerKernelProviders } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
 
 test("providerDisplayName appends remote machine aliases", () => {
   assert.equal(
@@ -102,7 +105,7 @@ function provider(id: string, name: string, modelId: string) {
 }
 
 test("fallback catalog can be marked as local fallback metadata", () => {
-  const catalog = fallbackProviderCatalog({
+  const catalog = unavailableProviderCatalog({
     source: "local_fallback",
     unavailableReason: "provider catalog unavailable",
   })
@@ -110,7 +113,7 @@ test("fallback catalog can be marked as local fallback metadata", () => {
   assert.equal(providerCatalogIsLocalFallback(catalog), true)
   assert.equal(catalog.source, "local_fallback")
   assert.equal(catalog.unavailable_reason, "provider catalog unavailable")
-  assert.equal(providerCatalogIsLocalFallback(fallbackProviderCatalog()), false)
+  assert.equal(providerCatalogIsLocalFallback(unavailableProviderCatalog()), false)
 })
 
 // MP-08 / MP-11: local fallback labels must obey the native catalog contract too.
@@ -122,7 +125,8 @@ test("picker uses native names without Chariox branding", () => {
 
 // Row 324 M4: the kernel owns the Claude models and default; with no kernel the CLI invents none.
 test("M4: the fallback catalog names no Claude model and no Claude default", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog: ProviderCatalog = unavailableProviderCatalog()
+  assert.equal(catalog.all.length, 0, "with no kernel the CLI lists no provider at all (row 440: no Codex copy)")
   assert.equal(catalog.all.some((provider) => provider.id.startsWith("claude")), false)
   assert.equal(Object.keys(catalog.default).some((id) => id.startsWith("claude")), false)
   assert.equal(catalog.connected.some((id) => id.startsWith("claude")), false)

@@ -1,8 +1,9 @@
+import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
 import type { SliceRecord } from "./cli-types.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import type { SessionListEntry } from "./sessions.js"
 import type { WaitingRoomState } from "./waiting-room-types.js"
 import type { WaitingRoomLifecycleConfirmationController } from "./waiting-room-lifecycle-confirmation-controller.js"
@@ -232,7 +233,7 @@ function createHarness(options: {
     setAvailableSessions: (sessions) => {
       availableSessions = sessions
     },
-    getProviderCatalog: () => fallbackProviderCatalog(),
+    getProviderCatalog: () => testProviderCatalog(),
     getProjects: () => options.projects ?? [],
     archiveProject: async (projectId) => {
       if (options.projectArchiveError) throw new Error(options.projectArchiveError)

@@ -1,13 +1,14 @@
+import { testProviderCatalog, testProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { reconcileComposerCatalogs } from "./composer-catalog-reconciliation.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
-import { fallbackProviderCommandCatalogs } from "./provider-command-catalog.js"
+
+
 const hashes = { provider_accounts: "a".repeat(64), provider_catalog: "b".repeat(64), provider_commands: "c".repeat(64), terminal_commands: "sha256:" + "d".repeat(64) }
 function setup() {
   const calls: string[] = []
-  const cached = { providerCatalog: fallbackProviderCatalog(), providerCommandCatalogs: fallbackProviderCommandCatalogs(), terminalCommandCatalog: { revision: hashes.terminal_commands, nodes: [] }, catalogRevisions: hashes }
-  const reads = { revisions: async () => { calls.push("revision"); return hashes as typeof hashes | null }, provider: async () => { calls.push("provider"); return fallbackProviderCatalog() }, providerCommands: async () => { calls.push("providerCommands"); return fallbackProviderCommandCatalogs() }, terminalCommands: async () => { calls.push("terminalCommands"); return { revision: hashes.terminal_commands, nodes: [] } } }
+  const cached = { providerCatalog: testProviderCatalog(), providerCommandCatalogs: testProviderCommandCatalogs(), terminalCommandCatalog: { revision: hashes.terminal_commands, nodes: [] }, catalogRevisions: hashes }
+  const reads = { revisions: async () => { calls.push("revision"); return hashes as typeof hashes | null }, provider: async () => { calls.push("provider"); return testProviderCatalog() }, providerCommands: async () => { calls.push("providerCommands"); return testProviderCommandCatalogs() }, terminalCommands: async () => { calls.push("terminalCommands"); return { revision: hashes.terminal_commands, nodes: [] } } }
   return { cached, reads, calls }
 }
 test("MP-08 / MP-10 / MP-11 unchanged catalog reconciliation transfers only the small revision header", async () => {

@@ -1,3 +1,4 @@
+import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -70,9 +71,9 @@ function state(update: Partial<WaitingRoomState>): WaitingRoomState {
 
 test("MP-08/MP-11 focus navigation normalizing the default project keeps pending defaults", async () => {
   const { createWaitingRoomState, normalizeWaitingRoomState } = await import("./waiting-room-state.js")
-  const { fallbackProviderCatalog } = await import("./provider-catalog.js")
+  const { testProviderCatalog } = await import("./kernel-provider-registry.fixture.js")
   const { createWaitingRoomBootstrapDefaultsController } = await import("./waiting-room-bootstrap-defaults.js")
-  const catalog = fallbackProviderCatalog({ source: "local_fallback" })
+  const catalog = testProviderCatalog({ source: "local_fallback" })
   let current = createWaitingRoomState([], catalog, "opencode", "default", "high")
   const tracker = createWaitingRoomLaunchOwnershipTracker(current)
   const defaults = createWaitingRoomBootstrapDefaultsController({

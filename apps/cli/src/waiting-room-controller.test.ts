@@ -3,7 +3,7 @@ import test from "node:test"
 
 import type { ExternalProviderSessionRecord, SliceRecord } from "./cli-types.js"
 import type { ProviderCatalog } from "./provider-catalog.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import {
   deriveWaitingRoomActivationDecision,
   deriveWaitingRoomControlActivationDecision,
@@ -25,6 +25,9 @@ import {
   __setWaitingRoomWorktreeInventoryForTest,
   resolvePendingWaitingRoomWorktreePath,
 } from "./waiting-room-worktrees.js"
+import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
 
 test("MP-08/MP-11 TUI blocks unsigned default while offering the signed-in account", () => {
   __setWaitingRoomWorktreeInventoryForTest({
@@ -32,7 +35,7 @@ test("MP-08/MP-11 TUI blocks unsigned default while offering the signed-in accou
     options: [{ id: "existing:/workspace", kind: "existing", label: "main", path: "/workspace", branch: "main", isCurrent: true }],
   })
   try {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const state = {
     ...createWaitingRoomState([], catalog, "codex", "gpt-5.4", "low"),
     worktreeSelectionId: "existing:/workspace",
@@ -85,7 +88,7 @@ test("MP-08 / MP-11 existing slice launch defers authentication to its worker", 
     options: [{ id: "existing:/workspace", kind: "existing", label: "main", path: "/workspace", branch: "main", isCurrent: true }],
   })
   try {
-    const catalog = fallbackProviderCatalog()
+    const catalog = testProviderCatalog()
     const state = { ...startState(), providerId: "codex" as const, accountProfileId: "home-default", sliceSelectionId: "slice-existing" }
     const remote = {
       providerAccounts: [{ provider: "codex", profile_id: "home-default", label: "Home", is_default: true, auth_state: "not_configured" }] as ProviderAccountProfile[],
@@ -133,7 +136,7 @@ test("waiting room activation stages existing worktree selections for session cr
   })
 
   try {
-    const catalog = fallbackProviderCatalog()
+    const catalog = testProviderCatalog()
     const state = {
       ...createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high"),
       worktreeSelectionId: "existing:/workspace-feature",
@@ -169,7 +172,7 @@ test("waiting room activation stages existing worktree selections for session cr
 })
 
 test("waiting room activation opens focused unattached agents", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const decision = deriveWaitingRoomActivationDecision({
     state: startState({ focus: "external-session", externalSessionIndex: 0 }),
     sessions: [],
@@ -212,7 +215,7 @@ test("waiting room activation stages create-worktree selections for session crea
   })
 
   try {
-    const catalog = fallbackProviderCatalog()
+    const catalog = testProviderCatalog()
     const state = {
       ...createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high"),
       worktreeSelectionId: "create-worktree",
@@ -303,7 +306,7 @@ test("waiting room remote kernel selection creates a remote owner launch without
       isCurrent: true,
     }],
   })
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   try {
     const decision = deriveWaitingRoomActivationDecision({
       state: startState({
@@ -364,7 +367,7 @@ test("waiting room activation blocks stale reusable slice selections for new ses
       },
     ],
   })
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   try {
     const state = {
       ...createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high"),
@@ -413,7 +416,7 @@ test("waiting room activation blocks unresolved Current Project slice setup", ()
       isCurrent: true,
     }],
   })
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   try {
     const state = {
       ...createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high"),
@@ -466,7 +469,7 @@ test("waiting room activation creates regular sessions for slice and non-slice l
       },
     ],
   })
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   try {
     const state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
     const decision = deriveWaitingRoomActivationDecision({
@@ -1049,7 +1052,7 @@ test("deriveWaitingRoomKeyNavigationDecision moves focus and tracks release stat
 
 test("deriveWaitingRoomKeyNavigationDecision cycles focused values", () => {
   const decision = deriveWaitingRoomKeyNavigationDecision({
-    event: { name: "right", eventType: "press" },
+    event: { name: "left", eventType: "press" },
     state: startState({ focus: "provider" }),
     sessions: [],
     catalog: catalog(),
@@ -1058,7 +1061,7 @@ test("deriveWaitingRoomKeyNavigationDecision cycles focused values", () => {
   assert.equal(decision.action, "navigate")
   if (decision.action === "navigate") {
     assert.equal(decision.nextState.providerId, "codex")
-    assert.equal(decision.nextState.keyState.right, true)
+    assert.equal(decision.nextState.keyState.left, true)
   }
 })
 
@@ -1221,7 +1224,7 @@ function catalog(): ProviderCatalog {
 
 test("the new machine selection acquires the service offer before account or workspace admission", () => {
   const capability = { revision: "offer-1", actions: ["acquire"], job_offers: [], job_default_class_id: null, offer: { machine_type: "Standard", vcpu: 4, ram_gb: 8, disk_gb: 50, location: "Site A", terms: { amount: "1.00", currency: "EUR", period: "hour" as const } } }
-  const options = { state: startState({ selectedMachineRef: NEW_MACHINE_ALLOCATION_REF }), catalog: fallbackProviderCatalog(), currentProvider: "codex" as const, currentModel: "gpt-5.4", remote: { machineAllocationCapability: capability, machineAllocationOffered: true } }
+  const options = { state: startState({ selectedMachineRef: NEW_MACHINE_ALLOCATION_REF }), catalog: testProviderCatalog(), currentProvider: "codex" as const, currentModel: "gpt-5.4", remote: { machineAllocationCapability: capability, machineAllocationOffered: true } }
   assert.deepEqual(deriveWaitingRoomCreateSessionDecision(options), { action: "acquire-machine", capability })
   assert.deepEqual(deriveWaitingRoomActivationDecision({ ...options, sessions: [] }), { action: "acquire-machine", capability })
   assert.equal(deriveWaitingRoomCreateSessionDecision({ ...options, remote: {} }).action, "error")

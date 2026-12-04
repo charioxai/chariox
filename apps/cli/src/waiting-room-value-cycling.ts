@@ -1,5 +1,5 @@
 import {
-  BACKEND_PROVIDER_IDS,
+  backendProviderIds,
   catalogModelOptions,
   type ProviderCatalog,
 } from "./provider-catalog.js"
@@ -66,10 +66,14 @@ export function cycleWaitingRoomFocusedValue(
     })
   }
   if (state.focus === "provider") {
-    const index = Math.max(0, BACKEND_PROVIDER_IDS.indexOf(state.providerId))
+    const providerIds = backendProviderIds()
+    if (providerIds.length === 0) {
+      return state
+    }
+    const index = Math.max(0, providerIds.indexOf(state.providerId))
     return context.normalizeState({
       ...state,
-      providerId: BACKEND_PROVIDER_IDS[modulo(index + delta, BACKEND_PROVIDER_IDS.length)]!,
+      providerId: providerIds[modulo(index + delta, providerIds.length)]!,
     })
   }
   if (state.focus === "account") {

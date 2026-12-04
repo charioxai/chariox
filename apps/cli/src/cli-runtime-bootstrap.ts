@@ -43,10 +43,10 @@ import {
 } from "./provider-api.js"
 import { getTerminalCommandCatalog } from "./terminal-command-catalog-api.js"
 import {
-  fallbackProviderCatalog,
+  unavailableProviderCatalog,
 } from "./provider-catalog.js"
 import {
-  fallbackProviderCommandCatalogs,
+  unavailableProviderCommandCatalogs,
 } from "./provider-command-catalog.js"
 import {
   loadPreferences,
@@ -350,8 +350,8 @@ export function buildDetachedBootstrap(
     client,
     binding: null,
     sessions: [],
-    providerCatalog: fallbackProviderCatalog({ source: "local_fallback" }),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs({ catalogSource: "local_fallback" }),
+    providerCatalog: unavailableProviderCatalog({ source: "local_fallback" }),
+    providerCommandCatalogs: unavailableProviderCommandCatalogs({ catalogSource: "local_fallback" }),
     terminalCommandCatalog: null,
     options,
     preferences,

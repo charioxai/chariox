@@ -8,7 +8,7 @@ import type {
   ProviderProcessInfo,
 } from "./cli-types.js"
 import type { ParsedSlashCommand } from "./commands.js"
-import { isBackendProviderId } from "./provider-catalog.js"
+import { backendProviderIds, isBackendProviderId } from "./provider-catalog.js"
 import {
   providerAccountDisplayLabel,
   resolveProviderAccountSelection,
@@ -67,7 +67,7 @@ export async function handleProviderSlashCommand(
 ): Promise<void> {
   const { value } = command
   if (!value) {
-    deps.flashFooter("usage: /provider <opencode|codex|claude-headless|claude-p|antigravity|status|login|setup-token|login-status|login-input|login-cancel|logout|reauth|processes>", "error")
+    deps.flashFooter(`usage: /provider <${[...backendProviderIds(), "status", "login", "setup-token", "login-status", "login-input", "login-cancel", "logout", "reauth", "processes"].join("|")}>`, "error")
     return
   }
 

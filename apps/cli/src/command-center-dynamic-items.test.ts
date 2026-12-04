@@ -1,3 +1,4 @@
+import { registerKernelProviders, testProviderCatalog, testProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -11,8 +12,10 @@ import {
   providerNamespaceRootItem,
 } from "./command-center-dynamic-items.js"
 import { loadCommandCenterTestCatalog } from "./command-center-test-catalog.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
-import { fallbackProviderCommandCatalogs, type ProviderCommandCatalogs } from "./provider-command-catalog.js"
+
+import { type ProviderCommandCatalogs } from "./provider-command-catalog.js"
+
+registerKernelProviders()
 
 const commandTree = loadCommandCenterTestCatalog()
 
@@ -27,7 +30,7 @@ test("command center dynamic items project provider namespaces and completions",
 })
 
 test("command center marks provider namespace command lists from local fallback", () => {
-  const catalogs = fallbackProviderCommandCatalogs({ catalogSource: "local_fallback" })
+  const catalogs = testProviderCommandCatalogs({ catalogSource: "local_fallback" })
 
   assert.match(providerNamespaceRootItem("codex", catalogs).description, /local command list/)
   assert.match(buildProviderNamespaceItems("/codex ", "codex", catalogs)[0]?.description ?? "", /local command list/)
@@ -36,7 +39,7 @@ test("command center marks provider namespace command lists from local fallback"
 test("command center dynamic items project provider, model, variant, and view choices", () => {
   const providerNode = commandTree.find((node) => node.id === "provider")!
   const context = {
-    providerCatalog: fallbackProviderCatalog(),
+    providerCatalog: testProviderCatalog(),
     currentProvider: "opencode" as const,
     currentModel: "opencode/gpt-5.4",
     currentVariant: "high",
@@ -59,7 +62,7 @@ test("command center dynamic items project provider, model, variant, and view ch
 
 test("command center account choices display labels but execute stable profile ids", () => {
   const items = buildAccountItems("/account val", {
-    providerCatalog: fallbackProviderCatalog(),
+    providerCatalog: testProviderCatalog(),
     providerAccounts: [{
       provider: "codex",
       profile_id: "secondary",
@@ -83,7 +86,7 @@ test("command center account choices display labels but execute stable profile i
 test("command center marks hard account exhaustion red and allowance-only Claude exhaustion amber", () => {
   const nowMs = Date.now()
   const context = {
-    providerCatalog: fallbackProviderCatalog(),
+    providerCatalog: testProviderCatalog(),
     currentProvider: "codex" as const,
     currentAccount: "default",
     currentModel: "codex/gpt-5.6-luna",
@@ -148,7 +151,7 @@ test("command center marks hard account exhaustion red and allowance-only Claude
 test("command center marks provider and model choices from local fallback provider catalog", () => {
   const providerNode = commandTree.find((node) => node.id === "provider")!
   const context = {
-    providerCatalog: fallbackProviderCatalog({ source: "local_fallback" }),
+    providerCatalog: testProviderCatalog({ source: "local_fallback" }),
     currentProvider: "opencode" as const,
     currentModel: "opencode/gpt-5.4",
     currentVariant: "high",
@@ -160,9 +163,9 @@ test("command center marks provider and model choices from local fallback provid
 })
 
 function withCodexCommand(): ProviderCommandCatalogs {
-  const catalogs = fallbackProviderCommandCatalogs()
+  const catalogs = registerKernelProviders()
   catalogs.codex = {
-    ...catalogs.codex,
+    ...catalogs.codex!,
     commands: [{
       id: "resume",
       name: "resume",

@@ -3,11 +3,14 @@ import test from "node:test"
 
 import type { ProviderAccountProfile, ProviderAuthStatus, RuntimeProviderRun, RuntimeSession } from "./cli-types.js"
 import { createProviderSelectionController } from "./provider-selection-controller.js"
-import { fallbackProviderCatalog, type BackendProviderId } from "./provider-catalog.js"
+import { type BackendProviderId } from "./provider-catalog.js"
 import type { CharioxPreferences } from "./preferences.js"
 import { DEFAULT_THEME_REGISTRY } from "./theme-registry.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
 import type { WaitingRoomState } from "./waiting-room-types.js"
+import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
 
 test("provider selection controller applies detached model selection to waiting room state", async () => {
   const harness = createHarness({ attached: false })
@@ -25,7 +28,7 @@ test("provider selection controller applies detached model selection to waiting 
 test("provider selection controller marks detached selections from local provider fallback", async () => {
   const harness = createHarness({
     attached: false,
-    providerCatalog: fallbackProviderCatalog({ source: "local_fallback" }),
+    providerCatalog: testProviderCatalog({ source: "local_fallback" }),
   })
 
   await harness.controller.applyModelSelection("opencode/gpt-5.4")
@@ -179,7 +182,7 @@ test("provider selection controller reports ambiguous aliases without exposing i
 test("provider selection controller marks attached profile updates from local provider fallback", async () => {
   const harness = createHarness({
     attached: true,
-    providerCatalog: fallbackProviderCatalog({ source: "local_fallback" }),
+    providerCatalog: testProviderCatalog({ source: "local_fallback" }),
     currentSelection: { provider: "opencode", model: "opencode/gpt-5.4", effort: "medium" },
   })
 
@@ -275,8 +278,8 @@ function createHarness(options: {
   providerRun?: RuntimeProviderRun | null
   preferences?: CharioxPreferences
   authStatus?: ProviderAuthStatus
-  providerCatalog?: ReturnType<typeof fallbackProviderCatalog>
-  scopedCatalog?: ReturnType<typeof fallbackProviderCatalog> | { all: any[]; default: Record<string, string>; connected: string[] }
+  providerCatalog?: ReturnType<typeof testProviderCatalog>
+  scopedCatalog?: ReturnType<typeof testProviderCatalog> | { all: any[]; default: Record<string, string>; connected: string[] }
   providerAccounts?: ProviderAccountProfile[]
   updateAgentProfile?: (
     sessionId: string,
@@ -284,7 +287,7 @@ function createHarness(options: {
     profile: { provider: BackendProviderId; accountProfile?: string; model: string; effort: string },
   ) => Promise<{ session: RuntimeSession }>
 } = {}) {
-  const catalog = options.providerCatalog ?? fallbackProviderCatalog()
+  const catalog = options.providerCatalog ?? testProviderCatalog()
   let startState = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "medium", "opencode", DEFAULT_THEME_REGISTRY)
   let defaults: { provider: BackendProviderId; accountProfile?: string; model: string; effort: string } = {
     provider: "opencode",

@@ -2,14 +2,17 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import type { SliceRecord } from "./cli-types.js"
-import { catalogModelOptions, fallbackProviderCatalog } from "./provider-catalog.js"
+import { catalogModelOptions } from "./provider-catalog.js"
 import { waitingRoomMachineOfferRows, waitingRoomStartRows } from "./waiting-room-start-rows.js"
 import { normalizeWaitingRoomState } from "./waiting-room-state.js"
 import { DEFAULT_THEME_REGISTRY } from "./theme-registry.js"
 import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
+import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
 
 test("waiting room start rows render configuration labels and join action", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const modelOptions = catalogModelOptions(catalog, "opencode")
   const model = modelOptions[0] ?? null
   const rows = waitingRoomStartRows(
@@ -59,7 +62,7 @@ test("waiting room start rows render configuration labels and join action", () =
 })
 
 test("a model without variants shows None, never a default entry", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const modelOptions = catalogModelOptions(catalog, "opencode")
   const rows = waitingRoomStartRows(
     startState({}),
@@ -78,7 +81,7 @@ test("a model without variants shows None, never a default entry", () => {
 })
 
 test("waiting room start rows place project selection below Kernel", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const modelOptions = catalogModelOptions(catalog, "opencode")
   const rows = waitingRoomStartRows(
     startState({ projectSelectionId: "existing:project-1" }),
@@ -124,7 +127,7 @@ test("MP-08/MP-11 configured model remains visible while live model metadata loa
 })
 
 test("waiting room start rows render loading placeholders before inventory arrives", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const modelOptions = catalogModelOptions(catalog, "opencode")
   const rows = waitingRoomStartRows(
     startState(),
@@ -151,7 +154,7 @@ test("waiting room start rows render loading placeholders before inventory arriv
 })
 
 test("waiting room start rows hint cloud collaborator setup when cloud-linked", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const modelOptions = catalogModelOptions(catalog, "opencode")
   const rows = waitingRoomStartRows(
     startState({ focus: "collaborators" }),
@@ -171,7 +174,7 @@ test("waiting room start rows hint cloud collaborator setup when cloud-linked", 
 })
 
 test("MP-08 OWNER-20 start rows hide discontinued sync modes", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const modelOptions = catalogModelOptions(catalog, "opencode")
 
   const offRows = waitingRoomStartRows(
@@ -214,7 +217,7 @@ test("MP-08 OWNER-20 start rows hide discontinued sync modes", () => {
 })
 
 test("waiting room start rows mark provider choices from local fallback catalog", () => {
-  const catalog = fallbackProviderCatalog({ source: "local_fallback" })
+  const catalog = testProviderCatalog({ source: "local_fallback" })
   const modelOptions = catalogModelOptions(catalog, "opencode")
   const rows = waitingRoomStartRows(
     startState(),
@@ -239,7 +242,7 @@ test("waiting room start rows mark provider choices from local fallback catalog"
 })
 
 test("waiting room start rows include selected slice provider account", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const modelOptions = catalogModelOptions(catalog, "opencode")
   const rows = waitingRoomStartRows(
     startState({ providerId: "opencode", sliceSelectionId: "slice-1" }),
@@ -267,7 +270,7 @@ test("waiting room start rows include selected slice provider account", () => {
 })
 
 test("waiting room account row shows the public alias and sign-in state", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const modelOptions = catalogModelOptions(catalog, "codex")
   const rows = waitingRoomStartRows(
     startState({ providerId: "codex" }),
@@ -315,7 +318,7 @@ test("waiting room account row shows the public alias and sign-in state", () => 
 })
 
 test("waiting room start rows do not conflate worker auth with the selected account", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const modelOptions = catalogModelOptions(catalog, "opencode")
   const rows = waitingRoomStartRows(
     startState({
@@ -358,7 +361,7 @@ test("waiting room start rows do not conflate worker auth with the selected acco
 test("MP-08/MP-11 the Kernel row keeps the selected machine's kernel once the TUI is connected to it", () => {
   // Choosing a rented machine connects the TUI to its kernel. That kernel then answers the inventory and,
   // like every kernel, leaves itself out of its relay kernel list.
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const modelOptions = catalogModelOptions(catalog, "opencode")
   const remote = {
     relay: {
