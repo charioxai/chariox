@@ -22,7 +22,7 @@ fn app_event_routing_contract_snapshot() {
             "route_id":"o-r-pull_request","event_name":"pull_request","source_event_type":"pull_request.opened",
             "source_event_version":1,"active":true,"paused":true,
             "connection":{"generator_id":"dev.chariox.github","connection_id":"connection-1","connection_scope":"o/r"},
-            "pending":0,"delivered":3,"failed":0,"expired":0}]}}),
+            "pending":0,"delivered":3,"failed":0,"expired":0,"overflow_rejected":0}]}}),
         json!({"AppConnections":{"installation_id":"github","connections":[{
             "generator_id":"dev.chariox.github","connection_id":"connection-1","granted_at_ms":5,"actions":[],
             "event_routing":{"max_routes":200,"routes":4,"paused":1}}]}}),
@@ -40,7 +40,7 @@ fn app_event_routing_contract_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "7581f632f4514079a8db7ecaf2db680e4036916fa9e398da3489cccc19dbfd6d"
+        "1feeedfa7a9e3eb783d95dca9fb238fa058e6cc0076e1a75145ebab83d4753cc"
     );
     // Neither request names a connection, owner or agent: the kernel decides those.
     for forged in [

@@ -323,7 +323,8 @@ export function inboxRequest(args: string[]): Record<string, unknown> | null {
 }
 
 function formatInboxRoute(route: AppInboxRouteSummary): string {
-  const counts = `${route.pending} pending, ${route.delivered} delivered, ${route.failed} failed, ${route.expired} expired`
+  const overflow = route.overflow_rejected > 0 ? `, ${route.overflow_rejected} overflow-rejected attempts` : ""
+  const counts = `${route.pending} pending, ${route.delivered} delivered, ${route.failed} failed, ${route.expired} expired${overflow}`
   const source = route.connection ? ` from ${route.connection.generator_id} (${route.connection.connection_scope})` : ""
   return `${route.route_id} · ${route.source_event_type} v${route.source_event_version}${source} → ${route.event_name}${route.paused ? " · paused" : ""} · ${counts}`
 }

@@ -556,6 +556,8 @@ fn app_inbox_shapes_are_versioned_and_name_no_owner() {
                 delivered: 2,
                 failed: 0,
                 expired: 0,
+                overflow_rejected: 0,
+                last_overflow_at_ms: None,
             }],
         },
         LocalDaemonResponse::AppInboxOccurrenceAccepted {
@@ -579,7 +581,7 @@ fn app_inbox_shapes_are_versioned_and_name_no_owner() {
     );
     assert_eq!(
         digest,
-        "271b20ef4f0e931a11279d9f2074bc3f98fae8e5e947f8cf17688e87c94a2689"
+        "cd56ed83a37ecd67f925eee6850d7d519ceffb33367bcb8caee68b34ebcd41c1"
     );
     assert!(
         serde_json::from_value::<LocalDaemonRequest>(serde_json::json!({
@@ -624,6 +626,8 @@ fn app_inbox_routes_from_generator_connections_are_versioned() {
             delivered: 0,
             failed: 0,
             expired: 0,
+            overflow_rejected: 2,
+            last_overflow_at_ms: Some(1_700_000_000_000),
         }],
     };
     let encoded = serde_json::to_vec(&request).unwrap();
@@ -637,7 +641,7 @@ fn app_inbox_routes_from_generator_connections_are_versioned() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "a11c7c98869f875bf570aa5c546b76c58c718b15b7d28087b47586a3454cbe65"
+        "0cea84fa4b15bec06498db908c9a5c86affdc1d1003fb284660850ddc35c6f87"
     );
     // A connection names no owner.
     assert!(
