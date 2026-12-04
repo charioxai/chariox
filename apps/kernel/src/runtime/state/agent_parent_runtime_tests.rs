@@ -330,7 +330,51 @@ impl LeasedTree {
         self.read_request(envelope)
     }
 
-    fn read_request(&self, envelope: chariox_relay::protocol::RelayEnvelope) -> WorkerRequest {
+    /// The next non-Ping peer request the worker gets, unanswered (background connectivity pings
+    /// are answered automatically).
+    async fn next_peer_request(&mut self) -> (String, RelayPeerRequest) {
+        loop {
+            let envelope =
+                tokio::time::timeout(std::time::Duration::from_secs(2), self.priority_rx.recv())
+                    .await
+                    .expect("the worker must receive a peer request")
+                    .unwrap();
+            let (request_id, request) = self.read_peer_request(envelope);
+            if let RelayPeerRequest::Ping { value } = request {
+                self.answer_ping(request_id, value).await;
+                continue;
+            }
+            return (request_id, request);
+        }
+    }
+
+    async fn answer_ping(&self, request_id: String, value: String) {
+        let response = RelayPeerResponse::Pong {
+            value,
+            daemon_id: WORKER_ID.to_string(),
+            relay_peer_protocol_version: Some(
+                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+            ),
+        };
+        let encrypted = crate::transport::relay_crypto::encrypt_payload_for_peer(
+            &self.worker.relay_private_key,
+            &self.home_public_key,
+            &serde_json::to_vec(&response).unwrap(),
+        )
+        .unwrap();
+        crate::transport::relay_client::resolve_pending_peer_response_for_test(
+            &self.relay_state,
+            request_id,
+            WORKER_ID.to_string(),
+            encrypted,
+        )
+        .await;
+    }
+
+    fn read_peer_request(
+        &self,
+        envelope: chariox_relay::protocol::RelayEnvelope,
+    ) -> (String, RelayPeerRequest) {
         let chariox_relay::protocol::RelayEnvelope::DaemonPeerRequest {
             request_id,
             target,
@@ -346,13 +390,19 @@ impl LeasedTree {
         )
         .unwrap()
         .plaintext;
+        let request = serde_json::from_slice(&plaintext).unwrap();
+        (request_id, request)
+    }
+
+    fn read_request(&self, envelope: chariox_relay::protocol::RelayEnvelope) -> WorkerRequest {
+        let (request_id, request) = self.read_peer_request(envelope);
         let RelayPeerRequest::UpdateLeasedAgentConfig {
             leased_agent_id,
             execution_mode,
             permission_level,
-        } = serde_json::from_slice(&plaintext).unwrap()
+        } = request
         else {
-            panic!("expected a leased agent config update");
+            panic!("expected a leased agent config update, got {request:?}");
         };
         (
             request_id,
@@ -1372,39 +1422,282 @@ async fn an_owners_stop_during_a_pending_move_keeps_the_agent_stopped() {
     );
 }
 
-/// Review P1 on #1855: the worker reports that the owner's first Stop settled while the move
-/// waits on the worker. That report is no second Stop: the move still takes the agent up and its
-/// held message runs.
+/// Review P1 & P2 on #1855: the worker reports that the owner's first Stop already settled while
+/// the move waits on the worker. Exercising the worker's real settled cancellation response clears
+/// the old delivered leased prompt while keeping the handover, so once the worker applies the new
+/// limits the held urgent message starts a fresh turn rather than steering the old prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_settled_first_stop_during_a_pending_move_keeps_the_handover() {
-    let mut tree = leased_tree(Mode::Build, Level::Yolo).await;
-    let (high, low) = (tree.high.clone(), tree.low.clone());
-    let state = stop_with_held_message(&tree, &high);
-    let first = tree.spawn_placement(&high, Some(&low));
-    let waiting = tree.next_request().await;
+    use crate::durable_state::agent_lifecycle::{AgentTaskExecution, Operation, Outcome};
 
-    let handing_over = tree
-        .runtime
-        .owned
-        .durable_state_store
-        .agent_tasks(Some(&tree.room), Some(&high))
+    let mut tree = leased_tree(Mode::Build, Level::Yolo).await;
+    let (child, low) = (tree.child.clone(), tree.low.clone());
+    let worker_run_id = "worker-run-settled-handover";
+    let old_prompt_id = "delivered-leased-prompt";
+    let leased_agent_id = format!("leased-{child}");
+
+    // Start with a real delivered leased prompt on `child` and its corresponding task.
+    {
+        let mut app = tree.app.lock().await;
+        let mut binding = app
+            .agents()
+            .get_agent(&child)
+            .unwrap()
+            .remote_execution()
+            .unwrap()
+            .clone();
+        binding.active_worker_provider_run_id = Some(worker_run_id.to_string());
+        app.agents().bind_remote_execution(&child, binding).unwrap();
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+            .prompt_owner_submit_prepared_prompt(
+                &tree.room,
+                crate::session::PromptQueueItem::new(
+                    old_prompt_id,
+                    &tree.attachment,
+                    &child,
+                    "running leased turn",
+                    crate::session::PromptStatus::Queued,
+                ),
+                false,
+            )
+            .unwrap()
+        else {
+            panic!("delivered leased prompt should start active");
+        };
+        app.mark_active_prompt_delivery(
+            &tree.room,
+            &child,
+            prompt.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(worker_run_id.to_string()),
+            None,
+        )
+        .unwrap();
+    }
+    let store = tree.runtime.owned.durable_state_store.clone();
+    let Outcome::Task(running) = store
+        .agent_lifecycle(Operation::Begin {
+            owner: USER.into(),
+            room: tree.room.clone(),
+            agent: child.clone(),
+            prompt: old_prompt_id.into(),
+            run: Some(worker_run_id.into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("begin returns the task");
+    };
+
+    // Owner issues the first Stop, sending CancelLeasedPrompt to the worker, and an urgent
+    // message arrives while the agent is stopped.
+    store
+        .agent_lifecycle(Operation::CancelTask {
+            task: running.task_id.clone(),
+            owner: USER.into(),
+            revision: running.revision,
+        })
+        .unwrap();
+    let cancel = tokio::spawn({
+        let runtime = tree.runtime.clone();
+        let room = tree.room.clone();
+        let agent = child.clone();
+        let attachment = tree.attachment.clone();
+        async move {
+            runtime
+                .cancel_remote_agent_prompt_if_remote(&room, &agent, &attachment, None, None)
+                .await
+        }
+    });
+    let (cancel_request_id, cancel_request) = tree.next_peer_request().await;
+    assert!(
+        matches!(
+            cancel_request,
+            RelayPeerRequest::CancelLeasedPrompt {
+                leased_agent_id: ref req_agent,
+                home_prompt_id: ref req_prompt,
+                worker_provider_run_id: ref req_run,
+            } if req_agent == &leased_agent_id
+                && req_prompt == old_prompt_id
+                && req_run == worker_run_id
+        ),
+        "expected CancelLeasedPrompt for the delivered leased prompt, got {cancel_request:?}"
+    );
+
+    let mut message = crate::durable_state::agent_lifecycle::occurrence(
+        &tree.room,
+        &child,
+        "old-parent",
+        "held-urgent",
+        "message",
+        serde_json::json!({"message": "carry on"}),
+    );
+    message.urgent = true;
+    let Outcome::Event(held) = store.agent_lifecycle(Operation::Occur(message)).unwrap() else {
+        panic!("event");
+    };
+
+    // Move `child` under `low`; placement holds waiting for the worker to apply the new limits.
+    let mut placement = tree.spawn_placement(&child, Some(&low));
+    let waiting = match tree.next_peer_request().await {
+        (
+            request_id,
+            RelayPeerRequest::UpdateLeasedAgentConfig {
+                leased_agent_id,
+                execution_mode,
+                permission_level,
+            },
+        ) => (
+            request_id,
+            leased_agent_id,
+            execution_mode,
+            permission_level,
+        ),
+        (_, other) => panic!("expected UpdateLeasedAgentConfig during placement, got {other:?}"),
+    };
+
+    let handing_over = store
+        .agent_tasks(Some(&tree.room), Some(&child))
         .unwrap()
         .last()
         .cloned()
         .expect("the stopped task");
     assert!(handing_over.handing_over());
-    tree.runtime
-        .owned
-        .cancel_settled_remote_prompt_task(&tree.room, &high, &handing_over.prompt_id)
-        .expect("the settled Stop is recorded");
 
+    // While placement is waiting, the worker answers the first cancellation as already settled.
+    crate::transport::relay_client::resolve_pending_peer_error_for_test(
+        &tree.relay_state,
+        cancel_request_id,
+        WORKER_ID.to_string(),
+        chariox_relay::protocol::RelayError {
+            code: "relay_request_failed".to_string(),
+            message: "session `worker-session` has no active prompt".to_string(),
+            retryable: false,
+        },
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), cancel)
+        .await
+        .expect("settled cancellation response should complete promptly")
+        .unwrap()
+        .expect("settled cancellation should succeed")
+        .expect("remote cancellation should be handled");
+    // Any peer error response evicts the cached worker key; restore it since the worker is still
+    // online in this in-memory relay fixture.
+    tree.worker_back().await;
+
+    let active_prompt = || {
+        let session = tree
+            .runtime
+            .owned
+            .session_store
+            .get_session(&tree.room)
+            .unwrap();
+        tree.runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &child)
+    };
+    assert!(
+        active_prompt().is_none(),
+        "the worker's settled response must clear the old delivered leased prompt"
+    );
+    assert!(
+        store
+            .agent_tasks(Some(&tree.room), Some(&child))
+            .unwrap()
+            .last()
+            .is_some_and(AgentTaskExecution::handing_over),
+        "the settled cancellation response must preserve the pending handover"
+    );
+
+    // Let the worker apply the new limits for the moved subtree.
     tree.answer(waiting).await;
-    tree.answer_worker(first).await;
-    assert_eq!(tree.parent_of(&high), Some(low.clone()));
+    let mut submitted_fresh_turn: Option<String> = None;
+    loop {
+        tokio::select! {
+            result = &mut placement => {
+                result.unwrap().unwrap();
+                break;
+            }
+            Some(envelope) = tree.priority_rx.recv() => {
+                let (request_id, request) = tree.read_peer_request(envelope);
+                match request {
+                    RelayPeerRequest::Ping { value } => {
+                        tree.answer_ping(request_id, value).await;
+                    }
+                    RelayPeerRequest::UpdateLeasedAgentConfig {
+                        leased_agent_id,
+                        execution_mode,
+                        permission_level,
+                    } => {
+                        tree.answer((request_id, leased_agent_id, execution_mode, permission_level))
+                            .await;
+                    }
+                    RelayPeerRequest::SubmitLeasedPrompt {
+                        leased_agent_id: req_agent,
+                        prompt,
+                        ..
+                    } if req_agent == leased_agent_id => {
+                        submitted_fresh_turn = Some(prompt);
+                    }
+                    other => panic!("unexpected worker request during handover: {other:?}"),
+                }
+            }
+        }
+    }
+
+    assert_eq!(tree.parent_of(&child), Some(low.clone()));
+    let stopped = store
+        .agent_tasks(Some(&tree.room), Some(&child))
+        .unwrap()
+        .last()
+        .is_some_and(AgentTaskExecution::stopped_by_owner);
+    assert!(!stopped, "the applied move lifts the owner's Stop");
+
+    let delivered_event = store
+        .agent_inbox(&tree.room, &child, 0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.sequence == held.sequence)
+        .expect("the held urgent message remains in the inbox");
+    let fresh_prompt_id = delivered_event
+        .prompt_id
+        .clone()
+        .expect("the held urgent message must be delivered once the handover finishes");
+    assert_ne!(
+        fresh_prompt_id, old_prompt_id,
+        "the held urgent message must start a new prompt, not reuse the cancelled one"
+    );
     assert_eq!(
-        state(),
-        (false, true),
-        "the move the worker applied takes the agent up: the held message runs"
+        delivered_event.target_prompt_id, None,
+        "the held urgent message must start a fresh turn instead of steering the old prompt"
+    );
+    assert_eq!(
+        active_prompt().as_ref().map(|p| p.id()),
+        Some(fresh_prompt_id.as_str()),
+        "the held urgent message becomes the active prompt of the fresh turn"
+    );
+
+    if submitted_fresh_turn.is_none() {
+        let (_, request) = tree.next_peer_request().await;
+        match request {
+            RelayPeerRequest::SubmitLeasedPrompt {
+                leased_agent_id: req_agent,
+                prompt,
+                ..
+            } => {
+                assert_eq!(req_agent, leased_agent_id);
+                submitted_fresh_turn = Some(prompt);
+            }
+            other => panic!("expected SubmitLeasedPrompt for the fresh turn, got {other:?}"),
+        }
+    }
+    let submitted_prompt = submitted_fresh_turn
+        .expect("the worker receives a fresh SubmitLeasedPrompt for the held urgent message");
+    assert!(
+        submitted_prompt.contains("carry on"),
+        "expected the fresh SubmitLeasedPrompt to carry the held urgent message, got {submitted_prompt:?}"
     );
 }
 
