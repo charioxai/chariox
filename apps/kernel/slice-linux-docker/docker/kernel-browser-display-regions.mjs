@@ -5,7 +5,7 @@ import {randomUUID} from 'node:crypto';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {assertNotCancelled} from './browser-controller-actions.mjs';
 import {NativeWindowRegionCapture} from './kernel-browser-window-region.mjs';
-import {createRegionDisplay} from './kernel-browser-region-display.mjs';
+import {createRegionDisplay,rebindRegion} from './kernel-browser-region-display.mjs';
 import {inputHostTab} from './kernel-browser-input.mjs';
 import {lateInputAck,markDispatched} from './kernel-browser-input-queue.mjs';
 import {popupActionId} from './kernel-browser-popup-evidence.mjs';
@@ -28,6 +28,88 @@ export function subscribeRegion(host,command,scope,signal,options={}) {
   if(['region_epoch','region_target','region_identity','region_retired'].includes(error?.mirrorReason))refuse();
   throw error;
  });
+}
+async function prepareMirrorRegion(host,tab,window,reference,generation,scope,{signal,bindingId}={}) {
+ if(!host.mirror.v2?.regions)refuse();
+ const lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal,...(bindingId?{bindingId}:{})});
+ try {
+  if(lease.tab_id!==tab.tab_id||lease.document_id!==tab.document_id||!await lease.isCurrent())refuse();
+  const scale=lease.device_scale_factor,r=lease.rect;
+  if(scale!==window.scale)refuse();
+  const page=window.page_rect;
+  if(!page||typeof window.isPageCurrent!=='function'||!await window.isPageCurrent())refuse();
+  // A hidden mirror can retain its document/geometry while another Tab paints
+  // in this SAME X window. Only the browser owner's native active-tab observer
+  // can admit that readback; focus-emulated visibility is not authority.
+  if(typeof host.arbiter?.isActiveTab!=='function'||!await host.arbiter.isActiveTab(tab,window))refuse();
+  // Stay INSIDE the canonical clip; the codec's even dimensions never expose
+  // adjacent pixels. Keep the offset for the existing mirror input resolver.
+  const left=Math.ceil(r.x*scale),top=Math.ceil(r.y*scale),width=2*Math.floor((Math.min(page.width,Math.floor((r.x+r.width)*scale))-left)/2),height=2*Math.floor((Math.min(page.height,Math.floor((r.y+r.height)*scale))-top)/2);
+  if(width<2||height<2)refuse();
+  const offset={x:left/scale-r.x,y:top/scale-r.y};
+  const element=lease.element_offset;
+  if(!element||![element.x,element.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
+  // The mirror clip origin is relative to the opaque element. Capture rounds
+  // inward again; paint uses both offsets, input uses only this last rounding.
+  const placement=Object.freeze({x:element.x+offset.x,y:element.y+offset.y});
+  if(![placement.x,placement.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
+  let currentRect={left:page.left+left,top:page.top+top,width,height};
+  const args={surface:'page',window:{id:window.xid,width:window.bounds.width,height:window.bounds.height},
+   rect:currentRect,contentHeight:page.height,contentRect:page,
+   attestationState:lease.attestationState,
+   // The owner's fresh viewport query proves geometry and the active target
+   // together; a second active() query repeats the same native admission.
+   cachedCurrent:typeof window.isPageCurrentCached==='function'?()=>lease.isAlive()&&window.isPageCurrentCached(tab.target_id):undefined,
+   isCurrent:()=>lease.isAlive()&&window.isCurrent(),
+   validateCurrent:async()=>window.isCurrent()&&await window.isPageCurrent(tab.target_id)&&await lease.isCurrent(),
+   publishCurrent:async()=>window.isCurrent()&&await (window.isPagePublishable??window.isPageCurrent)(tab.target_id)&&await (lease.publishCurrent?lease.publishCurrent():lease.isCurrent())};
+  args.occluded=async()=>await host.chromeWindows?.inWindowOverNow?.(currentRect)===true;
+  const setCurrentRect=next=>{currentRect=next;};
+  return {lease,args,placement,offset,page,scale,setCurrentRect};
+ }catch(error){await lease.close();throw error;}
+}
+function attachRegionMoveCrop(stream,page,scale,placement,setCurrentRect) {
+ stream.moveRegionCrop=async now=>{
+  const source=stream.regionSource;
+  if(!source||typeof source.moveCrop!=='function')return false;
+  const r=now.rect;
+  const newLeft=Math.ceil(r.x*scale),newTop=Math.ceil(r.y*scale);
+  const newWidth=2*Math.floor((Math.min(page.width,Math.floor((r.x+r.width)*scale))-newLeft)/2);
+  const newHeight=2*Math.floor((Math.min(page.height,Math.floor((r.y+r.height)*scale))-newTop)/2);
+  if(newWidth!==source.region.width||newHeight!==source.region.height)return false;
+  const newOffset={x:newLeft/scale-r.x,y:newTop/scale-r.y};
+  const newElement={x:r.x-now.box[0],y:r.y-now.box[1]};
+  if(![newElement.x,newElement.y,newOffset.x,newOffset.y].every(v=>Number.isFinite(v)&&v>=0))return false;
+  if(Math.abs((newElement.x+newOffset.x)-placement.x)>1/scale+1e-6||Math.abs((newElement.y+newOffset.y)-placement.y)>1/scale+1e-6)return false;
+  const physLeft=page.left+newLeft,physTop=page.top+newTop;
+  if(!await source.moveCrop({left:physLeft,top:physTop}))return false;
+  setCurrentRect({left:physLeft,top:physTop,width:newWidth,height:newHeight});
+  stream.regionOffset=newOffset;
+  return true;
+ };
+}
+async function rebindMirrorRegion(host,stream,scope,signal,{Capture}) {
+ assertNotCancelled(signal);
+ const target=stream.regionTarget,policy=host.protection,generation=host.generation;
+ const tab=host.tabs.get(stream.tab_id);
+ if(!tab||tab.document_id!==stream.regionLease.document_id)refuse();
+ const window=host.chromeWindows?.current()?.tabbed;
+ if(!window||window.role!=='tabbed'||window.browser_generation!==generation||!window.isCurrent())refuse();
+ const mstream=host.mirror.v2?.regions?.mirror?.service?.require?.(target.mirror_subscription_id,scope,generation);
+ const nextSequence=mstream?.issued;
+ if(!Number.isSafeInteger(nextSequence)||nextSequence<=stream.regionLease.sequence)refuse();
+ const {kind,...reference}=target;
+ const prepared=await prepareMirrorRegion(host,tab,window,{...reference,sequence:nextSequence},generation,scope,{signal,bindingId:stream.binding_id});
+ const prev=stream.regionPlacement;
+ if(!prev||Math.abs(prepared.placement.x-prev.x)>1e-6||Math.abs(prepared.placement.y-prev.y)>1e-6){
+  await prepared.lease.close();
+  refuse();
+ }
+ await rebindRegion(host,stream,{lease:prepared.lease,args:prepared.args,window,tab,policy,generation,Capture});
+ prepared.lease.attachDisplay(stream);
+ stream.regionOffset=prepared.offset;
+ stream.regionPlacement=prepared.placement;
+ attachRegionMoveCrop(stream,prepared.page,prepared.scale,prepared.placement,prepared.setCurrentRect);
 }
 async function subscribeReservedRegion(host,command,scope,signal,{Capture=NativeWindowRegionCapture,Screencast}={}) {
  assertNotCancelled(signal);
@@ -55,47 +137,15 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
  if(target.kind==='browser_window')return (await import('./kernel-browser-window-display.mjs')).subscribeBrowserWindow(host,command,scope,signal,Capture===NativeWindowRegionCapture?{}:{Capture});
  const tab=await host.displayTarget(command),policy=host.protection,generation=host.generation;
  if(tab.tab_id!==command.tab_id)refuse();
- let lease,args,placement,offset={x:0,y:0},overlayTab=null;
+ let lease,args,placement,offset={x:0,y:0},overlayTab=null,mirrorRegion=null;
  const windows=host.chromeWindows?.current();
  // A band or popup stream is bound to the window's identity only: a page-only geometry change (r54) leaves it current.
  const tabbed=windows?.tabbed,window=tabbed&&target.kind!=='region'&&tabbed.isBandCurrent?{...tabbed,isCurrent:tabbed.isBandCurrent}:tabbed;
  if(!window||window.role!=='tabbed'||window.browser_generation!==generation||!window.isCurrent())refuse();
  if(target.kind==='region') {
-  if(!host.mirror.v2?.regions)refuse();
   const {kind,...reference}=target;
-  lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal});
-  try {
-   if(lease.tab_id!==tab.tab_id||lease.document_id!==tab.document_id||!await lease.isCurrent())refuse();
-   const scale=lease.device_scale_factor,r=lease.rect;
-   if(scale!==window.scale)refuse();
-   const page=window.page_rect;
-   if(!page||typeof window.isPageCurrent!=='function'||!await window.isPageCurrent())refuse();
-   // A hidden mirror can retain its document/geometry while another Tab paints
-   // in this SAME X window. Only the browser owner's native active-tab observer
-   // can admit that readback; focus-emulated visibility is not authority.
-   if(typeof host.arbiter?.isActiveTab!=='function'||!await host.arbiter.isActiveTab(tab,window))refuse();
-   // Stay INSIDE the canonical clip; the codec's even dimensions never expose
-   // adjacent pixels. Keep the offset for the existing mirror input resolver.
-   const left=Math.ceil(r.x*scale),top=Math.ceil(r.y*scale),width=2*Math.floor((Math.min(page.width,Math.floor((r.x+r.width)*scale))-left)/2),height=2*Math.floor((Math.min(page.height,Math.floor((r.y+r.height)*scale))-top)/2);
-   if(width<2||height<2)refuse();
-   offset={x:left/scale-r.x,y:top/scale-r.y};
-   const element=lease.element_offset;
-   if(!element||![element.x,element.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
-   // The mirror clip origin is relative to the opaque element. Capture rounds
-   // inward again; paint uses both offsets, input uses only this last rounding.
-   placement=Object.freeze({x:element.x+offset.x,y:element.y+offset.y});
-   if(![placement.x,placement.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
-   args={surface:'page',window:{id:window.xid,width:window.bounds.width,height:window.bounds.height},
-    rect:{left:page.left+left,top:page.top+top,width,height},contentHeight:page.height,contentRect:page,
-    attestationState:lease.attestationState,
-    // The owner's fresh viewport query proves geometry and the active target
-    // together; a second active() query repeats the same native admission.
-    cachedCurrent:typeof window.isPageCurrentCached==='function'?()=>lease.isAlive()&&window.isPageCurrentCached(tab.target_id):undefined,
-    isCurrent:()=>lease.isAlive()&&window.isCurrent(),
-    validateCurrent:async()=>window.isCurrent()&&await window.isPageCurrent(tab.target_id)&&await lease.isCurrent(),
-    publishCurrent:async()=>window.isCurrent()&&await (window.isPagePublishable??window.isPageCurrent)(tab.target_id)&&await (lease.publishCurrent?lease.publishCurrent():lease.isCurrent())};
-   args.occluded=async()=>await host.chromeWindows?.inWindowOverNow?.(args.rect)===true;
-  }catch(error){await lease.close();throw error;}
+  mirrorRegion=await prepareMirrorRegion(host,tab,window,reference,generation,scope,{signal});
+  ({lease,args,placement,offset}=mirrorRegion);
  } else {
   if(!Number.isSafeInteger(target.window_generation)||target.window_generation!==window.window_generation)refuse();
   // Protocol 530: one of the band window's own popups (menu, dropdown, extension popup, bubble).
@@ -114,7 +164,17 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
   lease={binding_id,generation,document_id:`chrome-window-${generation}-${window.window_generation}${popup?`-${popup.auxiliary_id}`:''}`,sequence:window.window_generation,
    isAlive:current,isCurrent:async()=>current(),close:async()=>{}};
  }
- return createRegionDisplay({host,command,scope,signal,target,lease,args,window,tab,policy,generation,placement,offset,overlayTab,Capture});
+ const result=await createRegionDisplay({host,command,scope,signal,target,lease,args,window,tab,policy,generation,placement,offset,overlayTab,Capture});
+ const stream=host.displays.get(result.subscription_id);
+ if(mirrorRegion&&stream){
+  attachRegionMoveCrop(stream,mirrorRegion.page,mirrorRegion.scale,mirrorRegion.placement,mirrorRegion.setCurrentRect);
+  if(command.resize_rebind===true){
+   stream.resizeRebind=true;
+   stream.rebindSource=rebindSignal=>rebindMirrorRegion(host,stream,scope,rebindSignal,{Capture});
+   result.resize_rebind=true;
+  }
+ }
+ return result;
 }
 // A visible page is admitted from the cached native state (a parsing page answers renderer reads late and an unparkable
 // wait here would outlast the viewer's request); every fence before the dispatch still reads live through the input guard.

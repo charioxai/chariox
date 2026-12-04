@@ -63,8 +63,8 @@ export class BrowserDisplayPresenter {
     this.busy = false; this.closed = false;
     this.onTiming = onTiming;
     // MP-08/MP-10/MP-11: request the low-latency compositor path before the
-    // first crop/Chrome UI draw. Full-page and desktop streams retain their sink.
-    if(videoOptions.direct&&!videoOptions.skipDraw)canvas.getContext?.('2d',{desynchronized:true});
+    // first Chrome UI draw. Paced page crops and full-page/desktop streams stay vsync-synchronized.
+    if(videoOptions.direct&&!videoOptions.paced&&!videoOptions.skipDraw)canvas.getContext?.('2d',{desynchronized:true});
     this.videoSink=new VideoSink(canvas,onTiming,videoOptions);this.prepared=new WeakMap();this.outcomes=new WeakMap();this.deferredVideo=new WeakMap();
     // Start the single module fetch while source navigation/capture is pending.
     if(warmDecoder&&!warmDecoder.closed)this.workerDecoder=warmDecoder;
@@ -166,7 +166,7 @@ export class BrowserDisplayPresenter {
         } else if (!this.decoder || frame.key) {
           if (this.decoder?.state !== 'closed') this.decoder?.close();
           this.decoder = new VideoDecoder({ output: value => (this.decoded ? this.decoded.resolve(value) : value.close()), error: error => this.decoded?.reject(error) });
-          this.decoder.configure({ codec:frame.codec, codedWidth:frame.width, codedHeight:frame.height, optimizeForLatency:true });
+          this.decoder.configure({ codec:frame.codec, codedWidth:frame.width, codedHeight:frame.height, optimizeForLatency:true, ...(frame.codec.startsWith('avc1.')?{colorSpace:{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false}}:{}) });
           this.videoSequence = null;
         }
         if (!frame.key && (this.videoSequence === null || this.sequence !== frame.sequence-1 || !this.binding.tab_display && this.documentId !== frame.document_id)) throw Error('MD-DISPLAY: video base lost; subscribe afresh');
@@ -290,7 +290,7 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
       ...(pushMode&&transport.initialPush===true&&transport.kernelProtocolVersion>=initialPushProtocolVersion?{initial_push:true}:{}),
       ...(pushMode&&options.tabDisplay===true&&!options.target&&transport.kernelProtocolVersion>=tabDisplayMinimumProtocolVersion?{tab_display:true}:{}),
       ...(viewerStills?{viewer_density_stills:true}:{}),
-      ...(!options.target&&Array.isArray(transport.kernelCapabilities)&&transport.kernelCapabilities.includes(resizeRebindCapability)?{resize_rebind:true}:{})});}
+      ...((!options.target||options.target.kind==='region')&&Array.isArray(transport.kernelCapabilities)&&transport.kernelCapabilities.includes(resizeRebindCapability)?{resize_rebind:true}:{})});}
   catch(error){warmDecoder?.close();options.onResumeHint?.(null);throw error;}
   // The reply's generation wins: the kernel may restart its browser at the
   // viewer's device scale (protocol 491), rotating the generation.

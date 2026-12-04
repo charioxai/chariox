@@ -65,7 +65,7 @@ if(inWorker){
      // Track writes remain source-ordered even when writable backpressure waits.
      if(job.sink&&writer){writing=writing.then(deliver,deliver);}else void deliver();
     },error:()=>{if(channels.get(channel)===current){if(current.pending.size===0)self.postMessage({id:null,error:'MD-DISPLAY: worker decode failed'});fail(channel);}}});
-    state.decoder.configure({codec,codedWidth:width,codedHeight:height,optimizeForLatency:true});
+    state.decoder.configure({codec,codedWidth:width,codedHeight:height,optimizeForLatency:true,...(codec.startsWith('avc1.')?{colorSpace:{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false}}:{})});
    }
    // MP-08/MP-10/MP-11: sparse damage/repairs make sequence a dependency
    // cursor, never a60Hz media clock. Native live tracks must see the actual
