@@ -26,21 +26,31 @@ impl DaemonApp {
             .collect::<Vec<_>>();
         let mut first_error = None;
         let mut reaps = crate::pty::PtyShutdownReaps::default();
+        let mut offered_ptys = Vec::new();
 
         for session_id in session_ids {
-            if let Err(error) = self.shutdown_cleanup_session_runtime(&session_id, &mut reaps) {
-                crate::logging::error_with_fields(
-                    "daemon.shutdown",
-                    "failed to clean session runtime during daemon shutdown",
-                    serde_json::json!({
-                        "session_id": session_id,
-                        "error": error.to_string(),
-                    }),
-                );
-                if first_error.is_none() {
-                    first_error = Some(error);
+            match self.shutdown_cleanup_session_runtime(&session_id, &mut reaps) {
+                Ok(session_offered) => offered_ptys.extend(session_offered),
+                Err(error) => {
+                    crate::logging::error_with_fields(
+                        "daemon.shutdown",
+                        "failed to clean session runtime during daemon shutdown",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "error": error.to_string(),
+                        }),
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
                 }
             }
+        }
+
+        if let Err(error) = provider_runtime::ProviderProcessTracker::new(self)
+            .remove_remaining_provider_processes_for_shutdown(&offered_ptys, &mut reaps)
+        {
+            first_error.get_or_insert(error);
         }
 
         if let Err(error) = reaps.finish() {
@@ -102,7 +112,7 @@ impl DaemonApp {
         &mut self,
         session_id: &str,
         reaps: &mut crate::pty::PtyShutdownReaps,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<Vec<String>, DaemonError> {
         let removed_attachments = self.attachments.remove_session_attachments(session_id);
         #[cfg(unix)]
         crate::hot_reload::hand_over_attachments(&removed_attachments);
@@ -186,7 +196,7 @@ impl DaemonApp {
             }),
         );
 
-        Ok(())
+        Ok(offered_ptys)
     }
 
     pub async fn run(self) -> Result<(), DaemonError> {

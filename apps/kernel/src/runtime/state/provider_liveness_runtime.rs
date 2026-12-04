@@ -107,11 +107,7 @@ impl KernelRuntimeState {
             // The mark goes with the run's process, so read it first.
             let stopped_from_health =
                 crate::runtime::process_resources::outside_ended_for_key(provider_run_id);
-            let (_, process_key) = self
-                .finish_provider_process_retirement(provider_run_id)
-                .await
-                .unwrap_or((false, None));
-            owned.remove_provider_process_tracking_for_run(provider_run_id, process_key);
+            let _ = self.retire_provider_run_process(provider_run_id).await;
             self.owned
                 .connector_adapter_processes
                 .shutdown_run(provider_run_id)
@@ -242,11 +238,7 @@ impl KernelRuntimeState {
                 .record_terminal_diagnostic(provider_run_id, diagnostic.to_string())?;
             owned.provider_run_projection.update(run);
         }
-        let (_, process_key) = self
-            .finish_provider_process_retirement(provider_run_id)
-            .await
-            .unwrap_or((false, None));
-        owned.remove_provider_process_tracking_for_run(provider_run_id, process_key);
+        let _ = self.retire_provider_run_process(provider_run_id).await;
         self.owned
             .connector_adapter_processes
             .shutdown_run(provider_run_id)

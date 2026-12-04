@@ -1218,12 +1218,7 @@ impl KernelRuntimeState {
                     .update(outcome.into_run());
             }
             let provider_run_id = dispatch.provider_run_id.clone();
-            let (_, process_key) = self
-                .finish_provider_process_retirement(&provider_run_id)
-                .await
-                .unwrap_or((false, None));
-            self.owned
-                .remove_provider_process_tracking_for_run(&dispatch.provider_run_id, process_key);
+            let _ = self.retire_provider_run_process(&provider_run_id).await;
         }
         let advance_queued_prompt_after_failure;
         {
@@ -1372,6 +1367,7 @@ impl KernelRuntimeState {
     }
 
     pub(super) fn spawn_workflow_prompt_dispatches(&self, dispatches: WorkflowPromptDispatches) {
+        self.spawn_retired_workflow_provider_cleanup(dispatches.retired_provider_runs);
         if self
             .owned
             .durable_state_store
@@ -1559,7 +1555,7 @@ impl KernelRuntimeState {
         tokio::spawn(async move {
             for retired_provider_run_id in retired_provider_run_ids {
                 if let Err(error) = state
-                    .finish_provider_process_retirement(&retired_provider_run_id)
+                    .retire_provider_run_process(&retired_provider_run_id)
                     .await
                 {
                     crate::logging::warn_with_fields(
@@ -1570,6 +1566,21 @@ impl KernelRuntimeState {
                 }
             }
         });
+    }
+
+    /// Retires a run's managed process and drops process tracking only once
+    /// retirement succeeds; a failed or retained retirement keeps tracking so
+    /// kernel maintenance finishes it.
+    pub(super) async fn retire_provider_run_process(
+        &self,
+        provider_run_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let (removed, process_key) = self
+            .finish_provider_process_retirement(provider_run_id)
+            .await?;
+        self.owned
+            .remove_provider_process_tracking_for_run(provider_run_id, process_key);
+        Ok(removed)
     }
 
     /// Removes a retired run's process, retrying while the PTY manager keeps it
@@ -1652,7 +1663,7 @@ impl KernelRuntimeState {
             );
             for retired_provider_run_id in retired_provider_run_ids {
                 if let Err(error) = state
-                    .finish_provider_process_retirement(&retired_provider_run_id)
+                    .retire_provider_run_process(&retired_provider_run_id)
                     .await
                 {
                     crate::logging::warn_with_fields(
@@ -1779,9 +1790,7 @@ impl KernelRuntimeState {
                 .is_none_or(|current| current.started_at_ms() != started.run.started_at_ms())
             {
                 drop(initialization_permit);
-                let _ = state
-                    .finish_provider_process_retirement(&provider_run_id)
-                    .await;
+                let _ = state.retire_provider_run_process(&provider_run_id).await;
                 return;
             }
             let provider_credential_env = started.provider_credential_env.clone();
