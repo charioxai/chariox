@@ -18,7 +18,6 @@ pub(crate) struct ProviderCapabilities {
 pub(crate) struct ProviderDescriptor {
     /// The adapter key and the account provider.
     pub(crate) id: &'static str,
-    pub(crate) display_name: &'static str,
     /// Other ids a launch or a model id may carry for this same provider.
     pub(crate) launch_variants: &'static [&'static str],
     pub(crate) capabilities: ProviderCapabilities,
@@ -28,7 +27,6 @@ pub(crate) struct ProviderDescriptor {
 pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "claude",
-        display_name: "Claude",
         launch_variants: &["claude-headless", "claude-p"],
         capabilities: ProviderCapabilities {
             native_login_command: true,
@@ -38,7 +36,6 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
     },
     ProviderDescriptor {
         id: "codex",
-        display_name: "Codex",
         launch_variants: &[],
         capabilities: ProviderCapabilities {
             native_login_command: false,
@@ -48,7 +45,6 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
     },
     ProviderDescriptor {
         id: "opencode",
-        display_name: "OpenCode",
         launch_variants: &[],
         capabilities: ProviderCapabilities {
             native_login_command: true,
@@ -58,7 +54,6 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
     },
     ProviderDescriptor {
         id: "antigravity",
-        display_name: "Antigravity",
         launch_variants: &[],
         capabilities: ProviderCapabilities {
             native_login_command: true,
