@@ -43,6 +43,7 @@ pub(crate) mod app_snapshot_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_snapshot_restore;
 pub(crate) mod app_state_broker;
+pub(crate) mod app_oauth;
 pub(crate) mod app_tcp;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_validation_broker;

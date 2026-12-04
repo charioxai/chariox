@@ -478,6 +478,28 @@ impl RuntimeSecretService {
         Ok((username, secret))
     }
 
+    /// Updates the Vault-stored secret payload for an eligible brokered TCP/TLS
+    /// App account (used to persist refreshed OAuth2 access/refresh tokens).
+    pub(crate) fn update_app_tcp_account_secret(
+        &self,
+        credential_id: &str,
+        host: &str,
+        port: u16,
+        new_secret: &str,
+    ) -> Result<(), DaemonError> {
+        let credential =
+            self.validate_app_tcp_account(credential_id, &[(host.to_owned(), port)])?;
+        match &credential.source {
+            UserCredentialSourceConfig::Vault { key } => self.set_vault_secret(key, new_secret),
+            _ => Err(secret_error(
+                "app_tcp_account_update",
+                format!(
+                    "credential `{credential_id}` is not Vault-backed and cannot persist refreshed tokens"
+                ),
+            )),
+        }
+    }
+
     pub(crate) fn prepare_http_request_with_credential(
         &self,
         request: CredentialHttpRequest,
@@ -978,6 +1000,18 @@ impl RuntimeSecretService {
     /// A kernel speech request resolves its owner-scoped handle just for this request.
     /// Do not populate or consult the process cache: relocking/deleting a Vault entry applies immediately.
     pub(crate) fn vault_secret_for_dictation(
+        &self,
+        key: &str,
+    ) -> Result<Option<Zeroizing<String>>, DaemonError> {
+        validate_vault_key(key)?;
+        self.vault_store
+            .find_secret(self.vault_service_name()?, key)
+            .map(|value| value.map(Zeroizing::new))
+    }
+
+    /// Reads an optional Vault-held OAuth client registration payload
+    /// (`oauth-client-<provider_id>`). Never touches the process cache or env.
+    pub(crate) fn vault_secret_for_oauth_client(
         &self,
         key: &str,
     ) -> Result<Option<Zeroizing<String>>, DaemonError> {

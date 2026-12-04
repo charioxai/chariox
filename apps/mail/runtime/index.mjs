@@ -73,6 +73,7 @@ export default {
     mail_delete_permanent: (input) => actions.mailDeletePermanent(input),
     mail_unsubscribe: (input) => actions.mailUnsubscribe(input),
     mail_setup_discover: (input) => actions.mailSetupDiscover(input),
+    mail_setup_plan: (input) => actions.mailSetupPlan(input),
     mail_undo: (input) => actions.mailUndo(input),
     mail_outbox_reconcile: (input) => actions.mailOutboxReconcile(input),
     mail_preferences: (input) => actions.mailPreferences(input),

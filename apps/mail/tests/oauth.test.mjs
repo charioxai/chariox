@@ -1,0 +1,278 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  OAUTH_PROVIDER_CONTRACTS,
+  REGISTERED_MAIL_SETUP_CARDS,
+  assertOnlyRegisteredCardTypes,
+  classifyMailAuthError,
+  mailSetupPlan,
+} from '../runtime/oauth-setup.mjs';
+import { MailDatabase } from '../runtime/db.mjs';
+import { MailSyncEngine } from '../runtime/sync-engine.mjs';
+import { MailActions } from '../runtime/actions.mjs';
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+describe('mail_setup_plan real entry point (MailActions.mailSetupPlan)', () => {
+  it('routes email string and preferredRoute through MailActions.mailSetupPlan', async () => {
+    const dir = makeTempDir('chariox-mail-m2-tool-');
+    try {
+      const db = new MailDatabase(dir);
+      const actions = new MailActions({ db });
+
+      // Gmail default -> OAuth2 with kernel StartAppOAuth/GetAppOAuthStatus step
+      const gmailOAuth = await actions.mailSetupPlan({
+        email: 'user@gmail.com',
+      });
+      assert.equal(gmailOAuth.ok, true);
+      assert.equal(gmailOAuth.providerId, 'google');
+      assert.equal(gmailOAuth.authMode, 'oauth2');
+      assert.equal(gmailOAuth.oauth.redirectContract.mode, 'loopback_ip');
+      assert.deepEqual(gmailOAuth.steps[0].kernelRequests, ['StartAppOAuth', 'GetAppOAuthStatus']);
+      assertOnlyRegisteredCardTypes(gmailOAuth);
+
+      // preferredRoute: 'app_password' is respected through the real action entry point
+      const gmailAppPw = await actions.mailSetupPlan({
+        email: 'user@gmail.com',
+        preferredRoute: 'app_password',
+      });
+      assert.equal(gmailAppPw.ok, true);
+      assert.equal(gmailAppPw.providerId, 'google');
+      assert.equal(gmailAppPw.authMode, 'app_password');
+      assert.equal(gmailAppPw.steps[0].kind, 'browser_assisted_secret');
+      assertOnlyRegisteredCardTypes(gmailAppPw);
+
+      // Outlook / Microsoft 365 -> OAuth2 only with localhost loopback contract
+      const outlook = await actions.mailSetupPlan({
+        email: 'user@outlook.com',
+      });
+      assert.equal(outlook.ok, true);
+      assert.equal(outlook.providerId, 'microsoft');
+      assert.equal(outlook.authMode, 'oauth2');
+      assert.deepEqual(outlook.availableAuthModes, ['oauth2']);
+      assert.equal(outlook.oauth.redirectContract.mode, 'loopback_localhost');
+      assertOnlyRegisteredCardTypes(outlook);
+
+      // Invalid email returns structured invalid_email guidance
+      const invalid = await actions.mailSetupPlan({ email: 'not-an-email' });
+      assert.equal(invalid.ok, false);
+      assert.equal(invalid.errorCode, 'invalid_email');
+      assertOnlyRegisteredCardTypes(invalid);
+
+      // authError diagnosis attaches structured guidance without raw dumps
+      const diagnosed = await actions.mailSetupPlan({
+        email: 'alice@outlook.com',
+        authError: {
+          responseText: 'NO User is authenticated but not connected. AADSTS65001',
+        },
+      });
+      assert.equal(diagnosed.diagnosis.code, 'imap_disabled_by_tenant');
+      assert.equal(diagnosed.diagnosis.agentCard.cardType, 'Question');
+      assertOnlyRegisteredCardTypes(diagnosed);
+
+      db.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('covers Yahoo/AOL portal fallback gate, iCloud/Fastmail app-password, Proton v1, and manual IMAP', async () => {
+    const yahooOAuth = await mailSetupPlan('person@yahoo.com');
+    assert.equal(yahooOAuth.providerId, 'yahoo');
+    assert.equal(yahooOAuth.authMode, 'oauth2');
+    assert.equal(yahooOAuth.fallbackPlan.authMode, 'app_password');
+    assertOnlyRegisteredCardTypes(yahooOAuth);
+
+    const yahooBlocked = await mailSetupPlan('person@yahoo.com', { oauthPortalBlocked: true });
+    assert.equal(yahooBlocked.authMode, 'app_password');
+    assert.match(yahooBlocked.oauthBlockedReason, /portal rejected/i);
+    assertOnlyRegisteredCardTypes(yahooBlocked);
+
+    const icloud = await mailSetupPlan('person@icloud.com');
+    assert.equal(icloud.providerId, 'icloud');
+    assert.equal(icloud.authMode, 'app_password');
+    assert.equal(icloud.steps[0].securityUrl, 'https://account.apple.com');
+    assertOnlyRegisteredCardTypes(icloud);
+
+    const fastmail = await mailSetupPlan('person@fastmail.com');
+    assert.equal(fastmail.providerId, 'fastmail');
+    assert.equal(fastmail.authMode, 'app_password');
+    assertOnlyRegisteredCardTypes(fastmail);
+
+    const proton = await mailSetupPlan('person@proton.me');
+    assert.equal(proton.ok, false);
+    assert.equal(proton.errorCode, 'proton_unsupported_v1');
+    assert.equal(proton.guidance.agentCard.cardType, 'Question');
+    assertOnlyRegisteredCardTypes(proton);
+
+    const manual = await mailSetupPlan('person@selfhosted.invalid', {
+      discoverFn: async (addr) => ({
+        found: false,
+        source: 'manual',
+        email: addr,
+        providerId: 'generic',
+        suggestedImap: { host: 'imap.selfhosted.invalid', port: 993, tls: true, starttls: false },
+        suggestedSmtp: { host: 'smtp.selfhosted.invalid', port: 587, tls: false, starttls: true },
+      }),
+    });
+    assert.equal(manual.ok, true);
+    assert.equal(manual.manualRequired, true);
+    assert.equal(manual.steps[0].id, 'confirm_manual_servers');
+    assertOnlyRegisteredCardTypes(manual);
+  });
+
+  it('rejects any unregistered card type and keeps all OAuth redirect contracts kernel-owned', () => {
+    for (const [id, contract] of Object.entries(OAUTH_PROVIDER_CONTRACTS)) {
+      assert.equal(contract.redirectContract.kernelOwned, true, `${id} must be kernel-owned`);
+      assert.equal(contract.pkceMethod, 'S256', `${id} must enforce PKCE S256`);
+    }
+    assert.throws(
+      () => assertOnlyRegisteredCardTypes({ cardType: 'fake_custom_oauth_card' }),
+      (err) => err.code === 'UNREGISTERED_CARD_TYPE',
+    );
+    assert.ok(REGISTERED_MAIL_SETUP_CARDS.includes('app_binding_permission'));
+  });
+});
+
+describe('classifyMailAuthError & MailSyncEngine error handling', () => {
+  it('distinguishes non-auth sync failures from auth failures and preserves original errors', async () => {
+    const dir = makeTempDir('chariox-mail-m2-sync-err-');
+    try {
+      const db = new MailDatabase(dir);
+      db.upsertAccount({
+        id: 'acct-ms',
+        email: 'alice@contoso.com',
+        providerId: 'microsoft',
+        authKind: 'oauth2',
+        vaultAccountLabel: 'work',
+        vaultBindingId: 'vb-1',
+        imap: { host: 'outlook.office365.com', port: 993, tls: true, starttls: false },
+        smtp: { host: 'smtp.office365.com', port: 587, tls: false, starttls: true },
+      });
+
+      const logged = [];
+      const log = { write: (level, msg, meta) => logged.push({ level, msg, meta }) };
+
+      // 1. Non-auth errors must NOT be turned into auth_failed
+      for (const nonAuth of [
+        Object.assign(new Error('socket hang up ECONNRESET'), { code: 'ECONNRESET' }),
+        Object.assign(new Error('Active binding mismatch'), { code: 'BINDING_MISMATCH' }),
+        Object.assign(new Error('Peer not bound'), { code: 'ENDPOINT_NOT_BOUND' }),
+        Object.assign(new Error('SQLITE_BUSY: database is locked'), { code: 'SQLITE_BUSY' }),
+        Object.assign(new Error('Mailbox INBOX does not exist'), { code: 'NO_MAILBOX' }),
+      ]) {
+        const direct = classifyMailAuthError(nonAuth, {
+          providerId: 'microsoft',
+          authKind: 'oauth2',
+          email: 'alice@contoso.com',
+        });
+        assert.equal(direct.code, 'not_auth_error');
+        assert.equal(direct.isAuthError, false);
+
+        const engine = new MailSyncEngine({
+          db,
+          log,
+          createImapClient: () => ({
+            connect: async () => {
+              throw nonAuth;
+            },
+            logout: async () => {},
+            close: () => {},
+          }),
+        });
+        await assert.rejects(
+          () => engine.syncAccount('acct-ms'),
+          (err) => err === nonAuth && err.code === nonAuth.code,
+        );
+        const acct = db.getAccount('acct-ms');
+        assert.equal(acct.lastErrorCode, nonAuth.code);
+      }
+
+      // 2. OAuth2 account hitting AUTHENTICATIONFAILED / 535 gets reauth_required (NEVER app_password_required)
+      const oauthAuthErr = Object.assign(new Error('AUTHENTICATIONFAILED 535 5.7.3'), {
+        code: 'EAUTH',
+        responseText: 'AUTHENTICATIONFAILED',
+      });
+      const oauthEngine = new MailSyncEngine({
+        db,
+        log,
+        createImapClient: () => ({
+          connect: async () => {
+            throw oauthAuthErr;
+          },
+          logout: async () => {},
+          close: () => {},
+        }),
+      });
+      await assert.rejects(
+        () => oauthEngine.syncAccount('acct-ms'),
+        (err) => {
+          assert.equal(err.code, 'reauth_required');
+          assert.ok(err.guidance);
+          assert.equal(err.guidance.code, 'reauth_required');
+          assert.equal(err.agentCard.cardType, 'popup_browser_region');
+          assert.doesNotMatch(err.message, /app password/i);
+          return true;
+        },
+      );
+      assert.equal(db.getAccount('acct-ms').lastErrorCode, 'reauth_required');
+
+      // 3. Password account hitting AUTHENTICATIONFAILED gets app_password_required
+      db.upsertAccount({
+        id: 'acct-icloud',
+        email: 'alice@icloud.com',
+        providerId: 'icloud',
+        authKind: 'app_password',
+        vaultAccountLabel: 'icloud',
+        vaultBindingId: 'vb-2',
+        imap: { host: 'imap.mail.me.com', port: 993, tls: true, starttls: false },
+        smtp: { host: 'smtp.mail.me.com', port: 587, tls: false, starttls: true },
+      });
+      const appPwEngine = new MailSyncEngine({
+        db,
+        log,
+        createImapClient: () => ({
+          connect: async () => {
+            throw Object.assign(new Error('AUTHENTICATIONFAILED'), { code: 'EAUTH' });
+          },
+          logout: async () => {},
+          close: () => {},
+        }),
+      });
+      await assert.rejects(
+        () => appPwEngine.syncAccount('acct-icloud'),
+        (err) => err.code === 'app_password_required' && err.agentCard.cardType === 'vault_secret_request',
+      );
+
+      // 4. Vault locked, untrusted cert, M365 tenant block
+      const tenant = classifyMailAuthError(
+        { responseText: 'NO User is authenticated but not connected. AADSTS65001' },
+        { providerId: 'microsoft', authKind: 'oauth2' },
+      );
+      assert.equal(tenant.code, 'imap_disabled_by_tenant');
+      assert.equal(tenant.agentCard.cardType, 'Question');
+      assert.doesNotMatch(tenant.summary, /AADSTS65001/);
+
+      const cert = classifyMailAuthError(
+        { message: 'TLS_HANDSHAKE_FAILED: self-signed certificate' },
+        { providerId: 'generic' },
+      );
+      assert.equal(cert.code, 'cert_untrusted');
+
+      const locked = classifyMailAuthError({ code: 'vault_locked' });
+      assert.equal(locked.code, 'vault_locked');
+      assert.equal(locked.agentCard.cardType, 'vault_unlock');
+      assertOnlyRegisteredCardTypes(locked, { allowVaultUnlock: true });
+
+      db.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

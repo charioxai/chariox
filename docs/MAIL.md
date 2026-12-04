@@ -339,7 +339,7 @@ When a person says "add my Gmail / iCloud / Fastmail / Outlook":
   - `RequiredFeature::TcpTls` and `Capabilities.tcp` in `chariox-app-package`;
   - generalized Vault-backed account binding (`GrantAppAccount` carrying optional `auth_kind` and `tcp_endpoints`, plus `vault_binding_id` on `AppAccountSummary`);
   - `InspectAppConfirmationInput` / `AppConfirmationInputChunk` (paginated full-input inspection for `app_view_confirmation` cards exceeding 4,096 bytes), together with registering `copy.inspect_full_input = "Inspect full input"` on `app_view_confirmation` in `docs/runtime-card-types.json` and regenerating `packages/kernel-client/src/runtime-card-types.ts`.
-- **M2:** Bump `LOCAL_DAEMON_PROTOCOL_VERSION` (+1) only if OAuth account-auth start/status requests add new `LocalDaemonRequest` variants.
+- **M2:** Bump `LOCAL_DAEMON_PROTOCOL_VERSION` (`1023 -> 1024`) and rehash snapshots for generic kernel-owned OAuth 2.0 PKCE flow requests (`StartAppOAuth`, `GetAppOAuthStatus` -> `AppOAuthFlow`), storing exchanged refresh/access tokens and optional client secrets exclusively in Chariox Vault.
 - **M5:** Bump `LOCAL_DAEMON_PROTOCOL_VERSION` (+1) and rehash snapshots for `StandingClass::SendMessage` and optional `repo` on `GrantAppStandingRequest` (if not already landed in M1).
 
 ## 8. Phases & Live Validation Matrix (`mail/*`)

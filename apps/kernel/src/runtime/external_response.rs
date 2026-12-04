@@ -147,6 +147,7 @@ response_policies! {
         UserAppViewCallResult,
         AppViewInspected,
         AppConfirmationInputChunk,
+        AppOAuthFlow,
         UserAppViewsChanged,
         DebugBundleExported,
         McpServerInstalled,

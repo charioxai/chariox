@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { discoverMailConfig } from './autoconfig.mjs';
+import { classifyMailAuthError, mailSetupPlan } from './oauth-setup.mjs';
 import { canonicalPinnedMessage, computeMessageDigest, sha256Hex } from './canonical.mjs';
 import { sanitizeHtml } from './html-sanitize.mjs';
 import { generateRfc822MessageId, initRecipientOutcomes } from './outbox.mjs';
@@ -991,6 +992,24 @@ export class MailActions {
 
   async mailSetupDiscover({ email }) {
     return await discoverMailConfig(email, { fetchFn: this.fetchFn, dns: this.dns });
+  }
+
+  async mailSetupPlan({ email, preferredRoute = null, authError = null, providerId = null } = {}) {
+    const plan = await mailSetupPlan(email, {
+      preferredAuth: preferredRoute,
+      discoverFn: (addr) => discoverMailConfig(addr, { fetchFn: this.fetchFn, dns: this.dns }),
+    });
+    if (authError) {
+      return {
+        ...plan,
+        diagnosis: classifyMailAuthError(authError, {
+          providerId: providerId || plan.providerId || null,
+          authKind: plan.authMode || null,
+          email,
+        }),
+      };
+    }
+    return plan;
   }
 
   mailUndo({ undoToken }) {

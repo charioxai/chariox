@@ -487,3 +487,232 @@ impl TcpAccountVault for UnusedVault {
         Ok((None, Zeroizing::new(String::new())))
     }
 }
+
+#[tokio::test]
+async fn tcp_bind_account_oauth2_injects_token_and_maps_vault_errors_accurately() {
+    use crate::durable_state::app_accounts::{
+        AccountAuthKind, AccountBinding, AccountCommand, AccountEndpoint,
+    };
+    use crate::durable_state::DurableKernelStateStore;
+    use crate::runtime::app_oauth::{
+        OAuthError, OAuthTokenHttpClient, StoredOAuthCredential, TokenHttpResponse,
+    };
+    use chariox_app_package::RouteSafety;
+    use std::sync::Mutex;
+
+    struct TestOAuthVault {
+        mode: Mutex<&'static str>,
+        payload: Mutex<String>,
+    }
+
+    impl TcpAccountVault for TestOAuthVault {
+        fn secret(
+            &self,
+            _credential_id: &str,
+            _host: &str,
+            _port: u16,
+        ) -> Result<(Option<String>, Zeroizing<String>), (&'static str, String)> {
+            match *self.mode.lock().unwrap() {
+                "ok" => Ok((
+                    Some("alice@gmail.com".into()),
+                    Zeroizing::new(self.payload.lock().unwrap().clone()),
+                )),
+                "missing" => Err(("ACCOUNT_UNAVAILABLE", "credential removed".into())),
+                "locked" => Err(("VAULT_LOCKED", "Vault is locked".into())),
+                _ => unreachable!(),
+            }
+        }
+
+        fn update_secret(
+            &self,
+            _credential_id: &str,
+            _host: &str,
+            _port: u16,
+            new_secret: &str,
+        ) -> Result<(), (&'static str, String)> {
+            *self.payload.lock().unwrap() = new_secret.to_owned();
+            Ok(())
+        }
+    }
+
+    struct StubOAuthHttp;
+    impl OAuthTokenHttpClient for StubOAuthHttp {
+        fn post_form(
+            &self,
+            url: &str,
+            _fields: &[(String, String)],
+            _provider_id: Option<&str>,
+        ) -> Result<TokenHttpResponse, OAuthError> {
+            assert_eq!(url, "https://oauth2.googleapis.com/token");
+            Ok(TokenHttpResponse {
+                status: 200,
+                body: Zeroizing::new(
+                    r#"{"access_token":"ya29.fresh-oauth-token","refresh_token":"1//rotated-rt","expires_in":3600}"#
+                        .into(),
+                ),
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("chariox-tcp-oauth-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (server_cfg, client_cfg) = generate_localhost_tls(&dir);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = TlsAcceptor::from(server_cfg);
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = tls.read(&mut buf).await.unwrap();
+        let received = String::from_utf8_lossy(&buf[..n]).to_string();
+        // Echo the token back to verify read scrubbing too.
+        tls.write_all(b"* OK authenticated ya29.fresh-oauth-token\r\n")
+            .await
+            .unwrap();
+        received
+    });
+
+    let store = DurableKernelStateStore::open(dir.join("kernel.sqlite")).unwrap();
+    store
+        .app_account_command(AccountCommand::Bind {
+            owner: "owner-1".into(),
+            installation: "inst-mail".into(),
+            binding: AccountBinding {
+                account: "gmail".into(),
+                credential: "mail-oauth".into(),
+                vault_credential_id: "cred-gmail".into(),
+                vault_binding_id: "vb-oauth-1".into(),
+                allow: RouteSafety::Write,
+                auth_kind: AccountAuthKind::Oauth2,
+                tcp_endpoints: vec![AccountEndpoint {
+                    host: "localhost".into(),
+                    port,
+                    starttls: false,
+                }],
+                bound_at_ms: 1,
+            },
+        })
+        .unwrap();
+
+    let initial = StoredOAuthCredential {
+        provider_id: "google".into(),
+        client_id: "google-cid".into(),
+        scopes: vec!["https://mail.google.com/".into()],
+        username: Some("alice@gmail.com".into()),
+        refresh_token: Zeroizing::new("1//initial-rt".into()),
+        cached_access_token: None,
+        access_token_expires_at_ms: 0,
+        client_secret: None,
+    };
+    let vault = Arc::new(TestOAuthVault {
+        mode: Mutex::new("missing"),
+        payload: Mutex::new(serde_json::to_string(&initial).unwrap()),
+    });
+    let policy = AppTcpPolicy::with_test_tls(
+        TcpAccess {
+            allowed_ports: vec![port],
+            allow_dynamic_hosts: true,
+            dns_srv_prefixes: vec![],
+            require_tls: true,
+            allow_start_tls: false,
+        },
+        client_cfg,
+        true,
+    );
+    let broker = super::AppTcpBroker::for_test(
+        store,
+        "owner-1".into(),
+        "inst-mail".into(),
+        policy,
+        Arc::clone(&vault) as Arc<dyn TcpAccountVault>,
+        Arc::new(StubOAuthHttp),
+    );
+
+    let connect_res = broker
+        .handle_connect(
+            broker.inner.policy.as_ref().unwrap(),
+            serde_json::json!({
+                "host": "localhost",
+                "port": port,
+                "tls": true,
+                "sni": "localhost"
+            }),
+        )
+        .await
+        .unwrap();
+    let stream_id = connect_res["streamId"].as_str().unwrap().to_owned();
+
+    // 1. Non-lock Vault error maps to ACCOUNT_UNAVAILABLE (not vault_locked).
+    let missing_err = broker
+        .handle_bind_account(serde_json::json!({
+            "streamId": stream_id,
+            "accountLabel": "gmail",
+            "expectedBindingId": "vb-oauth-1"
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(missing_err.code, "ACCOUNT_UNAVAILABLE");
+
+    // 2. Lock Vault error maps to vault_locked.
+    *vault.mode.lock().unwrap() = "locked";
+    let locked_err = broker
+        .handle_bind_account(serde_json::json!({
+            "streamId": stream_id,
+            "accountLabel": "gmail",
+            "expectedBindingId": "vb-oauth-1"
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(locked_err.code, "vault_locked");
+
+    // 3. Successful OAuth2 bind refreshes expired token, injects XOAUTH2, and scrubs echo.
+    *vault.mode.lock().unwrap() = "ok";
+    let bound = broker
+        .handle_bind_account(serde_json::json!({
+            "streamId": stream_id,
+            "accountLabel": "gmail",
+            "expectedBindingId": "vb-oauth-1"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(bound["authKind"], "oauth2");
+    let placeholder = bound["placeholder"].as_str().unwrap();
+    assert!(!placeholder.contains("ya29.fresh-oauth-token"));
+
+    let xoauth_placeholder = base64::engine::general_purpose::STANDARD.encode(format!(
+        "user=alice@gmail.com\x01auth=Bearer {placeholder}\x01\x01"
+    ));
+    let wire_line = format!("A001 AUTHENTICATE XOAUTH2 {xoauth_placeholder}\r\n");
+    broker
+        .handle_write(serde_json::json!({
+            "streamId": stream_id,
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(wire_line.as_bytes())
+        }))
+        .await
+        .unwrap();
+
+    let server_seen = server.await.unwrap();
+    let expected_xoauth = base64::engine::general_purpose::STANDARD
+        .encode("user=alice@gmail.com\x01auth=Bearer ya29.fresh-oauth-token\x01\x01");
+    assert!(
+        server_seen.contains(&expected_xoauth),
+        "expected server to receive real XOAUTH2 token, got: {server_seen}"
+    );
+    assert!(!server_seen.contains(placeholder));
+
+    let stream = broker.get_stream(&stream_id).unwrap();
+    let read_bytes = match stream
+        .read_some(256, std::time::Duration::from_secs(3))
+        .await
+        .unwrap()
+    {
+        ReadOutcome::Data(b) => b,
+        other => panic!("expected scrubbed read data, got {other:?}"),
+    };
+    let read_text = String::from_utf8(read_bytes).unwrap();
+    assert!(!read_text.contains("ya29.fresh-oauth-token"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
