@@ -1578,8 +1578,6 @@ async fn a_stop_past_its_approved_scope_cancels_nothing_and_names_the_current_li
     assert_eq!(wake_state(), "cancelled");
 }
 
-/// Row 868: the Stop list's order moves as the agent's tasks progress, so a Stop carrying the same
-/// items in another order stops the agent; one missing an item that is now there cancels nothing.
 /// Row 868: a Stop is checked against the list its requester is shown. A requester who may not see
 /// one of the agent's sub-agents approves the items it sees; a refusal lists those alone. The
 /// owner's own Stop still compares against everything the owner sees.
@@ -1700,6 +1698,8 @@ async fn a_stop_is_checked_against_and_refused_with_the_list_its_requester_sees(
     assert!(stop_ends.contains(&hidden) && stop_ends.contains(&timer));
 }
 
+/// Row 868: the Stop list's order moves as the agent's tasks progress, so a Stop carrying the same
+/// items in another order stops the agent; one missing an item that is now there cancels nothing.
 #[tokio::test]
 async fn a_stop_with_the_approved_items_in_another_order_stops_the_agent() {
     use crate::runtime::projection::{AgentStopTarget, AgentStopTargetKind};
