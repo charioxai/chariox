@@ -721,6 +721,14 @@ impl SessionStateStore {
         self.write().delete_session_with_project_cleanup(session_id)
     }
 
+    pub(crate) fn active_provider_run_and_focus_generation(
+        &self,
+        session_id: &str,
+    ) -> Result<(Option<String>, u64), DaemonError> {
+        self.read()
+            .active_provider_run_and_focus_generation(session_id)
+    }
+
     pub(crate) fn set_active_provider_run(
         &self,
         session_id: &str,
@@ -728,6 +736,15 @@ impl SessionStateStore {
     ) -> Result<RuntimeSession, DaemonError> {
         self.write()
             .set_active_provider_run(session_id, provider_run_id)
+    }
+
+    pub(crate) fn set_active_provider_run_returning_generation(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<String>,
+    ) -> Result<(RuntimeSession, u64), DaemonError> {
+        self.write()
+            .set_active_provider_run_returning_generation(session_id, provider_run_id)
     }
 
     pub(crate) fn hand_back_active_provider_run(
@@ -746,9 +763,15 @@ impl SessionStateStore {
         run_id: &str,
         named: Option<&str>,
         older_launches: &[String],
+        expected_focus_generation: u64,
     ) -> Result<bool, DaemonError> {
-        self.write()
-            .publish_launched_provider_run(session_id, run_id, named, older_launches)
+        self.write().publish_launched_provider_run(
+            session_id,
+            run_id,
+            named,
+            older_launches,
+            expected_focus_generation,
+        )
     }
 
     pub(crate) fn mirror_agent_prompt_state(

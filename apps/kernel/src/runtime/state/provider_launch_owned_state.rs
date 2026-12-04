@@ -1076,6 +1076,7 @@ mod tests {
             run: run.clone(),
             previous_active_run_id: None,
             older_launches: Vec::new(),
+            focus_generation: 0,
             provider_credential_env: prepared.provider_credential_env.clone(),
         };
         let completed = runtime

@@ -162,6 +162,7 @@ async fn assert_offline_worker_failure_settlement(
                     run,
                     previous_active_run_id: None,
                     older_launches: Vec::new(),
+                    focus_generation: 0,
                     provider_credential_env: Default::default(),
                 },
                 &DaemonError::LocalTransport {
