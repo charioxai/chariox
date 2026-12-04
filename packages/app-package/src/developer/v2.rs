@@ -50,6 +50,8 @@ pub(super) fn generate_manifest(
         ui: crate::Ui {
             entry: options.ui_entry,
             agent_panel: None,
+            window_mode: None,
+            links: Vec::new(),
         },
         tools: options.tools,
         events: options.events,

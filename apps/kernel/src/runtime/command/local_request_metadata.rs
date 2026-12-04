@@ -767,6 +767,8 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetUserAppViewFrontend(_) => "app.user_view.frontend",
         LocalDaemonRequest::CallUserAppView(_) => "app.user_view.call",
         LocalDaemonRequest::SubscribeUserAppViews(_) => "app.user_view.subscribe",
+        LocalDaemonRequest::AppViewPrepareReady(_) => "app.user_view.prepare_ready",
+        LocalDaemonRequest::GetAppViewOperation(_) => "app.user_view.operation.get",
         LocalDaemonRequest::AnswerUserDomainInteraction(_) => "app.user_view.answer",
 
         LocalDaemonRequest::SetAppViewPanel(_) => "app.view.panel",

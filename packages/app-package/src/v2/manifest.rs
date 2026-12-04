@@ -190,9 +190,10 @@ impl ManifestV2 {
             .is_some_and(|panel| !panel.size_valid())
         {
             return Err(invalid(
-                "ui.agentPanel needs a size of 120 to 1200 CSS pixels (none takes no size)",
+                "ui.agentPanel needs a size of 120 to 1200 CSS pixels (none/hidden/inline-prompt take no size)",
             ));
         }
+        self.ui.validate_links()?;
         let language_ok = !self.build.language.is_empty()
             && self.build.language.len() <= 32
             && self

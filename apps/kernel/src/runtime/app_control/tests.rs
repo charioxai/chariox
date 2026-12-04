@@ -20,6 +20,8 @@ fn seed(store: &DurableKernelStateStore, owner: &str, id: &str) {
                     view_digest: format!("sha256:{:064x}", 4),
                     display_name: None,
                     icon: None,
+                    window_mode: None,
+                    links: Vec::new(),
                 },
                 now_ms: 1,
             },
@@ -337,6 +339,8 @@ fn active(
                 view_digest: format!("sha256:{:064x}", 4),
                 display_name: display_name.map(Into::into),
                 icon: icon.map(Into::into),
+                window_mode: None,
+                links: Vec::new(),
             },
             approval: CapabilityApproval {
                 decision_id: "private-decision".into(),

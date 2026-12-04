@@ -80,6 +80,8 @@ pub enum LocalDaemonRequest {
     GetUserAppViewFrontend(UserAppViewRequest),
     CallUserAppView(CallUserAppViewRequest),
     SubscribeUserAppViews(SubscribeUserAppViewsRequest),
+    AppViewPrepareReady(AppViewPrepareReadyRequest),
+    GetAppViewOperation(GetAppViewOperationRequest),
     AnswerUserDomainInteraction(AnswerUserDomainInteractionRequest),
     SetAppViewPanel(SetAppViewPanelRequest),
     UninstallApp(UninstallAppRequest),

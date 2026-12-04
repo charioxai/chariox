@@ -70,6 +70,23 @@ impl AppLifecycleService {
         self.reap_finished();
         let key = (owner.to_owned(), installation.to_owned());
         let _operation_guard = self.0.operation(key.clone())?;
+        let mut handoff_claim = if let StartKind::First {
+            request_id,
+            replace: true,
+            base_generation,
+            generation,
+        } = &kind
+        {
+            self.0.publisher.claim_quiescent_handoff_for_lifecycle(
+                owner,
+                installation,
+                request_id,
+                *base_generation,
+                *generation,
+            )?
+        } else {
+            None
+        };
         let mut entries = self
             .0
             .entries
@@ -83,18 +100,29 @@ impl AppLifecycleService {
             if entry.control.pending_manual_stop()
                 || entry.control.idle_requested.load(Ordering::Acquire)
             {
+                if let StartKind::First { request_id, .. } = &kind {
+                    if entry.control.first_request.as_ref() == Some(request_id) {
+                        if let Some(claim) = handoff_claim.as_mut() {
+                            claim.disarm();
+                        }
+                    }
+                }
                 return Err(LifecycleError::Busy);
             }
             let replacing = match &kind {
                 StartKind::First {
                     request_id,
                     replace,
+                    ..
                 } => *replace && entry.control.first_request.as_ref() != Some(request_id),
                 StartKind::Active { .. } => false,
             };
             let retiring =
                 entry.control.retiring.load(Ordering::Acquire) || entry.control.finished();
             if !replacing && !retiring {
+                if let Some(claim) = handoff_claim.as_mut() {
+                    claim.disarm();
+                }
                 return Ok(StartDisposition::Existing {
                     attempt: entry.attempt.clone(),
                 });
@@ -105,6 +133,18 @@ impl AppLifecycleService {
             // generation on demand.
             drop(entries);
             if replacing && !entry.control.finished() {
+                #[cfg(test)]
+                {
+                    let checkpoint = self
+                        .0
+                        .prepare_update_checkpoint
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(checkpoint) = checkpoint {
+                        checkpoint();
+                    }
+                }
                 // Preparation precedes the worker drain and update fence.
                 match entry.control.notify("prepare_update", serde_json::json!({
                     "request_id": match &kind { StartKind::First { request_id, .. } => request_id, _ => unreachable!() },
@@ -200,6 +240,9 @@ impl AppLifecycleService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
         entries.insert(key, entry);
+        if let Some(claim) = handoff_claim.as_mut() {
+            claim.disarm();
+        }
         Ok(StartDisposition::Starting { attempt })
     }
     pub(super) fn reap_finished(&self) {

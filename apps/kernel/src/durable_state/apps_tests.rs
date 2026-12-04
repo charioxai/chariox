@@ -40,6 +40,8 @@ fn release() -> chariox_app_runtime::installation::ReleaseMetadata {
         view_digest: format!("sha256:{:064x}", 4),
         display_name: None,
         icon: None,
+        window_mode: None,
+        links: Vec::new(),
     }
 }
 

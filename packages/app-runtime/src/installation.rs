@@ -62,6 +62,11 @@ pub struct ReleaseMetadata {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Signed window mode (`single` | `multiple`) and deep-link matchers from `manifest.ui`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_mode: Option<chariox_app_package::WindowMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<chariox_app_package::UiLinkPattern>,
 }
 
 /// Opaque reference to a kernel-recorded human or existing-policy decision.

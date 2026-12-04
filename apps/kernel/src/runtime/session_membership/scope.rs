@@ -81,9 +81,19 @@ pub(crate) fn request_session_scope(
         LocalDaemonRequest::ExtendKernelSudo(request) => Some(SessionMembershipScope::SessionId(
             request.session_id.clone(),
         )),
-        LocalDaemonRequest::InspectAppView(request) => Some(SessionMembershipScope::SessionId(
-            request.session_id.clone(),
-        )),
+        LocalDaemonRequest::InspectAppView(request) => {
+            if request.session_id.is_empty()
+                && request.target_id.as_deref().is_some_and(|target| {
+                    target.starts_with("user-app-") || target.starts_with("host-tab-")
+                })
+            {
+                None
+            } else {
+                Some(SessionMembershipScope::SessionId(
+                    request.session_id.clone(),
+                ))
+            }
+        }
         LocalDaemonRequest::OpenAppView(request) => Some(SessionMembershipScope::SessionId(
             request.session_id.clone(),
         )),
@@ -723,6 +733,8 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::GetUserAppViewFrontend(_)
         | LocalDaemonRequest::CallUserAppView(_)
         | LocalDaemonRequest::SubscribeUserAppViews(_)
+        | LocalDaemonRequest::AppViewPrepareReady(_)
+        | LocalDaemonRequest::GetAppViewOperation(_)
         | LocalDaemonRequest::AnswerUserDomainInteraction(_)
         | LocalDaemonRequest::AcceptAppHostAction(_)
         | LocalDaemonRequest::CloudAccountKernels(_)
