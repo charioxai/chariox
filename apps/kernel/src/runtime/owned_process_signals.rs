@@ -74,6 +74,10 @@ impl OwnedProcessSignals {
         }
     }
 
+    pub(crate) fn owned_pids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.owned.keys().copied()
+    }
+
     pub(crate) fn for_child(child: &Child) -> io::Result<Self> {
         Self::capture(child, false, None)
     }
