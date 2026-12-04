@@ -126,11 +126,25 @@ packages or C++ compile dependencies added to `chariox-kernel`:
   downloaded lazily on first use with HTTP `Range` resume, verified by exact
   byte size and SHA-256, and extracted safely (rejecting path traversal and
   unsafe links) into `<private runtime state>/voice/runtime/`.
-- **Default voice model**: `en_US-lessac-medium` (63,201,294 bytes, ~60 MiB)
-  plus its JSON config from immutable `rhasspy/piper-voices` commit
+- **Default English voice model**: `en_US-ljspeech-medium` (63,531,379 bytes,
+  ~61 MiB, 22,050 Hz, **Public Domain** LJ Speech dataset) plus its JSON config
+  (4,972 bytes) from immutable `rhasspy/piper-voices` commit
   `0e65c26a78e9a841beb05f417d0240aca74d38cb`, verified by exact byte size and
-  SHA-256. Spanish (`es_ES-davefx-medium`, 63,221,984 bytes) is supported via
-  the same pinned catalog when language `es` is selected.
+  SHA-256. Spanish (`es_ES-carlfm-x_low`, 28,130,791 bytes, 16,000 Hz,
+  **Public Domain**) is supported via the same pinned catalog when language
+  `es` is selected.
+- **Downloaded component licences** (kept strictly out-of-process):
+  - `rhasspy/piper` (`2023.11.14-2`): **MIT**.
+  - `onnxruntime` (bundled in the Piper archive): **MIT**.
+  - `piper-phonemize` (MIT) dynamically links `libespeak-ng` (**GPL-3.0-or-later**):
+    for licence isolation, Piper MUST remain a separately downloaded standalone
+    executable invoked out-of-process over stdin/stdout—never statically or
+    dynamically linked into `chariox-kernel`.
+  - `en_US-ljspeech-medium` and `es_ES-carlfm-x_low`: **Public Domain**
+    (redistribution permitted without non-commercial or research-only limits;
+    research-only voices such as Blizzard 2013 `lessac` are explicitly avoided).
+  - `whisper-base-q5_1` (existing dictation model): **MIT** (`openai/whisper` /
+    `ggerganov/whisper.cpp`).
 - **Lifecycle**: Runs via `bounded_process` with hard timeouts and output byte
   caps; idle worker resources release after 5 minutes (matching Whisper's
   `RELEASE_MODEL_AFTER = 300s`).
@@ -157,12 +171,14 @@ concise speech:
 
 ### Prompt bar UX and hidden panes
 
-- One `.prompt-icon-button` speaker toggle sits beside the microphone button in
-  `.prompt-toolbar` (`data-action="toggle-speaker"`).
+- Reuse the prompt mute control from mobile (`data-action="toggle-mute"`,
+  matching `PhonePromptSound` in `chariox-cloud#934`) on desktop too, sitting
+  beside the microphone button in `.prompt-toolbar`—no separate second button.
 - Default state is muted. Clicking unmute lazily loads the voice chunk (keeping
   initial bundle bytes flat). If no voice is configured yet, it opens a compact
   portal menu matching `DictationModelMenu` (Download local voice / Voice
-  settings / Not now).
+  settings / Not now). Settings holds one **Voice** section containing both
+  Dictation and Speech output using the existing row components.
 - When unmuted, the client subscribes to the focused agent's turn completions
   and requests spoken audio from the kernel. If the user hides that agent's pane
   (or switches desks), the active spoken target remains subscribed so completed
@@ -191,8 +207,9 @@ concise speech:
   `outbound_dial::connect_websocket` + user's Vault key, zero provider SDKs).
 - The duplex model receives live audio from the person and speaks back directly
   with native turn-taking and barge-in, holding a single tool definition
-  (`ask_chariox_agent`) routed to the Room's Chariox agent (running on its
-  official harness).
+  (`ask_chariox_agent`) routed through the normal kernel prompt path to the
+  Room's Chariox agent (running on its official harness—never a second agent
+  path).
 - Apps declaring `capabilities.voice = ["duplex"]` trigger setup validation that
   shows only `duplex`-tagged providers.
 
@@ -222,7 +239,7 @@ VoiceCommand (serde tag = "op", snake_case, deny_unknown_fields):
   DownloadModel
   SetService { service: VoiceProvider }        // local | openai | elevenlabs
   ClearService
-  SetVoice { voice: Option<String> }           // e.g. "en_US-lessac-medium", "alloy"
+  SetVoice { voice: Option<String> }           // e.g. "en_US-ljspeech-medium", "alloy"
   SetLanguage { language: Option<String> }     // ISO 639-1, e.g. "en", "es"
   SpeakText {
     text: String,
