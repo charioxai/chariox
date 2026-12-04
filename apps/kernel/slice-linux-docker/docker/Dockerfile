@@ -456,6 +456,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-cd
      apps/kernel/slice-linux-docker/docker/kernel-browser-geometry.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-screenshot.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-header.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-history.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-host.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-payment.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-card-frame.mjs \

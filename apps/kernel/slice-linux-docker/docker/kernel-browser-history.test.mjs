@@ -1,0 +1,241 @@
+// Row 664: focused unit tests for TabHistoryRegistry trimming, restoration, redaction, and edge cases.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { HISTORY_ENTRY_LIMIT, TabHistoryRegistry, sanitizedHistoryUrl } from "./kernel-browser-history.mjs";
+
+test("sanitizedHistoryUrl admits only clean HTTP(S) URLs without credentials, blocked schemes, or protected values", () => {
+  assert.equal(sanitizedHistoryUrl("https://example.com/path?a=1"), "https://example.com/path?a=1");
+  assert.equal(sanitizedHistoryUrl("http://127.0.0.1:8080/a#b"), "http://127.0.0.1:8080/a#b");
+  assert.equal(sanitizedHistoryUrl("about:blank"), null);
+  assert.equal(sanitizedHistoryUrl("chrome://settings/"), null);
+  assert.equal(sanitizedHistoryUrl("file:///etc/passwd"), null);
+  assert.equal(sanitizedHistoryUrl("javascript:alert(1)"), null);
+  assert.equal(sanitizedHistoryUrl("https://user:pass@example.com/"), null);
+  assert.equal(sanitizedHistoryUrl("https://api.qrserver.com/?data=secret-value-123", ["secret-value-123"]), null);
+  assert.equal(sanitizedHistoryUrl("https://api.qrserver.com/?data=public-qr", ["secret-value-123"]), "https://api.qrserver.com/?data=public-qr");
+});
+
+test("trimInitialBlank suppresses synthetic about:blank before commit and resets Chrome history once target commits", () => {
+  const registry = new TabHistoryRegistry();
+  const sent = [];
+  const connection = { send: async (method, params, sessionId) => { sent.push({ method, params, sessionId }); return {}; } };
+
+  registry.noteTabCreated("tab-1", "https://example.com/a");
+  // Before target URL commits, about:blank is still currentIndex 0.
+  const pending = registry.observe("tab-1", {
+    currentIndex: 0,
+    entries: [{ id: 1, url: "about:blank" }],
+  }, { connection, sessionId: "s1" });
+  assert.equal(pending.can_go_back, false);
+  assert.equal(pending.can_go_forward, false);
+  assert.equal(sent.length, 0, "must not reset history before target commits");
+  // Serializing while initial navigation is still in flight preserves the pending target URL.
+  assert.deepEqual(registry.serialize("tab-1", "about:blank", []), {
+    url: "https://example.com/a", back: [], forward: [],
+  });
+
+  // Once target URL commits, entry 1 (about:blank) is trimmed and Page.resetNavigationHistory is issued once.
+  const committed = registry.observe("tab-1", {
+    currentIndex: 1,
+    entries: [{ id: 1, url: "about:blank" }, { id: 2, url: "https://example.com/a" }],
+  }, { connection, sessionId: "s1" });
+  assert.equal(committed.can_go_back, false);
+  assert.equal(committed.can_go_forward, false);
+  assert.deepEqual(sent, [{ method: "Page.resetNavigationHistory", params: {}, sessionId: "s1" }]);
+
+  // Observing again before reset finishes does not spam Page.resetNavigationHistory.
+  registry.observe("tab-1", {
+    currentIndex: 1,
+    entries: [{ id: 1, url: "about:blank" }, { id: 2, url: "https://example.com/a" }],
+  }, { connection, sessionId: "s1" });
+  assert.equal(sent.length, 1);
+});
+
+test("trimInitialBlank never calls Page.resetNavigationHistory when real live entries already exist, yet still hides about:blank", async () => {
+  const registry = new TabHistoryRegistry();
+  const sent = [];
+  const connection = {
+    send: async (method, params) => {
+      sent.push({ method, params });
+      if (method === "Page.getNavigationHistory") {
+        return {
+          currentIndex: 1,
+          entries: [
+            { id: 1, url: "about:blank" },
+            { id: 2, url: "https://example.com/a" },
+            { id: 3, url: "https://example.com/b" },
+          ],
+        };
+      }
+      return {};
+    },
+  };
+
+  registry.noteTabCreated("tab-1", "https://example.com/a");
+  // User already navigated from A -> B before the first observation ran!
+  const observed = registry.observe("tab-1", {
+    currentIndex: 2,
+    entries: [
+      { id: 1, url: "about:blank" },
+      { id: 2, url: "https://example.com/a" },
+      { id: 3, url: "https://example.com/b" },
+    ],
+  }, { connection, sessionId: "s1" });
+  assert.equal(observed.can_go_back, true);
+  assert.equal(observed.can_go_forward, false);
+  assert.equal(sent.some(item => item.method === "Page.resetNavigationHistory"), false, "must not wipe real live entry A");
+
+  // Once back on A (index 1), can_go_back is false (about:blank at index 0 is excluded) and BrowserBack is a no-op.
+  const atA = registry.observe("tab-1", {
+    currentIndex: 1,
+    entries: [
+      { id: 1, url: "about:blank" },
+      { id: 2, url: "https://example.com/a" },
+      { id: 3, url: "https://example.com/b" },
+    ],
+  }, { connection, sessionId: "s1" });
+  assert.equal(atA.can_go_back, false);
+  assert.equal(atA.can_go_forward, true);
+
+  const dispatched = [];
+  await registry.navigateHistory("tab-1", "back", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (method, params) => { dispatched.push({ method, params }); },
+  });
+  assert.deepEqual(dispatched, [], "BrowserBack must never navigate into synthetic about:blank");
+});
+
+test("restored back/forward stack handles rapid steps, rollback on navigation failure, and same-URL entries", async () => {
+  const registry = new TabHistoryRegistry();
+  registry.restoreTab("tab-1", {
+    history_back: ["https://example.com/a", "https://example.com/b"],
+    history_forward: ["https://example.com/d"],
+  });
+  registry.noteTabCreated("tab-1", "https://example.com/c");
+
+  let rawHistory = {
+    currentIndex: 1,
+    entries: [{ id: 1, url: "about:blank" }, { id: 2, url: "https://example.com/c" }],
+  };
+  const connection = { send: async method => method === "Page.getNavigationHistory" ? rawHistory : {} };
+
+  const initial = registry.observe("tab-1", rawHistory, { connection, sessionId: "s1" });
+  assert.equal(initial.can_go_back, true);
+  assert.equal(initial.can_go_forward, true);
+
+  // If sendInput rejects BEFORE prepare (e.g. stale document fence), restored stacks stay untouched.
+  await assert.rejects(
+    registry.navigateHistory("tab-1", "back", {
+      connection,
+      sessionId: "s1",
+      sendInput: async () => { throw new Error("stale_document_reference"); },
+    }),
+    /stale_document_reference/,
+  );
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/c"), {
+    url: "https://example.com/c",
+    back: ["https://example.com/a", "https://example.com/b"],
+    forward: ["https://example.com/d"],
+  });
+
+  // If sendInput rejects AFTER prepare, stacks roll back cleanly.
+  await assert.rejects(
+    registry.navigateHistory("tab-1", "back", {
+      connection,
+      sessionId: "s1",
+      sendInput: async (_method, _params, prepare) => {
+        prepare();
+        throw new Error("cdp_failed");
+      },
+    }),
+    /cdp_failed/,
+  );
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/c"), {
+    url: "https://example.com/c",
+    back: ["https://example.com/a", "https://example.com/b"],
+    forward: ["https://example.com/d"],
+  });
+
+  // Rapid back-to-back steps (even before observe() runs between them).
+  const navigatedUrls = [];
+  await registry.navigateHistory("tab-1", "back", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (method, params, prepare) => {
+      assert.equal(method, "Page.navigate");
+      prepare();
+      navigatedUrls.push(params.url);
+      rawHistory = {
+        currentIndex: 2,
+        entries: [...rawHistory.entries, { id: 3, url: params.url }],
+      };
+    },
+  });
+  await registry.navigateHistory("tab-1", "back", {
+    connection,
+    sessionId: "s1",
+    sendInput: async (method, params, prepare) => {
+      assert.equal(method, "Page.navigate");
+      prepare();
+      navigatedUrls.push(params.url);
+      rawHistory = {
+        currentIndex: 3,
+        entries: [...rawHistory.entries, { id: 4, url: params.url }],
+      };
+    },
+  });
+  assert.deepEqual(navigatedUrls, ["https://example.com/b", "https://example.com/a"]);
+  const afterBack2 = registry.observe("tab-1", rawHistory, { connection, sessionId: "s1" });
+  assert.equal(afterBack2.can_go_back, false);
+  assert.equal(afterBack2.can_go_forward, true);
+  assert.deepEqual(registry.serialize("tab-1", "https://example.com/a"), {
+    url: "https://example.com/a",
+    back: [],
+    forward: ["https://example.com/b", "https://example.com/c", "https://example.com/d"],
+  });
+});
+
+test("deferred Web Bot Auth tab blocks history traversal until resumed and preserves saved history", async () => {
+  const registry = new TabHistoryRegistry();
+  registry.restoreTab("wba-1", {
+    history_back: ["https://example.com/prev"],
+    history_forward: ["https://example.com/next"],
+  });
+  registry.noteTabCreated("wba-1", "about:blank");
+
+  const observed = registry.observe("wba-1", {
+    currentIndex: 0,
+    entries: [{ id: 1, url: "about:blank" }],
+  }, { deferred: true });
+  assert.equal(observed.can_go_back, false);
+  assert.equal(observed.can_go_forward, false);
+
+  const dispatched = [];
+  await registry.navigateHistory("wba-1", "back", {
+    connection: { send: async () => { throw new Error("must not query CDP while deferred"); } },
+    sessionId: "s1",
+    sendInput: async (...args) => dispatched.push(args),
+    deferred: true,
+  });
+  assert.deepEqual(dispatched, []);
+  assert.deepEqual(registry.serialize("wba-1", "https://example.com/cur"), {
+    url: "https://example.com/cur",
+    back: ["https://example.com/prev"],
+    forward: ["https://example.com/next"],
+  });
+});
+
+test("history persistence stays bounded to HISTORY_ENTRY_LIMIT and omits protected/invalid URLs", () => {
+  const registry = new TabHistoryRegistry();
+  const manyBack = Array.from({ length: 80 }, (_, index) => `https://example.com/b/${index}`);
+  const manyForward = Array.from({ length: 40 }, (_, index) => `https://example.com/f/${index}`);
+  manyBack.splice(75, 0, "https://example.com/leak?token=vault-secret-999", "chrome://settings/");
+  registry.restoreTab("tab-cap", { history_back: manyBack, history_forward: manyForward });
+
+  const serialized = registry.serialize("tab-cap", "https://example.com/current", ["vault-secret-999"]);
+  assert.ok(serialized.back.length + serialized.forward.length <= HISTORY_ENTRY_LIMIT);
+  assert.equal(serialized.back.some(url => url.includes("vault-secret-999") || url.startsWith("chrome:")), false);
+  assert.equal(serialized.back.at(-1), "https://example.com/b/79");
+  assert.equal(serialized.forward[0], "https://example.com/f/0");
+});

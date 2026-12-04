@@ -49,7 +49,7 @@ async function nativeOnce(dispatch) {
   catch (error) { if (error?.code === "native_input_uncertain") return true; throw error; }
 }
 
-export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots } = {}) {
+export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
     assertNotCancelled(signal);
     if (input.kind === 'upload') return uploadHostFiles(browser, tab, input, { uploadRoots, signal, inputGuard, onDispatch });
     // MP-08/MP-11 protocol498: CDP bits Alt=1, Control=2, Meta=4, Shift=8.
@@ -139,9 +139,11 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
     // history entry only when both loaderId and same-document historyRevision match, and never retry
     // after an uncertain dispatch (such as a CDP timeout) that may already have moved the history index.
     const dispatchHistoryKey = async key => {
-      const delta = key === "BrowserBack" ? -1 : 1;
+      const direction = key === "BrowserBack" ? "back" : "forward";
+      const delta = direction === "back" ? -1 : 1;
       const cache = browser.navigationHistoryByTarget;
       const revisions = (browser.historyRevisionByTarget ??= new Map());
+      const RETRY_HISTORY_READ = Symbol("retry_history_read");
       const readLive = async () => {
         const liveBefore = liveCommittedDocumentId(browser, tab.target_id);
         if (liveBefore && liveBefore !== tab.document_id) {
@@ -152,20 +154,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         if (liveAfter && liveAfter !== tab.document_id) {
           throw new BrowserActionError("stale_document_reference", "browser document changed while reading history");
         }
-        const currentEntry = history.entries?.[history.currentIndex];
-        return {
-          currentEntryId: currentEntry?.id,
-          entry: history.entries?.[history.currentIndex + delta],
-          currentUrl: currentEntry?.url ?? tab.url,
-        };
-      };
-      const dispatch = async entryId => {
-        const endDispatch = onDispatch?.();
-        try {
-          const result = await connection.send("Page.navigateToHistoryEntry", { entryId }, sessionId);
-          assertNotCancelled(signal);
-          return result;
-        } finally { endDispatch?.(); }
+        return history;
       };
       // Fence every cached or live history read and every awaited guard against the same revision,
       // re-reading live history up to a bounded retry count if same-document history mutates during
@@ -182,11 +171,9 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         if (cached) cache.delete(tab.target_id);
         const claimedRevision = revision + 1;
         revisions.set(tab.target_id, claimedRevision);
-        const live = hit
-          ? { currentEntryId: cached.entries?.[cached.currentIndex]?.id, entry: cached.entries?.[cached.currentIndex + delta], currentUrl: cached.entries?.[cached.currentIndex]?.url ?? tab.url }
+        const rawHistory = hit
+          ? { currentIndex: cached.currentIndex, entries: cached.entries }
           : await readLive();
-        const entry = live?.entry;
-        const currentUrl = live?.currentUrl ?? tab.url;
         if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
           allowCache = false;
           continue;
@@ -195,25 +182,56 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         if (liveAfterRead && liveAfterRead !== tab.document_id) {
           throw new BrowserActionError("stale_document_reference", "browser document changed during history read");
         }
-        recordHistoryEntryDocument(browser, tab.target_id, live?.currentEntryId, tab.document_id);
-        if (!entry) {
-          return;
-        }
-        await admitInput();
-        if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
-          allowCache = false;
-          continue;
-        }
-        const liveBeforeDispatch = liveCommittedDocumentId(browser, tab.target_id);
-        if (liveBeforeDispatch && liveBeforeDispatch !== tab.document_id) {
-          throw new BrowserActionError("stale_document_reference", "browser document changed during guard admission");
-        }
-        assertNotCancelled(signal);
+        const currentEntry = rawHistory?.entries?.[rawHistory?.currentIndex];
+        const currentUrl = currentEntry?.url ?? tab.url;
+        recordHistoryEntryDocument(browser, tab.target_id, currentEntry?.id, tab.document_id);
+        const sendHistoryInput = async (method, params, beforeDispatch) => {
+          await admitInput();
+          if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
+            throw RETRY_HISTORY_READ;
+          }
+          const liveBeforeDispatch = liveCommittedDocumentId(browser, tab.target_id);
+          if (liveBeforeDispatch && liveBeforeDispatch !== tab.document_id) {
+            throw new BrowserActionError("stale_document_reference", "browser document changed during guard admission");
+          }
+          assertNotCancelled(signal);
+          const endDispatch = onDispatch?.();
+          try {
+            if (beforeDispatch) await beforeDispatch();
+            const result = await connection.send(method, params, sessionId);
+            assertNotCancelled(signal);
+            return result;
+          } finally { endDispatch?.(); }
+        };
         try {
-          await dispatch(entry.id);
+          if (navigateHistory) {
+            const nav = await navigateHistory(direction, {
+              connection,
+              sessionId,
+              sendInput: sendHistoryInput,
+              rawHistory,
+              fromCache: hit,
+            });
+            if (nav?.retryLive) {
+              allowCache = false;
+              continue;
+            }
+            if (nav?.liveEntry) {
+              const historyUrl = knownCrossDocumentHistoryUrl(browser, tab.target_id, nav.liveEntry, nav.currentUrl ?? currentUrl, tab.document_id);
+              return historyUrl ? { history_url: historyUrl } : undefined;
+            }
+            return undefined;
+          }
+          const entry = rawHistory?.entries?.[rawHistory?.currentIndex + delta];
+          if (!entry) return;
+          await sendHistoryInput("Page.navigateToHistoryEntry", { entryId: entry.id });
           const historyUrl = knownCrossDocumentHistoryUrl(browser, tab.target_id, entry, currentUrl, tab.document_id);
           return historyUrl ? { history_url: historyUrl } : undefined;
         } catch (error) {
+          if (error === RETRY_HISTORY_READ) {
+            allowCache = false;
+            continue;
+          }
           // Only re-read live history when Chromium explicitly rejected a cached entryId as non-existent.
           const invalidEntry = /no entry with given id|invalid.*entry/i.test(error?.message ?? "");
           if (hit && invalidEntry) {
