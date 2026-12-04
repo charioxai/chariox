@@ -331,6 +331,10 @@ impl AgentRuntimeCommandExecutor {
             }
             Err(error) => return Err(error),
         };
+        // The turn is stopped; what the person approved beside it ends with it.
+        self.prompt_commands
+            .cancel_listed_parked_agent_tasks(&request, &target_agent_id)
+            .await?;
         publish_session_runtime_projection(
             &self.session_projection,
             &self.agent_runtime_projection,

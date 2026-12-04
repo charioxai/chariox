@@ -1811,3 +1811,123 @@ async fn a_stop_with_the_approved_items_in_another_order_stops_the_agent() {
     assert_eq!(task.state, ExecutionState::Cancelled);
     assert!(!live("timer-first-wait") && !live("timer-second-wait"));
 }
+
+/// Row 868 (LC6): an earlier turn parked a watched command and ended; a later turn is working.
+/// The person stops that turn and confirms the list "These will stop too" naming the command:
+/// the turn and the command's parked task both end. A Stop of the turn alone ends only the turn.
+#[tokio::test]
+async fn a_turn_stop_with_the_approved_list_ends_the_earlier_parked_waits_too() {
+    use crate::runtime::projection::{AgentStopTarget, AgentStopTargetKind};
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.clone().unwrap();
+    begin_task(&f, "turn-1");
+    let parked = park_task_on_process(&f, "turn-1");
+    let session = f.state.owned.session_store.get_session(room).unwrap();
+    let start_turn = |prompt: &str| {
+        begin_task(&f, prompt);
+        f.state
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt_with_queue_policy(
+                &session,
+                PromptQueueItem::new(
+                    prompt,
+                    &f.request.attachment_id,
+                    &agent,
+                    "Keep working",
+                    PromptStatus::Queued,
+                ),
+                false,
+                false,
+            )
+            .unwrap();
+    };
+    let stop = |prompt: &str, expected_stop_ends: Option<Vec<AgentStopTarget>>| {
+        let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+            session_id: room.clone(),
+            attachment_id: f.request.attachment_id.clone(),
+            target_agent_id: Some(agent.clone()),
+            expected_prompt_id: Some(prompt.into()),
+            expected_stop_ends,
+        });
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "stop-turn",
+            None,
+            None,
+            &request,
+        );
+        f.router.dispatch(command, request)
+    };
+    let command_live = || {
+        matches!(
+            store
+                .agent_wake("process-turn-1")
+                .unwrap()
+                .unwrap()
+                .state
+                .as_str(),
+            "scheduled" | "starting" | "running"
+        )
+    };
+    let stop_ends = || {
+        crate::runtime::projection::stop_ends(
+            &agent,
+            &crate::runtime::projection::YieldedSources::of_room(
+                store,
+                room,
+                &f.state.owned.agent_store.get_session_sub_agents(room),
+            ),
+            &crate::runtime::projection::SourceLabels::of_session(&session),
+            |_| true,
+        )
+    };
+    let build = AgentStopTarget {
+        kind: AgentStopTargetKind::Command,
+        label: "cargo build".into(),
+    };
+    assert!(command_live());
+    assert_eq!(stop_ends(), vec![build.clone()]);
+
+    start_turn("turn-2");
+    let response = stop("turn-2", None).await.unwrap();
+    assert!(
+        matches!(response, LocalDaemonResponse::PromptCancelled { .. }),
+        "{response:?}"
+    );
+    assert!(
+        command_live(),
+        "a Stop of the turn alone ends only the turn"
+    );
+    assert_eq!(
+        store.agent_task(&parked.task_id).unwrap().unwrap().state,
+        ExecutionState::Waiting
+    );
+    f.state
+        .owned
+        .prompt_state_owner
+        .cancel_active_prompt_only(&session, &agent);
+
+    start_turn("turn-3");
+    let response = stop("turn-3", Some(vec![build])).await.unwrap();
+    assert!(
+        matches!(response, LocalDaemonResponse::PromptCancelled { .. }),
+        "{response:?}"
+    );
+    assert!(!command_live(), "the approved command ends with the turn");
+    assert_eq!(
+        store.agent_task(&parked.task_id).unwrap().unwrap().state,
+        ExecutionState::Cancelled
+    );
+    // The turn's own task is the turn's abort to settle, never cancelled beside it.
+    assert_eq!(
+        store
+            .agent_turn_task(room, &agent, "turn-3")
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Working
+    );
+    assert!(stop_ends().is_empty(), "{:?}", stop_ends());
+}

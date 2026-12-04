@@ -232,7 +232,7 @@ impl KernelRuntimeState {
         let session = self.owned.session_store.get_session(&request.session_id)?;
         self.owned
             .ensure_attachment_in_session(session.id(), &request.attachment_id)?;
-        // A native prompt-specific Stop must never cancel a different task.
+        // A Stop of one turn ends other tasks only as listed: `cancel_listed_parked_agent_tasks`.
         if request.expected_prompt_id.is_some()
             || self
                 .owned
@@ -245,12 +245,73 @@ impl KernelRuntimeState {
         }
         // AgentRuntime already checked the caller against the agent owner,
         // just as it does before cancelling an active prompt.
+        let Some(last) = self
+            .end_parked_agent_tasks(session.id(), &request.attachment_id, agent, None)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.agent_cancellation_response(session.id(), &last)
+            .map(Some)
+    }
+
+    /// Row 868: the person approved this Stop of `turn` with the agent's other work listed, the
+    /// waits of its earlier parked tasks among them. `changed_stop_scope` found that list current,
+    /// so ending those tasks ends the listed items; a Stop of the turn alone (no list) ends only it.
+    pub(crate) async fn cancel_listed_parked_agent_tasks(
+        &self,
+        request: &crate::local::CancelActivePromptRequest,
+        agent: &str,
+    ) -> Result<(), DaemonError> {
+        let Some(turn) = request.expected_prompt_id.as_deref() else {
+            return Ok(());
+        };
+        if request
+            .expected_stop_ends
+            .as_ref()
+            .is_none_or(|ends| ends.is_empty())
+            || !self.owned.config_projection.snapshot().room_agent_tools
+        {
+            return Ok(());
+        }
+        if self
+            .end_parked_agent_tasks(
+                &request.session_id,
+                &request.attachment_id,
+                agent,
+                Some(turn),
+            )
+            .await?
+            .is_some()
+        {
+            self.owned
+                .terminal_stream
+                .notify_terminal_projection_change(&request.session_id);
+        }
+        Ok(())
+    }
+
+    /// Cancels the agent's parked tasks with their resources, besides the task running or
+    /// continuing `turn`, which that turn's own cancel ends. Answers the last one cancelled.
+    async fn end_parked_agent_tasks(
+        &self,
+        room: &str,
+        attachment_id: &str,
+        agent: &str,
+        turn: Option<&str>,
+    ) -> Result<Option<String>, DaemonError> {
+        let session = self.owned.session_store.get_session(room)?;
         let tasks = self
             .owned
             .durable_state_store
             .agent_tasks(Some(session.id()), Some(agent))?;
         let parked: Vec<_> = tasks
             .into_iter()
+            .filter(|task| {
+                turn.is_none_or(|turn| {
+                    task.prompt_id != turn && task.pending_prompt_id.as_deref() != Some(turn)
+                })
+            })
             .filter(|task| {
                 !matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
                     || task
@@ -260,9 +321,6 @@ impl KernelRuntimeState {
             })
             .map(|task| task.task_id)
             .collect();
-        if parked.is_empty() {
-            return Ok(None);
-        }
         // An agent that wakes on events leaves one parked task per wait; Stop ends them all.
         let owner: String = session.owner_user_id().into();
         let mut last = None;
@@ -279,10 +337,11 @@ impl KernelRuntimeState {
             {
                 continue;
             }
-            let cancel = self
-                .owned
-                .cancel_initiator(&request.attachment_id)
-                .cancel_task(task.task_id, owner.clone(), task.revision);
+            let cancel = self.owned.cancel_initiator(attachment_id).cancel_task(
+                task.task_id,
+                owner.clone(),
+                task.revision,
+            );
             let Outcome::Task(cancelled) =
                 self.owned.durable_state_store.agent_lifecycle(cancel)?
             else {
@@ -293,11 +352,7 @@ impl KernelRuntimeState {
             Box::pin(self.cancel_agent_task_resources(&cancelled)).await?;
             last = Some(cancelled.task_id);
         }
-        let Some(last) = last else {
-            return Ok(None);
-        };
-        self.agent_cancellation_response(session.id(), &last)
-            .map(Some)
+        Ok(last)
     }
 
     pub(super) async fn cancel_agent_task_resources(

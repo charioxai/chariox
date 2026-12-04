@@ -149,6 +149,17 @@ impl AgentPromptCommandService {
         self.state.cancel_parked_agent_task(request, agent).await
     }
 
+    pub(crate) async fn cancel_listed_parked_agent_tasks(
+        &self,
+        request: &crate::local::CancelActivePromptRequest,
+        agent: &str,
+    ) -> Result<(), DaemonError> {
+        self.authorize_command()?;
+        self.state
+            .cancel_listed_parked_agent_tasks(request, agent)
+            .await
+    }
+
     pub(crate) async fn steer_queued_prompt(
         &self,
         session_id: &str,
