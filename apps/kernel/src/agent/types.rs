@@ -958,6 +958,23 @@ impl AgentInstance {
         }
     }
 
+    /// Replaying a whole-agent record keeps what only prompt commits write, as `held` has it:
+    /// the state and, on the same lease, the active worker run.
+    pub(crate) fn keep_prompt_owned_fields(&mut self, held: &AgentInstance) {
+        self.state = held.state;
+        if let (Some(binding), Some(held_binding)) = (
+            self.remote_execution.as_mut(),
+            held.remote_execution.as_ref(),
+        ) {
+            if binding.worker_kernel_id == held_binding.worker_kernel_id
+                && binding.leased_agent_id == held_binding.leased_agent_id
+            {
+                binding.active_worker_provider_run_id =
+                    held_binding.active_worker_provider_run_id.clone();
+            }
+        }
+    }
+
     pub fn set_remote_extension_manifest_sync(
         &mut self,
         status: Option<RemoteExtensionManifestSyncStatus>,

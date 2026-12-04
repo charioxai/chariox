@@ -683,7 +683,7 @@ impl<'a> ReplayState<'a> {
             | "agent.extension_revoked"
             | "agent.runtime_profile_updated"
             | "agent.updated" => {
-                let agent: AgentInstance = decode_durable_payload_field(
+                let mut agent: AgentInstance = decode_durable_payload_field(
                     event,
                     "agent",
                     "durable_state.restore_agent_update",
@@ -691,6 +691,22 @@ impl<'a> ReplayState<'a> {
                 let session_id = agent.session_id().to_string();
                 if self.sessions.get_session(&session_id).is_err() {
                     return Ok(());
+                }
+                if let Ok(held) = self.agents.get_agent(agent.id()) {
+                    // The record was read whole, maybe before a prompt commit it lands after:
+                    // only prompt commits restore the state and the worker run.
+                    let recorded_run = agent
+                        .remote_execution()
+                        .and_then(|binding| binding.active_worker_provider_run_id.clone());
+                    agent.keep_prompt_owned_fields(&held);
+                    if event
+                        .payload
+                        .get("source")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(crate::agent::REMOTE_WORKER_RUN_CHANGED)
+                    {
+                        agent.set_remote_execution_active_worker_provider_run_id(recorded_run);
+                    }
                 }
                 self.mark_agent_external_provider_sessions_attached(&agent);
                 self.agents.restore_agent(agent);

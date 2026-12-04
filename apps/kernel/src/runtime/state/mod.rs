@@ -1699,6 +1699,8 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         capability_name: Option<&str>,
     ) -> Result<(), DaemonError> {
+        #[cfg(test)]
+        crate::agent::agent_write_hook::run(agent.id());
         self.owned.durable_state_store.append_event(
             kind,
             Some(agent.id().to_string()),

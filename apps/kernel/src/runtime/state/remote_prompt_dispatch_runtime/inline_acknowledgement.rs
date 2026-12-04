@@ -168,7 +168,7 @@ async fn an_owner_hide_begun_before_an_inline_acknowledgement_never_writes_back_
         let _ = acknowledged.send(());
     });
     let answer_successor = Arc::clone(&answer);
-    crate::agent::hidden_write_hook::before_next_write(&fixture.agent_id, move || {
+    crate::agent::agent_write_hook::before_next_write(&fixture.agent_id, move || {
         answer_successor.notify_one();
         let _ = acknowledgement_seen.recv_timeout(RACE_WINDOW);
     });
@@ -426,4 +426,214 @@ async fn an_inline_acknowledgement_whose_write_fails_binds_its_accepted_run_on_r
     let restarted = restarted_agent(fixture).await;
     assert_eq!(bound_run(&restarted), Some(SUCCESSOR_RUN));
     assert_ne!(restarted.state(), crate::agent::AgentState::Error);
+}
+
+type OwnerUpdate = Box<
+    dyn FnOnce(
+            KernelRuntimeState,
+            String,
+            String,
+            String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), DaemonError>> + Send>,
+        > + Send,
+>;
+
+/// The fake worker takes the leased agent's config update.
+async fn answer_config_update(listener: TcpListener, fixture: &ReceiptReconciliationFixture) {
+    let config = receive_fake_worker_peer_request(
+        &listener,
+        &fixture.worker_id,
+        &fixture.worker_machine_id,
+        &fixture.worker_public_key,
+        &fixture.worker_private_key,
+        None,
+    )
+    .await;
+    let RelayPeerRequest::UpdateLeasedAgentConfig {
+        leased_agent_id,
+        execution_mode,
+        permission_level,
+    } = config.request.clone()
+    else {
+        panic!("the worker expects a config update: {:?}", config.request);
+    };
+    let leased_agent = crate::execution_lease::LeasedAgent {
+        id: leased_agent_id,
+        lease_id: "lease-1".to_string(),
+        home_agent_id: fixture.agent_id.clone(),
+        provider: "dev-stub".to_string(),
+        account_profile: "default".to_string(),
+        model: None,
+        effort: None,
+        execution_mode: Some(execution_mode),
+        permission_level: Some(permission_level),
+        backing_session_id: "worker-session-1".to_string(),
+        backing_agent_id: "worker-agent-1".to_string(),
+        backing_attachment_id: "worker-attachment-1".to_string(),
+        created_worktree_id: None,
+        projected_prompt_ids: Vec::new(),
+        projected_completion_keys: Vec::new(),
+        projected_output_history_keys: Vec::new(),
+        projected_provider_run: None,
+        active_home_prompt_id: None,
+        active_home_prompt_started_at_ms: None,
+        applied_home_steer_ids: Vec::new(),
+        home_steer_receipts: Vec::new(),
+        replayable_completion: None,
+        skill_names: None,
+        skill_view_revision: 0,
+        created_at_ms: 1,
+    };
+    send_fake_worker_peer_response(
+        config,
+        &fixture.worker_id,
+        &fixture.worker_private_key,
+        &fixture.home_public_key,
+        RelayPeerResponse::LeasedAgentConfigUpdated { leased_agent },
+    )
+    .await;
+}
+
+/// An owner update reads the whole agent while a failed turn's Error holds, the worker's
+/// acknowledgement of the next turn commits, then the update writes what it read. Returns the
+/// restarted agent.
+async fn owner_update_written_over_an_acknowledgement(
+    suffix: &str,
+    answers_config: bool,
+    update: OwnerUpdate,
+) -> crate::agent::AgentInstance {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = make_receipt_reconciliation_fixture(&relay_url, suffix).await;
+    let owned = &fixture.runtime.owned;
+    // The lease's binding is durable before any turn on it, as a lease records it.
+    fixture
+        .runtime
+        .record_agent_durable_event(
+            "agent.updated",
+            &owned.agent_store.get_agent(&fixture.agent_id).unwrap(),
+            None,
+        )
+        .expect("the leased agent is recorded");
+    owned
+        .agent_store
+        .set_agent_state(&fixture.agent_id, crate::agent::AgentState::Error)
+        .expect("a failed turn left the agent in Error");
+    // The update waits between its read and its write until the test task acknowledged the
+    // worker's run.
+    let (read, update_read) = std::sync::mpsc::channel();
+    let (acknowledged, acknowledgement) = std::sync::mpsc::channel::<()>();
+    crate::agent::agent_write_hook::before_next_write(&fixture.agent_id, move || {
+        let _ = read.send(());
+        let _ = acknowledgement.recv_timeout(Duration::from_secs(10));
+    });
+    let (request, owner) = hide_request(&fixture);
+    let updated = tokio::spawn(update(
+        fixture.runtime.clone(),
+        request.session_id,
+        request.agent_id,
+        owner,
+    ));
+    if answers_config {
+        answer_config_update(listener, &fixture).await;
+    } else {
+        drop(listener);
+    }
+    tokio::task::spawn_blocking(move || update_read.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("the owner update read the agent");
+    let settled = owned
+        .settle_remote_dispatch_if_current(&fixture.dispatch, Ok(SUCCESSOR_RUN))
+        .expect("the acknowledgement commits");
+    assert!(
+        matches!(
+            settled,
+            crate::runtime::state::remote_prompt_owned_state::RemotePromptDispatchSettlement::Settled(_)
+        ),
+        "the worker's run is acknowledged"
+    );
+    let _ = acknowledged.send(());
+    updated.await.unwrap().expect("the owner update succeeds");
+    let live = owned.agent_store.get_agent(&fixture.agent_id).unwrap();
+    assert_ne!(live.state(), crate::agent::AgentState::Error);
+    assert_eq!(bound_run(&live), Some(SUCCESSOR_RUN));
+    restarted_agent(fixture).await
+}
+
+// Review P2 (#1850 r9): an alias read the whole agent before the acknowledgement of the next
+// turn and records it after; a restart keeps the alias, the turn's run and its state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alias_written_over_an_acknowledgement_keeps_the_acknowledged_turn_after_restart() {
+    let restarted = owner_update_written_over_an_acknowledgement(
+        "ack-alias",
+        false,
+        Box::new(|runtime, session_id, agent_id, owner| {
+            Box::pin(async move {
+                runtime
+                    .alias_agent(&session_id, &agent_id, &owner, Some("renamed".to_string()))
+                    .await
+                    .map(drop)
+            })
+        }),
+    )
+    .await;
+    assert_eq!(restarted.alias(), Some("renamed"), "the alias is durable");
+    assert_ne!(
+        restarted.state(),
+        crate::agent::AgentState::Error,
+        "the alias never writes the failed turn's Error over the acknowledged one"
+    );
+    assert_eq!(
+        bound_run(&restarted),
+        Some(SUCCESSOR_RUN),
+        "the alias never writes the old binding over the acknowledged turn's run"
+    );
+}
+
+// Review P2 (#1850 r9): the same for a leased settings update, which waits for its worker
+// between reading the agent and writing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_update_written_over_an_acknowledgement_keeps_the_acknowledged_turn_after_restart(
+) {
+    let restarted = owner_update_written_over_an_acknowledgement(
+        "ack-settings",
+        true,
+        Box::new(|runtime, session_id, agent_id, owner| {
+            Box::pin(async move {
+                runtime
+                    .update_agent_config(
+                        &session_id,
+                        &agent_id,
+                        &owner,
+                        Some(Some(crate::provider::AgentExecutionMode::Plan)),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(drop)
+            })
+        }),
+    )
+    .await;
+    assert_eq!(
+        restarted.execution_mode_override(),
+        Some(crate::provider::AgentExecutionMode::Plan),
+        "the settings update is durable"
+    );
+    assert_ne!(
+        restarted.state(),
+        crate::agent::AgentState::Error,
+        "the settings update never writes the failed turn's Error over the acknowledged one"
+    );
+    assert_eq!(
+        bound_run(&restarted),
+        Some(SUCCESSOR_RUN),
+        "the settings update never writes the old binding over the acknowledged turn's run"
+    );
 }

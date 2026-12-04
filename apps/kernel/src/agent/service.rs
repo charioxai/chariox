@@ -14,6 +14,9 @@ use super::{
     RemoteAgentBinding, UsageLimitStop,
 };
 
+/// The source of a record that changes only a leased agent's worker run.
+pub(crate) const REMOTE_WORKER_RUN_CHANGED: &str = "remote_worker_run_changed";
+
 #[derive(Debug, Clone)]
 pub struct AgentService {
     store: AgentStore,
@@ -1117,6 +1120,8 @@ impl AgentService {
         Ok(agent.clone())
     }
 
+    /// Records the worker run a native provider launch or a verified worker receipt found;
+    /// replay takes only that run from the record.
     pub fn set_remote_execution_active_worker_provider_run_id(
         &mut self,
         agent_id: &str,
@@ -1138,7 +1143,7 @@ impl AgentService {
             if let Err(error) = state.append_event(
                 "agent.updated",
                 Some(updated.id().to_string()),
-                serde_json::json!({ "agent": &updated, "source": "remote_worker_run_changed" }),
+                serde_json::json!({ "agent": &updated, "source": REMOTE_WORKER_RUN_CHANGED }),
             ) {
                 self.store.insert_restored(previous);
                 return Err(error);

@@ -191,37 +191,12 @@ impl AgentServiceStore {
         self.write().archive_agent(agent_id, archived, sessions)
     }
 
-    #[cfg(test)]
     pub(crate) fn set_agent_hidden(
         &self,
         agent_id: &str,
         hidden: bool,
     ) -> Result<AgentInstance, DaemonError> {
         self.write().set_agent_hidden(agent_id, hidden)
-    }
-
-    /// Hides or shows the agent and writes the whole agent durably under the agent guard, so
-    /// the record carries every state committed before it and none committed after.
-    pub(crate) fn set_agent_hidden_durably(
-        &self,
-        durable_state_store: &DurableKernelStateStore,
-        agent_id: &str,
-        hidden: bool,
-    ) -> Result<AgentInstance, DaemonError> {
-        let mut agents = self.write();
-        let previous = agents.get_agent(agent_id)?;
-        let updated = agents.set_agent_hidden(agent_id, hidden)?;
-        #[cfg(test)]
-        hidden_write_hook::run(agent_id);
-        if let Err(error) = durable_state_store.append_event(
-            "agent.updated",
-            Some(agent_id.to_string()),
-            serde_json::json!({ "agent": &updated, "capability_name": serde_json::Value::Null }),
-        ) {
-            agents.restore_agent(previous);
-            return Err(error);
-        }
-        Ok(updated)
     }
 
     pub fn destroy_agent(
@@ -742,8 +717,8 @@ impl AgentServiceStore {
 }
 
 #[cfg(test)]
-pub(crate) mod hidden_write_hook {
-    //! A test runs one step between a hide's change of the agent and its durable write.
+pub(crate) mod agent_write_hook {
+    //! A test runs one step between an owner update's change of the agent and its durable write.
     use std::sync::Mutex;
 
     type Hook = (String, Box<dyn FnOnce() + Send>);

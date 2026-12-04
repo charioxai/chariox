@@ -46,7 +46,7 @@ pub(crate) enum CommittedWorkerRun {
 
 /// The agent fields a prompt commit owns: the agent's state and its leased worker run. Each
 /// commit records the ones it changes in its own prompt-state event and replay restores them in
-/// log order.
+/// log order; a whole-agent record (alias, settings, hide) never restores them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CommittedAgentFields {
     pub(crate) state: Option<crate::agent::AgentState>,
