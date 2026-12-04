@@ -1486,7 +1486,9 @@ impl KernelRuntimeState {
                 settled_worker_runs: Arc::default(),
                 owner_view: Arc::new(owner_view::OwnerView::default()),
                 person_inbox_changes: Arc::new(RuntimeChangeSignal::default()),
-                person_doc: Arc::default(),
+                person_doc: Arc::new(person_doc::PersonDocLive::new(
+                    crate::person_assets::PersonAssetStore::new(config.person_asset_root()),
+                )),
                 workflow_design_events,
                 workspace_coordinator,
                 workspace_live_sync_coordinator: Arc::new(Mutex::new(

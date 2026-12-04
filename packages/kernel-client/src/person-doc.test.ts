@@ -8,6 +8,7 @@ import {
   mergePersonDocEntries,
   nextPersonDocStamp,
   observePersonDocStamp,
+  personDocAssetHashes,
   personDocHash,
   personDocPositionBetween,
   resolvePersonDoc,
@@ -30,6 +31,7 @@ interface Vectors {
     readonly entries: readonly unknown[]
     readonly expected: unknown
     readonly hash: string
+    readonly assets: readonly string[]
   }[]
 }
 
@@ -91,7 +93,9 @@ test("person doc merge vectors resolve and hash the same in every arrival order"
       const label = `${vector.name}: ${order.map(entry => entries.indexOf(entry)).join(",")}`
       const withDuplicates = [...order, ...order.slice(0, Math.ceil(order.length / 2)).reverse()]
       for (const arrival of [order, withDuplicates]) {
-        assert.deepStrictEqual(resolvePersonDoc(arrival), vector.expected, label)
+        const document = resolvePersonDoc(arrival)
+        assert.deepStrictEqual(document, vector.expected, label)
+        assert.deepStrictEqual(personDocAssetHashes(document), vector.assets, `${label}: referred files`)
         assert.equal(await personDocHash(arrival), vector.hash, label)
       }
       for (let split = 0; split <= withDuplicates.length; split += 1) {

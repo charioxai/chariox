@@ -1,4 +1,10 @@
 export {
+  isPersonAssetReference,
+  isPersonAssetSha256,
+  type PersonAssetReference,
+  type PersonDocAssetKind,
+} from "./person-doc-assets.js"
+export {
   canonicalPersonDocEntry,
   validatePersonDocEntry,
   type PersonDocAdd,
@@ -13,6 +19,7 @@ export { mergePersonDocEntries, personDocHash } from "./person-doc-merge.js"
 export type { PersonDocDevice, PersonDocOp } from "./person-doc-paths.js"
 export { isPersonDocPosition, personDocPositionBetween } from "./person-doc-position.js"
 export {
+  personDocAssetHashes,
   resolvePersonDoc,
   type PersonDocValues,
   type ResolvedPersonDoc,
@@ -37,3 +44,15 @@ export {
   type PersonDocResourceData,
   type PersonDocSynced,
 } from "./person-doc-sync.js"
+export {
+  PERSON_ASSET_CHUNK_BYTES,
+  PERSON_ASSET_ERRORS,
+  PERSON_ASSET_MAX_BYTES,
+  PERSON_ASSETS_MAX_TOTAL_BYTES,
+  readPersonAssetChunk,
+  readPersonAssetRequest,
+  readPersonAssetWritten,
+  writePersonAssetRequest,
+  type PersonAssetChunk,
+  type PersonAssetWritten,
+} from "./person-asset-transfer.js"

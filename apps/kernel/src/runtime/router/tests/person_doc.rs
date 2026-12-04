@@ -23,7 +23,9 @@ fn entry(path: &str, ms: u64, value: Value) -> Value {
 /// The owner's client: a caller with no user id acts for the kernel's owner.
 async fn sync(router: &CommandRouter, after: u64, entries: &[Value]) -> (Vec<Value>, u64) {
     match sync_as(router, None, after, entries).await.unwrap() {
-        LocalDaemonResponse::PersonDocSynced { entries, sequence } => (entries, sequence),
+        LocalDaemonResponse::PersonDocSynced {
+            entries, sequence, ..
+        } => (entries, sequence),
         other => panic!("SyncPersonDoc answers PersonDocSynced, not {other:?}"),
     }
 }

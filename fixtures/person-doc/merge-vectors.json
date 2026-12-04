@@ -1,5 +1,5 @@
 {
-  "description": "Person document merge vectors (Chariox UI plan B.5). Each merge case resolves to `expected` with sha256 `hash` in every arrival order, with duplicates; refused entries fail validation with `refusal`; clock steps give `expected` stamps; positions give `expected` or are refused when it is absent.",
+  "description": "Person document merge vectors (Chariox UI plan B.5). Each merge case resolves to `expected` with sha256 `hash` in every arrival order, with duplicates, and its document refers to the files `assets` (sorted sha256 of the asset references); refused entries fail validation with `refusal`; clock steps give `expected` stamps; positions give `expected` or are refused when it is absent.",
   "clock": [
     {
       "name": "next follows the wall clock and counts when it stands still or goes back",
@@ -660,6 +660,519 @@
         "by": "you"
       },
       "refusal": "value"
+    },
+    {
+      "name": "an asset kind other than fonts, cursors and tiles",
+      "entry": {
+        "path": "themes.t.assets.sounds.click",
+        "op": "set",
+        "value": {
+          "sha256": "d51a7bbd9303f724d4f3342722a44be8fd299cf19d2048b0543b059092c64ad9",
+          "size": 812345,
+          "type": "image/avif"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "an asset path without a name",
+      "entry": {
+        "path": "themes.t.assets.tiles",
+        "op": "set",
+        "value": {
+          "sha256": "d51a7bbd9303f724d4f3342722a44be8fd299cf19d2048b0543b059092c64ad9",
+          "size": 812345,
+          "type": "image/avif"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "add on a theme file",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "add",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "path"
+    },
+    {
+      "name": "a tile that is a file name, not a reference",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": "tiles/files.svg",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference with an uppercase sha256",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75CC5B0E1FD86F1D6D137E87965ED64D067F6975926B33A3136575CD3A16B916",
+          "size": 2210,
+          "type": "image/svg+xml"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference with a short sha256",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b91",
+          "size": 2210,
+          "type": "image/svg+xml"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference of size zero",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": 0,
+          "type": "image/svg+xml"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference with a fractional size",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": 1.5,
+          "type": "image/svg+xml"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference with a negative size",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": -2210,
+          "type": "image/svg+xml"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference with a size past 2^53",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": 18014398509481984,
+          "type": "image/svg+xml"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference whose type is not an image or a font",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": 2210,
+          "type": "text/html"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference whose type has capitals",
+      "entry": {
+        "path": "themes.t.tokens.global.background-image",
+        "op": "set",
+        "value": {
+          "sha256": "d51a7bbd9303f724d4f3342722a44be8fd299cf19d2048b0543b059092c64ad9",
+          "size": 812345,
+          "type": "image/AVIF"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference with an extra field",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": 2210,
+          "type": "image/svg+xml",
+          "url": "https://example.com/files.svg"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a reference without a type",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+          "size": 2210
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a cursor without a hotspot",
+      "entry": {
+        "path": "themes.t.assets.cursors.action",
+        "op": "set",
+        "value": {
+          "file": {
+            "sha256": "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+            "size": 1543,
+            "type": "image/png"
+          }
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a cursor hotspot with three numbers",
+      "entry": {
+        "path": "themes.t.assets.cursors.action",
+        "op": "set",
+        "value": {
+          "file": {
+            "sha256": "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+            "size": 1543,
+            "type": "image/png"
+          },
+          "hotspot": [
+            6,
+            2,
+            0
+          ]
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a cursor that is a bare reference",
+      "entry": {
+        "path": "themes.t.assets.cursors.action",
+        "op": "set",
+        "value": {
+          "sha256": "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+          "size": 1543,
+          "type": "image/png"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a font without a family",
+      "entry": {
+        "path": "themes.t.assets.fonts.inter",
+        "op": "set",
+        "value": {
+          "file": {
+            "sha256": "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729",
+            "size": 345678,
+            "type": "font/woff2"
+          }
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a font with an empty weight",
+      "entry": {
+        "path": "themes.t.assets.fonts.inter",
+        "op": "set",
+        "value": {
+          "family": "Inter",
+          "file": {
+            "sha256": "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729",
+            "size": 345678,
+            "type": "font/woff2"
+          },
+          "weight": ""
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a font whose file is a file name",
+      "entry": {
+        "path": "themes.t.assets.fonts.inter",
+        "op": "set",
+        "value": {
+          "family": "Inter",
+          "file": "fonts/inter.woff2"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "an image token that is an object but not a reference",
+      "entry": {
+        "path": "themes.t.tokens.global.background-image",
+        "op": "set",
+        "value": {
+          "file": "background.avif",
+          "fit": "cover"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a service image token with a malformed reference",
+      "entry": {
+        "path": "themes.t.tokens.services.terminal.background-image",
+        "op": "set",
+        "value": {
+          "sha256": "7cc5f09e6ef607cc4330357cebc4569f2330e14f5f7a3ad8ee11125174f7318f",
+          "size": "4096",
+          "type": "image/webp"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "an image override with a malformed reference",
+      "entry": {
+        "path": "appearance.overrides.t.background-image",
+        "op": "set",
+        "value": {
+          "sha256": "linen",
+          "size": 812345,
+          "type": "image/avif"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "value"
+    },
+    {
+      "name": "a file past 64 MiB is a valid reference: the limits are checked where a file enters",
+      "entry": {
+        "path": "themes.t.assets.tiles.files",
+        "op": "set",
+        "value": {
+          "sha256": "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
+          "size": 67108865,
+          "type": "image/avif"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "accepted"
+    },
+    {
+      "name": "a font may name its weight",
+      "entry": {
+        "path": "themes.t.assets.fonts.inter",
+        "op": "set",
+        "value": {
+          "family": "Inter",
+          "file": {
+            "sha256": "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729",
+            "size": 345678,
+            "type": "font/woff2"
+          },
+          "weight": "400 700"
+        },
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "accepted"
+    },
+    {
+      "name": "a cleared cursor",
+      "entry": {
+        "path": "themes.t.assets.cursors.action",
+        "op": "set",
+        "value": null,
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "accepted"
+    },
+    {
+      "name": "an image token may still be a plain value",
+      "entry": {
+        "path": "themes.t.tokens.global.background-image",
+        "op": "set",
+        "value": "builtin:linen",
+        "stamp": {
+          "ms": 1,
+          "n": 0,
+          "r": "aaaaaaaaaaaaaaaa"
+        },
+        "by": "you"
+      },
+      "refusal": "accepted"
     }
   ],
   "merges": [
@@ -708,7 +1221,8 @@
           }
         }
       },
-      "hash": "bf9db1010c9d2135011f9483fc1e29d45664d5340c0fd959701fef7e717a8b74"
+      "hash": "bf9db1010c9d2135011f9483fc1e29d45664d5340c0fd959701fef7e717a8b74",
+      "assets": []
     },
     {
       "name": "newest wins by counter when the wall time is equal, before the replica",
@@ -766,7 +1280,8 @@
           }
         }
       },
-      "hash": "5e7d1a8b03ff4068096cc2d9f6d5fda043e181323cfa2360e280c4108d46686a"
+      "hash": "5e7d1a8b03ff4068096cc2d9f6d5fda043e181323cfa2360e280c4108d46686a",
+      "assets": []
     },
     {
       "name": "the replica breaks a tie of wall time and counter",
@@ -824,7 +1339,8 @@
           }
         }
       },
-      "hash": "2f5954b04760eaf40f85a717a4a3665266b30bcad1aebc000928d94808e457b5"
+      "hash": "2f5954b04760eaf40f85a717a4a3665266b30bcad1aebc000928d94808e457b5",
+      "assets": []
     },
     {
       "name": "a write made after observing a newer remote stamp wins over it despite a slow wall clock",
@@ -882,7 +1398,8 @@
           }
         }
       },
-      "hash": "142b6c123ba9433227e9d37c2e1ac46024b0ae27bb1365e14ba8502701819015"
+      "hash": "142b6c123ba9433227e9d37c2e1ac46024b0ae27bb1365e14ba8502701819015",
+      "assets": []
     },
     {
       "name": "add wins over a concurrent remove that did not see it",
@@ -948,6 +1465,11 @@
             "tokens": {
               "global": {},
               "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
             }
           }
         },
@@ -967,7 +1489,8 @@
           }
         }
       },
-      "hash": "cb5f393b3a565141962d22ba3545df9ddf0173a22b3f9ecc363328c2c17b6185"
+      "hash": "cb5f393b3a565141962d22ba3545df9ddf0173a22b3f9ecc363328c2c17b6185",
+      "assets": []
     },
     {
       "name": "a remove that saw every add deletes the theme and its fields",
@@ -1064,6 +1587,11 @@
             "tokens": {
               "global": {},
               "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
             }
           }
         },
@@ -1083,7 +1611,8 @@
           }
         }
       },
-      "hash": "7410a2eef158823da4acdb3cd928dc64ddd2748d01abaf85f9c4cd359f8dc608"
+      "hash": "7410a2eef158823da4acdb3cd928dc64ddd2748d01abaf85f9c4cd359f8dc608",
+      "assets": []
     },
     {
       "name": "an add after a delete brings the theme back with its last fields",
@@ -1149,6 +1678,11 @@
             "tokens": {
               "global": {},
               "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
             }
           }
         },
@@ -1168,7 +1702,8 @@
           }
         }
       },
-      "hash": "083d7d7c6ae5eebf042c8c0704065d715ae7c28e729c6466e4dcf1928aa6bfb5"
+      "hash": "083d7d7c6ae5eebf042c8c0704065d715ae7c28e729c6466e4dcf1928aa6bfb5",
+      "assets": []
     },
     {
       "name": "an offline edit to a theme deleted elsewhere keeps the theme",
@@ -1274,6 +1809,11 @@
                   "fg": "#eee"
                 }
               }
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
             }
           }
         },
@@ -1293,7 +1833,8 @@
           }
         }
       },
-      "hash": "2ffe5743822381355373d8ff710e5aa0012172c89eec89f7d928d56f856d65d0"
+      "hash": "2ffe5743822381355373d8ff710e5aa0012172c89eec89f7d928d56f856d65d0",
+      "assets": []
     },
     {
       "name": "an override cleared with null stays cleared against older writes",
@@ -1387,7 +1928,8 @@
           }
         }
       },
-      "hash": "d6123b8d31abacc555c2dafdeee4c48b4102ba44c68a660446fefbedf5e9c80d"
+      "hash": "d6123b8d31abacc555c2dafdeee4c48b4102ba44c68a660446fefbedf5e9c80d",
+      "assets": []
     },
     {
       "name": "a newer override replaces a clear",
@@ -1437,7 +1979,8 @@
           }
         }
       },
-      "hash": "ad4635d091e586c6a254537da900ff2bff98ca81b904a9fa7c9850f5495bee10"
+      "hash": "ad4635d091e586c6a254537da900ff2bff98ca81b904a9fa7c9850f5495bee10",
+      "assets": []
     },
     {
       "name": "two devices moving different dock apps both keep their moves",
@@ -1532,7 +2075,8 @@
           }
         }
       },
-      "hash": "d5894f2dcf9e60a6f75153e1399190e21eedf302531e56b5601a7e678dd18793"
+      "hash": "d5894f2dcf9e60a6f75153e1399190e21eedf302531e56b5601a7e678dd18793",
+      "assets": []
     },
     {
       "name": "dock apps: a seen remove drops an app, a position alone adds one, kinds are separate",
@@ -1640,7 +2184,8 @@
           }
         }
       },
-      "hash": "048d5ef59b900c12db50d52deb5bee3755c1c9b0de60f47f6f96dc4ea73e752e"
+      "hash": "048d5ef59b900c12db50d52deb5bee3755c1c9b0de60f47f6f96dc4ea73e752e",
+      "assets": []
     },
     {
       "name": "layout fields are newest wins each and null clears",
@@ -1757,7 +2302,8 @@
           }
         }
       },
-      "hash": "88ae5ab18fd25708ee362f744dac4772c5b3e2b777bf737b71946dc6b329373a"
+      "hash": "88ae5ab18fd25708ee362f744dac4772c5b3e2b777bf737b71946dc6b329373a",
+      "assets": []
     },
     {
       "name": "duplicate entries change nothing",
@@ -1823,6 +2369,11 @@
             "tokens": {
               "global": {},
               "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
             }
           }
         },
@@ -1843,7 +2394,8 @@
           }
         }
       },
-      "hash": "ae89e6a0cad02090d981476aeb78a78d35ddbf6ec447034a17dae91006a6adcc"
+      "hash": "ae89e6a0cad02090d981476aeb78a78d35ddbf6ec447034a17dae91006a6adcc",
+      "assets": []
     },
     {
       "name": "two different entries with one stamp: every copy keeps the greater canonical one",
@@ -1890,7 +2442,8 @@
           }
         }
       },
-      "hash": "44c60bd8260ee852938fb20f067564a4ba0ef51bc2cd0810fc265e4e2cf56660"
+      "hash": "44c60bd8260ee852938fb20f067564a4ba0ef51bc2cd0810fc265e4e2cf56660",
+      "assets": []
     },
     {
       "name": "numbers hash the same in both implementations",
@@ -1973,6 +2526,11 @@
                 "zero": -0.0
               },
               "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
             }
           }
         },
@@ -1992,7 +2550,8 @@
           }
         }
       },
-      "hash": "3d351e9f8d235abc7c63de45a0c09d41f8430ba69175ba3aa4e1a8467a55c9bf"
+      "hash": "3d351e9f8d235abc7c63de45a0c09d41f8430ba69175ba3aa4e1a8467a55c9bf",
+      "assets": []
     },
     {
       "name": "integers past 2^53, escapes and non-ASCII keys hash the same in both implementations",
@@ -2106,7 +2665,8 @@
           }
         }
       },
-      "hash": "6e90547cf409aeed64967b52bc60e0d4658bfdbc1dc42f8c44a5fc20715f83a9"
+      "hash": "6e90547cf409aeed64967b52bc60e0d4658bfdbc1dc42f8c44a5fc20715f83a9",
+      "assets": []
     },
     {
       "name": "ids that are object prototype names stay plain data",
@@ -2163,6 +2723,11 @@
                 "__proto__": "#000"
               },
               "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
             }
           }
         },
@@ -2187,7 +2752,8 @@
           }
         }
       },
-      "hash": "b928fed14a971d25ab101fccb1d891ea2842bb9579955539f2c0eebe2763a203"
+      "hash": "b928fed14a971d25ab101fccb1d891ea2842bb9579955539f2c0eebe2763a203",
+      "assets": []
     },
     {
       "name": "theme name, base and the active theme clear with null",
@@ -2265,6 +2831,11 @@
             "tokens": {
               "global": {},
               "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
             }
           }
         },
@@ -2284,7 +2855,8 @@
           }
         }
       },
-      "hash": "15924900b9a6f9b474e44d56335424d09128715d77f163f6376b59c9787ffc11"
+      "hash": "15924900b9a6f9b474e44d56335424d09128715d77f163f6376b59c9787ffc11",
+      "assets": []
     },
     {
       "name": "three devices editing everything at once",
@@ -2449,6 +3021,11 @@
                   "fg": "#fff"
                 }
               }
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
             }
           }
         },
@@ -2478,7 +3055,494 @@
           }
         }
       },
-      "hash": "4b174f2565505539138f284458c26e3c3e0871d1ca45be4b25db939e39c97383"
+      "hash": "4b174f2565505539138f284458c26e3c3e0871d1ca45be4b25db939e39c97383",
+      "assets": []
+    },
+    {
+      "name": "a theme's image tokens and files hold asset references, newest wins per path",
+      "entries": [
+        {
+          "path": "themes.harbour",
+          "op": "add",
+          "stamp": {
+            "ms": 100,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.harbour.tokens.global.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "d51a7bbd9303f724d4f3342722a44be8fd299cf19d2048b0543b059092c64ad9",
+            "size": 812345,
+            "type": "image/avif"
+          },
+          "stamp": {
+            "ms": 101,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.harbour.tokens.global.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
+            "size": 23456789,
+            "type": "image/avif"
+          },
+          "stamp": {
+            "ms": 102,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.harbour.tokens.global.background-dim",
+          "op": "set",
+          "value": "30%",
+          "stamp": {
+            "ms": 103,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.harbour.tokens.services.terminal.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "7cc5f09e6ef607cc4330357cebc4569f2330e14f5f7a3ad8ee11125174f7318f",
+            "size": 4096,
+            "type": "image/webp"
+          },
+          "stamp": {
+            "ms": 104,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "designer"
+        },
+        {
+          "path": "themes.harbour.assets.tiles.files",
+          "op": "set",
+          "value": {
+            "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+            "size": 2210,
+            "type": "image/svg+xml"
+          },
+          "stamp": {
+            "ms": 105,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.harbour.assets.cursors.action",
+          "op": "set",
+          "value": {
+            "file": {
+              "sha256": "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+              "size": 1543,
+              "type": "image/png"
+            },
+            "hotspot": [
+              6,
+              2
+            ]
+          },
+          "stamp": {
+            "ms": 106,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.harbour.assets.fonts.inter",
+          "op": "set",
+          "value": {
+            "family": "Inter",
+            "file": {
+              "sha256": "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729",
+              "size": 345678,
+              "type": "font/woff2"
+            },
+            "weight": "400 700"
+          },
+          "stamp": {
+            "ms": 107,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "harbour": {
+            "tokens": {
+              "global": {
+                "background-image": {
+                  "sha256": "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
+                  "size": 23456789,
+                  "type": "image/avif"
+                },
+                "background-dim": "30%"
+              },
+              "services": {
+                "terminal": {
+                  "background-image": {
+                    "sha256": "7cc5f09e6ef607cc4330357cebc4569f2330e14f5f7a3ad8ee11125174f7318f",
+                    "size": 4096,
+                    "type": "image/webp"
+                  }
+                }
+              }
+            },
+            "assets": {
+              "fonts": {
+                "inter": {
+                  "family": "Inter",
+                  "file": {
+                    "sha256": "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729",
+                    "size": 345678,
+                    "type": "font/woff2"
+                  },
+                  "weight": "400 700"
+                }
+              },
+              "cursors": {
+                "action": {
+                  "file": {
+                    "sha256": "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+                    "size": 1543,
+                    "type": "image/png"
+                  },
+                  "hotspot": [
+                    6,
+                    2
+                  ]
+                }
+              },
+              "tiles": {
+                "files": {
+                  "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+                  "size": 2210,
+                  "type": "image/svg+xml"
+                }
+              }
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {}
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "assets": [
+        "31017a0a8cb31b35d02b1988d5a71f0202ed76549bca20ac00758f89d8a57439",
+        "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+        "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
+        "7cc5f09e6ef607cc4330357cebc4569f2330e14f5f7a3ad8ee11125174f7318f",
+        "8a24c64105bb919ec5820fbb7e7b5c5cc6aeb3259b9bf8e367c31c78391e8729"
+      ],
+      "hash": "c47387bddf27515caf8be0e384061b14ff661088409903c4d87c857acb1462e6"
+    },
+    {
+      "name": "a cleared file and a removed theme refer to nothing; an override still refers to its image",
+      "entries": [
+        {
+          "path": "themes.paper.assets.tiles.files",
+          "op": "set",
+          "value": {
+            "sha256": "75cc5b0e1fd86f1d6d137e87965ed64d067f6975926b33a3136575cd3a16b916",
+            "size": 2210,
+            "type": "image/svg+xml"
+          },
+          "stamp": {
+            "ms": 200,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.paper.assets.tiles.files",
+          "op": "set",
+          "value": null,
+          "stamp": {
+            "ms": 201,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.dusk",
+          "op": "add",
+          "stamp": {
+            "ms": 202,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.dusk.tokens.global.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "2e50e0d2b067ce645745c00e9b373490bda89ce2a08b343a7702b9ba631f01b4",
+            "size": 7000000,
+            "type": "image/jpeg"
+          },
+          "stamp": {
+            "ms": 203,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.dusk",
+          "op": "remove",
+          "seen": [
+            {
+              "ms": 202,
+              "n": 0,
+              "r": "bbbbbbbbbbbbbbbb"
+            },
+            {
+              "ms": 203,
+              "n": 0,
+              "r": "bbbbbbbbbbbbbbbb"
+            }
+          ],
+          "stamp": {
+            "ms": 204,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.overrides.dusk.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "4c3c02674172e2b757d34c4fd2968130dc92935ce4ca800b6bd5bfc14aed1285",
+            "size": 5000000,
+            "type": "image/avif"
+          },
+          "stamp": {
+            "ms": 205,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "paper": {
+            "tokens": {
+              "global": {},
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {
+            "dusk": {
+              "background-image": {
+                "sha256": "4c3c02674172e2b757d34c4fd2968130dc92935ce4ca800b6bd5bfc14aed1285",
+                "size": 5000000,
+                "type": "image/avif"
+              }
+            }
+          }
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "assets": [
+        "4c3c02674172e2b757d34c4fd2968130dc92935ce4ca800b6bd5bfc14aed1285"
+      ],
+      "hash": "7b403922fcf96da7c28a2332211a45e763957d40efba5f48369463f5aa88249f"
+    },
+    {
+      "name": "one file used by two themes is referred to once; the replica breaks a tie between two references",
+      "entries": [
+        {
+          "path": "themes.a.assets.tiles.files",
+          "op": "set",
+          "value": {
+            "sha256": "2e50e0d2b067ce645745c00e9b373490bda89ce2a08b343a7702b9ba631f01b4",
+            "size": 7000000,
+            "type": "image/jpeg"
+          },
+          "stamp": {
+            "ms": 300,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.b.tokens.global.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "2e50e0d2b067ce645745c00e9b373490bda89ce2a08b343a7702b9ba631f01b4",
+            "size": 7000000,
+            "type": "image/jpeg"
+          },
+          "stamp": {
+            "ms": 301,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.a.tokens.global.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "4c3c02674172e2b757d34c4fd2968130dc92935ce4ca800b6bd5bfc14aed1285",
+            "size": 5000000,
+            "type": "image/avif"
+          },
+          "stamp": {
+            "ms": 302,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        },
+        {
+          "path": "themes.a.tokens.global.background-image",
+          "op": "set",
+          "value": {
+            "sha256": "a146460f3b1cf37e2813a11eff15e92edc51bd2950232b982a69e659aaed699c",
+            "size": 6000000,
+            "type": "image/avif"
+          },
+          "stamp": {
+            "ms": 302,
+            "n": 0,
+            "r": "bbbbbbbbbbbbbbbb"
+          },
+          "by": "you"
+        },
+        {
+          "path": "appearance.overrides.b.terminal-background-image",
+          "op": "set",
+          "value": "none",
+          "stamp": {
+            "ms": 303,
+            "n": 0,
+            "r": "aaaaaaaaaaaaaaaa"
+          },
+          "by": "you"
+        }
+      ],
+      "expected": {
+        "themes": {
+          "a": {
+            "tokens": {
+              "global": {
+                "background-image": {
+                  "sha256": "a146460f3b1cf37e2813a11eff15e92edc51bd2950232b982a69e659aaed699c",
+                  "size": 6000000,
+                  "type": "image/avif"
+                }
+              },
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {
+                "files": {
+                  "sha256": "2e50e0d2b067ce645745c00e9b373490bda89ce2a08b343a7702b9ba631f01b4",
+                  "size": 7000000,
+                  "type": "image/jpeg"
+                }
+              }
+            }
+          },
+          "b": {
+            "tokens": {
+              "global": {
+                "background-image": {
+                  "sha256": "2e50e0d2b067ce645745c00e9b373490bda89ce2a08b343a7702b9ba631f01b4",
+                  "size": 7000000,
+                  "type": "image/jpeg"
+                }
+              },
+              "services": {}
+            },
+            "assets": {
+              "fonts": {},
+              "cursors": {},
+              "tiles": {}
+            }
+          }
+        },
+        "appearance": {
+          "overrides": {
+            "b": {
+              "terminal-background-image": "none"
+            }
+          }
+        },
+        "layout": {
+          "desktop": {
+            "dock": {
+              "apps": {}
+            }
+          },
+          "phone": {
+            "dock": {
+              "apps": {}
+            }
+          }
+        }
+      },
+      "assets": [
+        "2e50e0d2b067ce645745c00e9b373490bda89ce2a08b343a7702b9ba631f01b4",
+        "a146460f3b1cf37e2813a11eff15e92edc51bd2950232b982a69e659aaed699c"
+      ],
+      "hash": "0308333a17dcf32bb33efc36b97315c525c7ca4487fd0a08c4c6957a3548394f"
     }
   ]
 }

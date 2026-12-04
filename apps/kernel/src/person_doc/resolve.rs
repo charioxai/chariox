@@ -1,3 +1,4 @@
+use super::assets::{referenced_hash, AssetKind};
 use super::canonical::merge;
 use super::entry::{Change, Entry};
 use super::paths::{Device, Element, Target};
@@ -22,12 +23,22 @@ pub struct ResolvedTheme {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
     pub tokens: ResolvedTokens,
+    pub assets: ResolvedThemeAssets,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct ResolvedTokens {
     pub global: BTreeMap<String, Value>,
     pub services: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+/// The theme's files by name: `fonts` (`{family, file, weight?}`), `cursors`
+/// (`{file, hotspot}`) and `tiles` (an asset reference per app id).
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct ResolvedThemeAssets {
+    pub fonts: BTreeMap<String, Value>,
+    pub cursors: BTreeMap<String, Value>,
+    pub tiles: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -61,6 +72,40 @@ pub struct ResolvedDock {
 pub struct ResolvedDockApp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<String>,
+}
+
+impl ResolvedPersonDoc {
+    /// The sha256 of every file this document refers to: its themes' image
+    /// tokens and files, and the image overrides. A kernel holds each of them
+    /// (`missing` in `PersonDocSynced` names those it lacks), and its asset
+    /// sweep keeps them.
+    pub fn asset_hashes(&self) -> BTreeSet<String> {
+        let themes = self.themes.values().flat_map(|theme| {
+            let tokens = theme
+                .tokens
+                .global
+                .values()
+                .chain(theme.tokens.services.values().flat_map(BTreeMap::values));
+            let assets = &theme.assets;
+            tokens.chain(
+                assets
+                    .fonts
+                    .values()
+                    .chain(assets.cursors.values())
+                    .chain(assets.tiles.values()),
+            )
+        });
+        let overrides = self
+            .appearance
+            .overrides
+            .values()
+            .flat_map(BTreeMap::values);
+        themes
+            .chain(overrides)
+            .filter_map(referenced_hash)
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -139,6 +184,17 @@ fn place(document: &mut ResolvedPersonDoc, target: &Target, value: &Value) {
                     Some(service) => found.tokens.services.entry(service.clone()).or_default(),
                 };
                 tokens.insert(token.clone(), value.clone());
+            }
+        }
+        Target::ThemeAsset { theme, kind, name } => {
+            if let Some(found) = document.themes.get_mut(theme) {
+                let assets = &mut found.assets;
+                let files = match kind {
+                    AssetKind::Font => &mut assets.fonts,
+                    AssetKind::Cursor => &mut assets.cursors,
+                    AssetKind::Tile => &mut assets.tiles,
+                };
+                files.insert(name.clone(), value.clone());
             }
         }
         Target::Active => document.appearance.active = text(),

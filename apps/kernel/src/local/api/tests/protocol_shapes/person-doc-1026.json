@@ -1,5 +1,5 @@
 {
-  "local": 1026,
+  "local": 1031,
   "requests": [
     {
       "SyncPersonDoc": {
@@ -47,13 +47,15 @@
             "value": "dusk"
           }
         ],
-        "sequence": 9
+        "sequence": 9,
+        "missing": []
       }
     },
     {
       "PersonDocSynced": {
         "entries": [],
-        "sequence": 0
+        "sequence": 0,
+        "missing": []
       }
     }
   ],

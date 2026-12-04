@@ -16,7 +16,7 @@ const MAX_COUNT: f64 = 9_007_199_254_740_991.0;
 
 /// Read as a JavaScript copy reads it: `1.0` is 1, and an integer past 2^53
 /// is first rounded to the nearest double.
-fn count(value: &Value) -> Option<u64> {
+pub(crate) fn count(value: &Value) -> Option<u64> {
     let number = value.as_f64()?;
     (number.fract() == 0.0 && (0.0..=MAX_COUNT).contains(&number)).then_some(number as u64)
 }

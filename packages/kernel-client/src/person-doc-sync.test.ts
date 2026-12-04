@@ -39,12 +39,14 @@ test("a sync answer is read with every entry checked", () => {
   const [first, empty] = fixture.responses.map(({ PersonDocSynced }) => readPersonDocSynced(PersonDocSynced))
   assert.equal(first?.sequence, 9)
   assert.equal(first?.entries[0]?.path, "appearance.active")
-  assert.deepEqual(empty, { entries: [], sequence: 0 })
+  assert.deepEqual(empty, { entries: [], sequence: 0, missing: [] })
   assert.throws(
-    () => readPersonDocSynced({ entries: [{ op: "set", path: "themes.x.colour" }], sequence: 1 }),
+    () => readPersonDocSynced({ entries: [{ op: "set", path: "themes.x.colour" }], sequence: 1, missing: [] }),
     /entry 0 refused \(shape\)/,
   )
-  assert.throws(() => readPersonDocSynced({ entries: [], sequence: -1 }), /sequence/)
+  assert.throws(() => readPersonDocSynced({ entries: [], sequence: -1, missing: [] }), /sequence/)
+  assert.throws(() => readPersonDocSynced({ entries: [], sequence: 1 }), /missing/)
+  assert.throws(() => readPersonDocSynced({ entries: [], sequence: 1, missing: ["background.avif"] }), /missing/)
 })
 
 test("the person_doc resource is read with its preview checked", () => {

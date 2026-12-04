@@ -303,6 +303,8 @@ pub enum LocalDaemonRequest {
     ReportPaneSettings(ReportPaneSettingsRequest),
     GetPersonInbox(GetPersonInboxRequest),
     SyncPersonDoc(SyncPersonDocRequest),
+    ReadPersonAsset(ReadPersonAssetRequest),
+    WritePersonAsset(WritePersonAssetRequest),
     SetInboxCardState(SetInboxCardStateRequest),
     SetInboxMute(SetInboxMuteRequest),
     ListNotificationSubscriptions(ListNotificationSubscriptionsRequest),

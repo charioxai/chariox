@@ -9176,3 +9176,39 @@ must give too. `set` takes `{tokens?, theme?, layout?}`: `theme` becomes `appear
 agent's last change replaced (the kernel keeps each agent's last change in its durable store), skipping a path
 someone changed since. `reset` is Reset look: the built-in default for `base` (light or dark; the active theme's
 when omitted) becomes active and its overrides are cleared; the person's own themes stay.
+
+### Person assets — local 1031
+
+A theme's files are named in the person document by their content: an asset reference is
+`{sha256, size, type}`, the lowercase hex sha256 of the bytes, the size in bytes (at least one) and the media type
+(`image/…` or `font/…`). They sit at `themes.<id>.assets.tiles.<app>` (a reference),
+`themes.<id>.assets.cursors.<role>` (`{file, hotspot: [x, y]}`) and `themes.<id>.assets.fonts.<name>`
+(`{family, file, weight?}`), newest wins per path like every theme field, and in image tokens: a token value that is
+a JSON object (`background-image`, `<prefix>background-image`, as a theme token or an override) is a reference.
+The engine refuses a malformed one (`value`); it never checks sizes, so a merge never fails. The shared vectors
+list, per merge case, the files its document refers to (`assets`).
+
+A kernel keeps the person's files in a content-addressed store beside its durable state,
+`person-assets/blobs/<aa>/<bb>/<sha256>` (the blob store the operational artifacts use), immutable. The limits are
+checked where a file enters, never in a merge: a file is at most 64 MiB (`person_asset_too_large`, naming its
+size) and all of them together at most 2 GiB (`person_assets_full`, naming the total held and the total the file
+would make).
+
+`ReadPersonAsset{sha256, offset}` answers `PersonAssetChunk{sha256, offset, data_base64, size, eof}`: up to 1 MiB
+from `offset` (`person_asset_not_found` when the kernel does not hold the file). `WritePersonAsset{sha256, size,
+offset, data_base64}` sends one chunk of at most 1 MiB (`person_asset_chunk_too_large`) and answers
+`PersonAssetWritten{sha256, received, complete}`. Chunks continue at the bytes the kernel has of the upload
+(`person-assets/partial/<sha256>`); several may be in flight, and one ahead waits up to 10 s for those before it,
+then fails `person_asset_offset_mismatch`, naming the offset to continue at. A chunk the kernel already has changes
+nothing and answers `received`, so a client resumes an interrupted upload by sending its first chunk again. When the
+last chunk lands the kernel hashes the bytes; a file that does not hash to `sha256` is refused,
+`person_asset_hash_mismatch`, and nothing of it is kept. A file already held answers `complete` at once. Both are
+owner only, as `SyncPersonDoc` (`not_owner`, also at the Room collaborator gate); a write chunk may exceed the
+relay's 768 KiB small-request bound. `PersonDocSynced` carries `missing`: the sorted hashes of the files the
+kernel's live entries refer to that it does not hold, which a client uploads from its own cache or first reads from
+another kernel it is linked to.
+
+The kernel sweeps its files at start and every 6 hours: a file no live entry has referred to for 30 days is
+deleted, and so is an upload nobody continued for 30 days. A kept file's modification time is the last sweep that
+saw it referred to (at first, its arrival). `person-assets-1031.json` and its SHA-256 test pin the shapes, limits
+and error codes.

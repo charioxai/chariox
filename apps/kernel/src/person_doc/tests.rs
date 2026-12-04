@@ -115,8 +115,14 @@ fn client_protocol_conformance_person_doc_merges() {
             let mut with_duplicates = ordered.clone();
             with_duplicates.extend(ordered[..ordered.len().div_ceil(2)].iter().rev().cloned());
             for arrival in [&ordered, &with_duplicates] {
-                let resolved = serde_json::to_value(resolve(arrival)).expect("serialize document");
+                let document = resolve(arrival);
+                let resolved = serde_json::to_value(&document).expect("serialize document");
                 assert_eq!(resolved, vector["expected"], "{label}");
+                assert_eq!(
+                    serde_json::to_value(document.asset_hashes()).expect("serialize hashes"),
+                    vector["assets"],
+                    "{label}: referred files"
+                );
                 assert_eq!(document_hash(arrival), vector["hash"], "{label}");
             }
             for split in 0..=with_duplicates.len() {
