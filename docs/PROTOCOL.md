@@ -2990,7 +2990,7 @@ Event    ui_action_cancelled { surface_id, call_id, code }                      
 - The surface's client is the requester's authenticated identity (`KernelCaller.client_id`). A person relay connection's
   `SubmitPrompt`/`SubmitPrompts` records that identity for the prompt's attachment, which is the origin the turn's UI tools use.
   Only relay clients hold surfaces, so a prompt from the local TUI or CLI records none.
-- Runtime tools `chariox.ui_clients`, `ui_state`, `ui_changes`, `ui_catalog`, `ui_invoke`, `ui_point`, `ui_highlight`. Target: named
+- Runtime tools `chariox.ui_clients`, `ui_state`, `ui_changes`, `ui_catalog`, `ui_invoke`, `ui_point`, `ui_highlight`, `ui_batch`. Target: named
   (`client`, `name`, `kind`, each tab matched on both name and kind), else the origin client, else the only open client;
   `UI_CLIENT_NOT_OPEN`, `AMBIGUOUS_CLIENT`. A turn lists, reads and drives only the surfaces of one person (the surface's
   `KernelCaller.user_id`): its origin's person, or with no origin the Room's owner (the enrolled owner and `local` are one).
@@ -3002,7 +3002,16 @@ Event    ui_action_cancelled { surface_id, call_id, code }                      
   `{client, name, kind, revision, reset: true, state}` when they are not all kept: 256 changes per surface, a change over
   16 KiB is not kept, and a `since` past the surface's revision (another tab's, an earlier registration's) resets too. An
   update that changes no key records nothing. With nothing newer it waits up to `wait_ms` (at most 30000) outside the
-  surface's queue; a surface that ends meanwhile answers `UI_CLIENT_GONE`. Focused check:
+  surface's queue; a surface that ends meanwhile answers `UI_CLIENT_GONE`.
+- `chariox.ui_batch {target?, steps: [{action, input?} | {tool: "point", control? | x, y, label?} | {tool: "highlight",
+  control}]}` (C1, 1 to 16 steps) needs a turn and resolves one surface. Every step passes the gates of the tool it stands
+  for (declared, input schema, registered) before the first runs; the steps then run in order, each through the
+  surface's queue as its own call with its own 20 s deadline, and the batch stops at the first failure. It answers
+  `{ok: true, steps: [{action, outcome: "ok", value}]}`, or `{ok: false, stopped_at, code, message, steps}` where the
+  failed step is `{action, outcome: <code>, message}` and every other step not run is `{action, outcome: "not_run"}`.
+  The agent's Stop ends the step in flight `CANCELLED`; nothing after it is sent. Nothing is rolled back. Each step logs
+  one `ui_tool` line (`tool: "ui_batch"`, `action` the step's; a batch refused as a whole logs one with `action: "-"`).
+  Focused check:
   `cargo test -p chariox-kernel --lib -- ui_surface ui_agent`.
 
 ## 4.1.1 Kernel Resource Subscription

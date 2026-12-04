@@ -3,9 +3,13 @@
 //! gates are those of App views without the card: declared in the compiled catalogue, input schema, registered by
 //! that screen, then one queue per screen. The agent's Stop withdraws a call; the person's own input never does.
 
+#[path = "ui_batch.rs"]
+mod batch;
+
 use std::time::Duration;
 
 use chariox_app_package::v2 as declared_actions;
+use chariox_app_package::v2::UiActionDeclaration;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -24,7 +28,8 @@ const CATALOG: &str = "chariox.ui_catalog";
 const INVOKE: &str = "chariox.ui_invoke";
 const POINT_TOOL: &str = "chariox.ui_point";
 const HIGHLIGHT_TOOL: &str = "chariox.ui_highlight";
-const TOOLS: [&str; 7] = [
+const BATCH: &str = "chariox.ui_batch";
+const TOOLS: [&str; 8] = [
     CLIENTS,
     STATE,
     CHANGES,
@@ -32,6 +37,7 @@ const TOOLS: [&str; 7] = [
     INVOKE,
     POINT_TOOL,
     HIGHLIGHT_TOOL,
+    BATCH,
 ];
 /// How often a waiting call looks whether the agent's turn was stopped.
 const STOP_POLL: Duration = Duration::from_millis(100);
@@ -82,6 +88,14 @@ pub(super) fn specs() -> Vec<RuntimeToolSpec> {
             name: HIGHLIGHT_TOOL.into(),
             description: "Ring one control on the person's screen to show it.".into(),
             input_schema: json!({"type": "object", "properties": {"target": target, "control": control}, "required": ["control"], "additionalProperties": false}),
+        },
+        RuntimeToolSpec {
+            name: BATCH.into(),
+            description: format!("Run up to {} steps in order on one screen: shell actions ({{action, input}}, as chariox.ui_invoke) or your pointer and ring ({{tool: \"point\" or \"highlight\", ...}}, as chariox.ui_point and chariox.ui_highlight). Every step is checked before the first runs; it stops at the first failure and reports each step: ok with its value, the failure's code, or not_run. Nothing is rolled back.", batch::MAX_STEPS),
+            input_schema: json!({"type": "object", "properties": {"target": target, "steps": {"type": "array", "minItems": 1, "maxItems": batch::MAX_STEPS,
+                "items": {"type": "object", "properties": {"action": {"type": "string"}, "input": {"type": "object"}, "tool": {"type": "string", "enum": ["point", "highlight"]},
+                    "control": control, "x": {"type": "number"}, "y": {"type": "number"}, "label": {"type": "string", "maxLength": 200}}, "additionalProperties": false}}},
+                "required": ["steps"], "additionalProperties": false}),
         },
     ]
 }
@@ -175,6 +189,62 @@ fn malformed(error: serde_json::Error) -> UiSurfaceError {
     refusal("invalid_arguments", error.to_string())
 }
 
+fn answered(value: Value) -> Value {
+    json!({"ok": true, "value": value})
+}
+
+fn refused(error: &UiSurfaceError) -> RuntimeToolResult {
+    RuntimeToolResult {
+        ok: false,
+        payload: json!({"ok": false, "code": error.code, "message": error.message}),
+    }
+}
+
+fn logged_target(arguments: &Value) -> String {
+    arguments
+        .get("target")
+        .map_or_else(|| "-".to_owned(), Value::to_string)
+}
+
+/// One line per outcome, codes only: inputs and values stay out of the log.
+fn log_ui_tool(turn: &UiTurn, tool: &str, action: &str, target: &str, outcome: &str) {
+    crate::logging::info_with_fields(
+        "daemon.ui_tools",
+        "ui_tool",
+        json!({
+            "tool": tool.trim_start_matches("chariox."),
+            "agent": turn.agent.id,
+            "action": action,
+            "target": target,
+            "origin": turn.origin.as_ref().map_or("-", |origin| origin.id.as_str()),
+            "outcome": outcome,
+        }),
+    );
+}
+
+/// The gates before the turn and the screen: the action is declared in the compiled catalogue, and its input is one
+/// the declared schema takes.
+fn declared_input(action: &str, input: &Value) -> Result<(), UiSurfaceError> {
+    let declared = declared_actions::find_declared(ui_surface::catalogue(), action)
+        .map_err(|error| refusal(error.code, error.message))?;
+    declared_actions::check_input(declared, input)
+        .map_err(|error| refusal(error.code, error.message))
+}
+
+/// The last gate: the screen registered the action.
+fn registered(registrations: &[UiActionDeclaration], action: &str) -> Result<(), UiSurfaceError> {
+    if registrations
+        .iter()
+        .all(|registered| registered.name != action)
+    {
+        return Err(refusal(
+            "action_not_registered",
+            format!("that screen does not handle {action:?}; read chariox.ui_catalog"),
+        ));
+    }
+    Ok(())
+}
+
 fn not_available() -> DaemonError {
     DaemonError::LocalTransport {
         operation: "ui.tools",
@@ -213,6 +283,9 @@ impl KernelRuntimeState {
         arguments: Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let turn = self.ui_turn(auth_token)?;
+        if name == BATCH {
+            return Ok(self.ui_batch(&turn, arguments).await);
+        }
         let action = match name {
             INVOKE => arguments.get("action").and_then(Value::as_str).unwrap_or("-"),
             POINT_TOOL => POINT,
@@ -220,29 +293,20 @@ impl KernelRuntimeState {
             _ => "-",
         }
         .to_owned();
-        let target = arguments
-            .get("target")
-            .map_or_else(|| "-".to_owned(), Value::to_string);
+        let target = logged_target(&arguments);
         let result = self.run_ui_tool(&turn, name, arguments).await;
-        // One line per outcome, codes only: inputs and values stay out of the log.
-        crate::logging::info_with_fields(
-            "daemon.ui_tools",
-            "ui_tool",
-            json!({
-                "tool": name.trim_start_matches("chariox."),
-                "agent": turn.agent.id,
-                "action": action,
-                "target": target,
-                "origin": turn.origin.as_ref().map_or("-", |origin| origin.id.as_str()),
-                "outcome": result.as_ref().map_or_else(|error| error.code.as_str(), |_| "ok"),
-            }),
+        log_ui_tool(
+            &turn,
+            name,
+            &action,
+            &target,
+            result
+                .as_ref()
+                .map_or_else(|error| error.code.as_str(), |_| "ok"),
         );
         Ok(match result {
             Ok(payload) => RuntimeToolResult { ok: true, payload },
-            Err(error) => RuntimeToolResult {
-                ok: false,
-                payload: json!({"ok": false, "code": error.code, "message": error.message}),
-            },
+            Err(error) => refused(&error),
         })
     }
 
@@ -297,12 +361,7 @@ impl KernelRuntimeState {
         arguments: Value,
     ) -> Result<Value, UiSurfaceError> {
         let surfaces = &self.ui_surfaces;
-        // The enrolled owner and the `local` owner of a Room made before enrollment are one person.
-        let persons_screen = |person: &str| {
-            turn.person
-                .as_deref()
-                .is_some_and(|turns_person| self.same_owner(person, turns_person))
-        };
+        let persons_screen = |person: &str| self.turns_person(turn, person);
         let audience = UiAudience {
             origin: turn.origin.as_ref(),
             person: &persons_screen,
@@ -328,38 +387,37 @@ impl KernelRuntimeState {
             }
             INVOKE => {
                 let call: InvokeArguments = serde_json::from_value(arguments).map_err(malformed)?;
-                let declared = declared_actions::find_declared(ui_surface::catalogue(), &call.action)
-                    .map_err(|error| refusal(error.code, error.message))?;
-                declared_actions::check_input(declared, &call.input)
-                    .map_err(|error| refusal(error.code, error.message))?;
+                declared_input(&call.action, &call.input)?;
                 let prompt = self.acting_turn(turn)?;
                 let surface = surfaces.resolve(&call.target, &audience)?;
-                if surfaces
-                    .registrations(&surface)?
-                    .iter()
-                    .all(|registered| registered.name != call.action)
-                {
-                    return Err(refusal(
-                        "action_not_registered",
-                        format!("that screen does not handle {:?}; read chariox.ui_catalog", call.action),
-                    ));
-                }
-                self.ui_call(turn, &prompt, &surface, &call.action, call.input).await
+                registered(&surfaces.registrations(&surface)?, &call.action)?;
+                self.ui_call(turn, &prompt, &surface, &call.action, call.input)
+                    .await
+                    .map(answered)
             }
             POINT_TOOL => {
                 let call: PointArguments = serde_json::from_value(arguments).map_err(malformed)?;
                 let input = point_input(&call)?;
                 let prompt = self.acting_turn(turn)?;
                 let surface = surfaces.resolve(&call.target, &audience)?;
-                self.ui_call(turn, &prompt, &surface, POINT, input).await
+                self.ui_call(turn, &prompt, &surface, POINT, input)
+                    .await
+                    .map(answered)
             }
             _ => {
                 let call: HighlightArguments =
                     serde_json::from_value(arguments).map_err(malformed)?;
                 let prompt = self.acting_turn(turn)?;
                 let surface = surfaces.resolve(&call.target, &audience)?;
-                self.ui_call(turn, &prompt, &surface, HIGHLIGHT, json!({"control": call.control}))
-                    .await
+                self.ui_call(
+                    turn,
+                    &prompt,
+                    &surface,
+                    HIGHLIGHT,
+                    json!({"control": call.control}),
+                )
+                .await
+                .map(answered)
             }
         }
     }
@@ -377,6 +435,15 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Whether a screen's person is the one the turn acts for. The enrolled owner and the `local` owner of a Room made
+    /// before enrollment are one person.
+    fn turns_person(&self, turn: &UiTurn, person: &str) -> bool {
+        turn.person
+            .as_deref()
+            .is_some_and(|turns_person| self.same_owner(person, turns_person))
+    }
+
+    /// One call on the screen; the screen's answer value.
     async fn ui_call(
         &self,
         turn: &UiTurn,
@@ -385,8 +452,7 @@ impl KernelRuntimeState {
         action: &str,
         input: Value,
     ) -> Result<Value, UiSurfaceError> {
-        let value = self
-            .ui_surfaces
+        self.ui_surfaces
             .call(
                 surface,
                 turn.agent.clone(),
@@ -395,8 +461,7 @@ impl KernelRuntimeState {
                 CALL_DEADLINE,
                 self.ui_turn_stopped(turn, prompt),
             )
-            .await?;
-        Ok(json!({"ok": true, "value": value}))
+            .await
     }
 
     /// Resolves once the call's turn is stopped or over; it looks at once, then every `STOP_POLL`.
