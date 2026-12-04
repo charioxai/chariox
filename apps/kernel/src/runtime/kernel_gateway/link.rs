@@ -62,6 +62,7 @@ pub(super) struct Link {
     pending: Pending,
     subscriptions: Subscriptions,
     alive: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
     /// The relay takes a request's ciphertext as bytes (`CXR3`) instead of base64 in JSON.
     binary_requests: bool,
     opened_at: Instant,
@@ -167,6 +168,8 @@ impl Link {
         let pending: Pending = Arc::default();
         let subscriptions: Subscriptions = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (writer_done_tx, writer_done_rx) = oneshot::channel::<()>();
         tokio::spawn({
             let alive = Arc::clone(&alive);
             async move {
@@ -179,11 +182,14 @@ impl Link {
                 )
                 .await;
                 alive.store(false, Ordering::SeqCst);
-                let _ = sink.close().await;
+                let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
+                drop(sink);
+                let _ = writer_done_tx.send(());
             }
         });
         tokio::spawn({
             let alive = Arc::clone(&alive);
+            let dropped = Arc::clone(&dropped);
             let pending = Arc::clone(&pending);
             let subscriptions = Arc::clone(&subscriptions);
             let outgoing = outgoing.clone();
@@ -191,8 +197,23 @@ impl Link {
             let target_public_key = connected.clone();
             async move {
                 let mut last_activity = Instant::now();
+                let mut writer_done_rx = Some(writer_done_rx);
                 loop {
-                    let next = tokio::time::timeout(Duration::from_secs(30), stream.next()).await;
+                    let next = tokio::select! {
+                        biased;
+                        _ = async {
+                            if let Some(rx) = writer_done_rx.as_mut() {
+                                let _ = rx.await;
+                            }
+                        }, if writer_done_rx.is_some() => {
+                            writer_done_rx = None;
+                            if dropped.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            continue;
+                        }
+                        next = tokio::time::timeout(Duration::from_secs(30), stream.next()) => next,
+                    };
                     let message = match next {
                         Err(_) => {
                             let idle = pending.lock().expect("pending poisoned").is_empty()
@@ -268,6 +289,7 @@ impl Link {
                     }
                 }
                 alive.store(false, Ordering::SeqCst);
+                let _ = outgoing.send(Message::Close(None));
                 subscriptions
                     .lock()
                     .expect("subscriptions poisoned")
@@ -287,6 +309,7 @@ impl Link {
             pending,
             subscriptions,
             alive,
+            dropped,
             binary_requests,
             opened_at: Instant::now(),
             token_issued_at: Mutex::new(Instant::now()),
@@ -551,6 +574,7 @@ impl Drop for Abandon<'_> {
 
 impl Drop for Link {
     fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
         let _ = self.outgoing.send(Message::Close(None));
     }
 }
@@ -1356,5 +1380,70 @@ mod tests {
             outcome,
             Err(LinkFailure::Closed) | Err(LinkFailure::TimedOut)
         ));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_link_closes_its_socket_even_under_relay_pings() {
+        let (private, public) = keys();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (hold_tx, hold_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let Some(Ok(Message::Text(text))) = socket.next().await else {
+                return;
+            };
+            let RelayEnvelope::ClientConnect { target, .. } = serde_json::from_str(&text).unwrap()
+            else {
+                return;
+            };
+            let connected = RelayEnvelope::ClientConnected {
+                target,
+                daemon_public_key: public,
+            };
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&connected).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+            // Simulate a half-open / non-cooperative peer that never closes its write half
+            // after the client sends Close+FIN and keeps sending keepalive pings.
+            let (mut server_sink, _server_stream) = socket.split();
+            let mut ping = tokio::time::interval(Duration::from_millis(100));
+            let mut hold_rx = hold_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut hold_rx => break,
+                    _ = ping.tick() => {
+                        let _ = server_sink
+                            .send(Message::Ping(b"keepalive".to_vec().into()))
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let link = open(url, &private).await.ok().expect("link opens");
+        let pending = Arc::clone(&link.pending);
+        let alive = Arc::clone(&link.alive);
+        assert_eq!(Arc::strong_count(&pending), 3);
+        drop(link);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&pending) > 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let reader_exited = Arc::strong_count(&pending) == 1;
+        let _ = hold_tx.send(());
+        assert!(
+            reader_exited,
+            "dropping a gateway Link leaked its reader task and WebSocket descriptor"
+        );
+        assert!(
+            !alive.load(Ordering::SeqCst),
+            "dropped gateway Link remained alive"
+        );
     }
 }

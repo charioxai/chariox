@@ -46,6 +46,7 @@ pub(crate) mod machine_files;
 pub mod managed_bootstrap;
 pub mod managed_context;
 pub mod mcp;
+pub mod open_files;
 pub(crate) mod outbound_dial;
 pub mod owner_managed_bootstrap;
 pub(crate) mod person_assets;
