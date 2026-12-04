@@ -170,6 +170,8 @@ function summarizeOutcomes(outcomes) {
 }
 
 export class MailOutboxService {
+  #scheduledTimer = null;
+
   constructor({ db, tcp, log, onChange, createSmtpTransport = null, createImapClient = null }) {
     this.db = db;
     this.tcp = tcp;
@@ -178,6 +180,53 @@ export class MailOutboxService {
     this.createSmtpTransport =
       createSmtpTransport ?? ((account, opts) => createBrokerSmtpTransport(this.tcp, account, opts));
     this.createImapClient = createImapClient ?? ((account, opts) => createBrokerImapClient(this.tcp, account, opts));
+  }
+
+  /**
+   * Arms a single background timer for the earliest pending scheduled-send
+   * `queued` outbox row so scheduled mail dispatches automatically when due
+   * without manual reconciliation.
+   */
+  armScheduledTimer() {
+    this.stopScheduledTimer();
+    let rows = [];
+    try {
+      rows = this.db.listOutbox();
+    } catch {
+      return null;
+    }
+    let earliestMs = Infinity;
+    for (const row of rows) {
+      if (row.status === 'queued' && Number(row.sendAfterMs) > 0 && Number(row.sendAfterMs) < earliestMs) {
+        earliestMs = Number(row.sendAfterMs);
+      }
+    }
+    if (!Number.isFinite(earliestMs)) return null;
+    const delayMs = Math.min(Math.max(0, earliestMs - Date.now()), 2_147_483_647);
+    const timer = setTimeout(async () => {
+      if (this.#scheduledTimer === timer) this.#scheduledTimer = null;
+      try {
+        await this.reconcileOutbox({ retryQueued: true });
+      } catch (err) {
+        this.log?.write?.(
+          'warn',
+          'scheduled outbox timer reconciliation failed',
+          JSON.stringify({ error: err?.message ?? String(err) }),
+        );
+      } finally {
+        this.armScheduledTimer();
+      }
+    }, delayMs);
+    timer.unref?.();
+    this.#scheduledTimer = timer;
+    return earliestMs;
+  }
+
+  stopScheduledTimer() {
+    if (this.#scheduledTimer) {
+      clearTimeout(this.#scheduledTimer);
+      this.#scheduledTimer = null;
+    }
   }
 
   /**
@@ -261,14 +310,21 @@ export class MailOutboxService {
         continue;
       }
 
-      if (retryQueued && row.status === 'queued' && (ignoreBackoff || Date.now() >= row.sendAfterMs)) {
+      const nowMs = Date.now();
+      const scheduledFuture = row.sendAfterMs > nowMs && row.attempts === 0;
+      if (retryQueued && row.status === 'queued' && !scheduledFuture && (ignoreBackoff || nowMs >= row.sendAfterMs)) {
         report.push(await this.#dispatchOutboxRowUnlocked(row.id));
       } else {
-        report.push({ outboxId: row.id, status: row.status });
+        report.push({
+          outboxId: row.id,
+          status: row.status,
+          ...(scheduledFuture ? { scheduled: true, sendAfterMs: row.sendAfterMs } : {}),
+        });
       }
     }
 
     this.onChange('outbox_reconciled', { count: report.length });
+    this.armScheduledTimer();
     return report;
   }
 

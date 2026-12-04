@@ -895,7 +895,7 @@ impl crate::runtime::app_oauth::OAuthVaultFlowStore for KernelVaultOAuthFlowStor
         )
         .ok()?;
         let raw = service.vault_secret_for_oauth_client(vault_key).ok()??;
-        serde_json::from_str(raw.as_str()).ok()
+        crate::runtime::app_oauth::OAuthClientVaultConfig::parse(raw.as_str())
     }
 
     fn store_oauth_credential(

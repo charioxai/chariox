@@ -8,6 +8,7 @@ import { loadUiActionsFromDisk, MailActions } from './actions.mjs';
 import { brokerHttpsFetch } from './broker-transport.mjs';
 import { MailDatabase } from './db.mjs';
 import { MailOutboxService } from './outbox.mjs';
+import { createStandingRulesEngine } from './standing-rules.mjs';
 import { MailSyncEngine } from './sync-engine.mjs';
 
 const BROKER = globalThis[Symbol.for('chariox.app.broker.v1')];
@@ -17,6 +18,7 @@ const DATA_DIR = BROKER?.paths?.dataDir || path.join(process.cwd(), 'data');
 const db = new MailDatabase(DATA_DIR);
 const uiActions = loadUiActionsFromDisk(APP_ROOT);
 let actions;
+let rules;
 
 const sync = new MailSyncEngine({
   db,
@@ -24,6 +26,7 @@ const sync = new MailSyncEngine({
   events,
   log,
   onChange: (kind, detail) => actions?.recordChange(kind, detail),
+  onMailReceived: (payload) => rules?.evaluateMessage(payload),
 });
 
 const outbox = new MailOutboxService({
@@ -41,6 +44,19 @@ actions = new MailActions({
   fetchFn: (url, opts) => brokerHttpsFetch(tcp, url, opts),
   log,
   uiActions,
+});
+
+rules = createStandingRulesEngine({
+  db: db.db,
+  listAccounts: () => db.listAccounts(),
+  executors: {
+    mail_label: (input) => actions.mailLabel(input),
+    mail_move: (input) => actions.mailMove(input),
+    mail_archive: (input) => actions.mailArchive(input),
+    mail_flag: (input) => actions.mailFlag(input),
+    mail_draft: (input) => actions.mailDraft(input),
+    mail_undo: (input) => actions.mailUndo(input),
+  },
 });
 
 export default {
@@ -77,6 +93,11 @@ export default {
     mail_undo: (input) => actions.mailUndo(input),
     mail_outbox_reconcile: (input) => actions.mailOutboxReconcile(input),
     mail_preferences: (input) => actions.mailPreferences(input),
+    mail_rules_list: (input) => rules.mail_rules_list(input),
+    mail_rule_save: (input) => rules.mail_rule_save(input),
+    mail_rule_delete: (input) => rules.mail_rule_delete(input),
+    mail_activity_log: (input) => rules.mail_activity_log(input),
+    mail_send_permission_status: (input) => rules.mail_send_permission_status(input),
   },
   events: {},
   lifecycle: {
@@ -91,6 +112,7 @@ export default {
       } catch (err) {
         log.write('warn', 'startup outbox reconciliation failed', JSON.stringify({ error: err?.message ?? String(err) }));
       }
+      outbox.armScheduledTimer();
       const accounts = db.listAccounts();
       for (const acc of accounts) {
         sync.startIdle(acc.id);
@@ -101,6 +123,7 @@ export default {
       return { status: 'ok', accounts: db.listAccounts().length };
     },
     async shutdown() {
+      outbox.stopScheduledTimer();
       sync.stopAllIdle();
       db.close();
       return { stopped: true };

@@ -5,102 +5,390 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Chariox Mail</title>
   <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./phone.css" />
 </head>
 <body>
-  <div id="mail-root" class="mail-shell">
-    <aside class="mail-sidebar">
-      <div class="mail-brand">
-        <span class="mail-title">Mail</span>
-        <button id="btn-compose" type="button" class="btn-primary">Compose</button>
+  <div id="mail-app" class="app-container">
+    <!-- Offline / Account Health Banner -->
+    <div id="global-banner" class="global-banner hidden" role="status" aria-live="polite">
+      <span id="global-banner-text"></span>
+      <div class="global-banner-actions">
+        <button id="btn-banner-action" type="button" class="btn-ghost">Fix</button>
+        <button id="btn-banner-dismiss" type="button" class="btn-icon" aria-label="Dismiss banner">×</button>
       </div>
-      <div class="sidebar-section">
-        <div class="section-header">
-          <span>Accounts</span>
-          <button id="btn-sync" type="button" class="btn-ghost" title="Sync all accounts">Sync</button>
+    </div>
+
+    <div id="mail-shell" class="mail-shell" data-mobile-pane="list" data-drawer-open="false" data-split="auto">
+      <!-- PANE 1: ACCOUNT & FOLDER RAIL -->
+      <aside class="mail-rail" aria-label="Accounts and folders">
+        <header class="rail-header">
+          <div class="rail-brand">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="16" rx="2.5" />
+              <path d="m3 6 9 7 9-7" />
+            </svg>
+            <span>Mail</span>
+          </div>
+          <div class="reader-toolbar-group">
+            <button id="btn-compose" type="button" class="btn-primary" title="Compose (c)">Compose</button>
+            <button id="btn-close-drawer" type="button" class="btn-icon mobile-header-btn" aria-label="Close sidebar">×</button>
+          </div>
+        </header>
+
+        <div class="rail-scroll">
+          <!-- Unified Inbox Toggle -->
+          <div class="rail-section">
+            <button id="btn-unified-inbox" type="button" class="rail-item active" aria-pressed="true">
+              <span class="rail-item-label">Unified Inbox</span>
+              <span class="rail-pill unread hidden">0</span>
+            </button>
+          </div>
+
+          <!-- Accounts Switcher -->
+          <section class="rail-section" aria-label="Mail accounts">
+            <div class="rail-section-title">
+              <span>Accounts</span>
+              <button id="btn-sync" type="button" class="btn-icon" title="Sync all accounts" aria-label="Sync">↻</button>
+            </div>
+            <ul id="account-list" class="rail-list"></ul>
+          </section>
+
+          <!-- Pinned Favorite Folders -->
+          <section id="favorites-section" class="rail-section hidden" aria-label="Pinned folders">
+            <div class="rail-section-title"><span>Favorites</span></div>
+            <ul id="favorites-list" class="rail-list"></ul>
+          </section>
+
+          <!-- Collapsible Nested Folder Tree -->
+          <section class="rail-section" aria-label="Folders">
+            <div class="rail-section-title"><span>Folders</span></div>
+            <input id="folder-filter" type="search" class="rail-filter-input" placeholder="Filter folders…" aria-label="Filter folders" />
+            <ul id="folder-list" class="rail-list"></ul>
+          </section>
+
+          <!-- Outbox Recovery Entry -->
+          <section class="rail-section" aria-label="Outbox">
+            <div class="rail-section-title"><span>Outbox</span></div>
+            <button id="btn-outbox" type="button" class="rail-item">
+              <span class="rail-item-label">
+                Outbox
+                <small class="outbox-sub" style="display:block;font-size:10px;color:var(--subtle)"></small>
+              </span>
+              <span id="outbox-summary-pill" class="rail-pill">0</span>
+            </button>
+            <button id="btn-triage-drawer" type="button" class="rail-item" title="Standing rules and agent activity">
+              <span class="rail-item-label">Agents &amp; Rules</span>
+            </button>
+          </section>
         </div>
-        <ul id="account-list" class="nav-list"></ul>
-      </div>
-      <div class="sidebar-section">
-        <div class="section-header"><span>Folders</span></div>
-        <ul id="folder-list" class="nav-list"></ul>
-      </div>
-      <div class="sidebar-footer">
-        <button id="btn-add-account" type="button" class="btn-secondary">Add account</button>
-      </div>
-    </aside>
 
-    <section class="mail-list-pane">
-      <div class="list-toolbar">
-        <input id="search-input" type="search" placeholder="Search mail…" aria-label="Search mail" />
-        <span id="status-pill" class="status-pill" role="status">Ready</span>
-      </div>
-      <div id="outbox-banner" class="alert-banner hidden"></div>
-      <ul id="message-list" class="message-list"></ul>
-    </section>
+        <footer class="rail-footer">
+          <button id="btn-add-account" type="button" class="btn-secondary">Add account</button>
+          <button id="btn-settings" type="button" class="btn-ghost" title="Mail settings">Settings</button>
+        </footer>
+      </aside>
 
-    <main class="mail-reader-pane">
-      <div id="reader-empty" class="empty-state">Select a message to read</div>
-      <article id="reader-view" class="reader-view hidden">
-        <header class="reader-header">
-          <div class="reader-subject-row">
-            <h1 id="reader-subject"></h1>
-            <div class="reader-actions">
-              <button id="btn-reply" type="button" class="btn-ghost">Reply</button>
-              <button id="btn-archive" type="button" class="btn-ghost">Archive</button>
-              <button id="btn-toggle-read" type="button" class="btn-ghost">Unread</button>
-              <button id="btn-star" type="button" class="btn-ghost">Star</button>
-              <button id="btn-delete" type="button" class="btn-danger-ghost">Delete</button>
+      <!-- PANE 2: MESSAGE / THREAD LIST -->
+      <section class="mail-list-pane" aria-label="Message list">
+        <div class="list-header">
+          <div class="search-row">
+            <button id="btn-open-drawer" type="button" class="btn-icon mobile-header-btn" aria-label="Open folders">☰</button>
+            <div class="search-box">
+              <span aria-hidden="true" style="color:var(--subtle)">⌕</span>
+              <input id="search-input" type="search" placeholder="Search mail (from: is:unread has:attachment)…" aria-label="Search mail" />
+            </div>
+            <button id="btn-search-adv" type="button" class="btn-ghost" aria-expanded="false" title="Structured search filters">Filters</button>
+          </div>
+
+          <!-- Structured Search Popover -->
+          <div id="search-adv-panel" class="search-advanced hidden">
+            <label><span>From</span><input id="filter-from" type="text" placeholder="alice@example.com" /></label>
+            <label><span>To</span><input id="filter-to" type="text" placeholder="team@example.com" /></label>
+            <label><span>After date</span><input id="filter-after" type="date" /></label>
+            <label><span>Before date</span><input id="filter-before" type="date" /></label>
+            <div class="search-advanced-row">
+              <label style="flex-direction:row;align-items:center;gap:6px;cursor:pointer;">
+                <input id="toggle-search-server" type="checkbox" />
+                <span>Search IMAP server (remote)</span>
+              </label>
+              <button id="btn-clear-search" type="button" class="btn-ghost">Reset</button>
             </div>
           </div>
-          <div id="reader-meta" class="reader-meta"></div>
-          <div id="remote-image-banner" class="info-banner hidden"></div>
-        </header>
-        <div id="reader-body" class="reader-body"></div>
-        <div id="reader-attachments" class="reader-attachments"></div>
-      </article>
-    </main>
+
+          <div class="list-controls-row">
+            <div id="quick-filter-bar" class="filter-pills" role="group" aria-label="Quick filters">
+              <button type="button" class="pill-btn active" data-filter="all">All</button>
+              <button type="button" class="pill-btn" data-filter="unread">Unread</button>
+              <button type="button" class="pill-btn" data-filter="starred">Starred</button>
+              <button type="button" class="pill-btn" data-filter="attachments">Attachments</button>
+            </div>
+
+            <div class="list-view-tools">
+              <select id="sort-select" class="compact-select" aria-label="Sort messages">
+                <option value="date">Date</option>
+                <option value="arrival">Arrival</option>
+                <option value="subject">Subject</option>
+                <option value="sender">Sender</option>
+                <option value="starred">Starred</option>
+                <option value="unread">Unread</option>
+                <option value="attachment">Attachment</option>
+              </select>
+              <button id="btn-sort-dir" type="button" class="btn-icon" data-dir="desc" title="Toggle sort order">↓</button>
+              <select id="density-select" class="compact-select" aria-label="List density">
+                <option value="compact">Compact</option>
+                <option value="comfortable" selected>Comfortable</option>
+                <option value="relaxed">Relaxed</option>
+              </select>
+              <button id="btn-toggle-threaded" type="button" class="btn-ghost active" aria-pressed="true" title="Toggle threaded view">Threads</button>
+              <div style="position:relative">
+                <button id="btn-folder-menu" type="button" class="btn-icon" aria-label="Folder actions" title="Folder actions">⋯</button>
+                <div id="folder-menu" class="modal-card narrow hidden" style="position:absolute;right:0;top:100%;width:190px;z-index:var(--z-dropdown);padding:6px;gap:2px;">
+                  <button type="button" class="rail-item" data-folder-action="mark_all_read">Mark all read</button>
+                  <button type="button" class="rail-item" data-folder-action="send_queued">Send queued (Outbox)</button>
+                  <button type="button" class="rail-item" data-folder-action="empty_spam">Empty Spam</button>
+                  <button type="button" class="rail-item" data-folder-action="empty_trash">Empty Trash</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bulk Multi-Select Toolbar -->
+        <div id="bulk-toolbar" class="bulk-toolbar hidden" role="toolbar" aria-label="Bulk message actions">
+          <input id="bulk-select-all" type="checkbox" aria-label="Select all messages" />
+          <span id="bulk-count" class="bulk-count">0 selected</span>
+          <button type="button" class="btn-ghost" data-bulk-action="read">Read</button>
+          <button type="button" class="btn-ghost" data-bulk-action="unread">Unread</button>
+          <button type="button" class="btn-ghost" data-bulk-action="star">Star</button>
+          <button type="button" class="btn-ghost" data-bulk-action="archive">Archive</button>
+          <button type="button" class="btn-ghost" data-bulk-action="move">Move</button>
+          <button type="button" class="btn-ghost" data-bulk-action="label">Label</button>
+          <button type="button" class="btn-danger-ghost" data-bulk-action="delete">Delete</button>
+          <button type="button" class="btn-danger" data-bulk-action="delete_permanent">Delete permanently</button>
+        </div>
+
+        <div class="list-status-strip">
+          <span id="list-summary">Inbox</span>
+          <span id="status-pill" role="status">Ready</span>
+        </div>
+
+        <div id="phone-offline-bar" class="phone-offline-bar hidden" role="status" aria-live="polite"></div>
+        <div id="ptr-indicator" class="ptr-indicator" data-state="idle">Pull to refresh</div>
+
+        <ul id="message-list" class="message-list" role="listbox" aria-label="Messages"></ul>
+      </section>
+
+      <!-- PANE 3: MESSAGE / THREAD READER -->
+      <main class="mail-reader-pane" aria-label="Message reader">
+        <div id="reader-empty" class="reader-empty">
+          <strong>Select a conversation to read</strong>
+          <span style="font-size:var(--text-xs)">
+            Shortcuts: <kbd>j</kbd>/<kbd>k</kbd> navigate · <kbd>c</kbd> compose · <kbd>r</kbd> reply · <kbd>a</kbd> reply all · <kbd>e</kbd> archive · <kbd>#</kbd> delete · <kbd>/</kbd> search · <kbd>u</kbd> undo
+          </span>
+        </div>
+
+        <div id="reader-shell" class="reader-shell hidden">
+          <div id="reader-toolbar" class="reader-toolbar" role="toolbar" aria-label="Message actions">
+            <div class="reader-toolbar-group">
+              <button id="btn-mobile-back" type="button" class="btn-ghost mobile-header-btn">← Back</button>
+              <button type="button" class="btn-secondary" data-reader-action="reply" title="Reply (r)">Reply</button>
+              <button type="button" class="btn-ghost" data-reader-action="reply_all" title="Reply All (a)">Reply all</button>
+              <button type="button" class="btn-ghost" data-reader-action="forward" title="Forward (f)">Forward</button>
+              <button type="button" class="btn-ghost" data-reader-action="edit_as_new">Edit as new</button>
+            </div>
+            <div class="reader-toolbar-group">
+              <button type="button" class="btn-ghost" data-reader-action="archive" title="Archive (e)">Archive</button>
+              <button type="button" class="btn-ghost" data-reader-action="move">Move</button>
+              <button type="button" class="btn-ghost" data-reader-action="label">Label</button>
+              <button type="button" class="btn-ghost" data-reader-action="toggle-read">Mark unread</button>
+              <button type="button" class="btn-ghost" data-reader-action="star" title="Star (s)">☆ Star</button>
+              <button type="button" class="btn-danger-ghost" data-reader-action="delete" title="Delete (#)">Delete</button>
+              <button type="button" class="btn-danger-ghost" data-reader-action="delete_permanent">Purge</button>
+            </div>
+            <div class="reader-toolbar-group">
+              <button type="button" class="btn-ghost" data-reader-action="toggle-format">Plain text</button>
+              <button type="button" class="btn-ghost" data-reader-action="toggle-fixed-width" aria-pressed="false" title="Fixed-width font">Mono</button>
+              <button type="button" class="btn-ghost" data-reader-action="toggle-reader-theme" title="Toggle message light/dark">◐</button>
+              <button type="button" class="btn-ghost" data-reader-action="zoom-out" title="Zoom out">A−</button>
+              <button type="button" class="btn-ghost" data-reader-action="zoom-in" title="Zoom in">A+</button>
+              <button type="button" class="btn-ghost" data-reader-action="raw_headers">Headers</button>
+              <button type="button" class="btn-ghost" data-reader-action="print">Print</button>
+            </div>
+          </div>
+
+          <div class="reader-scroll">
+            <header class="reader-thread-header">
+              <h1 id="reader-subject" class="reader-thread-subject"></h1>
+            </header>
+            <div id="reader-banners"></div>
+            <div id="reader-thread-list" style="display:flex;flex-direction:column;gap:12px;"></div>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- Phone Compose FAB -->
+    <button id="btn-mobile-fab" type="button" class="mobile-fab" aria-label="Compose message">✎ Compose</button>
+
+    <!-- Collapsible M5 Agent Triage & Standing Rules Drawer (fixed overlay, outside .mail-shell grid) -->
+    <div id="triage-drawer-host" class="triage-drawer-host" aria-label="Agent triage and standing rules"></div>
   </div>
 
-  <!-- Compose drawer (no <form> submit per sandbox without allow-forms) -->
-  <div id="compose-modal" class="modal-backdrop hidden" role="dialog" aria-label="Compose message">
-    <div class="modal-card">
+  <!-- ========== COMPOSER MODAL (No <form> submit per sandbox without allow-forms) ========== -->
+  <div id="compose-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="compose-title">
+    <div class="modal-card wide">
       <div class="modal-header">
-        <h2>New Message</h2>
-        <button id="btn-compose-close" type="button" class="btn-ghost">Close</button>
+        <h2 id="compose-title">New Message</h2>
+        <div class="reader-toolbar-group">
+          <span id="compose-autosave" style="font-size:var(--text-xs);color:var(--muted)"></span>
+          <button id="btn-compose-mode" type="button" class="btn-ghost">Switch to Rich HTML</button>
+          <button id="btn-compose-close" type="button" class="btn-icon" aria-label="Close composer">×</button>
+        </div>
       </div>
       <div class="modal-body">
-        <label class="field"><span>From account</span><select id="cmp-account"></select></label>
-        <label class="field"><span>To</span><input id="cmp-to" type="text" placeholder="recipient@example.com" /></label>
-        <label class="field"><span>Cc</span><input id="cmp-cc" type="text" placeholder="Optional" /></label>
-        <label class="field"><span>Bcc</span><input id="cmp-bcc" type="text" placeholder="Optional" /></label>
-        <label class="field"><span>Subject</span><input id="cmp-subject" type="text" /></label>
-        <label class="field"><span>Message</span><textarea id="cmp-body" rows="10"></textarea></label>
+        <datalist id="correspondent-list"></datalist>
+        <label class="field">
+          <span>From identity</span>
+          <select id="cmp-identity"></select>
+        </label>
+        <div class="field">
+          <span>To</span>
+          <div id="cmp-to-wrap" class="chip-input-wrap">
+            <input id="cmp-to-input" type="text" placeholder="recipient@example.com (Enter to add)" />
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <span>Cc</span>
+            <div id="cmp-cc-wrap" class="chip-input-wrap">
+              <input id="cmp-cc-input" type="text" placeholder="Optional" />
+            </div>
+          </div>
+          <div class="field">
+            <span>Bcc</span>
+            <div id="cmp-bcc-wrap" class="chip-input-wrap">
+              <input id="cmp-bcc-input" type="text" placeholder="Optional" />
+            </div>
+          </div>
+        </div>
+        <label class="field">
+          <span>Subject</span>
+          <input id="cmp-subject" type="text" placeholder="Subject" />
+        </label>
+
+        <div>
+          <div id="cmp-format-bar" class="compose-format-bar hidden" role="toolbar" aria-label="Text formatting">
+            <button type="button" class="btn-ghost" data-cmd="bold"><strong>B</strong></button>
+            <button type="button" class="btn-ghost" data-cmd="italic"><em>I</em></button>
+            <button type="button" class="btn-ghost" data-cmd="underline"><u>U</u></button>
+            <button type="button" class="btn-ghost" data-cmd="insertUnorderedList">• List</button>
+            <button type="button" class="btn-ghost" data-cmd="formatBlock">Quote</button>
+            <button type="button" class="btn-ghost" data-cmd="createLink">Link</button>
+          </div>
+          <div id="cmp-html-editor" class="compose-editor hidden" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Rich message body"></div>
+          <textarea id="cmp-plain-body" rows="10" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--page-soft);resize:vertical;" placeholder="Write your message…"></textarea>
+        </div>
+
+        <div id="cmp-dropzone" class="compose-dropzone">
+          <span>Drop files here to stage attachments (&le; 256 KiB chunks)</span>
+          <label class="btn-ghost" style="cursor:pointer">
+            Attach files
+            <input id="cmp-file-input" type="file" multiple class="sr-only" />
+          </label>
+        </div>
+        <div id="cmp-attachments" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+
+        <div class="field-row">
+          <label class="toggle-row" style="border:0;padding:2px 0;">
+            <span>Request read receipt</span>
+            <input id="cmp-read-receipt" type="checkbox" />
+          </label>
+          <label class="field">
+            <span>Schedule send (optional)</span>
+            <input id="cmp-schedule" type="datetime-local" />
+          </label>
+        </div>
       </div>
       <div class="modal-footer">
-        <button id="btn-save-draft" type="button" class="btn-secondary">Save draft</button>
+        <div class="reader-toolbar-group">
+          <button id="btn-save-draft" type="button" class="btn-secondary">Save draft</button>
+          <button id="btn-discard-draft" type="button" class="btn-danger-ghost">Discard</button>
+        </div>
         <button id="btn-send-mail" type="button" class="btn-primary">Send</button>
       </div>
     </div>
   </div>
 
-  <!-- Autoconfig / Add Account dialog -->
-  <div id="setup-modal" class="modal-backdrop hidden" role="dialog" aria-label="Discover mail server">
+  <!-- ========== OUTBOX RECOVERY DRAWER ========== -->
+  <div id="outbox-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Outbox and delivery recovery">
     <div class="modal-card">
       <div class="modal-header">
-        <h2>Check Mail Server Settings</h2>
-        <button id="btn-setup-close" type="button" class="btn-ghost">Close</button>
+        <h2>Outbox & Delivery Recovery</h2>
+        <div class="reader-toolbar-group">
+          <button id="btn-outbox-flush" type="button" class="btn-secondary">Send queued</button>
+          <button id="btn-outbox-close" type="button" class="btn-icon" aria-label="Close outbox">×</button>
+        </div>
+      </div>
+      <div id="outbox-list" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- ========== SETTINGS & ACCOUNT SETUP WIZARD MODAL ========== -->
+  <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Mail settings">
+    <div class="modal-card wide">
+      <div class="modal-header">
+        <h2>Mail Settings</h2>
+        <button id="btn-settings-close" type="button" class="btn-icon" aria-label="Close settings">×</button>
+      </div>
+      <div id="settings-tabs" class="settings-tabs" role="tablist">
+        <button type="button" class="settings-tab active" role="tab" data-settings-tab="setup">Add Account</button>
+        <button type="button" class="settings-tab" role="tab" data-settings-tab="accounts">Accounts &amp; Identities</button>
+        <button type="button" class="settings-tab" role="tab" data-settings-tab="display">Display &amp; Sync</button>
+        <button type="button" class="settings-tab" role="tab" data-settings-tab="privacy">Privacy &amp; Data</button>
       </div>
       <div class="modal-body">
-        <label class="field">
-          <span>Email address</span>
-          <input id="setup-email" type="email" placeholder="you@example.com" />
-        </label>
-        <pre id="setup-result" class="code-box">Enter an email address and click Discover.</pre>
-      </div>
-      <div class="modal-footer">
-        <button id="btn-setup-discover" type="button" class="btn-primary">Discover</button>
+        <div id="settings-panel-setup" style="display:flex;flex-direction:column;gap:12px;"></div>
+        <div id="settings-panel-accounts" class="hidden" style="display:flex;flex-direction:column;gap:12px;"></div>
+        <div id="settings-panel-display" class="hidden" style="display:flex;flex-direction:column;gap:12px;"></div>
+        <div id="settings-panel-privacy" class="hidden" style="display:flex;flex-direction:column;gap:12px;"></div>
       </div>
     </div>
+  </div>
+
+  <!-- ========== RAW HEADERS MODAL (RD-07) ========== -->
+  <div id="raw-headers-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Raw message headers">
+    <div class="modal-card wide">
+      <div class="modal-header">
+        <h2>Message Headers &amp; Authentication</h2>
+        <button id="btn-raw-close" type="button" class="btn-icon" aria-label="Close headers">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="raw-auth-badges" class="auth-badges"></div>
+        <pre id="raw-headers-code" class="code-box"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========== MOVE / LABEL / PERMANENT DELETE DIALOG ========== -->
+  <div id="action-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="action-modal-title">
+    <div class="modal-card narrow">
+      <div class="modal-header">
+        <h2 id="action-modal-title">Confirm action</h2>
+        <button id="btn-action-close" type="button" class="btn-icon" aria-label="Close dialog">×</button>
+      </div>
+      <div id="action-modal-body" class="modal-body"></div>
+      <div class="modal-footer">
+        <button id="btn-action-cancel" type="button" class="btn-ghost">Cancel</button>
+        <button id="btn-action-confirm" type="button" class="btn-primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========== UNDO TOAST BAR ========== -->
+  <div id="toast-bar" class="toast-bar hidden" role="status" aria-live="polite">
+    <span id="toast-text"></span>
+    <button id="btn-toast-undo" type="button" class="btn-secondary hidden">Undo (u)</button>
+    <button id="btn-toast-close" type="button" class="btn-icon" aria-label="Dismiss notification">×</button>
   </div>
 
   <script type="module" src="./app.mjs"></script>

@@ -391,6 +391,116 @@ export class MailDatabase {
     );
   }
 
+  getIdentity(identityId) {
+    if (!identityId) return null;
+    return this.db.prepare('SELECT * FROM identities WHERE id = ?').get(identityId) ?? null;
+  }
+
+  listIdentities(accountId = null) {
+    const rows = accountId
+      ? this.db
+          .prepare('SELECT * FROM identities WHERE account_id = ? ORDER BY is_default DESC, id ASC')
+          .all(accountId)
+      : this.db
+          .prepare('SELECT * FROM identities ORDER BY account_id ASC, is_default DESC, id ASC')
+          .all();
+    return rows.map((r) => ({
+      id: r.id,
+      accountId: r.account_id,
+      name: r.name || '',
+      email: r.email,
+      replyTo: r.reply_to || '',
+      signatureText: r.signature_text || '',
+      signatureHtml: r.signature_html || '',
+      signaturePosition: r.signature_position || 'below_quote',
+      isDefault: Boolean(r.is_default),
+    }));
+  }
+
+  listAllIdentitiesByAccount() {
+    const map = {};
+    for (const ident of this.listIdentities()) {
+      if (!map[ident.accountId]) map[ident.accountId] = [];
+      map[ident.accountId].push(ident);
+    }
+    return map;
+  }
+
+  replaceAccountIdentities(accountId, identities) {
+    const acc = this.getAccount(accountId);
+    if (!acc) return [];
+    const list = Array.isArray(identities) && identities.length > 0
+      ? identities
+      : [{ id: `id-${accountId}-default`, name: acc.displayName || acc.email, email: acc.email, isDefault: true }];
+    let hasDefault = list.some((it) => Boolean(it.isDefault));
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM identities WHERE account_id = ?').run(accountId);
+      const ins = this.db.prepare(
+        `INSERT INTO identities (
+          id, account_id, name, email, reply_to, signature_text, signature_html, signature_position, is_default
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      list.forEach((it, idx) => {
+        const isDef = it.isDefault || (!hasDefault && idx === 0);
+        if (isDef) hasDefault = true;
+        ins.run(
+          String(it.id || `id-${accountId}-${idx}`),
+          accountId,
+          String(it.name ?? ''),
+          String(it.email || acc.email),
+          it.replyTo ? String(it.replyTo) : null,
+          String(it.signatureText ?? ''),
+          String(it.signatureHtml ?? ''),
+          String(it.signaturePosition || 'below_quote'),
+          isDef ? 1 : 0,
+        );
+      });
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.listIdentities(accountId);
+  }
+
+  listRemoteImageAllowlist(accountId = null) {
+    const rows = accountId
+      ? this.db
+          .prepare('SELECT account_id, sender_address, allowed_at_ms FROM remote_image_allowlist WHERE account_id = ? ORDER BY sender_address ASC')
+          .all(accountId)
+      : this.db
+          .prepare('SELECT account_id, sender_address, allowed_at_ms FROM remote_image_allowlist ORDER BY account_id ASC, sender_address ASC')
+          .all();
+    return rows.map((r) => ({
+      accountId: r.account_id,
+      senderAddress: r.sender_address,
+      allowedAtMs: r.allowed_at_ms,
+    }));
+  }
+
+  allowRemoteImageSender(accountId, senderAddress) {
+    const acc = String(accountId || '').trim();
+    const sender = String(senderAddress || '').trim().toLowerCase();
+    if (!acc || !sender) return;
+    this.db
+      .prepare(
+        `INSERT INTO remote_image_allowlist (account_id, sender_address, allowed_at_ms)
+         VALUES (?, ?, ?)
+         ON CONFLICT(account_id, sender_address) DO UPDATE SET allowed_at_ms = excluded.allowed_at_ms`,
+      )
+      .run(acc, sender, Date.now());
+  }
+
+  removeRemoteImageSender(accountId, senderAddress) {
+    const acc = String(accountId || '').trim();
+    const sender = String(senderAddress || '').trim().toLowerCase();
+    if (!acc || !sender) return;
+    this.db
+      .prepare('DELETE FROM remote_image_allowlist WHERE account_id = ? AND sender_address = ?')
+      .run(acc, sender);
+  }
+
   upsertFolder(folder) {
     const id = folder.id ?? `${folder.accountId}::${folder.path}`;
     const isInbox = folder.specialUse === 'inbox' || folder.path.toUpperCase() === 'INBOX';
@@ -418,8 +528,8 @@ export class MailDatabase {
         folder.uidNext ?? 1,
         String(folder.highestModseq ?? '0'),
         folder.syncEnabled === false ? 0 : 1,
-        folder.pushEnabled ?? (isInbox ? 1 : 0),
-        folder.notifyEnabled ?? (isInbox ? 1 : 0),
+        folder.pushEnabled != null ? (folder.pushEnabled ? 1 : 0) : isInbox ? 1 : 0,
+        folder.notifyEnabled != null ? (folder.notifyEnabled ? 1 : 0) : isInbox ? 1 : 0,
         isInbox ? 1 : 0,
         1,
         folder.unreadCount ?? 0,
@@ -558,7 +668,7 @@ export class MailDatabase {
           ON CONFLICT(folder_id, uid) DO UPDATE SET
             modseq = excluded.modseq,
             flags_json = excluded.flags_json,
-            labels_json = excluded.labels_json,
+            labels_json = CASE WHEN excluded.labels_json != '[]' THEN excluded.labels_json ELSE messages.labels_json END,
             snippet = CASE WHEN excluded.snippet != '' THEN excluded.snippet ELSE messages.snippet END,
             body_fetched = MAX(messages.body_fetched, excluded.body_fetched)`,
         )
@@ -914,7 +1024,9 @@ export class MailDatabase {
   }
 
   deleteDraft(draftId) {
-    this.db.prepare('DELETE FROM drafts WHERE id = ?').run(draftId);
+    if (!draftId) return false;
+    const res = this.db.prepare('DELETE FROM drafts WHERE id = ?').run(draftId);
+    return Number(res.changes ?? 0) > 0;
   }
 
   deleteDraftIfVersion(draftId, draftVersion) {
