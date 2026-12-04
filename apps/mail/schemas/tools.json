@@ -54,6 +54,7 @@
           "parts": { "type": "array", "items": { "type": "object" } },
           "draftId": { "type": "string" },
           "draftVersion": { "type": "integer" },
+          "sendAfterMs": { "type": "integer", "minimum": 0 },
           "messageDigest": { "type": "string" }
         }
       }
@@ -161,6 +162,46 @@
                 "type": "array",
                 "maxItems": 64,
                 "items": { "type": "string", "maxLength": 64 }
+              },
+              "identitiesByAccount": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "array",
+                  "maxItems": 32,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": { "type": "string", "maxLength": 64 },
+                      "accountId": { "type": "string", "maxLength": 64 },
+                      "name": { "type": "string", "maxLength": 128 },
+                      "email": { "type": "string", "maxLength": 256 },
+                      "replyTo": { "type": "string", "maxLength": 256 },
+                      "signatureText": { "type": "string", "maxLength": 4096 },
+                      "signatureHtml": { "type": "string", "maxLength": 8192 },
+                      "signaturePosition": { "type": "string", "maxLength": 32 },
+                      "isDefault": { "type": "boolean" }
+                    }
+                  }
+                }
+              },
+              "allowRemoteImageSender": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["accountId", "senderAddress"],
+                "properties": {
+                  "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "senderAddress": { "type": "string", "minLength": 3, "maxLength": 256 }
+                }
+              },
+              "removeRemoteImageSender": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["accountId", "senderAddress"],
+                "properties": {
+                  "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "senderAddress": { "type": "string", "minLength": 3, "maxLength": 256 }
+                }
               }
             }
           }
@@ -285,6 +326,8 @@
           "messageLimit": { "type": "integer", "minimum": 1, "maximum": 50 },
           "bodyOffset": { "type": "integer", "minimum": 0 },
           "bodyLimit": { "type": "integer", "minimum": 1, "maximum": 131072 },
+          "htmlOffset": { "type": "integer", "minimum": 0 },
+          "htmlLimit": { "type": "integer", "minimum": 1, "maximum": 98304 },
           "toOffset": { "type": "integer", "minimum": 0 },
           "toLimit": { "type": "integer", "minimum": 1, "maximum": 100 },
           "ccOffset": { "type": "integer", "minimum": 0 },
@@ -414,6 +457,7 @@
           },
           "draftId": { "type": "string", "maxLength": 128 },
           "draftVersion": { "type": "integer", "minimum": 1 },
+          "sendAfterMs": { "type": "integer", "minimum": 0 },
           "messageDigest": { "type": "string", "minLength": 10, "maxLength": 80 }
         }
       }
@@ -581,6 +625,46 @@
                 "type": "array",
                 "maxItems": 64,
                 "items": { "type": "string", "maxLength": 64 }
+              },
+              "identitiesByAccount": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "array",
+                  "maxItems": 32,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": { "type": "string", "maxLength": 64 },
+                      "accountId": { "type": "string", "maxLength": 64 },
+                      "name": { "type": "string", "maxLength": 128 },
+                      "email": { "type": "string", "maxLength": 256 },
+                      "replyTo": { "type": "string", "maxLength": 256 },
+                      "signatureText": { "type": "string", "maxLength": 4096 },
+                      "signatureHtml": { "type": "string", "maxLength": 8192 },
+                      "signaturePosition": { "type": "string", "maxLength": 32 },
+                      "isDefault": { "type": "boolean" }
+                    }
+                  }
+                }
+              },
+              "allowRemoteImageSender": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["accountId", "senderAddress"],
+                "properties": {
+                  "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "senderAddress": { "type": "string", "minLength": 3, "maxLength": 256 }
+                }
+              },
+              "removeRemoteImageSender": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["accountId", "senderAddress"],
+                "properties": {
+                  "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "senderAddress": { "type": "string", "minLength": 3, "maxLength": 256 }
+                }
               }
             }
           }

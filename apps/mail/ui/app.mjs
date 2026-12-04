@@ -97,8 +97,8 @@ const state = {
     ...storedUi.uiPrefs,
   },
   accountAppearance: storedUi.accountAppearance || {},
-  identitiesByAccount: storedUi.identitiesByAccount || {},
-  remoteImagePolicy: createRemoteImagePolicy(storedUi.allowedImageSenders || []),
+  identitiesByAccount: {},
+  remoteImagePolicy: createRemoteImagePolicy([]),
   lastUndoToken: null,
 };
 
@@ -106,8 +106,6 @@ function persistLocalPrefs() {
   saveLocalUiPrefs({
     uiPrefs: state.uiPrefs,
     accountAppearance: state.accountAppearance,
-    identitiesByAccount: state.identitiesByAccount,
-    allowedImageSenders: state.remoteImagePolicy.listAllowedSenders(),
   });
 }
 
@@ -430,9 +428,12 @@ const messageList = createMessageListView({
       persistLocalPrefs();
       messageList.render(state);
     },
-    onToggleSelect(messageId, checked) {
-      if (checked) state.selectedIds.add(messageId);
-      else state.selectedIds.delete(messageId);
+    onToggleSelect(messageIdOrIds, checked) {
+      const ids = Array.isArray(messageIdOrIds) ? messageIdOrIds : [messageIdOrIds];
+      for (const id of ids) {
+        if (checked) state.selectedIds.add(id);
+        else state.selectedIds.delete(id);
+      }
       messageList.render(state);
     },
     onSelectAllToggle(checked) {
@@ -503,11 +504,59 @@ const reader = createReaderView({
       state.remoteImagePolicy.loadOnce(messageId);
       reader.render(state);
     },
-    onAlwaysAllowSender(senderEmail) {
-      state.remoteImagePolicy.allowSender(senderEmail);
-      persistLocalPrefs();
-      showToast(`Always allowing remote images from ${senderEmail}`);
-      reader.render(state);
+    async onAlwaysAllowSender(senderEmail, accountId) {
+      const acct = accountId || state.selectedMessage?.accountId || state.accounts[0]?.id;
+      if (!senderEmail || !acct) return;
+      try {
+        const res = await callBackend('mail_preferences', {
+          update: { allowRemoteImageSender: { accountId: acct, senderAddress: senderEmail } },
+        });
+        if (Array.isArray(res?.remoteImageAllowlist)) {
+          state.remoteImagePolicy.replaceAllowedEntries(res.remoteImageAllowlist);
+        } else {
+          state.remoteImagePolicy.allowSender(senderEmail, acct);
+        }
+        showToast(`Always allowing remote images from ${senderEmail}`);
+        reader.render(state);
+      } catch (err) {
+        showToast(err?.message || 'Failed saving remote image allowlist');
+      }
+    },
+    onOpenExternalLink(link) {
+      if (!link?.href) return;
+      if (
+        link.deceptive &&
+        !window.confirm(
+          `This link displays "${link.text}" but points to "${link.host}". Open ${link.href}?`,
+        )
+      ) {
+        return;
+      }
+      if (window.chariox?.host?.openLink) {
+        void window.chariox.host.openLink(link.href);
+      } else {
+        showToast(`External link: ${link.href}`);
+      }
+    },
+    async onLoadMoreHtml(messageId, nextHtmlOffset) {
+      setStatus('Loading full HTML…');
+      try {
+        const res = await callBackend('mail_read', { messageId, htmlOffset: nextHtmlOffset });
+        const chunk = res.messages?.[0];
+        if (chunk) {
+          const target = state.selectedThreadMessages.find((m) => m.id === messageId);
+          if (target) {
+            target.sanitizedHtmlExcerpt = (target.sanitizedHtmlExcerpt || '') + (chunk.sanitizedHtmlExcerpt || '');
+            target.nextHtmlOffset = chunk.nextHtmlOffset ?? null;
+            target.sanitizedHtmlTruncated = Boolean(chunk.nextHtmlOffset != null);
+          }
+          reader.render(state);
+        }
+      } catch (err) {
+        showToast(err?.message || 'Failed loading remaining HTML');
+      } finally {
+        setStatus('Ready');
+      }
     },
     async onLoadMoreBody(messageId, nextBodyOffset) {
       setStatus('Loading full message…');
@@ -522,9 +571,6 @@ const reader = createReaderView({
         reader.render(state);
       }
       setStatus('Ready');
-    },
-    onDownloadAttachment(_msg, att) {
-      showToast(`Attachment "${att.filename}" (${att.contentType}) ready.`);
     },
     async onUnsubscribe(messageId) {
       setStatus('Unsubscribing…');
@@ -560,17 +606,6 @@ const reader = createReaderView({
       else if (action === 'raw_headers') {
         const res = await callBackend('mail_read', { messageId: msg.id, includeRawHeaders: true });
         reader.showRawHeadersModal(res.messages?.[0] || msg);
-      } else if (action === 'export_eml') {
-        const res = await callBackend('mail_read', { messageId: msg.id, includeRawHeaders: true });
-        const full = res.messages?.[0] || msg;
-        const eml = `${full.rawHeaders || `Subject: ${full.subject || ''}`}\r\n\r\n${full.textBody || ''}`;
-        const blob = new Blob([eml], { type: 'message/rfc822' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${(full.subject || 'message').replace(/[^a-z0-9_-]/gi, '_').slice(0, 48)}.eml`;
-        a.click();
-        URL.revokeObjectURL(url);
       }
     },
   },
@@ -639,14 +674,27 @@ const settings = createSettingsController({
   callbacks: {
     onTabChange: () => settings.render(state),
     onAccountsChanged: () => void refreshAll(),
-    onUpdateAccountAppearance(accountId, patch) {
+    async onUpdateAccountAppearance(accountId, patch) {
       state.accountAppearance[accountId] = {
         displayName: patch.displayName,
         color: patch.color,
         avatar: patch.avatar,
       };
       if (patch.identity) {
-        state.identitiesByAccount[accountId] = [patch.identity];
+        const nextIdentities = { [accountId]: [patch.identity] };
+        try {
+          const res = await callBackend('mail_preferences', {
+            update: { identitiesByAccount: nextIdentities },
+          });
+          if (res?.identitiesByAccount) {
+            state.identitiesByAccount = res.identitiesByAccount;
+          } else {
+            state.identitiesByAccount[accountId] = [patch.identity];
+          }
+        } catch (err) {
+          showToast(err?.message || 'Failed saving account identity');
+          return;
+        }
       }
       state.accounts = mergeAccountAppearance(state.accounts);
       persistLocalPrefs();
@@ -660,9 +708,27 @@ const settings = createSettingsController({
       applyDocumentTokens();
       renderAll();
     },
-    onRevokeAllowedSender(sender) {
-      state.remoteImagePolicy.revokeSender(sender);
-      persistLocalPrefs();
+    async onRevokeAllowedSender(senderEntry) {
+      const idx = String(senderEntry || '').indexOf(':');
+      const accountId = idx > 0 ? senderEntry.slice(0, idx) : (state.selectedAccountId || state.accounts[0]?.id || '');
+      const senderAddress = idx > 0 ? senderEntry.slice(idx + 1) : String(senderEntry || '');
+      if (accountId && senderAddress) {
+        try {
+          const res = await callBackend('mail_preferences', {
+            update: { removeRemoteImageSender: { accountId, senderAddress } },
+          });
+          if (Array.isArray(res?.remoteImageAllowlist)) {
+            state.remoteImagePolicy.replaceAllowedEntries(res.remoteImageAllowlist);
+          } else {
+            state.remoteImagePolicy.revokeSender(senderAddress, accountId);
+          }
+        } catch (err) {
+          showToast(err?.message || 'Failed updating remote image allowlist');
+          return;
+        }
+      } else {
+        state.remoteImagePolicy.revokeSender(senderAddress);
+      }
       reader.render(state);
     },
     onExportSettings() {
@@ -725,6 +791,7 @@ function clearReaderSelection() {
 }
 
 async function updatePreferences(patch) {
+  const previous = { ...state.preferences };
   state.preferences = { ...state.preferences, ...patch };
   applyDocumentTokens();
   renderAll();
@@ -736,8 +803,12 @@ async function updatePreferences(patch) {
       applyDocumentTokens();
       if (settings.isOpen()) settings.render(state);
     }
-  } catch {
-    // Keep optimistic local preference
+  } catch (err) {
+    state.preferences = previous;
+    applyDocumentTokens();
+    renderAll();
+    if (settings.isOpen()) settings.render(state);
+    showToast(`Failed saving preferences: ${err?.message || 'unknown error'}`);
   }
 }
 
@@ -795,15 +866,59 @@ async function openConversation(msg) {
   if (!msg) return;
   setStatus('Opening…');
   try {
-    const query = state.uiPrefs.threadedView !== false && msg.threadId
-      ? { threadId: msg.threadId, markRead: true }
-      : { messageId: msg.id, markRead: true };
-    const res = await callBackend('mail_read', query);
-    const msgs = res.messages ?? [];
+    const isThread = state.uiPrefs.threadedView !== false && Boolean(msg.threadId);
+    const msgs = [];
+    let threadId = msg.threadId || msg.id;
+    if (isThread) {
+      let cursor = 0;
+      for (let page = 0; page < 25; page += 1) {
+        const res = await callBackend('mail_read', {
+          threadId: msg.threadId,
+          markRead: page === 0,
+          messageCursor: cursor,
+          messageLimit: 20,
+        });
+        if (res.threadId) threadId = res.threadId;
+        const batch = res.messages ?? [];
+        msgs.push(...batch);
+        if (res.nextMessageCursor == null || batch.length === 0) break;
+        cursor = res.nextMessageCursor;
+      }
+    } else {
+      const res = await callBackend('mail_read', { messageId: msg.id, markRead: true });
+      if (res.threadId) threadId = res.threadId;
+      msgs.push(...(res.messages ?? []));
+    }
     if (msgs.length === 0) return;
-    state.selectedThreadId = res.threadId || msg.threadId || msg.id;
+
+    // Sort oldest -> newest so conversation reads chronologically and newest is selected by default.
+    msgs.sort((a, b) => (a.dateMs || 0) - (b.dateMs || 0));
+    const newest = msgs[msgs.length - 1];
+    const clicked = msgs.find((m) => m.id === msg.id);
+    const selected = isThread ? newest : (clicked || newest);
+
+    // Fetch remaining HTML chunks for the active message up to 512 KiB so newsletters never cut off.
+    let htmlChunksFetched = 0;
+    while (
+      selected.nextHtmlOffset != null &&
+      htmlChunksFetched < 16 &&
+      (selected.sanitizedHtmlExcerpt || '').length < 512 * 1024
+    ) {
+      const more = await callBackend('mail_read', {
+        messageId: selected.id,
+        htmlOffset: selected.nextHtmlOffset,
+      });
+      const chunk = more.messages?.[0];
+      if (!chunk || !chunk.sanitizedHtmlExcerpt) break;
+      selected.sanitizedHtmlExcerpt = (selected.sanitizedHtmlExcerpt || '') + chunk.sanitizedHtmlExcerpt;
+      selected.nextHtmlOffset = chunk.nextHtmlOffset ?? null;
+      selected.sanitizedHtmlTruncated = Boolean(chunk.nextHtmlOffset != null);
+      htmlChunksFetched += 1;
+    }
+
+    state.selectedThreadId = threadId;
     state.selectedThreadMessages = msgs;
-    state.selectedMessage = msgs[msgs.length - 1];
+    state.selectedMessage = selected;
     reader.resetOverrides();
     setMobilePane('reader');
     renderAll();
@@ -847,6 +962,12 @@ async function refreshAll() {
     state.accounts = mergeAccountAppearance(view.accounts ?? []);
     state.folders = view.folders ?? [];
     state.outboxPending = view.outboxPending ?? [];
+    if (view.identitiesByAccount && typeof view.identitiesByAccount === 'object') {
+      state.identitiesByAccount = view.identitiesByAccount;
+    }
+    if (Array.isArray(view.remoteImageAllowlist)) {
+      state.remoteImagePolicy.replaceAllowedEntries(view.remoteImageAllowlist);
+    }
     if (Array.isArray(view.availableAgentActions)) {
       state.availableAgentActions = view.availableAgentActions;
     }
@@ -856,6 +977,12 @@ async function refreshAll() {
     if (prefRes?.preferences) {
       state.preferences = { ...state.preferences, ...prefRes.preferences };
       applyDocumentTokens();
+    }
+    if (prefRes?.identitiesByAccount) {
+      state.identitiesByAccount = prefRes.identitiesByAccount;
+    }
+    if (Array.isArray(prefRes?.remoteImageAllowlist)) {
+      state.remoteImagePolicy.replaceAllowedEntries(prefRes.remoteImageAllowlist);
     }
     updateHealthBanner();
     renderAll();
@@ -960,7 +1087,7 @@ document.addEventListener('keydown', (event) => {
   if (!action) return;
 
   if (action === 'escape') {
-    if (composer.isOpen()) composer.close();
+    if (composer.isOpen()) void composer.requestClose();
     else if (settings.isOpen()) settings.close();
     else if (!el('outbox-modal')?.classList.contains('hidden')) el('outbox-modal')?.classList.add('hidden');
     else if (!el('raw-headers-modal')?.classList.contains('hidden')) el('raw-headers-modal')?.classList.add('hidden');
@@ -974,7 +1101,18 @@ document.addEventListener('keydown', (event) => {
 
   event.preventDefault();
   const items = getVisibleListItems();
-  const curIdx = state.selectedMessage ? items.findIndex((m) => m.id === state.selectedMessage.id) : -1;
+  const curIdx = state.selectedMessage
+    ? items.findIndex((m) => m.id === state.selectedMessage.id || (m.threadMessageIds || []).includes(state.selectedMessage.id))
+    : -1;
+  const activeActionIds = () => {
+    if (state.uiPrefs.threadedView !== false && state.selectedThreadMessages.length > 0) {
+      return state.selectedThreadMessages.map((m) => m.id);
+    }
+    if (curIdx >= 0 && items[curIdx]?.threadMessageIds?.length) {
+      return items[curIdx].threadMessageIds;
+    }
+    return state.selectedMessage ? [state.selectedMessage.id] : [];
+  };
 
   switch (action) {
     case 'next_message': {
@@ -987,12 +1125,16 @@ document.addEventListener('keydown', (event) => {
       if (prev) void openConversation(prev);
       break;
     }
-    case 'archive':
-      if (state.selectedMessage) void runArchive([state.selectedMessage.id]);
+    case 'archive': {
+      const ids = activeActionIds();
+      if (ids.length) void runArchive(ids);
       break;
-    case 'delete':
-      if (state.selectedMessage) void runDelete([state.selectedMessage.id]);
+    }
+    case 'delete': {
+      const ids = activeActionIds();
+      if (ids.length) void runDelete(ids);
       break;
+    }
     case 'reply':
       if (state.selectedMessage) composer.open(state, { mode: 'reply', message: state.selectedMessage });
       break;
@@ -1005,9 +1147,11 @@ document.addEventListener('keydown', (event) => {
     case 'compose':
       composer.open(state, { mode: 'new' });
       break;
-    case 'star':
-      if (state.selectedMessage) void runFlag([state.selectedMessage.id], { starred: !state.selectedMessage.starred });
+    case 'star': {
+      const ids = activeActionIds();
+      if (ids.length && state.selectedMessage) void runFlag(ids, { starred: !state.selectedMessage.starred });
       break;
+    }
     case 'focus_search':
       el('search-input')?.focus();
       el('search-input')?.select();

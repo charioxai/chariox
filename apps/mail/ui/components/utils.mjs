@@ -178,6 +178,56 @@ export function buildSafeHtmlCsp({ allowRemoteImages = false } = {}) {
   return `default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrc}; font-src data:;`;
 }
 
+export function extractLinksFromHtml(rawHtml) {
+  const html = String(rawHtml || '');
+  const links = [];
+  const seen = new Set();
+  const re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  let match;
+  while ((match = re.exec(html)) !== null) {
+    const attrs = match[1] || '';
+    const hrefMatch = attrs.match(/\b(?:href|data-external-href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    const rawHref = (hrefMatch?.[1] || hrefMatch?.[2] || hrefMatch?.[3] || '').trim();
+    if (!rawHref || !/^https?:\/\//i.test(rawHref)) continue;
+    let parsed;
+    try {
+      parsed = new URL(rawHref);
+    } catch {
+      continue;
+    }
+    const text = String(match[2] || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const key = `${parsed.href}|${text}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    links.push({
+      href: parsed.href,
+      host: parsed.hostname.toLowerCase(),
+      text: text || parsed.hostname,
+      deceptive: isDeceptiveLink(text, parsed.href),
+    });
+  }
+  return links;
+}
+
+export function isDeceptiveLink(visibleText, href) {
+  const text = String(visibleText || '').trim();
+  if (!text || !href) return false;
+  let actualHost = '';
+  try {
+    actualHost = new URL(href).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  const urlInText = text.match(/https?:\/\/([a-z0-9.-]+\.[a-z]{2,})/i)
+    || text.match(/\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|gov|edu|co|ai|app|dev|uk|de|es|fr))\b/i);
+  if (!urlInText) return false;
+  const claimedHost = urlInText[1].toLowerCase();
+  if (claimedHost === actualHost || actualHost.endsWith(`.${claimedHost}`)) {
+    return false;
+  }
+  return true;
+}
+
 export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false } = {}) {
   let html = String(rawHtml || '')
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
@@ -186,7 +236,13 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { allowRemoteImages = false }
     .replace(/<embed\b[^>]*>/gi, '')
     .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '')
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/href\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'href="#"');
+    .replace(/href\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'data-blocked-href="#"')
+    // Prevent navigation inside the sandboxed email iframe: links open exclusively via
+    // parent-frame `chariox.host.openLink` from the extracted links bar (RD-01).
+    .replace(/(<a\b[^>]*?)\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (_m, prefix, q1, q2, q3) => {
+      const val = q1 ?? q2 ?? q3 ?? '';
+      return `${prefix} data-external-href="${escapeHtml(val)}"`;
+    });
 
   let blockedCount = 0;
   if (allowRemoteImages) {
@@ -252,32 +308,61 @@ export function buildReaderIframeSpec(rawHtml, {
 /**
  * Pure state machine for per-message "Load once" and per-sender "Always allow" remote images.
  */
-export function createRemoteImagePolicy(initialAllowedSenders = []) {
-  const allowedSenders = new Set(initialAllowedSenders.map((s) => normalizeSenderEmail(s)).filter(Boolean));
+export function createRemoteImagePolicy(initialAllowed = []) {
+  const allowedKeys = new Set();
+  const makeKey = (senderAddress, accountId = '*') => {
+    const email = normalizeSenderEmail(senderAddress);
+    if (!email) return '';
+    const acct = String(accountId || '*').trim() || '*';
+    return `${acct}\0${email}`;
+  };
+  const addInitial = (entry) => {
+    if (typeof entry === 'string') {
+      const k = makeKey(entry, '*');
+      if (k) allowedKeys.add(k);
+    } else if (entry && typeof entry === 'object') {
+      const k = makeKey(entry.senderAddress || entry.sender, entry.accountId || '*');
+      if (k) allowedKeys.add(k);
+    }
+  };
+  for (const item of initialAllowed) addInitial(item);
   const loadOnceMessageIds = new Set();
 
   return {
-    isAllowed(messageId, senderAddress, globalBlockRemoteImages = true) {
+    isAllowed(messageId, senderAddress, globalBlockRemoteImages = true, accountId = null) {
       if (!globalBlockRemoteImages) return true;
       if (messageId && loadOnceMessageIds.has(messageId)) return true;
       const email = normalizeSenderEmail(senderAddress);
-      return Boolean(email && allowedSenders.has(email));
+      if (!email) return false;
+      if (accountId && allowedKeys.has(`${String(accountId).trim()}\0${email}`)) return true;
+      return allowedKeys.has(`*\0${email}`);
     },
     loadOnce(messageId) {
       if (messageId) loadOnceMessageIds.add(messageId);
     },
-    allowSender(senderAddress) {
-      const email = normalizeSenderEmail(senderAddress);
-      if (email) allowedSenders.add(email);
-      return email;
+    allowSender(senderAddress, accountId = '*') {
+      const k = makeKey(senderAddress, accountId);
+      if (k) allowedKeys.add(k);
+      return normalizeSenderEmail(senderAddress);
     },
-    revokeSender(senderAddress) {
-      const email = normalizeSenderEmail(senderAddress);
-      if (email) allowedSenders.delete(email);
-      return email;
+    revokeSender(senderAddress, accountId = '*') {
+      const k = makeKey(senderAddress, accountId);
+      if (k) allowedKeys.delete(k);
+      return normalizeSenderEmail(senderAddress);
     },
-    listAllowedSenders() {
-      return [...allowedSenders].sort();
+    replaceAllowedEntries(entries = []) {
+      allowedKeys.clear();
+      for (const item of entries) addInitial(item);
+    },
+    listAllowedSenders(accountId = null) {
+      const out = [];
+      for (const key of allowedKeys) {
+        const [acct, email] = key.split('\0');
+        if (!accountId || acct === accountId || acct === '*') {
+          out.push(accountId ? email : (acct === '*' ? email : `${acct}:${email}`));
+        }
+      }
+      return out.sort();
     },
     clearTransient() {
       loadOnceMessageIds.clear();
@@ -437,14 +522,17 @@ export const KEYBOARD_SHORTCUT_MAP = Object.freeze({
 export function resolveKeyboardShortcut(event, { modalOpen = false } = {}) {
   if (!event || event.ctrlKey || event.metaKey || event.altKey) return null;
   const key = event.key;
-  if (key === 'Escape') return 'escape';
-  if (modalOpen) return null;
-
   const target = event.target;
   const tag = String(target?.tagName || '').toUpperCase();
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
-    return null;
+  const inEditableField =
+    tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target?.isContentEditable);
+  if (key === 'Escape') {
+    // Ignore Escape when typing inside a form/composer field so we never silently
+    // dismiss an in-progress message when cancelling autocomplete or IME input.
+    if (inEditableField) return null;
+    return 'escape';
   }
+  if (modalOpen || inEditableField) return null;
   return KEYBOARD_SHORTCUT_MAP[key] ?? null;
 }
 

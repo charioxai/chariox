@@ -377,9 +377,24 @@ export function createComposerController({
         if (autosaveStatusEl) autosaveStatusEl.textContent = 'Add at least one recipient in To.';
         return;
       }
-      if (autosaveStatusEl) autosaveStatusEl.textContent = 'Preparing & sending…';
+      let sendAfterMs = null;
+      const rawSchedule = String(scheduleInputEl?.value || '').trim();
+      if (rawSchedule) {
+        const parsed = Date.parse(rawSchedule);
+        if (!Number.isFinite(parsed) || parsed <= Date.now()) {
+          if (autosaveStatusEl) autosaveStatusEl.textContent = 'Schedule send time must be in the future.';
+          return;
+        }
+        sendAfterMs = Math.floor(parsed);
+      }
+      if (autosaveStatusEl) {
+        autosaveStatusEl.textContent = sendAfterMs ? 'Scheduling message…' : 'Preparing & sending…';
+      }
       const draft = await saveDraft({ silent: true });
-      const res = await callBackend('mail_send', draft.sendSnapshot);
+      const sendPayload = sendAfterMs
+        ? { ...draft.sendSnapshot, sendAfterMs }
+        : draft.sendSnapshot;
+      const res = await callBackend('mail_send', sendPayload);
       close();
       callbacks.onSent?.(res);
     } catch (err) {
@@ -483,6 +498,58 @@ export function createComposerController({
     isOpen = false;
     dirty = false;
     modalEl?.classList.add('hidden');
+    callbacks.onClosed?.();
+  }
+
+  function hasUnsavedContent() {
+    const subj = String(subjectInputEl?.value || '').trim();
+    const body = isHtmlMode
+      ? String(htmlEditorEl?.innerText || htmlEditorEl?.textContent || '').trim()
+      : String(plainTextareaEl?.value || '').trim();
+    return Boolean(
+      dirty ||
+        toField.getValues().length > 0 ||
+        ccField.getValues().length > 0 ||
+        bccField.getValues().length > 0 ||
+        subj ||
+        body ||
+        stagedParts.length > 0,
+    );
+  }
+
+  async function requestClose() {
+    if (!isOpen) return true;
+    if (dirty && hasUnsavedContent()) {
+      try {
+        await saveDraft({ silent: false });
+      } catch (err) {
+        if (autosaveStatusEl) {
+          autosaveStatusEl.textContent = `Could not save draft (${err?.message || 'error'}). Keep editing or Discard.`;
+        }
+        return false;
+      }
+    }
+    close();
+    return true;
+  }
+
+  async function discardDraft() {
+    const draftIdToDelete = activeDraftId;
+    if (draftIdToDelete) {
+      try {
+        await callBackend('mail_undo', { undoToken: `draft:${draftIdToDelete}` });
+      } catch (err) {
+        if (autosaveStatusEl) {
+          autosaveStatusEl.textContent = err?.message || 'Failed to delete saved draft';
+        }
+        return false;
+      }
+    }
+    activeDraftId = null;
+    activeDraftVersion = 0;
+    close();
+    callbacks.onDraftDiscarded?.();
+    return true;
   }
 
   saveDraftBtnEl?.addEventListener('click', () => {
@@ -491,17 +558,8 @@ export function createComposerController({
     });
   });
   sendBtnEl?.addEventListener('click', () => void sendMail());
-  discardBtnEl?.addEventListener('click', () => {
-    close();
-    callbacks.onDraftDiscarded?.();
-  });
-  closeBtnEl?.addEventListener('click', () => {
-    if (dirty && toField.getValues().length > 0) {
-      void saveDraft({ silent: true }).finally(close);
-    } else {
-      close();
-    }
-  });
+  discardBtnEl?.addEventListener('click', () => void discardDraft());
+  closeBtnEl?.addEventListener('click', () => void requestClose());
 
   // Handoff snapshot for `chariox.view.beforeUpdate`
   async function flushBeforeUpdate() {
@@ -646,6 +704,10 @@ export function createComposerController({
   return {
     open,
     close,
+    requestClose,
+    discardDraft,
+    saveDraft,
+    sendMail,
     isOpen: () => isOpen,
     flushBeforeUpdate,
     openOutbox(outboxRows) {

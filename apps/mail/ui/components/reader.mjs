@@ -14,6 +14,7 @@
 import {
   buildReaderIframeSpec,
   colorForString,
+  extractLinksFromHtml,
   formatAddress,
   formatBytes,
   formatTimestamp,
@@ -38,6 +39,7 @@ export function createReaderView({
   let fixedWidth = false;
   let readerThemeOverride = null; // null | 'light' | 'dark'
   let zoomPercent = 100;
+  let lastRenderKey = '';
   const expandedMessageIds = new Set();
   const expandedRecipientIds = new Set();
 
@@ -111,6 +113,7 @@ export function createReaderView({
       msg.id,
       senderEmail,
       state.preferences.blockRemoteImages !== false,
+      msg.accountId,
     );
 
     const card = document.createElement('article');
@@ -235,7 +238,7 @@ export function createReaderView({
       allowBtn.type = 'button';
       allowBtn.className = 'btn-primary';
       allowBtn.textContent = `Always allow for ${senderEmail || 'sender'}`;
-      allowBtn.addEventListener('click', () => callbacks.onAlwaysAllowSender(senderEmail));
+      allowBtn.addEventListener('click', () => callbacks.onAlwaysAllowSender(senderEmail, msg.accountId));
 
       actions.append(onceBtn, allowBtn);
       imgBanner.append(text, actions);
@@ -264,6 +267,47 @@ export function createReaderView({
       iframe.setAttribute('title', `Email body: ${msg.subject || 'message'}`);
       iframe.srcdoc = spec.srcdoc;
       bodyWrap.append(iframe);
+
+      // External links bar: links never navigate the sandboxed iframe; they open via
+      // `chariox.host.openLink` with deceptive-link confirmation (RD-01, docs/MAIL.md §6).
+      const extractedLinks = extractLinksFromHtml(msg.sanitizedHtmlExcerpt);
+      if (extractedLinks.length > 0) {
+        const linksBar = document.createElement('div');
+        linksBar.className = 'reader-links-bar';
+        linksBar.style.marginTop = '10px';
+        linksBar.style.display = 'flex';
+        linksBar.style.flexWrap = 'wrap';
+        linksBar.style.gap = '6px';
+        const lbl = document.createElement('span');
+        lbl.className = 'muted';
+        lbl.style.fontSize = '12px';
+        lbl.textContent = 'Links:';
+        linksBar.append(lbl);
+        for (const link of extractedLinks.slice(0, 12)) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn-ghost';
+          btn.style.minHeight = '24px';
+          btn.style.fontSize = '12px';
+          btn.textContent = link.deceptive ? `⚠ ${link.text} (${link.host})` : `${link.text} (${link.host})`;
+          btn.title = link.href;
+          btn.addEventListener('click', () => callbacks.onOpenExternalLink?.(link));
+          linksBar.append(btn);
+        }
+        bodyWrap.append(linksBar);
+      }
+
+      if (msg.nextHtmlOffset != null && msg.sanitizedHtmlTotalBytes > 0) {
+        const htmlMoreWrap = document.createElement('div');
+        htmlMoreWrap.style.marginTop = '10px';
+        const htmlMoreBtn = document.createElement('button');
+        htmlMoreBtn.type = 'button';
+        htmlMoreBtn.className = 'btn-secondary';
+        htmlMoreBtn.textContent = `Load remaining HTML (${formatBytes(Math.max(0, msg.sanitizedHtmlTotalBytes - msg.nextHtmlOffset))} remaining)`;
+        htmlMoreBtn.addEventListener('click', () => callbacks.onLoadMoreHtml?.(msg.id, msg.nextHtmlOffset));
+        htmlMoreWrap.append(htmlMoreBtn);
+        bodyWrap.append(htmlMoreWrap);
+      }
     } else {
       const pre = document.createElement('pre');
       pre.className = `reader-plain-body${fixedWidth ? ' fixed-width' : ''}`;
@@ -272,7 +316,7 @@ export function createReaderView({
       bodyWrap.append(pre);
     }
 
-    // Truncated body continuation button (RD-15)
+    // Truncated plain-text body continuation button (RD-15)
     if (msg.nextBodyOffset != null && msg.textBodyTotalBytes > 0) {
       const moreWrap = document.createElement('div');
       moreWrap.style.marginTop = '12px';
@@ -287,7 +331,7 @@ export function createReaderView({
 
     card.append(bodyWrap);
 
-    // Attachments (RD-10)
+    // Attachments metadata chips (read-only until attachment blob download action is wired)
     if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
       const attWrap = document.createElement('div');
       attWrap.className = 'reader-attachments';
@@ -299,13 +343,7 @@ export function createReaderView({
         const size = document.createElement('span');
         size.className = 'att-size';
         size.textContent = formatBytes(att.sizeBytes);
-        const dlBtn = document.createElement('button');
-        dlBtn.type = 'button';
-        dlBtn.className = 'btn-ghost';
-        dlBtn.style.minHeight = '22px';
-        dlBtn.textContent = 'Save';
-        dlBtn.addEventListener('click', () => callbacks.onDownloadAttachment(msg, att));
-        chip.append(name, size, dlBtn);
+        chip.append(name, size);
         attWrap.append(chip);
       }
       card.append(attWrap);
@@ -316,9 +354,10 @@ export function createReaderView({
 
   function render(state) {
     const threadMessages = state.selectedThreadMessages ?? [];
-    const primary = threadMessages[threadMessages.length - 1] || state.selectedMessage;
+    const primary = state.selectedMessage || threadMessages[threadMessages.length - 1];
 
     if (!primary) {
+      lastRenderKey = '';
       emptyEl?.classList.remove('hidden');
       shellEl?.classList.add('hidden');
       return;
@@ -365,9 +404,34 @@ export function createReaderView({
       bannersEl.replaceChildren(...banners);
     }
 
-    // Thread messages
+    // Thread messages (skip rebuilding HTML iframes if rendered content & view options are unchanged)
     if (threadListEl) {
       const list = threadMessages.length > 0 ? threadMessages : [primary];
+      const renderKey = JSON.stringify({
+        ids: list.map((m) => [
+          m.id,
+          m.starred ? 1 : 0,
+          (m.sanitizedHtmlExcerpt || '').length,
+          m.nextHtmlOffset ?? null,
+          (m.textBody || '').length,
+          m.nextBodyOffset ?? null,
+          state.remoteImagePolicy.isAllowed(
+            m.id,
+            normalizeSenderEmail(m.from),
+            state.preferences.blockRemoteImages !== false,
+            m.accountId,
+          ) ? 1 : 0,
+        ]),
+        formatMode,
+        fixedWidth,
+        readerThemeOverride,
+        docTheme: document.documentElement.dataset.theme || '',
+        zoomPercent,
+        expanded: [...expandedMessageIds].sort(),
+        recipients: [...expandedRecipientIds].sort(),
+      });
+      if (renderKey === lastRenderKey) return;
+      lastRenderKey = renderKey;
       threadListEl.replaceChildren(
         ...list.map((msg, idx) => renderMessageCard(msg, idx, list.length, state)),
       );
@@ -378,6 +442,7 @@ export function createReaderView({
     render,
     showRawHeadersModal,
     resetOverrides() {
+      lastRenderKey = '';
       readerThemeOverride = null;
       expandedMessageIds.clear();
       expandedRecipientIds.clear();

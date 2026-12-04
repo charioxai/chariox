@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   MAX_ATTACHMENT_CHUNK_BYTES,
@@ -9,7 +12,9 @@ import {
   chunkBytesForStaging,
   composeBodyWithSignatureAndQuote,
   createRemoteImagePolicy,
+  extractLinksFromHtml,
   getOutboxActionsForRow,
+  isDeceptiveLink,
   parseAuthResultsSummary,
   parseSearchQuery,
   resolveKeyboardShortcut,
@@ -18,6 +23,9 @@ import {
   validateMailPort,
 } from '../ui/components/utils.mjs';
 import { groupMessagesByThread, sortMessageItems } from '../ui/components/message-list.mjs';
+import { MailDatabase } from '../runtime/db.mjs';
+import { MailActions, loadUiActionsFromDisk } from '../runtime/actions.mjs';
+import { MailOutboxService } from '../runtime/outbox.mjs';
 
 describe('HTML iframe sandbox & strict CSP generation', () => {
   it('generates strict default CSP blocking remote images and empty sandbox attribute', () => {
@@ -182,7 +190,8 @@ describe('Keyboard shortcut dispatch', () => {
     assert.equal(resolveKeyboardShortcut({ key: 'c', ctrlKey: true, target: { tagName: 'BODY' } }), null);
     assert.equal(resolveKeyboardShortcut({ key: 'r', metaKey: true, target: { tagName: 'BODY' } }), null);
     assert.equal(resolveKeyboardShortcut({ key: 'c', target: { tagName: 'BODY' } }, { modalOpen: true }), null);
-    assert.equal(resolveKeyboardShortcut({ key: 'Escape', target: { tagName: 'INPUT' } }, { modalOpen: true }), 'escape');
+    assert.equal(resolveKeyboardShortcut({ key: 'Escape', target: { tagName: 'INPUT' } }, { modalOpen: true }), null);
+    assert.equal(resolveKeyboardShortcut({ key: 'Escape', target: { tagName: 'DIV' } }, { modalOpen: true }), 'escape');
   });
 });
 
@@ -309,5 +318,180 @@ describe('Structured search, folder tree, port validation, signature & threading
     assert.equal(bySubj[0].subject, 'A');
     assert.equal(bySubj[1].threadCount, 2);
     assert.equal(bySubj[1].unread, true);
+    assert.deepEqual(bySubj[1].threadMessageIds, ['m1', 'm2']);
+  });
+});
+
+describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, SQLite prefs, links)', () => {
+  it('strips iframe link navigation and detects deceptive links for openLink handoff', () => {
+    const html = '<p><a href="https://evil.test/login">https://paypal.com/verify</a> and <a href="https://docs.chariox.com/mail">Read docs</a></p>';
+    const spec = buildReaderIframeSpec(html, { allowRemoteImages: false, readerTheme: 'light' });
+    assert.ok(!/\shref="/i.test(spec.srcdoc), 'iframe srcdoc must not contain navigable href attributes');
+    assert.ok(spec.srcdoc.includes('data-external-href="https://evil.test/login"'));
+
+    const links = extractLinksFromHtml(html);
+    assert.equal(links.length, 2);
+    assert.equal(links[0].deceptive, true);
+    assert.equal(links[1].deceptive, false);
+    assert.equal(isDeceptiveLink('paypal.com', 'https://evil.test/x'), true);
+    assert.equal(isDeceptiveLink('paypal.com', 'https://www.paypal.com/x'), false);
+  });
+
+  it('pages >10-message threads, reassembles >40 KiB HTML, defers schedule-send, and persists SQLite identities & allowlist', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-mail-m3-e2e-'));
+    try {
+      const db = new MailDatabase(dir);
+      const smtpSent = [];
+      const outbox = new MailOutboxService({
+        db,
+        createSmtpTransport: () => ({
+          sendMail: async (msg) => {
+            smtpSent.push(msg);
+            return { accepted: ['bob@example.test'], rejected: [], messageId: '<sent@test>' };
+          },
+          close: () => {},
+        }),
+      });
+      const uiActions = loadUiActionsFromDisk(path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'));
+      const actions = new MailActions({ db, outbox, uiActions });
+
+      db.upsertAccount({
+        id: 'acct-1',
+        email: 'alice@example.test',
+        displayName: 'Alice',
+        authKind: 'app_password',
+        vaultAccountLabel: 'work',
+        vaultBindingId: 'vb-m3-1',
+        imap: { host: 'imap.example.test', port: 993, tls: true, starttls: false },
+        smtp: { host: 'smtp.example.test', port: 465, tls: true, starttls: false },
+      });
+      db.upsertFolder({ id: 'acct-1::INBOX', accountId: 'acct-1', path: 'INBOX', specialUse: 'inbox' });
+
+      // 1. Insert 13 messages in one thread (oldest -> newest) and verify cursor pagination reaches msg #13
+      for (let i = 1; i <= 13; i += 1) {
+        db.upsertMessage(
+          {
+            id: `msg-${i}`,
+            occurrenceId: `evt1.${1700000000000 + i}.00000000000000000000000000000000000000000000000000000000000000${String(i).padStart(2, '0')}`,
+            accountId: 'acct-1',
+            vaultBindingId: 'vb-m3-1',
+            folderId: 'acct-1::INBOX',
+            uid: i,
+            messageId: `<m${i}@example.test>`,
+            threadId: 'thread-long',
+            subject: 'Long thread',
+            from: { name: 'Bob', address: 'bob@example.test' },
+            to: [{ name: 'Alice', address: 'alice@example.test' }],
+            dateMs: 1700000000000 + i * 1000,
+            arrivalMs: 1700000000000 + i * 1000,
+            snippet: `Reply ${i}`,
+            flags: [],
+          },
+          { textBody: `Body ${i}`, htmlBody: `<p>Body ${i}</p>` },
+        );
+      }
+      const page1 = actions.mailRead({ threadId: 'thread-long', messageCursor: 0, messageLimit: 10 });
+      assert.equal(page1.messages.length, 10);
+      assert.equal(page1.nextMessageCursor, 10);
+      const page2 = actions.mailRead({ threadId: 'thread-long', messageCursor: page1.nextMessageCursor, messageLimit: 10 });
+      assert.equal(page2.messages.length, 3);
+      assert.equal(page2.nextMessageCursor, undefined);
+      assert.equal(page2.messages[page2.messages.length - 1].id, 'msg-13');
+
+      // 2. > 40 KiB HTML message returns nextHtmlOffset and reassembles completely
+      const bigHtml = `<div>${'<p>Newsletter paragraph content 0123456789.</p>'.repeat(1200)}</div>`;
+      db.upsertMessage(
+        {
+          id: 'msg-big-html',
+          occurrenceId: 'evt1.1700000099000.1111111111111111111111111111111111111111111111111111111111111111',
+          accountId: 'acct-1',
+          vaultBindingId: 'vb-m3-1',
+          folderId: 'acct-1::INBOX',
+          uid: 99,
+          messageId: '<big@example.test>',
+          threadId: 'thread-big',
+          subject: 'Big Newsletter',
+          from: { name: 'News', address: 'news@example.test' },
+          to: [{ name: 'Alice', address: 'alice@example.test' }],
+          dateMs: 1700000099000,
+          arrivalMs: 1700000099000,
+          snippet: 'Big HTML',
+          flags: [],
+        },
+        { textBody: 'plain', htmlBody: bigHtml },
+      );
+      let assembled = '';
+      let htmlCursor = 0;
+      let chunks = 0;
+      for (;;) {
+        const res = actions.mailRead({ messageId: 'msg-big-html', htmlOffset: htmlCursor, htmlLimit: 16 * 1024 });
+        const m = res.messages[0];
+        assembled += m.sanitizedHtmlExcerpt || '';
+        chunks += 1;
+        if (m.nextHtmlOffset == null) break;
+        htmlCursor = m.nextHtmlOffset;
+      }
+      assert.ok(chunks >= 3, `expected multi-chunk HTML continuation, got ${chunks}`);
+      assert.ok(assembled.includes('Newsletter paragraph content 0123456789.'));
+      assert.ok(assembled.endsWith('</div>'));
+
+      // 3. SQLite identities + remote_image_allowlist + disabledAgentActions round-trip
+      const prefRes = actions.mailPreferences({
+        update: {
+          disabledAgentActions: ['mail_delete'],
+          identitiesByAccount: {
+            'acct-1': [
+              { id: 'id-work', accountId: 'acct-1', name: 'Alice CEO', email: 'ceo@example.test', replyTo: 'reply@example.test', isDefault: true },
+            ],
+          },
+          allowRemoteImageSender: { accountId: 'acct-1', senderAddress: 'news@example.test' },
+        },
+      });
+      assert.equal(prefRes.identitiesByAccount['acct-1'][0].name, 'Alice CEO');
+      assert.equal(prefRes.remoteImageAllowlist.length, 1);
+      assert.equal(prefRes.remoteImageAllowlist[0].accountId, 'acct-1');
+      assert.equal(prefRes.remoteImageAllowlist[0].senderAddress, 'news@example.test');
+
+      const vs = actions.viewState();
+      assert.deepEqual(vs.disabledAgentActions, ['mail_delete']);
+      assert.ok(!actions.viewActions().some((a) => a.name === 'mail_delete'));
+
+      // 4. Draft uses selected SQLite identity for From and can be undone (discarded) cleanly
+      const draft = actions.mailDraft({
+        accountId: 'acct-1',
+        identityId: 'id-work',
+        to: ['bob@example.test'],
+        subject: 'Scheduled hello',
+        textBody: 'See you tomorrow!',
+      });
+      assert.equal(draft.sendSnapshot.from, 'Alice CEO <ceo@example.test>');
+      assert.ok(draft.undoToken.startsWith('draft:'));
+
+      // 5. Schedule send defers delivery instead of sending immediately
+      const futureMs = Date.now() + 3_600_000;
+      const schedRes = await actions.mailSend({ ...draft.sendSnapshot, sendAfterMs: futureMs });
+      assert.equal(schedRes.sent, false);
+      assert.equal(schedRes.scheduled, true);
+      assert.equal(schedRes.status, 'queued');
+      assert.equal(smtpSent.length, 0);
+      await outbox.reconcileOutbox({ retryQueued: true, ignoreBackoff: true });
+      assert.equal(smtpSent.length, 0, 'reconcileOutbox must not prematurely send future-scheduled mail');
+
+      // 6. Discarding a saved draft deletes it from SQLite via mailUndo
+      const draft2 = actions.mailDraft({
+        accountId: 'acct-1',
+        to: [],
+        subject: 'Unsent draft',
+        textBody: 'Keep me safe until discard',
+      });
+      assert.ok(db.getDraft(draft2.draftId));
+      const undoRes = actions.mailUndo({ undoToken: draft2.undoToken });
+      assert.equal(undoRes.undone, true);
+      assert.equal(db.getDraft(draft2.draftId), null);
+
+      db.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

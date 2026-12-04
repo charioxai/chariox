@@ -250,8 +250,11 @@ export function createMessageListView({
     listEl.replaceChildren(
       ...items.map((m) => {
         const li = document.createElement('li');
+        const rowIds = Array.isArray(m.threadMessageIds) && m.threadMessageIds.length > 0
+          ? m.threadMessageIds
+          : [m.id];
         const isCurrent = state.selectedMessage?.id === m.id || state.selectedThreadId === m.threadId;
-        const isChecked = state.selectedIds.has(m.id);
+        const isChecked = rowIds.every((id) => state.selectedIds.has(id));
         li.className = `msg-row${m.unread ? ' unread' : ''}${isCurrent ? ' selected' : ''}${isChecked ? ' checked' : ''}`;
         li.dataset.messageId = m.id;
         li.dataset.threadId = m.threadId || '';
@@ -267,7 +270,7 @@ export function createMessageListView({
         cb.setAttribute('aria-label', `Select ${m.subject || 'message'}`);
         cb.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          callbacks.onToggleSelect(m.id, cb.checked);
+          callbacks.onToggleSelect(rowIds, cb.checked);
         });
         const dot = document.createElement('span');
         dot.className = `unread-dot${m.unread ? '' : ' read'}`;

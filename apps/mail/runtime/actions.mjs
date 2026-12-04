@@ -86,10 +86,13 @@ export class MailActions {
         subject: o.snapshot.subject,
         to: o.snapshot.to,
         status: o.status,
+        sendAfterMs: o.sendAfterMs || 0,
         acceptedRecipients: o.acceptedRecipients,
         rejectedRecipients: o.rejectedRecipients,
         lastErrorCode: o.lastErrorCode,
       })),
+      identitiesByAccount: this.db.listAllIdentitiesByAccount(),
+      remoteImageAllowlist: this.db.listRemoteImageAllowlist(),
       disabledAgentActions: [...disabled].sort(),
       availableAgentActions: this.uiActions.map((a) => ({
         name: a.name,
@@ -300,6 +303,8 @@ export class MailActions {
     // callers resume any curtailed message independently by passing its `messageId` + section offsets.
     const bodyOffset = isThreadQuery ? 0 : Math.max(0, Number(input.bodyOffset ?? 0));
     const requestedBodyLimit = Math.min(Math.max(1, Number(input.bodyLimit ?? 64 * 1024)), 128 * 1024);
+    const htmlOffset = isThreadQuery ? 0 : Math.max(0, Number(input.htmlOffset ?? 0));
+    const requestedHtmlLimit = Math.min(Math.max(1, Number(input.htmlLimit ?? 32 * 1024)), 96 * 1024);
     const toOffset = isThreadQuery ? 0 : Math.max(0, Number(input.toOffset ?? 0));
     const toLimit = Math.min(Math.max(1, Number(input.toLimit ?? 20)), 100);
     const ccOffset = isThreadQuery ? 0 : Math.max(0, Number(input.ccOffset ?? 0));
@@ -444,14 +449,28 @@ export class MailActions {
         blockRemoteImages: prefs.blockRemoteImages,
       });
       entry.blockedRemoteImages = sanitized.blockedRemoteImages;
-      const htmlJsonBudget = Math.max(0, Math.min(16 * 1024, entryBudget - curBytes - 512));
-      if (htmlJsonBudget > 64 && sanitized.html) {
-        let htmlSlice = sanitized.html.slice(0, htmlJsonBudget);
-        while (Buffer.byteLength(JSON.stringify(htmlSlice), 'utf8') > htmlJsonBudget && htmlSlice.length > 0) {
-          htmlSlice = htmlSlice.slice(0, Math.floor(htmlSlice.length * 0.75));
+      const htmlBuf = Buffer.from(sanitized.html || '', 'utf8');
+      entry.sanitizedHtmlTotalBytes = htmlBuf.length;
+      const startHtmlByte = idx === messageCursor ? Math.min(htmlOffset, htmlBuf.length) : 0;
+      const htmlJsonBudget = Math.max(0, Math.min(requestedHtmlLimit, entryBudget - curBytes - 512));
+      if (htmlJsonBudget > 64 && startHtmlByte < htmlBuf.length) {
+        let endHtmlByte = Math.min(startHtmlByte + htmlJsonBudget, htmlBuf.length);
+        let htmlSlice = sliceUtf8Clean(htmlBuf, startHtmlByte, endHtmlByte);
+        while (Buffer.byteLength(JSON.stringify(htmlSlice), 'utf8') > htmlJsonBudget && endHtmlByte > startHtmlByte) {
+          endHtmlByte = startHtmlByte + Math.floor((endHtmlByte - startHtmlByte) * 0.75);
+          htmlSlice = sliceUtf8Clean(htmlBuf, startHtmlByte, endHtmlByte);
         }
+        const actualHtmlEnd = startHtmlByte + Buffer.byteLength(htmlSlice, 'utf8');
         entry.sanitizedHtmlExcerpt = htmlSlice;
         curBytes += Buffer.byteLength(JSON.stringify(htmlSlice), 'utf8');
+        if (actualHtmlEnd < htmlBuf.length) {
+          entry.nextHtmlOffset = actualHtmlEnd;
+          entry.sanitizedHtmlTruncated = true;
+          curBytes += 48;
+        }
+      } else if (startHtmlByte < htmlBuf.length) {
+        entry.nextHtmlOffset = startHtmlByte;
+        entry.sanitizedHtmlTruncated = true;
       }
 
       if (input.includeRawHeaders) {
@@ -544,9 +563,14 @@ export class MailActions {
       err.code = 'ACCOUNT_UNKNOWN';
       throw err;
     }
-    const identity = this.db.getDefaultIdentity(account.id);
-    const identityId = input.identityId || identity?.id || `id-${account.id}-default`;
-    const from = identity?.name ? `${identity.name} <${identity.email}>` : account.email;
+    const requestedIdentity = input.identityId ? this.db.getIdentity(input.identityId) : null;
+    const identity =
+      requestedIdentity && requestedIdentity.account_id === account.id
+        ? requestedIdentity
+        : this.db.getDefaultIdentity(account.id);
+    const identityId = identity?.id || input.identityId || `id-${account.id}-default`;
+    const fromEmail = identity?.email || account.email;
+    const from = identity?.name ? `${identity.name} <${fromEmail}>` : fromEmail;
     const prefs = this.db.getPreferences();
 
     let inReplyTo = input.inReplyTo ?? undefined;
@@ -649,6 +673,7 @@ export class MailActions {
     return {
       draftId: saved.id,
       draftVersion: saved.version,
+      undoToken: `draft:${saved.id}`,
       sendSnapshot: {
         ...pinned,
         draftId: saved.id,
@@ -697,6 +722,10 @@ export class MailActions {
     const pinnedBindingId = pinned.vaultBindingId || account?.vaultBindingId || '';
     const outboxId = `out-${randomUUID().slice(0, 12)}`;
     const rfc822MessageId = generateRfc822MessageId(pinned.from);
+    const sendAfterMs =
+      input.sendAfterMs != null && Number.isFinite(Number(input.sendAfterMs)) && Number(input.sendAfterMs) > 0
+        ? Math.floor(Number(input.sendAfterMs))
+        : 0;
     this.db.enqueueOutbox({
       id: outboxId,
       accountId: pinned.accountId,
@@ -711,9 +740,26 @@ export class MailActions {
       snapshot: pinned,
       messageDigest: computed,
       recipientOutcomes: initRecipientOutcomes(pinned),
+      sendAfterMs,
       rfc822MessageId,
       status: 'queued',
     });
+
+    if (sendAfterMs > Date.now()) {
+      if (input.draftId && input.draftVersion != null) {
+        this.db.deleteDraftIfVersion(input.draftId, input.draftVersion);
+      }
+      this.recordChange('mail_scheduled', { outboxId, sendAfterMs, status: 'queued' });
+      return {
+        outboxId,
+        sent: false,
+        queuedOffline: false,
+        scheduled: true,
+        sendAfterMs,
+        status: 'queued',
+        messageId: rfc822MessageId,
+      };
+    }
 
     const result = await this.outbox.dispatchOutboxRow(outboxId);
     this.recordChange('mail_sent', { outboxId, status: result.status });
@@ -1013,6 +1059,15 @@ export class MailActions {
   }
 
   mailUndo({ undoToken }) {
+    if (typeof undoToken === 'string' && undoToken.startsWith('draft:')) {
+      const draftId = undoToken.slice('draft:'.length).trim();
+      const deleted = this.db.deleteDraft(draftId);
+      if (deleted) {
+        this.recordChange('draft_deleted', { draftId });
+        return { undone: true, kind: 'draft', draftId };
+      }
+      return { undone: false, reason: 'not_found' };
+    }
     const ops = this.db.listPendingOpsByUndoToken(undoToken);
     if (!ops.length) return { undone: false, reason: 'not_found' };
 
@@ -1153,11 +1208,44 @@ export class MailActions {
 
   mailPreferences({ update = null } = {}) {
     if (update && typeof update === 'object') {
-      const prefs = this.db.updatePreferences(update);
+      const {
+        identitiesByAccount,
+        allowRemoteImageSender,
+        removeRemoteImageSender,
+        ...prefPatch
+      } = update;
+      if (identitiesByAccount && typeof identitiesByAccount === 'object') {
+        for (const [accountId, identities] of Object.entries(identitiesByAccount)) {
+          this.db.replaceAccountIdentities(accountId, identities);
+        }
+      }
+      if (allowRemoteImageSender?.accountId && allowRemoteImageSender?.senderAddress) {
+        this.db.allowRemoteImageSender(
+          allowRemoteImageSender.accountId,
+          allowRemoteImageSender.senderAddress,
+        );
+      }
+      if (removeRemoteImageSender?.accountId && removeRemoteImageSender?.senderAddress) {
+        this.db.removeRemoteImageSender(
+          removeRemoteImageSender.accountId,
+          removeRemoteImageSender.senderAddress,
+        );
+      }
+      const prefs = Object.keys(prefPatch).length > 0
+        ? this.db.updatePreferences(prefPatch)
+        : this.db.getPreferences();
       this.recordChange('preferences_updated', {});
-      return { preferences: prefs };
+      return {
+        preferences: prefs,
+        identitiesByAccount: this.db.listAllIdentitiesByAccount(),
+        remoteImageAllowlist: this.db.listRemoteImageAllowlist(),
+      };
     }
-    return { preferences: this.db.getPreferences() };
+    return {
+      preferences: this.db.getPreferences(),
+      identitiesByAccount: this.db.listAllIdentitiesByAccount(),
+      remoteImageAllowlist: this.db.listRemoteImageAllowlist(),
+    };
   }
 }
 

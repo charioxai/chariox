@@ -261,10 +261,16 @@ export class MailOutboxService {
         continue;
       }
 
-      if (retryQueued && row.status === 'queued' && (ignoreBackoff || Date.now() >= row.sendAfterMs)) {
+      const nowMs = Date.now();
+      const scheduledFuture = row.sendAfterMs > nowMs && row.attempts === 0;
+      if (retryQueued && row.status === 'queued' && !scheduledFuture && (ignoreBackoff || nowMs >= row.sendAfterMs)) {
         report.push(await this.#dispatchOutboxRowUnlocked(row.id));
       } else {
-        report.push({ outboxId: row.id, status: row.status });
+        report.push({
+          outboxId: row.id,
+          status: row.status,
+          ...(scheduledFuture ? { scheduled: true, sendAfterMs: row.sendAfterMs } : {}),
+        });
       }
     }
 
