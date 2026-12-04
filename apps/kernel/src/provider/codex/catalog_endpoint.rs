@@ -8,7 +8,9 @@ use std::time::Duration;
 use super::super::codex_client::{codex_endpoint_is_healthy, CODEX_ENDPOINT_STARTUP_TIMEOUT};
 use super::ports::resolve_codex_catalog_port;
 use crate::error::DaemonError;
-use crate::provider::account_endpoints::{AccountEndpoints, ManagedAccountEndpoint};
+use crate::provider::account_endpoints::{
+    configure_helper_process, AccountEndpoints, ManagedAccountEndpoint,
+};
 
 static CODEX_ACCOUNT_ENDPOINTS: OnceLock<AccountEndpoints> = OnceLock::new();
 
@@ -69,10 +71,11 @@ pub(crate) fn ensure_codex_account_endpoint(
                 )
                 .with_owner_user_id(&owner_user_id)
                 .with_provider_account_env(environment);
-                let launch = crate::provider::apply_managed_provider_isolation(
+                let mut launch = crate::provider::apply_managed_provider_isolation(
                     super::plan_codex_launch(Some(&request))?,
                     &request,
                 )?;
+                crate::provider::state_confinement::bind_launch_to_parent_death(&mut launch);
                 let endpoint = launch.structured_endpoint.clone().ok_or_else(|| {
                     DaemonError::LocalTransport {
                         operation: "ensure_codex_account_endpoint",
@@ -87,17 +90,7 @@ pub(crate) fn ensure_codex_account_endpoint(
                 for name in crate::account_profile::provider_auth_env_vars("codex") {
                     command.env_remove(name);
                 }
-                #[cfg(unix)]
-                unsafe {
-                    use std::os::unix::process::CommandExt;
-                    command.pre_exec(|| {
-                        if libc::setsid() < 0 {
-                            Err(std::io::Error::last_os_error())
-                        } else {
-                            Ok(())
-                        }
-                    });
-                }
+                configure_helper_process(&mut command);
                 let child = crate::process_spawn::spawn_command(command).map_err(|error| {
                     DaemonError::LocalTransport {
                         operation: "ensure_codex_account_endpoint",

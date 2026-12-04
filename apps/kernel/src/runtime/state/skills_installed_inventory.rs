@@ -191,17 +191,23 @@ impl KernelRuntimeState {
         let environment = capture_launch_skill_environment(&account_environment, &[]);
         let daemon_id = self.owned.config_projection.snapshot().daemon_id;
         let execution_id = installed_execution_id(provider, &daemon_id, project_id);
+        let mut _opencode_lease = None;
         let endpoint = match provider {
             "codex" => Some(crate::provider::ensure_codex_account_endpoint(
                 &owner,
                 &account_profile,
                 account_environment,
             )?),
-            "opencode" => Some(crate::provider::ensure_opencode_account_endpoint(
-                &owner,
-                &account_profile,
-                account_environment,
-            )?),
+            "opencode" => {
+                let lease = crate::provider::ensure_opencode_account_endpoint(
+                    &owner,
+                    &account_profile,
+                    account_environment,
+                )?;
+                let url = lease.as_str().to_string();
+                _opencode_lease = Some(lease);
+                Some(url)
+            }
             _ => None,
         };
         let listing = self

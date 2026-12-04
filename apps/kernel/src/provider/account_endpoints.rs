@@ -8,11 +8,59 @@ use std::time::{Duration, Instant};
 use crate::error::DaemonError;
 use crate::runtime::{child_shutdown, stall_watchdog};
 
+pub(super) fn configure_helper_process(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        #[cfg(target_os = "linux")]
+        let parent_pid = std::process::id() as libc::pid_t;
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+pub(crate) struct AccountEndpointLease {
+    endpoint: String,
+    _guard: std::sync::Arc<()>,
+}
+
+impl AccountEndpointLease {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.endpoint
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct AccountEndpointPolicy {
+    pub idle_timeout: Option<Duration>,
+    pub max_age: Option<Duration>,
+}
+
 pub(super) struct ManagedAccountEndpoint {
     pub endpoint: String,
     pub child: Child,
     credential_revision: Option<String>,
     pending_login: std::sync::Weak<()>,
+    active_lease: std::sync::Weak<()>,
+    started_at: Instant,
+    idle_since: Option<Instant>,
     pub opencode_startup: Option<super::opencode::OpenCodeCatalogStartup>,
     #[cfg(target_os = "linux")]
     processes: crate::runtime::owned_process_signals::OwnedProcessHandles,
@@ -42,6 +90,9 @@ impl ManagedAccountEndpoint {
             child,
             credential_revision: None,
             pending_login: Default::default(),
+            active_lease: Default::default(),
+            started_at: Instant::now(),
+            idle_since: None,
             opencode_startup: None,
             #[cfg(target_os = "linux")]
             processes: Default::default(),
@@ -50,6 +101,20 @@ impl ManagedAccountEndpoint {
             #[cfg(target_os = "linux")]
             pin_failed: true,
         }
+    }
+
+    fn acquire_lease(&mut self) -> std::sync::Arc<()> {
+        self.idle_since = None;
+        if let Some(existing) = self.active_lease.upgrade() {
+            return existing;
+        }
+        let lease = std::sync::Arc::new(());
+        self.active_lease = std::sync::Arc::downgrade(&lease);
+        lease
+    }
+
+    fn is_in_use(&self) -> bool {
+        self.pending_login.strong_count() > 0 || self.active_lease.strong_count() > 0
     }
 
     fn pin_processes(&mut self) -> Result<(), DaemonError> {
@@ -114,7 +179,7 @@ enum Command {
         healthy: fn(&str) -> bool,
         launch: Launch,
         timeout: Duration,
-        reply: Reply<String>,
+        reply: Reply<AccountEndpointLease>,
     },
     Invalidate {
         key: String,
@@ -143,10 +208,14 @@ impl AccountEndpoints {
         self.request(|reply| Command::RetainLogin { key, reply })
     }
     pub fn new(name: &'static str) -> Self {
+        Self::with_policy(name, AccountEndpointPolicy::default())
+    }
+
+    pub fn with_policy(name: &'static str, policy: AccountEndpointPolicy) -> Self {
         let (sender, receiver) = mpsc::sync_channel(64);
         std::thread::Builder::new()
             .name(name.into())
-            .spawn(move || supervise(name, receiver))
+            .spawn(move || supervise(name, policy, receiver))
             .expect("account endpoint supervisor must start");
         Self { sender, name }
     }
@@ -168,6 +237,7 @@ impl AccountEndpoints {
             })?
     }
 
+    #[cfg(test)]
     pub fn ensure(
         &self,
         key: String,
@@ -175,7 +245,18 @@ impl AccountEndpoints {
         timeout: Duration,
         launch: impl FnOnce() -> Result<ManagedAccountEndpoint, DaemonError> + Send + 'static,
     ) -> Result<String, DaemonError> {
-        self.ensure_scoped(key.clone(), key, None, healthy, timeout, launch)
+        self.ensure_leased(key, healthy, timeout, launch)
+            .map(|lease| lease.endpoint)
+    }
+
+    pub fn ensure_leased(
+        &self,
+        key: String,
+        healthy: fn(&str) -> bool,
+        timeout: Duration,
+        launch: impl FnOnce() -> Result<ManagedAccountEndpoint, DaemonError> + Send + 'static,
+    ) -> Result<AccountEndpointLease, DaemonError> {
+        self.ensure_scoped_leased(key.clone(), key, None, healthy, timeout, launch)
     }
 
     pub fn ensure_scoped(
@@ -187,6 +268,19 @@ impl AccountEndpoints {
         timeout: Duration,
         launch: impl FnOnce() -> Result<ManagedAccountEndpoint, DaemonError> + Send + 'static,
     ) -> Result<String, DaemonError> {
+        self.ensure_scoped_leased(key, scope, credential_revision, healthy, timeout, launch)
+            .map(|lease| lease.endpoint)
+    }
+
+    pub fn ensure_scoped_leased(
+        &self,
+        key: String,
+        scope: String,
+        credential_revision: Option<String>,
+        healthy: fn(&str) -> bool,
+        timeout: Duration,
+        launch: impl FnOnce() -> Result<ManagedAccountEndpoint, DaemonError> + Send + 'static,
+    ) -> Result<AccountEndpointLease, DaemonError> {
         self.request(|reply| Command::Ensure {
             key,
             scope,
@@ -221,10 +315,20 @@ impl AccountEndpoints {
     }
 }
 
-fn supervise(name: &'static str, receiver: Receiver<Command>) {
+fn supervise(name: &'static str, policy: AccountEndpointPolicy, receiver: Receiver<Command>) {
     let mut endpoints = BTreeMap::<String, ManagedAccountEndpoint>::new();
     let mut aliases = BTreeMap::<String, String>::new();
     let mut unreaped = VecDeque::<ManagedAccountEndpoint>::new();
+    let tick = policy
+        .idle_timeout
+        .into_iter()
+        .chain(policy.max_age)
+        .min()
+        .map_or(Duration::from_millis(250), |limit| {
+            limit
+                .min(Duration::from_millis(250))
+                .max(Duration::from_millis(10))
+        });
     loop {
         // Retry one retained tree per iteration, so transient inspection or FD
         // failures recover without an unbounded sweep ahead of new commands.
@@ -236,7 +340,8 @@ fn supervise(name: &'static str, receiver: Receiver<Command>) {
                 let _ = stop(name, endpoint, &mut unreaped);
             }
         }
-        match receiver.recv_timeout(Duration::from_millis(250)) {
+        retire_expired_endpoints(name, policy, &mut endpoints, &mut aliases, &mut unreaped);
+        match receiver.recv_timeout(tick) {
             Ok(Command::RetainLogin { key, reply }) => {
                 let scope = aliases.get(&key).cloned().unwrap_or(key);
                 let result = endpoints
@@ -272,6 +377,7 @@ fn supervise(name: &'static str, receiver: Receiver<Command>) {
                     }
                     ensure(
                         name,
+                        policy,
                         &mut endpoints,
                         &mut unreaped,
                         (scope, credential_revision),
@@ -326,27 +432,72 @@ fn supervise(name: &'static str, receiver: Receiver<Command>) {
     }
 }
 
+fn retire_expired_endpoints(
+    name: &'static str,
+    policy: AccountEndpointPolicy,
+    endpoints: &mut BTreeMap<String, ManagedAccountEndpoint>,
+    aliases: &mut BTreeMap<String, String>,
+    unreaped: &mut VecDeque<ManagedAccountEndpoint>,
+) {
+    if policy.idle_timeout.is_none() && policy.max_age.is_none() {
+        return;
+    }
+    let now = Instant::now();
+    let mut expired = Vec::new();
+    for (scope, endpoint) in endpoints.iter_mut() {
+        if endpoint.is_in_use() {
+            endpoint.idle_since = None;
+            continue;
+        }
+        let idle_since = *endpoint.idle_since.get_or_insert(now);
+        let idle_expired = policy
+            .idle_timeout
+            .is_some_and(|limit| now.saturating_duration_since(idle_since) >= limit);
+        let age_expired = policy
+            .max_age
+            .is_some_and(|limit| now.saturating_duration_since(endpoint.started_at) >= limit);
+        if idle_expired || age_expired {
+            expired.push(scope.clone());
+        }
+    }
+    for scope in expired {
+        aliases.retain(|_, value| value != &scope);
+        if let Some(endpoint) = endpoints.remove(&scope) {
+            let _ = stop(name, endpoint, unreaped);
+        }
+    }
+}
+
 fn ensure(
     name: &'static str,
+    policy: AccountEndpointPolicy,
     endpoints: &mut BTreeMap<String, ManagedAccountEndpoint>,
     unreaped: &mut VecDeque<ManagedAccountEndpoint>,
     identity: (String, Option<String>),
     healthy: fn(&str) -> bool,
     timeout: Duration,
     launch: Launch,
-) -> Result<String, DaemonError> {
+) -> Result<AccountEndpointLease, DaemonError> {
     let (key, credential_revision) = identity;
     let _watch = stall_watchdog::watch(name, "ensure");
-    if let Some(endpoint) = endpoints.remove(&key) {
+    if let Some(mut endpoint) = endpoints.remove(&key) {
+        let age_expired = !endpoint.is_in_use()
+            && policy
+                .max_age
+                .is_some_and(|limit| endpoint.started_at.elapsed() >= limit);
         // A device challenge belongs to this helper. Let it finish before a
         // file revision retires the helper; its completion is the login proof.
-        if (endpoint.credential_revision == credential_revision
-            || endpoint.pending_login.strong_count() > 0)
+        if !age_expired
+            && (endpoint.credential_revision == credential_revision
+                || endpoint.pending_login.strong_count() > 0)
             && healthy(&endpoint.endpoint)
         {
-            let address = endpoint.endpoint.clone();
+            let lease = AccountEndpointLease {
+                endpoint: endpoint.endpoint.clone(),
+                _guard: endpoint.acquire_lease(),
+            };
             endpoints.insert(key, endpoint);
-            return Ok(address);
+            return Ok(lease);
         }
         stop(name, endpoint, unreaped)?;
     }
@@ -364,9 +515,12 @@ fn ensure(
             return Err(error);
         }
         if healthy(&endpoint.endpoint) {
-            let address = endpoint.endpoint.clone();
+            let lease = AccountEndpointLease {
+                endpoint: endpoint.endpoint.clone(),
+                _guard: endpoint.acquire_lease(),
+            };
             endpoints.insert(key, endpoint);
-            return Ok(address);
+            return Ok(lease);
         }
         match endpoint.child.try_wait() {
             Ok(Some(status)) => {
@@ -681,6 +835,78 @@ mod tests {
         assert!(
             !descendant_survived,
             "failed pin lost its startup descendant"
+        );
+    }
+
+    #[test]
+    fn idle_endpoint_stops_and_reaps_after_lease_drops() {
+        let (_root, child, _pid, mut cleanup) = startup_fixture();
+        let owner = AccountEndpoints::with_policy(
+            "idle-eviction-fixture",
+            AccountEndpointPolicy {
+                idle_timeout: Some(Duration::from_millis(80)),
+                max_age: None,
+            },
+        );
+        let lease = owner
+            .ensure_leased(
+                "idle".into(),
+                |_| true,
+                Duration::from_secs(2),
+                move || Ok(ManagedAccountEndpoint::new("unused".into(), child)),
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(160));
+        assert!(
+            !cleanup.all_exited().unwrap(),
+            "endpoint must stay alive while an active lease is held"
+        );
+        drop(lease);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !cleanup.all_exited().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = !cleanup.all_exited().unwrap();
+        cleanup.kill_owned_processes().unwrap();
+        assert!(
+            !survived,
+            "idle endpoint and its descendant must stop after the lease drops"
+        );
+    }
+
+    #[test]
+    fn aged_endpoint_recycles_once_lease_drops() {
+        let (_root, child, _pid, mut cleanup) = startup_fixture();
+        let owner = AccountEndpoints::with_policy(
+            "max-age-fixture",
+            AccountEndpointPolicy {
+                idle_timeout: Some(Duration::from_secs(60)),
+                max_age: Some(Duration::from_millis(80)),
+            },
+        );
+        let lease = owner
+            .ensure_leased(
+                "aged".into(),
+                |_| true,
+                Duration::from_secs(2),
+                move || Ok(ManagedAccountEndpoint::new("unused".into(), child)),
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(140));
+        assert!(
+            !cleanup.all_exited().unwrap(),
+            "aged endpoint must not stop while leased"
+        );
+        drop(lease);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !cleanup.all_exited().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = !cleanup.all_exited().unwrap();
+        cleanup.kill_owned_processes().unwrap();
+        assert!(
+            !survived,
+            "aged endpoint must recycle as soon as its lease drops"
         );
     }
 }
