@@ -104,8 +104,22 @@ async fn app_open_drill() {
 
     let foreign = router
         .dispatch(remote_command_for_request(&inspect, Some("bob")), inspect)
-        .await;
-    assert!(foreign.is_err(), "Room membership must still apply");
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            foreign,
+            DaemonError::SessionAccessDenied {
+                ref session_id,
+                ref user_id,
+            } if session_id == &room && user_id == "bob"
+        ),
+        "Room membership must deny non-member before AppViewUnavailable: {foreign:?}"
+    );
+    assert!(
+        !matches!(foreign, DaemonError::AppViewUnavailable { .. }),
+        "non-member must fail on Room membership, not AppViewUnavailable"
+    );
 
     let panel = request(
         &router,

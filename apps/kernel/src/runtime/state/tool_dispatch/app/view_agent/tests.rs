@@ -109,6 +109,10 @@ impl Rig {
     }
 
     fn context(&self, declared: Vec<UiActionDeclaration>) -> ViewContext {
+        self.context_at(GENERATION, declared)
+    }
+
+    fn context_at(&self, generation: u64, declared: Vec<UiActionDeclaration>) -> ViewContext {
         let authority = AppViewAuthority::new(
             self.runtime.owned.agent_store.clone(),
             Some(&self.agent),
@@ -123,7 +127,7 @@ impl Rig {
             binding: AppViewBinding {
                 owner: "alice".into(),
                 installation: APP.into(),
-                generation: GENERATION,
+                generation,
                 panel: Default::default(),
                 logical_tab: None,
             },
@@ -131,6 +135,188 @@ impl Rig {
             declared,
             approved: false,
         }
+    }
+
+    fn install_signed_v2_actions(
+        &self,
+        version: &str,
+        actions: &[UiActionDeclaration],
+        update: bool,
+    ) -> u64 {
+        use crate::durable_state::{
+            app_installation_staging::AppVerifiedInstallationMutation,
+            app_publishers::AppPublisherMutation,
+            apps::{AppRegistryMutation, AppRegistryOutcome},
+        };
+        use chariox_app_package::{verify_app, Limits, TrustedPublisher, VerificationPolicy};
+        use chariox_app_runtime::{
+            installation::{CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate},
+            publisher_trust::TrustDecision,
+            release_store::{ReleaseStore, StageBudget},
+        };
+        use ed25519_dalek::SigningKey;
+        use std::{collections::BTreeMap, path::Path};
+        use wit_component::{
+            dummy_module, embed_component_metadata, ComponentEncoder, StringEncoding,
+        };
+        use wit_parser::{LiftLowerAbi, ManglingAndAbi, Resolve};
+
+        static COMPONENT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let component = COMPONENT.get_or_init(|| {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/app-wit");
+            let mut resolve = Resolve::default();
+            resolve.push_dir(root.join("wit")).unwrap();
+            let source = std::fs::read_to_string(root.join("tests/fixtures/v1.wit")).unwrap();
+            let package = resolve.push_str("probe.wit", &source).unwrap();
+            let world = resolve.select_world(&[package], Some("probe")).unwrap();
+            let mut module = dummy_module(
+                &resolve,
+                world,
+                ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback),
+            );
+            embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8, false)
+                .unwrap();
+            ComponentEncoder::default()
+                .module(&module)
+                .unwrap()
+                .validate(true)
+                .encode()
+                .unwrap()
+        });
+
+        let key = SigningKey::from_bytes(&[71; 32]);
+        let publisher = TrustedPublisher {
+            publisher_id: "com.example".into(),
+            key_id: "state-key".into(),
+            public_key: key.verifying_key(),
+        };
+        let manifest = serde_json::from_value(json!({
+            "schema": "chariox.app.v2",
+            "appId": "com.example.state",
+            "version": version,
+            "publisher": {"id": "com.example", "keyId": "state-key", "name": "Developer"},
+            "appContractVersion": 2,
+            "resourcePolicy": "chariox.app.resources.v1",
+            "world": chariox_app_package::v2::APP_WORLD,
+            "requiredFeatures": ["wasm-component", "ui-actions"],
+            "runtime": {"engine": "wasm", "component": "runtime/app.wasm"},
+            "build": {"language": "fixture", "toolchain": "wit-component 0.262.0", "sdkVersion": "1.0.0"},
+            "ui": {"entry": "ui/index.html"},
+            "uiActions": "schemas/ui-actions.json",
+            "capabilities": {}
+        }))
+        .unwrap();
+        let bytes = chariox_app_package::v2::pack(
+            &manifest,
+            &BTreeMap::from([
+                ("runtime/app.wasm".into(), component.clone()),
+                (
+                    "ui/index.html".into(),
+                    b"<!doctype html><title>v2 actions fixture</title>".to_vec(),
+                ),
+                (
+                    "schemas/ui-actions.json".into(),
+                    serde_json::to_vec(&json!({"uiActions": actions})).unwrap(),
+                ),
+            ]),
+            &key,
+            &[],
+            &Limits::default(),
+        )
+        .unwrap();
+        let verified = verify_app(
+            &bytes,
+            &VerificationPolicy::new(
+                crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+                vec![publisher.clone()],
+            ),
+        )
+        .unwrap();
+        let store = &self.runtime.owned.durable_state_store;
+        if !update {
+            store
+                .mutate_app_publisher(
+                    "alice",
+                    AppPublisherMutation::Enroll {
+                        publisher,
+                        expected_revision: 0,
+                        decision: TrustDecision {
+                            decision_id: "enroll".into(),
+                            authority_ref: "kernel-fixture-decision".into(),
+                        },
+                        now_ms: 1,
+                    },
+                )
+                .unwrap();
+        }
+        ReleaseStore::open_or_create(store.path())
+            .unwrap()
+            .stage(
+                &verified,
+                &bytes,
+                StageBudget {
+                    max_stage_bytes: 1024 * 1024,
+                    reserved_bytes: 1024 * 1024,
+                    host_reserve_bytes: 1024 * 1024,
+                },
+            )
+            .unwrap();
+        let trust = store
+            .trusted_app_publisher("alice", "com.example", "state-key")
+            .unwrap();
+        let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).unwrap();
+        let mutation = if update {
+            AppVerifiedInstallationMutation::Stage {
+                installation_id: APP.into(),
+                expected_generation: self.installation_generation(),
+                candidate,
+                now_ms: 10,
+            }
+        } else {
+            AppVerifiedInstallationMutation::CreateAndStage {
+                installation_id: APP.into(),
+                candidate,
+                now_ms: 1,
+            }
+        };
+        let AppRegistryOutcome::Update(record) = store
+            .mutate_verified_app_installation("alice", mutation)
+            .unwrap()
+        else {
+            panic!("expected stage");
+        };
+        for operation in [
+            AppRegistryMutation::Decide {
+                token: record.token.clone(),
+                decision: CapabilityDecision::Approved {
+                    approval: CapabilityApproval {
+                        decision_id: "state-grant".into(),
+                        authority_ref: "kernel-fixture".into(),
+                    },
+                },
+                now_ms: 11,
+            },
+            AppRegistryMutation::Quiesce {
+                token: record.token.clone(),
+                now_ms: 12,
+            },
+            AppRegistryMutation::MarkPrepared {
+                token: record.token.clone(),
+                now_ms: 13,
+            },
+        ] {
+            store.mutate_app_installation("alice", operation).unwrap();
+        }
+        store
+            .mutate_verified_app_installation(
+                "alice",
+                AppVerifiedInstallationMutation::Commit {
+                    token: record.token,
+                    now_ms: 14,
+                },
+            )
+            .unwrap();
+        self.installation_generation()
     }
 
     fn tool_names(&self) -> Vec<String> {
@@ -246,15 +432,44 @@ async fn an_agent_reaches_only_granted_apps_in_view_context_and_catalog() {
 
 #[tokio::test]
 async fn a_view_whose_release_changed_stops_the_call_before_the_backend() {
-    let mut rig = rig();
+    let mut rig = rig_with(false, false);
+    let actions = declared();
+    let gen1 = rig.install_signed_v2_actions("1.0.0", &actions, false);
     rig.grant().await;
-    let context = rig.context(declared());
+    let context = rig.context_at(gen1, actions.clone());
+    rig.runtime
+        .ensure_context_current(&context)
+        .await
+        .expect("matching signed v2 release passes release verification");
+    let gen2 =
+        rig.install_signed_v2_actions("2.0.0", &[action("add_todo", UiActionEffect::Write)], true);
+    assert!(gen2 > gen1);
     let refused = rig
         .runtime
-        .invoke_declared(rig.run.id(), &rig.agent, &context, "add_todo", json!({}))
+        .invoke_declared(
+            rig.run.id(),
+            &rig.agent,
+            &context,
+            "add_todo",
+            json!({"text": "milk"}),
+        )
         .await
         .unwrap_err();
     assert_eq!(refused.code, "APP_VIEW_STALE");
+    // Even at the new generation, a context carrying the old signed action list is stale.
+    let stale_actions = rig.context_at(gen2, actions);
+    let refused_actions = rig
+        .runtime
+        .invoke_declared(
+            rig.run.id(),
+            &rig.agent,
+            &stale_actions,
+            "add_todo",
+            json!({"text": "milk"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused_actions.code, "APP_VIEW_STALE");
 }
 
 #[tokio::test]
@@ -294,9 +509,15 @@ async fn an_agent_whose_app_was_uninstalled_gets_a_definitive_tool_error() {
 
 #[tokio::test]
 async fn an_undeclared_action_or_bad_input_is_refused_before_the_backend() {
-    let mut rig = rig();
+    let mut rig = rig_with(false, false);
+    let actions = declared();
+    let generation = rig.install_signed_v2_actions("1.0.0", &actions, false);
     rig.grant().await;
-    let context = rig.context(declared());
+    let context = rig.context_at(generation, actions);
+    rig.runtime
+        .ensure_context_current(&context)
+        .await
+        .expect("matching signed v2 release passes release verification");
     let run = |name: &'static str, input: Value| {
         let (runtime, agent, run) = (&rig.runtime, &rig.agent, &rig.run);
         let context = &context;
@@ -314,8 +535,8 @@ async fn an_undeclared_action_or_bad_input_is_refused_before_the_backend() {
     );
     assert_eq!(
         run("add_todo", json!({"text": "milk"})).await.code,
-        "APP_VIEW_STALE",
-        "a declared action with fitting input passes validation and reaches release check"
+        "APP_UNAVAILABLE",
+        "a declared action with fitting input passes validation and ensure_context_current and reaches backend dispatch"
     );
     assert!(
         pending_approval_none(&rig).await,
@@ -348,9 +569,15 @@ async fn an_approval_action_asks_the_user_and_a_denial_never_reaches_the_backend
 
 #[tokio::test]
 async fn an_approved_action_goes_on_to_the_backend() {
-    let mut rig = rig();
+    let mut rig = rig_with(false, false);
+    let actions = declared();
+    let generation = rig.install_signed_v2_actions("1.0.0", &actions, false);
     rig.grant().await;
-    let context = rig.context(declared());
+    let context = rig.context_at(generation, actions);
+    rig.runtime
+        .ensure_context_current(&context)
+        .await
+        .expect("matching signed v2 release passes release verification");
     let invoke = rig
         .runtime
         .invoke_declared(rig.run.id(), &rig.agent, &context, "wipe", json!({}));
@@ -361,7 +588,11 @@ async fn an_approved_action_goes_on_to_the_backend() {
             .await
             .unwrap();
     });
-    assert_eq!(outcome.unwrap_err().code, "APP_VIEW_STALE");
+    assert_eq!(
+        outcome.unwrap_err().code,
+        "APP_UNAVAILABLE",
+        "an approved action passes approval and ensure_context_current and reaches backend dispatch"
+    );
 }
 
 #[tokio::test]
