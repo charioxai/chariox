@@ -5,7 +5,6 @@ import ctypes as C,os,time,json,sys,select,hashlib,threading
 def record_target_match(active, pixels, diff, columns_count, rows_count, fdiff, fcols_count, frows_count, target_ok, caret_only, now):
  fcaret=fcols_count<=active['caret_columns'] and frows_count>=active['roi'][3]*.4
  fresh_frame=fdiff>=active['threshold'] and fcols_count>=active['columns'] and not fcaret
- if fresh_frame:active['last']=pixels
  qualifies=diff>=active['threshold'] and columns_count>=active['columns'] and target_ok and not caret_only
  intervals=active.setdefault('target_intervals',[])
  if qualifies:
@@ -13,6 +12,7 @@ def record_target_match(active, pixels, diff, columns_count, rows_count, fdiff, 
   else:intervals.append({'start':now,'end':now})
  emitted=False
  if qualifies and fresh_frame:
+  active['last']=pixels
   active['changes'].append({'at':now,'changed_pixels':diff,'frame_diff':fdiff,'frame_columns':fcols_count,'changed_columns':columns_count,'changed_rows':rows_count})
   emitted=True
  active['was_target_ok']=bool(qualifies)

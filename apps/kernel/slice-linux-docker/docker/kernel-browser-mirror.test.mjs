@@ -383,8 +383,9 @@ test('MP-08/MP-10 a v2 subscription of a document the page session already named
  await service.subscribe({tab_id:'t',generation:1,device_scale_factor:1,wire:2},'a');
  assert.equal(calls.filter(call=>call.method==='Page.getFrameTree').length,0,'no renderer round trip');
  host.browser.documentIdsByTarget=new Map([['target','other']]);
- await service.subscribe({tab_id:'t',generation:1,device_scale_factor:1,wire:2},'a');
- assert.equal(calls.filter(call=>call.method==='Page.getFrameTree').length,2,'MP-11: any other cached document asks the renderer (before and after the render lease)');
+ const adopted=await service.subscribe({tab_id:'t',generation:1,device_scale_factor:1,wire:2},'a');
+ assert.equal(service.streams.get(adopted.subscription_id)?.initialDocument,'other','a v2 stream adopts a live cached document committed during subscribe');
+ assert.equal(calls.filter(call=>call.method==='Page.getFrameTree').length,0,'live cached document needs no renderer round trip');
  host.browser.documentIdsByTarget=new Map();state.document='moved';host.displayTarget=async()=>({tab_id:'t',target_id:'target',document_id:'d'});
  await assert.rejects(service.subscribe({tab_id:'t',generation:1,device_scale_factor:1,wire:2},'a'),/moved away/,'MP-11: a moved document is still refused by the renderer');
 });

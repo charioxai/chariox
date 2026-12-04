@@ -40,7 +40,7 @@ test('L3 a current unprotected auto frame is used without an encode request',asy
  const second=raw(3,{auto:1}),late=reply(3);const pending=encoder.encode(second,8e6,false,'avc1.420033');autoReply(3,1,late);
  assert.equal((await pending).packet.name,late.packet.name);
  assert.equal(requests.length,1,'no request for auto-encoded readbacks');
- assert.equal(writes.filter(w=>w.state).length,1,'renewal only near expiry');
+ assert.equal(writes.filter(w=>w.state).length,3,'each consumed auto frame re-arms one speculative slot');
 });
 
 test('L3 frames of a retired generation are refused and the chain gap re-encodes a key at once',async()=>{
