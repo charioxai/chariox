@@ -446,6 +446,58 @@ fn workspace_live_sync_policy_accepts_managed_config_spelling() {
 }
 
 #[test]
+fn load_user_config_clamps_discontinued_managed_workspace_live_sync_to_off() {
+    let temp_dir = crate::test_temp_dir::TestTempDir::new("row-750-managed-sync");
+    let config_path = temp_dir.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        "version = 1\n\n[providers]\nworkspace_live_sync = \"managed\"\n",
+    )
+    .expect("test config.toml should write");
+
+    let loaded = load_user_config_from_path(&config_path);
+    assert_eq!(
+        loaded.providers.workspace_live_sync.mode,
+        WorkspaceLiveSyncMode::Unrestricted
+    );
+
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = config_path;
+    config.user_config = loaded;
+    assert!(!config.provider_requires_workspace_live_sync("claude"));
+    assert_eq!(
+        config.provider_workspace_live_sync_mode("claude"),
+        WorkspaceLiveSyncMode::Unrestricted
+    );
+
+    let worktree = crate::test_support::TestWorktree::new("row-750-default-room");
+    let mut sessions = crate::session::SessionService::new(&config);
+    let session = sessions
+        .create_session(worktree.session_request())
+        .expect("default room should be created");
+    let mode = crate::provider::provider_workspace_live_sync_mode_for_session(
+        "claude",
+        &config,
+        Some(&session),
+    );
+    assert_eq!(mode, WorkspaceLiveSyncMode::Unrestricted);
+
+    let mut providers = crate::provider::ProviderProcessService::new();
+    let launch = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "dev-stub",
+        "claude",
+        "default",
+        "sonnet",
+    )
+    .with_workspace_live_sync_mode(mode);
+    let outcome = providers.start_run_provider_only(launch).expect(
+        "default room launch should not be refused when config.toml has discontinued managed sync",
+    );
+    assert!(!outcome.run().requires_workspace_live_sync());
+}
+
+#[test]
 fn workspace_live_sync_policy_rejects_legacy_boolean_aliases() {
     for alias in ["on", "true", "1", "false", "0"] {
         let mut config = DaemonConfig::new("daemon", "machine", "tester");
