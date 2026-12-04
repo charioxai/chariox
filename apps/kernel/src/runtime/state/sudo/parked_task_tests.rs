@@ -1116,13 +1116,17 @@ async fn owner_wait_cancellation_ends_the_wait_without_waking_the_agent_and_the_
             .state,
         "cancelled"
     );
-    assert!(
-        store
-            .agent_inbox(&original.room_id, &original.agent_id, 0)
-            .unwrap()
-            .is_empty(),
-        "nothing wakes the agent"
-    );
+    let inbox = store
+        .agent_inbox(&original.room_id, &original.agent_id, 0)
+        .unwrap();
+    // Nothing wakes the agent: the one row is the notice its next turn carries.
+    assert_eq!(inbox.len(), 1, "{inbox:?}");
+    assert_eq!(inbox[0].kind, "task_cancelled");
+    assert_eq!(inbox[0].payload["wait_task_id"], original.task_id.as_str());
+    assert!(store
+        .agent_work_delivery_front(&original.room_id, &original.agent_id, None)
+        .unwrap()
+        .is_none());
     assert!(!waiting(&f), "the agent no longer has armed waits");
     assert!(
         !f.state

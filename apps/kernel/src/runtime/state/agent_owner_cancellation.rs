@@ -267,6 +267,38 @@ impl KernelRuntimeState {
             _ if declared => "; if work you started for it still runs, stop it",
             _ => "",
         };
+        let notice = format!("The person cancelled your wait on `{}` {what}", wake.label)
+            .trim_end()
+            .replace(" ;", ";");
+        // A yield on the wait still gets the cancel receipt as its wake. Otherwise the receipt
+        // starts no turn, so the notice waits in the inbox as an owner's cancellation does: the
+        // agent's next turn carries it until the agent handles it.
+        let store = &self.owned.durable_state_store;
+        let yield_hears_it = store
+            .agent_task(&wake.task_id)
+            .ok()
+            .flatten()
+            .is_some_and(|task| {
+                task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
+            });
+        if !yield_hears_it {
+            if let Err(error) = store.agent_lifecycle(Operation::Occur(
+                crate::durable_state::agent_lifecycle::occurrence(
+                    &wake.room_id,
+                    &wake.agent_id,
+                    &wake.id,
+                    "owner-cancelled",
+                    "task_cancelled",
+                    serde_json::json!({
+                        "wait_task_id": wake.task_id,
+                        "wait": wake.label,
+                        "message": notice,
+                    }),
+                ),
+            )) {
+                tracing::warn!(%error, wake = %wake.id, "the wait's cancel notice was not kept for the agent's next turn");
+            }
+        }
         self.owned.record_notice_for_agent(
             &wake.room_id,
             None,
@@ -274,9 +306,7 @@ impl KernelRuntimeState {
             self.owned
                 .attachment_store
                 .list_session_attachment_ids(&wake.room_id),
-            format!("The person cancelled your wait on `{}` {what}", wake.label)
-                .trim_end()
-                .replace(" ;", ";"),
+            notice,
         );
     }
 }
