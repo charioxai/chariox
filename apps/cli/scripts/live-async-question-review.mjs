@@ -47,14 +47,14 @@ export async function reviewQuestions({owner,root,until,sleep,capture,record,que
   await record('review-02-finished-counter',idle)
   results.push({finding:'finished wake replay',pass:after-before===0,attempts:after-before})
   await capture(owner.tui,'review-02-busy-after-minute')
-  await until('busy answer task handled',owner.session,s=>s.agent_work?.some(t=>t.task_id===q.asking_task_id&&t.state==='done'),120_000)
+  await until('busy answer task handled',owner.session,s=>s.agent_work?.some(t=>t.work_id===(q.asking_work_id??q.asking_task_id)&&t.state==='completed'),120_000)
 
   }
   if(phase==='all'||phase==='deadline'){
   await owner.tui.send('submit_prompt',{prompt:'Call chariox.request_popup twice, wait:false for both. First title "AMASK review long", message "Ten day deadline", choices [{id:"continue",label:"Continue",reply:"Long answer"}], timeout_sec:864000. Second title "AMASK review unbounded", message "No timeout", same choices, omit timeout_sec. Do not call events.yield or create an explicit wait. End this turn normally with the final text AMASK_LONG_ARMED; automatic question retention is what this drill tests. Leave both questions pending. When later woken, read events.inbox, handle and acknowledge the answers, and finish.'})
   const long=await until('long questions retained',owner.session,s=>{
     const qs=(s.active_interactions??[]).filter(q=>q.title?.startsWith('AMASK review '))
-    return qs.length===2&&s.agent_work?.some(t=>t.task_id===qs[0].asking_task_id&&t.state==='waiting')
+    return qs.length===2&&s.agent_work?.some(t=>t.work_id===(qs[0].asking_work_id??qs[0].asking_task_id)&&t.state==='waiting')
   })
   const questions=long.active_interactions.filter(q=>q.title?.startsWith('AMASK review '))
   const task=taskEvidence(owner,questions[0].asking_task_id)
@@ -68,7 +68,7 @@ export async function reviewQuestions({owner,root,until,sleep,capture,record,que
     await owner.tui.send('interaction_submit',{choiceIndex:0})
     await until('long question answered',owner.session,s=>!(s.active_interactions??[]).some(q=>q.id===question.id))
   }
-  await until('long question answers handled',owner.session,s=>s.agent_work?.some(t=>t.task_id===questions[0].asking_task_id&&t.state==='done'),120_000)
+  await until('long question answers handled',owner.session,s=>s.agent_work?.some(t=>t.work_id===(questions[0].asking_work_id??questions[0].asking_task_id)&&t.state==='completed'),120_000)
 
   }
   if(phase==='all'||phase==='timing'){
@@ -84,7 +84,12 @@ export async function reviewQuestions({owner,root,until,sleep,capture,record,que
     assert.equal(item.answers[0].status,'timed_out')
     assert.equal(item.answers[0].reply,item.wake.detail.title.endsWith(' default')?'AMASK review timed out':null)
   }
-  await until('timer and question outcomes handled',owner.session,s=>s.agent_work?.some(t=>t.task_id===timedWakes[0].task_id&&t.state==='done'),120_000)
+  await until('timer and question outcomes handled',owner.session,s=>{
+    const ids=new Set(timedWakes.map(w=>w.work_id).filter(Boolean))
+    if(ids.size===0||timedWakes.some(w=>!w.work_id))return false
+    const matched=(s.agent_work??[]).filter(t=>ids.has(t.work_id))
+    return matched.length===ids.size&&matched.every(t=>t.state==='completed')
+  },120_000)
   await capture(owner.tui,'review-04-timer-and-question-deadlines')
   await record('review-04-timer-and-question-deadlines',{wakes:timedWakes,questions:timedQuestions})
   report.cells.push({id:'AM-ASK-04',result:'REVIEW PASS',independent_timer:true,default_and_empty_timeout:true})
@@ -119,8 +124,8 @@ export async function reviewQuestions({owner,root,until,sleep,capture,record,que
   await record('review-05-provider-ownership',{candidates:candidates.map(h=>({pid:h.pid,ppid:parents.get(h.pid)})),sleepers,active:active.map(h=>h.pid)})
   assert.equal(active.length,1,'Identify exactly one official Codex ancestor of the busy shell in this owned kernel subtree')
   signalOwnedProcess(active[0],'SIGKILL')
-  const ended=await until('provider failure settlement',owner.session,s=>s.agent_work?.some(t=>t.task_id===failedQuestion.asking_task_id&&t.state!=='working'),90_000)
-  const failedTask=ended.agent_work.find(t=>t.task_id===failedQuestion.asking_task_id)
+  const ended=await until('provider failure settlement',owner.session,s=>s.agent_work?.some(t=>t.work_id===(failedQuestion.asking_work_id??failedQuestion.asking_task_id)&&t.state!=='working'),90_000)
+  const failedTask=ended.agent_work.find(t=>t.work_id===(failedQuestion.asking_work_id??failedQuestion.asking_task_id))
   await capture(owner.tui,'review-05-failed-provider')
   await record('review-05-failure',{task:failedTask,question_pending:ended.active_interactions?.some(q=>q.id===failedQuestion.id),provider_pid:active[0].pid})
   results.push({finding:'provider failure visibility',pass:failedTask.state==='blocked'&&failedTask.reason.startsWith('Provider run failed:')&&ended.active_interactions?.some(q=>q.id===failedQuestion.id),state:failedTask.state,reason:failedTask.reason})

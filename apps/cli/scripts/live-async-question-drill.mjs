@@ -28,6 +28,22 @@ async function until(label, read, predicate = Boolean, timeout = 90_000) {
   throw Error(`Timed out: ${label}`)
 }
 
+export function askingWorkIdOf(card) {
+  return card?.asking_work_id ?? card?.asking_task_id ?? null
+}
+export function hasWorkInState(session, workId, state) {
+  return Boolean(workId) && Boolean(session?.agent_work?.some(t => t.work_id === workId && t.state === state))
+}
+export function deadlineQuestionsCompleted(session) {
+  const wakes = (session?.agent_wakes ?? []).filter(w => w.kind === 'interaction' && w.detail?.title?.startsWith('AMASK deadline '))
+  if (wakes.length !== 2) return false
+  const workIds = new Set(wakes.map(w => w.work_id).filter(Boolean))
+  if (workIds.size === 0 || wakes.some(w => !w.work_id)) return false
+  const matched = (session?.agent_work ?? []).filter(t => workIds.has(t.work_id))
+  return matched.length === workIds.size && matched.every(t => t.state === 'completed')
+}
+
+async function main() {
 if (process.argv[2] === '--deny-only') {
   const [socket, room, interactionId, output] = process.argv.slice(3)
   for (const request of [{GetSessionState:{session_id:room}}, {RespondToInteraction:{session_id:room,interaction_id:interactionId,choice_id:'continue'}}]) {
@@ -186,7 +202,7 @@ try {
     await owner.tui.send('submit_prompt',{prompt:'Call chariox.request_popup with wait:false, title "AMASK delete", message "Deleting the asking agent withdraws this question", choices [{id:"continue",label:"Continue",reply:"AMASK must not default"}], timeout_sec:300, default_on_timeout:"continue". Finish with AMASK_DELETE_ARMED. Do not answer the question.'})
     const s=await until('delete question',owner.session,s=>s.active_interactions?.some(q=>q.title==='AMASK delete'))
     const q=s.active_interactions.find(q=>q.title==='AMASK delete')
-    await until('delete asker waiting',owner.session,s=>s.agent_work?.some(t=>t.task_id===q.asking_task_id&&t.state==='waiting'))
+    await until('delete asker waiting',owner.session,s=>hasWorkInState(s,askingWorkIdOf(q),'waiting'))
     const denialResult=path.join(root,'outside-denied.json')
     const denialCommand=['node',path.join(tree,'apps/cli/scripts/live-async-question-drill.mjs'),'--deny-only',owner.env.CHARIOX_DAEMON_SOCKET,owner.room,q.id,denialResult].map(s=>"'"+s.replaceAll("'","'\\''")+"'").join(' ')
     await follower.tui.send('submit_prompt',{prompt:`Run this exact shell command and wait for it: ${denialCommand}. It must only confirm refusal without a grant; never read owner tokens or state. Finish with AMASK_DENIAL_DONE.`})
@@ -195,7 +211,7 @@ try {
     await until('new work finishes with pending question',async()=>owner.tui.send('snapshot'),s=>assistantText(s).includes('AMASK_PENDING_WORK_DONE'))
     const working=await owner.session()
     assert(working.active_interactions?.some(i=>i.id===q.id))
-    assert(working.agent_work?.some(t=>t.task_id===q.asking_task_id&&t.state==='waiting'))
+    assert(hasWorkInState(working,askingWorkIdOf(q),'waiting'))
     await capture(owner.tui,'10-pending-next-turn')
     await capture(owner.tui,'10-before-delete')
     await owner.tui.send('submit_prompt',{prompt:'/agent delete '+owner.agent})
@@ -213,8 +229,8 @@ try {
   await owner.tui.send('submit_prompt',{prompt:'Use chariox.request_popup with wait:false, title "AMASK primary", message "Choose the next step", one choice {id:"continue",label:"Continue",reply:"AMASK exact outside answer"}, timeout_sec:600. Then call chariox.events.inbox with this turn work_id and origin_prompt_id as a second tool while the question is pending. Finish this turn with AMASK_KEPT_WORKING. Do not block or yield. In a subsequent inbox turn, handle the answer, print AMASK_ANSWER_RECEIVED with the exact reply and attributed answerer, then acknowledge it as handled.'})
   const pending=await until('primary async question',owner.session,s=>(s.active_interactions??[]).some(q=>q.title==='AMASK primary'))
   const question=pending.active_interactions.find(q=>q.title==='AMASK primary')
-  assert(question.asking_task_id)
-  await until('asker finishes while question pending',owner.session,s=>s.agent_work?.some(t=>t.task_id===question.asking_task_id&&t.state==='waiting'))
+  assert(askingWorkIdOf(question))
+  await until('asker finishes while question pending',owner.session,s=>hasWorkInState(s,askingWorkIdOf(question),'waiting'))
   await until('continued work final answer',async()=>owner.tui.send('snapshot'),s=>assistantText(s).includes('AMASK_KEPT_WORKING'))
   await capture(owner.tui,'01-asking-turn-complete')
   report.cells.push({id:'AM-ASK-01',result:'CORE PASS',interaction_id:question.id,asking_task_id:question.asking_task_id})
@@ -244,7 +260,7 @@ try {
   const wake=answered.agent_wakes.find(w=>w.id===question.id)
   assert.equal(wake.fire_count,1)
   assert(!(answered.active_interactions??[]).some(q=>q.id===question.id))
-  await until('primary answer handled',owner.session,s=>s.agent_work?.some(t=>t.task_id===question.asking_task_id&&t.state==='done'))
+  await until('primary answer handled',owner.session,s=>hasWorkInState(s,askingWorkIdOf(question),'completed'))
   const answers=questionAnswers(owner,question.id)
   assert.equal(answers.length,1)
   assert.equal(answers[0].status,'answered')
@@ -266,7 +282,7 @@ try {
     await until('legacy client displays question',async()=>legacy.send('snapshot'),s=>s.interactions?.some(i=>i.id===q.id))
     await capture(legacy,'08-legacy-client-pending')
     await legacy.send('interaction_submit',{choiceIndex:0})
-    await until('legacy answer handled',owner.session,s=>s.agent_work?.some(t=>t.task_id===q.asking_task_id&&t.state==='done'))
+    await until('legacy answer handled',owner.session,s=>hasWorkInState(s,askingWorkIdOf(q),'completed'))
     const receipts=questionAnswers(owner,q.id)
     assert.equal(receipts.length,1);assert.equal(receipts[0].reply,'AMASK legacy answer')
     assert(receipts[0].client_id,'The receipt must identify the trusted terminal connection')
@@ -277,10 +293,7 @@ try {
   await owner.tui.send('submit_prompt',{prompt:'Call chariox.request_popup twice, both wait:false and timeout_sec:10. First title "AMASK deadline default", message "Default deadline", choices [{id:"continue",label:"Continue",reply:"AMASK timeout default"}], default_on_timeout:"continue". Second title "AMASK deadline empty", message "No default deadline", same choices but omit default_on_timeout. Call events.inbox as another tool, then finish with AMASK_DEADLINES_ARMED. When woken, read events.inbox and handle both timed_out answers, report AMASK_DEADLINES_RECEIVED with their status/choice/reply, and acknowledge the handled events.'})
   await until('deadline receipts',owner.session,s=>s.agent_wakes?.filter(w=>w.kind==='interaction'&&w.detail.title?.startsWith('AMASK deadline ')&&w.fire_count===1).length===2,120_000)
   await until('deadline answer turn',async()=>owner.tui.send('snapshot'),s=>assistantText(s).includes('AMASK_DEADLINES_RECEIVED'),120_000)
-  await until('both deadline outcomes handled',owner.session,s=>{
-    const tasks=new Set(s.agent_wakes.filter(w=>w.kind==='interaction'&&w.detail.title?.startsWith('AMASK deadline ')).map(w=>w.task_id))
-    return tasks.size>0&&s.agent_work.filter(t=>tasks.has(t.task_id)).every(t=>t.state==='done')
-  },120_000)
+  await until('both deadline outcomes handled',owner.session,deadlineQuestionsCompleted,120_000)
   await capture(owner.tui,'05-deadline-wake')
   const deadlines=(await owner.session()).agent_wakes.filter(w=>w.kind==='interaction'&&w.detail.title?.startsWith('AMASK deadline '))
   assert.equal(deadlines.length,2)
@@ -306,7 +319,7 @@ try {
   assert(['lost','cancelled'].includes(stopped.state));assert(stopped.summary)
   assert.equal(stopped.next_due_ms??null,null)
   assert(withdrawn.length<=1&&withdrawn.every(r=>r.status==='withdrawn'&&r.reply==null&&r.reason))
-  await until('stopped task cancelled',owner.session,s=>s.agent_work?.some(t=>t.task_id===stopQuestion.asking_task_id&&t.state==='cancelled'))
+  await until('stopped task cancelled',owner.session,s=>hasWorkInState(s,askingWorkIdOf(stopQuestion),'cancelled'))
   await record('07-stop-outcome',{wake:stopped,receipts:withdrawn})
   report.cells.push({id:'AM-ASK-05',result:'CORE PASS',stopped_via:'real TUI Ctrl+C'})
   report.web=report.web_failure?'FAIL (see web-report.json)':process.env.AMASK_WEB_CAPTURE_HELPER?'captured by hosted helper':'NOT RUN (run the hosted web helper at DPR1 and DPR2)'
@@ -331,4 +344,9 @@ try {
   }else report.preserved_failure_state={root,workspace}
   await record('report',report)
   console.log(JSON.stringify({MP:report.MP,cells:report.cells,failure:report.failure??null,web:report.web,cleanup:report.preserved_failure_state?'owned processes stopped; failure state retained for diagnosis':'owned runtime removed'}))
+}
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main()
 }

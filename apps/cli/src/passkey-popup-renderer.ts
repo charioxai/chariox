@@ -127,8 +127,27 @@ export function createPasskeyPopupRenderer(renderer: CliRenderer, actions: {
         return
       }
       box.height = dimensions.height
-      const top = Math.max(1, Math.floor(dimensions.height / 5))
       const width = Math.min(POPUP_WIDTH, dimensions.width - 4)
+      const prompt = view.prompt
+      const showDetails = Boolean(view.detailsOpen)
+      const safe = (value: string) => value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "")
+      const secret = prompt.kind === "vault_secret"
+      const installing = prompt.kind === "app_install" ? prompt : null
+      const access = prompt.kind === "access_grant" || prompt.kind === "access_extension"
+      const kernelAccess = (access || secret) && prompt.session_id === "kernel-access"
+      const showKind = !access || view.count > 1
+      const summary = installing?.app_install ? appInstallSummary(installing.app_install) : null
+      const sudoExpanded = Boolean(prompt.sudo_request && showDetails && !summary)
+      const sudoScope = prompt.sudo_request ? (prompt.message.split(/\n\n/)[0] ?? prompt.message) : ""
+      const sudoPinnedRows = sudoExpanded
+        ? (showKind ? 1 : 0) + rows(prompt.title || "Critical approval", width - 4) + rows(sudoScope, width - 4)
+        : 0
+      const sudoFixedRows = 16 + sudoPinnedRows + (view.error ? 1 + rows(view.error, width - 4) : 0)
+      const sudoDetailsHeight = sudoExpanded ? Math.max(2, Math.min(7, dimensions.height - 2 - sudoFixedRows)) : 0
+      const defaultTop = Math.max(1, Math.floor(dimensions.height / 5))
+      const top = sudoExpanded
+        ? Math.max(1, Math.min(defaultTop, Math.floor((dimensions.height - (sudoFixedRows + sudoDetailsHeight)) / 2)))
+        : defaultTop
       const scrim = new BoxRenderable(renderer, {
         position: "absolute", left: 0, top: 0, width: dimensions.width, height: dimensions.height,
         alignItems: "center", paddingTop: top, backgroundColor: RGBA.fromInts(0, 0, 0, 150),
@@ -147,44 +166,45 @@ export function createPasskeyPopupRenderer(renderer: CliRenderer, actions: {
         return node
       }
       const header = new BoxRenderable(renderer, { flexDirection: "row", justifyContent: "space-between", flexShrink: 0 })
-      const secret = view.prompt?.kind === "vault_secret"
-      const installing = view.prompt?.kind === "app_install" ? view.prompt : null
       header.add(text(secret ? "Chariox Vault" : installing ? "Chariox App" : "Chariox passkey", { bold: true }))
       header.add(text("Esc hides", { muted: true }))
       panel.add(header)
-      const prompt = view.prompt
-      const showDetails = Boolean(view.detailsOpen)
-      const safe = (value: string) => value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "")
-      // The request scrolls when the terminal is too short for all of it.
-      const fixedRows = (view.prompt?.kind === "app_install" ? 9 : 15) + (prompt.sudo_request ? 2 : 0) + (showDetails ? 8 : 0) + (view.error ? 2 : 0)
-      const access = prompt.kind === "access_grant" || prompt.kind === "access_extension"
-      const kernelAccess = (access || secret) && prompt.session_id === "kernel-access"
-      const showKind = !access || view.count > 1
-      const summary = installing?.app_install ? appInstallSummary(installing.app_install) : null
-      const wanted = summary
-        ? 3 + rows(summary.detail, width - 5) + summary.access.reduce((count, line) => count + rows(`• ${line}`, width - 5), 0)
-        : (prompt.sudo_request ? 5 : 0) + (showKind ? 2 : 1) + rows(prompt.title || "Critical approval", width - 5) + rows(prompt.message, width - 5)
-      body = new ScrollBoxRenderable(renderer, {
-        height: Math.max(2, Math.min(wanted, dimensions.height - top - 1 - fixedRows)),
-        flexShrink: 0, scrollY: true, scrollX: false,
-      })
-      if (summary) {
-        // The kernel's review, never its raw JSON: what the App is and what it can reach.
-        body.add(text(safe(summary.heading), { accent: true, bold: true }))
-        if (summary.detail) body.add(text(safe(summary.detail)))
-        body.add(text("It can:", { muted: true }))
-        for (const line of summary.access) body.add(text(`• ${safe(line)}`))
-      } else if (showKind) body.add(text(`${prompt.kind === "critical_approval" ? "Critical approval" : prompt.kind === "sudo" ? "Sudo window" : secret ? "Vault value" : "External agent access"}${view.count > 1 ? ` · ${view.index + 1} of ${view.count}` : ""}`, { muted: true }))
-      if (!summary) {
-        body.add(text(prompt.title || "Critical approval", { accent: true, bold: true }))
-        body.add(text(prompt.message))
+      const kindLabel = `${prompt.kind === "critical_approval" ? "Critical approval" : prompt.kind === "sudo" ? "Sudo window" : secret ? "Vault value" : "External agent access"}${view.count > 1 ? ` · ${view.index + 1} of ${view.count}` : ""}`
+      if (sudoExpanded) {
+        // Keep sudo scope and lifetime pinned while expanded request details scroll.
+        section(
+          ...(showKind ? [text(kindLabel, { muted: true })] : []),
+          text(prompt.title || "Critical approval", { accent: true, bold: true }),
+          text(sudoScope),
+        )
+      } else {
+        // The request scrolls when the terminal is too short for all of it.
+        const fixedRows = (prompt.kind === "app_install" ? 9 : 15) + (prompt.sudo_request ? 2 : 0) + (view.error ? 2 : 0)
+        const wanted = summary
+          ? 3 + rows(summary.detail, width - 5) + summary.access.reduce((count, line) => count + rows(`• ${line}`, width - 5), 0)
+          : (prompt.sudo_request ? 5 : 0) + (showKind ? 2 : 1) + rows(prompt.title || "Critical approval", width - 5) + rows(prompt.message, width - 5)
+        body = new ScrollBoxRenderable(renderer, {
+          height: Math.max(2, Math.min(wanted, dimensions.height - top - 1 - fixedRows)),
+          flexShrink: 0, scrollY: true, scrollX: false,
+        })
+        if (summary) {
+          // The kernel's review, never its raw JSON: what the App is and what it can reach.
+          body.add(text(safe(summary.heading), { accent: true, bold: true }))
+          if (summary.detail) body.add(text(safe(summary.detail)))
+          body.add(text("It can:", { muted: true }))
+          for (const line of summary.access) body.add(text(`• ${safe(line)}`))
+        } else if (showKind) body.add(text(kindLabel, { muted: true }))
+        if (!summary) {
+          body.add(text(prompt.title || "Critical approval", { accent: true, bold: true }))
+          body.add(text(prompt.message))
+        }
+        if (prompt.sudo_request) {
+          const sudo = prompt.sudo_request
+          body.add(text(`Agent: ${safe(sudo.agent_name)} · Session: ${safe(sudo.session_name)}`))
+          body.add(text(`“${safe(sudo.task_summary)}”`))
+        }
+        panel.add(body)
       }
-      if (prompt.sudo_request) {
-        const sudo = prompt.sudo_request
-        body.add(text(`Agent: ${safe(sudo.agent_name)} · Session: ${safe(sudo.session_name)}`))
-        body.add(text(`“${safe(sudo.task_summary)}”`))
-      }
-      panel.add(body)
       if (!installing) {
         countdownText = text(countdown, {muted: true})
         section(countdownText)
@@ -197,8 +217,8 @@ export function createPasskeyPopupRenderer(renderer: CliRenderer, actions: {
         })
         section(toggle)
         if (showDetails) {
-          const details = new ScrollBoxRenderable(renderer, {height: Math.max(2, Math.min(7, dimensions.height - top - 23)), flexShrink: 0, scrollY: true, scrollX: false})
-          details.add(text(safe(`Request:\n${sudo.task}\nSession ID: ${prompt.session_id}\n${prompt.requester ? `PID: ${prompt.requester.pid}\nExecutable: ${prompt.requester.executable}\n` : ""}${sudo.grant_id ? `Grant ID: ${sudo.grant_id}\n` : ""}Terminal ID: ${sudo.terminal_id}`)))
+          const details = new ScrollBoxRenderable(renderer, {height: sudoExpanded ? sudoDetailsHeight : Math.max(2, Math.min(7, dimensions.height - top - 23)), flexShrink: 0, scrollY: true, scrollX: false})
+          details.add(text(safe(`Request:\n${sudo.task}\nAgent: ${sudo.agent_name} · Session: ${sudo.session_name}\nSession ID: ${prompt.session_id}\n${prompt.requester ? `PID: ${prompt.requester.pid}\nExecutable: ${prompt.requester.executable}\n` : ""}${sudo.grant_id ? `Grant ID: ${sudo.grant_id}\n` : ""}Terminal ID: ${sudo.terminal_id}`)))
           panel.add(details)
           body = details // PageUp/PageDown scroll the expanded details.
         }
