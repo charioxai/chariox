@@ -294,7 +294,13 @@ impl KernelRuntimeState {
                 operation_id: binding.operation_id.clone(), target_kernel_id: binding.target_kernel_id.clone(),
                 target_key_thumbprint: binding.target_key_thumbprint.clone(), replace: binding.replace,
             }}, Duration::from_secs(140),
-        ).await.map_err(|_| failure("provider_account_copy_unavailable"))?;
+        ).await.map_err(|error| {
+            crate::provider_account_copy::peer_request_failure(
+                &error,
+                None,
+                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+            )
+        })?;
         match response {
             RelayPeerResponse::ProviderAccountCopyInstalled { receipt }
                 if receipt == ProviderAccountCopyReceipt::installed(&binding) =>
