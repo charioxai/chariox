@@ -7,7 +7,10 @@ use serde_json::json;
 
 use super::permission_prompt::{insert_run_for_request, rpc};
 use super::*;
-use crate::local::{KernelResourceWatch, LocalDaemonRequest, SyncPersonDocRequest};
+use crate::local::{
+    KernelResourceWatch, LocalDaemonRequest, ReadPersonAssetRequest, SyncPersonDocRequest,
+    WritePersonAssetRequest,
+};
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::transport::kernel_protocol::KernelEvent;
 use crate::transport::kernel_resource_feed::{
@@ -115,6 +118,48 @@ impl Kernel {
 
     async fn entries(&self) -> Vec<Value> {
         self.sync(vec![]).await
+    }
+
+    async fn write_asset(&self, bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        let sha256 = format!("{:x}", Sha256::digest(bytes));
+        let request = LocalDaemonRequest::WritePersonAsset(WritePersonAssetRequest {
+            sha256: sha256.clone(),
+            size: bytes.len() as u64,
+            offset: 0,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        });
+        let command = KernelCommand::from_local_request_with_caller(
+            format!("write-asset-{}", rand::random::<u64>()),
+            KernelCommandSource::RelayClient,
+            owner_client(),
+            None,
+            None,
+            &request,
+        );
+        self.router.dispatch(command, request).await.unwrap();
+        sha256
+    }
+
+    async fn read_asset(&self, sha256: &str) -> Option<Vec<u8>> {
+        use base64::Engine as _;
+        let request = LocalDaemonRequest::ReadPersonAsset(ReadPersonAssetRequest {
+            sha256: sha256.to_owned(),
+            offset: 0,
+        });
+        let command = KernelCommand::from_local_request_with_caller(
+            format!("read-asset-{}", rand::random::<u64>()),
+            KernelCommandSource::RelayClient,
+            owner_client(),
+            None,
+            None,
+            &request,
+        );
+        let answer = self.router.dispatch(command, request).await.ok()?;
+        let answer = serde_json::to_value(answer).unwrap();
+        let data = answer["PersonAssetChunk"]["data_base64"].as_str()?;
+        base64::engine::general_purpose::STANDARD.decode(data).ok()
     }
 }
 
@@ -396,7 +441,7 @@ async fn a_room_members_agent_is_not_offered_the_tools_and_is_refused_not_owner(
                 .count()
         }
     };
-    assert_eq!(listed(OWNER).await, 6);
+    assert_eq!(listed(OWNER).await, 8);
     assert_eq!(listed(MEMBER).await, 0);
     for (tool, arguments) in [
         ("chariox.appearance_read", json!({})),
@@ -404,10 +449,418 @@ async fn a_room_members_agent_is_not_offered_the_tools_and_is_refused_not_owner(
             "chariox.appearance_set",
             json!({"tokens": {"accent": "#00ff00"}}),
         ),
+        (
+            "chariox.appearance_export",
+            json!({"path": "/tmp/never-written.chariox-theme"}),
+        ),
+        (
+            "chariox.appearance_import",
+            json!({"path": "/tmp/never-read.chariox-theme"}),
+        ),
     ] {
         let (ok, refused) = kernel.call(MEMBER, tool, arguments).await;
         assert!(!ok);
         assert_eq!(refused["code"], "not_owner", "{tool}");
     }
     assert!(kernel.entries().await.is_empty());
+}
+
+/// Minimal valid ZIP builder (STORE or DEFLATE) for independent test fixtures.
+fn build_test_zip(entries: &[(&str, &[u8], Option<u32>)]) -> Vec<u8> {
+    use flate2::{write::DeflateEncoder, Compression, Crc};
+    use std::io::Write as _;
+
+    let mut archive = Vec::new();
+    let mut central = Vec::new();
+    for (name, data, override_uncompressed_len) in entries {
+        let mut crc = Crc::new();
+        crc.update(data);
+        let crc32 = crc.sum();
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(data).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let (method, payload) = if compressed.len() < data.len() {
+            (8u16, compressed)
+        } else {
+            (0u16, data.to_vec())
+        };
+        let uncompressed_size = override_uncompressed_len.unwrap_or(data.len() as u32);
+        let local_offset = archive.len() as u32;
+        let name_bytes = name.as_bytes();
+
+        archive.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        archive.extend_from_slice(&20u16.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&method.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&crc32.to_le_bytes());
+        archive.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        archive.extend_from_slice(&uncompressed_size.to_le_bytes());
+        archive.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(name_bytes);
+        archive.extend_from_slice(&payload);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc32.to_le_bytes());
+        central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        central.extend_from_slice(&uncompressed_size.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let central_offset = archive.len() as u32;
+    let central_size = central.len() as u32;
+    archive.extend_from_slice(&central);
+    archive.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    archive.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    archive.extend_from_slice(&central_size.to_le_bytes());
+    archive.extend_from_slice(&central_offset.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive
+}
+
+#[tokio::test]
+async fn appearance_export_and_import_round_trip_theme_with_assets_and_non_colliding_id() {
+    let source = kernel();
+    let png = vec![
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ];
+    let woff2 = b"wOF2\x00\x01\x00\x00font-data".to_vec();
+    let cursor_png = vec![
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0e,
+    ];
+    let tile_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#.to_vec();
+
+    let png_hash = source.write_asset(&png).await;
+    let woff2_hash = source.write_asset(&woff2).await;
+    let cursor_hash = source.write_asset(&cursor_png).await;
+    let tile_hash = source.write_asset(&tile_svg).await;
+
+    source
+        .sync(vec![
+            json!({"by": "you", "op": "add", "path": "themes.aurora", "stamp": {"ms": 1000, "n": 0, "r": "00000000000000aa"}}),
+            by_person("themes.aurora.name", json!("Aurora"), 1001),
+            by_person("themes.aurora.base", json!("dark"), 1002),
+            by_person("themes.aurora.tokens.global.accent", json!("#7aa2f7"), 1003),
+            by_person(
+                "themes.aurora.tokens.global.background-image",
+                json!({"sha256": png_hash, "size": png.len(), "type": "image/png"}),
+                1004,
+            ),
+            by_person(
+                "themes.aurora.tokens.services.panes.keyword",
+                json!("#ff79c6"),
+                1005,
+            ),
+            by_person(
+                "themes.aurora.assets.fonts.inter",
+                json!({"family": "Inter", "file": {"sha256": woff2_hash, "size": woff2.len(), "type": "font/woff2"}, "weight": "400 700"}),
+                1006,
+            ),
+            by_person(
+                "themes.aurora.assets.cursors.action",
+                json!({"file": {"sha256": cursor_hash, "size": cursor_png.len(), "type": "image/png"}, "hotspot": [6, 2]}),
+                1007,
+            ),
+            by_person(
+                "themes.aurora.assets.tiles.files",
+                json!({"sha256": tile_hash, "size": tile_svg.len(), "type": "image/svg+xml"}),
+                1008,
+            ),
+            by_person("appearance.active", json!("aurora"), 1009),
+        ])
+        .await;
+
+    let export_path = source._root.path().join("aurora.chariox-theme");
+    let (ok, exported) = source
+        .call(
+            OWNER,
+            "chariox.appearance_export",
+            json!({"path": export_path.to_string_lossy()}),
+        )
+        .await;
+    assert!(ok, "{exported}");
+    assert_eq!(exported["theme_id"], "aurora");
+    assert_eq!(exported["assets"], 4);
+    let zip_bytes = std::fs::read(&export_path).expect("exported zip must exist");
+    assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+
+    // Import into a fresh kernel: gets id "aurora", stores every blob by sha256, resolves identically.
+    let target = kernel();
+    let (ok, imported) = target
+        .call(
+            OWNER,
+            "chariox.appearance_import",
+            json!({"path": export_path.to_string_lossy()}),
+        )
+        .await;
+    assert!(ok, "{imported}");
+    assert_eq!(imported["id"], "aurora");
+    assert!(imported["note"].as_str().unwrap().ends_with(SAVED));
+
+    let target_entries = target.entries().await;
+    assert!(
+        target_entries
+            .iter()
+            .any(|entry| entry["op"] == "add" && entry["path"] == "themes.aurora"),
+        "import must emit op:add on themes.<id>: {target_entries:?}"
+    );
+    assert_eq!(target.read_asset(&png_hash).await, Some(png.clone()));
+    assert_eq!(target.read_asset(&woff2_hash).await, Some(woff2.clone()));
+    assert_eq!(
+        target.read_asset(&cursor_hash).await,
+        Some(cursor_png.clone())
+    );
+    assert_eq!(target.read_asset(&tile_hash).await, Some(tile_svg.clone()));
+
+    let (_, source_read) = source
+        .call(OWNER, "chariox.appearance_read", json!({}))
+        .await;
+    let (_, target_read) = target
+        .call(OWNER, "chariox.appearance_read", json!({}))
+        .await;
+    assert_eq!(
+        target_read["themes"]["own"]["aurora"],
+        source_read["themes"]["own"]["aurora"]
+    );
+
+    // Importing again into the same kernel allocates a non-colliding slug ("aurora-2").
+    let (ok, second) = target
+        .call(
+            OWNER,
+            "chariox.appearance_import",
+            json!({"path": export_path.to_string_lossy()}),
+        )
+        .await;
+    assert!(ok, "{second}");
+    assert_eq!(second["id"], "aurora-2");
+
+    // Exporting a built-in theme ("nord") and importing it allocates a non-colliding own slug ("nord-2").
+    let nord_path = source._root.path().join("nord.chariox-theme");
+    let (ok, nord_exported) = source
+        .call(
+            OWNER,
+            "chariox.appearance_export",
+            json!({"path": nord_path.to_string_lossy(), "theme_id": "nord"}),
+        )
+        .await;
+    assert!(ok, "{nord_exported}");
+    let (ok, nord_imported) = target
+        .call(
+            OWNER,
+            "chariox.appearance_import",
+            json!({"path": nord_path.to_string_lossy()}),
+        )
+        .await;
+    assert!(ok, "{nord_imported}");
+    assert_eq!(nord_imported["id"], "nord-2");
+}
+
+#[tokio::test]
+async fn appearance_export_fails_clearly_naming_missing_asset_hashes() {
+    let kernel = kernel();
+    let missing_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    kernel
+        .sync(vec![
+            json!({"by": "you", "op": "add", "path": "themes.missing", "stamp": {"ms": 1000, "n": 0, "r": "00000000000000aa"}}),
+            by_person("themes.missing.name", json!("Missing"), 1001),
+            by_person("themes.missing.base", json!("dark"), 1002),
+            by_person(
+                "themes.missing.assets.tiles.files",
+                json!({"sha256": missing_hash, "size": 128, "type": "image/svg+xml"}),
+                1003,
+            ),
+        ])
+        .await;
+    let export_path = kernel._root.path().join("missing.chariox-theme");
+    let (ok, refused) = kernel
+        .call(
+            OWNER,
+            "chariox.appearance_export",
+            json!({"path": export_path.to_string_lossy(), "theme_id": "missing"}),
+        )
+        .await;
+    assert!(!ok, "{refused}");
+    let joined = format!("{refused}");
+    assert!(joined.contains(missing_hash), "{refused}");
+    assert!(!export_path.exists(), "failed export must write no zip");
+}
+
+#[tokio::test]
+async fn appearance_import_from_url_downloads_once_and_stores_no_address() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let tile_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><circle cx="4" cy="4" r="3"/></svg>"#;
+    let theme_json = serde_json::to_vec(&json!({
+        "schema": 1,
+        "id": "sunset",
+        "name": "Sunset",
+        "base": "light",
+        "tokens": { "global": { "accent": "#e07a5f" } },
+        "assets": { "tiles": { "files": "tiles/files.svg" } }
+    }))
+    .unwrap();
+    let zip = build_test_zip(&[
+        ("theme.json", &theme_json, None),
+        ("tiles/files.svg", tile_svg, None),
+    ]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = zip.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = socket.read(&mut buf).await;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            served.len()
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        socket.write_all(&served).await.unwrap();
+    });
+
+    let kernel = kernel();
+    let url = format!("http://{addr}/sunset.chariox-theme");
+    let (ok, imported) = kernel
+        .call(OWNER, "chariox.appearance_import", json!({"url": url}))
+        .await;
+    server.await.unwrap();
+    assert!(ok, "{imported}");
+    assert_eq!(imported["id"], "sunset");
+    assert!(imported["note"].as_str().unwrap().ends_with(SAVED));
+
+    let entries = kernel.entries().await;
+    let serialized = serde_json::to_string(&entries).unwrap();
+    assert!(
+        !serialized.contains("http://") && !serialized.contains("127.0.0.1"),
+        "no web address may remain in the person doc: {serialized}"
+    );
+    let tile_hash = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(tile_svg))
+    };
+    assert_eq!(kernel.read_asset(&tile_hash).await, Some(tile_svg.to_vec()));
+}
+
+#[tokio::test]
+async fn appearance_import_atomically_refuses_bad_theme_listing_every_problem() {
+    let kernel = kernel();
+    let good_png = vec![
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ];
+    let good_png_hash = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&good_png))
+    };
+    let fake_exe_as_png = vec![0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00];
+    let bad_svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
+    let oversized_len = (crate::local::PERSON_ASSET_MAX_BYTES + 1) as u32;
+
+    let theme_json = serde_json::to_vec(&json!({
+        "schema": 1,
+        "id": "bad-theme",
+        "name": "Bad Theme",
+        "base": "dark",
+        "tokens": {
+            "global": {
+                "sparkle": "#ffffff",
+                "accent": "url(https://evil.example/a.png)",
+                "background-image": "background.png"
+            }
+        },
+        "assets": {
+            "tiles": {
+                "good": "tiles/good.png",
+                "evil": "tiles/evil.svg",
+                "huge": "tiles/huge.png"
+            }
+        }
+    }))
+    .unwrap();
+    let bad_zip = build_test_zip(&[
+        ("theme.json", &theme_json, None),
+        ("background.png", &fake_exe_as_png, None),
+        ("tiles/good.png", &good_png, None),
+        ("tiles/evil.svg", bad_svg, None),
+        ("tiles/huge.png", &good_png, Some(oversized_len)),
+    ]);
+    let bad_path = kernel._root.path().join("bad.chariox-theme");
+    std::fs::write(&bad_path, &bad_zip).unwrap();
+
+    let (ok, refused) = kernel
+        .call(
+            OWNER,
+            "chariox.appearance_import",
+            json!({"path": bad_path.to_string_lossy()}),
+        )
+        .await;
+    assert!(!ok, "{refused}");
+    assert_eq!(refused["code"], "refused");
+    let problems: Vec<&str> = refused["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let joined = problems.join("\n");
+    assert!(
+        joined.contains("sparkle"),
+        "must name unknown token: {joined}"
+    );
+    assert!(joined.contains("accent"), "must name url() token: {joined}");
+    assert!(
+        joined.contains("Windows executable"),
+        "must name renamed .exe as .png: {joined}"
+    );
+    assert!(
+        joined.to_lowercase().contains("script"),
+        "must name SVG <script>: {joined}"
+    );
+    assert!(
+        joined.contains("64 MiB") || joined.contains(&oversized_len.to_string()),
+        "must name >64 MiB asset: {joined}"
+    );
+    // Atomic: NOTHING written to person doc or PersonAssetStore (even the valid good.png!).
+    assert!(kernel.entries().await.is_empty());
+    assert!(
+        kernel.read_asset(&good_png_hash).await.is_none(),
+        "valid sibling asset must not be stored when import is refused"
+    );
+}
+
+#[tokio::test]
+async fn appearance_export_and_import_are_deferred_not_upfront_for_claude() {
+    let kernel = kernel();
+    let tools = rpc(&kernel.router, OWNER, "tools/list", json!({})).await["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for name in ["chariox.appearance_export", "chariox.appearance_import"] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} must be listed for owner's agent"));
+        assert_ne!(
+            tool["_meta"]["anthropic/alwaysLoad"], true,
+            "{name} must stay deferred/on-demand"
+        );
+    }
 }
