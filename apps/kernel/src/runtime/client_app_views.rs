@@ -1,5 +1,5 @@
-//! MP-08/09/10/11: bounded delivery leases and owner-authenticated Desktop App Vault fill,
-//! without a worker or managed activity fence.
+//! MP-08/09/10/11: bounded asset-delivery leases (`client-app-*`) and owner-authenticated
+//! Desktop App Vault fill bound to the live native user view (`user-app-*`).
 use crate::{
     config::{UserCredentialSourceConfig, UserCredentialVaultConfig},
     credential::CharioxCredentialRegistry,
@@ -9,8 +9,12 @@ use crate::{
         ClientAppViewRequest as Request, ClientAppViewResponse as Response, ClientAppViewTrust,
         VaultPassphrase,
     },
-    runtime::client_app_view_vault::{
-        AppViewVaultError, AppViewVaultScope, ClientAppViewVaultRegistry, OwnerVaultFillRequest,
+    runtime::{
+        app_views::AppViewBinding,
+        client_app_view_vault::{
+            AppViewVaultError, AppViewVaultScope, ClientAppViewVaultRegistry, OwnerVaultFillRequest,
+        },
+        user_app_views::UserAppViews,
     },
     secret::{is_chariox_vault_locked_error, RuntimeSecretService},
 };
@@ -45,13 +49,15 @@ impl Drop for Delivery {
 #[derive(Clone, Default)]
 pub(crate) struct ClientAppViews {
     deliveries: Arc<Mutex<BTreeMap<String, Arc<Delivery>>>>,
+    user_views: UserAppViews,
     vault: ClientAppViewVaultRegistry,
 }
 
 impl ClientAppViews {
-    pub(crate) fn new(vault: ClientAppViewVaultRegistry) -> Self {
+    pub(crate) fn new(user_views: UserAppViews, vault: ClientAppViewVaultRegistry) -> Self {
         Self {
             deliveries: Arc::new(Mutex::new(BTreeMap::new())),
+            user_views,
             vault,
         }
     }
@@ -63,16 +69,44 @@ impl ClientAppViews {
         owner: &str,
         request: Request,
     ) -> Result<Response, Error> {
-        if let Request::Open { installation_id } = request {
-            return self.open(store, owner, &installation_id);
+        match request {
+            Request::Open { installation_id } => self.open(store, owner, &installation_id),
+            Request::RegisterVaultField {
+                view_id,
+                field_name,
+                field_kind,
+            } => self.register_vault_field(store, owner, view_id, field_name, field_kind),
+            Request::FillVaultField {
+                view_id,
+                field_handle,
+                vault_credential_id,
+                filling_agent_id,
+            } => self.fill_vault_field(
+                store,
+                vault_config,
+                owner,
+                view_id,
+                field_handle,
+                vault_credential_id,
+                filling_agent_id,
+            ),
+            request => self.handle_delivery(store, owner, request),
         }
+    }
+
+    fn handle_delivery(
+        &self,
+        store: &DurableKernelStateStore,
+        owner: &str,
+        request: Request,
+    ) -> Result<Response, Error> {
         let id = match &request {
             Request::Read { view_id, .. }
             | Request::Check { view_id }
-            | Request::Close { view_id }
-            | Request::RegisterVaultField { view_id, .. }
-            | Request::FillVaultField { view_id, .. } => view_id,
-            Request::Open { .. } => unreachable!(),
+            | Request::Close { view_id } => view_id,
+            Request::Open { .. }
+            | Request::RegisterVaultField { .. }
+            | Request::FillVaultField { .. } => unreachable!(),
         };
         let view = self
             .deliveries
@@ -116,89 +150,158 @@ impl ClientAppViews {
                 view_id,
                 generation: view.descriptor.generation.clone(),
             }),
-            Request::RegisterVaultField {
-                view_id,
-                field_name,
-                field_kind,
-            } => {
-                let scope = AppViewVaultScope {
-                    owner_id: owner.to_owned(),
-                    installation_id: view.descriptor.installation_id.clone(),
-                    view_id: view_id.clone(),
-                    generation: view.generation,
-                };
-                let registered = self
-                    .vault
-                    .register_field_handle(&scope, &field_name, field_kind)
-                    .map_err(map_vault_error)?;
-                self.check(store, owner, &view_id, &view)?;
-                Ok(Response::VaultFieldRegistered {
-                    view_id,
-                    installation_id: registered.installation_id,
-                    generation: registered.generation.to_string(),
-                    field_handle: registered.field_handle,
-                    field_name: registered.field_name,
-                    field_kind: registered.field_kind,
-                })
-            }
-            Request::FillVaultField {
-                view_id,
-                field_handle,
-                vault_credential_id,
-                filling_agent_id,
-            } => {
-                if let Some(agent_id) = filling_agent_id.as_deref() {
-                    if agent_id.trim().is_empty()
-                        || agent_id.len() > 128
-                        || agent_id.chars().any(char::is_control)
-                    {
-                        return Err(Error::InvalidRequest);
-                    }
-                }
-                let scope = AppViewVaultScope {
-                    owner_id: owner.to_owned(),
-                    installation_id: view.descriptor.installation_id.clone(),
-                    view_id: view_id.clone(),
-                    generation: view.generation,
-                };
-                // Fail closed before reading the Vault if the handle does not match this view/generation.
-                self.vault
-                    .validate_handle_for_scope(&scope, &field_handle)
-                    .map_err(map_vault_error)?;
-                let activity_note = match filling_agent_id.as_deref() {
-                    Some(agent_id) => format!(
-                        "Filled into App view {} for agent {agent_id}",
-                        view.descriptor.installation_id
-                    ),
-                    None => format!("Filled into App view {}", view.descriptor.installation_id),
-                };
-                let secret =
-                    resolve_owner_vault_secret(vault_config, &vault_credential_id, &activity_note)?;
-                let delivery = self
-                    .vault
-                    .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
-                        owner_id: owner,
-                        field_handle: &field_handle,
-                        vault_credential_id: &vault_credential_id,
-                        resolved_secret_value: secret.as_str(),
-                        filling_agent_id: filling_agent_id.as_deref(),
-                    })
-                    .map_err(map_vault_error)?;
-                // Recheck active binding/lease so a concurrent Close/uninstall/revocation cannot leak a fill.
-                self.check(store, owner, &view_id, &view)?;
-                let payload = delivery.owner_chrome_payload;
-                Ok(Response::VaultFieldFilled {
-                    view_id,
-                    installation_id: payload.installation_id.clone(),
-                    generation: payload.generation.to_string(),
-                    field_handle: payload.field_handle.clone(),
-                    field_name: payload.field_name.clone(),
-                    secret_value: VaultPassphrase::new(payload.secret_value()),
-                    claimed_agent_input: payload.attribution.claimed_agent_input,
-                    filling_agent_id: payload.attribution.filling_agent_id,
-                })
-            }
             _ => unreachable!(),
+        }
+    }
+
+    fn register_vault_field(
+        &self,
+        store: &DurableKernelStateStore,
+        owner: &str,
+        view_id: String,
+        field_name: String,
+        field_kind: crate::local::ClientAppViewVaultFieldKind,
+    ) -> Result<Response, Error> {
+        let (binding, user_view) = self
+            .user_views
+            .get(owner, &view_id)
+            .ok_or(Error::NotFound)?;
+        if user_view.browser.is_some() {
+            return Err(Error::InvalidRequest);
+        }
+        self.check_user_view_vault_binding(store, owner, &view_id, &binding)?;
+        let scope = AppViewVaultScope {
+            owner_id: owner.to_owned(),
+            installation_id: binding.installation.clone(),
+            view_id: view_id.clone(),
+            generation: binding.generation,
+        };
+        let registered = self
+            .vault
+            .register_field_handle(&scope, &field_name, field_kind)
+            .map_err(map_vault_error)?;
+        self.check_user_view_vault_binding(store, owner, &view_id, &binding)?;
+        self.user_views
+            .renew(owner, &view_id, tokio::time::Instant::now());
+        Ok(Response::VaultFieldRegistered {
+            view_id,
+            installation_id: registered.installation_id,
+            generation: registered.generation.to_string(),
+            field_handle: registered.field_handle,
+            field_name: registered.field_name,
+            field_kind: registered.field_kind,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_vault_field(
+        &self,
+        store: &DurableKernelStateStore,
+        vault_config: &UserCredentialVaultConfig,
+        owner: &str,
+        view_id: String,
+        field_handle: String,
+        vault_credential_id: String,
+        filling_agent_id: Option<String>,
+    ) -> Result<Response, Error> {
+        if let Some(agent_id) = filling_agent_id.as_deref() {
+            if agent_id.trim().is_empty()
+                || agent_id.len() > 128
+                || agent_id.chars().any(char::is_control)
+            {
+                return Err(Error::InvalidRequest);
+            }
+        }
+        let (binding, user_view) = self
+            .user_views
+            .get(owner, &view_id)
+            .ok_or(Error::NotFound)?;
+        if user_view.browser.is_some() {
+            return Err(Error::InvalidRequest);
+        }
+        self.check_user_view_vault_binding(store, owner, &view_id, &binding)?;
+        let scope = AppViewVaultScope {
+            owner_id: owner.to_owned(),
+            installation_id: binding.installation.clone(),
+            view_id: view_id.clone(),
+            generation: binding.generation,
+        };
+        // Fail closed before reading the Vault if the handle does not match this view/generation.
+        self.vault
+            .validate_handle_for_scope(&scope, &field_handle)
+            .map_err(map_vault_error)?;
+        let activity_note = match filling_agent_id.as_deref() {
+            Some(agent_id) => format!(
+                "Filled into App view {} for agent {agent_id}",
+                binding.installation
+            ),
+            None => format!("Filled into App view {}", binding.installation),
+        };
+        let secret =
+            resolve_owner_vault_secret(vault_config, &vault_credential_id, &activity_note)?;
+        let delivery = self
+            .vault
+            .resolve_fill_for_owner_delivery(OwnerVaultFillRequest {
+                owner_id: owner,
+                field_handle: &field_handle,
+                vault_credential_id: &vault_credential_id,
+                resolved_secret_value: secret.as_str(),
+                filling_agent_id: filling_agent_id.as_deref(),
+            })
+            .map_err(map_vault_error)?;
+        // Recheck active binding/lease so a concurrent Close/uninstall/revocation cannot leak a fill.
+        self.check_user_view_vault_binding(store, owner, &view_id, &binding)?;
+        self.user_views
+            .renew(owner, &view_id, tokio::time::Instant::now());
+        let payload = delivery.owner_chrome_payload;
+        Ok(Response::VaultFieldFilled {
+            view_id,
+            installation_id: payload.installation_id.clone(),
+            generation: payload.generation.to_string(),
+            field_handle: payload.field_handle.clone(),
+            field_name: payload.field_name.clone(),
+            secret_value: VaultPassphrase::new(payload.secret_value()),
+            claimed_agent_input: payload.attribution.claimed_agent_input,
+            filling_agent_id: payload.attribution.filling_agent_id,
+        })
+    }
+
+    fn check_user_view_vault_binding(
+        &self,
+        store: &DurableKernelStateStore,
+        owner: &str,
+        view_id: &str,
+        binding: &AppViewBinding,
+    ) -> Result<(), Error> {
+        let live_view = self.user_views.get(owner, view_id).filter(|(b, v)| {
+            b.installation == binding.installation
+                && b.generation == binding.generation
+                && v.browser.is_none()
+        });
+        let lease_expired = self
+            .user_views
+            .lease_deadline(view_id)
+            .is_some_and(|deadline| deadline <= tokio::time::Instant::now());
+        let active_binding = store.check_owned_app_binding(owner, &binding.installation);
+        match active_binding {
+            Ok(active)
+                if active.generation == binding.generation
+                    && live_view.is_some()
+                    && !lease_expired =>
+            {
+                Ok(())
+            }
+            Err(_) => {
+                self.user_views.close(owner, view_id);
+                self.vault.close_installation(owner, &binding.installation);
+                Err(Error::Conflict)
+            }
+            Ok(_) => {
+                self.user_views.close(owner, view_id);
+                self.vault
+                    .close_view(owner, &binding.installation, view_id, true);
+                Err(Error::Conflict)
+            }
         }
     }
 
@@ -228,19 +331,11 @@ impl ClientAppViews {
         Ok(())
     }
 
+    /// Ends only the 60-second asset-delivery lease (`client-app-*`); never clears Vault
+    /// handles/masking for live Desktop user views (`user-app-*`).
     fn remove(&self, id: &str) {
-        let removed = self
-            .deliveries
-            .lock()
-            .ok()
-            .and_then(|mut views| views.remove(id));
-        if let Some(view) = removed {
-            self.vault.close_view(
-                &view.owner,
-                &view.descriptor.installation_id,
-                &view.descriptor.view_id,
-                true,
-            );
+        if let Ok(mut views) = self.deliveries.lock() {
+            views.remove(id);
         }
     }
 
@@ -293,22 +388,12 @@ impl ClientAppViews {
         };
         let expired_id = id.clone();
         let weak = Arc::downgrade(&self.deliveries);
-        let vault = self.vault.clone();
         let expiration = tokio::spawn(async move {
             tokio::time::sleep(LEASE_DURATION).await;
-            let removed = weak.upgrade().and_then(|views| {
-                views
-                    .lock()
-                    .ok()
-                    .and_then(|mut map| map.remove(&expired_id))
-            });
-            if let Some(view) = removed {
-                vault.close_view(
-                    &view.owner,
-                    &view.descriptor.installation_id,
-                    &view.descriptor.view_id,
-                    true,
-                );
+            if let Some(views) = weak.upgrade() {
+                if let Ok(mut map) = views.lock() {
+                    map.remove(&expired_id);
+                }
             }
         });
         let view = Arc::new(Delivery {
@@ -321,21 +406,13 @@ impl ClientAppViews {
             expires: Instant::now() + LEASE_DURATION,
             expiration: expiration.abort_handle(),
         });
-        let expired: Vec<Arc<Delivery>> = {
+        {
             let mut views = self
                 .deliveries
                 .lock()
                 .map_err(|_| Error::StorageUnavailable)?;
             let now = Instant::now();
-            let mut expired = Vec::new();
-            views.retain(|_, existing| {
-                if existing.expires > now {
-                    true
-                } else {
-                    expired.push(existing.clone());
-                    false
-                }
-            });
+            views.retain(|_, existing| existing.expires > now);
             if views.len() >= 128
                 || views
                     .values()
@@ -343,27 +420,9 @@ impl ClientAppViews {
                     .count()
                     >= 32
             {
-                drop(views);
-                for existing in expired {
-                    self.vault.close_view(
-                        &existing.owner,
-                        &existing.descriptor.installation_id,
-                        &existing.descriptor.view_id,
-                        true,
-                    );
-                }
                 return Err(Error::LimitExceeded);
             }
             views.insert(id.clone(), view.clone());
-            expired
-        };
-        for existing in expired {
-            self.vault.close_view(
-                &existing.owner,
-                &existing.descriptor.installation_id,
-                &existing.descriptor.view_id,
-                true,
-            );
         }
         self.check(store, owner, &id, &view)?;
         Ok(Response::Opened(Box::new(descriptor)))

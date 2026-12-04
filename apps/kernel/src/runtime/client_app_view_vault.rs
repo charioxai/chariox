@@ -383,6 +383,28 @@ impl ClientAppViewVaultRegistry {
         }
     }
 
+    /// Invalidates all Vault handles, attributions, and model-masking state across every view
+    /// belonging to `(owner_id, installation_id)` (e.g. on uninstall or publisher revocation).
+    pub fn close_installation(&self, owner_id: &str, installation_id: &str) {
+        let mut inner = self.inner.lock().expect("app view vault registry poisoned");
+        inner
+            .active_generations
+            .retain(|k, _| !(k.owner_id == owner_id && k.installation_id == installation_id));
+        let removed_handles: Vec<String> = inner
+            .handles
+            .iter()
+            .filter(|(_, h)| h.owner_id == owner_id && h.installation_id == installation_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for handle in removed_handles {
+            inner.handles.remove(&handle);
+            inner.attributions.remove(&handle);
+        }
+        inner
+            .mask_provenance
+            .retain(|k, _| !(k.owner_id == owner_id && k.installation_id == installation_id));
+    }
+
     /// Verifies that `field_handle` is registered for `scope` and matches the view's active
     /// generation before resolving any secret from the kernel Vault.
     pub fn validate_handle_for_scope(

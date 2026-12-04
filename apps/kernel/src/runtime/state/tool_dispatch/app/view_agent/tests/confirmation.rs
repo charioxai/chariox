@@ -1931,9 +1931,37 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
             .unwrap();
     }
 
-    // 1. Open, register, and fill through the live AppControlService::client_view_request path.
+    // 1. Open BOTH a persistent native Desktop UserAppView (`user-app-*`) AND a 60-second
+    // ClientAppView asset delivery lease (`client-app-*`).
     let app_control = rig.runtime.app_control();
-    let ClientAppViewResponse::Opened(opened) = app_control
+    let generation = rig
+        .runtime
+        .owned
+        .durable_state_store
+        .get_app_installation("alice", DESKTOP_LIVE_APP)
+        .unwrap()
+        .generation;
+    let binding = AppViewBinding {
+        owner: "alice".into(),
+        installation: DESKTOP_LIVE_APP.into(),
+        generation,
+        panel: Default::default(),
+        logical_tab: None,
+    };
+    let user_view = app_control
+        .user_views()
+        .open("alice", binding.clone(), "desktop-live")
+        .unwrap();
+    assert!(user_view.view_id.starts_with("user-app-"));
+    assert!(user_view.browser.is_none());
+    app_control
+        .user_views()
+        .lease("alice", &user_view.view_id, tokio::time::Instant::now());
+    app_control
+        .views()
+        .register(&user_view.view_id, &user_view.view_id, binding);
+
+    let ClientAppViewResponse::Opened(delivery) = app_control
         .client_view_request_with_vault_config(
             "alice",
             ClientAppViewRequest::Open {
@@ -1944,8 +1972,11 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
         .await
         .unwrap()
     else {
-        panic!("opened client view");
+        panic!("opened client asset delivery");
     };
+    assert!(delivery.view_id.starts_with("client-app-"));
+
+    // Register Vault fields against the persistent UserAppView (`user-app-*`), NOT `client-app-*`.
     let ClientAppViewResponse::VaultFieldRegistered {
         field_handle: pin_handle,
         ..
@@ -1953,7 +1984,7 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
         .client_view_request_with_vault_config(
             "alice",
             ClientAppViewRequest::RegisterVaultField {
-                view_id: opened.view_id.clone(),
+                view_id: user_view.view_id.clone(),
                 field_name: "pin".into(),
                 field_kind: ClientAppViewVaultFieldKind::PaymentSecret,
             },
@@ -1971,7 +2002,7 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
         .client_view_request_with_vault_config(
             "alice",
             ClientAppViewRequest::RegisterVaultField {
-                view_id: opened.view_id.clone(),
+                view_id: user_view.view_id.clone(),
                 field_name: "api_token".into(),
                 field_kind: ClientAppViewVaultFieldKind::ApiToken,
             },
@@ -1983,11 +2014,12 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
         panic!("registered api_token");
     };
 
+    // Fill PIN before the 60-second asset delivery closes.
     let pin_fill = app_control
         .client_view_request_with_vault_config(
             "alice",
             ClientAppViewRequest::FillVaultField {
-                view_id: opened.view_id.clone(),
+                view_id: user_view.view_id.clone(),
                 field_handle: pin_handle.clone(),
                 vault_credential_id: "live-desktop-pin".into(),
                 filling_agent_id: Some(rig.agent.id().to_owned()),
@@ -2010,11 +2042,24 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
     assert!(claimed_agent_input);
     assert_eq!(filling_agent_id.as_deref(), Some(rig.agent.id()));
 
+    // 2. Close the 60-second ClientAppView asset delivery lease.
+    app_control
+        .client_view_request_with_vault_config(
+            "alice",
+            ClientAppViewRequest::Close {
+                view_id: delivery.view_id.clone(),
+            },
+            &vault_cfg,
+        )
+        .await
+        .unwrap();
+
+    // (b) A second FillVaultField against the live UserAppView STILL succeeds after asset delivery closes.
     let token_fill = app_control
         .client_view_request_with_vault_config(
             "alice",
             ClientAppViewRequest::FillVaultField {
-                view_id: opened.view_id.clone(),
+                view_id: user_view.view_id.clone(),
                 field_handle: token_handle,
                 vault_credential_id: "live-desktop-token".into(),
                 filling_agent_id: Some(rig.agent.id().to_owned()),
@@ -2025,7 +2070,8 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
         .unwrap();
     assert!(!format!("{token_fill:?}").contains("vault-live-token-8821"));
 
-    // 2. Filling-agent attribution is immediately readable for backend submission handlers.
+    // (a) Filling-agent attribution is preserved AND real `chariox.app_view_state` addressed
+    // BY `user_view.view_id` (`ViewHost::User`) masks both the PIN and >= 8 char token.
     let attr = app_control
         .client_view_vault()
         .attribution_for_handle(&pin_handle)
@@ -2033,7 +2079,6 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
     assert!(attr.claimed_agent_input);
     assert_eq!(attr.filling_agent_id.as_deref(), Some(rig.agent.id()));
 
-    // 3. Real `view_agent` (`chariox.app_view_state`) enforces the masking contract end-to-end.
     backend::test_backend::serve(
         &rig.session,
         "view_state",
@@ -2049,7 +2094,7 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
             &rig.run,
             &rig.agent,
             STATE,
-            json!({ "view": DESKTOP_LIVE_APP }),
+            json!({ "view": user_view.view_id }),
         )
         .await
         .unwrap();
@@ -2069,7 +2114,7 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
             &rig.run,
             &rig.agent,
             STATE,
-            json!({ "view": DESKTOP_LIVE_APP }),
+            json!({ "view": user_view.view_id }),
         )
         .await
         .unwrap_err();
@@ -2078,27 +2123,31 @@ async fn live_client_app_view_vault_fill_drives_view_agent_masking_and_handler_a
         format!("Invalid value: {VAULT_MASK_PLACEHOLDER}")
     );
 
-    // 4. Closing the ClientAppView clears handles, attributions, and masking state immediately.
-    app_control
-        .client_view_request_with_vault_config(
-            "alice",
-            ClientAppViewRequest::Close {
-                view_id: opened.view_id.clone(),
-            },
-            &vault_cfg,
-        )
-        .await
-        .unwrap();
+    // (c) Closing the persistent UserAppView (`forget_user_app_view`) immediately invalidates
+    // handles, attributions, and masking state.
+    rig.runtime
+        .forget_user_app_view("alice", &user_view.view_id);
     assert!(app_control
         .client_view_vault()
         .attribution_for_handle(&pin_handle)
         .is_none());
+    let mask_scope = crate::runtime::client_app_view_vault::VaultMaskScopeKey {
+        owner_id: "alice".into(),
+        installation_id: DESKTOP_LIVE_APP.into(),
+        view_id: user_view.view_id.clone(),
+    };
+    assert_eq!(
+        app_control
+            .client_view_vault()
+            .mask_vault_values_for_model(&mask_scope, "Invalid value: vault-live-token-8821"),
+        "Invalid value: vault-live-token-8821"
+    );
     assert!(matches!(
         app_control
             .client_view_request_with_vault_config(
                 "alice",
                 ClientAppViewRequest::FillVaultField {
-                    view_id: opened.view_id,
+                    view_id: user_view.view_id,
                     field_handle: pin_handle,
                     vault_credential_id: "live-desktop-pin".into(),
                     filling_agent_id: None,

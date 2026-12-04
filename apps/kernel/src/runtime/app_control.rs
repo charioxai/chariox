@@ -150,8 +150,12 @@ impl AppControlService {
         let request_receipts = request_receipts::AppRequestReceipts::new(
             store.path().with_extension("app-command-results.jsonl"),
         );
+        let user_views = super::user_app_views::UserAppViews::default();
         let client_view_vault = super::client_app_view_vault::ClientAppViewVaultRegistry::new();
-        let client_views = super::client_app_views::ClientAppViews::new(client_view_vault.clone());
+        let client_views = super::client_app_views::ClientAppViews::new(
+            user_views.clone(),
+            client_view_vault.clone(),
+        );
         Self {
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             dev_push: super::app_dev_push::AppDevPushControl::new(
@@ -171,7 +175,7 @@ impl AppControlService {
             wake_pump: Default::default(),
             wake_scheduler: Arc::new(Semaphore::new(1)),
             views: Default::default(),
-            user_views: Default::default(),
+            user_views,
             client_views,
             client_view_vault,
             vault_config,
