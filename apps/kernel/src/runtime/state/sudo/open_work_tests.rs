@@ -114,6 +114,7 @@ async fn stop_after_a_turn_ended_with_a_running_process_kills_the_process() {
         attachment_id: f.request.attachment_id.clone(),
         target_agent_id: None,
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-done-with-process",
@@ -297,6 +298,7 @@ async fn stop_after_the_turns_ended_kills_the_process_a_done_delegate_retains() 
         attachment_id: f.request.attachment_id.clone(),
         target_agent_id: None,
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-done-delegate",

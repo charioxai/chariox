@@ -61,12 +61,12 @@ fn waiting_events_wait_without_long_notice_and_question_task_are_bound_to_protoc
 // expects it) and a command the kernel adopted are waits a client shows as "Waiting on"; what a
 // Stop of the agent ends is the kernel's one list every client confirms with.
 #[test]
-fn declared_wait_and_adopted_command_are_bound_to_protocol1023() {
+fn declared_wait_and_adopted_command_are_bound_to_protocol1024() {
     use crate::runtime::projection::{AgentLiveness, AgentWaitKind};
-    let bytes = include_bytes!("agent-declared-wait-1023.json");
+    let bytes = include_bytes!("agent-declared-wait-1024.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "e45f378460e33b7fb19444f276ffab56c11c9fb2fd0013ebafe58818c79d91bb"
+        "f744cf97e066ee1e1f8d4f543a4f85dce4f99ae0de40c2948b007adc8345a4ad"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(

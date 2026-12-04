@@ -705,6 +705,7 @@ async fn r10_cancel_prompt_settles_vault_command_before_side_effect() {
             attachment_id: f.request.attachment_id.clone(),
             target_agent_id: Some(turn.agent_id.clone()),
             expected_prompt_id: turn.prompt_id.clone(),
+            expected_stop_ends: None,
         });
         let command = crate::runtime::command::KernelCommand::from_local_request(
             "stop-vault",

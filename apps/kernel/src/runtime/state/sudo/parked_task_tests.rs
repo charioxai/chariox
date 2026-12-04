@@ -89,6 +89,7 @@ async fn targetless_owner_stop_cancels_waiting_task_and_timer_without_active_pro
         attachment_id: f.request.attachment_id.clone(),
         target_agent_id: None,
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-waiting",
@@ -140,6 +141,7 @@ async fn stop_of_an_idle_agent_with_several_parked_tasks_cancels_them_all() {
         attachment_id: f.request.attachment_id.clone(),
         target_agent_id: None,
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-several-waiting",
@@ -187,6 +189,7 @@ async fn stop_cancels_parked_task_through_prompt_route() {
         attachment_id: f.request.attachment_id.clone(),
         target_agent_id: f.request.target_agent_id.clone(),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-parked",
@@ -272,6 +275,7 @@ async fn prompt_specific_stop_does_not_cancel_parked_task() {
             attachment_id: f.request.attachment_id.clone(),
             target_agent_id: target_agent_id.clone(),
             expected_prompt_id: Some("stale-prompt".into()),
+            expected_stop_ends: None,
         });
         let command = crate::runtime::command::KernelCommand::from_local_request(
             "stop-stale",
@@ -312,6 +316,7 @@ async fn owner_stop_keeps_existing_attachment_membership_authority() {
         attachment_id: attachment.id().into(),
         target_agent_id: f.request.target_agent_id.clone(),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let session = f
         .state
@@ -1185,6 +1190,7 @@ async fn unconditional_stop_of_an_idle_agent_succeeds_with_or_without_room_tools
                     attachment_id: f.request.attachment_id.clone(),
                     target_agent_id: target.clone(),
                     expected_prompt_id: None,
+                    expected_stop_ends: None,
                 });
                 let command = crate::runtime::command::KernelCommand::from_local_request(
                     "stop-idle",
@@ -1213,6 +1219,7 @@ async fn unconditional_stop_of_an_idle_agent_succeeds_with_or_without_room_tools
             attachment_id: f.request.attachment_id.clone(),
             target_agent_id: f.request.target_agent_id.clone(),
             expected_prompt_id: Some("already-finished-prompt".into()),
+            expected_stop_ends: None,
         });
         let command = crate::runtime::command::KernelCommand::from_local_request(
             "stop-exact-idle",
@@ -1235,6 +1242,7 @@ async fn idle_stop_still_rejects_an_invalid_attachment() {
         attachment_id: "missing-terminal".into(),
         target_agent_id: f.request.target_agent_id.clone(),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-idle-invalid-attachment",
@@ -1258,6 +1266,7 @@ async fn idle_stop_rejects_an_agent_from_another_room() {
         attachment_id: f.request.attachment_id.clone(),
         target_agent_id: Some(other_agent.id().into()),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-idle-wrong-room",
@@ -1400,6 +1409,7 @@ async fn stop_of_an_idle_agent_cancels_independent_parked_tasks_the_fold_leaves_
         attachment_id: f.request.attachment_id.clone(),
         target_agent_id: None,
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let command = crate::runtime::command::KernelCommand::from_local_request(
         "stop-independent-waiting",
@@ -1430,4 +1440,109 @@ async fn stop_of_an_idle_agent_cancels_independent_parked_tasks_the_fold_leaves_
             .state,
         "cancelled"
     );
+}
+
+/// Row 868: a Stop carries what the person approved it to end. A list that changed since, or a
+/// turn that started when the person stopped only waits, cancels nothing and answers with the
+/// current list; the list as it is now stops the agent.
+#[tokio::test]
+async fn a_stop_past_its_approved_scope_cancels_nothing_and_names_the_current_list() {
+    use crate::runtime::projection::{AgentStopTarget, AgentStopTargetKind};
+    let f = fixture_with_options(None, true);
+    let original = waiting_task(&f, "scoped-wait");
+    let stop = |expected_stop_ends: Vec<AgentStopTarget>| {
+        let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+            session_id: f.request.session_id.clone(),
+            attachment_id: f.request.attachment_id.clone(),
+            target_agent_id: Some(original.agent_id.clone()),
+            expected_prompt_id: None,
+            expected_stop_ends: Some(expected_stop_ends),
+        });
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "stop-scoped",
+            None,
+            None,
+            &request,
+        );
+        f.router.dispatch(command, request)
+    };
+    let wake_state = || {
+        f.state
+            .owned
+            .durable_state_store
+            .agent_wake("timer-scoped-wait")
+            .unwrap()
+            .unwrap()
+            .state
+    };
+
+    let stale = vec![AgentStopTarget {
+        kind: AgentStopTargetKind::Timer,
+        label: "an earlier wait".into(),
+    }];
+    let LocalDaemonResponse::StopScopeChanged {
+        stop_ends,
+        active_prompt_id,
+        ..
+    } = stop(stale).await.unwrap()
+    else {
+        panic!("a changed list is refused")
+    };
+    assert!(
+        stop_ends.contains(&AgentStopTarget {
+            kind: AgentStopTargetKind::Timer,
+            label: "wait for review".into(),
+        }),
+        "{stop_ends:?}"
+    );
+    assert_eq!(active_prompt_id, None);
+    assert_eq!(
+        wake_state(),
+        "scheduled",
+        "the refused Stop cancelled nothing"
+    );
+
+    let session = f
+        .state
+        .owned
+        .session_store
+        .get_session(&f.request.session_id)
+        .unwrap();
+    f.state
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(
+            &session,
+            &original.agent_id,
+            Some(PromptQueueItem::new(
+                "a-new-turn",
+                &f.request.attachment_id,
+                &original.agent_id,
+                "Keep working",
+                PromptStatus::Running,
+            )),
+        );
+    let LocalDaemonResponse::StopScopeChanged {
+        active_prompt_id, ..
+    } = stop(stop_ends.clone()).await.unwrap()
+    else {
+        panic!("a turn that started after a waits-only approval is refused")
+    };
+    assert_eq!(active_prompt_id.as_deref(), Some("a-new-turn"));
+    assert_eq!(
+        wake_state(),
+        "scheduled",
+        "the refused Stop cancelled nothing"
+    );
+    f.state
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_if_matches(&session, &original.agent_id, Some("a-new-turn"))
+        .expect("the new turn ends");
+
+    let LocalDaemonResponse::AgentTaskUpdated { task, .. } = stop(stop_ends).await.unwrap() else {
+        panic!("the approved list as it is now stops the agent")
+    };
+    assert_eq!(task.state, ExecutionState::Cancelled);
+    assert_eq!(wake_state(), "cancelled");
 }

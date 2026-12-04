@@ -1576,7 +1576,7 @@ Current implementation notes:
 - current replay is bounded by the daemon's retained recent-event window; if a resume cursor falls outside that window, the M4.5 contract requires an explicit replay-gap response plus a fresh projection snapshot
 - event ids should not be treated as daemon-restart durable until a persisted event log or equivalent projection checkpoint/tail-event store lands
 
-### Waiting on long work, whichever way the agent waits — carried by local 1023 / relay peer 460
+### Waiting on long work, whichever way the agent waits — carried by local 1024 / relay peer 460
 
 Row 868. An agent whose turn ended while long work runs shows as waiting, and clients say
 `Waiting on: <what>`. The agent picks how to wait; the kernel tracks every way:
@@ -1608,7 +1608,12 @@ from the zombie before its parent reaped it, else `null` with a note. The person
 before, an adopted command and everything below it (TERM, KILL after 3 s, each by PID and start
 time), a terminal's command with Ctrl-C. The agent gets a notice at its next turn (for a declared
 wait: to stop the work it started for it) and is not woken. The wire change is the
-`AgentWaitKind` value `declared` (snapshot `agent-declared-wait-1023.json`). Every agent's runtime
+`AgentWaitKind` value `declared` (snapshot `agent-declared-wait-1024.json`). A Stop
+carries the list the person approved (`CancelActivePrompt.expected_stop_ends`, the agent's
+`stop_ends`); when the agent's list differs, or a turn started although the Stop expected none
+(no `expected_prompt_id`), nothing is cancelled and the answer is `StopScopeChanged {session_id,
+agent_id, stop_ends, active_prompt_id?}` for the person to confirm again (snapshot
+`stop-scope-1024.json`). Without the field, Stop is unchanged. Every agent's runtime
 note carries one line on waiting for long work. Focused checks: `cargo test -p chariox-kernel --lib
 row868` and `node --test packages/kernel-client/dist/wait-reason.test.js`.
 

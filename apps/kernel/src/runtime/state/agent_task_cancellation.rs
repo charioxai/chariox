@@ -164,6 +164,43 @@ impl KernelRuntimeState {
         })
     }
 
+    /// Row 868: a Stop carries what the person approved it to end. When that is no longer what a
+    /// Stop of the agent ends, or a turn started although the person stopped only its waits,
+    /// nothing is cancelled: the answer carries the current list for the person to confirm.
+    pub(crate) fn changed_stop_scope(
+        &self,
+        request: &crate::local::CancelActivePromptRequest,
+        agent: &str,
+    ) -> Result<Option<crate::local::LocalDaemonResponse>, DaemonError> {
+        let Some(expected) = request.expected_stop_ends.as_ref() else {
+            return Ok(None);
+        };
+        let session = self.owned.session_store.get_session(&request.session_id)?;
+        let active_prompt_id = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .map(|prompt| prompt.id().to_string());
+        let current = crate::runtime::projection::stop_ends(
+            agent,
+            &crate::runtime::projection::YieldedSources::of_room(
+                &self.owned.durable_state_store,
+                session.id(),
+            ),
+            &crate::runtime::projection::SourceLabels::of_session(&session),
+        );
+        let turn_started = request.expected_prompt_id.is_none() && active_prompt_id.is_some();
+        if !turn_started && current == *expected {
+            return Ok(None);
+        }
+        Ok(Some(crate::local::LocalDaemonResponse::StopScopeChanged {
+            session_id: session.id().to_string(),
+            agent_id: agent.to_string(),
+            stop_ends: current,
+            active_prompt_id,
+        }))
+    }
+
     /// Stop still owns parked work when its provider turn has already ended.
     pub(crate) async fn cancel_parked_agent_task(
         &self,

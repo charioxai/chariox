@@ -712,4 +712,8 @@ pub use workspace::*;
 /// per Room Browser pane) and `snapshot` (one JPEG answering `snapshot_wanted`, a new count on `OwnerViewStatus`).
 /// Local 1023 (relay peer 460, Landing 17): one number for the union's members; the "1017" notes above
 /// (Antigravity, service tiers, row 582 managed logins, typed machine `reason`) describe its changes.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;
+/// Local 1024 (relay peer unchanged, row 868): `AgentWaitKind::Declared` (a wait the agent declares on a timer) and
+/// `AgentLiveness.stop_ends` (what a Stop of the agent ends besides its turn); `CancelActivePrompt.expected_stop_ends`
+/// carries the Stop list the person approved; a Stop whose list changed, or that finds a turn started when it expected
+/// none, cancels nothing and answers `StopScopeChanged` with the current `stop_ends` (and `active_prompt_id` of a running turn).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;

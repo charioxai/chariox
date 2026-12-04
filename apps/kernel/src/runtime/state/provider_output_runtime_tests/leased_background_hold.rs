@@ -465,6 +465,7 @@ async fn stop_of_a_held_remote_child_owes_its_worker_a_stop() {
             .remove(0),
         target_agent_id: Some(leased.team.child.clone()),
         expected_prompt_id: None,
+        expected_stop_ends: None,
     };
     runtime
         .cancel_parked_agent_task(&request, &leased.team.child)

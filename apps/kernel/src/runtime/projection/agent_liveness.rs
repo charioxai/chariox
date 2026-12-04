@@ -401,7 +401,7 @@ pub(crate) fn annotate_waits(
 
 /// What a Stop of `agent_id` ends: the open delegates of its tasks (Stop cancels them with their
 /// task) and every live wake of the agent, in the order they began.
-fn stop_ends(
+pub(crate) fn stop_ends(
     agent_id: &str,
     yielded: &YieldedSources,
     labels: &SourceLabels,

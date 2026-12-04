@@ -1,5 +1,5 @@
 {
-  "local": 1023,
+  "local": 1024,
   "peer": 460,
   "liveness": {
     "waiting_on": {
@@ -15,7 +15,7 @@
         "label": "wait review from Bob",
         "since_ms": 7000,
         "due_at_ms": 127000,
-        "task_id": "task-1",
+        "work_id": "task-1",
         "wait_started_at_ms": 7000,
         "cancel_wake_id": "wake-1"
       },
@@ -24,7 +24,7 @@
         "kind": "background_command",
         "label": "command cargo test -p chariox-kernel",
         "since_ms": 9000,
-        "task_id": "task-1",
+        "work_id": "task-1",
         "wait_started_at_ms": 9000,
         "cancel_wake_id": "wake-2"
       }
