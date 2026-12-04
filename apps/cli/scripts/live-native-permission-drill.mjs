@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { formatBackendChoices } from '../../../scripts/lib/provider-registry.mjs'
 import { spawn } from 'node:child_process'
 import net from 'node:net'
 import { mkdir, rm, stat, readFile } from 'node:fs/promises'
@@ -38,7 +39,7 @@ function parseArgs(argv) {
         'Usage: node apps/cli/scripts/live-native-permission-drill.mjs [options]',
         '',
         'Options:',
-        '  --provider <codex|opencode|claude-p|claude-headless>',
+        `  --provider <${formatBackendChoices()}>`,
         '  --model <provider model override>',
         '  --kernel <ws://...> (reuse an already-running kernel)',
         '  --no-spawn-daemon',

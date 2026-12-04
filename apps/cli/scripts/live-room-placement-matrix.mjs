@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { isRegisteredProvider } from "../../../scripts/lib/provider-registry.mjs"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { readFile, stat } from "node:fs/promises"
@@ -47,7 +48,7 @@ export function validateRoomPlacementMatrixConfig(config) {
   requireText(home?.machineId, "homeKernel.machineId")
   const provider = config.provider
   assert.ok(provider && typeof provider === "object", "provider selection is required")
-  assert.ok(["codex", "claude", "opencode"].includes(provider.provider), "select an official provider")
+  assert.ok(isRegisteredProvider(provider.provider), "select an official provider")
   requireText(provider.model, "provider.model")
   requireText(provider.accountProfile, "provider.accountProfile")
   requireText(provider.effort, "provider.effort")

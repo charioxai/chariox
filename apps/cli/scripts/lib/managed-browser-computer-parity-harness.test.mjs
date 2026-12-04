@@ -1,3 +1,4 @@
+import { PROVIDER_IDS } from "../../../../scripts/lib/provider-registry.mjs"
 import { scanSyntheticCredentialSurfaces } from "./managed-parity-credential-evidence.mjs"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
@@ -67,7 +68,7 @@ function preflight(overrides = {}) {
       heartbeatAgeMs: 500,
     },
     capabilities: {
-      providers: { codex: "official", opencode: "official", claude: "official" },
+      providers: Object.fromEntries(PROVIDER_IDS.map((provider) => [provider, "official"])),
       gitAuth: true,
       syntheticVault: true,
       browserStructuredActions: true,
@@ -126,7 +127,7 @@ function successfulResult(step, input) {
   if (step === "novnc.create") return target("novnc")
   if (step.endsWith(".attach")) return { ...target(input.displayBackend), client: input.client }
   const binding = target(input.displayBackend)
-  if (step.endsWith(".providers")) return { ...binding, providers: { codex: "official", opencode: "official", claude: "official" }, providerStateCopied: false }
+  if (step.endsWith(".providers")) return { ...binding, providers: Object.fromEntries(PROVIDER_IDS.map((provider) => [provider, "official"])), providerStateCopied: false }
   if (step.endsWith(".browser")) return { ...binding, structuredActions: true, mutationCount: 1, browserCount: 1 }
   if (step.endsWith(".computer")) return { ...binding, screenshot: true, pointer: true, keyboard: true }
   if (step.endsWith(".takeover")) return { ...binding, overlayVisible: true, takeoverCompleted: true, actorAttributed: true }
@@ -169,7 +170,7 @@ test("managed parity harness accepts Selkies only after all released Web and TUI
   assert.equal(report.acceptanceBackend, "selkies")
   assert.equal(report.rollback.status, "rollback_only")
   assert.deepEqual(report.clients, ["web", "local_tui", "remote_tui"])
-  assert.deepEqual(report.providers, ["codex", "opencode", "claude"])
+  assert.deepEqual(report.providers, PROVIDER_IDS)
   assert.equal(report.cleanup.clean, true)
   const preflightRequest = injected.calls.find(({ step }) => step === "preflight").input
   assert.equal(Object.hasOwn(preflightRequest, "binding"), false)

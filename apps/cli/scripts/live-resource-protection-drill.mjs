@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Own kernel, relay, cgroup and loop filesystem; never exhaust the host.
+import { isProviderEnvKey } from '../../../scripts/lib/provider-registry.mjs'
 import assert from 'node:assert/strict'
 import {randomBytes} from 'node:crypto'
 import {writeFileSync} from 'node:fs'
@@ -75,7 +76,7 @@ try {
   await writeFile(path.join(group,'cgroup.subtree_control'),'+memory +cpu')
   const leaf=path.join(group,'kernel');await mkdir(leaf)
   const ports=[];for(let i=0;i<5;i++)ports.push(await port())
-  const env={...Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('CHARIOX_')&&!['CODEX_HOME','CLAUDE_CONFIG_DIR','OPENCODE_CONFIG_DIR'].includes(key))),
+  const env={...Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('CHARIOX_')&&!isProviderEnvKey(key))),
     HOME:path.join(state,'user'),CHARIOX_HOME:path.join(state,'kernel'),XDG_CONFIG_HOME:path.join(state,'config'),XDG_STATE_HOME:path.join(state,'xdg-state'),XDG_DATA_HOME:path.join(state,'data'),XDG_CACHE_HOME:path.join(state,'cache'),
     CHARIOX_KERNEL_PORT:String(ports[0]),CHARIOX_MCP_PORT:String(ports[1]),CHARIOX_CODEX_PORT:String(ports[2]),CHARIOX_OPENCODE_PORT:String(ports[3]),CHARIOX_RELAY_PORT:String(ports[4]),CHARIOX_LOG_DIR:path.join(evidence,'kernel-logs'),CHARIOX_DAEMON_SOCKET:path.join(state,'kernel.sock'),TOKIO_WORKER_THREADS:'2',CHARIOX_RELAY_TOKEN:randomBytes(32).toString('hex')}
   let kernelSequence=0

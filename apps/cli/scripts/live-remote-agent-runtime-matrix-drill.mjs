@@ -2,6 +2,12 @@
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import {
+  SORTED_PROVIDER_IDS,
+  isRegisteredProviderOrBackend,
+  partitionDrillProviders,
+  providerFamilyForLaunchId,
+} from "../../../scripts/lib/provider-registry.mjs"
+import {
   defaultDrillMatrixArtifactIndexPath,
   defaultDrillMatrixReportPath,
   parseDrillScenarioIds,
@@ -322,7 +328,7 @@ function applyScenarioProviderOverride(target, value) {
   if (!scenario || scenario.script !== remoteMachineDrill) {
     throw new Error(`scenario provider override is not supported for ${scenarioId}`)
   }
-  if (!["codex", "opencode", "claude-headless"].includes(provider)) {
+  if (!isRegisteredProviderOrBackend(provider)) {
     throw new Error(`unsupported remote scenario provider: ${provider}`)
   }
   target[scenarioId] = provider
@@ -333,7 +339,7 @@ function scenarioWithProviderOverride(scenario, provider) {
   return {
     ...scenario,
     provider,
-    providerFamily: provider === "claude-headless" ? "claude" : provider,
+    providerFamily: providerFamilyForLaunchId(provider) ?? provider,
     args: ["--provider", provider],
   }
 }
@@ -369,11 +375,20 @@ function metadataFor(selected, options) {
   const providers = [...new Set(selected
     .map((scenario) => scenario.providerFamily ?? scenario.provider)
     .filter((provider) => provider && provider !== "dev-stub"))].sort()
+  const { skipped } = partitionDrillProviders(
+    SORTED_PROVIDER_IDS,
+    providers,
+    { reason: (provider) => `${provider}: no remote agent runtime scenario selected` },
+  )
   return {
     includeRemoteKernel: options.includeRemoteKernel,
     includeHostedCloud: options.includeHostedCloud,
     generatedMatrixNames: "remote-agent-runtime-matrix",
     generatedMatrixRepos: "oss",
+    ...(skipped.length > 0 ? {
+      skippedProviders: skipped.map((entry) => entry.provider).sort().join(","),
+      skippedProviderReasons: Object.fromEntries(skipped.map((entry) => [entry.provider, entry.reason])),
+    } : {}),
     ...drillDeploymentPresetMetadata([
       "same-host-remote",
       "self-hosted-relay",

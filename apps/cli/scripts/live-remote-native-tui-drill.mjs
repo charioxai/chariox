@@ -1,3 +1,4 @@
+import { PROVIDER_IDS, isRegisteredProvider, partitionDrillProviders } from "../../../scripts/lib/provider-registry.mjs"
 import { drillEnvironment, drillOwner } from "../../../scripts/lib/drill-docker-owner.mjs"
 import {linkManagedSliceProviderProfile} from "./lib/managed-slice-provider-profile.mjs"
 import {requireScopedProviderPath,withPrivateDrillRuntime} from "./lib/private-drill-runtime.mjs"
@@ -150,9 +151,11 @@ async function remoteKernelNativePortsAreAvailable(options, ports) {
   return true
 }
 
+const IMPLEMENTED_REMOTE_NATIVE_TUI_PROVIDERS = ["opencode", "codex", "claude"]
+
 function parseArgs(argv) {
   const options = {
-    providers: ["opencode", "codex", "claude"],
+    providers: [...PROVIDER_IDS],
     keepArtifactsOnFailure: false,
     homeManagedSliceLocalDocker: false,
     standardHomeWorker: false,
@@ -215,14 +218,16 @@ function parseArgs(argv) {
   if (options.remoteKernelWorker && !options.standardHomeWorker) {
     throw new Error("--remote-kernel-worker requires --standard-home-worker")
   }
-  for (const provider of options.providers) {
-    if (provider !== "opencode" && provider !== "codex" && provider !== "claude") {
-      throw new Error(`unsupported provider ${provider}; expected opencode, codex, or claude`)
-    }
+  const { runnable, skipped } = partitionDrillProviders(options.providers, IMPLEMENTED_REMOTE_NATIVE_TUI_PROVIDERS, {
+    reason: (provider) => `${provider}: no remote native TUI drill implemented`,
+  })
+  for (const entry of skipped) {
+    console.log(`[live-remote-native-tui-drill] skip provider ${entry.provider}: ${entry.reason}`)
   }
+  options.providers = runnable
   for (const provider of Object.keys(options.providerModels)) {
-    if (provider !== "opencode" && provider !== "codex" && provider !== "claude") {
-      throw new Error(`unsupported provider model override ${provider}; expected opencode, codex, or claude`)
+    if (!isRegisteredProvider(provider)) {
+      throw new Error(`unsupported provider model override ${provider}; expected one of ${PROVIDER_IDS.join(", ")}`)
     }
   }
   if (!options.codexEffort?.trim()) {
@@ -241,7 +246,7 @@ function printHelp() {
     "- opens a Chariox CLI observer through the same relay",
     "- verifies native-origin and Chariox-origin prompts, no cross-contamination, and badge transitions",
     "",
-    "  --providers opencode,codex,claude",
+    `  --providers ${PROVIDER_IDS.join(",")}`,
     "  --standard-home-worker     Run home and worker kernels through the relay",
     "  --remote-kernel-worker           Run relay and worker kernel on the configured remote kernel host",
     "  --remote-kernel-host HOST        SSH host for --remote-kernel-worker",

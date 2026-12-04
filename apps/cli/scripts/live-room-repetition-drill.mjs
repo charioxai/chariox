@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isProviderEnvKey } from "../../../scripts/lib/provider-registry.mjs"
 import { dockerLabels, drillEnvironment, drillOwner } from "../../../scripts/lib/drill-docker-owner.mjs"
 import { bindProviderMcpFixture, PROVIDER_MCP_FIXTURE_MODEL } from './lib/provider-mcp-fixture.mjs'
 import { spawnOwned, signalOwnedProcessGroup } from "../../kernel/slice-linux-docker/owned-process-signals.mjs"
@@ -182,7 +183,7 @@ try{
  ports.forEach(port=>ownedPorts.add(port))
  const daemonId=`${runId}-home`,machineId=`${runId}-machine`,issuer=`${runId}-issuer`,secret=randomUUID()
  const mint=(subject,kind)=>roomDrillRelayToken({issuer,secret,machineId,subject,subjectKind:kind,actions:kind==='kernel'?['daemon_register','daemon_heartbeat','packet_route','peer_request','peer_event']:['client_metadata_read','client_connect','packet_route'],userId:'local',minimumLifetimeMs:4*3600000,env:{}})
- const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^(CHARIOX|CODEX|CLAUDE|OPENCODE|OPENAI|ANTHROPIC)_|TOKEN|SECRET|CREDENTIAL|AUTH|API_KEY/i.test(k)))
+ const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!isProviderEnvKey(k,['CHARIOX_','OPENAI_','ANTHROPIC_'])&&!/TOKEN|SECRET|CREDENTIAL|AUTH|API_KEY/i.test(k)))
  Object.assign(env,{...drillEnvironment(drillRun),HOME:root,CHARIOX_HOME:`${root}/home`,CHARIOX_LOG_DIR:`${root}/logs`,XDG_CONFIG_HOME:`${root}/config`,XDG_STATE_HOME:`${root}/xdg-state`,XDG_CACHE_HOME:`${root}/cache`,CHARIOX_KERNEL_PORT:String(ports[0]),CHARIOX_MCP_PORT:String(ports[1]),CHARIOX_CODEX_PORT:String(ports[2]),CHARIOX_OPENCODE_PORT:String(ports[3]),CHARIOX_RELAY_PORT:String(ports[4]),CHARIOX_RELAY_HOST:'127.0.0.1',CHARIOX_RELAY_URL:`ws://127.0.0.1:${ports[4]}`,CHARIOX_RELAY_TOKEN:mint(daemonId,'kernel'),CHARIOX_RELAY_SCOPED_ISSUER:issuer,CHARIOX_RELAY_SCOPED_HMAC_SECRET:secret,CHARIOX_DAEMON_ID:daemonId,CHARIOX_DAEMON_ALIAS:daemonId,CHARIOX_MACHINE_ID:machineId,CHARIOX_MACHINE_ALIAS:machineId,CHARIOX_DAEMON_SOCKET:`${root}/daemon.sock`,CHARIOX_SESSION_HISTORY_DIR:`${root}/history`,CHARIOX_SLICE_DOCKER_PROVISIONER:`${process.env.LOOPS_PROVISIONER_ROOT??repo}/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh`,CHARIOX_SLICE_DOCKER_PIDS_LIMIT:'1024',DOCKER_HOST:'unix:///var/run/docker.sock',DOCKER_CONFIG:`${root}/docker-config`})
  relayChild=launch(relayBinary,env,'relay')
  kernelChild=launch(kernel,env,'kernel')

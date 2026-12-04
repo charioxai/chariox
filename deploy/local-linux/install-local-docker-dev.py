@@ -85,7 +85,7 @@ for entry in [plugin, *plugin.parents]:
 plugin_bytes = plugin.read_bytes()
 if len(plugin_bytes) > 128 * 1024 * 1024 or hashlib.sha256(plugin_bytes).hexdigest() != a.buildx_runtime_sha256: refuse('public Buildx pin mismatch')
 files = [('.local-public-tools/docker', cli_bytes), ('.local-public-tools/node', node_bytes)]
-for name in subprocess.check_output(['git', '-C', str(source), 'ls-files', 'apps/kernel/slice-linux-docker', 'apps/kernel/src/transport/relay_peer.rs', 'apps/browser-session-import'], text=True).splitlines():
+for name in subprocess.check_output(['git', '-C', str(source), 'ls-files', 'apps/kernel/slice-linux-docker', 'apps/kernel/src/transport/relay_peer.rs', 'apps/browser-session-import', 'fixtures/provider-registry.json'], text=True).splitlines():
     relative = pathlib.PurePosixPath(name)
     if 'prebuilt' in relative.parts: continue
     original = source / name

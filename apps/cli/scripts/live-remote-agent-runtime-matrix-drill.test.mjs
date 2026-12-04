@@ -84,6 +84,7 @@ test("remote agent runtime matrix dry-run covers required scenarios and deployme
     assert.deepEqual(report.scenarios.find((scenario) => scenario.id === "remote-kernel-single-user-remote-agent").requires, ["remote-kernel"])
     assert.equal(report.metadata.deploymentPresets, "hosted-cloud,remote-kernel,same-host-remote,self-hosted-relay")
     assert.equal(report.metadata.providers, "claude,codex,opencode")
+    assert.equal(report.metadata.skippedProviders, "antigravity")
     assert.equal(report.metadata.providerAccountAliases, "claude=work_claude,codex=work_codex")
     assert.equal(report.metadata.includesRemoteKernel, true)
     assert.equal(report.metadata.includesHostedCloud, true)
@@ -143,6 +144,29 @@ test("remote agent runtime matrix records provider binding overrides accurately"
       "--provider-model",
       "codex=gpt-5.4-mini",
     ])
+  } finally {
+    await rm(rootDir, { recursive: true, force: true })
+  }
+})
+
+test("remote agent runtime matrix accepts any registered provider in --scenario-provider", async () => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "chariox-remote-agent-provider-registry-"))
+  const reportPath = path.join(rootDir, "matrix.json")
+  try {
+    await execFile(process.execPath, [
+      scriptPath,
+      "--dry-run",
+      "--only",
+      "provider-run-binding",
+      "--scenario-provider",
+      "provider-run-binding=antigravity",
+      "--provider-model",
+      "antigravity=gemini-2.5-pro",
+      "--report",
+      reportPath,
+    ])
+    const report = JSON.parse(await readFile(reportPath, "utf8"))
+    assert.equal(report.metadata.providers, "antigravity")
   } finally {
     await rm(rootDir, { recursive: true, force: true })
   }

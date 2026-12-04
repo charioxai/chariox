@@ -1,3 +1,4 @@
+import { PROVIDER_IDS, partitionDrillProviders } from "../../../scripts/lib/provider-registry.mjs"
 import { claudeNativeRunPaths, waitForClaudeNativePrompts, captureClaudeNativeScreen } from "./lib/claude-native-drill-runtime.mjs"
 import { spawn, execFile } from "node:child_process"
 import net from "node:net"
@@ -30,6 +31,8 @@ const kernelBinary = path.join(repoRoot, "apps/kernel/target/debug/chariox-kerne
 const hiddenMarker = "CHARIOX_NATIVE_TUI_HIDDEN_INSTRUCTIONS"
 const marker = `NTINJ_${process.pid.toString(36)}_${Date.now().toString(36)}`
 
+const IMPLEMENTED_PROVIDERS = ["codex", "opencode", "claude"]
+
 function parseArgs(argv) {
   const options = {
     providers: ["codex", "opencode"],
@@ -42,15 +45,17 @@ function parseArgs(argv) {
     else if (arg === "--providers") options.providers = argv[++index].split(",").map((value) => value.trim()).filter(Boolean)
     else if (arg === "--keep-artifacts-on-failure") options.keepArtifactsOnFailure = true
     else if (arg === "--help" || arg === "-h") {
-      console.log("Usage: node apps/cli/scripts/live-native-tui-prompt-injection-drill.mjs [--providers codex,opencode,claude] [--keep-artifacts-on-failure]")
+      console.log(`Usage: node apps/cli/scripts/live-native-tui-prompt-injection-drill.mjs [--providers ${PROVIDER_IDS.join(",")}] [--keep-artifacts-on-failure]`)
       process.exit(0)
     } else {
       throw new Error(`unknown argument: ${arg}`)
     }
   }
-  for (const provider of options.providers) {
-    if (provider !== "codex" && provider !== "opencode" && provider !== "claude") throw new Error(`unsupported provider: ${provider}`)
-  }
+  const { runnable, skipped } = partitionDrillProviders(options.providers, IMPLEMENTED_PROVIDERS, {
+    reason: (provider) => `${provider}: no native TUI prompt-injection drill implemented`,
+  })
+  for (const entry of skipped) console.log(`[live-native-tui-prompt-injection-drill] skip provider ${entry.provider}: ${entry.reason}`)
+  options.providers = runnable
   return options
 }
 

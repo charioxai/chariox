@@ -1,3 +1,7 @@
+import {
+  providerEndpointUnhealthyPattern,
+  providerUnknownErrorPattern,
+} from "../../../../scripts/lib/provider-registry.mjs"
 import { roomProviderToolName, roomProviderToolOutput } from "./room-provider-tool-record.mjs"
 
 const entryKinds = ["user_prompt", "provider_output", "provider_reasoning", "provider_tool", "provider_error", "provider_status", "notice"]
@@ -18,7 +22,7 @@ const errorSignals = [
 ].map(signal => [signal, new RegExp(`\\b${signal}\\b`, "i")])
 const diagnosticPatterns = [
   ["stale_document", /stale_document_(?:revision|reference)/i],
-  ["endpoint_unhealthy", /(?:codex|claude|opencode)_endpoint_unhealthy/i],
+  ["endpoint_unhealthy", providerEndpointUnhealthyPattern()],
   ["provider_launch", /provider launch/i],
   ["unauthorized", /unauthorized|authentication failed|invalid api key/i],
   ["auth_refresh_failed", /token refresh failed/i],
@@ -30,7 +34,7 @@ const diagnosticPatterns = [
   ["connection_failed", /connection refused|econnrefused|connection reset/i],
   ["missing_api_key", /api.?key.{0,40}(?:missing|required|not set)|(?:missing|required).{0,40}api.?key/i],
   ["mcp_setup", /opencode_mcp_ready|MCP server.{0,160}(?:failed|needs_auth|needs_client_registration)|timed out waiting for OpenCode MCP/i],
-  ["unknown_provider_error", /OpenCode reported an unknown (?:session|assistant) error|Claude Code reported an error|Codex reported an unknown error|Codex turn failed/i],
+  ["unknown_provider_error", new RegExp(`${providerUnknownErrorPattern().source}|Claude Code reported an error|Codex reported an unknown error|Codex turn failed`, "i")],
   ["provider_request_failed", /OpenCode request failed|\bAPI Error\b|unexpected status [45]\d\d\b/i],
   ["tls_error", /certificate.{0,40}(?:failed|invalid|unknown|expired)|(?:tls|ssl).{0,40}(?:error|failed)/i],
   ["dns_error", /\bdns error\b|failed to resolve|name resolution failed/i],

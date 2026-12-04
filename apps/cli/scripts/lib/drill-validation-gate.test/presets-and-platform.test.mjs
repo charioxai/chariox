@@ -1,3 +1,4 @@
+import { SORTED_PROVIDER_IDS } from "../../../../../scripts/lib/provider-registry.mjs"
 import {
   assert,
   describeDrillValidationGatePresets,
@@ -63,7 +64,7 @@ test("describes validation gate presets", () => {
   )
   assert.deepEqual(
     describeDrillValidationGatePresets({ names: ["slice-runtime"] })[0].requiredProviders,
-    ["claude", "codex", "opencode"],
+    [...SORTED_PROVIDER_IDS],
   )
   assert.throws(
     () => describeDrillValidationGatePresets({ names: ["workspace-live-synch"] }),
@@ -535,7 +536,7 @@ test("slice runtime preset accepts hosted Cloud evidence from a separate matrix 
       matrix: "slice-runtime-matrix",
       metadata: {
         deploymentPresets: "local,self-hosted-relay",
-        providers: "claude,codex,opencode",
+        providers: SORTED_PROVIDER_IDS.join(","),
       },
       scenarios: [
         scenario("slice-lifecycle", "passed", { classification: "slice-runtime", runtimeSignals: ["slice-runtime-state"] }),
@@ -550,7 +551,7 @@ test("slice runtime preset accepts hosted Cloud evidence from a separate matrix 
       matrix: "cloud-slice-runtime-matrix",
       metadata: {
         deploymentPresets: "hosted-cloud",
-        providers: "claude,codex,opencode",
+        providers: SORTED_PROVIDER_IDS.join(","),
       },
       scenarios: [
         scenario("hosted-slice-browser-e2e", "passed", { classification: "ui-client-projection", runtimeSignals: ["client-projection-health", "runtime-projection-health"] }),
@@ -570,7 +571,7 @@ test("slice runtime preset accepts hosted Cloud evidence from a separate matrix 
     assert.deepEqual(report.checks.matrices.missingMatrices, [])
     assert.deepEqual(report.checks.matrices.requiredDeploymentPresets, ["hosted-cloud", "local", "self-hosted-relay"])
     assert.deepEqual(report.checks.matrices.missingDeploymentPresets, [])
-    assert.deepEqual(report.checks.matrices.requiredProviders, ["claude", "codex", "opencode"])
+    assert.deepEqual(report.checks.matrices.requiredProviders, [...SORTED_PROVIDER_IDS])
     assert.deepEqual(report.checks.matrices.missingProviders, [])
     assert.deepEqual(report.checks.matrices.missingMatrixRuntimeSignals, [])
     assert.deepEqual(report.checks.matrices.requiredScenarios, ["agent-reuse", "provider-auth", "session-start", "slice-lifecycle", "ui-projection"])

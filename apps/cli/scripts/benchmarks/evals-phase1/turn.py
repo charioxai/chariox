@@ -175,7 +175,11 @@ def run(request, evidence):
     placement = admit_placement(request)
     profile = request.get('profile_path')
     provider = request.get('provider', 'codex')
-    if provider not in ['codex', 'claude', 'opencode']:
+    provider_ids = {
+        entry['id']
+        for entry in json.loads((Path(__file__).resolve().parents[5] / 'fixtures/provider-registry.json').read_text())['providers']
+    }
+    if provider not in provider_ids:
         raise ValueError('MP-08 / MP-10: official provider harness required')
     resources_before = resource_sample()
     evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
