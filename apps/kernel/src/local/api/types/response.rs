@@ -128,10 +128,15 @@ pub enum LocalDaemonResponse {
     /// Protocol 367: the owner's consent to a deployment's Apps.
     DeploymentAppsConsent { consent: DeploymentAppsConsent, },
     AppFileGranted { operation_id: String, files: u32, },
+    AppExternalFilesOpened { installation_id: String, operation_id: String, grant_ids: Vec<String>, },
     AppFileExport { operation_id: String, name: String, contents_base64: String, },
     /// Protocol 394: file requests ended (`requests`) and granted files the
     /// App had not imported (`files`).
     AppFileGrantsRevoked { installation_id: String, requests: u32, files: u32, },
+    AppFolderGrantsListed { installation_id: String, grants: Vec<AppFolderGrantSummary>, pending_requests: Vec<AppFolderGrantRequestSummary>, },
+    AppFolderGranted { installation_id: String, #[serde(default, skip_serializing_if = "Option::is_none")] operation_id: Option<String>, grant: AppFolderGrantSummary, },
+    AppFolderRequestDeclined { installation_id: String, operation_id: String, },
+    AppFolderGrantRevoked { installation_id: String, grant_id: String, },
     AppHostActionAccepted { operation_id: String, action: AppHostAction, },
     AppInboxOccurrenceAccepted { installation_id: String, route_id: String, occurrence_id: String, duplicate: bool, },
     SessionCreated { session: RuntimeSession, agent: AgentInstance, #[serde(default, skip_serializing_if = "Option::is_none")] event_subscription_error: Option<EventKernelIssue>, },

@@ -639,6 +639,125 @@ pub struct AppFileContents {
     pub contents_base64: String,
 }
 
+/// Protocol 1024: how the user initiated an external file handoff into an App.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppFileGestureKind {
+    Drop,
+    OpenWith,
+}
+
+/// Protocol 1024: one sanitized external file passed in `OpenAppExternalFiles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppExternalFileInput {
+    pub name: String,
+    pub contents_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+/// Protocol 1024: owner-initiated user file handoff (drag-drop / Open file / OS Open With).
+/// Admits sanitized file copies into the kernel's external-file grant store and returns
+/// opaque grant IDs usable by the signed App without exposing host paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAppExternalFilesRequest {
+    pub installation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub gesture: AppFileGestureKind,
+    pub files: Vec<AppExternalFileInput>,
+}
+
+/// Protocol 1024: access mode for an owner-approved permanent folder grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppFolderAccessMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Protocol 1024: lifecycle status of an owner-approved permanent folder grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppFolderGrantStatus {
+    Active,
+    Revoking,
+    Revoked,
+}
+
+/// Protocol 1024: owner-facing summary of a permanent folder grant.
+/// Never carries raw host filesystem paths, device IDs, or inode numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppFolderGrantSummary {
+    pub grant_id: String,
+    pub label: String,
+    pub display_path: String,
+    pub access_mode: AppFolderAccessMode,
+    pub status: AppFolderGrantStatus,
+    pub granted_at_ms: u64,
+    pub pinned_identity_valid: bool,
+}
+
+/// Protocol 1024: pending `host.pick_folder` request awaiting owner approval or decline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppFolderGrantRequestSummary {
+    pub operation_id: String,
+    pub reason: String,
+    pub requested_mode: AppFolderAccessMode,
+    pub requested_at_ms: u64,
+}
+
+/// Protocol 1024: structured folder-request metadata carried on the kernel-owned
+/// folder-request interaction card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppFolderRequestPresentation {
+    pub operation_id: String,
+    pub installation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub mode: AppFolderAccessMode,
+}
+
+/// Protocol 1024: lists an installation's owner-approved folder grants and pending requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListAppFolderGrantsRequest {
+    pub installation_id: String,
+}
+
+/// Protocol 1024: owner approves a kernel-local folder grant (either answering a pending
+/// `operation_id` or proactively granting a folder to the installation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantAppFolderRequest {
+    pub installation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    pub path: String,
+    pub mode: AppFolderAccessMode,
+}
+
+/// Protocol 1024: owner declines a pending `host.pick_folder` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclineAppFolderRequest {
+    pub installation_id: String,
+    pub operation_id: String,
+}
+
+/// Protocol 1024: owner immediately revokes an active permanent folder grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeAppFolderGrantRequest {
+    pub installation_id: String,
+    pub grant_id: String,
+}
+
 /// Protocol 347: stops the worker and deactivates the installation at the
 /// caller's expected generation. User workflows are retained, and so is App
 /// data unless `delete_data` (protocol 363) is set.

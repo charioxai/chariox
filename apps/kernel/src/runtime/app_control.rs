@@ -80,6 +80,7 @@ pub(crate) struct AppControlService {
     validation_prompts:
         Arc<std::sync::Mutex<std::collections::BTreeMap<String, (String, Option<String>)>>>,
     publishers: super::app_publisher_control::AppPublisherControl,
+    folder_grants: super::app_folder_grants::AppFolderGrantsControl,
     approved_operations: super::app_approved_operations::ApprovedOperations,
     /// Agents with a delayed App catalog refresh pending (at most one each).
     catalog_refreshes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
@@ -148,6 +149,9 @@ impl AppControlService {
         let request_receipts = request_receipts::AppRequestReceipts::new(
             store.path().with_extension("app-command-results.jsonl"),
         );
+        let folder_grants = super::app_folder_grants::AppFolderGrantsControl::new(
+            store.path().with_extension("app-folder-grants.sqlite"),
+        );
         Self {
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             dev_push: super::app_dev_push::AppDevPushControl::new(
@@ -172,6 +176,7 @@ impl AppControlService {
             validation_pump: Default::default(),
             validation_prompts: Default::default(),
             publishers,
+            folder_grants,
             approved_operations: Default::default(),
             catalog_refreshes: Default::default(),
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -200,6 +205,10 @@ impl AppControlService {
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     pub(crate) fn lifecycle(&self) -> &super::app_lifecycle::AppLifecycleService {
         &self.lifecycle
+    }
+
+    pub(crate) fn folder_grants(&self) -> &super::app_folder_grants::AppFolderGrantsControl {
+        &self.folder_grants
     }
 
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
