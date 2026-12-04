@@ -186,6 +186,7 @@ impl KernelRuntimeState {
             &crate::runtime::projection::YieldedSources::of_room(
                 &self.owned.durable_state_store,
                 session.id(),
+                &self.owned.agent_store.get_session_sub_agents(session.id()),
             ),
             &crate::runtime::projection::SourceLabels::of_session(&session),
         );

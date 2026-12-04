@@ -2901,6 +2901,7 @@ mod tests {
                 crate::process_spawn::spawn_pty(
                     Box::new(HeldSpawn { held, released }),
                     portable_pty::CommandBuilder::new("/bin/true"),
+                    &crate::runtime::process_resources::Run::new("reload-held-spawn").unwrap(),
                 )
             });
             holding.recv().unwrap();

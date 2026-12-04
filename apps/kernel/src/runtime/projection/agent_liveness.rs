@@ -1351,6 +1351,7 @@ mod tests {
                     wake("a", "t1", "process", "exited", 1_000),
                 ],
                 registrations: Vec::new(),
+                children: Vec::new(),
             },
             &SourceLabels::from_pairs([("child-1", "sub-agent builder")]),
         );
