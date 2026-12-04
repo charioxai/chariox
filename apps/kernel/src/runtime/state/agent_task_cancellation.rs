@@ -274,25 +274,25 @@ impl KernelRuntimeState {
         {
             return Ok(());
         }
-        if self
+        let ended = self
             .end_parked_agent_tasks(
                 &request.session_id,
                 &request.attachment_id,
                 agent,
                 Some(turn),
             )
-            .await?
-            .is_some()
-        {
+            .await;
+        if !matches!(ended, Ok(None)) {
             self.owned
                 .terminal_stream
                 .notify_terminal_projection_change(&request.session_id);
         }
-        Ok(())
+        ended.map(|_| ())
     }
 
     /// Cancels the agent's parked tasks with their resources, besides the task running or
-    /// continuing `turn`, which that turn's own cancel ends. Answers the last one cancelled.
+    /// continuing `turn`, which that turn's own cancel ends. Answers the last one cancelled, or the
+    /// first resource that would not end once every task has been tried.
     async fn end_parked_agent_tasks(
         &self,
         room: &str,
@@ -324,6 +324,7 @@ impl KernelRuntimeState {
         // An agent that wakes on events leaves one parked task per wait; Stop ends them all.
         let owner: String = session.owner_user_id().into();
         let mut last = None;
+        let mut first_error = None;
         for task_id in parked {
             // An earlier cancellation may already have ended this one.
             let Some(task) = self.owned.durable_state_store.agent_task(&task_id)? else {
@@ -349,10 +350,12 @@ impl KernelRuntimeState {
             };
             self.retract_stale_task_owner_interactions(session.id())
                 .await;
-            Box::pin(self.cancel_agent_task_resources(&cancelled)).await?;
+            if let Err(error) = Box::pin(self.cancel_agent_task_resources(&cancelled)).await {
+                first_error.get_or_insert(error);
+            }
             last = Some(cancelled.task_id);
         }
-        Ok(last)
+        first_error.map_or(Ok(last), Err)
     }
 
     pub(super) async fn cancel_agent_task_resources(

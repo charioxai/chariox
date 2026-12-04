@@ -331,10 +331,6 @@ impl AgentRuntimeCommandExecutor {
             }
             Err(error) => return Err(error),
         };
-        // The turn is stopped; what the person approved beside it ends with it.
-        self.prompt_commands
-            .cancel_listed_parked_agent_tasks(&request, &target_agent_id)
-            .await?;
         publish_session_runtime_projection(
             &self.session_projection,
             &self.agent_runtime_projection,
@@ -343,6 +339,20 @@ impl AgentRuntimeCommandExecutor {
 
         if let Some(dispatch) = prepared.dispatch {
             self.prompt_commands.spawn_prompt_abort(dispatch);
+        }
+
+        // The turn is stopped and its abort is on its way; what the person approved beside it
+        // ends after, so neither a slow nor a failed cancel there keeps the provider running it.
+        if let Err(error) = self
+            .prompt_commands
+            .cancel_listed_parked_agent_tasks(&request, &target_agent_id)
+            .await
+        {
+            tracing::warn!(%error, agent_id = %target_agent_id,
+                "a turn's Stop could not end all the work listed with it");
+            return Err(crate::durable_state::agent_lifecycle::error(
+                "The turn stopped, but some of the work listed with it is still running.",
+            ));
         }
 
         Ok(LocalDaemonResponse::PromptCancelled {

@@ -1931,3 +1931,116 @@ async fn a_turn_stop_with_the_approved_list_ends_the_earlier_parked_waits_too() 
     );
     assert!(stop_ends().is_empty(), "{:?}", stop_ends());
 }
+
+/// Row 868 (LC6): the person stops a turn with the list "These will stop too", and one listed
+/// task's work cannot be ended (its watched process is gone). The provider still gets the turn's
+/// abort, the other listed work still ends, and the Stop's answer says what is still running.
+#[tokio::test]
+async fn a_turn_stop_whose_listed_work_fails_to_end_still_aborts_the_turn() {
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.clone().unwrap();
+    let run = f.run.id().to_string();
+    begin_task(&f, "turn-0");
+    store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: "turn-0".into(),
+            run: Some(run.clone()),
+            id: "process-gone".into(),
+            kind: "process".into(),
+            resource: Some("process-gone".into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    begin_task(&f, "turn-1");
+    let parked = park_task_on_process(&f, "turn-1");
+    let session = f.state.owned.session_store.get_session(room).unwrap();
+    begin_task(&f, "turn-2");
+    f.state
+        .owned
+        .prompt_state_owner
+        .submit_prepared_prompt_with_queue_policy(
+            &session,
+            PromptQueueItem::new(
+                "turn-2",
+                &f.request.attachment_id,
+                &agent,
+                "Keep working",
+                PromptStatus::Queued,
+            ),
+            false,
+            false,
+        )
+        .unwrap();
+    let listed = crate::runtime::projection::stop_ends(
+        &agent,
+        &crate::runtime::projection::YieldedSources::of_room(
+            store,
+            room,
+            &f.state.owned.agent_store.get_session_sub_agents(room),
+        ),
+        &crate::runtime::projection::SourceLabels::of_session(&session),
+        |_| true,
+    );
+    assert!(!listed.is_empty());
+    let aborts = || {
+        f.state
+            .owned
+            .terminal_stream
+            .input_records()
+            .iter()
+            .filter(|record| record.provider_run_id == run)
+            .count()
+    };
+    let before = aborts();
+
+    let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+        session_id: room.clone(),
+        attachment_id: f.request.attachment_id.clone(),
+        target_agent_id: Some(agent.clone()),
+        expected_prompt_id: Some("turn-2".into()),
+        expected_stop_ends: Some(listed),
+    });
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "stop-turn",
+        None,
+        None,
+        &request,
+    );
+    let answer = f.router.dispatch(command, request).await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while aborts() == before {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the provider gets the turn's abort");
+    let answer = answer
+        .expect_err("the Stop says what it could not end")
+        .to_string();
+    assert!(
+        answer.contains("The turn stopped, but some of the work listed with it is still running"),
+        "{answer}"
+    );
+    assert!(
+        !matches!(
+            store
+                .agent_wake("process-turn-1")
+                .unwrap()
+                .unwrap()
+                .state
+                .as_str(),
+            "scheduled" | "starting" | "running"
+        ),
+        "the other listed work still ends"
+    );
+    assert_eq!(
+        store.agent_task(&parked.task_id).unwrap().unwrap().state,
+        ExecutionState::Cancelled
+    );
+}
