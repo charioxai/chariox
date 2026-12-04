@@ -1009,6 +1009,18 @@ impl RuntimeSecretService {
             .map(|value| value.map(Zeroizing::new))
     }
 
+    /// Reads an optional Vault-held OAuth client registration payload
+    /// (`oauth-client-<provider_id>`). Never touches the process cache or env.
+    pub(crate) fn vault_secret_for_oauth_client(
+        &self,
+        key: &str,
+    ) -> Result<Option<Zeroizing<String>>, DaemonError> {
+        validate_vault_key(key)?;
+        self.vault_store
+            .find_secret(self.vault_service_name()?, key)
+            .map(|value| value.map(Zeroizing::new))
+    }
+
     /// Internal signing only. Neither the key nor a Vault handle is returned to a client.
     pub(crate) fn app_dev_signing_key(
         &self,

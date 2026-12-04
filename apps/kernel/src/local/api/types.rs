@@ -714,4 +714,6 @@ pub use workspace::*;
 /// `vault_binding_id`) on `GrantAppAccountRequest`/`AppAccountSummary`, `StandingClass::SendMessage`
 /// (account-scoped standing permission), and read-only paginated `InspectAppConfirmationInput` ->
 /// `AppConfirmationInputChunk` for inspecting oversized `person_confirmed` payloads before Confirm.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;
+/// Local 1024: adds generic kernel-owned OAuth 2.0 PKCE flow requests (`StartAppOAuth`,
+/// `GetAppOAuthStatus`) -> `AppOAuthFlow` for Vault-backed App accounts.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;

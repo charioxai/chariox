@@ -192,9 +192,11 @@ impl OAuthCredentialStore for TcpVaultOAuthStore {
                 .secret(credential_id, &host, port)
                 .map_err(|(_, msg)| {
                     if msg.to_ascii_lowercase().contains("lock") {
-                        OAuthError::vault_locked("Chariox Vault is locked; unlock Vault to refresh OAuth token")
+                        OAuthError::vault_locked(
+                            "Chariox Vault is locked; unlock Vault to refresh OAuth token",
+                        )
                     } else {
-                        OAuthError::new(OAuthErrorCode::VaultLocked, None, msg, true)
+                        OAuthError::account_unavailable(msg)
                     }
                 })?;
         let mut parsed: StoredOAuthCredential =
@@ -226,7 +228,15 @@ impl OAuthCredentialStore for TcpVaultOAuthStore {
         })?);
         self.vault
             .update_secret(credential_id, &host, port, serialized.as_str())
-            .map_err(|(_, msg)| OAuthError::new(OAuthErrorCode::VaultLocked, None, msg, true))
+            .map_err(|(_, msg)| {
+                if msg.to_ascii_lowercase().contains("lock") {
+                    OAuthError::vault_locked(
+                        "Chariox Vault is locked; unlock Vault to save refreshed OAuth token",
+                    )
+                } else {
+                    OAuthError::account_unavailable(msg)
+                }
+            })
     }
 }
 
@@ -297,6 +307,36 @@ impl AppTcpBroker {
             draining: std::sync::atomic::AtomicBool::new(false),
         });
         Ok(Self { inner })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        store: DurableKernelStateStore,
+        owner: String,
+        installation: String,
+        policy: AppTcpPolicy,
+        vault: Arc<dyn TcpAccountVault>,
+        oauth_http: Arc<dyn crate::runtime::app_oauth::OAuthTokenHttpClient>,
+    ) -> Self {
+        let oauth_store = Arc::new(TcpVaultOAuthStore::new(Arc::clone(&vault)));
+        let oauth = Arc::new(OAuthTokenManager::new(
+            Arc::clone(&oauth_store) as Arc<dyn OAuthCredentialStore>,
+            oauth_http,
+        ));
+        let inner = Arc::new(AppTcpBrokerInner {
+            store,
+            owner,
+            installation,
+            runtime: tokio::runtime::Handle::current(),
+            policy: Some(Arc::new(policy)),
+            vault,
+            oauth_store,
+            oauth,
+            streams: Mutex::new(BTreeMap::new()),
+            inflight_connects: std::sync::atomic::AtomicUsize::new(0),
+            draining: std::sync::atomic::AtomicBool::new(false),
+        });
+        Self { inner }
     }
 
     pub(crate) fn begin_draining(&self) {

@@ -340,6 +340,38 @@ export function inspectAppConfirmationInputRequest(
   }
 }
 
+export function startAppOAuthRequest(options: {
+  installationId: string
+  providerId: string
+  vaultCredentialId: string
+  scopes?: string[]
+  tcpEndpoints?: Array<{ host: string; port: number; starttls?: boolean }>
+  loginHint?: string
+}) {
+  return {
+    StartAppOAuth: {
+      installation_id: options.installationId,
+      provider_id: options.providerId,
+      vault_credential_id: options.vaultCredentialId,
+      ...(options.scopes?.length ? { scopes: options.scopes } : {}),
+      ...(options.tcpEndpoints?.length
+        ? {
+            tcp_endpoints: options.tcpEndpoints.map((ep) => ({
+              host: ep.host,
+              port: ep.port,
+              ...(ep.starttls ? { starttls: true } : {}),
+            })),
+          }
+        : {}),
+      ...(options.loginHint ? { login_hint: options.loginHint } : {}),
+    },
+  }
+}
+
+export function getAppOAuthStatusRequest(flowId: string) {
+  return { GetAppOAuthStatus: { flow_id: flowId } }
+}
+
 export const clientAppViewMinimumProtocolVersion = 999
 export function clientAppViewRequest(command: import("./kernel-types-apps.js").ClientAppViewRequest) {
   return { ClientAppView: command }

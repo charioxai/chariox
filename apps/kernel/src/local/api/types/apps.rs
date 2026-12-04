@@ -507,6 +507,56 @@ pub struct InspectAppConfirmationInputRequest {
     pub limit: Option<u32>,
 }
 
+/// Starts a generic kernel-owned RFC 8252 loopback OAuth 2.0 PKCE (`S256`) flow
+/// for an App installation and stores the exchanged refresh/access tokens
+/// directly into Chariox Vault under `vault_credential_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartAppOAuthRequest {
+    pub installation_id: String,
+    pub provider_id: String,
+    pub vault_credential_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_endpoints: Vec<AppAccountEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_hint: Option<String>,
+}
+
+/// Polls the sanitized status of an interactive kernel-owned OAuth 2.0 PKCE flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetAppOAuthStatusRequest {
+    pub flow_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppOAuthFlowStatus {
+    AwaitingCallback,
+    Exchanging,
+    Completed,
+    Failed,
+}
+
+/// Sanitized, secret-free summary of a kernel-owned OAuth 2.0 PKCE flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppOAuthFlowSummary {
+    pub flow_id: String,
+    pub installation_id: String,
+    pub provider_id: String,
+    pub status: AppOAuthFlowStatus,
+    pub authorization_url: String,
+    pub redirect_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
 /// Lets one action class run without its card in one repository, for an account the owner
 /// bound. Only the owner makes it, here; an App or an agent has no way to. `class` is one of
 /// the closed set (`merge`, `close`, `delete_branch`, `review`): there is none for a force

@@ -242,7 +242,7 @@ impl KernelRuntimeState {
         })
     }
 
-    async fn app_account_capabilities(
+    pub(super) async fn app_account_capabilities(
         &self,
         owner: &str,
         installation: &str,

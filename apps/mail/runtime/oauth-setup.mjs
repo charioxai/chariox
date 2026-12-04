@@ -1,5 +1,3 @@
-import { createHash, randomBytes } from 'node:crypto';
-
 /**
  * Strictly registered runtime card types permitted for Mail account setup and
  * auth guidance (docs/MAIL.md §3.6, docs/runtime-card-types.json).
@@ -140,309 +138,8 @@ const APP_PASSWORD_SECURITY_URLS = Object.freeze({
 });
 
 // ---------------------------------------------------------------------------
-// RFC 7636 PKCE (S256) & RFC 8252 kernel-owned redirect helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Computes RFC 7636 `S256` code challenge:
- * `BASE64URL-ENCODE(SHA256(ASCII(code_verifier)))` without padding.
- */
-export function computePkceS256Challenge(codeVerifier) {
-  if (typeof codeVerifier !== 'string' || codeVerifier.length < 43 || codeVerifier.length > 128) {
-    throw Object.assign(new Error('PKCE code_verifier must be 43–128 characters'), {
-      code: 'INVALID_PKCE_VERIFIER',
-    });
-  }
-  return createHash('sha256').update(codeVerifier, 'ascii').digest('base64url');
-}
-
-/**
- * Generates an RFC 7636 PKCE (`S256`) verifier, challenge, and random `state`.
- */
-export function generatePkcePair() {
-  const codeVerifier = randomBytes(32).toString('base64url');
-  const codeChallenge = computePkceS256Challenge(codeVerifier);
-  const state = randomBytes(24).toString('base64url');
-  return {
-    codeVerifier,
-    codeChallenge,
-    codeChallengeMethod: 'S256',
-    state,
-  };
-}
-
-/**
- * Validates that a redirect URI is strictly kernel-local (RFC 8252 loopback
- * `127.0.0.1` / `::1` / `localhost` or `com.chariox.*` custom scheme).
- * Rejects any remote HTTP/HTTPS redirect URI (including Cloud callbacks).
- */
-export function validateKernelRedirectUri(uri) {
-  let parsed;
-  try {
-    parsed = new URL(uri);
-  } catch {
-    throw Object.assign(new Error('Invalid OAuth redirect URI'), { code: 'redirect_rejected' });
-  }
-  if (parsed.protocol === 'http:') {
-    const host = parsed.hostname.toLowerCase();
-    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
-    if (!isLoopback || parsed.username || parsed.password) {
-      throw Object.assign(
-        new Error('OAuth HTTP redirect URI must target local loopback without embedded credentials'),
-        { code: 'redirect_rejected' },
-      );
-    }
-    return parsed;
-  }
-  if (parsed.protocol === 'https:') {
-    throw Object.assign(
-      new Error('Remote HTTPS OAuth redirect URIs are forbidden; callbacks must stay kernel-local'),
-      { code: 'redirect_rejected' },
-    );
-  }
-  if (parsed.protocol.startsWith('com.chariox.')) {
-    return parsed;
-  }
-  throw Object.assign(
-    new Error('OAuth redirect URI must be local loopback or a kernel-owned custom scheme'),
-    { code: 'redirect_rejected' },
-  );
-}
-
-/**
- * Builds a validated OAuth 2.0 PKCE (`S256`) authorization URL.
- */
-export function buildOAuthAuthorizationUrl({
-  providerId,
-  authEndpoint,
-  clientId,
-  redirectUri,
-  scopes,
-  codeChallenge,
-  state,
-  loginHint = null,
-  extraAuthParams = null,
-}) {
-  const preset = providerId ? OAUTH_PROVIDER_CONTRACTS[providerId] : null;
-  const endpoint = authEndpoint || preset?.authEndpoint;
-  if (!endpoint) {
-    throw Object.assign(new Error('Missing OAuth authorization endpoint'), { code: 'provider_error' });
-  }
-  if (!clientId || !String(clientId).trim()) {
-    throw Object.assign(new Error('Missing OAuth client ID'), { code: 'client_not_configured' });
-  }
-  validateKernelRedirectUri(redirectUri);
-
-  const url = new URL(endpoint);
-  if (url.protocol !== 'https:') {
-    throw Object.assign(new Error('OAuth authorization endpoint must use HTTPS'), {
-      code: 'cert_untrusted',
-    });
-  }
-  url.searchParams.set('response_type', 'code');
-  url.searchParams.set('client_id', String(clientId).trim());
-  url.searchParams.set('redirect_uri', redirectUri);
-  const scopeList = scopes ?? preset?.scopes ?? [];
-  if (scopeList.length > 0) {
-    url.searchParams.set('scope', scopeList.join(' '));
-  }
-  url.searchParams.set('state', state);
-  url.searchParams.set('code_challenge', codeChallenge);
-  url.searchParams.set('code_challenge_method', 'S256');
-  if (loginHint && String(loginHint).trim()) {
-    url.searchParams.set('login_hint', String(loginHint).trim());
-  }
-  const extras = { ...(preset?.extraAuthParams ?? {}), ...(extraAuthParams ?? {}) };
-  for (const [k, v] of Object.entries(extras)) {
-    url.searchParams.set(k, String(v));
-  }
-  return url.toString();
-}
-
-/**
- * Protocol-compatible OAuth token exchange helper (mirrors `kernel/app_oauth.rs`
- * for local drill/test verification; in production, token exchange and Vault
- * storage run exclusively inside the kernel process).
- */
-export async function exchangeOAuthCode({
-  tokenEndpoint,
-  clientId,
-  clientSecret = null,
-  redirectUri,
-  code,
-  codeVerifier,
-  providerId = null,
-  fetchFn = globalThis.fetch,
-  nowMs = () => Date.now(),
-}) {
-  validateKernelRedirectUri(redirectUri);
-  const params = new URLSearchParams({
-    grant_type: 'authorization_code',
-    code,
-    redirect_uri: redirectUri,
-    client_id: clientId,
-    code_verifier: codeVerifier,
-  });
-  if (clientSecret) params.set('client_secret', clientSecret);
-  return await postOAuthTokenForm({ tokenEndpoint, params, providerId, fetchFn, nowMs });
-}
-
-/**
- * Protocol-compatible OAuth refresh-token renewal helper (mirrors
- * `kernel/app_oauth.rs` for local drill/test verification).
- */
-export async function refreshOAuthToken({
-  tokenEndpoint,
-  clientId,
-  clientSecret = null,
-  refreshToken,
-  scopes = [],
-  providerId = null,
-  fetchFn = globalThis.fetch,
-  nowMs = () => Date.now(),
-}) {
-  if (!refreshToken || !String(refreshToken).trim()) {
-    throw createTypedOAuthError('reauth_required', providerId);
-  }
-  const params = new URLSearchParams({
-    grant_type: 'refresh_token',
-    refresh_token: refreshToken,
-    client_id: clientId,
-  });
-  if (scopes.length > 0) params.set('scope', scopes.join(' '));
-  if (clientSecret) params.set('client_secret', clientSecret);
-  return await postOAuthTokenForm({ tokenEndpoint, params, providerId, fetchFn, nowMs });
-}
-
-async function postOAuthTokenForm({ tokenEndpoint, params, providerId, fetchFn, nowMs }) {
-  let res;
-  try {
-    res = await fetchFn(tokenEndpoint, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded',
-        accept: 'application/json',
-      },
-      body: params.toString(),
-    });
-  } catch (err) {
-    const raw = String(err?.message || err || '').toLowerCase();
-    if (isCertErrorText(raw)) {
-      throw createTypedOAuthError('cert_untrusted', providerId);
-    }
-    throw createTypedOAuthError('network_error', providerId);
-  }
-
-  let payload = null;
-  try {
-    payload = await res.json();
-  } catch {
-    payload = null;
-  }
-
-  if (!res.ok) {
-    const classified = classifyOAuthTokenErrorPayload(payload, providerId);
-    throw createTypedOAuthError(classified, providerId);
-  }
-
-  if (!payload || typeof payload.access_token !== 'string' || !payload.access_token.trim()) {
-    throw createTypedOAuthError('provider_error', providerId);
-  }
-
-  const expiresInSecs = Number.isFinite(Number(payload.expires_in))
-    ? Number(payload.expires_in)
-    : 3600;
-  return {
-    accessToken: payload.access_token,
-    refreshToken:
-      typeof payload.refresh_token === 'string' && payload.refresh_token.trim()
-        ? payload.refresh_token
-        : null,
-    tokenType: payload.token_type || 'Bearer',
-    expiresAtMs: nowMs() + expiresInSecs * 1000,
-    scope: payload.scope || null,
-  };
-}
-
-function classifyOAuthTokenErrorPayload(payload, _providerId) {
-  const errCode = String(payload?.error || '').trim().toLowerCase();
-  const desc = String(payload?.error_description || '').trim().toLowerCase();
-  if (isTenantImapBlockText(`${errCode} ${desc}`)) {
-    return 'imap_disabled_by_tenant';
-  }
-  if (
-    errCode === 'invalid_grant' ||
-    errCode === 'interaction_required' ||
-    errCode === 'login_required' ||
-    errCode === 'consent_required' ||
-    errCode === 'reauth_required' ||
-    desc.includes('aadsts50173') ||
-    desc.includes('aadsts700082') ||
-    desc.includes('aadsts70000') ||
-    desc.includes('expired or revoked')
-  ) {
-    return 'reauth_required';
-  }
-  return 'provider_error';
-}
-
-function createTypedOAuthError(code, providerId) {
-  const guidance = classifyMailAuthError({ code }, { providerId, authKind: 'oauth2' });
-  const err = new Error(guidance.title);
-  err.code = code;
-  err.providerId = providerId;
-  err.guidance = guidance;
-  return err;
-}
-
-/**
- * Single-flight in-memory OAuth access-token refresh coordinator mirroring
- * `OAuthTokenManager` in `kernel/app_oauth.rs` so concurrent callers share one
- * refresh request and never race token rotations.
- */
-export class SingleFlightOAuthRefresher {
-  constructor({ fetchFn = globalThis.fetch, nowMs = () => Date.now(), skewMs = 60_000 } = {}) {
-    this.fetchFn = fetchFn;
-    this.nowMs = nowMs;
-    this.skewMs = skewMs;
-    this.inflight = new Map();
-  }
-
-  async getValidAccessToken(key, state) {
-    const now = this.nowMs();
-    if (state.accessToken && state.expiresAtMs > now + this.skewMs) {
-      return { accessToken: state.accessToken, refreshed: false };
-    }
-    if (this.inflight.has(key)) {
-      return await this.inflight.get(key);
-    }
-    const promise = (async () => {
-      const next = await refreshOAuthToken({
-        tokenEndpoint: state.tokenEndpoint,
-        clientId: state.clientId,
-        clientSecret: state.clientSecret || null,
-        refreshToken: state.refreshToken,
-        scopes: state.scopes || [],
-        providerId: state.providerId || null,
-        fetchFn: this.fetchFn,
-        nowMs: this.nowMs,
-      });
-      state.accessToken = next.accessToken;
-      state.expiresAtMs = next.expiresAtMs;
-      if (next.refreshToken) {
-        state.refreshToken = next.refreshToken;
-      }
-      return { accessToken: state.accessToken, refreshed: true };
-    })().finally(() => {
-      this.inflight.delete(key);
-    });
-    this.inflight.set(key, promise);
-    return await promise;
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Provider Sign-in Error Translator -> Safe Structured UI Guidance
+// (OAuth 2.0 PKCE code exchange & refresh live strictly in kernel `app_oauth.rs`.)
 // ---------------------------------------------------------------------------
 
 function collectErrorSignals(error) {
@@ -731,6 +428,7 @@ export function classifyMailAuthError(error, context = {}) {
     const providerHint = providerAppPasswordHint(providerId);
     return {
       code: 'app_password_required',
+      isAuthError: true,
       severity: 'warning',
       surface: 'in_app_banner',
       providerId,
@@ -749,8 +447,34 @@ export function classifyMailAuthError(error, context = {}) {
     };
   }
 
+  const looksLikeAuthFailure =
+    code === 'auth_failed' ||
+    code === 'eauth' ||
+    code === 'account_unavailable' ||
+    code === 'access_denied' ||
+    code === 'client_not_configured' ||
+    code === 'unsupported_auth_mechanism' ||
+    haystack.includes('authentication') ||
+    haystack.includes('login failed') ||
+    haystack.includes('invalid credentials') ||
+    haystack.includes('bad credentials') ||
+    haystack.includes('unauthorized') ||
+    haystack.includes('530 ') ||
+    haystack.includes('534 ') ||
+    haystack.includes('535 ') ||
+    haystack.includes('sasl');
+
+  if (!looksLikeAuthFailure) {
+    return {
+      code: 'not_auth_error',
+      isAuthError: false,
+      providerId,
+    };
+  }
+
   return {
     code: 'auth_failed',
+    isAuthError: true,
     severity: 'error',
     surface: 'in_app_banner',
     providerId,
@@ -866,11 +590,12 @@ function buildOAuthSteps({
       id: 'kernel_oauth_pkce_authorize',
       kind: 'oauth_authorize',
       title: `Sign in to ${displayName} via kernel-local OAuth`,
+      kernelRequests: ['StartAppOAuth', 'GetAppOAuthStatus'],
       description: unverifiedWarning
-        ? 'Kernel starts an RFC 8252 ephemeral loopback PKCE (S256) listener and opens Google sign-in in the kernel browser. The owner completes login, 2FA, and the unverified-app warning screen on live browser cards.'
+        ? 'Owner client calls kernel StartAppOAuth (RFC 8252 ephemeral loopback PKCE S256) and opens the returned authorization_url in the kernel browser; poll GetAppOAuthStatus until Completed. The owner completes login, 2FA, and the unverified-app warning screen on live browser cards.'
         : portalFallbackGate
-          ? 'Kernel starts the verified kernel-owned redirect (custom scheme or fixed loopback) with PKCE (S256) in the kernel browser; if the provider portal rejects kernel-local redirects, fall back cleanly to the app-password flow.'
-          : 'Kernel starts an RFC 8252 loopback PKCE (S256) listener and opens provider sign-in in the kernel browser; login, 2FA, and consent run on live browser cards.',
+          ? 'Owner client calls kernel StartAppOAuth (kernel-owned redirect with PKCE S256) and polls GetAppOAuthStatus; if the provider portal rejects kernel-local redirects, fall back cleanly to the app-password flow.'
+          : 'Owner client calls kernel StartAppOAuth (RFC 8252 loopback PKCE S256) and opens authorization_url in the kernel browser; poll GetAppOAuthStatus until Completed. Login, 2FA, and consent run on live browser cards.',
       providerId,
       oauthContract: contract,
       loginHint: email,

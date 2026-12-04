@@ -39,17 +39,12 @@ const MAX_CALLBACK_REQUEST_BYTES: usize = 16_384;
 /// Standard callback path for RFC 8252 loopback redirects.
 pub const DEFAULT_LOOPBACK_CALLBACK_PATH: &str = "/oauth/callback";
 
-/// Environment variable names for provider OAuth client IDs (never hardcoded).
+/// Environment variable names for public provider OAuth client IDs
+/// (non-secret identifiers; client secrets live strictly in Chariox Vault).
 pub const ENV_OAUTH_MICROSOFT_CLIENT_ID: &str = "CHARIOX_OAUTH_MICROSOFT_CLIENT_ID";
 pub const ENV_OAUTH_GOOGLE_CLIENT_ID: &str = "CHARIOX_OAUTH_GOOGLE_CLIENT_ID";
 pub const ENV_OAUTH_YAHOO_CLIENT_ID: &str = "CHARIOX_OAUTH_YAHOO_CLIENT_ID";
 pub const ENV_OAUTH_AOL_CLIENT_ID: &str = "CHARIOX_OAUTH_AOL_CLIENT_ID";
-
-/// Optional client-secret environment variables for providers whose desktop
-/// registration issues a client secret alongside PKCE. Loaded lazily into
-/// `Zeroizing<String>` and never logged or returned.
-pub const ENV_OAUTH_GOOGLE_CLIENT_SECRET: &str = "CHARIOX_OAUTH_GOOGLE_CLIENT_SECRET";
-pub const ENV_OAUTH_YAHOO_CLIENT_SECRET: &str = "CHARIOX_OAUTH_YAHOO_CLIENT_SECRET";
 
 /// Typed OAuth error codes surfaced to Apps without leaking raw tokens or
 /// provider payloads.
@@ -60,6 +55,7 @@ pub enum OAuthErrorCode {
     ImapDisabledByTenant,
     CertUntrusted,
     VaultLocked,
+    AccountUnavailable,
     ClientNotConfigured,
     RedirectRejected,
     StateMismatch,
@@ -76,6 +72,7 @@ impl OAuthErrorCode {
             Self::ImapDisabledByTenant => "imap_disabled_by_tenant",
             Self::CertUntrusted => "cert_untrusted",
             Self::VaultLocked => "vault_locked",
+            Self::AccountUnavailable => "ACCOUNT_UNAVAILABLE",
             Self::ClientNotConfigured => "client_not_configured",
             Self::RedirectRejected => "redirect_rejected",
             Self::StateMismatch => "state_mismatch",
@@ -132,6 +129,10 @@ impl OAuthError {
 
     pub fn vault_locked(message: impl Into<String>) -> Self {
         Self::new(OAuthErrorCode::VaultLocked, None, message, true)
+    }
+
+    pub fn account_unavailable(message: impl Into<String>) -> Self {
+        Self::new(OAuthErrorCode::AccountUnavailable, None, message, false)
     }
 
     pub fn to_tcp_vault_error(&self) -> (&'static str, String) {
@@ -204,8 +205,10 @@ pub struct OAuthProviderConfig {
     pub client_id_env: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_client_id_env: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_secret_env: Option<String>,
+    /// Vault secret key holding optional `{ "client_id": "...", "client_secret": "..." }`
+    /// for confidential or Vault-configured provider registrations. OAuth client
+    /// secrets are NEVER read from process environment variables.
+    pub vault_client_config_key: String,
     pub redirect_contract: OAuthRedirectContract,
     pub pkce_required: bool,
     #[serde(default)]
@@ -225,7 +228,7 @@ impl OAuthProviderConfig {
                     "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(),
                 client_id_env: ENV_OAUTH_MICROSOFT_CLIENT_ID.into(),
                 fallback_client_id_env: None,
-                client_secret_env: None,
+                vault_client_config_key: "oauth-client-microsoft".into(),
                 redirect_contract: OAuthRedirectContract::LoopbackLocalhost {
                     path: DEFAULT_LOOPBACK_CALLBACK_PATH.into(),
                 },
@@ -242,7 +245,7 @@ impl OAuthProviderConfig {
                 token_endpoint: "https://oauth2.googleapis.com/token".into(),
                 client_id_env: ENV_OAUTH_GOOGLE_CLIENT_ID.into(),
                 fallback_client_id_env: None,
-                client_secret_env: Some(ENV_OAUTH_GOOGLE_CLIENT_SECRET.into()),
+                vault_client_config_key: "oauth-client-google".into(),
                 redirect_contract: OAuthRedirectContract::LoopbackIp {
                     path: DEFAULT_LOOPBACK_CALLBACK_PATH.into(),
                 },
@@ -259,7 +262,7 @@ impl OAuthProviderConfig {
                 token_endpoint: "https://api.login.yahoo.com/oauth2/get_token".into(),
                 client_id_env: ENV_OAUTH_YAHOO_CLIENT_ID.into(),
                 fallback_client_id_env: None,
-                client_secret_env: Some(ENV_OAUTH_YAHOO_CLIENT_SECRET.into()),
+                vault_client_config_key: "oauth-client-yahoo".into(),
                 redirect_contract: OAuthRedirectContract::FixedLoopback {
                     port: 43188,
                     path: DEFAULT_LOOPBACK_CALLBACK_PATH.into(),
@@ -274,7 +277,7 @@ impl OAuthProviderConfig {
                 token_endpoint: "https://api.login.aol.com/oauth2/get_token".into(),
                 client_id_env: ENV_OAUTH_AOL_CLIENT_ID.into(),
                 fallback_client_id_env: Some(ENV_OAUTH_YAHOO_CLIENT_ID.into()),
-                client_secret_env: Some(ENV_OAUTH_YAHOO_CLIENT_SECRET.into()),
+                vault_client_config_key: "oauth-client-aol".into(),
                 redirect_contract: OAuthRedirectContract::FixedLoopback {
                     port: 43188,
                     path: DEFAULT_LOOPBACK_CALLBACK_PATH.into(),
@@ -286,8 +289,8 @@ impl OAuthProviderConfig {
         }
     }
 
-    /// Resolves the provider OAuth `client_id` from an explicit override map or
-    /// process environment variables. Never uses hardcoded secrets.
+    /// Resolves the public provider OAuth `client_id` from an explicit override
+    /// map or process environment variables. Never resolves secrets.
     pub fn resolve_client_id(
         &self,
         overrides: Option<&BTreeMap<String, String>>,
@@ -318,29 +321,11 @@ impl OAuthProviderConfig {
             OAuthErrorCode::ClientNotConfigured,
             Some(&self.provider_id),
             format!(
-                "OAuth client ID for `{}` is not configured (set `{}`)",
-                self.provider_id, self.client_id_env
+                "OAuth client ID for `{}` is not configured (store Vault key `{}` or set `{}`)",
+                self.provider_id, self.vault_client_config_key, self.client_id_env
             ),
             false,
         ))
-    }
-
-    /// Optionally resolves a provider `client_secret` from env into zeroized
-    /// memory if configured. Returns `None` for public PKCE clients.
-    pub fn resolve_optional_client_secret(
-        &self,
-        overrides: Option<&BTreeMap<String, String>>,
-    ) -> Option<Zeroizing<String>> {
-        let env_name = self.client_secret_env.as_deref()?;
-        if let Some(map) = overrides {
-            if let Some(val) = map.get(env_name).filter(|v| !v.trim().is_empty()) {
-                return Some(Zeroizing::new(val.trim().to_owned()));
-            }
-        }
-        std::env::var(env_name)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(|v| Zeroizing::new(v.trim().to_owned()))
     }
 }
 
@@ -779,7 +764,6 @@ async fn write_http_html(
 pub struct StoredOAuthCredential {
     pub provider_id: String,
     pub client_id: String,
-    pub token_endpoint: String,
     #[serde(default)]
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -794,8 +778,15 @@ pub struct StoredOAuthCredential {
     pub cached_access_token: Option<Zeroizing<String>>,
     #[serde(default)]
     pub access_token_expires_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_secret_env: Option<String>,
+    /// Optional OAuth client secret stored strictly inside Chariox Vault
+    /// (never read from process environment variables) and sent only to the
+    /// hardcoded `OAuthProviderConfig::builtin(provider_id).token_endpoint`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_opt_zeroizing"
+    )]
+    pub client_secret: Option<Zeroizing<String>>,
 }
 
 mod serde_zeroizing {
@@ -837,13 +828,16 @@ impl fmt::Debug for StoredOAuthCredential {
         f.debug_struct("StoredOAuthCredential")
             .field("provider_id", &self.provider_id)
             .field("client_id", &self.client_id)
-            .field("token_endpoint", &self.token_endpoint)
             .field("scopes", &self.scopes)
             .field("username", &self.username)
             .field("refresh_token", &"[REDACTED]")
             .field(
                 "cached_access_token",
                 &self.cached_access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
                 "access_token_expires_at_ms",
@@ -933,14 +927,6 @@ impl UreqOAuthHttpClient {
         Self {
             timeout: TOKEN_HTTP_TIMEOUT,
             allow_insecure_loopback_http,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn for_local_tests() -> Self {
-        Self {
-            timeout: Duration::from_secs(5),
-            allow_insecure_loopback_http: true,
         }
     }
 }
@@ -1248,15 +1234,29 @@ pub async fn exchange_authorization_code(
 }
 
 /// Refreshes an OAuth 2.0 access token using a Vault-held `refresh_token`.
+///
+/// The token endpoint is ALWAYS resolved from `OAuthProviderConfig::builtin(&credential.provider_id)`,
+/// never from the stored credential payload.
 pub async fn refresh_access_token(
     http: Arc<dyn OAuthTokenHttpClient>,
     credential: &StoredOAuthCredential,
     client_secret: Option<Zeroizing<String>>,
     now_ms: u64,
 ) -> Result<OAuthTokenSet, OAuthError> {
+    let provider = OAuthProviderConfig::builtin(&credential.provider_id).ok_or_else(|| {
+        OAuthError::new(
+            OAuthErrorCode::ClientNotConfigured,
+            Some(&credential.provider_id),
+            format!(
+                "Unsupported OAuth provider `{}` for token refresh",
+                credential.provider_id
+            ),
+            false,
+        )
+    })?;
     if credential.refresh_token.trim().is_empty() {
         return Err(OAuthError::reauth_required(
-            Some(&credential.provider_id),
+            Some(&provider.provider_id),
             "No refresh token is stored for this account; reconnect account",
         ));
     }
@@ -1274,8 +1274,8 @@ pub async fn refresh_access_token(
     if let Some(secret) = client_secret {
         fields.push(("client_secret".to_owned(), (*secret).clone()));
     }
-    let token_endpoint = credential.token_endpoint.clone();
-    let provider_id = credential.provider_id.clone();
+    let token_endpoint = provider.token_endpoint.clone();
+    let provider_id = provider.provider_id.clone();
 
     let resp = tokio::task::spawn_blocking(move || {
         let res = http.post_form(&token_endpoint, &fields, Some(&provider_id));
@@ -1288,13 +1288,13 @@ pub async fn refresh_access_token(
     .map_err(|_| {
         OAuthError::new(
             OAuthErrorCode::NetworkError,
-            Some(&credential.provider_id),
+            Some(&provider.provider_id),
             "OAuth token refresh task failed",
             true,
         )
     })??;
 
-    parse_token_response(Some(&credential.provider_id), resp, now_ms)
+    parse_token_response(Some(&provider.provider_id), resp, now_ms)
 }
 
 #[derive(Clone)]
@@ -1315,7 +1315,6 @@ pub struct OAuthTokenManager {
     /// Per-credential async mutex guaranteeing single-flight token refresh.
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
-    env_overrides: Option<BTreeMap<String, String>>,
 }
 
 impl OAuthTokenManager {
@@ -1329,17 +1328,11 @@ impl OAuthTokenManager {
             cache: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             clock: Arc::new(unix_epoch_ms),
-            env_overrides: None,
         }
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock = clock;
-        self
-    }
-
-    pub fn with_env_overrides(mut self, overrides: BTreeMap<String, String>) -> Self {
-        self.env_overrides = Some(overrides);
         self
     }
 
@@ -1382,19 +1375,10 @@ impl OAuthTokenManager {
             }
         }
 
-        let client_secret = stored.client_secret_env.as_deref().and_then(|env_name| {
-            self.env_overrides
-                .as_ref()
-                .and_then(|map| map.get(env_name))
-                .filter(|v| !v.trim().is_empty())
-                .map(|v| Zeroizing::new(v.trim().to_owned()))
-                .or_else(|| {
-                    std::env::var(env_name)
-                        .ok()
-                        .filter(|v| !v.trim().is_empty())
-                        .map(|v| Zeroizing::new(v.trim().to_owned()))
-                })
-        });
+        let client_secret = stored
+            .client_secret
+            .clone()
+            .filter(|v| !v.trim().is_empty());
 
         let refreshed =
             refresh_access_token(Arc::clone(&self.http), &stored, client_secret, now_ms).await?;
@@ -1483,6 +1467,336 @@ fn unix_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Optional Vault-stored OAuth client registration (`oauth-client-<provider_id>`).
+/// Client secrets live strictly inside Chariox Vault, never in process env.
+#[derive(Clone, Deserialize)]
+pub struct OAuthClientVaultConfig {
+    pub client_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_opt_zeroizing"
+    )]
+    pub client_secret: Option<Zeroizing<String>>,
+}
+
+/// Vault persistence bridge used by `AppOAuthFlowRegistry` when completing an
+/// interactive RFC 8252 PKCE flow.
+pub trait OAuthVaultFlowStore: Send + Sync {
+    fn load_client_config(&self, vault_key: &str) -> Option<OAuthClientVaultConfig>;
+
+    fn store_oauth_credential(
+        &self,
+        credential_id: &str,
+        allowed_hosts: &[String],
+        username: Option<&str>,
+        credential: &StoredOAuthCredential,
+    ) -> Result<(), OAuthError>;
+}
+
+/// Lifecycle state of an interactive kernel-owned OAuth 2.0 PKCE flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthFlowState {
+    AwaitingCallback,
+    Exchanging,
+    Completed,
+    Failed,
+}
+
+/// Sanitized, secret-free snapshot returned to the owner's client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthFlowSnapshot {
+    pub flow_id: String,
+    pub installation_id: String,
+    pub provider_id: String,
+    pub state: OAuthFlowState,
+    pub authorization_url: String,
+    pub redirect_uri: String,
+    pub vault_credential_id: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+/// Parameters to start an interactive kernel-owned OAuth 2.0 PKCE flow.
+#[derive(Debug, Clone)]
+pub struct StartOAuthFlowParams {
+    pub owner: String,
+    pub installation_id: String,
+    pub provider_id: String,
+    pub vault_credential_id: String,
+    pub scopes: Vec<String>,
+    pub allowed_hosts: Vec<String>,
+    pub login_hint: Option<String>,
+    pub callback_timeout: Option<Duration>,
+}
+
+#[derive(Clone)]
+struct OAuthFlowRecord {
+    owner: String,
+    created_at_ms: u64,
+    snapshot: OAuthFlowSnapshot,
+}
+
+const MAX_OAUTH_FLOW_RECORDS: usize = 32;
+const OAUTH_FLOW_RETENTION_MS: u64 = 15 * 60 * 1000;
+
+/// Tracks active and recently completed kernel-owned OAuth 2.0 PKCE flows.
+///
+/// Wires `LoopbackCallbackListener`, `PkcePair`, `build_authorization_url`,
+/// `exchange_authorization_code`, and Vault persistence into one generic kernel
+/// entry point reusable by any App.
+#[derive(Clone)]
+pub struct AppOAuthFlowRegistry {
+    flows: Arc<Mutex<BTreeMap<String, OAuthFlowRecord>>>,
+    http: Arc<dyn OAuthTokenHttpClient>,
+}
+
+impl Default for AppOAuthFlowRegistry {
+    fn default() -> Self {
+        Self::new(Arc::new(UreqOAuthHttpClient::from_env()))
+    }
+}
+
+impl AppOAuthFlowRegistry {
+    pub fn new(http: Arc<dyn OAuthTokenHttpClient>) -> Self {
+        Self {
+            flows: Arc::new(Mutex::new(BTreeMap::new())),
+            http,
+        }
+    }
+
+    /// Starts an RFC 8252 loopback PKCE (`S256`) authorization flow for a
+    /// built-in OAuth provider and spawns the background callback/exchange task.
+    pub async fn start_flow(
+        &self,
+        params: StartOAuthFlowParams,
+        vault: Arc<dyn OAuthVaultFlowStore>,
+    ) -> Result<OAuthFlowSnapshot, OAuthError> {
+        let provider = OAuthProviderConfig::builtin(&params.provider_id).ok_or_else(|| {
+            OAuthError::new(
+                OAuthErrorCode::ClientNotConfigured,
+                Some(&params.provider_id),
+                format!("Unsupported OAuth provider `{}`", params.provider_id),
+                false,
+            )
+        })?;
+        let credential_id = params.vault_credential_id.trim().to_owned();
+        if credential_id.is_empty() || credential_id.len() > 128 {
+            return Err(OAuthError::new(
+                OAuthErrorCode::ProviderError,
+                Some(&provider.provider_id),
+                "vault_credential_id must be between 1 and 128 characters",
+                false,
+            ));
+        }
+
+        let vault_client = vault.load_client_config(&provider.vault_client_config_key);
+        let client_id = match vault_client
+            .as_ref()
+            .map(|c| c.client_id.trim())
+            .filter(|id| !id.is_empty())
+        {
+            Some(id) => id.to_owned(),
+            None => provider.resolve_client_id(None)?,
+        };
+        let client_secret = vault_client
+            .and_then(|c| c.client_secret)
+            .filter(|s| !s.trim().is_empty());
+
+        let listener = LoopbackCallbackListener::bind(&provider.redirect_contract).await?;
+        let redirect_uri = listener.redirect_uri().to_owned();
+        let pkce = PkcePair::generate();
+        let authorization_url = build_authorization_url(AuthorizationUrlParams {
+            provider: &provider,
+            client_id: &client_id,
+            redirect_uri: &redirect_uri,
+            scopes: &params.scopes,
+            pkce: &pkce,
+            login_hint: params.login_hint.as_deref(),
+        })?;
+
+        let flow_id = format!("oauth-{:016x}", rand::random::<u64>());
+        let snapshot = OAuthFlowSnapshot {
+            flow_id: flow_id.clone(),
+            installation_id: params.installation_id.clone(),
+            provider_id: provider.provider_id.clone(),
+            state: OAuthFlowState::AwaitingCallback,
+            authorization_url,
+            redirect_uri: redirect_uri.clone(),
+            vault_credential_id: None,
+            error_code: None,
+            error_message: None,
+        };
+
+        {
+            let mut guard = self
+                .flows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = unix_epoch_ms();
+            guard.retain(|_, rec| now.saturating_sub(rec.created_at_ms) < OAUTH_FLOW_RETENTION_MS);
+            while guard.len() >= MAX_OAUTH_FLOW_RECORDS {
+                if let Some(oldest_key) = guard.keys().next().cloned() {
+                    guard.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+            guard.insert(
+                flow_id.clone(),
+                OAuthFlowRecord {
+                    owner: params.owner.clone(),
+                    created_at_ms: now,
+                    snapshot: snapshot.clone(),
+                },
+            );
+        }
+
+        let flows = Arc::clone(&self.flows);
+        let http = Arc::clone(&self.http);
+        let scopes = params.scopes;
+        let allowed_hosts = params.allowed_hosts;
+        let login_hint = params.login_hint;
+        let timeout = params.callback_timeout;
+        let flow_id_bg = flow_id.clone();
+
+        tokio::spawn(async move {
+            let cb = match listener
+                .wait_for_callback(&pkce.state, Some(&provider.provider_id), timeout)
+                .await
+            {
+                Ok(cb) => cb,
+                Err(err) => {
+                    Self::mark_failed(&flows, &flow_id_bg, err);
+                    return;
+                }
+            };
+
+            Self::mark_exchanging(&flows, &flow_id_bg);
+
+            let tokens = match exchange_authorization_code(
+                http,
+                &provider,
+                &client_id,
+                client_secret.clone(),
+                &redirect_uri,
+                cb.code,
+                pkce.code_verifier(),
+            )
+            .await
+            {
+                Ok(tokens) => tokens,
+                Err(err) => {
+                    Self::mark_failed(&flows, &flow_id_bg, err);
+                    return;
+                }
+            };
+
+            let Some(refresh_token) = tokens.refresh_token else {
+                Self::mark_failed(
+                    &flows,
+                    &flow_id_bg,
+                    OAuthError::reauth_required(
+                        Some(&provider.provider_id),
+                        "Provider did not return a refresh token; re-consent with offline access",
+                    ),
+                );
+                return;
+            };
+
+            let stored = StoredOAuthCredential {
+                provider_id: provider.provider_id.clone(),
+                client_id,
+                scopes,
+                username: login_hint.clone(),
+                refresh_token,
+                cached_access_token: Some(tokens.access_token),
+                access_token_expires_at_ms: tokens.expires_at_ms,
+                client_secret,
+            };
+
+            let store_res = tokio::task::spawn_blocking(move || {
+                vault.store_oauth_credential(
+                    &credential_id,
+                    &allowed_hosts,
+                    login_hint.as_deref(),
+                    &stored,
+                )?;
+                Ok::<String, OAuthError>(credential_id)
+            })
+            .await
+            .map_err(|_| {
+                OAuthError::account_unavailable("Failed storing OAuth credential in Chariox Vault")
+            })
+            .and_then(|res| res);
+
+            match store_res {
+                Ok(saved_id) => Self::mark_completed(&flows, &flow_id_bg, saved_id),
+                Err(err) => Self::mark_failed(&flows, &flow_id_bg, err),
+            }
+        });
+
+        Ok(snapshot)
+    }
+
+    /// Reads the sanitized status of an OAuth flow owned by `owner`.
+    pub fn get_flow(&self, owner: &str, flow_id: &str) -> Option<OAuthFlowSnapshot> {
+        let guard = self
+            .flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = guard.get(flow_id)?;
+        if rec.owner != owner {
+            return None;
+        }
+        Some(rec.snapshot.clone())
+    }
+
+    fn mark_exchanging(flows: &Mutex<BTreeMap<String, OAuthFlowRecord>>, flow_id: &str) {
+        if let Some(rec) = flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(flow_id)
+        {
+            rec.snapshot.state = OAuthFlowState::Exchanging;
+        }
+    }
+
+    fn mark_completed(
+        flows: &Mutex<BTreeMap<String, OAuthFlowRecord>>,
+        flow_id: &str,
+        vault_credential_id: String,
+    ) {
+        if let Some(rec) = flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(flow_id)
+        {
+            rec.snapshot.state = OAuthFlowState::Completed;
+            rec.snapshot.vault_credential_id = Some(vault_credential_id);
+            rec.snapshot.error_code = None;
+            rec.snapshot.error_message = None;
+        }
+    }
+
+    fn mark_failed(
+        flows: &Mutex<BTreeMap<String, OAuthFlowRecord>>,
+        flow_id: &str,
+        err: OAuthError,
+    ) {
+        if let Some(rec) = flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(flow_id)
+        {
+            rec.snapshot.state = OAuthFlowState::Failed;
+            rec.snapshot.error_code = Some(err.code.as_str().to_owned());
+            rec.snapshot.error_message = Some(err.message);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1524,7 +1838,7 @@ mod tests {
                 .get(credential_id)
                 .cloned()
                 .ok_or_else(|| {
-                    OAuthError::reauth_required(None, "OAuth credential not found in Vault")
+                    OAuthError::account_unavailable("OAuth credential not found in Vault")
                 })
         }
 
@@ -1544,9 +1858,83 @@ mod tests {
         }
     }
 
+    struct MockOAuthHttp {
+        hits: Arc<AtomicUsize>,
+        seen_urls: Arc<Mutex<Vec<String>>>,
+        seen_fields: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+        delay: Duration,
+    }
+
+    impl MockOAuthHttp {
+        fn new(delay: Duration) -> Self {
+            Self {
+                hits: Arc::new(AtomicUsize::new(0)),
+                seen_urls: Arc::new(Mutex::new(Vec::new())),
+                seen_fields: Arc::new(Mutex::new(Vec::new())),
+                delay,
+            }
+        }
+    }
+
+    impl OAuthTokenHttpClient for MockOAuthHttp {
+        fn post_form(
+            &self,
+            url: &str,
+            form_fields: &[(String, String)],
+            _provider_id: Option<&str>,
+        ) -> Result<TokenHttpResponse, OAuthError> {
+            let count = self.hits.fetch_add(1, Ordering::SeqCst) + 1;
+            self.seen_urls.lock().unwrap().push(url.to_owned());
+            self.seen_fields.lock().unwrap().push(form_fields.to_vec());
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            let body = format!(
+                r#"{{"access_token":"fresh-access-{count}","refresh_token":"rotated-rt-{count}","expires_in":3600,"token_type":"Bearer"}}"#
+            );
+            Ok(TokenHttpResponse {
+                status: 200,
+                body: Zeroizing::new(body),
+            })
+        }
+    }
+
+    struct InMemoryVaultFlowStore {
+        clients: Mutex<HashMap<String, OAuthClientVaultConfig>>,
+        saved: Mutex<HashMap<String, StoredOAuthCredential>>,
+    }
+
+    impl InMemoryVaultFlowStore {
+        fn new() -> Self {
+            Self {
+                clients: Mutex::new(HashMap::new()),
+                saved: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl OAuthVaultFlowStore for InMemoryVaultFlowStore {
+        fn load_client_config(&self, vault_key: &str) -> Option<OAuthClientVaultConfig> {
+            self.clients.lock().unwrap().get(vault_key).cloned()
+        }
+
+        fn store_oauth_credential(
+            &self,
+            credential_id: &str,
+            _allowed_hosts: &[String],
+            _username: Option<&str>,
+            credential: &StoredOAuthCredential,
+        ) -> Result<(), OAuthError> {
+            self.saved
+                .lock()
+                .unwrap()
+                .insert(credential_id.to_owned(), credential.clone());
+            Ok(())
+        }
+    }
+
     #[test]
     fn pkce_s256_matches_rfc7636_appendix_b_vector() {
-        // RFC 7636 Appendix B test vector.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         assert_eq!(pkce_s256_challenge(verifier), expected);
@@ -1555,7 +1943,6 @@ mod tests {
         assert_eq!(pair.code_challenge_method, "S256");
         assert_eq!(pair.code_verifier().len(), 43);
         assert_eq!(pkce_s256_challenge(pair.code_verifier()), pair.code_challenge);
-        // Debug formatting must never leak code_verifier or state.
         let debug_str = format!("{pair:?}");
         assert!(!debug_str.contains(pair.code_verifier()));
         assert!(!debug_str.contains(&pair.state));
@@ -1579,9 +1966,10 @@ mod tests {
     }
 
     #[test]
-    fn provider_client_id_loads_from_env_and_never_hardcodes_secrets() {
+    fn provider_client_id_loads_from_env_and_client_secrets_stay_vault_only() {
         let ms = OAuthProviderConfig::builtin("microsoft").unwrap();
         assert_eq!(ms.client_id_env, ENV_OAUTH_MICROSOFT_CLIENT_ID);
+        assert_eq!(ms.vault_client_config_key, "oauth-client-microsoft");
         let overrides = BTreeMap::from([(
             ENV_OAUTH_MICROSOFT_CLIENT_ID.to_owned(),
             "ms-public-client-123".to_owned(),
@@ -1590,13 +1978,14 @@ mod tests {
             ms.resolve_client_id(Some(&overrides)).unwrap(),
             "ms-public-client-123"
         );
-        assert!(ms.resolve_optional_client_secret(Some(&overrides)).is_none());
 
         let google = OAuthProviderConfig::builtin("google").unwrap();
         assert_eq!(google.client_id_env, ENV_OAUTH_GOOGLE_CLIENT_ID);
+        assert_eq!(google.vault_client_config_key, "oauth-client-google");
 
         let yahoo = OAuthProviderConfig::builtin("yahoo").unwrap();
         assert_eq!(yahoo.client_id_env, ENV_OAUTH_YAHOO_CLIENT_ID);
+        assert_eq!(yahoo.vault_client_config_key, "oauth-client-yahoo");
     }
 
     #[test]
@@ -1658,7 +2047,6 @@ mod tests {
         assert_eq!(&*captured.code, "auth-code-999");
         assert!(!format!("{captured:?}").contains("auth-code-999"));
 
-        // Second listener verifying CSRF state mismatch rejection.
         let listener2 = LoopbackCallbackListener::bind(&OAuthRedirectContract::LoopbackLocalhost {
             path: DEFAULT_LOOPBACK_CALLBACK_PATH.into(),
         })
@@ -1685,52 +2073,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_flight_refresh_deduplicates_concurrent_callers_and_rotates_token() {
-        let mock_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let mock_port = mock_listener.local_addr().unwrap().port();
-        let refresh_hits = Arc::new(AtomicUsize::new(0));
-        let hits_clone = Arc::clone(&refresh_hits);
-
-        let server = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = mock_listener.accept().await {
-                let count = hits_clone.fetch_add(1, Ordering::SeqCst) + 1;
-                let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                // Small delay so concurrent callers pile up on the single-flight lock.
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                let body = format!(
-                    r#"{{"access_token":"fresh-access-{count}","refresh_token":"rotated-rt-{count}","expires_in":3600,"token_type":"Bearer"}}"#
-                );
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.shutdown().await;
-            }
-        });
-
+    async fn single_flight_refresh_uses_builtin_endpoint_and_vault_client_secret() {
+        let http = Arc::new(MockOAuthHttp::new(Duration::from_millis(40)));
         let now = Arc::new(AtomicU64::new(1_700_000_000_000));
         let store = Arc::new(InMemoryOAuthStore::new());
         store.insert(
-            "cred-ms-1",
+            "cred-google-1",
             StoredOAuthCredential {
-                provider_id: "microsoft".into(),
-                client_id: "ms-client-id".into(),
-                token_endpoint: format!("http://127.0.0.1:{mock_port}/token"),
-                scopes: vec!["offline_access".into()],
-                username: Some("alice@contoso.com".into()),
+                provider_id: "google".into(),
+                client_id: "google-client-id".into(),
+                scopes: vec!["https://mail.google.com/".into()],
+                username: Some("alice@gmail.com".into()),
                 refresh_token: Zeroizing::new("initial-rt".into()),
                 cached_access_token: Some(Zeroizing::new("expired-access".into())),
-                access_token_expires_at_ms: 1_700_000_000_000, // already expired
-                client_secret_env: None,
+                access_token_expires_at_ms: 1_700_000_000_000,
+                client_secret: Some(Zeroizing::new("vault-only-secret-xyz".into())),
             },
         );
 
         let manager = Arc::new(
             OAuthTokenManager::new(
                 Arc::clone(&store) as Arc<dyn OAuthCredentialStore>,
-                Arc::new(UreqOAuthHttpClient::for_local_tests()),
+                Arc::clone(&http) as Arc<dyn OAuthTokenHttpClient>,
             )
             .with_clock({
                 let clock_now = Arc::clone(&now);
@@ -1742,30 +2106,140 @@ mod tests {
         for _ in 0..8 {
             let mgr = Arc::clone(&manager);
             handles.push(tokio::spawn(async move {
-                mgr.valid_access_token("cred-ms-1").await
+                mgr.valid_access_token("cred-google-1").await
             }));
         }
         for handle in handles {
             let (user, token) = handle.await.unwrap().unwrap();
-            assert_eq!(user.as_deref(), Some("alice@contoso.com"));
+            assert_eq!(user.as_deref(), Some("alice@gmail.com"));
             assert_eq!(&*token, "fresh-access-1");
         }
-        // Exactly ONE refresh request hit the token endpoint despite 8 concurrent streams!
-        assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(http.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            http.seen_urls.lock().unwrap().as_slice(),
+            &["https://oauth2.googleapis.com/token".to_owned()]
+        );
+        let posted = &http.seen_fields.lock().unwrap()[0];
+        assert!(posted
+            .iter()
+            .any(|(k, v)| k == "client_secret" && v == "vault-only-secret-xyz"));
 
-        // Rotated refresh token persisted back to Vault store; Debug redacts it.
-        let persisted = store.get("cred-ms-1").unwrap();
+        let persisted = store.get("cred-google-1").unwrap();
         assert_eq!(&*persisted.refresh_token, "rotated-rt-1");
         let debug_str = format!("{persisted:?}");
         assert!(!debug_str.contains("rotated-rt-1"));
         assert!(!debug_str.contains("fresh-access-1"));
+        assert!(!debug_str.contains("vault-only-secret-xyz"));
+
+        // Unknown provider_id is rejected before any HTTP call.
+        store.insert(
+            "cred-bogus",
+            StoredOAuthCredential {
+                provider_id: "evil-custom".into(),
+                client_id: "cid".into(),
+                scopes: vec![],
+                username: None,
+                refresh_token: Zeroizing::new("rt".into()),
+                cached_access_token: None,
+                access_token_expires_at_ms: 0,
+                client_secret: None,
+            },
+        );
+        let bogus_err = manager.valid_access_token("cred-bogus").await.unwrap_err();
+        assert_eq!(bogus_err.code, OAuthErrorCode::ClientNotConfigured);
+        assert_eq!(http.hits.load(Ordering::SeqCst), 1);
 
         // Vault lock surfaces typed `vault_locked` on next uncached load.
-        manager.invalidate("cred-ms-1");
+        manager.invalidate("cred-google-1");
         store.locked.store(true, Ordering::SeqCst);
-        let locked_err = manager.valid_access_token("cred-ms-1").await.unwrap_err();
+        let locked_err = manager.valid_access_token("cred-google-1").await.unwrap_err();
         assert_eq!(locked_err.code, OAuthErrorCode::VaultLocked);
+    }
 
-        server.abort();
+    #[tokio::test]
+    async fn oauth_flow_registry_runs_pkce_loopback_exchange_and_stores_in_vault() {
+        let http = Arc::new(MockOAuthHttp::new(Duration::ZERO));
+        let registry = AppOAuthFlowRegistry::new(Arc::clone(&http) as Arc<dyn OAuthTokenHttpClient>);
+        let vault = Arc::new(InMemoryVaultFlowStore::new());
+        vault.clients.lock().unwrap().insert(
+            "oauth-client-google".into(),
+            OAuthClientVaultConfig {
+                client_id: "google-desktop-cid".into(),
+                client_secret: Some(Zeroizing::new("vault-google-secret".into())),
+            },
+        );
+
+        let started = registry
+            .start_flow(
+                StartOAuthFlowParams {
+                    owner: "owner-1".into(),
+                    installation_id: "inst-mail".into(),
+                    provider_id: "google".into(),
+                    vault_credential_id: "mail-gmail-oauth".into(),
+                    scopes: vec!["https://mail.google.com/".into()],
+                    allowed_hosts: vec!["imap.gmail.com".into(), "smtp.gmail.com".into()],
+                    login_hint: Some("alice@gmail.com".into()),
+                    callback_timeout: Some(Duration::from_secs(5)),
+                },
+                Arc::clone(&vault) as Arc<dyn OAuthVaultFlowStore>,
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.state, OAuthFlowState::AwaitingCallback);
+        assert!(started.redirect_uri.starts_with("http://127.0.0.1:"));
+
+        // Extract `state` from authorization_url and deliver a real loopback callback.
+        let auth_url = Url::parse(&started.authorization_url).unwrap();
+        let params: HashMap<String, String> = auth_url.query_pairs().into_owned().collect();
+        let state = params.get("state").unwrap().clone();
+        assert_eq!(params.get("code_challenge_method").map(String::as_str), Some("S256"));
+        let redirect_url = Url::parse(&started.redirect_uri).unwrap();
+        let port = redirect_url.port().unwrap();
+
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET /oauth/callback?code=code-live-123&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 256];
+        let _ = sock.read(&mut resp).await;
+
+        let mut completed = None;
+        for _ in 0..40 {
+            if let Some(snap) = registry.get_flow("owner-1", &started.flow_id) {
+                if snap.state == OAuthFlowState::Completed {
+                    completed = Some(snap);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let completed = completed.expect("OAuth flow should reach Completed");
+        assert_eq!(
+            completed.vault_credential_id.as_deref(),
+            Some("mail-gmail-oauth")
+        );
+        // Other owners cannot read this flow.
+        assert!(registry.get_flow("other-owner", &started.flow_id).is_none());
+
+        // Stored credential in Vault carries the refreshed tokens & Vault client secret.
+        let stored = vault.saved.lock().unwrap().get("mail-gmail-oauth").unwrap().clone();
+        assert_eq!(stored.provider_id, "google");
+        assert_eq!(stored.client_id, "google-desktop-cid");
+        assert_eq!(&*stored.refresh_token, "rotated-rt-1");
+        assert_eq!(
+            stored.cached_access_token.as_deref().map(String::as_str),
+            Some("fresh-access-1")
+        );
+        assert_eq!(
+            stored.client_secret.as_deref().map(String::as_str),
+            Some("vault-google-secret")
+        );
+        assert_eq!(
+            http.seen_urls.lock().unwrap().as_slice(),
+            &["https://oauth2.googleapis.com/token".to_owned()]
+        );
     }
 }

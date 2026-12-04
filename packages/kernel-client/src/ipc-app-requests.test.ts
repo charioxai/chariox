@@ -289,3 +289,30 @@ test("an owner gives, lists and ends a standing permission, 30 days unless told 
     assert.equal((await executeAppCommand(["standing", ...bad], { send: async () => ({}) })).ok, false, bad.join(" "))
   }
 })
+
+test("protocol 1024 App OAuth requests serialize cleanly without secrets", async () => {
+  const { startAppOAuthRequest, getAppOAuthStatusRequest } = await import("./ipc-app-requests.js")
+  assert.deepEqual(
+    startAppOAuthRequest({
+      installationId: "inst-mail",
+      providerId: "google",
+      vaultCredentialId: "mail-gmail-oauth",
+      scopes: ["https://mail.google.com/"],
+      tcpEndpoints: [{ host: "imap.gmail.com", port: 993 }],
+      loginHint: "alice@gmail.com",
+    }),
+    {
+      StartAppOAuth: {
+        installation_id: "inst-mail",
+        provider_id: "google",
+        vault_credential_id: "mail-gmail-oauth",
+        scopes: ["https://mail.google.com/"],
+        tcp_endpoints: [{ host: "imap.gmail.com", port: 993 }],
+        login_hint: "alice@gmail.com",
+      },
+    },
+  )
+  assert.deepEqual(getAppOAuthStatusRequest("oauth-123"), {
+    GetAppOAuthStatus: { flow_id: "oauth-123" },
+  })
+})

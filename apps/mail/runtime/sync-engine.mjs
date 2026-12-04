@@ -123,17 +123,29 @@ export class MailSyncEngine {
     } catch (err) {
       const classified = classifyMailAuthError(err, {
         providerId: account.providerId || null,
+        authKind: account.authKind || null,
         email: account.email || null,
       });
-      const typedCode = classified && classified.code !== 'unknown_auth_error'
+      const isAuthFailure = Boolean(
+        classified && classified.isAuthError !== false && classified.code !== 'not_auth_error',
+      );
+      const typedCode = isAuthFailure
         ? classified.code
         : (err?.code || 'SYNC_FAILED');
       this.db.setAccountStatus(accountId, 'error', typedCode);
-      this.log?.write?.('warn', 'mail sync failed', JSON.stringify({ accountId, code: typedCode }));
-      if (classified && classified.code !== 'unknown_auth_error') {
-        const cleanErr = new Error(classified.inAppPanel?.summary || classified.summary || typedCode);
+      this.log?.write?.(
+        'warn',
+        'mail sync failed',
+        JSON.stringify({
+          accountId,
+          code: typedCode,
+          ...(isAuthFailure ? {} : { message: String(err?.message || '') }),
+        }),
+      );
+      if (isAuthFailure) {
+        const cleanErr = new Error(classified.summary || classified.title || typedCode);
         cleanErr.code = typedCode;
-        cleanErr.guidance = classified.inAppPanel;
+        cleanErr.guidance = classified;
         cleanErr.agentCard = classified.agentCard;
         throw cleanErr;
       }

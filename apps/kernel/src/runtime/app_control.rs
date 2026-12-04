@@ -82,6 +82,7 @@ pub(crate) struct AppControlService {
     publishers: super::app_publisher_control::AppPublisherControl,
     approved_operations: super::app_approved_operations::ApprovedOperations,
     confirmation_inputs: super::app_tcp::fence::AppConfirmationInputStore,
+    oauth_flows: super::app_oauth::AppOAuthFlowRegistry,
     /// Agents with a delayed App catalog refresh pending (at most one each).
     catalog_refreshes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -126,6 +127,7 @@ impl AppControlService {
             admission.clone(),
         );
         let confirmation_inputs = super::app_tcp::fence::AppConfirmationInputStore::default();
+        let oauth_flows = super::app_oauth::AppOAuthFlowRegistry::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let workers = workers::ActiveWorkers::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -176,6 +178,7 @@ impl AppControlService {
             publishers,
             approved_operations: Default::default(),
             confirmation_inputs,
+            oauth_flows,
             catalog_refreshes: Default::default(),
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             workers,
@@ -248,6 +251,10 @@ impl AppControlService {
 
     pub(crate) fn confirmation_inputs(&self) -> &super::app_tcp::fence::AppConfirmationInputStore {
         &self.confirmation_inputs
+    }
+
+    pub(crate) fn oauth_flows(&self) -> &super::app_oauth::AppOAuthFlowRegistry {
+        &self.oauth_flows
     }
 
     /// Shared across runtime clones: only one wake scheduler may run.

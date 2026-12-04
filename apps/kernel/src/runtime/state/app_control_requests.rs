@@ -47,6 +47,8 @@ impl KernelRuntimeState {
             | LocalDaemonRequest::GrantAppAccount(_)
             | LocalDaemonRequest::RevokeAppAccount(_)
             | LocalDaemonRequest::ListAppAccounts(_)
+            | LocalDaemonRequest::StartAppOAuth(_)
+            | LocalDaemonRequest::GetAppOAuthStatus(_)
             | LocalDaemonRequest::GrantAppStanding(_)
             | LocalDaemonRequest::RevokeAppStanding(_)
             | LocalDaemonRequest::ListAppStanding(_)
@@ -188,6 +190,24 @@ impl KernelRuntimeState {
                 chunk: page.chunk,
                 next_offset: page.next_offset,
             });
+        }
+        if let LocalDaemonRequest::StartAppOAuth(request) = request {
+            let owner = match crate::runtime::app_control::owner(command) {
+                Ok(owner) => owner,
+                Err(code) => return Some(failed(code)),
+            };
+            return Some(Box::pin(self.start_app_oauth_flow(owner, request)).await);
+        }
+        if let LocalDaemonRequest::GetAppOAuthStatus(request) = request {
+            let owner = match crate::runtime::app_control::owner(command) {
+                Ok(owner) => owner,
+                Err(code) => return Some(failed(code)),
+            };
+            let Some(snap) = self.app_control().oauth_flows().get_flow(&owner, &request.flow_id)
+            else {
+                return Some(failed(AppRequestErrorCode::NotFound));
+            };
+            return Some(LocalDaemonResponse::AppOAuthFlow(map_oauth_flow_summary(snap)));
         }
         let installation = match request {
             LocalDaemonRequest::GetAppWorker(request) => &request.installation_id,
@@ -772,6 +792,176 @@ impl KernelRuntimeState {
             },
         };
         Ok(LocalDaemonResponse::AppWorker { worker })
+    }
+
+    async fn start_app_oauth_flow(
+        &self,
+        owner: String,
+        request: &crate::local::StartAppOAuthRequest,
+    ) -> LocalDaemonResponse {
+        let caps = match self
+            .app_account_capabilities(&owner, &request.installation_id)
+            .await
+        {
+            Ok(caps) => caps,
+            Err(code) => return failed(code),
+        };
+        let Some(tcp) = caps.tcp.as_ref() else {
+            return failed(AppRequestErrorCode::InvalidRequest);
+        };
+        if !request.tcp_endpoints.iter().all(|ep| {
+            let host = ep.host.trim();
+            !host.is_empty()
+                && host.len() <= 253
+                && !host.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+                && tcp.allowed_ports.contains(&ep.port)
+        }) {
+            return failed(AppRequestErrorCode::InvalidRequest);
+        }
+        let mut allowed_hosts = Vec::new();
+        for ep in &request.tcp_endpoints {
+            let host = ep.host.trim().to_ascii_lowercase();
+            if !allowed_hosts.contains(&host) {
+                allowed_hosts.push(host);
+            }
+        }
+        let vault_config = self
+            .owned
+            .config_projection
+            .snapshot()
+            .user_config
+            .credential_vault
+            .clone();
+        let vault_store = std::sync::Arc::new(KernelVaultOAuthFlowStore { vault_config });
+        let params = crate::runtime::app_oauth::StartOAuthFlowParams {
+            owner,
+            installation_id: request.installation_id.clone(),
+            provider_id: request.provider_id.clone(),
+            vault_credential_id: request.vault_credential_id.clone(),
+            scopes: request.scopes.clone(),
+            allowed_hosts,
+            login_hint: request.login_hint.clone(),
+            callback_timeout: None,
+        };
+        match self
+            .app_control()
+            .oauth_flows()
+            .start_flow(params, vault_store)
+            .await
+        {
+            Ok(snap) => LocalDaemonResponse::AppOAuthFlow(map_oauth_flow_summary(snap)),
+            Err(_) => failed(AppRequestErrorCode::InvalidRequest),
+        }
+    }
+}
+
+struct KernelVaultOAuthFlowStore {
+    vault_config: crate::config::UserCredentialVaultConfig,
+}
+
+impl crate::runtime::app_oauth::OAuthVaultFlowStore for KernelVaultOAuthFlowStore {
+    fn load_client_config(
+        &self,
+        vault_key: &str,
+    ) -> Option<crate::runtime::app_oauth::OAuthClientVaultConfig> {
+        let credentials = crate::credential::load_user_credentials().ok()?;
+        let service = crate::secret::RuntimeSecretService::with_vault_config(
+            credentials,
+            &self.vault_config,
+        )
+        .ok()?;
+        let raw = service.vault_secret_for_oauth_client(vault_key).ok()??;
+        serde_json::from_str(raw.as_str()).ok()
+    }
+
+    fn store_oauth_credential(
+        &self,
+        credential_id: &str,
+        allowed_hosts: &[String],
+        username: Option<&str>,
+        credential: &crate::runtime::app_oauth::StoredOAuthCredential,
+    ) -> Result<(), crate::runtime::app_oauth::OAuthError> {
+        use crate::config::{
+            UserCredentialConfig, UserCredentialInjectionConfig, UserCredentialSourceConfig,
+            UserCredentialUse,
+        };
+        use crate::runtime::app_oauth::{OAuthError, OAuthErrorCode};
+
+        let registry = crate::credential::CharioxCredentialRegistry::user().map_err(|e| {
+            OAuthError::account_unavailable(format!("Failed opening credential registry: {e}"))
+        })?;
+        let existing = crate::credential::load_user_credentials().unwrap_or_default();
+        let service = crate::secret::RuntimeSecretService::with_vault_config(
+            existing,
+            &self.vault_config,
+        )
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.to_ascii_lowercase().contains("lock") {
+                OAuthError::vault_locked("Chariox Vault is locked; unlock Vault to save OAuth token")
+            } else {
+                OAuthError::account_unavailable(msg)
+            }
+        })?;
+        let serialized = zeroize::Zeroizing::new(serde_json::to_string(credential).map_err(
+            |_| {
+                OAuthError::new(
+                    OAuthErrorCode::ProviderError,
+                    Some(&credential.provider_id),
+                    "Failed serializing OAuth credential",
+                    false,
+                )
+            },
+        )?);
+        let config = UserCredentialConfig {
+            id: credential_id.to_owned(),
+            description: Some(format!("OAuth 2.0 credential ({})", credential.provider_id)),
+            source: UserCredentialSourceConfig::Vault {
+                key: credential_id.to_owned(),
+            },
+            allowed_hosts: allowed_hosts.to_vec(),
+            allowed_uses: vec![UserCredentialUse::Connector],
+            injection: UserCredentialInjectionConfig::Basic {
+                username: username.unwrap_or_default().to_owned(),
+            },
+            metadata: None,
+        };
+        service
+            .upsert_vault_backed_credential_with_secret(&registry, config, serialized.as_str(), true)
+            .map(|_| ())
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.to_ascii_lowercase().contains("lock") {
+                    OAuthError::vault_locked(
+                        "Chariox Vault is locked; unlock Vault to save OAuth token",
+                    )
+                } else {
+                    OAuthError::account_unavailable(msg)
+                }
+            })
+    }
+}
+
+fn map_oauth_flow_summary(
+    snap: crate::runtime::app_oauth::OAuthFlowSnapshot,
+) -> crate::local::AppOAuthFlowSummary {
+    use crate::local::{AppOAuthFlowStatus, AppOAuthFlowSummary};
+    use crate::runtime::app_oauth::OAuthFlowState;
+    AppOAuthFlowSummary {
+        flow_id: snap.flow_id,
+        installation_id: snap.installation_id,
+        provider_id: snap.provider_id,
+        status: match snap.state {
+            OAuthFlowState::AwaitingCallback => AppOAuthFlowStatus::AwaitingCallback,
+            OAuthFlowState::Exchanging => AppOAuthFlowStatus::Exchanging,
+            OAuthFlowState::Completed => AppOAuthFlowStatus::Completed,
+            OAuthFlowState::Failed => AppOAuthFlowStatus::Failed,
+        },
+        authorization_url: snap.authorization_url,
+        redirect_uri: snap.redirect_uri,
+        vault_credential_id: snap.vault_credential_id,
+        error_code: snap.error_code,
+        error_message: snap.error_message,
     }
 }
 

@@ -995,15 +995,16 @@ export class MailActions {
   }
 
   async mailSetupPlan({ email, preferredRoute = null, authError = null, providerId = null } = {}) {
-    const plan = await mailSetupPlan(
-      { email, preferredRoute },
-      { discoverFn: (addr) => discoverMailConfig(addr, { fetchFn: this.fetchFn, dns: this.dns }) },
-    );
+    const plan = await mailSetupPlan(email, {
+      preferredAuth: preferredRoute,
+      discoverFn: (addr) => discoverMailConfig(addr, { fetchFn: this.fetchFn, dns: this.dns }),
+    });
     if (authError) {
       return {
         ...plan,
         diagnosis: classifyMailAuthError(authError, {
           providerId: providerId || plan.providerId || null,
+          authKind: plan.authMode || null,
           email,
         }),
       };
