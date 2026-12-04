@@ -45,12 +45,37 @@ export function bootstrap() {
   const MAX_BEFORE_UPDATE_HANDLERS = 8;
   const DEFAULT_PREPARE_DEADLINE_MS = 5000;
   const MAX_BUFFERED_EVENTS = 16;
+  const MAX_CALL_OPERATION_ID_CHARS = 128;
+  const MAX_CALL_ENTITY_ID_CHARS = 256;
+  const MAX_CALL_REVISION_CHARS = 256;
   const SHA256_RE = /^sha256:[a-f0-9]{64}$/;
+  const HEX_SHA256_RE = /^[a-f0-9]{64}$/;
   const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+  const CALL_OPTION_KEYS = new Set([
+    'handoff_replay', 'handoffReplay',
+    'operation_id', 'operationId',
+    'expected_state_revision', 'expectedStateRevision',
+    'draft_ref', 'draftRef',
+  ]);
+  const CALL_DRAFT_REF_KEYS = new Set([
+    'ref_id', 'refId',
+    'total_bytes', 'totalBytes',
+    'sha256',
+    'entity_id', 'entityId',
+    'base_revision', 'baseRevision',
+  ]);
   const VAULT_KEYS = new Set(['__charioxVaultFilled', 'vaultHandle', 'vault_handle', 'vaultFilled', 'vault_filled']);
 
   const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
   const coded = (code, message) => Object.assign(new Error(message), { code });
+  const hasControlChar = value => {
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      if (code <= 0x1f || code === 0x7f) return true;
+    }
+    return false;
+  };
   const utf8Encode = text => new TextEncoder().encode(text);
   const utf8Decode = bytes => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   const toBase64 = bytes => {
@@ -334,11 +359,102 @@ export function bootstrap() {
     if (port) send(); else waiting.push(send);
   });
 
-  const call = (method, input = {}) => new Promise((resolve, reject) => {
+  const pickAlias = (raw, snakeKey, camelKey, label) => {
+    const hasSnake = hasOwn(raw, snakeKey);
+    const hasCamel = camelKey !== null && hasOwn(raw, camelKey);
+    if (hasSnake && hasCamel) throw coded('INVALID_CALL', `Duplicate ${label} option`);
+    if (hasSnake) return raw[snakeKey];
+    if (hasCamel) return raw[camelKey];
+    return undefined;
+  };
+
+  const normalizeCallDraftRef = raw => {
+    if (!plain(raw)) throw coded('INVALID_CALL', 'draft_ref must be an object');
+    for (const key of Object.keys(raw)) {
+      if (!CALL_DRAFT_REF_KEYS.has(key)) throw coded('INVALID_CALL', `Unknown draft_ref option: ${key}`);
+    }
+    const refId = pickAlias(raw, 'ref_id', 'refId', 'draft_ref.ref_id');
+    const totalBytes = pickAlias(raw, 'total_bytes', 'totalBytes', 'draft_ref.total_bytes');
+    const sha256Value = pickAlias(raw, 'sha256', null, 'draft_ref.sha256');
+    const entityId = pickAlias(raw, 'entity_id', 'entityId', 'draft_ref.entity_id');
+    const baseRevision = pickAlias(raw, 'base_revision', 'baseRevision', 'draft_ref.base_revision');
+    if (typeof refId !== 'string' || !refId.trim() || refId.length > MAX_CALL_OPERATION_ID_CHARS || hasControlChar(refId)) {
+      throw coded('INVALID_CALL', 'draft_ref.ref_id must be a non-empty string up to 128 characters');
+    }
+    if (!Number.isSafeInteger(totalBytes) || totalBytes < 0 || totalBytes > MAX_HOST_DRAFT_BYTES) {
+      throw coded('INVALID_CALL', `draft_ref.total_bytes must be an integer between 0 and ${MAX_HOST_DRAFT_BYTES}`);
+    }
+    if (typeof sha256Value !== 'string' || !HEX_SHA256_RE.test(sha256Value)) {
+      throw coded('INVALID_CALL', 'draft_ref.sha256 must be a 64-character lowercase hex digest');
+    }
+    if (typeof entityId !== 'string' || !entityId.trim() || entityId.length > MAX_CALL_ENTITY_ID_CHARS || hasControlChar(entityId)) {
+      throw coded('INVALID_CALL', 'draft_ref.entity_id must be a non-empty string up to 256 characters');
+    }
+    if (typeof baseRevision !== 'string' || baseRevision.length > MAX_CALL_REVISION_CHARS || hasControlChar(baseRevision)) {
+      throw coded('INVALID_CALL', 'draft_ref.base_revision must be a string up to 256 characters');
+    }
+    return {
+      ref_id: refId,
+      total_bytes: totalBytes,
+      sha256: sha256Value,
+      entity_id: entityId,
+      base_revision: baseRevision,
+    };
+  };
+
+  const normalizeCallOptions = raw => {
+    if (raw === undefined) return undefined;
+    if (!plain(raw)) throw coded('INVALID_CALL', 'Call options must be an object');
+    for (const key of Object.keys(raw)) {
+      if (!CALL_OPTION_KEYS.has(key)) throw coded('INVALID_CALL', `Unknown call option: ${key}`);
+    }
+    const clean = {};
+    const handoffReplay = pickAlias(raw, 'handoff_replay', 'handoffReplay', 'handoff_replay');
+    if (handoffReplay !== undefined) {
+      if (typeof handoffReplay !== 'boolean') throw coded('INVALID_CALL', 'handoff_replay must be a boolean');
+      clean.handoff_replay = handoffReplay;
+    }
+    const operationId = pickAlias(raw, 'operation_id', 'operationId', 'operation_id');
+    if (operationId !== undefined) {
+      if (typeof operationId !== 'string' || !operationId.trim()
+          || operationId.length > MAX_CALL_OPERATION_ID_CHARS || hasControlChar(operationId)) {
+        throw coded('INVALID_CALL', 'operation_id must be a non-empty string up to 128 characters');
+      }
+      clean.operation_id = operationId;
+    }
+    const expectedStateRevision = pickAlias(raw, 'expected_state_revision', 'expectedStateRevision', 'expected_state_revision');
+    if (expectedStateRevision !== undefined) {
+      if (typeof expectedStateRevision !== 'string' || expectedStateRevision.length > MAX_CALL_REVISION_CHARS
+          || hasControlChar(expectedStateRevision)) {
+        throw coded('INVALID_CALL', 'expected_state_revision must be a string up to 256 characters');
+      }
+      clean.expected_state_revision = expectedStateRevision;
+    }
+    const draftRef = pickAlias(raw, 'draft_ref', 'draftRef', 'draft_ref');
+    if (draftRef !== undefined) {
+      clean.draft_ref = normalizeCallDraftRef(draftRef);
+    }
+    return Object.keys(clean).length > 0 ? clean : undefined;
+  };
+
+  const call = (method, input = {}, options) => new Promise((resolve, reject) => {
+    let wireOptions;
+    try {
+      wireOptions = normalizeCallOptions(options);
+    } catch (error) {
+      reject(error);
+      return;
+    }
     const id = next++;
     calls.set(id, { resolve, reject });
     const send = () => {
-      try { port.postMessage({ type: 'chariox.app-view.call', id, method, input }); }
+      try {
+        port.postMessage(
+          wireOptions !== undefined
+            ? { type: 'chariox.app-view.call', id, method, input, options: wireOptions }
+            : { type: 'chariox.app-view.call', id, method, input },
+        );
+      }
       catch (error) { calls.delete(id); reject(error); }
     };
     if (port) send(); else waiting.push(send);

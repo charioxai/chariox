@@ -1035,27 +1035,37 @@ test('beforeUpdate runs registered handlers concurrently under the shared deadli
     return { ok: true };
   });
 
-  // Two 140 ms handlers would take >= 280 ms sequentially and breach the 220 ms deadline;
-  // running them concurrently via Promise.allSettled completes within the shared budget.
+  // Two handlers that each await the other's entry before completing prove concurrency
+  // deterministically (sequential execution deadlocks until the shared 1000 ms deadline),
+  // while leaving generous wall-clock headroom for busy CI runners.
   let active = 0;
   let maxConcurrent = 0;
+  let markFirstEntered;
+  let markSecondEntered;
+  const firstEntered = new Promise(resolve => { markFirstEntered = resolve; });
+  const secondEntered = new Promise(resolve => { markSecondEntered = resolve; });
+
   rig.chariox.view.beforeUpdate(async () => {
     active += 1;
     maxConcurrent = Math.max(maxConcurrent, active);
-    await new Promise(resolve => setTimeout(resolve, 140));
+    markFirstEntered();
+    await secondEntered;
+    await new Promise(resolve => setTimeout(resolve, 200));
     active -= 1;
     return null;
   });
   rig.chariox.view.beforeUpdate(async () => {
     active += 1;
     maxConcurrent = Math.max(maxConcurrent, active);
-    await new Promise(resolve => setTimeout(resolve, 140));
+    markSecondEntered();
+    await firstEntered;
+    await new Promise(resolve => setTimeout(resolve, 200));
     active -= 1;
     return { entityId: 'doc-concurrent', baseRevision: '1', draft: { ok: true } };
   });
 
   const startedAt = Date.now();
-  await rig.send({ type: BEFORE_UPDATE, handoff_id: 'h-concurrent', generation: '1', next_generation: '2', deadline_ms: 220 });
+  await rig.send({ type: BEFORE_UPDATE, handoff_id: 'h-concurrent', generation: '1', next_generation: '2', deadline_ms: 1000 });
   await waitFor(() => prepares.length === 1, 'concurrent beforeUpdate completed');
   const elapsedMs = Date.now() - startedAt;
 
@@ -1063,5 +1073,54 @@ test('beforeUpdate runs registered handlers concurrently under the shared deadli
   assert.equal(prepares[0].ok, true, `expected concurrent handlers to beat shared deadline, got: ${JSON.stringify(prepares[0])}`);
   assert.equal(prepares[0].draft.entity_id, 'doc-concurrent');
   assert.deepEqual(JSON.parse(prepares[0].draft.draft), { ok: true });
-  assert.ok(elapsedMs < 240, `expected concurrent completion under 240ms, took ${elapsedMs}ms`);
+  assert.ok(elapsedMs < 850, `expected concurrent completion well inside 1000ms shared deadline, took ${elapsedMs}ms`);
+});
+
+test('guest chariox.call forwards bounded call options end-to-end through relayCalls and serveCalls', async t => {
+  const calls = [];
+  const rig = createWiredPage(t, async (...args) => {
+    calls.push({ argCount: args.length, method: args[0], input: args[1], options: args[2] });
+    return { saved: true };
+  });
+
+  const draftRef = {
+    refId: 'ref-e2e',
+    totalBytes: 1024,
+    sha256: 'e'.repeat(64),
+    entityId: 'doc-e2e',
+    baseRevision: 'rev-5',
+  };
+  await rig.chariox.call('save_doc', { body: 'hello' }, {
+    handoffReplay: true,
+    operationId: 'handoff:h-e2e:0:0:0',
+    expectedStateRevision: 'rev-5',
+    draftRef,
+  });
+  await rig.chariox.call('load_doc', { id: 'doc-e2e' });
+
+  assert.deepEqual(calls, [
+    {
+      argCount: 3,
+      method: 'save_doc',
+      input: { body: 'hello' },
+      options: {
+        handoff_replay: true,
+        operation_id: 'handoff:h-e2e:0:0:0',
+        expected_state_revision: 'rev-5',
+        draft_ref: {
+          ref_id: 'ref-e2e',
+          total_bytes: 1024,
+          sha256: 'e'.repeat(64),
+          entity_id: 'doc-e2e',
+          base_revision: 'rev-5',
+        },
+      },
+    },
+    {
+      argCount: 2,
+      method: 'load_doc',
+      input: { id: 'doc-e2e' },
+      options: undefined,
+    },
+  ]);
 });

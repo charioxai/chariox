@@ -14,6 +14,9 @@ export const HANDOFF_DRAFT_CHUNK = 'chariox.app-view.handoff-draft-chunk';
 export const MAX_METHOD_LENGTH = 256;
 export const MAX_INPUT_BYTES = 1024 * 1024;
 export const MAX_PENDING_CALLS = 16;
+export const MAX_CALL_OPERATION_ID_CHARS = 128;
+export const MAX_CALL_ENTITY_ID_CHARS = 256;
+export const MAX_CALL_REVISION_CHARS = 256;
 
 export const MAX_FOOTER_ITEMS = 12;
 export const MAX_FOOTER_LABEL_CHARS = 48;
@@ -41,7 +44,10 @@ export const MAX_NAVIGATE_PARAMS = 32;
 export const MAX_NAVIGATE_PARAM_CHARS = 512;
 
 const SHA256_PATTERN = /^sha256:[a-f0-9]{64}$/;
+const HEX_SHA256_PATTERN = /^[a-f0-9]{64}$/;
 const SAFE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+const CALL_OPTION_KEYS = new Set(['handoff_replay', 'operation_id', 'expected_state_revision', 'draft_ref']);
+const CALL_DRAFT_REF_KEYS = new Set(['ref_id', 'total_bytes', 'sha256', 'entity_id', 'base_revision']);
 const VAULT_MARKER_KEYS = new Set(['__charioxVaultFilled', 'vaultHandle', 'vault_handle', 'vaultFilled', 'vault_filled']);
 
 const encoder = new TextEncoder();
@@ -545,14 +551,64 @@ export function readHostEvent(data) {
   return null;
 }
 
+function readCallDraftRef(raw) {
+  if (!plain(raw)) return null;
+  const keys = Object.keys(raw);
+  if (keys.length !== CALL_DRAFT_REF_KEYS.size) return null;
+  for (const key of keys) if (!CALL_DRAFT_REF_KEYS.has(key)) return null;
+  const { ref_id, total_bytes, sha256, entity_id, base_revision } = raw;
+  if (typeof ref_id !== 'string' || !ref_id.trim() || ref_id.length > MAX_CALL_OPERATION_ID_CHARS || hasAsciiControlChar(ref_id)) return null;
+  if (!Number.isSafeInteger(total_bytes) || total_bytes < 0 || total_bytes > MAX_HOST_DRAFT_BYTES) return null;
+  if (typeof sha256 !== 'string' || !HEX_SHA256_PATTERN.test(sha256)) return null;
+  if (typeof entity_id !== 'string' || !entity_id.trim() || entity_id.length > MAX_CALL_ENTITY_ID_CHARS || hasAsciiControlChar(entity_id)) return null;
+  if (typeof base_revision !== 'string' || base_revision.length > MAX_CALL_REVISION_CHARS || hasAsciiControlChar(base_revision)) return null;
+  return { ref_id, total_bytes, sha256, entity_id, base_revision };
+}
+
+export function readCallOptions(raw) {
+  if (!plain(raw)) return null;
+  const keys = Object.keys(raw);
+  for (const key of keys) if (!CALL_OPTION_KEYS.has(key)) return null;
+  const has = key => Object.prototype.hasOwnProperty.call(raw, key);
+  const clean = {};
+  if (has('handoff_replay')) {
+    if (typeof raw.handoff_replay !== 'boolean') return null;
+    clean.handoff_replay = raw.handoff_replay;
+  }
+  if (has('operation_id')) {
+    if (typeof raw.operation_id !== 'string' || !raw.operation_id.trim()
+        || raw.operation_id.length > MAX_CALL_OPERATION_ID_CHARS || hasAsciiControlChar(raw.operation_id)) return null;
+    clean.operation_id = raw.operation_id;
+  }
+  if (has('expected_state_revision')) {
+    if (typeof raw.expected_state_revision !== 'string' || raw.expected_state_revision.length > MAX_CALL_REVISION_CHARS
+        || hasAsciiControlChar(raw.expected_state_revision)) return null;
+    clean.expected_state_revision = raw.expected_state_revision;
+  }
+  if (has('draft_ref')) {
+    const draftRef = readCallDraftRef(raw.draft_ref);
+    if (!draftRef) return null;
+    clean.draft_ref = draftRef;
+  }
+  return clean;
+}
+
 export function readCall(data) {
-  if (!plain(data) || !sameKeys(data, 'id,input,method,type') || data.type !== CALL || !callNumber(data.id)
+  if (!plain(data) || data.type !== CALL || !callNumber(data.id)
       || typeof data.method !== 'string' || !data.method || data.method.length > MAX_METHOD_LENGTH) return null;
+  const keys = Object.keys(data).sort().join();
+  const hasOptions = keys === 'id,input,method,options,type';
+  if (!hasOptions && keys !== 'id,input,method,type') return null;
   try {
     const encoded = JSON.stringify(data.input);
     if (typeof encoded !== 'string' || encoded.length > MAX_INPUT_BYTES) return null;
   } catch { return null; }
-  return { id: data.id, method: data.method, input: data.input };
+  if (!hasOptions) return { id: data.id, method: data.method, input: data.input };
+  const options = readCallOptions(data.options);
+  if (!options) return null;
+  return Object.keys(options).length > 0
+    ? { id: data.id, method: data.method, input: data.input, options }
+    : { id: data.id, method: data.method, input: data.input };
 }
 
 export function readAnswer(data) {
@@ -667,7 +723,7 @@ export async function sendHostEvent(port, event) {
   port.postMessage(validated);
 }
 
-/** Client side: answer each call on `port` with `call(method, input)` and reassemble/verify chunked drafts. Returns a function that stops serving. */
+/** Client side: answer each call on `port` with `call(method, input, options?)` and reassemble/verify chunked drafts. Returns a function that stops serving. */
 export function serveCalls(port, call) {
   let pending = 0;
   const assembler = createDraftAssembler();
@@ -684,7 +740,10 @@ export function serveCalls(port, call) {
     try {
       const normalized = validateReservedCall(request.method, request.input);
       const resolvedInput = await resolveIncomingCallInput(normalized.method, normalized.input, assembler);
-      answer = answerOk(request.id, await call(normalized.method, resolvedInput));
+      const result = request.options !== undefined
+        ? await call(normalized.method, resolvedInput, request.options)
+        : await call(normalized.method, resolvedInput);
+      answer = answerOk(request.id, result);
     } catch (error) {
       const { code, message } = failure(error);
       answer = answerError(request.id, code, message);
@@ -728,7 +787,11 @@ export function relayCalls(app, client) {
     if (waiting.size >= MAX_PENDING_CALLS) { app.postMessage(answerError(request.id, 'TOO_MANY_CALLS', 'The App has too many calls in flight')); return; }
     const hostId = next++;
     waiting.set(hostId, request.id);
-    client.postMessage({ type: CALL, id: hostId, method: normalized.method, input: normalized.input });
+    client.postMessage(
+      request.options !== undefined
+        ? { type: CALL, id: hostId, method: normalized.method, input: normalized.input, options: request.options }
+        : { type: CALL, id: hostId, method: normalized.method, input: normalized.input },
+    );
   };
   client.onmessage = event => {
     if (plain(event.data) && event.data.type === HANDOFF_DRAFT_CHUNK) {

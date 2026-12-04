@@ -148,3 +148,103 @@ test('changes refuses a position and a wait that are not numbers', async () => {
   assert.deepEqual(seen, []);
   close();
 });
+
+test('chariox.call normalizes bounded snake_case and camelCase call options and rejects invalid options cleanly', async () => {
+  const { parent, deliver, chariox } = page();
+  const channel = new MessageChannel();
+  const seen = [];
+  channel.port1.onmessage = event => {
+    seen.push(event.data);
+    channel.port1.postMessage({ type: 'chariox.app-view.result', id: event.data.id, ok: true, result: { ok: true } });
+  };
+  deliver(parent, portMessage, [channel.port2]);
+
+  await chariox.call('save_doc', { body: 'camel' }, {
+    handoffReplay: true,
+    operationId: 'handoff:h-1:0:0:0',
+    expectedStateRevision: 'rev-1',
+    draftRef: {
+      refId: 'ref-1',
+      totalBytes: 512,
+      sha256: 'c'.repeat(64),
+      entityId: 'doc-1',
+      baseRevision: 'rev-1',
+    },
+  });
+  await chariox.call('save_doc', { body: 'snake' }, {
+    handoff_replay: false,
+    operation_id: 'op-2',
+    expected_state_revision: '',
+    draft_ref: {
+      ref_id: 'ref-2',
+      total_bytes: 0,
+      sha256: 'd'.repeat(64),
+      entity_id: 'doc-2',
+      base_revision: '',
+    },
+  });
+  await chariox.call('plain_call', { a: 1 }, {});
+  await chariox.call('plain_call_2', { a: 2 });
+
+  assert.deepEqual(seen, [
+    {
+      type: 'chariox.app-view.call',
+      id: 0,
+      method: 'save_doc',
+      input: { body: 'camel' },
+      options: {
+        handoff_replay: true,
+        operation_id: 'handoff:h-1:0:0:0',
+        expected_state_revision: 'rev-1',
+        draft_ref: {
+          ref_id: 'ref-1',
+          total_bytes: 512,
+          sha256: 'c'.repeat(64),
+          entity_id: 'doc-1',
+          base_revision: 'rev-1',
+        },
+      },
+    },
+    {
+      type: 'chariox.app-view.call',
+      id: 1,
+      method: 'save_doc',
+      input: { body: 'snake' },
+      options: {
+        handoff_replay: false,
+        operation_id: 'op-2',
+        expected_state_revision: '',
+        draft_ref: {
+          ref_id: 'ref-2',
+          total_bytes: 0,
+          sha256: 'd'.repeat(64),
+          entity_id: 'doc-2',
+          base_revision: '',
+        },
+      },
+    },
+    { type: 'chariox.app-view.call', id: 2, method: 'plain_call', input: { a: 1 } },
+    { type: 'chariox.app-view.call', id: 3, method: 'plain_call_2', input: { a: 2 } },
+  ]);
+
+  const badOptions = [
+    null,
+    [],
+    'bad',
+    { unknown: 1 },
+    { scope_id: 'spoofed' },
+    { handoff_replay: true, handoffReplay: true },
+    { operation_id: '' },
+    { operationId: 'o'.repeat(129) },
+    { expectedStateRevision: 'r'.repeat(257) },
+    { draftRef: { refId: 'r', totalBytes: 2 * 1024 * 1024 + 1, sha256: 'a'.repeat(64), entityId: 'e', baseRevision: '1' } },
+    { draftRef: { refId: 'r', totalBytes: 10, sha256: 'not-hex', entityId: 'e', baseRevision: '1' } },
+    { draftRef: { refId: 'r', totalBytes: 10, sha256: 'a'.repeat(64), entityId: 'e', baseRevision: '1', extra: true } },
+  ];
+  for (const bad of badOptions) {
+    await assert.rejects(chariox.call('save_doc', {}, bad), error => error.code === 'INVALID_CALL');
+  }
+  assert.equal(seen.length, 4, 'rejected options must never post a frame');
+
+  channel.port1.close(); channel.port2.close();
+});

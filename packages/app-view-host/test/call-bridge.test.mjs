@@ -2,7 +2,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { MAX_INPUT_BYTES, MAX_METHOD_LENGTH, MAX_PENDING_CALLS, readAnswer, readCall, relayCalls, serveCalls } from '../call-bridge.mjs';
+import {
+  MAX_CALL_ENTITY_ID_CHARS,
+  MAX_CALL_OPERATION_ID_CHARS,
+  MAX_CALL_REVISION_CHARS,
+  MAX_HOST_DRAFT_BYTES,
+  MAX_INPUT_BYTES,
+  MAX_METHOD_LENGTH,
+  MAX_PENDING_CALLS,
+  readAnswer,
+  readCall,
+  relayCalls,
+  serveCalls,
+} from '../call-bridge.mjs';
 
 const call = (id, method = 'add_note', input = { text: 'a' }) => ({ type: 'chariox.app-view.call', id, method, input });
 const next = port => new Promise(resolve => { port.onmessage = event => resolve(event.data); });
@@ -98,4 +110,127 @@ test('a call without an integer number cannot be answered, so it is dropped', as
   await new Promise(resolve => setTimeout(resolve, 30));
   assert.deepEqual(answers, []);
   stop(); close(app.port1, app.port2, client.port1, client.port2);
+});
+
+test('readCall validates bounded allow-listed call options and rejects unknown or malformed fields', () => {
+  const validDraftRef = {
+    ref_id: 'draft-ref-1',
+    total_bytes: MAX_HOST_DRAFT_BYTES,
+    sha256: 'a'.repeat(64),
+    entity_id: 'doc-1',
+    base_revision: 'rev-3',
+  };
+  const validOptions = {
+    handoff_replay: true,
+    operation_id: 'handoff:h-1:0:0:0',
+    expected_state_revision: 'rev-3',
+    draft_ref: validDraftRef,
+  };
+  assert.deepEqual(
+    readCall({ ...call(4, 'save_doc', { body: 'v2' }), options: validOptions }),
+    { id: 4, method: 'save_doc', input: { body: 'v2' }, options: validOptions },
+  );
+  assert.deepEqual(
+    readCall({
+      ...call(5, 'save_doc', {}),
+      options: {
+        expected_state_revision: '',
+        draft_ref: { ...validDraftRef, total_bytes: 0, base_revision: '' },
+      },
+    }),
+    {
+      id: 5,
+      method: 'save_doc',
+      input: {},
+      options: {
+        expected_state_revision: '',
+        draft_ref: { ...validDraftRef, total_bytes: 0, base_revision: '' },
+      },
+    },
+  );
+  // Empty options object normalizes to omitted options.
+  assert.deepEqual(readCall({ ...call(6, 'list_notes', {}), options: {} }), { id: 6, method: 'list_notes', input: {} });
+
+  const invalidOptions = [
+    null,
+    undefined,
+    'bad',
+    [],
+    { extra: true },
+    { scope_id: 'spoofed' },
+    { prepare_save: true },
+    { handoffReplay: true },
+    { handoff_replay: 'yes' },
+    { operation_id: '' },
+    { operation_id: '   ' },
+    { operation_id: 'x'.repeat(MAX_CALL_OPERATION_ID_CHARS + 1) },
+    { operation_id: 'op\n1' },
+    { expected_state_revision: 123 },
+    { expected_state_revision: 'r'.repeat(MAX_CALL_REVISION_CHARS + 1) },
+    { expected_state_revision: 'rev\x001' },
+    { draft_ref: null },
+    { draft_ref: { ...validDraftRef, extra: 1 } },
+    { draft_ref: { ...validDraftRef, ref_id: '' } },
+    { draft_ref: { ...validDraftRef, ref_id: 'r'.repeat(MAX_CALL_OPERATION_ID_CHARS + 1) } },
+    { draft_ref: { ...validDraftRef, total_bytes: -1 } },
+    { draft_ref: { ...validDraftRef, total_bytes: 1.5 } },
+    { draft_ref: { ...validDraftRef, total_bytes: MAX_HOST_DRAFT_BYTES + 1 } },
+    { draft_ref: { ...validDraftRef, sha256: 'a'.repeat(63) } },
+    { draft_ref: { ...validDraftRef, sha256: 'A'.repeat(64) } },
+    { draft_ref: { ...validDraftRef, sha256: 'g'.repeat(64) } },
+    { draft_ref: { ...validDraftRef, sha256: 'sha256:' + 'a'.repeat(64) } },
+    { draft_ref: { ...validDraftRef, entity_id: '' } },
+    { draft_ref: { ...validDraftRef, entity_id: 'e'.repeat(MAX_CALL_ENTITY_ID_CHARS + 1) } },
+    { draft_ref: { ...validDraftRef, base_revision: 'b'.repeat(MAX_CALL_REVISION_CHARS + 1) } },
+    { draft_ref: { ref_id: 'r1', total_bytes: 10, sha256: 'a'.repeat(64), entity_id: 'e1' } },
+  ];
+  for (const options of invalidOptions) {
+    assert.equal(readCall({ ...call(1, 'save_doc', {}), options }), null, `expected rejection for ${JSON.stringify(options)}`);
+  }
+});
+
+test('relayCalls and serveCalls forward validated call options as a 3rd arg and keep 2-arg calls compatible', async () => {
+  const app = new MessageChannel();
+  const client = new MessageChannel();
+  const received = [];
+  const stopRelay = relayCalls(app.port1, client.port1);
+  const stopServe = serveCalls(client.port2, async (...args) => {
+    received.push({ argCount: args.length, method: args[0], input: args[1], options: args[2] });
+    return { ok: true, argCount: args.length };
+  });
+
+  const options = {
+    handoff_replay: true,
+    operation_id: 'handoff:h-42:1:0:0',
+    expected_state_revision: 'rev-7',
+    draft_ref: {
+      ref_id: 'ref-42',
+      total_bytes: 256,
+      sha256: 'b'.repeat(64),
+      entity_id: 'doc-42',
+      base_revision: 'rev-7',
+    },
+  };
+  app.port2.postMessage(call(1, 'plain_call', { x: 1 }));
+  assert.deepEqual(await next(app.port2), { type: 'chariox.app-view.result', id: 1, ok: true, result: { ok: true, argCount: 2 } });
+
+  app.port2.postMessage({ ...call(2, 'replay_call', { x: 2 }), options });
+  assert.deepEqual(await next(app.port2), { type: 'chariox.app-view.result', id: 2, ok: true, result: { ok: true, argCount: 3 } });
+
+  // Malformed options frame is rejected by relayCalls with INVALID_CALL and never reaches serveCalls.
+  app.port2.postMessage({ ...call(3, 'evil_call', {}), options: { scope_id: 'other-view' } });
+  assert.deepEqual(await next(app.port2), {
+    type: 'chariox.app-view.result',
+    id: 3,
+    ok: false,
+    error: { code: 'INVALID_CALL', message: 'The call is not a method name and a JSON input' },
+  });
+
+  assert.deepEqual(received, [
+    { argCount: 2, method: 'plain_call', input: { x: 1 }, options: undefined },
+    { argCount: 3, method: 'replay_call', input: { x: 2 }, options },
+  ]);
+  stopServe();
+  stopRelay();
+  close(app.port1, app.port2, client.port1, client.port2);
 });

@@ -11,7 +11,7 @@ import {
 } from './call-bridge.mjs';
 
 // Shared by Web and Desktop hosts. The verified frontend bytes attach to the static host;
-// `call(method, input)` is the client's own authority over the App's backend, served to the page over a private port.
+// `call(method, input, options?)` is the client's own authority over the App's backend, served to the page over a private port.
 export function mountAppView(container, { hostUrl, bundle, trust, call, timeoutMs = 10000 }) {
   if (typeof call !== 'function') throw new Error('An App view needs the call that serves its backend');
   // The container may sit in a window the page popped out; its messages arrive there, not here.
