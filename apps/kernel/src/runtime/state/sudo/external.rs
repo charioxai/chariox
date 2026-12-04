@@ -289,13 +289,37 @@ pub(super) fn remote_requester_projection(remote: &RemoteRequester) -> KernelAcc
         pid: 0,
         process_start_id: "0".into(),
         process_exec_version: 0,
-        provider_harness: [
-            ("claude", KernelAccessProviderHarness::Claude),
-            ("codex", KernelAccessProviderHarness::Codex),
-            ("opencode", KernelAccessProviderHarness::Opencode),
-            ("antigravity", KernelAccessProviderHarness::Antigravity),
-        ]
-        .into_iter()
-        .find_map(|(name, kind)| harness.contains(name).then_some(kind)),
+        provider_harness: crate::provider::PROVIDER_IDS
+            .iter()
+            .find(|id| harness.contains(**id))
+            .map(|id| (*id).to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_requester_projection_matches_every_registered_provider() {
+        for id in crate::provider::PROVIDER_IDS {
+            let remote = RemoteRequester {
+                origin_name: "peer".into(),
+                harness: format!("Remote {}", id.to_ascii_uppercase()),
+                lease_until: std::time::Instant::now() + REMOTE_REQUESTER_LEASE,
+            };
+            assert_eq!(
+                remote_requester_projection(&remote)
+                    .provider_harness
+                    .as_deref(),
+                Some(id)
+            );
+        }
+        let unknown = RemoteRequester {
+            origin_name: "peer".into(),
+            harness: "vim".into(),
+            lease_until: std::time::Instant::now() + REMOTE_REQUESTER_LEASE,
+        };
+        assert_eq!(remote_requester_projection(&unknown).provider_harness, None);
     }
 }

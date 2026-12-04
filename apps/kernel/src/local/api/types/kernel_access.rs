@@ -177,17 +177,12 @@ pub struct KernelAccessRequester {
     pub pid: u32,
     pub process_start_id: String,
     pub process_exec_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_harness: Option<KernelAccessProviderHarness>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KernelAccessProviderHarness {
-    Codex,
-    Claude,
-    Opencode,
-    Antigravity,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::provider::deserialize_optional_provider_harness"
+    )]
+    pub provider_harness: Option<String>,
 }
 
 /// Protocol 451: an OS-verified Unix peer asks for local-kernel access. No passkey or token.
@@ -241,8 +236,12 @@ pub struct KernelAccessStatus {
     pub state: KernelAccessHolderState,
     pub holder_pid: u32,
     pub holder_executable: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub holder_harness: Option<KernelAccessProviderHarness>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::provider::deserialize_optional_provider_harness"
+    )]
+    pub holder_harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<KernelAccessGrant>,
     /// Protocol 1012: the targets and notification sources the granted holder's event
@@ -299,8 +298,12 @@ pub struct KernelAccessGrant {
     /// Which provider's harness the holder is, when the kernel can tell by the
     /// exact executable it is configured to run (display only; clients show it
     /// instead of an install-path name such as a version number).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub holder_harness: Option<KernelAccessProviderHarness>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::provider::deserialize_optional_provider_harness"
+    )]
+    pub holder_harness: Option<String>,
     /// Protocol 568 replaces `lifetime_minutes`.
     pub term: KernelAccessTerm,
     /// Absent for `UntilHolderExits`.

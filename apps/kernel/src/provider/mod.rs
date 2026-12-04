@@ -41,9 +41,9 @@ mod codex_runtime;
 mod command_catalog;
 mod descriptors;
 pub(crate) use descriptors::{
-    provider_default_rank, provider_descriptor, provider_descriptor_for_launch_id,
-    provider_descriptor_for_launch_id_in, provider_descriptor_in, ProviderDescriptor, PROVIDERS,
-    PROVIDER_IDS,
+    deserialize_optional_provider_harness, deserialize_provider_harness, provider_default_rank,
+    provider_descriptor, provider_descriptor_for_launch_id, provider_descriptor_for_launch_id_in,
+    provider_descriptor_in, ProviderDescriptor, PROVIDERS, PROVIDER_IDS,
 };
 mod credential_environment;
 #[cfg(test)]
@@ -451,7 +451,11 @@ pub(crate) fn provider_runtime_catalog_requires_reload(provider: &str) -> bool {
 pub(crate) fn provider_run_reuses_run_for_mcp_continuation_reload(
     run: &RuntimeProviderRun,
 ) -> bool {
-    run.adapter_key() == "opencode"
+    provider_descriptor(run.adapter_key()).is_some_and(|descriptor| {
+        descriptor
+            .capabilities
+            .reuses_run_for_mcp_continuation_reload
+    })
 }
 
 pub(crate) fn provider_adapter_supports_policy_reload(adapter_key: &str) -> bool {

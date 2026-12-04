@@ -261,7 +261,7 @@ fn local_kernel_access_protocol_451_has_no_session_scope_or_bearer() {
         owner_user_id: "local".into(),
         holder_pid: 42,
         holder_executable: "/usr/bin/agent".into(),
-        holder_harness: Some(crate::local::KernelAccessProviderHarness::Claude),
+        holder_harness: Some("claude".into()),
         term: crate::local::KernelAccessTerm::Minutes(30),
         expires_at_ms: Some(1_801_000),
     };
@@ -481,7 +481,7 @@ fn leased_sudo_fence_is_bound_to_relay_peer_protocol_83() {
 // MP-08 / MP-10 / MP-11: shared interaction/event wire identity, including u64 precision.
 #[test]
 fn access_requester_protocol_470_shape_and_hash() {
-    use crate::local::{KernelAccessProviderHarness, KernelAccessRequester};
+    use crate::local::KernelAccessRequester;
     assert_eq!(
         LOCAL_DAEMON_PROTOCOL_VERSION,
         crate::test_support::expected_local_protocol_version()
@@ -496,7 +496,22 @@ fn access_requester_protocol_470_shape_and_hash() {
         closed: vec![],
         prompts: vec![grant, extension],
     };
-    let snapshot = serde_json::json!({"interaction":interaction,"event":event,"harnesses":[KernelAccessProviderHarness::Codex, KernelAccessProviderHarness::Claude, KernelAccessProviderHarness::Opencode, KernelAccessProviderHarness::Antigravity]});
+    let snapshot = serde_json::json!({"interaction":interaction,"event":event,"harnesses":["codex", "claude", "opencode", "antigravity"]});
+    for id in crate::provider::PROVIDER_IDS {
+        let parsed: KernelAccessRequester = serde_json::from_value(serde_json::json!({
+            "executable": "/opt/agent", "pid": 42, "process_start_id": "1",
+            "process_exec_version": 0, "provider_harness": id
+        }))
+        .unwrap();
+        assert_eq!(parsed.provider_harness.as_deref(), Some(id));
+    }
+    assert!(
+        serde_json::from_value::<KernelAccessRequester>(serde_json::json!({
+            "executable": "/opt/agent", "pid": 42, "process_start_id": "1",
+            "process_exec_version": 0, "provider_harness": "vim"
+        }))
+        .is_err()
+    );
     assert_eq!(
         snapshot["event"]["prompts"][0]["requester"],
         snapshot["interaction"]["requester"]
@@ -624,7 +639,7 @@ fn kernel_access_938_lets_the_kernel_pick_the_holder_own_no_wait_and_report_one_
             state: KernelAccessHolderState::Ended,
             holder_pid: 42,
             holder_executable: "/usr/bin/codex".into(),
-            holder_harness: Some(crate::local::KernelAccessProviderHarness::Codex),
+            holder_harness: Some("codex".into()),
             grant: None,
             follows: None,
             reason: Some(KernelAccessStatusReason {

@@ -63,19 +63,14 @@ const REVOCATION_PROBE: Duration = Duration::from_secs(4);
 /// What the target's popup calls the requesting agent: the provider harness the origin kernel
 /// recognised, else the holder's executable name (a version number or `node` says nothing).
 pub(crate) fn harness_name(grant: &crate::local::KernelAccessGrant) -> String {
-    use crate::local::KernelAccessProviderHarness::{Antigravity, Claude, Codex, Opencode};
-    match grant.holder_harness {
-        Some(Claude) => "claude".into(),
-        Some(Codex) => "codex".into(),
-        Some(Opencode) => "opencode".into(),
-        Some(Antigravity) => "antigravity".into(),
-        None => std::path::Path::new(&grant.holder_executable)
+    grant.holder_harness.clone().unwrap_or_else(|| {
+        std::path::Path::new(&grant.holder_executable)
             .file_name()
             .map_or_else(
                 || grant.holder_executable.clone(),
                 |name| name.to_string_lossy().into(),
-            ),
-    }
+            )
+    })
 }
 
 pub(crate) struct Origin {
@@ -664,29 +659,26 @@ mod tests {
     // ("2.1.296" for Claude Code, "node" for Codex).
     #[test]
     fn a_grant_holder_is_named_by_its_harness_before_its_executable() {
-        use crate::local::{KernelAccessGrant, KernelAccessProviderHarness, KernelAccessTerm};
-        let grant = |executable: &str, harness| KernelAccessGrant {
+        use crate::local::{KernelAccessGrant, KernelAccessTerm};
+        let grant = |executable: &str, harness: Option<&str>| KernelAccessGrant {
             covered: Vec::new(),
             grant_id: "g".into(),
             owner_user_id: "local".into(),
             holder_pid: 1,
             holder_executable: executable.into(),
-            holder_harness: harness,
+            holder_harness: harness.map(str::to_owned),
             term: KernelAccessTerm::UntilHolderExits,
             expires_at_ms: None,
         };
         assert_eq!(
             harness_name(&grant(
                 "/home/u/.local/share/claude/versions/2.1.296",
-                Some(KernelAccessProviderHarness::Claude)
+                Some("claude")
             )),
             "claude"
         );
         assert_eq!(
-            harness_name(&grant(
-                "/usr/bin/node",
-                Some(KernelAccessProviderHarness::Codex)
-            )),
+            harness_name(&grant("/usr/bin/node", Some("codex"))),
             "codex"
         );
         assert_eq!(harness_name(&grant("/usr/bin/aider", None)), "aider");

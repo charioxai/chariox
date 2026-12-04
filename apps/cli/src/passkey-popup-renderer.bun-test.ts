@@ -5,6 +5,7 @@ import { createTestRenderer } from "@opentui/core/testing"
 import type { PasskeyPrompt } from "@chariox/kernel-client/kernel-types"
 import { createPasskeyPopupController, type PasskeyPopupView } from "./passkey-popup-controller.js"
 import { createPasskeyPopupRenderer } from "./passkey-popup-renderer.js"
+import { setProviderRegistry } from "./provider-catalog.js"
 import { routeRawPastes } from "./raw-paste-routing.js"
 
 const prompt: PasskeyPrompt = {
@@ -324,6 +325,28 @@ test("MP-08/MP-11 notice names the request and verified requester", async () => 
     assert.match(h.captureCharFrame(), /Claude Code asks to extend access/)
     assert.doesNotMatch(h.captureCharFrame(), /42|\/opt\/claude/)
   } finally { h.renderer.destroy() }
+})
+
+test("passkey notice reads non-Claude harness display names from the provider registry", async () => {
+  setProviderRegistry([
+    { id: "fifth", display_name: "Fifth", backends: [{ id: "fifth", label: "Fifth" }], hosts_third_party_models: false },
+  ])
+  const h = await createTestRenderer({ width: 100, height: 12, useThread: false })
+  const box = new BoxRenderable(h.renderer, { position: "absolute", left: 0, top: 0 })
+  h.renderer.root.add(box)
+  const surface = createPasskeyPopupRenderer(h.renderer, noActions)
+  surface.assign(box)
+  try {
+    surface.render({ ...view, open: false, prompt: { ...prompt, kind: "access_grant", requester: {
+      executable: "/opt/fifth", pid: 42, process_start_id: "1", process_exec_version: 0, provider_harness: "fifth",
+    } } }, { width: 100, height: 12 })
+    await h.renderOnce()
+    assert.match(h.captureCharFrame(), /Fifth asks for access/)
+    assert.doesNotMatch(h.captureCharFrame(), /42|\/opt\/fifth/)
+  } finally {
+    setProviderRegistry([])
+    h.renderer.destroy()
+  }
 })
 
 test("MP-08/MP-11 both pending notice and popup show the live request countdown", async () => {

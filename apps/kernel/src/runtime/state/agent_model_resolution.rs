@@ -307,8 +307,8 @@ impl KernelRuntimeState {
             account_profiles: BTreeMap::from([(family.to_string(), profile_id.to_string())]),
             ..Default::default()
         };
-        // OpenCode can replace its bundled list after the native catalog refresh.
-        let allow_stale = family != "opencode";
+        let allow_stale = !crate::provider::provider_descriptor(family)
+            .is_some_and(|descriptor| descriptor.capabilities.requires_fresh_model_catalog);
         if wait == CatalogWait::HeldOnly {
             use crate::runtime::provider_catalog_control::{held_catalog, HeldCatalog};
             return match held_catalog(
@@ -394,7 +394,9 @@ fn model_refused(provider: &str, profile_id: &str, refusal: ModelRefusal) -> Dae
             }
         }
     };
-    let message = if crate::provider::canonical_provider_family(provider) == Some("opencode") {
+    let message = if crate::provider::provider_descriptor_for_launch_id(provider)
+        .is_some_and(|descriptor| descriptor.hosts_third_party_models)
+    {
         format!("{message}. If this model needs an account, sign in to its provider in Provider Accounts")
     } else {
         message
