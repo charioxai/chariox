@@ -95,6 +95,43 @@ fn resolve_claude_executable_unlocked() -> Result<PathBuf, DaemonError> {
         })
 }
 
+// MP-08 / MP-10 / MP-11: a native updater can move the configured symlink
+// while an older official process is still running. Attribute only existing
+// version files in that same configured installation, never arbitrary paths
+// with a Claude-looking basename. OS ancestry and human approval still admit
+// the holder; attribution does not confer authority.
+pub(super) fn same_claude_installation(executable: &str, configured: &Path) -> bool {
+    let Ok(configured) = fs::canonicalize(configured) else {
+        return false;
+    };
+    let Some(versions) = configured.parent() else {
+        return false;
+    };
+    let candidate = Path::new(executable);
+    versions.file_name().and_then(|s| s.to_str()) == Some("versions")
+        && versions
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            == Some("claude")
+        && native_claude_version(&configured)
+        && native_claude_version(candidate)
+        && candidate.parent() == Some(versions)
+        && fs::canonicalize(candidate).is_ok_and(|path| path == candidate)
+}
+
+fn native_claude_version(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| {
+            let parts: Vec<_> = name.split('.').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
 pub fn plan_claude_launch(
     request: Option<&LaunchProviderRequest>,
 ) -> Result<ProviderLaunchResult, DaemonError> {

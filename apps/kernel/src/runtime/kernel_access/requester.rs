@@ -1,7 +1,6 @@
 //! MP-08 / MP-10 / MP-11: requester projection belongs to the kernel, below clients.
 use super::process::ProcessIdentity;
 use crate::local::KernelAccessRequester;
-use std::path::{Path, PathBuf};
 
 pub(crate) fn project(holder: &ProcessIdentity) -> KernelAccessRequester {
     KernelAccessRequester {
@@ -50,108 +49,25 @@ pub(crate) fn default_holder(peer: &ProcessIdentity) -> std::io::Result<ProcessI
         .ok_or_else(|| std::io::Error::other("holder ancestor unavailable"))
 }
 
-fn same_executable(executable: &str, candidate: &Path) -> bool {
-    std::fs::canonicalize(candidate).is_ok_and(|path| path == Path::new(executable))
-}
-
 fn provider_harness(executable: &str) -> Option<String> {
     // Only exact configured executable paths qualify. A crafted basename or
     // human-readable message cannot claim a harness. This is attribution only.
-    if let Ok(path) = crate::provider::resolve_codex_executable() {
-        if same_executable(executable, &path)
-            || codex_native_candidates(&path)
-                .iter()
-                .any(|path| same_executable(executable, path))
-        {
-            return Some("codex".into());
-        }
-    }
-    if crate::provider::resolve_claude_executable().is_ok_and(|path| {
-        same_executable(executable, &path) || same_claude_installation(executable, &path)
-    }) {
-        return Some("claude".into());
-    }
-    if crate::provider::resolve_opencode_executable()
-        .is_ok_and(|path| same_executable(executable, &path))
-    {
-        return Some("opencode".into());
-    }
-    if crate::provider::resolve_antigravity_executable()
-        .is_ok_and(|path| same_executable(executable, &path))
-    {
-        return Some("antigravity".into());
-    }
-    None
+    let registry = crate::provider::ProviderRegistry::new();
+    provider_harness_in(&crate::provider::PROVIDERS, |id| {
+        registry
+            .resolve(id)
+            .is_some_and(|adapter| adapter.matches_configured_executable(executable))
+    })
 }
 
-// MP-08 / MP-10 / MP-11: a native updater can move the configured symlink
-// while an older official process is still running. Attribute only existing
-// version files in that same configured installation, never arbitrary paths
-// with a Claude-looking basename. OS ancestry and human approval still admit
-// the holder; attribution does not confer authority.
-fn same_claude_installation(executable: &str, configured: &Path) -> bool {
-    let Ok(configured) = std::fs::canonicalize(configured) else {
-        return false;
-    };
-    let Some(versions) = configured.parent() else {
-        return false;
-    };
-    let candidate = Path::new(executable);
-    versions.file_name().and_then(|s| s.to_str()) == Some("versions")
-        && versions
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|s| s.to_str())
-            == Some("claude")
-        && native_claude_version(&configured)
-        && native_claude_version(candidate)
-        && candidate.parent() == Some(versions)
-        && std::fs::canonicalize(candidate).is_ok_and(|path| path == candidate)
-}
-
-fn native_claude_version(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|name| {
-            let parts: Vec<_> = name.split('.').collect();
-            parts.len() == 3
-                && parts
-                    .iter()
-                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-        })
-}
-
-fn codex_native_candidates(launcher: &Path) -> Vec<PathBuf> {
-    // The official npm launcher executes its platform package (or legacy vendor
-    // layout). Resolve only paths anchored in that configured installation.
-    let Ok(launcher) = std::fs::canonicalize(launcher) else {
-        return vec![];
-    };
-    if launcher.file_name().and_then(|s| s.to_str()) != Some("codex.js") {
-        return vec![];
-    }
-    let Some(root) = launcher.parent().and_then(Path::parent) else {
-        return vec![];
-    };
-    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => ("linux-x64", "x86_64-unknown-linux-musl"),
-        ("linux", "aarch64") => ("linux-arm64", "aarch64-unknown-linux-musl"),
-        ("macos", "x86_64") => ("darwin-x64", "x86_64-apple-darwin"),
-        ("macos", "aarch64") => ("darwin-arm64", "aarch64-apple-darwin"),
-        _ => return vec![],
-    };
-    let native = Path::new("vendor").join(platform.1).join("bin/codex");
-    let package = format!("codex-{}", platform.0);
-    let mut candidates = vec![
-        root.join(&native),
-        root.join("node_modules/@openai")
-            .join(&package)
-            .join(&native),
-    ];
-    if let Some(parent) = root.parent() {
-        candidates.push(parent.join(&package).join(&native));
-    }
-    candidates
+fn provider_harness_in(
+    providers: &[crate::provider::ProviderDescriptor],
+    mut matches: impl FnMut(&str) -> bool,
+) -> Option<String> {
+    providers
+        .iter()
+        .find(|descriptor| matches(descriptor.id))
+        .map(|descriptor| descriptor.id.to_string())
 }
 
 /// The product name of a harness this kernel recognises; never text from the process.
@@ -237,11 +153,28 @@ mod tests {
         assert_eq!(projected.executable, path);
         assert_eq!(projected.provider_harness, None);
     }
+
+    #[test]
+    fn provider_harness_reads_the_provider_table() {
+        let mut with_fifth = crate::provider::PROVIDERS.to_vec();
+        let mut fifth = crate::provider::PROVIDERS[0];
+        fifth.id = "dev-fifth";
+        with_fifth.push(fifth);
+        assert_eq!(
+            provider_harness_in(&crate::provider::PROVIDERS, |id| id == "dev-fifth"),
+            None
+        );
+        assert_eq!(
+            provider_harness_in(&with_fifth, |id| id == "dev-fifth"),
+            Some("dev-fifth".to_string())
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod launcher_tests {
     use super::*;
+    use std::path::PathBuf;
 
     struct Install(PathBuf);
     impl Install {

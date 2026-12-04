@@ -1,11 +1,17 @@
 mod dev_stub_adapter;
 
+use std::path::{Path, PathBuf};
+
 use super::{
     apply_managed_provider_isolation, apply_workspace_write_fence, plan_antigravity_launch,
     plan_claude_launch, plan_codex_launch, plan_opencode_launch, workspace_write_fence_supported,
     LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
 };
 use crate::error::DaemonError;
+
+fn same_executable(executable: &str, candidate: &Path) -> bool {
+    std::fs::canonicalize(candidate).is_ok_and(|path| path == Path::new(executable))
+}
 
 use dev_stub_adapter::{DevStubAdapter, DEV_STUB_ADAPTER};
 #[cfg(test)]
@@ -33,6 +39,13 @@ fn preflight_provider_working_directory(
 
 pub trait AgentEndpointAdapter: Send + Sync {
     fn key(&self) -> &'static str;
+    fn resolve_executable(&self) -> Option<PathBuf> {
+        None
+    }
+    fn matches_configured_executable(&self, executable: &str) -> bool {
+        self.resolve_executable()
+            .is_some_and(|configured| same_executable(executable, &configured))
+    }
     fn connect(&self, request: &LaunchProviderRequest)
         -> Result<ProviderLaunchResult, DaemonError>;
     fn requires_authoritative_turn_completion(&self) -> bool {
@@ -166,6 +179,17 @@ impl AgentEndpointAdapter for ClaudeAdapter {
         Self::KEY
     }
 
+    fn resolve_executable(&self) -> Option<PathBuf> {
+        super::resolve_claude_executable().ok()
+    }
+
+    fn matches_configured_executable(&self, executable: &str) -> bool {
+        self.resolve_executable().is_some_and(|configured| {
+            same_executable(executable, &configured)
+                || super::claude::same_claude_installation(executable, &configured)
+        })
+    }
+
     fn resumes_conversation_in_new_process(&self) -> bool {
         true
     }
@@ -211,6 +235,10 @@ impl AgentEndpointAdapter for OpenCodeAdapter {
         Self::KEY
     }
 
+    fn resolve_executable(&self) -> Option<PathBuf> {
+        super::resolve_opencode_executable().ok()
+    }
+
     fn supports_workspace_live_sync_write_enforcement(&self) -> bool {
         workspace_write_fence_supported()
     }
@@ -251,6 +279,19 @@ static CODEX_ADAPTER: CodexAdapter = CodexAdapter;
 impl AgentEndpointAdapter for CodexAdapter {
     fn key(&self) -> &'static str {
         Self::KEY
+    }
+
+    fn resolve_executable(&self) -> Option<PathBuf> {
+        super::resolve_codex_executable().ok()
+    }
+
+    fn matches_configured_executable(&self, executable: &str) -> bool {
+        self.resolve_executable().is_some_and(|configured| {
+            same_executable(executable, &configured)
+                || super::codex::codex_native_candidates(&configured)
+                    .iter()
+                    .any(|candidate| same_executable(executable, candidate))
+        })
     }
 
     fn requires_authoritative_turn_completion(&self) -> bool {
@@ -301,6 +342,10 @@ static ANTIGRAVITY_ADAPTER: AntigravityAdapter = AntigravityAdapter;
 impl AgentEndpointAdapter for AntigravityAdapter {
     fn key(&self) -> &'static str {
         Self::KEY
+    }
+
+    fn resolve_executable(&self) -> Option<PathBuf> {
+        super::resolve_antigravity_executable().ok()
     }
 
     fn requires_authoritative_turn_completion(&self) -> bool {

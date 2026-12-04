@@ -71,6 +71,39 @@ fn resolve_codex_executable_unlocked() -> Result<PathBuf, DaemonError> {
         })
 }
 
+pub(super) fn codex_native_candidates(launcher: &Path) -> Vec<PathBuf> {
+    // The official npm launcher executes its platform package (or legacy vendor
+    // layout). Resolve only paths anchored in that configured installation.
+    let Ok(launcher) = std::fs::canonicalize(launcher) else {
+        return vec![];
+    };
+    if launcher.file_name().and_then(|s| s.to_str()) != Some("codex.js") {
+        return vec![];
+    }
+    let Some(root) = launcher.parent().and_then(Path::parent) else {
+        return vec![];
+    };
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => ("linux-x64", "x86_64-unknown-linux-musl"),
+        ("linux", "aarch64") => ("linux-arm64", "aarch64-unknown-linux-musl"),
+        ("macos", "x86_64") => ("darwin-x64", "x86_64-apple-darwin"),
+        ("macos", "aarch64") => ("darwin-arm64", "aarch64-apple-darwin"),
+        _ => return vec![],
+    };
+    let native = Path::new("vendor").join(platform.1).join("bin/codex");
+    let package = format!("codex-{}", platform.0);
+    let mut candidates = vec![
+        root.join(&native),
+        root.join("node_modules/@openai")
+            .join(&package)
+            .join(&native),
+    ];
+    if let Some(parent) = root.parent() {
+        candidates.push(parent.join(&package).join(&native));
+    }
+    candidates
+}
+
 pub fn plan_codex_launch(
     request: Option<&LaunchProviderRequest>,
 ) -> Result<ProviderLaunchResult, DaemonError> {
