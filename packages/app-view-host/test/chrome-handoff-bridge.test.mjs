@@ -1027,3 +1027,41 @@ test('reserved chrome calls forward canonical method names and sanitized payload
     },
   ]);
 });
+
+test('beforeUpdate runs registered handlers concurrently under the shared deadline', async t => {
+  const prepares = [];
+  const rig = createWiredPage(t, async (method, input) => {
+    if (method === 'chariox.view.prepareReady') prepares.push(input);
+    return { ok: true };
+  });
+
+  // Two 140 ms handlers would take >= 280 ms sequentially and breach the 220 ms deadline;
+  // running them concurrently via Promise.allSettled completes within the shared budget.
+  let active = 0;
+  let maxConcurrent = 0;
+  rig.chariox.view.beforeUpdate(async () => {
+    active += 1;
+    maxConcurrent = Math.max(maxConcurrent, active);
+    await new Promise(resolve => setTimeout(resolve, 140));
+    active -= 1;
+    return null;
+  });
+  rig.chariox.view.beforeUpdate(async () => {
+    active += 1;
+    maxConcurrent = Math.max(maxConcurrent, active);
+    await new Promise(resolve => setTimeout(resolve, 140));
+    active -= 1;
+    return { entityId: 'doc-concurrent', baseRevision: '1', draft: { ok: true } };
+  });
+
+  const startedAt = Date.now();
+  await rig.send({ type: BEFORE_UPDATE, handoff_id: 'h-concurrent', generation: '1', next_generation: '2', deadline_ms: 220 });
+  await waitFor(() => prepares.length === 1, 'concurrent beforeUpdate completed');
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(maxConcurrent, 2, 'both beforeUpdate handlers must overlap concurrently');
+  assert.equal(prepares[0].ok, true, `expected concurrent handlers to beat shared deadline, got: ${JSON.stringify(prepares[0])}`);
+  assert.equal(prepares[0].draft.entity_id, 'doc-concurrent');
+  assert.deepEqual(JSON.parse(prepares[0].draft.draft), { ok: true });
+  assert.ok(elapsedMs < 240, `expected concurrent completion under 240ms, took ${elapsedMs}ms`);
+});

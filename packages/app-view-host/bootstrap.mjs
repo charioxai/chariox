@@ -499,9 +499,15 @@ export function bootstrap() {
     let timer = null;
     let timedOut = false;
     const runHandlers = async () => {
+      const outcomes = await Promise.allSettled(
+        [...beforeUpdateHandlers].map(handler => Promise.resolve().then(() => handler(context))),
+      );
       let captured = null;
-      for (const handler of [...beforeUpdateHandlers]) {
-        const result = await handler(context);
+      for (const outcome of outcomes) {
+        if (outcome.status === 'rejected') {
+          throw outcome.reason;
+        }
+        const result = outcome.value;
         if (result !== undefined && result !== null) {
           if (captured !== null) {
             throw coded('MULTIPLE_DRAFTS', 'Multiple beforeUpdate handlers returned drafts; only one handler may return a draft');
