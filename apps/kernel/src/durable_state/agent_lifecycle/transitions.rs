@@ -911,18 +911,34 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
     }
 }
 
+/// Who hears a source's end: the task waiting on it, or a follower of a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EndHeardBy {
+    Waiter,
+    /// A follower of a peer, which gets what happened and the turn, none of the peer's text.
+    Follower,
+    /// The agent that created the peer on another kernel: it hears the end as a parent hears its
+    /// child's, with the peer's answer.
+    Creator,
+}
+
 /// The event that tells `task` its source ended. A peer is followed, not waited on: its event
-/// names what happened and the turn it ended, and carries none of the peer's own text.
+/// names what happened and the turn it ended, and only its creator gets the peer's own text.
 pub(super) fn source_end(
     task: &AgentTaskExecution,
     source: &str,
     occurrence_id: &str,
     success: bool,
     public_answer: &Option<serde_json::Value>,
-    peer: bool,
+    heard_by: EndHeardBy,
 ) -> InboxEvent {
-    if peer {
+    if heard_by != EndHeardBy::Waiter {
         let mut payload = serde_json::json!({"task_id":task.task_id,"source_id":source,"occurrence_id":occurrence_id,"success":success,"event":peer_event_name(occurrence_id, success)});
+        if heard_by == EndHeardBy::Creator {
+            if let Some(answer) = public_answer {
+                payload["public_answer"] = answer.clone();
+            }
+        }
         // The answer text stays with the peer; the turn is named so its history is one read away.
         // A task keeps its id across corrections and continuations, so the turn is the prompt
         // that ended it.
@@ -990,7 +1006,7 @@ pub(super) fn recover_source(
                 &id,
                 success,
                 &public_answer,
-                registration.peer && registration.obligation_id.is_none(),
+                heard_by(tx, task, &registration)?,
             ),
         )?;
         registration.live = super::peer_follows::outlives(tx, &registration, &id)?;
@@ -1057,4 +1073,30 @@ fn retain_question_wait(
         return Ok(true);
     }
     Ok(false)
+}
+
+/// How `task` hears the end of the source `registration` follows or waits on. A follow of a peer
+/// its agent created is heard as its creator hears it, whichever of its follows reports it.
+fn heard_by(
+    tx: &Transaction<'_>,
+    task: &AgentTaskExecution,
+    registration: &Registration,
+) -> Result<EndHeardBy, DaemonError> {
+    if !registration.peer || registration.obligation_id.is_some() {
+        return Ok(EndHeardBy::Waiter);
+    }
+    Ok(
+        if super::created_peers::is_creator_follow(tx, &task.agent_id, registration)?
+            || super::created_peers::hears_as_creator(
+                tx,
+                &task.room_id,
+                &task.agent_id,
+                &registration.source_id,
+            )?
+        {
+            EndHeardBy::Creator
+        } else {
+            EndHeardBy::Follower
+        },
+    )
 }

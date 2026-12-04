@@ -4253,6 +4253,61 @@ fn terminal_outcome_and_cancellation_projection_commit_together() {
     );
 }
 
+// Review 1869: an agent's follows of one peer pile up across its turns. How it hears the peer's
+// end is settled once per recipient, so one end reads each follow a bounded number of times.
+#[test]
+fn a_peer_end_reads_each_of_its_followers_registrations_a_bounded_number_of_times() {
+    let loads = |follows: usize, answer: Option<serde_json::Value>| {
+        let f = Fixture::new();
+        for i in 0..follows {
+            let task = format!("turn-{i}");
+            f.begin(&task);
+            f.apply(Operation::Subscribe {
+                task: task.clone(),
+                prompt: task.clone(),
+                registration: Registration {
+                    id: format!("follow-{i}"),
+                    task_id: task,
+                    source_id: "peer".into(),
+                    obligation_id: None,
+                    source_cursor: 0,
+                    live: true,
+                    peer: true,
+                },
+            });
+        }
+        let mut db = Connection::open(f.root.join("state.sqlite")).unwrap();
+        let tx = db.transaction().unwrap();
+        REGISTRATION_LOADS.with(|n| n.set(0));
+        apply(
+            &tx,
+            Operation::SourceOutcome {
+                public_answer: answer,
+                room: "room".into(),
+                source: "peer".into(),
+                occurrence: "peer-turn-1".into(),
+                success: true,
+                now: 4,
+            },
+        )
+        .unwrap();
+        let loads = REGISTRATION_LOADS.with(|n| n.get());
+        tx.commit().unwrap();
+        let events = f.store.agent_inbox("room", "parent", 0).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        loads
+    };
+    let (answered, plain) = (
+        loads(20, Some(serde_json::json!({"excerpt": "done"}))),
+        loads(20, None),
+    );
+    assert!(answered <= 3 * 20, "20 follows were read {answered} times");
+    assert!(
+        plain < answered,
+        "without an answer no follow is read to tell a creator: {plain} reads, {answered} with one"
+    );
+}
+
 #[test]
 fn a02_a_registration_another_task_holds_is_never_rewritten() {
     let f = Fixture::new();

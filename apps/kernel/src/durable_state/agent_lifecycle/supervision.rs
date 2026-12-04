@@ -42,8 +42,14 @@ fn close_outlived(
         }
     }
     if !told_elsewhere {
-        let mut told =
-            super::transitions::source_end(t, source, occurrence, success, public_answer, false);
+        let mut told = super::transitions::source_end(
+            t,
+            source,
+            occurrence,
+            success,
+            public_answer,
+            super::transitions::EndHeardBy::Waiter,
+        );
         told.payload["after_turn"] = true.into();
         event(tx, told)?;
     }
@@ -186,7 +192,21 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 .1
                 .map(|v| decode::<serde_json::Value>(&v))
                 .transpose()?;
-            for mut t in source_tasks(tx, &room, &source)? {
+            let tasks = source_tasks(tx, &room, &source)?;
+            // One receipt per recipient: how an agent hears this end is chosen once for it, before
+            // any of its tasks' follows change below, so all of them write the same receipt. Only
+            // an answer tells a creator from a follower.
+            let mut creators = std::collections::BTreeSet::new();
+            if public_answer.is_some() {
+                let recipients: std::collections::BTreeSet<_> =
+                    tasks.iter().map(|t| (&t.room_id, &t.agent_id)).collect();
+                for (room, agent) in recipients {
+                    if super::created_peers::hears_as_creator(tx, room, agent, &source)? {
+                        creators.insert((room.clone(), agent.clone()));
+                    }
+                }
+            }
+            for mut t in tasks {
                 let held = registrations(tx, &t.task_id);
                 // A finished task is done with its sources, unless it still follows this peer or
                 // ended while this source was running.
@@ -279,7 +299,13 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         &id,
                         success,
                         &public_answer,
-                        peers_ended && !obligations_changed,
+                        if !peers_ended || obligations_changed {
+                            super::transitions::EndHeardBy::Waiter
+                        } else if creators.contains(&(t.room_id.clone(), t.agent_id.clone())) {
+                            super::transitions::EndHeardBy::Creator
+                        } else {
+                            super::transitions::EndHeardBy::Follower
+                        },
                     );
                     let told = event(tx, e)?;
                     // The child's end was already handled through its child_finished, so its
@@ -297,7 +323,15 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     save(tx, &t)?;
                 }
             }
-            super::peer_follows::turn_ended(tx, &room, &source, &id, success, now)?;
+            super::peer_follows::turn_ended(
+                tx,
+                &room,
+                &source,
+                &id,
+                success,
+                public_answer.as_ref(),
+                now,
+            )?;
             replies::forward_to_sender_room(
                 tx,
                 &room,

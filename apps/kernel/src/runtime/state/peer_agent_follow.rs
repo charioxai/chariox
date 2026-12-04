@@ -89,6 +89,7 @@ impl KernelRuntimeState {
                         room: target.session_id().into(),
                         agent: target.id().into(),
                         generation,
+                        creator: false,
                     })?
                 else {
                     unreachable!()
@@ -136,6 +137,7 @@ impl KernelRuntimeState {
                     source,
                     occurrence_id,
                     event,
+                    public_answer,
                 },
         } = request
         else {
@@ -176,7 +178,7 @@ impl KernelRuntimeState {
             return Err(ledger::error("peer outcome names another occurrence kind"));
         }
         store.agent_lifecycle(Operation::SourceOutcome {
-            public_answer: None,
+            public_answer,
             room: task.room_id.clone(),
             source: source_id,
             occurrence: occurrence_id,
@@ -360,6 +362,7 @@ impl KernelRuntimeState {
                 room: room.into(),
                 agent: agent.into(),
                 generation: follow.generation,
+                creator: true,
             })
             .map(|_| ())
     }
@@ -700,12 +703,31 @@ fn outcome_request(kernel_id: &str, row: PeerOutboxRow) -> RelayPeerRequest {
             },
             occurrence_id: row.occurrence_id,
             event: row.event,
+            public_answer: row.public_answer,
         },
     }
 }
 
 #[cfg(test)]
 impl KernelRuntimeState {
+    /// The provider run of `agent`'s running turn in `room`.
+    pub(crate) fn agent_turn_run_for_tests(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<String, DaemonError> {
+        Ok(self
+            .owned
+            .provider_store
+            .list_runs()
+            .into_iter()
+            .rev()
+            .find(|run| run.session_id() == room && run.agent_instance_id() == Some(agent))
+            .ok_or_else(|| ledger::error("turn has no run"))?
+            .id()
+            .to_owned())
+    }
+
     /// Ends `agent`'s running turn in `room` the way a provider settlement does.
     pub(crate) async fn end_agent_turn_for_tests(
         &self,
@@ -718,16 +740,7 @@ impl KernelRuntimeState {
             .active_prompt_for_agent(agent)
             .ok_or_else(|| ledger::error("no running turn"))?
             .clone();
-        let run = self
-            .owned
-            .provider_store
-            .list_runs()
-            .into_iter()
-            .rev()
-            .find(|run| run.session_id() == room && run.agent_instance_id() == Some(agent))
-            .ok_or_else(|| ledger::error("turn has no run"))?
-            .id()
-            .to_owned();
+        let run = self.agent_turn_run_for_tests(room, agent)?;
         let Outcome::Settled { task, correction } = self
             .owned
             .durable_state_store
