@@ -162,7 +162,7 @@ fn provider_failure_marks_workflow_and_node_failed() {
     let node_run_id = workflow_run.node_runs()[0].id().to_string();
 
     let failed = service
-        .fail_workflow_node_run(session.id(), workflow_run.id(), &node_run_id)
+        .fail_workflow_node_run(session.id(), workflow_run.id(), &node_run_id, None)
         .expect("workflow node should fail");
 
     assert_eq!(failed.status(), WorkflowRunStatus::Failed);

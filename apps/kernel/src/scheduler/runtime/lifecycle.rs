@@ -138,10 +138,12 @@ pub fn on_workflow_prompt_completed(
         if let Some(provider_diagnostic) =
             provider_run_id.and_then(|run_id| provider_run_terminal_diagnostic(app, run_id))
         {
+            let ran_on = workflow_node_ran_on(app, provider_run_id);
             app.sessions_mut().fail_workflow_node_run(
                 session_id,
                 workflow_run_id,
                 workflow_node_run_id,
+                ran_on,
             )?;
             record_and_route_workflow_failure(
                 app,
@@ -171,6 +173,7 @@ pub fn on_workflow_prompt_completed(
         }
     }
     let max_turns = workflow_max_turns(app, session_id);
+    let ran_on = workflow_node_ran_on(app, provider_run_id);
     let completion_result = {
         app.sessions_mut()
             .complete_workflow_node_run_after_provider_turn(
@@ -179,6 +182,7 @@ pub fn on_workflow_prompt_completed(
                 workflow_node_run_id,
                 completion_snapshot.clone(),
                 max_turns,
+                ran_on,
             )
     };
     let WorkflowCompletionUpdate {
@@ -380,8 +384,13 @@ pub fn on_workflow_provider_failure(
             message,
         ),
     );
-    app.sessions_mut()
-        .fail_workflow_node_run(session_id, workflow_run_id, workflow_node_run_id)?;
+    let ran_on = workflow_node_ran_on(app, provider_run_id);
+    app.sessions_mut().fail_workflow_node_run(
+        session_id,
+        workflow_run_id,
+        workflow_node_run_id,
+        ran_on,
+    )?;
     app.record_notice(
         session_id,
         provider_run_id,

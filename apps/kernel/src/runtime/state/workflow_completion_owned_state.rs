@@ -353,6 +353,7 @@ impl KernelRuntimeOwnedState {
             workflow_node_run_id,
             provider_run_id,
         );
+        let ran_on = self.workflow_node_ran_on(provider_run_id);
         let has_valid_pending_final_output = self.workflow_node_run_has_valid_pending_final_output(
             session_id,
             workflow_run_id,
@@ -376,6 +377,7 @@ impl KernelRuntimeOwnedState {
                     session_id,
                     workflow_run_id,
                     workflow_node_run_id,
+                    ran_on,
                 );
                 if let Err(error) = failed {
                     self.restore_workflow_run_after_failed_transition(
@@ -431,6 +433,7 @@ impl KernelRuntimeOwnedState {
                 workflow_node_run_id,
                 completion_snapshot.clone(),
                 max_turns,
+                ran_on,
             );
         let update = match completion_result {
             Ok(update) => update,

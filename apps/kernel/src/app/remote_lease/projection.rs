@@ -1639,6 +1639,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         session_id,
                         workflow_run_id,
                         workflow_node_run_id,
+                        None,
                     )?;
                     self.app.record_notice(
                         session_id,
@@ -1766,6 +1767,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         session_id,
                         workflow_run_id,
                         workflow_node_run_id,
+                        None,
                     )?;
                 }
             } else if !intentionally_cancelled {

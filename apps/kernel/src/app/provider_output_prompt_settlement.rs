@@ -233,6 +233,7 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 session_id,
                 workflow_run_id,
                 workflow_node_run_id,
+                Some((&run).into()),
             )?;
             self.app.record_notice(
                 session_id,
@@ -292,10 +293,12 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 workflow_run_id,
                 failure,
             );
+            let ran_on = self.provider_store.get_run(provider_run_id)?;
             let workflow_run = self.app.sessions_mut().fail_workflow_node_run(
                 session_id,
                 workflow_run_id,
                 workflow_node_run_id,
+                Some((&ran_on).into()),
             )?;
             let _ = self.app.release_workflow_node_workspace_claim(
                 session_id,
