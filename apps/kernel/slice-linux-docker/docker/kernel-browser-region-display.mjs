@@ -99,7 +99,7 @@ export async function createRegionDisplay({host,command,scope,signal,target,leas
    // A resize retires the window twice (viewport_resize, then window_changed when the window re-binds): a pending rebind
    // keeps its hold through both; it re-admits on whatever window is current then, within the same bound.
    if(stream.rebinding)return;
-   if(reason==='viewport_resize'&&stream.resizeRebind===true&&target.kind==='visible_page'&&typeof stream.rebindSource==='function'){stream.rebinding=rebindHold(host,stream);return;}
+   if(reason==='viewport_resize'&&stream.resizeRebind===true&&['visible_page','region'].includes(target.kind)&&typeof stream.rebindSource==='function'){stream.rebinding=rebindHold(host,stream);return;}
    void host.removeDisplay(stream.subscription_id).catch(()=>{});
   });
   offRetire=()=>{unwatch?.();offBand?.();offWindow?.();};
@@ -140,7 +140,7 @@ export async function rebindRegion(host,stream,{lease,args,window,tab,policy,gen
   if(!hold||hold.settled||stream.rebinding!==hold||host.displays.get(stream.subscription_id)!==stream||host.protection!==policy||host.generation!==generation||!window.isCurrent())refuse();
  }catch(error){try{await opened.source.close();}finally{try{await opened.releaseRender?.();}finally{await lease.close();}}throw error;}
  const old={source:stream.regionSource,release:stream.regionRelease,lease:stream.regionLease};
- lease.binding_id=stream.binding_id;
+ if(lease.binding_id!==stream.binding_id)lease.binding_id=stream.binding_id;
  Object.assign(stream,{regionLease:lease,regionSource:opened.source,regionWindow:window,regionRelease:opened.releaseRender,
   css_width:opened.source.region.css_width,css_height:opened.source.region.css_height});
  const checks=regionChecks(host,stream,lease,window,opened);

@@ -85,3 +85,11 @@ test('Row 487: a resize_rebind frame rebinds the crop to a later window epoch at
  assert.equal(reboundBinding(binding,{...frame,css_width:1671}),null,'an odd crop');
  assert.equal(reboundBinding(binding,{...frame,css_width:4000}),null,'over the region bound');
 });
+test('V5-C region subscriptions request resize_rebind when the kernel advertises display_resize_rebind_v1',async()=>{
+ const sent=[];
+ const binding={subscription_id:'s',tab_id:'t',generation:2,source_kind:'region',binding_id:'lease',document_id:'d',sequence:7,css_width:320,css_height:180,device_scale_factor:1,resize_rebind:true};
+ const transport={kernelProtocolVersion:1015,displayEventEncoding:'CXD1',kernelCapabilities:['display_resize_rebind_v1'],onEvent:()=>()=>{},
+  request:async({KernelBrowser:{command}})=>{sent.push(command);return {KernelBrowser:{result:command.op==='display_subscribe'?binding:{unsubscribed:true}}};}};
+ const stream=await attachBrowserDisplay(canvas(),transport,{tab_id:'t',generation:2},{codec:'avc1.420033',target:{kind:'region',mirror_subscription_id:'m',document_id:'d',sequence:7,region_id:'n1'}});
+ try{assert.equal(sent[0].resize_rebind,true);}finally{await stream.close();}
+});

@@ -33,3 +33,19 @@ test('MP-08/MP-10/MP-11 shared decoder channels reset independently and close la
  const frame={close(){closed++}};worker.onmessage({data:{id:worker.messages[1].id,frame}});assert.equal(await video,frame);
  const restarted=d.decode(f,new Uint8Array([4]),0);d.close();await assert.rejects(restarted,/closed/);assert(worker.stopped);
 });
+
+test('V5-A decoder worker configures BT.709/SMPTE170M limited-range colorSpace for H.264',async()=>{
+ const prior={WorkerGlobalScope:globalThis.WorkerGlobalScope,self:globalThis.self,VideoDecoder:globalThis.VideoDecoder,EncodedVideoChunk:globalThis.EncodedVideoChunk};
+ const configs=[],posted=[];
+ globalThis.WorkerGlobalScope=class{static [Symbol.hasInstance](value){return value===globalThis}};
+ globalThis.self={postMessage:data=>posted.push(data)};
+ globalThis.EncodedVideoChunk=class{constructor(value){Object.assign(this,value)}};
+ globalThis.VideoDecoder=class{constructor(c){this.c=c;this.state='configured'}configure(cfg){configs.push(cfg)}close(){this.state='closed'}decode(chunk){queueMicrotask(()=>this.c.output({timestamp:chunk.timestamp,close(){}}))}};
+ try{
+  await import('./decoder-worker.mjs?v5a-colorspace');
+  globalThis.self.onmessage({data:{id:1,channel:8,codec:'avc1.420033',key:true,sequence:1,width:64,height:64,bytes:new Uint8Array([1])}});
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(posted.length,1);assert(!posted[0].error);
+  assert.deepEqual(configs[0].colorSpace,{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false});
+ }finally{for(const [key,value] of Object.entries(prior))if(value===undefined)delete globalThis[key];else globalThis[key]=value}
+});

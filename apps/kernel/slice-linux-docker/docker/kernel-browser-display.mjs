@@ -70,11 +70,9 @@ export class PortableEncoder {
   }
     async nativeEncode(raw,bitrate,reset,stripes,rekeyed=false){
       this.nativeRetire=raw.nativeRetire;
-      // MP-08/MP-10: dense whole-frame motion at Retina geometry encodes at
-      // the reduced geometry (owner-approved adaptive scale; exact native
-      // repair still settles every pixel at DPR2), elsewhere only under
-      // measured contention. Sparse stripes and protected frames stay native.
-      const reduced=!stripes&&!raw[displayMaskRegions]?.length&&(raw.width===2560||cpuContention.engaged());
+      // MP-08/MP-10: dense whole-frame motion reduces resolution only under
+      // measured CPU contention; native DPR2 stays sharp otherwise.
+      const reduced=!stripes&&!raw[displayMaskRegions]?.length&&cpuContention.engaged();
       const unprotected=raw[displayUnprotected]===true&&!raw[displayMaskRegions]?.length;
       this.nativeRetireState=raw.nativeRetireState;
       // L3 (AUDIT2 §4): use the worker's auto-encoded packet only after this
@@ -239,7 +237,7 @@ export { losslessRegion } from './kernel-browser-pixels.mjs';
 
 export const exactPatchLimit=bitrate=>Math.floor(Math.min(192_000,Math.max(24_000,bitrate/8*.5*.75-4096)));
 
-const LEASE_GAP_MS = 60, LEASE_STREAK = 30;
+const LEASE_GAP_MS = 110, LEASE_STREAK = 12;
 export class DisplayStream {
   // L3 stage 2b: a lease takes Node off the frame path, but its end costs a key frame
   // (adoptLease invalidates the codec chain). It is offered only to sustained motion

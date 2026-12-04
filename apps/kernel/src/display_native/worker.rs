@@ -35,6 +35,14 @@ struct Config {
     #[serde(default)]
     retires: bool,
 }
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContentRect {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WindowRegion {
@@ -44,6 +52,23 @@ struct WindowRegion {
     height: i32,
     left: i32,
     top: i32,
+    #[serde(default)]
+    content_rect: Option<ContentRect>,
+}
+impl WindowRegion {
+    fn crop_allowed(&self, width: i32, height: i32, left: i32, top: i32) -> bool {
+        let Some(cr) = self.content_rect else {
+            return false;
+        };
+        left >= cr.left
+            && top >= cr.top
+            && width <= cr.width
+            && height <= cr.height
+            && left <= cr.left + cr.width - width
+            && top <= cr.top + cr.height - height
+            && left <= self.width - width
+            && top <= self.height - height
+    }
 }
 impl Config {
     fn valid(&self) -> bool {
@@ -54,6 +79,18 @@ impl Config {
         match &self.window_region {
             None => [(1280, 800), (2560, 1600), (1920, 1080)].contains(&(self.width, self.height)),
             Some(window) => {
+                let content_ok = match window.content_rect {
+                    None => true,
+                    Some(cr) => {
+                        cr.left >= 0
+                            && cr.top >= 0
+                            && cr.width >= 2
+                            && cr.height >= 2
+                            && cr.left <= window.width - cr.width
+                            && cr.top <= window.height - cr.height
+                            && window.crop_allowed(self.width, self.height, window.left, window.top)
+                    }
+                };
                 window.id.is_none_or(|id| id > 1)
                     && (2..=2560).contains(&self.width)
                     && (2..=2560).contains(&self.height)
@@ -66,6 +103,7 @@ impl Config {
                     && window.top >= 0
                     && window.left <= window.width - self.width
                     && window.top <= window.height - self.height
+                    && content_ok
             }
         }
     }
@@ -99,6 +137,53 @@ mod region_tests {
         }
         // The worker's own bound owner is the only inventory owner.
         assert!(serde_json::from_str::<Command>(r#"{"windows":{"id":4,"pid":1}}"#).is_err());
+        // V1-B: crop control line parses strictly and enforces content_rect bounds.
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"crop":{"id":5,"left":16,"top":96}}"#),
+            Ok(Command::Crop { crop }) if crop.id == 5 && crop.left == 16 && crop.top == 96
+        ));
+        assert!(serde_json::from_str::<Command>(
+            r#"{"crop":{"id":5,"left":16,"top":96,"width":10}}"#
+        )
+        .is_err());
+    }
+    #[test]
+    fn v1b_crop_bounds_stay_inside_content_rect_and_refuse_band_or_missing_rect() {
+        let with_rect = json!({"pid":42,"width":640,"height":360,"pool":"/owned/pool",
+            "window_region":{"width":1280,"height":900,"left":16,"top":100,
+                "content_rect":{"left":0,"top":86,"width":1280,"height":814}}});
+        let cfg: Config = serde_json::from_value(with_rect).unwrap();
+        assert!(cfg.valid());
+        let wr = cfg.window_region.as_ref().unwrap();
+        assert!(wr.crop_allowed(cfg.width, cfg.height, 0, 86));
+        assert!(wr.crop_allowed(cfg.width, cfg.height, 640, 540));
+        assert!(
+            !wr.crop_allowed(cfg.width, cfg.height, 0, 85),
+            "cannot enter Chrome band"
+        );
+        assert!(
+            !wr.crop_allowed(cfg.width, cfg.height, 642, 86),
+            "cannot pass right edge"
+        );
+        assert!(
+            !wr.crop_allowed(cfg.width, cfg.height, 0, 542),
+            "cannot pass bottom edge"
+        );
+        // Without content_rect (e.g. Chrome band / auxiliary), crop moves are refused.
+        let band = json!({"pid":42,"width":1280,"height":86,"pool":"/owned/pool",
+            "window_region":{"width":1280,"height":900,"left":0,"top":0}});
+        let band_cfg: Config = serde_json::from_value(band).unwrap();
+        assert!(band_cfg.valid());
+        assert!(!band_cfg
+            .window_region
+            .as_ref()
+            .unwrap()
+            .crop_allowed(1280, 86, 0, 0));
+        // Initial crop outside content_rect is rejected at startup.
+        let bad_init = json!({"pid":42,"width":640,"height":360,"pool":"/owned/pool",
+            "window_region":{"width":1280,"height":900,"left":0,"top":40,
+                "content_rect":{"left":0,"top":86,"width":1280,"height":814}}});
+        assert!(!serde_json::from_value::<Config>(bad_init).unwrap().valid());
     }
     // L3: the worker auto-encodes only under a current, unexpired record.
     #[test]
@@ -292,6 +377,9 @@ enum Command {
     Windows {
         windows: WindowsQuery,
     },
+    Crop {
+        crop: CropRequest,
+    },
     Key {
         key: [u32; 2],
     },
@@ -346,6 +434,14 @@ struct Pointer {
 #[serde(deny_unknown_fields)]
 struct WindowsQuery {
     id: u64,
+}
+/// V1-B: move a page window-region crop origin within its attested content_rect.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CropRequest {
+    id: u64,
+    left: i32,
+    top: i32,
 }
 /// L3 (AUDIT2 §4): Node's state record lets the codec thread encode each
 /// readback as an unmasked whole frame without a request. Node still fences,
@@ -406,6 +502,10 @@ impl Auto {
             .as_ref()
             .filter(|s| now < s.until_ms)
             .map(|s| s.generation)
+    }
+    /// The armed record generation (if any), used to retire only active state without saturating `retired`.
+    pub(super) fn active_generation(&self) -> Option<u64> {
+        self.state.as_ref().map(|s| s.generation)
     }
     pub(super) fn encoder(&self) -> Option<&str> {
         self.state.as_ref().map(|s| s.encoder.as_str())
@@ -1094,6 +1194,30 @@ pub(super) fn run() -> Result<(), String> {
                     Some(inventory) => inventory.ask(q.id),
                     None => reply(q.id, json!({ "error": "MP-11: native window inventory" }))?,
                 },
+                Command::Crop { crop } => {
+                    let allowed = !config.desktop
+                        && config.window_region.as_ref().is_some_and(|wr| {
+                            wr.crop_allowed(config.width, config.height, crop.left, crop.top)
+                        });
+                    let ok = if allowed {
+                        {
+                            let mut d = locked_direct(&direct);
+                            d.drain();
+                            if let Some(gen) = d.auto.active_generation() {
+                                d.retire(gen);
+                            } else {
+                                d.end();
+                            }
+                        }
+                        unsafe { ffi::cx_capture_set_crop(capture.0, crop.left, crop.top) == 0 }
+                    } else {
+                        false
+                    };
+                    if ok {
+                        (dirty, refresh, wake) = (true, true, Some(epoch()));
+                    }
+                    reply(crop.id, json!({ "ok": ok }))?;
+                }
                 // MP-08/MP-10: [keysym, shift] one key press/release.
                 Command::Key {
                     key: [keysym, shift],

@@ -1,13 +1,16 @@
 /* MP-08/MP-10: audit bitrate arguments at the real runtime encoder seam. */
 #include <assert.h>
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <libavcodec/avcodec.h>
 #include <libyuv/convert_argb.h>
 #include <libyuv/row.h>
 struct Rect {int left,top,right,bottom;};
 struct RowResult {int row,y,height,key;uint64_t sequence,reference;const uint8_t *bytes;size_t length;};
+const char *cx_codec_decoder_library(void);
 void *cx_codec_open(int,int,int,int,int);
 void cx_codec_close(void *);
 int cx_codec_openh264(void *);
@@ -144,6 +147,28 @@ static void noisy_recovery_key_fits(void) {
     cx_codec_close(codec);free(pixels);
   }
 }
+static void check_vui_bt601(const char *label, const uint8_t *bytes, size_t length) {
+    void *lavc=dlopen(cx_codec_decoder_library(),RTLD_NOW|RTLD_LOCAL);assert(lavc);
+    const AVCodec *(*find_dec)(enum AVCodecID)=dlsym(lavc,"avcodec_find_decoder");
+    AVCodecContext *(*alloc_ctx)(const AVCodec *)=dlsym(lavc,"avcodec_alloc_context3");
+    int (*open2)(AVCodecContext *,const AVCodec *,AVDictionary **)=dlsym(lavc,"avcodec_open2");
+    void (*free_ctx)(AVCodecContext **)=dlsym(lavc,"avcodec_free_context");
+    int (*send_pkt)(AVCodecContext *,const AVPacket *)=dlsym(lavc,"avcodec_send_packet");
+    int (*recv_frm)(AVCodecContext *,AVFrame *)=dlsym(lavc,"avcodec_receive_frame");
+    AVPacket *(*pkt_alloc)(void)=dlsym(lavc,"av_packet_alloc");
+    void (*pkt_free)(AVPacket **)=dlsym(lavc,"av_packet_free");
+    AVFrame *(*frm_alloc)(void)=dlsym(lavc,"av_frame_alloc");
+    void (*frm_free)(AVFrame **)=dlsym(lavc,"av_frame_free");
+    assert(find_dec&&alloc_ctx&&open2&&free_ctx&&send_pkt&&recv_frm&&pkt_alloc&&pkt_free&&frm_alloc&&frm_free);
+    AVCodecContext *dec=alloc_ctx(find_dec(AV_CODEC_ID_H264));assert(dec);
+    assert(open2(dec,NULL,NULL)==0);
+    AVPacket *pkt=pkt_alloc();AVFrame *frm=frm_alloc();assert(pkt&&frm);
+    pkt->data=(uint8_t*)bytes;pkt->size=(int)length;
+    assert(send_pkt(dec,pkt)==0&&recv_frm(dec,frm)==0);
+    printf("V5-A %s VUI prim=%d trc=%d spc=%d range=%d\n",label,frm->color_primaries,frm->color_trc,frm->colorspace,frm->color_range);fflush(stdout);
+    assert(frm->color_primaries==AVCOL_PRI_BT709&&frm->color_trc==AVCOL_TRC_BT709&&frm->colorspace==AVCOL_SPC_SMPTE170M&&frm->color_range==AVCOL_RANGE_MPEG);
+    frm_free(&frm);pkt_free(&pkt);free_ctx(&dec);
+}
 int main(int argc,char **argv) {
     if(argc==2) {
         void *codec=cx_codec_open(64,64,1000000,1,0);
@@ -152,7 +177,9 @@ int main(int argc,char **argv) {
         } else {
             assert(!strcmp(argv[1],"x264")&&codec&&!cx_codec_openh264(codec));
             uint8_t pixels[64*64*4];memset(pixels,255,sizeof(pixels));struct RowResult result[8];
-            assert(cx_codec_encode(codec,pixels,255,NULL,0,result)==1);cx_codec_close(codec);
+            assert(cx_codec_encode(codec,pixels,255,NULL,0,result)==1);
+            check_vui_bt601("x264",result[0].bytes,result[0].length);
+            cx_codec_close(codec);
             puts("MP-08/MP-10 explicit runtime x264 opt-in PASS");
         }
         return 0;
@@ -193,6 +220,18 @@ int main(int argc,char **argv) {
     assert(cx_codec_encode(scaled,pixels,0,NULL,0,protected_result)==1);
     assert(cx_codec_reduced(scaled));
     cx_codec_close(scaled);assert(opens==12&&retunes==9);free(pixels);puts("MP-08/MP-10 runtime OpenH264 rate contract PASS");
+    /* V5-A: OpenH264 emits BT.709 primaries/TRC + SMPTE170M (BT.601) matrix + MPEG range VUI. */
+    {
+        uint8_t solid[64*64*4];
+        for (int i=0;i<64*64;i++) { solid[i*4]=0; solid[i*4+1]=0; solid[i*4+2]=255; solid[i*4+3]=255; }
+        expected_rows=1;expected=2000000;
+        void *vc=cx_codec_open(64,64,2000000,1,0);assert(vc);
+        struct RowResult rr[8];
+        assert(cx_codec_encode(vc,solid,255,NULL,0,rr)==1&&rr[0].length>0);
+        check_vui_bt601("openh264",rr[0].bytes,rr[0].length);
+        cx_codec_close(vc);
+        puts("V5-A OpenH264 BT.601/BT.709 VUI PASS");
+    }
     full_page_change_fits_vbv();
     reset_restarts_without_reopening();
     noisy_recovery_key_fits();

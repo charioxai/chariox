@@ -87,23 +87,24 @@ export class Mirror2Regions {
     const viewport = this.host.pageSize(tab.tab_id);
     return {box:box.box,rect:clipped(box.clip ?? box.box,viewport),viewport,composited:box.distorted || false};
   }
-  async resolve(target, scope, {signal} = {}) {
+  async resolve(target, scope, {signal, bindingId} = {}) {
     if (!target || Object.keys(target).some(k => !fields.has(k)) || !id(target.region_id) || typeof target.document_id !== 'string' ||
       typeof target.mirror_subscription_id !== 'string' || !Number.isSafeInteger(target.generation)) refuse('region_request');
     if(this.leases.size >= 32) refuse('region_limit');
     const request=Object.freeze({...target}), stream=this.check(request,scope).stream;
     return this.locked(stream,async()=>{
       const {tab,identities}=this.check(request,scope,stream), resetAt=stream.resetAt, policy=this.host.protection;
-      const measured=await this.measure(stream,tab,request,scope,signal);
+      let measured=await this.measure(stream,tab,request,scope,signal);
       if (!same(identities,this.check(request,scope,stream).identities)) refuse('region_identity');
       const scale=this.host.scales.get(tab.tab_id) ?? 1;
       if (![1,2].includes(scale)) refuse('region_geometry');
-      const binding_id=`host-region-${randomUUID()}`;
+      const binding_id=bindingId ?? `host-region-${randomUUID()}`;
       let retired=false,display=null;
       const retire=async()=>{
-        if(retired)return; retired=true; this.leases.delete(binding_id);
-        display?.endLease?.();
-        if(display && this.host.displays.get(display.subscription_id) === display) await this.host.removeDisplay(display.subscription_id);
+        if(retired)return; retired=true;
+        if(this.leases.get(binding_id) === lease) this.leases.delete(binding_id);
+        if(!display?.regionLease || display.regionLease === lease) display?.endLease?.();
+        if(display && (!display.regionLease || display.regionLease === lease) && this.host.displays.get(display.subscription_id) === display) await this.host.removeDisplay(display.subscription_id);
       };
       const alive=()=>{
         try {
@@ -117,7 +118,18 @@ export class Mirror2Regions {
         if(!alive()){await retire();return false;}
         try {
           const now=await this.measure(stream,tab,request,scope);
-          if(!alive() || !same(now,measured)){await retire();return false;}
+          if(!alive()){await retire();return false;}
+          if(!same(now,measured)){
+            if(now.composited===measured.composited&&same(now.viewport,measured.viewport)&&typeof display?.moveRegionCrop==='function'){
+              const moved=await display.moveRegionCrop(now);
+              if(moved===true&&alive()){
+                measured=now;
+                verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
+                return true;
+              }
+            }
+            await retire();return false;
+          }
           verifiedAt=performance.now();verifiedAttrSeq=stream.attrSequence?.get(request.region_id)??0;verifiedMovedAt=stream.movedAt??0;
           return true;
         } catch { await retire();return false; }

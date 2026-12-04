@@ -154,3 +154,52 @@ test('Row 533: rebindRegion preserves openRegionSource error when lease.isCurren
  assert.equal(retiredErr?.code,'user_domain_stale_reference');
  assert.equal(leaseClosed,2,'lease must still be closed on retirement');
 });
+
+test('V5-C region resize_rebind: an unclipped element region follows a window resize on the same subscription and refuses if placement shifts',async()=>{
+ const {subscribeRegion}=await import('./kernel-browser-display-regions.mjs');
+ const {Mirror2Regions}=await import('./kernel-browser-mirror2-regions.mjs');
+ const {windowRegionGeometry}=await import('./kernel-browser-window-region.mjs');
+ const setup=(nextBox)=>{
+  const tab={tab_id:'t',target_id:'target',document_id:'d'};
+  const makeWin=(g,w,h)=>({...windowAt(g,w,h),isPageCurrent:async target=>target===undefined||target==='target'});
+  let win=makeWin(2,1280,712),pageSize={width:1280,height:712},boxes=[{id:'n3',box:[40,60,640,360]}];
+  const listeners=new Set(),removed=[],closed=[];
+  const mstream={id:'m1',tab_id:'t',document_id:'d',wire:2,resetAt:1,issued:5,policy:null,chain:Promise.resolve(),
+   regionRecords:new Map([['n1',{id:'n1',kind:'document'}],['n3',{id:'n3',parent:'n1',kind:'tile'}]]),
+   introduced:new Map([['n1',1],['n3',1]]),identity:new Map([['n1',1],['n3',1]])};
+  const mirror={service:{require:()=>mstream},regionBoxes:async()=>boxes,hurry:()=>{}};
+  const host={generation:1,protection:{unknown:false},tabs:new Map([['t',tab]]),scales:new Map([['t',1]]),displays:new Map(),
+   displayTarget:async()=>tab,pageSize:()=>({...pageSize}),chromium:{display:{},scale:1,browserPid:42},
+   timing:Object.assign(()=>{},{event:()=>{}}),armDisplayExpiry:()=>{},
+   arbiter:{isActiveTab:async()=>true},
+   chromeWindows:{current:()=>({tabbed:win}),inWindowOverNow:async()=>false,onRetire:fn=>{listeners.add(fn);return()=>listeners.delete(fn);}},
+   browser:{inputCapture:{hold:async()=>async()=>{}},resolvePageTarget:async()=>({connection:{},sessionId:'s'})},
+   removeDisplay:async id=>{removed.push(id);const s=host.displays.get(id);if(s)await s.close();}};
+  mstream.policy=host.protection;
+  mirror.host=host;
+  host.mirror={v2:{regions:new Mirror2Regions(mirror)}};
+  class Capture{constructor(o){this.options=o;this.region=windowRegionGeometry(o.surface,o.window,o.rect,o.contentHeight,o.scale,o.contentRect);this.tab=o.tab;}async start(){return this;}async close(){closed.push(this.region.css_width);}valid(){return true;}}
+  const resize=(w,h)=>{win.current=false;for(const fn of listeners)fn({window_generation:win.window_generation,reason:'viewport_resize'});
+   pageSize={width:w,height:h};mstream.issued=9;boxes=[{id:'n3',box:nextBox}];win=makeWin(win.window_generation+1,w,h);};
+  const cmd={op:'display_subscribe',tab_id:'t',generation:1,codecs:['png','avc1.420033'],bitrate:8_000_000,device_scale_factor:1,resize_rebind:true,
+   target:{kind:'region',mirror_subscription_id:'m1',document_id:'d',sequence:5,region_id:'n3'}};
+  return {host,Capture,resize,removed,closed,cmd};
+ };
+ // Unclipped resize: placement stays {0,0}, width/height grow 640x360 -> 800x450 on SAME subscription & binding_id.
+ {const r=setup([40,60,800,450]);const res=await subscribeRegion(r.host,r.cmd,'owner',undefined,{Capture:r.Capture});
+  assert.equal(res.resize_rebind,true);
+  const stream=r.host.displays.get(res.subscription_id);
+  r.resize(1600,900);
+  assert.ok(stream.rebinding,'region display holds across viewport_resize');
+  await rebindResizedDisplays(r.host);
+  assert.equal(r.host.displays.get(res.subscription_id),stream,'same subscription kept');
+  assert.equal(stream.binding_id,res.binding_id,'same binding_id kept');
+  assert.deepEqual([stream.css_width,stream.css_height,stream.regionLease.sequence],[800,450,9]);
+  assert.deepEqual(r.removed,[]);assert.deepEqual(r.closed,[640]);
+  await stream.close();}
+ // Resize that clips element (changes placement x from 0 to 20): rebind refuses cleanly and removes display.
+ {const r=setup([-20,60,800,450]);const res=await subscribeRegion(r.host,r.cmd,'owner',undefined,{Capture:r.Capture});
+  r.resize(1600,900);
+  await rebindResizedDisplays(r.host);
+  assert.deepEqual(r.removed,[res.subscription_id],'placement change refuses rebind and falls back to remove');}
+});

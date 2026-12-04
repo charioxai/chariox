@@ -29,7 +29,8 @@ export class VideoSink {
   }
   const video=document.createElement(track?'video':'canvas');
   // MP-08/MP-10/MP-11: video pixels use this sibling, not the repair overlay.
-  if(this.direct&&!track)video.getContext?.('2d',{desynchronized:true});
+  // Paced page crops stay compositor-synchronized (no desynchronized front-buffer tearing on scroll).
+  if(this.direct&&!this.paced&&!track)video.getContext?.('2d',{desynchronized:true});
   this.track=track;this.video=video;
   if(this.canvas.dataset){delete this.canvas.dataset.displayPresentedSequence;delete this.canvas.dataset.displayCommittedAt;}
   if(track){video.muted=true;video.autoplay=true;video.playsInline=true;video.srcObject=new MediaStream([track]);}
@@ -156,12 +157,10 @@ export class VideoSink {
    if(ended)return;ended=true;clearTimeout(timer);
    this.frameRaf=undefined;this.frameDrawn=false;
    if(this.closed||!this.pending.length)return;
-   // The waiting frame is drawn after this frame's commit so a shared 2D canvas is not overwritten before
-   // this vsync paints; skipDraw submits an independent VideoFrame to its own MediaStreamTrack, so committing
-   // directly inside rAF avoids setTimeout(0) timer clamping and gives the compositor the full vsync budget.
+   // Paced page crops use a compositor-synchronized 2D canvas (or skipDraw track), so committing
+   // synchronously inside rAF avoids setTimeout(0) timer clamping and gives the compositor the full vsync budget.
    this.frameDrawn=true;this.armFrame(view);
-   if(this.skipDraw)this.commitOldest();
-   else setTimeout(()=>{if(!this.closed)this.commitOldest();},0);
+   this.commitOldest();
   };
   this.frameRaf=view.requestAnimationFrame(end);
   timer=setTimeout(()=>{if(!ended){this.cancelFrame?.(this.frameRaf);end();}},50);
