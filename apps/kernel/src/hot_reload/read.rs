@@ -229,6 +229,10 @@ fn terminal_part(part: &Value) -> Salvaged {
             .into_iter()
             .map(|n| n as i32)
             .collect(),
+        cgroups: text(part, &["pty", "cgroup"])
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
         ..Salvaged::default()
     }
 }
@@ -259,7 +263,7 @@ fn provider_part(part: &Value) -> Salvaged {
             .into_iter()
             .flatten()
             .collect(),
-            None,
+            text(codex, &["pty", "cgroup"]).map(PathBuf::from),
         )
     } else {
         (None, Vec::new(), None)
@@ -950,6 +954,60 @@ mod tests {
             assert_eq!(lost.pids.len(), 1, "{damaged}");
             assert!(!lost.fds.is_empty(), "{damaged}");
         }
+    }
+
+    #[test]
+    fn unreadable_terminal_and_codex_parts_salvage_pty_cgroups() {
+        let terminal_cgroup = PathBuf::from("/sys/fs/cgroup/chariox-1/unit-t/process-t");
+        let terminal = serde_json::json!({
+            "terminal_id": "term-corrupt",
+            "pty": {
+                "pid": 1001,
+                "master_fd": 21,
+                "cgroup": terminal_cgroup,
+            },
+        });
+        let salvaged_terminal = terminal_part(&terminal);
+        assert_eq!(salvaged_terminal.name, "term-corrupt");
+        assert_eq!(salvaged_terminal.pids, vec![1001]);
+        assert_eq!(salvaged_terminal.fds, vec![21]);
+        assert_eq!(salvaged_terminal.cgroups, vec![terminal_cgroup.clone()]);
+
+        let (_, body) = previous_release_documents().remove(0);
+        let mut document = json(&body);
+        let codex_part = document["providers"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|part| part["process"].get("codex").is_some())
+            .unwrap();
+        let codex_cgroup = PathBuf::from(
+            codex_part
+                .pointer("/process/codex/pty/cgroup")
+                .and_then(Value::as_str)
+                .expect("fixture codex entry carries pty.cgroup"),
+        );
+        codex_part["process"]["codex"]["turn"]["next_request_id"] = "corrupt".into();
+
+        let read = read_handover(&serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(read.unreadable.len(), 1);
+        assert_eq!(read.unreadable[0].cgroups, vec![codex_cgroup.clone()]);
+
+        document["format"] = 999_999.into();
+        document["terminals"] = serde_json::json!([terminal]);
+        let salvaged_all = salvage_document(&serde_json::to_vec(&document).unwrap());
+        let salvaged_cgroups: Vec<PathBuf> = salvaged_all
+            .into_iter()
+            .flat_map(|entry| entry.cgroups)
+            .collect();
+        assert!(
+            salvaged_cgroups.contains(&terminal_cgroup),
+            "whole-document salvage omitted terminal pty.cgroup: {salvaged_cgroups:?}"
+        );
+        assert!(
+            salvaged_cgroups.contains(&codex_cgroup),
+            "whole-document salvage omitted codex pty.cgroup: {salvaged_cgroups:?}"
+        );
     }
 
     #[test]
