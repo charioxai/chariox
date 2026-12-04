@@ -60,6 +60,10 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    pub(super) fn is_asking(&self) -> bool {
+        self.asking.try_lock().is_err()
+    }
+
     pub(super) fn asked_at(&self) -> Option<std::time::Instant> {
         *self.asked_at.lock().expect("placed launch poisoned")
     }
@@ -69,14 +73,27 @@ impl Placed {
     }
 
     /// Asks that kernel how it holds the launch, for a list that began at `listed_at`, one list at
-    /// a time. A list that waited for another list's ask uses its answer when it came after this
-    /// list began, and a start confirmed meanwhile is not asked again.
-    pub(super) async fn ask(&self, listed_at: std::time::Instant, deadline: tokio::time::Instant) {
+    /// a time. When another list is already probing this target, waits at most until
+    /// `occupied_deadline` to share its answer without blocking the caller for the full
+    /// `PLACED_STATE_WAIT` behind unrelated silent peers.
+    pub(super) async fn ask(
+        &self,
+        listed_at: std::time::Instant,
+        deadline: tokio::time::Instant,
+        occupied_deadline: tokio::time::Instant,
+    ) {
         if tokio::time::Instant::now() >= deadline {
             return;
         }
-        let Ok(_asking) = tokio::time::timeout_at(deadline, self.asking.lock()).await else {
-            return;
+        let _asking = match self.asking.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let wait_until = deadline.min(occupied_deadline);
+                if tokio::time::Instant::now() < wait_until {
+                    let _ = tokio::time::timeout_at(wait_until, self.asking.lock()).await;
+                }
+                return;
+            }
         };
         let answered_at = self.answered_at();
         if self
