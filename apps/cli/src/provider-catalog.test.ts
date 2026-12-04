@@ -12,7 +12,7 @@ import {
   selectConfiguredModel,
   type ProviderCatalog,
 } from "./provider-catalog.js"
-import { registerKernelProviders } from "./kernel-provider-registry.fixture.js"
+import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 
 registerKernelProviders()
 
@@ -171,4 +171,15 @@ test("saved Claude aliases select the newest native id of their family on both b
     assert.equal(selectConfiguredModel(catalog, "opus", backend)?.id, `${backend}/claude-opus-5-5`)
     assert.equal(selectConfiguredModel(catalog, "claude-haiku-4-5", backend)?.id, `${backend}/claude-haiku-4-5`)
   }
+})
+
+test("the kernel's development stand-in provider is not listed under the provider that hosts other vendors' models", () => {
+  registerKernelProviders()
+  const catalog = testProviderCatalog()
+  const withStub = {
+    ...catalog,
+    all: [...catalog.all, { id: "dev-stub", name: "Dev stub", models: { default: { id: "default", name: "default", status: "active" } } }],
+    connected: [...catalog.connected, "dev-stub"],
+  }
+  assert.deepEqual(catalogModelOptions(withStub, "opencode").map((option) => option.providerId), ["opencode"])
 })

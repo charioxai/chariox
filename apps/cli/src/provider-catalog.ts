@@ -222,7 +222,8 @@ function providerBelongsToBackend(
     return owner.backends[0]?.id === backendProviderId
   }
   // Ids no provider claims are other vendors' models, listed by the provider that hosts them.
-  return owner.hosts_third_party_models && !claimedByProvider(providerId)
+  // The kernel's development stand-in adapter is no vendor and is never offered.
+  return owner.hosts_third_party_models && providerId !== "dev-stub" && !claimedByProvider(providerId)
 }
 
 function claimedByProvider(providerId: string) {
