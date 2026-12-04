@@ -158,6 +158,7 @@ enum CardKind {
 /// that stopped delivering is status on its row (`health`), not a card.
 struct OwnedInbox {
     sessions: Vec<RuntimeSession>,
+    kernel_wide: Vec<(String, String, crate::session::RuntimeInteraction)>,
     state: PersonInboxState,
 }
 
@@ -174,6 +175,7 @@ impl OwnedInbox {
             .into_iter()
             .filter(|session| runtime_state.acts_for_room_owner(session, &user))
             .collect::<Vec<_>>();
+        let kernel_wide = runtime_state.open_kernel_wide_inbox_interactions(&user);
         let room_owners = sessions
             .iter()
             .map(|session| (session.id(), session.owner_user_id().to_string()))
@@ -181,6 +183,9 @@ impl OwnedInbox {
         let account_owner = runtime_state.provider_account_authority_owner_user_id(&user);
         let mut owners = room_owners.values().cloned().collect::<BTreeSet<_>>();
         owners.insert(account_owner.clone());
+        for (_, owner, _) in &kernel_wide {
+            owners.insert(owner.clone());
+        }
         // The repair notice is also visible to the Room's owner after re-link, until retry.
         if show_relink || !sessions.is_empty() {
             owners.insert(DEFAULT_LOCAL_USER_ID.to_string());
@@ -199,8 +204,6 @@ impl OwnedInbox {
                             && (provider_account::action(notice).is_some()
                                 || notice.is_cloud_machine()))
                         || (notice.is_workflow_relink() && (show_relink || room_owner.is_some()))
-                        // The kernel's own notices go to the person it acts for, never to a guest.
-                        || (owner == account_owner && notice.is_kernel_notice())
                 }));
             state.snoozes.extend(owned.snoozes);
             state.mutes.extend(
@@ -211,7 +214,11 @@ impl OwnedInbox {
             );
         }
         state.mutes.sort();
-        Ok(Self { sessions, state })
+        Ok(Self {
+            sessions,
+            kernel_wide,
+            state,
+        })
     }
 
     fn card_owner(&self, card_id: &str) -> Option<(String, CardKind)> {
@@ -223,13 +230,23 @@ impl OwnedInbox {
         {
             return Some((notice.owner_user_id.clone(), CardKind::Notice));
         }
+        if let Some((_, owner, _)) = self
+            .kernel_wide
+            .iter()
+            .find(|(_, _, interaction)| interaction.id() == card_id)
+        {
+            return Some((owner.clone(), CardKind::NeedsYou));
+        }
         self.sessions
             .iter()
             .find(|session| {
                 session
                     .named_active_interactions()
                     .iter()
-                    .any(|interaction| interaction.id() == card_id)
+                    .any(|interaction| {
+                        interaction.id() == card_id
+                            && interaction_agent_is_live(session, interaction)
+                    })
             })
             .map(|session| (session.owner_user_id().to_owned(), CardKind::NeedsYou))
     }
@@ -246,6 +263,7 @@ impl OwnedInbox {
                     .into_iter()
                     .filter(|interaction| {
                         crate::session::runtime_card_class(interaction.card_type()).is_some()
+                            && interaction_agent_is_live(session, interaction)
                     })
                     .map(|interaction| PersonInboxCard {
                         card_id: interaction.id().to_owned(),
@@ -257,6 +275,22 @@ impl OwnedInbox {
                     })
             })
             .collect::<Vec<_>>();
+        cards.extend(
+            self.kernel_wide
+                .into_iter()
+                .map(|(session_id, _, interaction)| {
+                    let card_id = interaction.id().to_owned();
+                    let snoozed_until_ms = snoozed(&card_id);
+                    PersonInboxCard {
+                        card_id,
+                        session_id,
+                        snoozed_until_ms,
+                        body: PersonInboxCardBody::NeedsYou {
+                            interaction: Box::new(interaction),
+                        },
+                    }
+                }),
+        );
         cards.extend(self.state.notices.iter().filter_map(|notice| {
             let card_type = notice_card_type(notice)?;
             let action = provider_account::action(notice);
@@ -302,6 +336,7 @@ impl OwnedInbox {
                     origin: if notice.is_workflow_relink()
                         || notice.is_workflow_start_refusal()
                         || provider_account::is_sign_in_notice(notice)
+                        || notice.is_cloud_machine()
                     {
                         PersonInboxNoticeOrigin::Kernel
                     } else {
@@ -328,16 +363,39 @@ impl OwnedInbox {
     }
 }
 
+fn interaction_agent_is_live(
+    session: &RuntimeSession,
+    interaction: &crate::session::RuntimeInteraction,
+) -> bool {
+    let Some(agent_id) = interaction
+        .agent_id()
+        .or_else(|| interaction.related_agent_id())
+    else {
+        return true;
+    };
+    session
+        .agents()
+        .iter()
+        .any(|agent| agent.id() == agent_id && !agent.archived())
+}
+
 fn notice_card_type(notice: &StoredNotice) -> Option<&'static str> {
-    if notice.is_workflow_relink() || notice.is_workflow_start_refusal() {
+    if notice.is_workflow_relink()
+        || notice.is_workflow_start_refusal()
+        || notice.is_kernel_notice()
+        || notice.is_copied_account_advisory()
+    {
         return None;
     }
     let card_type = if provider_account::is_sign_in_notice(notice) {
+        provider_account::action(notice)?;
         "provider_sign_in_notice_origin_kernel"
     } else if notice.is_cloud_machine() {
         cloud_machine::CARD_TYPE
-    } else {
+    } else if !notice.session_id.is_empty() {
         "notify_person_notice_origin_agent"
+    } else {
+        return None;
     };
     if crate::session::runtime_card_class(card_type).is_none() {
         tracing::error!(

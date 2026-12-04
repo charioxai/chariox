@@ -73,25 +73,15 @@ pub(super) async fn check_native_copy(
     let inbox = source_request(target_router, serde_json::json!({"GetPersonInbox":null}))
         .await
         .unwrap();
-    let card = inbox["PersonInbox"]["cards"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|card| card["body"]["notice"]["action"]["account_profile"] == id)
-        .unwrap();
-    let notice = &card["body"]["notice"];
-    assert!(notice["title"].as_str().unwrap().contains("was copied to"));
-    assert_eq!(notice["action"]["kind"], "provider_sign_in");
-    assert_eq!(notice["action"]["kernel_id"], target.daemon_id);
+    assert!(
+        !inbox["PersonInbox"]["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|card| card["body"]["notice"]["action"]["account_profile"] == id),
+        "a fresh copied account carries a working login and must not raise a sign-in card"
+    );
     assert!(!inbox.to_string().contains("synthetic-native-copy"));
-    source_request(
-        target_router,
-        serde_json::json!({"SetInboxCardState":{
-            "card_ids":[card["card_id"]], "change":{"read":{"read":true}}
-        }}),
-    )
-    .await
-    .unwrap();
     // Both native refresh and a new device login may replace auth.json. Retry
     // must return the same receipt and leave that new lineage alone.
     std::fs::write(&target_auth, "target-independent-login").unwrap();
@@ -118,8 +108,10 @@ pub(super) async fn check_native_copy(
         .iter()
         .filter(|card| card["body"]["notice"]["action"]["account_profile"] == id)
         .collect::<Vec<_>>();
-    assert_eq!(matching.len(), 1);
-    assert_eq!(matching[0]["body"]["notice"]["read"], true);
+    assert!(
+        matching.is_empty(),
+        "replaying a completed copy must not raise a sign-in card"
+    );
     let mut conflict = request.clone();
     conflict["CopyProviderAccountToKernel"]["operation_id"] = "native-conflict".into();
     assert_code(

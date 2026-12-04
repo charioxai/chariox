@@ -452,6 +452,7 @@ impl KernelRuntimeOwnedState {
         let mut sessions = self.session_store.write();
         let destroyed = self.agent_store.destroy_agent(agent_id, &mut sessions)?;
         drop(sessions);
+        let _ = self.retract_stale_task_owner_interactions(&session_id);
         self.forget_leased_computer_grant(agent_id);
         self.external_provider_sessions
             .detach_agent(&session_id, agent_id);
@@ -556,6 +557,17 @@ impl KernelRuntimeOwnedState {
             }
         }
         Ok(agent)
+    }
+}
+
+#[cfg(test)]
+impl KernelRuntimeState {
+    pub(crate) fn archive_agent_for_test(&self, agent_id: &str) -> Result<(), DaemonError> {
+        let mut sessions = self.owned.session_store.write();
+        self.owned
+            .agent_store
+            .archive_agent(agent_id, true, &mut sessions)?;
+        Ok(())
     }
 }
 

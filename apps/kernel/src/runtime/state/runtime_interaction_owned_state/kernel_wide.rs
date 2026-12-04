@@ -142,6 +142,7 @@ impl KernelRuntimeOwnedState {
         );
         drop(pending);
         self.passkey_prompts.record_change();
+        self.person_inbox_changes.record_change();
         Ok(())
     }
 
@@ -224,6 +225,48 @@ impl KernelRuntimeOwnedState {
         );
         drop(pending);
         self.passkey_prompts.record_change();
+        self.person_inbox_changes.record_change();
         Ok(())
+    }
+
+    pub(in crate::runtime::state) fn open_kernel_wide_inbox_interactions(
+        &self,
+        caller_user: &str,
+    ) -> Vec<(String, String, crate::session::RuntimeInteraction)> {
+        let now = std::time::Instant::now();
+        let pending = self
+            .pending_interactions
+            .write()
+            .iter()
+            .filter(|(_, pending)| {
+                pending.kernel_wide_interaction.is_some() && pending.belongs_to(&self.session_store)
+            })
+            .map(|(id, pending)| (id.clone(), pending.clone()))
+            .collect::<Vec<_>>();
+        pending
+            .into_iter()
+            .filter_map(|(id, pending)| {
+                let recorded = pending.kernel_operation_owner.as_deref()?;
+                if !self.kernel_decision_owner_matches(caller_user, recorded) {
+                    return None;
+                }
+                let interaction = self.open_kernel_decision(&id, &pending, now, &|_| None)?;
+                if interaction.is_pane_status()
+                    || crate::session::runtime_card_class(interaction.card_type()).is_none()
+                {
+                    return None;
+                }
+                Some((pending.session_id, recorded.to_owned(), interaction))
+            })
+            .collect()
+    }
+}
+
+impl super::super::KernelRuntimeState {
+    pub(crate) fn open_kernel_wide_inbox_interactions(
+        &self,
+        caller_user: &str,
+    ) -> Vec<(String, String, crate::session::RuntimeInteraction)> {
+        self.owned.open_kernel_wide_inbox_interactions(caller_user)
     }
 }

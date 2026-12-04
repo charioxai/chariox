@@ -334,10 +334,11 @@ async fn held_and_failed_workflow_runs_stay_in_workflows_without_an_inbox_card()
     );
 }
 
-/// Row 678: the kernel tells the person it acts for that it restarted itself. Its notice belongs to
-/// no Room; a guest with a Room on this kernel never sees it.
+/// Unregistered kernel notices (such as legacy watchdog notices) and normal-priority copied
+/// account advisories are not part of the Notification center taxonomy and never appear in the
+/// Inbox for any caller.
 #[tokio::test]
-async fn the_kernels_own_notice_reaches_its_owner_and_no_guest() {
+async fn unregistered_kernel_notices_and_copied_account_advisories_do_not_appear_in_inbox() {
     let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
     let (mine, guests) = (room(DEFAULT_LOCAL_USER_ID), room("someone-else"));
     for session in [mine, guests] {
@@ -361,26 +362,27 @@ async fn the_kernels_own_notice_reaches_its_owner_and_no_guest() {
             folded: 0,
         })
         .unwrap();
+    router
+        .runtime_state
+        .durable_state_store()
+        .replace_person_notice(crate::durable_state::StoredNotice {
+            card_id: format!("provider-account:{DEFAULT_LOCAL_USER_ID}:codex:copied-1"),
+            owner_user_id: DEFAULT_LOCAL_USER_ID.into(),
+            session_id: String::new(),
+            agent_id: "provider-account:copied-1".into(),
+            title: "Copied account copied-1 was copied to ns3042610".into(),
+            body: Some("Sign in there once so the copies don't log each other out".into()),
+            link: None,
+            priority: crate::local::PersonInboxPriority::Normal,
+            created_at_ms: crate::session::unix_epoch_ms(),
+            read: false,
+            folded: 0,
+        })
+        .unwrap();
 
-    let cards = inbox(&router).await;
-    assert_eq!(
-        card_ids(&cards),
-        [("kernel", "notice_kernel_restart")],
-        "the owner sees the kernel's notice"
-    );
-
-    let request = LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest);
-    let mut command = KernelCommand::from_local_request("guest-inbox", None, None, &request);
-    command.caller.user_id = Some("someone-else".into());
-    let guest_cards = match router.dispatch(command, request).await.unwrap() {
-        LocalDaemonResponse::PersonInbox { cards, .. } => cards,
-        other => panic!("expected the Inbox, got {other:?}"),
-    };
     assert!(
-        guest_cards
-            .iter()
-            .all(|card| card.card_id != "notice_kernel_restart"),
-        "a guest never sees the kernel's notice"
+        inbox(&router).await.is_empty(),
+        "unregistered kernel notices and copied-account advisories must not appear in the Inbox"
     );
 }
 
@@ -417,6 +419,11 @@ async fn a_machine_event_from_the_connected_service_is_one_card_that_stays_one_a
         panic!("a notice")
     };
     assert_eq!(notice.title, "Copying to Build box failed");
+    assert_eq!(
+        notice.origin,
+        crate::local::PersonInboxNoticeOrigin::Kernel,
+        "cloud machine notices are kernel-originated so roomless cards parse cleanly"
+    );
 
     let request = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
         card_ids: vec![card_id.clone()],
@@ -532,4 +539,234 @@ async fn linking_cloud_after_the_kernel_started_raises_its_machine_events_withou
         1,
         "linking an account with a failed copy raises its card within 5 s, with no machine request"
     );
+}
+
+/// Row 884: an agent's kernel access request lands in the Notification center (`person_inbox`)
+/// for the kernel owner (never a guest), can be snoozed, and pushes immediately over the feed
+/// when raised and when resolved.
+#[tokio::test]
+async fn kernel_access_request_lands_in_person_inbox_and_pushes_over_feed() {
+    use crate::local::{InboxCardChange, PersonInboxCardBody, SetInboxCardStateRequest};
+    use crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
+    use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
+    use crate::transport::kernel_resource_feed::{
+        run_kernel_resource_feed, submit_watch_set, watch_inbox,
+    };
+    let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        1,
+    ));
+    let (watches, updates) = watch_inbox();
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(run_kernel_resource_feed(
+        Arc::clone(&router),
+        crate::runtime::command::KernelCommandSource::RelayClient,
+        updates,
+        std::time::Duration::from_secs(60),
+        move |event| {
+            let sent = events_tx.send(event).is_ok();
+            async move { sent }
+        },
+    ));
+    let owner = crate::runtime::command::KernelCaller::for_relay_request(Some(
+        chariox_relay::protocol::RelayCallerIdentity {
+            realm_id: "test".into(),
+            subject: "client-owner".into(),
+            subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+            expires_at_ms: u64::MAX,
+            token_id: None,
+            user_id: Some(DEFAULT_LOCAL_USER_ID.into()),
+            public_key_thumbprint: None,
+        },
+    ));
+    let watch = crate::local::KernelResourceWatch {
+        resource: "person_inbox".into(),
+        params: serde_json::json!({}),
+        known_revision: None,
+    };
+    let refused = submit_watch_set(&watches, vec![watch], owner)
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(next_cards(&mut events).await.is_empty());
+
+    let mut interaction = RuntimeInteraction::for_kernel_operation(
+        "access-deadbeef-grant",
+        "access-grant:access-deadbeef",
+        "Agent kernel access",
+        "orch16 in Landing 18 asks for access to this kernel and your other kernels.",
+        vec![
+            RuntimeInteractionChoice::new("refuse", "Deny", "refuse", None),
+            RuntimeInteractionChoice::new(
+                "approve",
+                "Approve",
+                "approve",
+                Some(crate::session::RuntimeInteractionChoiceStyle::Primary),
+            )
+            .requiring_passkey(),
+        ],
+    )
+    .with_timeout_sec(300)
+    .with_related_agent_id("agent-orch16".into());
+    interaction.set_asker_name(Some("orch16".into()));
+    let _answer = router
+        .runtime_state
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::named("kernel_access_grant"),
+            ACCESS_INTERACTION_SCOPE,
+            DEFAULT_LOCAL_USER_ID,
+            interaction,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        next_cards(&mut events).await,
+        vec!["access-deadbeef-grant"],
+        "raising a kernel access request pushes it to the watched person_inbox feed"
+    );
+    let cards = inbox(&router).await;
+    assert_eq!(
+        card_ids(&cards),
+        [(ACCESS_INTERACTION_SCOPE, "access-deadbeef-grant")]
+    );
+    let PersonInboxCardBody::NeedsYou { interaction } = &cards[0].body else {
+        panic!("expected NeedsYou card for kernel access request");
+    };
+    assert_eq!(interaction.card_type(), "kernel_access_grant");
+    assert_eq!(interaction.asker_name(), Some("orch16"));
+    assert_eq!(interaction.related_agent_id(), Some("agent-orch16"));
+
+    // Guests on the same kernel never see the owner's kernel access request.
+    let guest_req = LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest);
+    let mut guest_cmd = KernelCommand::from_local_request("guest-ka", None, None, &guest_req);
+    guest_cmd.caller.user_id = Some("someone-else".into());
+    let guest_cards = match router.dispatch(guest_cmd, guest_req).await.unwrap() {
+        LocalDaemonResponse::PersonInbox { cards, .. } => cards,
+        other => panic!("expected PersonInbox, got {other:?}"),
+    };
+    assert!(guest_cards.is_empty());
+
+    // Snoozing the kernel-wide card succeeds via SetInboxCardState.
+    let snooze_until = crate::session::unix_epoch_ms() + 3_600_000;
+    let snooze = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+        card_ids: vec!["access-deadbeef-grant".into()],
+        change: InboxCardChange::Snooze {
+            until_ms: Some(snooze_until),
+        },
+    });
+    let cmd = KernelCommand::from_local_request("snooze-ka", None, None, &snooze);
+    let snoozed = match router.dispatch(cmd, snooze).await.unwrap() {
+        LocalDaemonResponse::PersonInbox { cards, .. } => cards,
+        other => panic!("expected PersonInbox, got {other:?}"),
+    };
+    assert_eq!(snoozed[0].snoozed_until_ms, Some(snooze_until));
+
+    // Denying the kernel access request via RespondToInteraction resolves it and clears the feed.
+    let deny =
+        LocalDaemonRequest::RespondToInteraction(crate::local::RespondToInteractionRequest {
+            session_id: ACCESS_INTERACTION_SCOPE.into(),
+            interaction_id: "access-deadbeef-grant".into(),
+            choice_id: "refuse".into(),
+            custom_reply: None,
+            passkey: None,
+            passkey_remember_minutes: None,
+        });
+    let mut deny_cmd = KernelCommand::from_local_request("deny-ka", None, None, &deny);
+    deny_cmd.caller.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+    let denied = router.dispatch(deny_cmd, deny).await.unwrap();
+    assert!(
+        matches!(
+            denied,
+            LocalDaemonResponse::KernelAccessDecisionResponded { .. }
+        ),
+        "expected KernelAccessDecisionResponded, got {denied:?}"
+    );
+    let mut cleared = false;
+    for _ in 0..3 {
+        if next_cards(&mut events).await.is_empty() {
+            cleared = true;
+            break;
+        }
+    }
+    assert!(
+        cleared,
+        "denying kernel access request clears it from the watched feed"
+    );
+    assert!(inbox(&router).await.is_empty());
+}
+
+/// Ended agents (archived, destroyed, or missing from agent_store) must retire their open
+/// Question cards so stale questions disappear on their own without manual DB edits.
+#[tokio::test]
+async fn ended_agent_retires_open_blocked_question_from_person_inbox() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let session = room(DEFAULT_LOCAL_USER_ID);
+    let session_id = session.id().to_owned();
+    app.sessions_mut().restore_session(session);
+    let agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(&session_id, "dev-stub")
+                .with_owner_user_id(DEFAULT_LOCAL_USER_ID),
+        )
+        .unwrap();
+    let agent_id = agent.id().to_owned();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
+    let store = router.runtime_state.durable_state_store();
+    let now = crate::session::unix_epoch_ms();
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: DEFAULT_LOCAL_USER_ID.into(),
+            room: session_id.clone(),
+            agent: agent_id.clone(),
+            prompt: "prompt-q1".into(),
+            run: None,
+            now,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: "prompt-q1".into(),
+            prompt: "prompt-q1".into(),
+            reason: "Should I proceed with Landing 16?".into(),
+            reply: None,
+        })
+        .unwrap();
+
+    // While the agent is live, its question appears in the Inbox.
+    router
+        .runtime_state
+        .sweep_agent_lifecycle_for_test()
+        .await
+        .unwrap();
+    let cards = inbox(&router).await;
+    assert_eq!(cards.len(), 1, "live agent's question appears in the Inbox");
+    assert!(cards[0].card_id.starts_with("work-blocked-prompt-q1-"));
+
+    // Once the agent is archived (ended), the Inbox drops its question immediately and the sweep
+    // cancels the stale blocked task in durable state so it cannot resurrect.
+    router
+        .runtime_state
+        .archive_agent_for_test(&agent_id)
+        .unwrap();
+    assert!(
+        inbox(&router).await.is_empty(),
+        "archived agent's question disappears from Inbox immediately"
+    );
+    router
+        .runtime_state
+        .sweep_agent_lifecycle_for_test()
+        .await
+        .unwrap();
+    let task = store.agent_task("prompt-q1").unwrap().unwrap();
+    assert_eq!(
+        task.state,
+        ExecutionState::Cancelled,
+        "sweep cancels the archived agent's stale blocked question task"
+    );
+    assert!(inbox(&router).await.is_empty());
 }

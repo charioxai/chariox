@@ -60,10 +60,15 @@ impl StoredNotice {
         self.is_workflow_start_refusal() && self.agent_id == WORKFLOW_RELINK_ORIGIN
     }
 
-    /// A notice the kernel itself sends about the whole kernel (row 678: it restarted itself, or
-    /// it is held up): no Room is its origin.
+    /// A notice the kernel itself sent about the whole kernel; no longer projected into the Inbox.
     pub(crate) fn is_kernel_notice(&self) -> bool {
         self.session_id == WORKFLOW_RELINK_ORIGIN && self.agent_id == WORKFLOW_RELINK_ORIGIN
+    }
+
+    /// A legacy advisory sign-in notice created on fresh account copy (the copy already carries a
+    /// working login); only high-priority recovery sign-in notices are real owner actions.
+    pub(crate) fn is_copied_account_advisory(&self) -> bool {
+        self.card_id.starts_with("provider-account:") && self.priority != PersonInboxPriority::High
     }
 }
 
@@ -114,7 +119,16 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
         BEGIN
             DELETE FROM person_inbox_notices WHERE session_id = NEW.subject_id;
             DELETE FROM person_inbox_mutes WHERE session_id = NEW.subject_id;
-        END;",
+        END;
+        DELETE FROM person_inbox_snoozes
+         WHERE card_id IN (
+             SELECT card_id FROM person_inbox_notices
+             WHERE (card_id GLOB 'provider-account:*' AND priority != 'high')
+                OR (session_id = 'kernel' AND agent_id = 'kernel')
+         );
+        DELETE FROM person_inbox_notices
+         WHERE (card_id GLOB 'provider-account:*' AND priority != 'high')
+            OR (session_id = 'kernel' AND agent_id = 'kernel');",
     )
 }
 
@@ -124,6 +138,9 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
     match kind {
         NOTICE | REPLACE_NOTICE | WORKFLOW_START_REFUSED => {
             let notice: StoredNotice = serde_json::from_str(payload).map_err(decode)?;
+            if notice.is_kernel_notice() || notice.is_copied_account_advisory() {
+                return Ok(());
+            }
             let workflow_refusal = kind == WORKFLOW_START_REFUSED;
             let read = if workflow_refusal && !notice.is_workflow_relink() {
                 tx.query_row(
@@ -664,5 +681,67 @@ mod tests {
         assert!(!ids.contains(&"old"), "past retention");
         assert!(!ids.contains(&"read"), "the oldest read notice goes first");
         assert!(ids.contains(&"unread"));
+    }
+
+    #[test]
+    fn opening_store_purges_legacy_copied_account_and_unregistered_kernel_notices() {
+        let dir = crate::test_support::TestWorktree::new("person-inbox-purge");
+        let path = dir.path().join("state.sqlite3");
+        let now = 10 * RETENTION_MS;
+        {
+            let _store = DurableKernelStateStore::open(path.clone()).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            // Simulate legacy rows already present on a live kernel before upgrade.
+            conn.execute(
+                "INSERT INTO person_inbox_notices (card_id, owner_user_id, session_id, agent_id,
+                    title, body, link, priority, created_at_ms, read, folded)
+                 VALUES
+                    ('provider-account:owner:codex:copied1', 'owner', '', 'provider-account:copied1',
+                     'Copied account copied1 was copied to ns3042610', 'Sign in there once', NULL, 'normal', ?1, 0, 0),
+                    ('provider-account:owner:codex:expired1', 'owner', '', 'provider-account:expired1',
+                     'Sign in again on ns3042610', 'Session expired', NULL, 'high', ?1, 0, 0),
+                    ('notice_kernel_watchdog', 'owner', 'kernel', 'kernel',
+                     'This kernel restarted itself', 'Detail', NULL, 'high', ?1, 0, 0),
+                    ('notice_agent_requested', 'owner', 'room-1', 'agent-1',
+                     'Build finished', NULL, NULL, 'normal', ?1, 0, 0)",
+                params![now as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO person_inbox_snoozes (owner_user_id, card_id, until_ms)
+                 VALUES
+                    ('owner', 'provider-account:owner:codex:copied1', ?1),
+                    ('owner', 'notice_kernel_watchdog', ?1),
+                    ('owner', 'notice_agent_requested', ?1)",
+                params![(now + 60_000) as i64],
+            )
+            .unwrap();
+        }
+        let store = DurableKernelStateStore::open(path).unwrap();
+        let state = store.person_inbox_state("owner", now).unwrap();
+        let ids: Vec<&str> = state.notices.iter().map(|n| n.card_id.as_str()).collect();
+        assert!(
+            !ids.contains(&"provider-account:owner:codex:copied1"),
+            "normal-priority copied account sign-in advisory must be purged on open"
+        );
+        assert!(
+            !ids.contains(&"notice_kernel_watchdog"),
+            "unregistered kernel watchdog notice must be purged on open"
+        );
+        assert!(
+            ids.contains(&"provider-account:owner:codex:expired1"),
+            "high-priority sign-in recovery notice must be preserved"
+        );
+        assert!(
+            ids.contains(&"notice_agent_requested"),
+            "agent-requested notice must be preserved"
+        );
+        assert!(!state
+            .snoozes
+            .contains_key("provider-account:owner:codex:copied1"));
+        assert!(!state.snoozes.contains_key("notice_kernel_watchdog"));
+        assert!(state.snoozes.contains_key("notice_agent_requested"));
     }
 }

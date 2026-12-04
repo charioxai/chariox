@@ -151,6 +151,13 @@ impl KernelRuntimeOwnedState {
         if session.status() == crate::session::SessionStatus::Ended {
             return false;
         }
+        if !self
+            .agent_store
+            .get_agent(&lifetime.agent_id)
+            .is_ok_and(|agent| !agent.archived())
+        {
+            return false;
+        }
         if let Some(task_id) = &pending.async_task_id {
             return self.durable_state_store.agent_tasks(Some(session.id()), Some(&lifetime.agent_id))
                 .is_ok_and(|tasks| tasks.iter().any(|task| task.task_id == *task_id
