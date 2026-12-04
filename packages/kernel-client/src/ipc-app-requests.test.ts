@@ -290,7 +290,7 @@ test("an owner gives, lists and ends a standing permission, 30 days unless told 
   }
 })
 
-test("protocol 1024 App OAuth requests serialize cleanly without secrets", async () => {
+test("protocol 1027 App OAuth requests serialize cleanly without secrets", async () => {
   const { startAppOAuthRequest, getAppOAuthStatusRequest } = await import("./ipc-app-requests.js")
   assert.deepEqual(
     startAppOAuthRequest({
