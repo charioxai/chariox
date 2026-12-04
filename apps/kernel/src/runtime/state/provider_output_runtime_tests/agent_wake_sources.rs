@@ -3731,6 +3731,253 @@ async fn terminal_finish_reports_once_to_the_waiting_agent_with_exit_code_and_sc
     assert_eq!(f.wake_state(&wake_id), "exited");
 }
 
+/// Row 898: two test terminals whose visible screens exceed the 8 KiB ledger
+/// excerpt limit when JSON-encoded must still commit their `finished` wakes
+/// and wake the waiting agent instead of retrying an oversized payload forever.
+#[tokio::test]
+async fn row898_two_large_screen_test_terminals_wake_the_waiting_agent_when_finished() {
+    let f = fixture("terminal-wake-two-large", true).await;
+    let task = f.begin(&f.prompt_id);
+    let token = runtime_token(&f).await;
+    let open_large = |script: &str| {
+        f.runtime
+            .owned
+            .room_terminals
+            .open(crate::room_terminal::OpenRoomTerminal {
+                stdin: None,
+                project_environment: Default::default(),
+                scope: crate::room_terminal::TerminalScope::room(f.room.clone()),
+                working_directory: f.runtime.room_project_directory(&f.room).unwrap(),
+                cols: 200,
+                rows: 55,
+                title: None,
+                opened_by: crate::room_terminal::TerminalActor::User,
+                command: Some(vec!["/bin/bash".into(), "-c".into(), script.into()]),
+            })
+            .unwrap()
+            .terminal_id
+    };
+    let script1 = "sleep 1; for i in $(seq 1 55); do printf 't1-%02d: ' \"$i\"; printf '\"ok\"%.0s' $(seq 1 40); printf '\\n'; done; echo T1-TAIL-MARK; exit 0";
+    let script2 = "sleep 1; for i in $(seq 1 55); do printf 't2-%02d: ' \"$i\"; printf '\"ok\"%.0s' $(seq 1 40); printf '\\n'; done; echo T2-TAIL-MARK; exit 3";
+    let term1 = open_large(script1);
+    let term2 = open_large(script2);
+    let armed1 = call(
+        &f,
+        &token,
+        "chariox.events.terminal",
+        &task,
+        serde_json::json!({"label":"test-1","terminal_id":term1,"until":["finished"]}),
+    )
+    .await
+    .unwrap()
+    .payload;
+    let armed2 = call(
+        &f,
+        &token,
+        "chariox.events.terminal",
+        &task,
+        serde_json::json!({"label":"test-2","terminal_id":term2,"until":["finished"]}),
+    )
+    .await
+    .unwrap()
+    .payload;
+    let wake1 = armed1["wake_id"].as_str().unwrap().to_string();
+    let wake2 = armed2["wake_id"].as_str().unwrap().to_string();
+    let reg1 = armed1["registration_id"].as_str().unwrap().to_string();
+    let reg2 = armed2["registration_id"].as_str().unwrap().to_string();
+
+    let now = crate::session::unix_epoch_ms();
+    f.store()
+        .agent_lifecycle(Operation::Yield {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            registrations: vec![reg1, reg2],
+            cursor: 0,
+            deadline: Some(now + 60_000),
+            reason: "Wait for both test terminals".into(),
+            now,
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::Settle {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            prompt: task.prompt_id.clone(),
+            run: f.run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        })
+        .unwrap();
+
+    let events = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        loop {
+            let events = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+            if events.len() >= 2 {
+                return events;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("both large-screen test terminals must commit finished wakes");
+    assert_eq!(events.len(), 2, "one finished wake per terminal");
+    let answer_for = |wake_id: &str| {
+        events
+            .iter()
+            .find(|e| e.source_id == wake_id)
+            .expect("missing inbox event for wake")
+            .payload["public_answer"]
+            .clone()
+    };
+    let a1 = answer_for(&wake1);
+    let a2 = answer_for(&wake2);
+    assert_eq!(a1["exit_code"], 0, "{a1}");
+    assert_eq!(a2["exit_code"], 3, "{a2}");
+    assert!(
+        a1["screen_text"].as_str().unwrap().contains("T1-TAIL-MARK"),
+        "{a1}"
+    );
+    assert!(
+        a2["screen_text"].as_str().unwrap().contains("T2-TAIL-MARK"),
+        "{a2}"
+    );
+    assert_eq!(f.wake_state(&wake1), "exited");
+    assert_eq!(f.wake_state(&wake2), "exited");
+}
+
+/// Row 898: two shell test terminals where the agent submits a command with a
+/// trailing newline plus Enter (producing an extra unrun line) and arms
+/// `chariox.events.terminal` (`until: ["finished"]`) without `after_offset`
+/// must still wake the waiting agent when both commands finish.
+#[tokio::test]
+async fn row898_two_shell_test_terminals_with_extra_newline_wake_agent_without_after_offset() {
+    let f = fixture("terminal-wake-two-shells", true).await;
+    let task = f.begin(&f.prompt_id);
+    let token = runtime_token(&f).await;
+    let open_shell = || {
+        f.runtime
+            .owned
+            .room_terminals
+            .open(crate::room_terminal::OpenRoomTerminal {
+                stdin: None,
+                project_environment: Default::default(),
+                scope: crate::room_terminal::TerminalScope::room(f.room.clone()),
+                working_directory: f.runtime.room_project_directory(&f.room).unwrap(),
+                cols: 120,
+                rows: 32,
+                title: None,
+                opened_by: crate::room_terminal::TerminalActor::User,
+                command: None,
+            })
+            .unwrap()
+            .terminal_id
+    };
+    let term1 = open_shell();
+    let term2 = open_shell();
+    // Give the login shells time to reach their initial prompt.
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let actor = crate::room_terminal::TerminalActor::Agent(f.agent.clone());
+    assert!(
+        f.runtime
+            .owned
+            .room_terminals
+            .input(&f.room, &term1, &actor, b"sleep 1; echo SHELL1-OK\n\r")
+            .await
+            .unwrap()
+            .accepted
+    );
+    assert!(
+        f.runtime
+            .owned
+            .room_terminals
+            .input(
+                &f.room,
+                &term2,
+                &actor,
+                b"sleep 1; echo SHELL2-OK; (exit 2)\n\r"
+            )
+            .await
+            .unwrap()
+            .accepted
+    );
+    let armed1 = call(
+        &f,
+        &token,
+        "chariox.events.terminal",
+        &task,
+        serde_json::json!({"label":"shell-1","terminal_id":term1,"until":["finished"]}),
+    )
+    .await
+    .unwrap()
+    .payload;
+    let armed2 = call(
+        &f,
+        &token,
+        "chariox.events.terminal",
+        &task,
+        serde_json::json!({"label":"shell-2","terminal_id":term2,"until":["finished"]}),
+    )
+    .await
+    .unwrap()
+    .payload;
+    let wake1 = armed1["wake_id"].as_str().unwrap().to_string();
+    let wake2 = armed2["wake_id"].as_str().unwrap().to_string();
+    let reg1 = armed1["registration_id"].as_str().unwrap().to_string();
+    let reg2 = armed2["registration_id"].as_str().unwrap().to_string();
+
+    let now = crate::session::unix_epoch_ms();
+    f.store()
+        .agent_lifecycle(Operation::Yield {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            registrations: vec![reg1, reg2],
+            cursor: 0,
+            deadline: Some(now + 60_000),
+            reason: "Wait for both shell test terminals".into(),
+            now,
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::Settle {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            prompt: task.prompt_id.clone(),
+            run: f.run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        })
+        .unwrap();
+
+    let events = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        loop {
+            let events = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+            if events.len() >= 2 {
+                return events;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("both shell test terminals must fire finished wakes without after_offset");
+    assert_eq!(events.len(), 2, "one finished wake per terminal");
+    let answer_for = |wake_id: &str| {
+        events
+            .iter()
+            .find(|e| e.source_id == wake_id)
+            .expect("missing inbox event for wake")
+            .payload["public_answer"]
+            .clone()
+    };
+    let a1 = answer_for(&wake1);
+    let a2 = answer_for(&wake2);
+    assert_eq!(a1["exit_code"], 0, "{a1}");
+    assert_eq!(a2["exit_code"], 2, "{a2}");
+    assert_eq!(f.wake_state(&wake1), "exited");
+    assert_eq!(f.wake_state(&wake2), "exited");
+}
+
 /// A fired watch is already removed from the terminal, so a rejected ledger
 /// write must not discard the occurrence: it is retried until it commits.
 #[tokio::test]
