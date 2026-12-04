@@ -465,6 +465,9 @@
             "project",
             "machine"
           ]
+        },
+        "clear": {
+          "type": "boolean"
         }
       },
       "required": [],
@@ -1554,6 +1557,50 @@
       "type": "object",
       "properties": {
         "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "panel.hidden",
+    "description": "Expand or collapse the Hidden agents section in the agents panel, as its Hidden toggle does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "open": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "open"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "agent.undo_delete",
+    "description": "Undo a recently deleted agent during its Undo window, as the Undo button on the notice does. agent is its id or name (the only pending delete if absent).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
           "type": "string",
           "minLength": 1,
           "maxLength": 200
