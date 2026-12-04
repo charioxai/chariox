@@ -229,6 +229,22 @@ pub(crate) enum KernelEvent {
         revision: String,
         body: KernelResourceChange,
     },
+    /// Protocol 1025: one agent call for one UI surface, sent on that surface's `ui_surface` subscription only.
+    UiActionRequested {
+        surface_id: String,
+        call_id: String,
+        agent: crate::local::UiActionAgent,
+        action: String,
+        input: Value,
+        /// How long the kernel waits for the answer from this push.
+        deadline_ms: u64,
+    },
+    /// Protocol 1025: the kernel gave up a call (`CANCELLED` on the agent's Stop, `deadline`); it must not run.
+    UiActionCancelled {
+        surface_id: String,
+        call_id: String,
+        code: String,
+    },
     RoomListRowsChanged {
         #[serde(default)]
         sessions_total: usize,
@@ -1019,6 +1035,8 @@ pub(crate) fn kernel_event_name(event: &KernelEvent) -> &'static str {
         KernelEvent::RemoteMachinesChanged { .. } => "remote_machines_changed",
         KernelEvent::RoomListChanged { .. } => "room_list_changed",
         KernelEvent::KernelResourceChanged { .. } => "kernel_resource_changed",
+        KernelEvent::UiActionRequested { .. } => "ui_action_requested",
+        KernelEvent::UiActionCancelled { .. } => "ui_action_cancelled",
         KernelEvent::RoomListRowsChanged { .. } => "room_list_rows_changed",
         KernelEvent::ClientCatalogChanged { .. } => "client_catalog_changed",
         KernelEvent::ProviderCatalogChanged { .. } => "provider_catalog_changed",
@@ -1062,6 +1080,7 @@ pub(crate) fn event_session_id(event: &KernelEvent) -> Option<&str> {
         KernelEvent::RemoteMachinesChanged { .. } => None,
         KernelEvent::RoomListChanged { .. } => None,
         KernelEvent::KernelResourceChanged { .. } => None,
+        KernelEvent::UiActionRequested { .. } | KernelEvent::UiActionCancelled { .. } => None,
         KernelEvent::RoomListRowsChanged { .. } => None,
         KernelEvent::ClientCatalogChanged { .. } => None,
         KernelEvent::ProviderCatalogChanged { .. } => None,
@@ -1148,6 +1167,8 @@ pub(crate) fn event_is_relevant_to_attachment(event: &KernelEvent, attachment_id
         // The current set is sent at each subscription start instead.
         KernelEvent::PasskeyPromptsChanged { .. } => false,
         KernelEvent::SubscriptionEnded { .. } => false,
+        // Only the surface's own `ui_surface` subscription carries them.
+        KernelEvent::UiActionRequested { .. } | KernelEvent::UiActionCancelled { .. } => false,
     }
 }
 

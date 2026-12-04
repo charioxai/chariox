@@ -340,6 +340,15 @@ impl CommandRouter {
                 .await
             }),
             // The relay connection that holds the subscription answers it before the router.
+            LocalDaemonRequest::RegisterUiSurface(_)
+            | LocalDaemonRequest::UpdateUiState(_)
+            | LocalDaemonRequest::AnswerUiAction(_)
+            | LocalDaemonRequest::UnregisterUiSurface(_) => boxed_handler(|| async move {
+                Err(DaemonError::MachineRequest {
+                    code: "ui_surface_relay_only".into(),
+                    message: "UI surface requests are answered over the relay link that holds the ui_surface subscription; send them there".into(),
+                })
+            }),
             LocalDaemonRequest::WatchKernelResources(_) => boxed_handler(|| async move {
                 Err(DaemonError::MachineRequest {
                     code: "kernel_resources_relay_only".into(),

@@ -16,6 +16,7 @@ mod agent_wake_listing;
 pub(super) mod agent_wakes;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app;
+mod ui_agent;
 mod capability_registry;
 mod computer_secret;
 mod connector;
@@ -229,6 +230,7 @@ impl KernelRuntimeState {
                 input_schema: serde_json::json!({"type":"object","required":["request"],"properties":{"request":{"type":"object"},"kernel":{"type":"string","description":"Another owner kernel, by name or id (ListGatewayKernels); omit for this one."}},"additionalProperties":false}),
             });
             specs.push(super::vault_generate::vault_generate_spec());
+            specs.extend(ui_agent::specs());
             specs.extend(super::visual::visual_tool_specs());
             specs.extend(self.environment_tool_specs_for(auth_token));
             specs.push(super::vault_command::capture_command_spec());
@@ -497,6 +499,9 @@ impl KernelRuntimeState {
             Box::pin(self.try_app_view_tool(auth_token, tool_name, arguments.clone())).await
         {
             return result;
+        }
+        if ui_agent::is_ui_tool(tool_name) {
+            return Box::pin(self.ui_tool(auth_token, tool_name, arguments)).await;
         }
         if matches!(
             tool_name,
@@ -1266,3 +1271,7 @@ mod history_search_tests;
 #[cfg(test)]
 #[path = "tool_dispatch/recall_scope_tests.rs"]
 mod recall_scope_tests;
+
+#[cfg(test)]
+#[path = "tool_dispatch/ui_agent_tests.rs"]
+mod ui_agent_tests;

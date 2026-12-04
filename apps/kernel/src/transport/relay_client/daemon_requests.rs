@@ -248,6 +248,9 @@ pub(super) async fn handle_prepared_daemon_request(
                     }
                 }
             }
+            if let Some(answered) = super::ui_surface::answer(router, &caller, &request.request) {
+                return kernel_resources_outcome(answered, &daemon_private_key, &client_public_key);
+            }
             if let LocalDaemonRequest::WatchKernelResources(watch) = &request.request {
                 let watched =
                     super::kernel_resources::watch(display_subscriptions, caller, watch.clone())
