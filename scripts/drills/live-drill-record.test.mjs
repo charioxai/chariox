@@ -1,12 +1,13 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import test from "node:test"
 
-import { ATTESTATION, attest, evidenceDigest, parseArgs, parseAttestArgs, procStartMs, record } from "./live-drill-record.mjs"
+import * as recorder from "./live-drill-record.mjs"
+const { ATTESTATION, attest, evidenceDigest, parseArgs, parseAttestArgs, procStartMs, record } = recorder
 
 const HEAD = "a".repeat(40)
 const OTHER = "b".repeat(40)
@@ -76,26 +77,26 @@ const attestArgs = r => ["--kernel", String(PID), "--evidence", r.evidence, "--h
 
 test("a drill that stops its kernel attests it at start and records once from that run's attestation", t => {
   const r = rig(t, HEAD)
-  const { body: attested } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf })
+  const { runToken } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: r.store })
   assert.equal(statSync(join(r.evidence, ATTESTATION)).mode & 0o777, 0o444)
-  const { path, body } = record(parseArgs(args(r, ["--run", attested.run_id])), { root: r.store })
+  const { path, body } = record(parseArgs(args(r, ["--run", runToken])), { root: r.store })
   assert.equal(body.kernel.pid, PID)
   assert.equal(body.kernel.source_commit, HEAD)
   // Recording leaves the evidence as hashed: the record's digest still matches it afterwards.
   assert.equal(evidenceDigest(r.evidence), body.evidence.sha256)
   unlinkSync(path)
-  assert.throws(() => record(parseArgs(args(r, ["--run", attested.run_id])), { root: r.store }), /already recorded a run/)
+  assert.throws(() => record(parseArgs(args(r, ["--run", runToken])), { root: r.store }), /already recorded a run/)
 })
 
 test("a publish that fails gives the attestation back, so the same run can record once it is fixed", t => {
   const r = rig(t, HEAD)
-  const { body: attested } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf })
+  const { runToken } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: r.store })
   const blocked = join(r.store, "chariox", "1904", HEAD, "ft01.json")
   mkdirSync(join(r.store, "chariox", "1904", HEAD), { recursive: true })
   writeFileSync(blocked, "{}")
-  assert.throws(() => record(parseArgs(args(r, ["--run", attested.run_id])), { root: r.store }), /already exists: a cell records once per head/)
+  assert.throws(() => record(parseArgs(args(r, ["--run", runToken])), { root: r.store }), /already exists: a cell records once per head/)
   unlinkSync(blocked)
-  assert.equal(record(parseArgs(args(r, ["--run", attested.run_id])), { root: r.store }).body.verdict, "PASS")
+  assert.equal(record(parseArgs(args(r, ["--run", runToken])), { root: r.store }).body.verdict, "PASS")
 })
 
 test("the start time comes from the kernel's own process record", { skip: process.platform !== "linux" }, () => {
@@ -105,10 +106,10 @@ test("the start time comes from the kernel's own process record", { skip: proces
 
 test("reusing an evidence directory for a later run with another kernel is refused", t => {
   const r = rig(t, HEAD)
-  const { body: first } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf })
+  const { body: first } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: r.store })
   const older = rig(t, OTHER)
-  assert.throws(() => attest(parseAttestArgs(attestArgs(r)), { exeOf: older.exeOf }), /already exists: each drill run attests into its own new evidence directory/)
-  // The later run skips attest and rewrites the verdicts: without the first run's id it cannot use that attestation.
+  assert.throws(() => attest(parseAttestArgs(attestArgs(r)), { exeOf: older.exeOf, root: r.store }), /already exists: each drill run attests into its own new evidence directory/)
+  // The later run skips attest and rewrites the verdicts: without the first run's token it cannot use that attestation.
   writeFileSync(join(r.evidence, "verdict.json"), '{"passed":true,"run":2}\n')
   assert.throws(() => record(parseArgs(args(r, [])), { root: r.store }), /belongs to another run/)
   assert.throws(() => record(parseArgs(args(r, ["--run", "someone-else"])), { root: r.store }), /belongs to another run/)
@@ -117,8 +118,8 @@ test("reusing an evidence directory for a later run with another kernel is refus
 
 test("an attestation records only its own head and cell", t => {
   const r = rig(t, HEAD)
-  const { body } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf })
-  const other = ["--pr", "charioxai/chariox#1904", "--head", HEAD, "--cell", "ui", "--verdict", "PASS", "--evidence", r.evidence, "--run", body.run_id]
+  const { runToken } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: r.store })
+  const other = ["--pr", "charioxai/chariox#1904", "--head", HEAD, "--cell", "ui", "--verdict", "PASS", "--evidence", r.evidence, "--run", runToken]
   assert.throws(() => record(parseArgs(other), { root: r.store }), /attests ft01 on a{40}, not ui on a{40}/)
 })
 
@@ -126,11 +127,11 @@ test("evidence older than the attested kernel process is refused", t => {
   const r = rig(t, HEAD)
   const old = new Date(Date.now() - 3600_000)
   utimesSync(join(r.evidence, "verdict.json"), old, old)
-  assert.throws(() => attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf }), /predates the attested kernel process/)
+  assert.throws(() => attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: r.store }), /predates the attested kernel process/)
   const fresh = rig(t, HEAD)
-  const { body } = attest(parseAttestArgs(attestArgs(fresh)), { exeOf: fresh.exeOf })
+  const { runToken } = attest(parseAttestArgs(attestArgs(fresh)), { exeOf: fresh.exeOf, root: fresh.store })
   utimesSync(join(fresh.evidence, "verdict.json"), old, old)
-  assert.throws(() => record(parseArgs(args(fresh, ["--run", body.run_id])), { root: fresh.store }), /predates the attested kernel process/)
+  assert.throws(() => record(parseArgs(args(fresh, ["--run", runToken])), { root: fresh.store }), /predates the attested kernel process/)
 })
 
 test("recording without a pid or an attestation is refused", t => {
@@ -140,8 +141,8 @@ test("recording without a pid or an attestation is refused", t => {
 
 test("an attestation of a kernel from another commit does not record for the head", t => {
   const r = rig(t, OTHER)
-  const { body } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf })
-  assert.throws(() => record(parseArgs(args(r, ["--run", body.run_id])), { root: r.store }), /built from b{40}, not from the PR head/)
+  const { runToken } = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: r.store })
+  assert.throws(() => record(parseArgs(args(r, ["--run", runToken])), { root: r.store }), /built from b{40}, not from the PR head/)
 })
 
 test("a cell records once per head", t => {
@@ -156,4 +157,141 @@ test("arguments are checked before anything runs", () => {
   assert.throws(() => parseArgs(["--pr", "chariox#1", "--head", "abc"]), /full 40-character commit/)
   assert.throws(() => parseArgs(["--pr", "chariox#1", "--head", HEAD, "--cell", "..", "--verdict", "PASS", "--evidence", "e"]), /--cell may hold/)
   assert.throws(() => parseArgs(["--pr", "chariox#1", "--head", HEAD, "--cell", "x", "--verdict", "OK"]), /PASS, FAIL or BLOCKED/)
+})
+
+test("R891-C1: an interrupted publish before target exists does not consume the attestation", t => {
+  const r = rig(t, HEAD)
+  const res = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: r.store })
+  const token = res.runToken ?? res.body.run_id
+  // Simulate a process killed after taking the publish lock/claim but before publishing the record.
+  const claimsDir = join(r.store, ".attestations")
+  mkdirSync(claimsDir, { recursive: true })
+  const target = join(r.store, "chariox", "1904", HEAD, "ft01.json")
+  writeFileSync(join(claimsDir, `${res.body.run_id}.lock`), JSON.stringify({ pid: 999999999, target }) + "\n")
+  // Also verify: injecting a simulated crash right after lock acquisition via publish hook leaves no committed claim.
+  assert.throws(() => record(parseArgs(args(r, ["--run", token])), {
+    root: r.store,
+    writeRecord: () => { throw new Error("simulated crash before publish") },
+  }), /simulated crash before publish/)
+  // Retry succeeds and publishes once.
+  const published = record(parseArgs(args(r, ["--run", token])), { root: r.store })
+  assert.equal(published.body.verdict, "PASS")
+  assert.equal(published.path, target)
+})
+
+test("R891-C1b: a crash after target publish commits the claim so deleting target cannot replay", t => {
+  const r = rig(t, HEAD)
+  const res = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: r.store })
+  const token = res.runToken ?? res.body.run_id
+  const target = join(r.store, "chariox", "1904", HEAD, "ft01.json")
+  mkdirSync(join(r.store, "chariox", "1904", HEAD), { recursive: true })
+  writeFileSync(target, JSON.stringify({ type: "drill", attestation_run_id: res.body.run_id }) + "\n", { mode: 0o444 })
+  mkdirSync(join(r.store, ".attestations"), { recursive: true })
+  writeFileSync(join(r.store, ".attestations", `${res.body.run_id}.lock`), JSON.stringify({ pid: 999999999, target }) + "\n")
+  assert.throws(() => record(parseArgs(args(r, ["--run", token])), { root: r.store }), /already recorded a run/)
+  unlinkSync(target)
+  assert.throws(() => record(parseArgs(args(r, ["--run", token])), { root: r.store }), /already recorded a run/)
+})
+
+test("R891-C1d: a dead lock when target belongs to another run does not burn this attestation", t => {
+  const r = rig(t, HEAD)
+  const res = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: r.store })
+  const target = join(r.store, "chariox", "1904", HEAD, "ft01.json")
+  mkdirSync(join(r.store, "chariox", "1904", HEAD), { recursive: true })
+  writeFileSync(target, JSON.stringify({ type: "drill", attestation_run_id: "other-run" }) + "\n", { mode: 0o444 })
+  mkdirSync(join(r.store, ".attestations"), { recursive: true })
+  writeFileSync(join(r.store, ".attestations", `${res.body.run_id}.lock`), JSON.stringify({ pid: 999999999, target }) + "\n")
+  assert.throws(() => record(parseArgs(args(r, ["--run", res.runToken])), { root: r.store }), /already exists: a cell records once per head/)
+  unlinkSync(target)
+  assert.equal(record(parseArgs(args(r, ["--run", res.runToken])), { root: r.store }).body.verdict, "PASS")
+})
+
+test("R891-C1c: a concurrent live publish lock refuses a second recorder", t => {
+  const r = rig(t, HEAD)
+  const res = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: r.store })
+  const token = res.runToken ?? res.body.run_id
+  const target = join(r.store, "chariox", "1904", HEAD, "ft01.json")
+  mkdirSync(join(r.store, ".attestations"), { recursive: true })
+  writeFileSync(join(r.store, ".attestations", `${res.body.run_id}.lock`), JSON.stringify({ pid: process.pid, target }) + "\n")
+  assert.throws(() => record(parseArgs(args(r, ["--run", token])), { root: r.store }), /already being recorded/)
+})
+
+test("R891-C2: one attestation is bound to one store and cannot record into a second store", t => {
+  const r = rig(t, HEAD)
+  const otherStore = join(r.root, "second-store")
+  const res = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: r.store })
+  const token = res.runToken ?? res.body.run_id
+  assert.throws(() => record(parseArgs(args(r, ["--run", token])), { root: otherStore }), /bound to store/)
+  // Symlink pointing to the same canonical store still works.
+  mkdirSync(r.store, { recursive: true })
+  const storeLink = join(r.root, "records-link")
+  symlinkSync(r.store, storeLink)
+  const published = record(parseArgs(args(r, ["--run", token])), { root: storeLink })
+  assert.equal(published.body.verdict, "PASS")
+  // Still refused in the second store afterwards.
+  assert.throws(() => record(parseArgs(args(r, ["--run", token])), { root: otherStore }), /bound to store/)
+})
+
+test("R891-C3: a crashed run leaves no reusable run token on disk and attestations expire", t => {
+  const r = rig(t, HEAD)
+  const t0 = new Date("2026-12-04T10:00:00Z")
+  const res = attest(parseAttestArgs(attestArgs(r)), { exeOf: r.exeOf, root: r.store, now: () => t0 })
+  assert.ok(typeof res.runToken === "string" && res.runToken.length >= 32, "attest must return a secret runToken")
+  const onDiskRaw = readFileSync(join(r.evidence, ATTESTATION), "utf8")
+  assert.ok(!onDiskRaw.includes(res.runToken), "kernel-attestation.json must not contain the secret runToken")
+  const onDisk = JSON.parse(onDiskRaw)
+  // Passing run_id or run_token_sha256 copied from disk is refused.
+  assert.throws(() => record(parseArgs(args(r, ["--run", onDisk.run_id])), { root: r.store, now: () => new Date("2026-12-04T10:05:00Z") }), /belongs to another run/)
+  if (onDisk.run_token_sha256) {
+    assert.throws(() => record(parseArgs(args(r, ["--run", onDisk.run_token_sha256])), { root: r.store, now: () => new Date("2026-12-04T10:05:00Z") }), /belongs to another run/)
+  }
+  // Even with the real runToken, an expired attestation (> 2h old) is refused.
+  assert.throws(() => record(parseArgs(args(r, ["--run", res.runToken])), { root: r.store, now: () => new Date("2026-12-04T13:00:00Z") }), /expired/)
+  // Within the window, the real runToken succeeds.
+  const ok = record(parseArgs(args(r, ["--run", res.runToken])), { root: r.store, now: () => new Date("2026-12-04T10:30:00Z") })
+  assert.equal(ok.body.verdict, "PASS")
+})
+
+test("R891-C4: macOS darwinExe resolves running binary via lsof inode + ps lstart and refuses replaced binaries", t => {
+  assert.equal(typeof recorder.darwinExe, "function", "darwinExe must be exported")
+  const r = rig(t, HEAD)
+  const st = statSync(r.kernel)
+  const lstart = new Date(Math.ceil(st.mtimeMs / 1000) * 1000 + 5000).toUTCString().replace(" GMT", "")
+  const mockExec = (cmd, argv) => {
+    if (cmd === "lsof") {
+      return `p${PID}\nftxt\nD0x1000004\ni${st.ino}\nn${r.kernel}\nftxt\nD0x1000004\ni999999\nn/usr/lib/dyld\n`
+    }
+    if (cmd === "ps") {
+      assert.ok(argv.includes("lstart="))
+      return `Thu Dec  4 10:00:00 2026\n`
+    }
+    throw new Error(`unexpected cmd ${cmd}`)
+  }
+  const fixedStartMs = Date.parse("Thu Dec  4 10:00:00 2026 UTC")
+  const validStat = () => ({ isFile: () => true, ino: st.ino, mtimeMs: fixedStartMs - 10_000 })
+  const found = recorder.darwinExe(PID, { exec: mockExec, stat: validStat })
+  assert.equal(found.exe, r.kernel)
+  assert.equal(found.link, r.kernel)
+  assert.equal(found.started_ms, fixedStartMs)
+
+  // Replaced binary on disk (different inode) is refused!
+  const replacedStat = () => ({ isFile: () => true, ino: st.ino + 1, mtimeMs: fixedStartMs - 10_000 })
+  assert.throws(() => recorder.darwinExe(PID, { exec: mockExec, stat: replacedStat }), /replaced on disk|inode/)
+
+  // Binary modified after process started is refused!
+  const newerStat = () => ({ isFile: () => true, ino: st.ino, mtimeMs: fixedStartMs + 5000 })
+  assert.throws(() => recorder.darwinExe(PID, { exec: mockExec, stat: newerStat }), /modified after/)
+
+  // Missing process is refused!
+  const deadExec = () => ""
+  assert.throws(() => recorder.darwinExe(PID, { exec: deadExec, stat: validStat }), /cannot inspect/)
+
+  // Deleted main executable must NOT fall through to a subsequent dylib txt entry!
+  const deletedMainExec = (cmd) => {
+    if (cmd === "lsof") return `p${PID}\nftxt\nD0x1000004\ni${st.ino}\nn${r.kernel} (deleted)\nftxt\nD0x1000004\ni999999\nn/usr/lib/dyld\n`
+    if (cmd === "ps") return `Thu Dec  4 10:00:00 2026\n`
+    throw new Error(`unexpected cmd ${cmd}`)
+  }
+  assert.throws(() => recorder.darwinExe(PID, { exec: deletedMainExec, stat: validStat }), /cannot inspect/)
+  assert.ok(lstart)
 })

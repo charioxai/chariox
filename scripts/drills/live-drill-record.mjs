@@ -8,16 +8,19 @@
 //     --evidence <file or dir> --kernel <pid of the drilled kernel, still running> [--started <ISO time>]
 // A drill whose harness stops its kernel before the end attests the running kernel at drill start, into its evidence directory:
 //   node scripts/drills/live-drill-record.mjs attest --kernel <pid> --evidence <dir> --head <sha> --cell <name>
-// which prints a run id; it then records without --kernel and with --run <run id>. The attestation binds that one run: a
-// directory that already holds an attestation is refused (each run attests into its own directory), the run id, head and
-// cell must match, no evidence may predate the attested kernel process, and the attestation records once.
-// Either way the kernel must report the head through `chariox-kernel --source-commit`, run from /proc/<pid>/exe.
+// which prints a secret run token (stored only as a SHA-256 digest in kernel-attestation.json); it then records without
+// --kernel and with --run <run token>. The attestation binds that one run and store: a directory that already holds an
+// attestation is refused (each run attests into its own directory), the run token, store, head and cell must match, no
+// evidence may predate the attested kernel process, attestations expire after 2 h, and the attestation commits only once
+// the record is published (an interrupted publish does not burn the attestation).
+// Either way the kernel must report the head through `chariox-kernel --source-commit`, run from /proc/<pid>/exe on Linux
+// or the inode-verified lsof txt binary on macOS.
 // Records are written once (mode 444) under $CHARIOX_LIVE_DRILLS_DIR (default /root/.chariox/dev/live-drills)
 // as <repo>/<pr>/<head>/<cell>.json; a cell that already has a record on this head is refused.
 import { execFileSync } from "node:child_process"
-import { createHash, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs"
-import { join, relative, resolve } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
 const VERDICTS = new Set(["PASS", "FAIL", "BLOCKED"])
@@ -26,6 +29,23 @@ export const ATTESTATION = "kernel-attestation.json"
 const CLAIMS = ".attestations"
 // A harness writes its first logs shortly before it starts the kernel.
 const HARNESS_LEAD_MS = 5 * 60_000
+// Abandoned attestations from crashed runs expire after 2 hours.
+export const ATTESTATION_MAX_AGE_MS = 2 * 60 * 60_000
+
+const defaultRoot = () => process.env.CHARIOX_LIVE_DRILLS_DIR || "/root/.chariox/dev/live-drills"
+
+function canonicalPath(target) {
+  const abs = resolve(target)
+  const suffix = []
+  let cur = abs
+  while (!existsSync(cur)) {
+    const parent = dirname(cur)
+    if (parent === cur) return abs
+    suffix.unshift(relative(parent, cur))
+    cur = parent
+  }
+  return suffix.length ? join(realpathSync(cur), ...suffix) : realpathSync(cur)
+}
 
 function flagsOf(argv) {
   const flags = new Map()
@@ -81,6 +101,13 @@ function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex")
 }
 
+function digestMatches(candidate, expectedHex) {
+  if (typeof candidate !== "string" || typeof expectedHex !== "string" || !/^[0-9a-f]{64}$/.test(expectedHex)) return false
+  const actual = Buffer.from(sha256(candidate), "hex")
+  const expected = Buffer.from(expectedHex, "hex")
+  return actual.length === expected.length && timingSafeEqual(actual, expected)
+}
+
 // A directory's digest covers every file's relative path and content, in sorted order.
 export function evidenceDigest(path) {
   if (!statSync(path).isDirectory()) return sha256(readFileSync(path))
@@ -111,11 +138,64 @@ export function procStartMs(pid) {
 
 export const procExe = pid => ({ link: readlinkSync(`/proc/${pid}/exe`), exe: `/proc/${pid}/exe`, started_ms: procStartMs(pid) })
 
-export function inspectKernel(pid, { exeOf = procExe } = {}) {
+// On macOS (no /proc), resolve the main executable vnode via lsof (first txt entry) and the start time via ps -o lstart=,
+// then verify that the file on disk still matches the running process's inode and predates its start.
+export function darwinExe(pid, { exec = execFileSync, stat = statSync } = {}) {
+  let lsofOut
+  let psOut
+  try {
+    lsofOut = exec("lsof", ["-a", "-p", String(pid), "-d", "txt", "-F", "fDin"], { encoding: "utf8", timeout: 10_000 })
+    psOut = exec("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf8",
+      timeout: 10_000,
+      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+    })
+  } catch {
+    throw new Error(`cannot inspect macOS process ${pid}`)
+  }
+  let sawTxt = false
+  let inTxt = false
+  let ino = null
+  let exePath = null
+  for (const line of String(lsofOut ?? "").split(/\r?\n/)) {
+    if (!line) continue
+    const tag = line[0]
+    const val = line.slice(1)
+    if (tag === "f") {
+      if (sawTxt) break
+      inTxt = val === "txt"
+      if (inTxt) sawTxt = true
+      ino = null
+    } else if (inTxt && tag === "i" && /^\d+$/.test(val)) {
+      ino = Number(val)
+    } else if (inTxt && tag === "n" && val.startsWith("/") && !val.endsWith(" (deleted)")) {
+      exePath = val
+      break
+    }
+  }
+  const startedMs = Date.parse(`${String(psOut ?? "").trim()} UTC`)
+  if (!exePath || !Number.isInteger(ino) || !Number.isFinite(startedMs)) {
+    throw new Error(`cannot inspect macOS process ${pid}`)
+  }
+  const disk = stat(exePath)
+  if (!disk?.isFile?.()) throw new Error(`binary ${exePath} for process ${pid} is not a regular file`)
+  if (Number(disk.ino) !== ino) {
+    throw new Error(`binary ${exePath} for process ${pid} was replaced on disk (inode mismatch: running ${ino}, on disk ${disk.ino})`)
+  }
+  if (disk.mtimeMs > startedMs + 1000) {
+    throw new Error(`binary ${exePath} for process ${pid} was modified after the process started`)
+  }
+  return { link: exePath, exe: exePath, started_ms: startedMs }
+}
+
+const defaultExeOf = () => (process.platform === "darwin" ? darwinExe : procExe)
+
+export function inspectKernel(pid, { exeOf = defaultExeOf() } = {}) {
   let found
   try {
     found = exeOf(pid)
-  } catch {
+  } catch (error) {
+    if (/replaced on disk|modified after|not a regular file/.test(error?.message ?? "")) throw error
     throw new Error(`no running process ${pid}: pass the pid of the drill's kernel while it still runs, or attest it at drill start`)
   }
   let sourceCommit
@@ -138,6 +218,67 @@ function writeOnce(target, body) {
   }
 }
 
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === "EPERM"
+  }
+}
+
+function commitClaim(claimPath, target) {
+  try {
+    writeFileSync(claimPath, `${target}\n`, { mode: 0o444, flag: "wx" })
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error
+  }
+}
+
+function acquireClaimLock(claimsDir, runId, target, attestation) {
+  mkdirSync(claimsDir, { recursive: true })
+  const claimPath = join(claimsDir, runId)
+  const lockPath = join(claimsDir, `${runId}.lock`)
+  const alreadyRecorded = () => new Error(`${attestation} already recorded a run: attest the next run into a new directory`)
+
+  if (existsSync(claimPath)) throw alreadyRecorded()
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      writeFileSync(lockPath, `${JSON.stringify({ pid: process.pid, target, run_id: runId })}\n`, { mode: 0o600, flag: "wx" })
+      return { claimPath, lockPath }
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error
+      let existing = null
+      try {
+        existing = JSON.parse(readFileSync(lockPath, "utf8"))
+      } catch {
+        existing = null
+      }
+      if (existing?.pid && pidAlive(existing.pid)) {
+        throw new Error(`${attestation} is already being recorded by process ${existing.pid}`)
+      }
+      // Recover from a previous recorder that crashed mid-publish: commit claim only if THIS run published target.
+      if (existing?.target && existsSync(existing.target)) {
+        let publishedByRun = false
+        try {
+          publishedByRun = JSON.parse(readFileSync(existing.target, "utf8")).attestation_run_id === runId
+        } catch {
+          publishedByRun = false
+        }
+        if (publishedByRun) {
+          commitClaim(claimPath, existing.target)
+          try { unlinkSync(lockPath) } catch { /* already gone */ }
+          throw alreadyRecorded()
+        }
+      }
+      try { unlinkSync(lockPath) } catch { /* raced with another cleaner */ }
+    }
+  }
+  throw new Error(`${attestation} is already being recorded`)
+}
+
 // Files a run leaves in its evidence directory, oldest modification first.
 function evidenceFiles(dir) {
   const files = []
@@ -158,11 +299,21 @@ function staleEvidence(dir, kernel) {
   return evidenceFiles(dir).find(file => statSync(file).mtimeMs < since)
 }
 
-export function attest({ kernel, evidence, head, cell }, { exeOf, now = () => new Date() } = {}) {
+export function attest({ kernel, evidence, head, cell }, { root = defaultRoot(), exeOf, now = () => new Date() } = {}) {
   mkdirSync(evidence, { recursive: true })
   const target = join(evidence, ATTESTATION)
   if (existsSync(target)) throw new Error(`${target} already exists: each drill run attests into its own new evidence directory`)
-  const body = { type: "kernel-attestation", run_id: randomUUID(), head, cell, attested_at: now().toISOString(), kernel: inspectKernel(kernel, { exeOf }) }
+  const runToken = randomBytes(24).toString("hex")
+  const body = {
+    type: "kernel-attestation",
+    run_id: randomUUID(),
+    run_token_sha256: sha256(runToken),
+    store: canonicalPath(root),
+    head,
+    cell,
+    attested_at: now().toISOString(),
+    kernel: inspectKernel(kernel, { exeOf }),
+  }
   const stale = staleEvidence(evidence, body.kernel)
   if (stale) throw new Error(`${stale} predates the attested kernel process: each drill run attests into its own new evidence directory`)
   try {
@@ -171,24 +322,48 @@ export function attest({ kernel, evidence, head, cell }, { exeOf, now = () => ne
     if (error.code === "EEXIST") throw new Error(`${target} already exists: each drill run attests into its own new evidence directory`)
     throw error
   }
-  return { path: target, body }
+  return { path: target, body, runToken }
 }
 
-function drilledKernel(options, exeOf) {
-  if (options.kernel !== null) return { kernel: inspectKernel(options.kernel, { exeOf }), attestation: null }
+function drilledKernel(options, { exeOf, root, now, maxAgeMs }) {
+  if (options.kernel !== null) return { kernel: inspectKernel(options.kernel, { exeOf }), attestation: null, runId: null }
   const attestation = join(options.evidence, ATTESTATION)
   if (!existsSync(attestation)) throw new Error(`pass --kernel <pid> while the drill's kernel runs, or attest it at drill start into ${attestation}`)
   const saved = JSON.parse(readFileSync(attestation, "utf8"))
-  if (saved.type !== "kernel-attestation" || !saved.kernel?.source_commit || !saved.run_id) throw new Error(`${attestation} is not a kernel attestation`)
-  if (options.run !== saved.run_id) throw new Error(`${attestation} belongs to another run: pass --run with the run id its attest step printed, or attest this run into a new directory`)
-  if (saved.head !== options.head || saved.cell !== options.cell) throw new Error(`${attestation} attests ${saved.cell} on ${saved.head}, not ${options.cell} on ${options.head}`)
+  if (saved.type !== "kernel-attestation" || !saved.kernel?.source_commit || !saved.run_id || !saved.run_token_sha256 || !saved.store || !saved.attested_at) {
+    throw new Error(`${attestation} is not a kernel attestation`)
+  }
+  if (!digestMatches(options.run, saved.run_token_sha256)) {
+    throw new Error(`${attestation} belongs to another run: pass --run with the run token its attest step printed, or attest this run into a new directory`)
+  }
+  const expectedStore = canonicalPath(root)
+  if (saved.store !== expectedStore) {
+    throw new Error(`${attestation} is bound to store ${saved.store}, not ${expectedStore}`)
+  }
+  if (saved.head !== options.head || saved.cell !== options.cell) {
+    throw new Error(`${attestation} attests ${saved.cell} on ${saved.head}, not ${options.cell} on ${options.head}`)
+  }
+  const attestedMs = Date.parse(saved.attested_at)
+  const ageMs = now().getTime() - attestedMs
+  if (!Number.isFinite(attestedMs) || ageMs < -60_000 || ageMs > maxAgeMs) {
+    throw new Error(`${attestation} expired (${Math.round(ageMs / 60_000)} min old, max ${Math.round(maxAgeMs / 60_000)} min): run a fresh drill and attest it again`)
+  }
   const stale = staleEvidence(options.evidence, saved.kernel)
   if (stale) throw new Error(`${stale} predates the attested kernel process: the evidence must come from the attested run`)
-  return { kernel: saved.kernel, attestation }
+  return { kernel: saved.kernel, attestation, runId: saved.run_id }
 }
 
-export function record(options, { root = process.env.CHARIOX_LIVE_DRILLS_DIR || "/root/.chariox/dev/live-drills", now = () => new Date(), exeOf } = {}) {
-  const { kernel, attestation } = drilledKernel(options, exeOf)
+export function record(
+  options,
+  {
+    root = defaultRoot(),
+    now = () => new Date(),
+    exeOf,
+    maxAgeMs = ATTESTATION_MAX_AGE_MS,
+    writeRecord = writeOnce,
+  } = {},
+) {
+  const { kernel, attestation, runId } = drilledKernel(options, { exeOf, root, now, maxAgeMs })
   if (kernel.source_commit !== options.head) {
     throw new Error(`the drilled kernel (${kernel.path}) was built from ${kernel.source_commit}, not from the PR head ${options.head}; rebuild it from the head and run the drill again`)
   }
@@ -205,25 +380,36 @@ export function record(options, { root = process.env.CHARIOX_LIVE_DRILLS_DIR || 
     started: options.started,
     finished: now().toISOString(),
     evidence: { path: realpathSync(options.evidence), sha256: evidenceDigest(options.evidence) },
+    ...(runId ? { attestation_run_id: runId } : {}),
   }
   mkdirSync(dir, { recursive: true })
-  // Claim the attestation before publishing and give the claim back if publishing fails, so the two never disagree.
-  const claim = attestation && join(root, CLAIMS, JSON.parse(readFileSync(attestation, "utf8")).run_id)
-  if (claim) {
-    mkdirSync(join(root, CLAIMS), { recursive: true })
+
+  if (!attestation) {
     try {
-      writeFileSync(claim, `${target}\n`, { mode: 0o444, flag: "wx" })
+      writeRecord(target, body)
     } catch (error) {
-      if (error.code === "EEXIST") throw new Error(`${attestation} already recorded a run: attest the next run into a new directory`)
+      if (error.code === "EEXIST") throw new Error(`${target} already exists: a cell records once per head; push a new head or ask the coordinator for an override`)
       throw error
     }
+    return { path: target, body }
   }
+
+  // Two-phase crash-safe publish: hold a PID-checked lock, publish target, then commit the permanent claim.
+  // A crash before writeRecord leaves a reclaimable dead-PID lock; a crash after writeRecord commits the claim on recovery.
+  const { claimPath, lockPath } = acquireClaimLock(join(root, CLAIMS), runId, target, attestation)
   try {
-    writeOnce(target, body)
-  } catch (error) {
-    if (claim) unlinkSync(claim)
-    if (error.code === "EEXIST") throw new Error(`${target} already exists: a cell records once per head; push a new head or ask the coordinator for an override`)
-    throw error
+    if (existsSync(claimPath)) {
+      throw new Error(`${attestation} already recorded a run: attest the next run into a new directory`)
+    }
+    try {
+      writeRecord(target, body)
+    } catch (error) {
+      if (error.code === "EEXIST") throw new Error(`${target} already exists: a cell records once per head; push a new head or ask the coordinator for an override`)
+      throw error
+    }
+    commitClaim(claimPath, target)
+  } finally {
+    try { unlinkSync(lockPath) } catch { /* already gone */ }
   }
   return { path: target, body }
 }
@@ -231,8 +417,8 @@ export function record(options, { root = process.env.CHARIOX_LIVE_DRILLS_DIR || 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     if (process.argv[2] === "attest") {
-      const { path, body } = attest(parseAttestArgs(process.argv.slice(3)))
-      console.log(`live-drill attestation run ${body.run_id}: kernel pid ${body.kernel.pid} built from ${body.kernel.source_commit}: ${path}`)
+      const { path, body, runToken } = attest(parseAttestArgs(process.argv.slice(3)))
+      console.log(`live-drill attestation run ${runToken}: kernel pid ${body.kernel.pid} built from ${body.kernel.source_commit}: ${path}`)
     } else {
       const { path, body } = record(parseArgs(process.argv.slice(2)))
       console.log(`live-drill record ${body.verdict} ${body.repo}#${body.pr} ${body.head} ${body.cell}: ${path}`)
