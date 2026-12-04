@@ -1064,6 +1064,8 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once_as_a_
             notices[0]["payload"]["wait_work_id"], original_prompt,
             "the notice belongs to the cancelled wait's task"
         );
+        // The agent reads work as `work_id`, never as `task_id` (row 816).
+        assert!(notices[0]["payload"].get("task_id").is_none(), "{inbox}");
         let next_turn = f
             .state
             .owned
