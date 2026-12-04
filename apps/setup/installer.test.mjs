@@ -343,6 +343,82 @@ test("PC1 Setup refuses to select a managed Codex missing its bundled helpers", 
   assert.ok(!h.requests.includes("/codex.tgz"))
 })
 
+test("PC2 and PC4 Setup reports the real version for symlinked OpenCode CLIs including relative and chained symlinks", async t => {
+  for (const mode of ["single", "chained-relative", "target-dir-helper"]) {
+    const h = await providerHarness(t)
+    const targetDir = join(h.dir, "opt/opencode/bin")
+    await mkdir(targetDir, { recursive: true })
+    if (mode === "target-dir-helper") {
+      await h.writeExecutable(join(targetDir, "opencode-helper"), "3.1.4")
+      await writeFile(join(targetDir, "opencode"), "#!/bin/sh\nexec opencode-helper \"$@\"\n", { mode: 0o755 })
+    } else {
+      await h.writeExecutable(join(targetDir, "opencode-real"), "3.1.4")
+      await writeFile(join(targetDir, "opencode"), "#!/bin/sh\nexec \"${0%/*}/opencode-real\" \"$@\"\n", { mode: 0o755 })
+    }
+    await mkdir(h.localBin, { recursive: true })
+    const link = join(h.localBin, "opencode")
+    if (mode === "chained-relative") {
+      const hopDir = join(h.dir, "links")
+      await mkdir(hopDir, { recursive: true })
+      await symlink("../opt/opencode/bin/opencode", join(hopDir, "opencode-hop"))
+      await symlink("../../../links/opencode-hop", link)
+    } else {
+      await symlink(join(targetDir, "opencode"), link)
+    }
+    await installLocal(h.options)
+    const unit = await readFile(h.unit, "utf8")
+    assert.ok(unit.includes("CHARIOX_OPENCODE_BIN=" + link), `${mode}: service must keep selected symlink path`)
+    const line = h.notices.find(notice => notice.startsWith("OpenCode "))
+    assert.equal(line, `OpenCode 3.1.4: using ${link}`, `${mode}: expected real version instead of ${line}`)
+    assert.ok(!h.requests.includes("/opencode.tgz"), `${mode}: must not download OpenCode when symlinked install exists`)
+  }
+})
+
+test("PC2 Setup preserves argv[0] for multi-call shim symlinks when reading provider versions", async t => {
+  const h = await providerHarness(t)
+  await mkdir(h.localBin, { recursive: true })
+  const shim = join(h.localBin, "tool-shim")
+  await writeFile(shim, "#!/bin/sh\ncase \"${0##*/}\" in opencode) printf '3.2.0\\n' ;; *) printf '9.9.9\\n' ;; esac\n", { mode: 0o755 })
+  const link = join(h.localBin, "opencode")
+  await symlink("tool-shim", link)
+  await installLocal(h.options)
+  assert.equal(h.notices.find(notice => notice.startsWith("OpenCode ")), `OpenCode 3.2.0: using ${link}`)
+  assert.ok(!h.requests.includes("/opencode.tgz"))
+})
+
+test("PC2 Setup skips broken and looping symlinks cleanly and refuses them as explicit overrides", async t => {
+  for (const kind of ["broken", "loop"]) {
+    const h = await providerHarness(t)
+    await mkdir(h.localBin, { recursive: true })
+    const bad = join(h.localBin, "opencode")
+    if (kind === "broken") {
+      await symlink(join(h.dir, "missing/opencode"), bad)
+    } else {
+      const hop = join(h.localBin, "opencode-loop")
+      await symlink("opencode-loop", bad)
+      await symlink("opencode", hop)
+    }
+    const fallback = join(h.systemBin, "opencode")
+    await h.writeExecutable(fallback, "3.3.0")
+    await installLocal(h.options)
+    assert.equal(h.notices.find(notice => notice.startsWith("OpenCode ")), `OpenCode 3.3.0: using ${fallback}`)
+    assert.ok((await readFile(h.unit, "utf8")).includes("CHARIOX_OPENCODE_BIN=" + fallback))
+
+    const hOverride = await providerHarness(t)
+    await mkdir(hOverride.localBin, { recursive: true })
+    const badOverride = join(hOverride.localBin, "opencode")
+    if (kind === "broken") {
+      await symlink(join(hOverride.dir, "missing/opencode"), badOverride)
+    } else {
+      const hop = join(hOverride.localBin, "opencode-loop")
+      await symlink("opencode-loop", badOverride)
+      await symlink("opencode", hop)
+    }
+    hOverride.options.providerEnv.CHARIOX_OPENCODE_BIN = badOverride
+    await assert.rejects(installLocal(hOverride.options), /CHARIOX_OPENCODE_BIN must name an absolute executable path/)
+  }
+})
+
 test("MP-07 a user without a systemd user session is refused in plain words before anything is created", async t => {
   for (const action of ["install", "repair", "upgrade", "remove"]) {
     const h = await harness(t)
