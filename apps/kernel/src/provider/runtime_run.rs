@@ -475,6 +475,9 @@ impl RuntimeProviderRun {
     pub fn pty_target(&self) -> Option<&str> {
         self.pty_target.as_deref()
     }
+    pub(crate) fn clear_pty_target(&mut self) {
+        self.pty_target = None;
+    }
     pub fn pty_program(&self) -> Option<&str> {
         self.pty_program.as_deref()
     }

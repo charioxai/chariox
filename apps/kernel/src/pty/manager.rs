@@ -1641,6 +1641,12 @@ impl PtyManager {
         self.processes.contains_key(process_key)
     }
 
+    pub(crate) fn is_process_key_retiring(&self, process_key: &str) -> bool {
+        self.processes
+            .get(process_key)
+            .is_some_and(|process| process.retirement_requested)
+    }
+
     #[cfg(test)]
     pub(crate) fn hold_retirement_for_test(
         &mut self,

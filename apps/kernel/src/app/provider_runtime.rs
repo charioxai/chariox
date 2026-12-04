@@ -144,8 +144,9 @@ impl DaemonApp {
         let recipients = self
             .attachments
             .list_session_attachment_ids(&request_session_id);
-        let started = ProviderRunActivationState::start_provider_run_for_session(self, request)?;
-        let run = if workflow_tools_enabled {
+        let mut started =
+            ProviderRunActivationState::start_provider_run_for_session(self, request)?;
+        let mut run = if workflow_tools_enabled {
             self.providers.enable_workflow_tools(started.run.id())?
         } else {
             started.run.clone()
@@ -175,6 +176,8 @@ impl DaemonApp {
             }),
         );
         if run.endpoint_mode() == AgentEndpointMode::Managed {
+            run = self.detach_from_retiring_pty_target(run)?;
+            started.run = run.clone();
             if let Err(error) = ProviderLaunchProcessRuntime::new(self)
                 .spawn_for_launch_with_credentials(&run, &started.provider_credential_env)
             {
@@ -585,6 +588,9 @@ impl DaemonApp {
             if workflow_tools_enabled {
                 run = self.providers.enable_workflow_tools(run.id())?;
             }
+            if run.endpoint_mode() == AgentEndpointMode::Managed {
+                run = self.detach_from_retiring_pty_target(run)?;
+            }
             self.update_provider_run_projection(run.clone());
             if run.endpoint_mode() == AgentEndpointMode::Managed {
                 ProviderLaunchProcessRuntime::new(self)
@@ -606,6 +612,29 @@ impl DaemonApp {
                 Err(error)
             }
         }
+    }
+
+    /// A synchronous replacement (substitute swap, workflow context flush,
+    /// settings/env refresh) cannot wait under the app lock for an old process
+    /// on the same shared PTY target to finish retiring. Try one non-blocking
+    /// retirement pass; if the old process is still shutting down, detach this
+    /// new run onto its own per-run target (`run.id()`) so it never joins or
+    /// collides with the retiring process.
+    fn detach_from_retiring_pty_target(
+        &mut self,
+        run: RuntimeProviderRun,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        let Some(target) = run.pty_target() else {
+            return Ok(run);
+        };
+        if !self.pty.is_process_key_retiring(target) {
+            return Ok(run);
+        }
+        ProviderProcessTracker::new(self).finish_pending_retirements();
+        if !self.pty.is_process_key_retiring(target) {
+            return Ok(run);
+        }
+        self.providers.clear_pty_target(run.id())
     }
 
     /// Applies the provider handshake of a detached launch: the run goes live for its agent, or
