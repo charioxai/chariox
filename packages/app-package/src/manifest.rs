@@ -119,6 +119,19 @@ pub struct Capabilities {
     /// Only the App world 1.1.0 has the import that uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceAccess>,
+    /// Voice capabilities the App requires (for example `duplex`). Omitted when
+    /// empty so manifests without voice requirements stay byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voice: Vec<VoiceCapability>,
+}
+
+/// Orthogonal voice capabilities a provider can advertise and an App can require.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceCapability {
+    Listen,
+    Speak,
+    Duplex,
 }
 
 /// The git actions an App may take in a worktree. They run as the owner's
@@ -297,6 +310,7 @@ impl Capabilities {
         unique(&self.external_files)?;
         unique(&self.workflows)?;
         unique(&self.agents)?;
+        unique(&self.voice)?;
         if self.connections.len() > 8 {
             return Err(invalid_manifest("too many connection declarations"));
         }
