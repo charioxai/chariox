@@ -3,6 +3,7 @@ import { captureBackgroundRenderer } from './kernel-browser-background.mjs';
 import { AppTabs } from './browser-controller-apps.mjs';
 import { HostDownloads } from "./kernel-browser-downloads.mjs";
 import { BrowserHeaderState } from "./kernel-browser-header.mjs";
+import { TabHistoryRegistry } from "./kernel-browser-history.mjs";
 import {resolveDisplayTarget,nativeStateObservationOptions} from './kernel-browser-display-document.mjs';
 import { restoreCardFrames } from './kernel-browser-card-frame.mjs';
 import { rememberCardReferences, resolveCardRegion, forgetCardAnchor } from './kernel-browser-card-region.mjs';
@@ -194,7 +195,12 @@ export class KernelBrowserHost {
     this.downloads = new HostDownloads({
       ownerRoot: root, notify: () => this.stateSignal.notify(), completed: () => this.downloadSignal.notify(),
     });
-    this.header = new BrowserHeaderState(() => this.stateSignal.notify());
+    this.tabHistory = new TabHistoryRegistry();
+    this.header = new BrowserHeaderState(() => this.stateSignal.notify(), {
+      tabHistory: this.tabHistory,
+      isDeferred: tabId => this.webBotAuthRestoreUrls.has(tabId),
+      onHistoryChanged: () => { if (!this.restoring && this.browser) void this.save().catch(() => {}); },
+    });
     this.mirror = new MirrorService(this);
     this.protection = { values: [], targets: [], unknown: false };
     // MP-08/MP-11: desktop consumers place CDP protection regions on X11 pixels.
@@ -248,7 +254,15 @@ export class KernelBrowserHost {
         const projectId = this.webBotAuthProjects.get(tab_id) ?? deferred?.projectId;
         const restoreUrl = deferred?.url ?? url;
         const safeUrl = redactObservation(restoreUrl, this.protection.values) === restoreUrl ? restorationUrl(restoreUrl) : "about:blank";
-        return { tab_id, url: safeUrl, ...(opener && opener !== tab_id ? { opener_tab_id: opener } : {}), ...(projectId ? { web_bot_auth: true, web_bot_auth_project_id: projectId } : {}) };
+        const serializedHistory = this.tabHistory.serialize(tab_id, safeUrl, this.protection.values);
+        return {
+          tab_id,
+          url: serializedHistory.url,
+          ...(serializedHistory.back.length ? { history_back: serializedHistory.back } : {}),
+          ...(serializedHistory.forward.length ? { history_forward: serializedHistory.forward } : {}),
+          ...(opener && opener !== tab_id ? { opener_tab_id: opener } : {}),
+          ...(projectId ? { web_bot_auth: true, web_bot_auth_project_id: projectId } : {}),
+        };
       }) };
     // App intent remains kernel-owned; only its origin selects the restored view.
     data.app_origins = [...new Set([
@@ -320,7 +334,7 @@ export class KernelBrowserHost {
     if(this.displayTeardownErrors.length)throw new AggregateError(this.displayTeardownErrors.splice(0),'MD-DISPLAY: owned display teardown failed');
     this.backgroundHolds.clear();this.personInputAt.clear();
     clearInterval(this.spinner);this.spinner=null;this.agentBusy.clear();clearInterval(this.keepTimer);this.keepTimer=null;this.frozen=null;
-    this.tabs.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
+    this.tabs.clear();this.tabHistory.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
     this.popupEvidence.clear();
     this.observed = ++this.observations;
     this.observedDocuments.clear();
@@ -387,6 +401,7 @@ export class KernelBrowserHost {
         const defer = tab.web_bot_auth === true && typeof tab.web_bot_auth_project_id === "string" && url !== "about:blank";
         if (defer) this.webBotAuthProjects.set(tab.tab_id, tab.web_bot_auth_project_id);
         if (typeof tab.opener_tab_id === "string" && tab.opener_tab_id.startsWith("host-tab-")) this.restoredOpeners.set(tab.tab_id, tab.opener_tab_id);
+        this.tabHistory.restoreTab(tab.tab_id, tab);
         await this.createTab(defer ? "about:blank" : url, tab.tab_id, {
           signal,
           background: true,
@@ -666,9 +681,28 @@ export class KernelBrowserHost {
   resetBrowser(browser, label) {
     return this.serial(async () => { if (!this.isBrowserLive(browser)) return; lifecycleLog(label); await this.stopNow({ recovering: true }); });
   }
+  async snapshotTabHistories() {
+    const browser = this.browser;
+    if (!browser) return;
+    await Promise.allSettled([...this.tabs.values()].map(async tab => {
+      const { connection, sessionId } = await browser.resolvePageTarget(tab.target_id);
+      const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
+      const deferred = this.webBotAuthRestoreUrls.has(tab.tab_id);
+      if (!deferred) {
+        const current = Array.isArray(history?.entries) && Number.isInteger(history.currentIndex)
+          ? history.entries[history.currentIndex] : null;
+        if (typeof current?.url === "string" && current.url) tab.url = current.url;
+      }
+      this.tabHistory.observe(tab.tab_id, history, { deferred });
+    }));
+  }
   async stopNow({ recovering = false, preserveDesktop = false } = {}) {
     lifecycleLog(recovering ? 'browser_stop recovering' : 'browser_stop');
     if (!recovering) this.recovery?.stop();
+    if (this.browser && this.tabs.size > 0 && !this.restoring && this.isBrowserLive()) {
+      await withinMs(this.snapshotTabHistories(), 500);
+      await this.save().catch(() => {});
+    }
     this.busyInputs.retireAll(); // a stopped browser is not relaunched by an input that waited for its renderer
     await this.desktopDisplay.close();
     await Promise.all([...this.displays.values()].map(stream=>this.removeDisplay(stream)));
@@ -823,6 +857,7 @@ export class KernelBrowserHost {
     }
     for (const target of [...this.backgroundHolds.keys()]) if (![...this.tabs.values()].some(tab => tab.target_id === target)) void this.releaseBackground(target);
     for (const id of [...this.personInputAt.keys()]) if (!this.tabs.has(id)) this.personInputAt.delete(id);
+    this.tabHistory?.prune(this.tabs.keys());
     // A surviving Tab keeps its committed page size; only retired Tabs drop theirs.
     for (const map of [this.layouts, this.layoutRevisions]) for (const id of [...map.keys()]) if (!this.tabs.has(id)) map.delete(id);
     // A Tab that opened in the resized window is laid out at the window's size, not the canonical one.
@@ -901,6 +936,7 @@ export class KernelBrowserHost {
     const { targetId } = await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) });
     if (browser !== this.browser) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
     this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "" });
+    this.tabHistory.noteTabCreated(tabId, targetUrl);
     if (deferredRestore) this.webBotAuthRestoreUrls.set(tabId, { url: deferredRestore, projectId: webBotAuthProjectId });
     this.downloads.bind(this.tabs.get(tabId), downloadSession);
     this.observed = ++this.observations;
@@ -930,6 +966,7 @@ export class KernelBrowserHost {
     }
     const connection = await this.browser.ensureConnection();
     const sessionId = await this.browser.ensureTargetSession(connection, tab.target_id);
+    this.tabHistory.noteTabCreated(tabId, deferred.url);
     await connection.send("Page.navigate", { url: deferred.url }, sessionId);
     this.webBotAuthRestoreUrls.delete(tabId);
     tab.url = deferred.url;
@@ -1325,7 +1362,7 @@ export class KernelBrowserHost {
       // The closed Tab can no longer be restored as the selection (MP-08/MP-10).
       const intent = this.pendingActive, origin = appRestoreOrigin(tab.url);
       if (intent && (intent.tab_id === tab.tab_id || (origin && intent.app_origin === origin))) this.pendingActive = null;
-      this.mirror.removeTab(tab.tab_id);this.layouts.delete(tab.tab_id);this.layoutRevisions.delete(tab.tab_id);
+      this.mirror.removeTab(tab.tab_id);this.tabHistory.delete(tab.tab_id);this.layouts.delete(tab.tab_id);this.layoutRevisions.delete(tab.tab_id);
       for (const [id, stream] of this.displays) if (stream.tab_id === tab.tab_id && !['browser_chrome', 'browser_auxiliary', 'browser_window'].includes(stream.regionTarget?.kind)) { await stream.close(); this.displays.delete(id); }
       await this.closeCompositors(tab.tab_id);if(this.foreground.tab===tab.tab_id)this.foreground.reset();
       this.sampleLanes.delete(tab.tab_id);
@@ -1373,6 +1410,8 @@ export class KernelBrowserHost {
       }
       const navigated = await this.browser.navigate({ ...binding, url: navigationUrl(command.url) }, { signal });
       this.webBotAuthRestoreUrls.delete(tab.tab_id);
+      this.tabHistory.noteExplicitNavigate(tab.tab_id);
+      this.header.invalidate(tab.tab_id);
       // MP-08/MP-10: answer at commit, like a browser's address bar; the page loads
       // into attached views and later state reads reconcile its title.
       if (navigated?.download_started) return this.observe(this.tabState(), null, scope);
@@ -1472,7 +1511,7 @@ export class KernelBrowserHost {
           const dispatch = async (inputTimestamp, inputToken) => {
             await this.paymentActions.beforeInput(this.browser, tab, command);
             if (command.input.kind !== "scroll") await this.tabGroups?.openingInput?.(tab.target_id, Boolean(agentRequest));
-            return this.popupEvidence.capture(this.browser, tab, popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), nativeWheel, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal) }));
+            return this.popupEvidence.capture(this.browser, tab, popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), nativeWheel, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal), navigateHistory: (direction, context) => this.tabHistory.navigateHistory(tab.tab_id, direction, { ...context, deferred: this.webBotAuthRestoreUrls.has(tab.tab_id) }) }));
           };
           const result = app && agentRequest
             ? await this.browser.appTabs.input(app, scope.startsWith('agent:') ? scope.slice(6) : null, dispatch)
@@ -1508,7 +1547,9 @@ export class KernelBrowserHost {
       if(command.input.kind === 'scroll')this.scrolling.set(tab.tab_id,{document_id:tab.document_id,until:performance.now()+400});
       // MP-08/MP-10: a person's wheel cannot add, close or retarget a Tab; the state events and the next state read do.
       // A viewer's key is the same: no input-lane reconcile (the lane serializes the next key behind it).
-      if (['scroll', 'key'].includes(command.input.kind) && command._display_input === true) return this.observe(this.tabState(), null, scope);
+      const historyKey = command.input.kind === 'key' && ['BrowserBack', 'BrowserForward'].includes(command.input.key);
+      if (historyKey) this.header.invalidate(tab.tab_id);
+      if (['scroll', 'key'].includes(command.input.kind) && command._display_input === true && !historyKey) return this.observe(this.tabState(), null, scope);
       // B3-perf: a hover move cannot open, close or retarget a Tab either (up to one per frame while the pointer moves).
       if (hoverMove(command)) return this.observe(this.tabState(), null, scope);
       // The page acknowledged this input: a timeout of the observation that follows never makes it replayable.
