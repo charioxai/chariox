@@ -960,7 +960,7 @@
   },
   {
     "name": "agent.setting",
-    "description": "Change one setting of an agent, as its settings menu does: provider, account, model, variant (effort), mode or permissions. value is one of the choices the menu offers (its value or its label); a change made while the agent works applies after its turn. room is an id or a name, agent an id or a name in that Room; machine is a kernel id or name.",
+    "description": "Change one setting of an agent, as its settings menu or prompt bar does: provider, account, model, variant (effort), mode, permissions, worktree or machine. value is one of the choices the menu offers (its value or its label); a change made while the agent works applies after its turn. room is an id or a name, agent an id or a name in that Room; machine is a kernel id or name.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -987,7 +987,9 @@
             "model",
             "effort",
             "mode",
-            "permissions"
+            "permissions",
+            "worktree",
+            "machine"
           ]
         },
         "value": {
@@ -2064,6 +2066,617 @@
         },
         "force": {
           "type": "boolean"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "interaction.answer",
+    "description": "Answer a waiting question, permission or operation status card in a Room, as its choice button or inline reply does. Vault unlock, passkey, payment, secret reply and local file-picker prompts stay person-only and are refused.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "interaction": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "choice": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "reply": {
+          "type": "string",
+          "maxLength": 4000
+        }
+      },
+      "required": [
+        "room",
+        "interaction",
+        "choice"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.sudo",
+    "description": "Revoke an active sudo window or task kernel access grant in a Room, as its Revoke button does. Extending a sudo window requires the person and is refused.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "entry_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "revoke",
+            "extend"
+          ]
+        }
+      },
+      "required": [
+        "room",
+        "entry_id",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.retry",
+    "description": "Retry reconnecting a Room whose connection was lost, as the Retry button in the agent pane does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "agent.scroll",
+    "description": "Scroll the focused agent pane to the latest output or the previous prompt, as its Jump to latest and Previous prompt buttons do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "to": {
+          "type": "string",
+          "enum": [
+            "latest",
+            "previous_prompt"
+          ]
+        }
+      },
+      "required": [
+        "to"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "agent.continue",
+    "description": "Continue a failed retryable turn in the focused agent pane, as the Continue button in the transcript does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "agent.plan",
+    "description": "Copy, save or implement the latest proposed plan card in the focused agent pane, as its Copy, Save and Implement buttons do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "copy",
+            "save",
+            "implement"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "agent.usage_limit",
+    "description": "Record a usage-limit decision for a stopped agent in a Room, as the usage-limit stripe buttons do. account is required when action is continue_on.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "resume_when_back",
+            "not_now",
+            "cancel",
+            "continue_on"
+          ]
+        },
+        "account": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "room",
+        "agent",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "agent.queue",
+    "description": "Steer, edit or remove a queued prompt for an agent in a Room, as the queued-prompt row controls do. text is required when action is edit.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "prompt_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "steer",
+            "cancel",
+            "edit"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16000
+        }
+      },
+      "required": [
+        "room",
+        "agent",
+        "prompt_id",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "agent.trigger",
+    "description": "Enable, disable or delete an agent trigger in a Room, as the trigger row's Turn on/off and Delete buttons do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "trigger_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "enable",
+            "disable",
+            "delete"
+          ]
+        }
+      },
+      "required": [
+        "room",
+        "trigger_id",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.job",
+    "description": "Show a queued or running Room process in Machines, run it on a remote VM, or stop it, as the process stripe buttons do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "process_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "show_in_machines",
+            "run_remotely",
+            "stop"
+          ]
+        }
+      },
+      "required": [
+        "room",
+        "process_id",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "workflow.run_action",
+    "description": "Open, retry or acknowledge a workflow run stripe in a Room, as the workflow stripe's Open run, Retry and OK buttons do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "workflow": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "open",
+            "retry",
+            "acknowledge"
+          ]
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "endpoint_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "prompt": {
+          "type": "string",
+          "maxLength": 4000
+        }
+      },
+      "required": [
+        "room",
+        "workflow",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "agent.reparent",
+    "description": "Move a sub-agent under another agent in its Room, or make it a Room agent of its own when parent is omitted.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "parent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "room",
+        "agent"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "agent.sub_agents",
+    "description": "Open or close the sub-agents list dialog in the focused agent pane, as the sub-agents stripe does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "open": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "agent.wait_cancel",
+    "description": "Cancel a waiting agent's wait (by task_id and started_at_ms) or one wake event (by wake_id) in a Room, as the wait row's Remove button does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "task_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "started_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wake_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "room"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.offer",
+    "description": "Copy offered clipboard text or dismiss an App offer notice in the focused agent pane.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "copy",
+            "dismiss"
+          ]
+        },
+        "notice": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "pane.disclosure",
+    "description": "Expand, collapse or toggle a tool call, call run, wait list or truncated code block in the focused agent pane.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "expand",
+            "collapse",
+            "toggle"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "pane.copy",
+    "description": "Copy a code or output block from the focused agent pane to the clipboard, as its Copy button does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "pane.image_preview",
+    "description": "Open, navigate, toggle 100%/fit zoom or close an image preview in the focused agent pane.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "open",
+            "close",
+            "previous",
+            "next",
+            "toggle_zoom"
+          ]
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [
