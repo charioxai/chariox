@@ -7,9 +7,24 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Fixture, until } from './fixture.mjs'
 
+const json = result => { try { return JSON.parse(result.stdout) } catch { return null } }
+
+export function assertTerminalRemoved(listed, id) {
+  assert.equal(listed.code, 0, `terminal list failed (code ${listed.code}): ${listed.stderr ?? ''}`)
+  const parsed = json(listed)
+  assert.ok(Array.isArray(parsed?.terminals), `terminal list did not return a terminals array: ${listed.stdout}`)
+  assert.equal(
+    parsed.terminals.some(t => t?.terminal_id === id),
+    false,
+    `the reader asked past the end it was told: terminal ${id} must be gone`,
+  )
+}
+
+async function main() {
 const envPath = name => path.resolve(process.env[`CHARIOX_EXEC_${name}`])
 
 const fixture = new Fixture({
@@ -32,7 +47,6 @@ function native(args) {
   return child
 }
 const run = async args => native(args).finished
-const json = result => { try { return JSON.parse(result.stdout) } catch { return null } }
 const terminal = (verb, id, ...rest) => ['terminal', verb, '--kernel', fixture.target, '--terminal', id, ...rest]
 const exitCodeOf = page => page?.terminal?.status?.state === 'ended' ? page.terminal.status.outcome.exit_code : undefined
 
@@ -110,11 +124,16 @@ try {
     assert.equal((await readFile(started, 'utf8')).split('\n').filter(Boolean).length, 1, 'the command ran once')
     const listed = await run(['terminal', 'list', '--kernel', fixture.target])
     evidence.terminals_after = listed.stdout.trim().slice(0, 400)
-    assert.doesNotMatch(listed.stdout, new RegExp(id), 'the reader asked past the end it was told: the terminal is gone')
+    assertTerminalRemoved(listed, id)
     return { exit: exitCodeOf(page), ...evidence }
   })
 
   if (results.some(row => row.status !== 'PASS')) process.exitCode = 1
 } finally {
   await fixture.cleanup()
+}
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main()
 }
