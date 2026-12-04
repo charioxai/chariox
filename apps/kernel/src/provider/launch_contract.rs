@@ -32,11 +32,8 @@ pub(super) fn default_provider_owner_user_id() -> String {
     DEFAULT_LOCAL_USER_ID.to_string()
 }
 
-const EXTERNAL_PROVIDER_SESSION_PROVIDERS: &[&str] =
-    &["codex", "claude", "opencode", "antigravity"];
-
 pub fn external_provider_session_providers() -> &'static [&'static str] {
-    EXTERNAL_PROVIDER_SESSION_PROVIDERS
+    &super::PROVIDER_IDS
 }
 
 pub fn canonical_external_provider_session_id(
@@ -100,10 +97,7 @@ pub fn provider_resume_failure_notice(provider: &str, provider_session_id: &str)
 }
 
 pub fn provider_uses_inferred_runtime_mcp_binding(provider: &str) -> bool {
-    matches!(
-        provider.trim().to_ascii_lowercase().as_str(),
-        "claude" | "codex" | "opencode" | "antigravity"
-    )
+    super::provider_descriptor(provider.trim().to_ascii_lowercase().as_str()).is_some()
 }
 
 pub fn default_provider_control_capabilities(

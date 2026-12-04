@@ -127,7 +127,7 @@ pub(crate) fn classify_provider_terminal_failure_text(
     adapter_key: &str,
     text: &str,
 ) -> Option<String> {
-    if !matches!(adapter_key, "claude" | "codex" | "opencode" | "antigravity") {
+    if super::provider_descriptor(adapter_key).is_none() {
         return None;
     }
     if super::renewal_failure::renewal_failed(adapter_key, text) {

@@ -729,7 +729,7 @@ fn prompt_setting_metadata(template_id: &str) -> PromptSettingMetadata {
         title,
         scope,
         audience,
-        provider_applicability: &["codex", "claude", "opencode", "antigravity"],
+        provider_applicability: &crate::provider::PROVIDER_IDS,
         editable: !protected,
         protected,
     }
