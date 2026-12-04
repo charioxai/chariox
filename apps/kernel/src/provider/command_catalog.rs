@@ -50,7 +50,13 @@ pub struct ProviderCommandCatalog {
 }
 
 pub fn default_provider_command_catalogs() -> BTreeMap<String, ProviderCommandCatalog> {
-    super::PROVIDERS
+    provider_command_catalogs_from(&super::PROVIDERS)
+}
+
+pub(crate) fn provider_command_catalogs_from(
+    providers: &[super::ProviderDescriptor],
+) -> BTreeMap<String, ProviderCommandCatalog> {
+    providers
         .iter()
         .map(|descriptor| {
             (
