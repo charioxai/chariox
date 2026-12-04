@@ -340,6 +340,12 @@ impl KernelRuntimeOwnedState {
         // No profile can run: the entry waits for one, with the configured
         // account's own reason, instead of failing at its credentials.
         let Some(index) = index else {
+            let attachments = self
+                .attachment_store
+                .list_session_attachment_ids(agent.session_id());
+            for notice in notices {
+                self.record_notice(agent.session_id(), None, attachments.clone(), notice);
+            }
             return Err(refusal);
         };
         let profile = agent.substitutes()[index].clone();

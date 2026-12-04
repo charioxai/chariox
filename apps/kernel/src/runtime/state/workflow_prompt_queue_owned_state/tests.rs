@@ -2721,6 +2721,51 @@ fn workflow_entry_with_every_profile_exhausted_waits_and_does_not_fail() {
     assert_eq!(waiting, 1, "one notice per state change, not one per retry");
 }
 
+#[test]
+fn workflow_entry_refusal_records_skip_notices_when_no_substitute_can_run() {
+    let (runtime, session, _workflow, _endpoint, _root) = runtime_with_idle_workflow();
+    exhaust_workflow_agent(&runtime, &session, &[]);
+    let agent_id = runtime.owned.agent_store.get_session_agents(&session)[0]
+        .id()
+        .to_string();
+    runtime
+        .owned
+        .agent_store
+        .add_agent_substitute(
+            &agent_id,
+            crate::agent::AgentSubstituteProfile::new("dev-stub", "remote-substitute", None)
+                .with_kernel_id(Some("another-kernel".into())),
+        )
+        .unwrap();
+    let agent = runtime.owned.agent_store.get_agent(&agent_id).unwrap();
+
+    let refusal = runtime
+        .owned
+        .admission_launch_profile(agent, Some("node-run-1"))
+        .expect_err("no substitute can run: the primary refusal is the answer");
+    assert!(matches!(
+        refusal,
+        DaemonError::ProviderProfileRefused {
+            reason: crate::error::ProviderProfileRefusal::UsageExhausted,
+            ..
+        }
+    ));
+    let notices: Vec<_> = runtime
+        .owned
+        .terminal_stream
+        .notice_records()
+        .into_iter()
+        .map(|notice| notice.message)
+        .collect();
+    let expected_prefix = format!("Skipping substitute 1 for agent `{agent_id}`:");
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.starts_with(&expected_prefix)),
+        "skip reasons must be recorded before returning the refusal: {notices:?}"
+    );
+}
+
 // S5: a template's profile edit reaches the copy that still holds a run.
 mod admission_substitute {
     use super::*;
