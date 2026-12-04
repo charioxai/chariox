@@ -60,19 +60,25 @@ fn an_agent_hides_a_finished_or_errored_agent_and_the_lists_leave_it_out() {
 }
 
 async fn hides_finished_and_errored() {
-    let world = world("owner-hide-finished").await;
-    // s finished its turn (idle, no prompt); b's turn errored.
-    world
-        .app
-        .lock()
-        .await
-        .agents()
-        .set_agent_state(&world.ids["b"], AgentState::Error)
-        .unwrap();
-    for who in ["s", "b"] {
+    let mut world = world("owner-hide-finished").await;
+    // Room agents of an ended run: `old` finished (idle, no prompt), `broken` errored.
+    for (alias, state) in [("old", AgentState::Idle), ("broken", AgentState::Error)] {
+        let mut app = world.app.lock().await;
+        let agent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(CreateAgentRequest::new(&world.room, "dev-stub").with_alias(alias))
+            .unwrap();
+        app.agents().set_agent_state(agent.id(), state).unwrap();
+        drop(app);
+        world.ids.insert(alias, agent.id().to_owned());
+    }
+    for who in ["old", "broken"] {
         let id = world.ids[who].clone();
         let hidden = room_command(&world, "a", &format!("agent hide {who}")).await;
         assert!(hidden.ok, "{hidden:?}");
+        assert_eq!(
+            hidden.payload["response"]["type"], "AgentHidden",
+            "{hidden:?}"
+        );
         assert_eq!(hidden.payload["response"]["agent"]["id"], id, "{hidden:?}");
         assert!(hidden_in_room(&world, who).await, "{who} is hidden");
 
@@ -92,28 +98,39 @@ async fn hides_finished_and_errored() {
         .await;
         assert!(read.ok, "a hidden agent stays readable: {read:?}");
     }
+    // A finished child the caller spawned is put away the same way.
+    let hidden = room_command(&world, "a", "agent hide s").await;
+    assert!(hidden.ok, "{hidden:?}");
+    assert_eq!(
+        listed(&session_agents(&world, false).await, &world.ids["s"]),
+        None
+    );
+    assert_eq!(
+        listed(&session_agents(&world, true).await, &world.ids["s"]),
+        Some(true)
+    );
     // Agents nobody hid stay in the default lists.
-    for stays in ["a", "d", "peer"] {
+    for stays in ["a", "b", "d", "peer"] {
         assert_eq!(
             listed(&session_agents(&world, false).await, &world.ids[stays]),
             Some(false)
         );
     }
 
-    let shown = room_command(&world, "a", "agent show s").await;
+    let shown = room_command(&world, "a", "agent show old").await;
     assert!(shown.ok, "{shown:?}");
-    assert!(!hidden_in_room(&world, "s").await);
+    assert!(!hidden_in_room(&world, "old").await);
     assert_eq!(
-        listed(&session_agents(&world, false).await, &world.ids["s"]),
+        listed(&session_agents(&world, false).await, &world.ids["old"]),
         Some(false)
     );
     assert_eq!(
-        listed(&agent_list(&world, "agent list").await, &world.ids["s"]),
+        listed(&agent_list(&world, "agent list").await, &world.ids["old"]),
         Some(false)
     );
-    let unhidden = room_command(&world, "a", "agent unhide b").await;
+    let unhidden = room_command(&world, "a", "agent unhide broken").await;
     assert!(unhidden.ok, "{unhidden:?}");
-    assert!(!hidden_in_room(&world, "b").await);
+    assert!(!hidden_in_room(&world, "broken").await);
 }
 
 #[test]
