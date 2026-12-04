@@ -23,7 +23,7 @@ use crate::provider::{
 use crate::runtime::bounded_process::BoundedChildExt as _;
 
 use super::{
-    antigravity_acp_profile_args, antigravity_base_process_env, antigravity_provider_env_remove,
+    antigravity_acp_profile_args, antigravity_acp_profile_env, antigravity_provider_env_remove,
     resolve_antigravity_executable, ANTIGRAVITY_GEMINI_DIR_ENV,
 };
 
@@ -147,16 +147,17 @@ pub fn logout_antigravity(
 
     stop_probe_child(&mut child);
 
-    // Also remove any isolated profile token file if present.
+    // Also remove any isolated profile file-storage auth files if present.
     if let Some(gemini_dir) = environment
         .get(ANTIGRAVITY_GEMINI_DIR_ENV)
         .map(String::as_str)
         .filter(|dir| !dir.is_empty())
     {
-        let token_path = std::path::Path::new(gemini_dir)
-            .join(super::ANTIGRAVITY_APP_DATA_DIR_NAME)
-            .join("acp_token.json");
-        let _ = std::fs::remove_file(token_path);
+        let app_data_dir =
+            std::path::Path::new(gemini_dir).join(super::ANTIGRAVITY_APP_DATA_DIR_NAME);
+        for relative in ["antigravity-oauth-token", "cache/acp-auth-state.json"] {
+            let _ = std::fs::remove_file(app_data_dir.join(relative));
+        }
     }
 
     result
@@ -287,16 +288,13 @@ fn probe_antigravity_acp(
 
         let result = session_response.get("result").unwrap_or(&Value::Null);
         let catalog = parse_antigravity_catalog_from_session(result, true);
-        let model_count = catalog
-            .all
-            .first()
-            .map(|provider| provider.models.len())
-            .unwrap_or(0);
         let auth_status = ProviderAuthStatus {
             provider: "antigravity".to_string(),
             account_profile: account_profile.to_string(),
             auth_state: "authenticated".to_string(),
-            identity_summary: Some(format!("Antigravity ({model_count} models available)")),
+            // A generic phrase is not an account identity. Treating it as one
+            // would collapse distinct Antigravity profiles during duplicate checks.
+            identity_summary: None,
             plan: None,
             detected_version,
             login_hint: None,
@@ -568,17 +566,7 @@ fn spawn_antigravity_probe_process(
     account_env: &BTreeMap<String, String>,
     operation: &'static str,
 ) -> Result<(Child, ChildStdin, Receiver<Value>), DaemonError> {
-    let mut env = antigravity_base_process_env();
-    env.extend(account_env.clone());
-    if let Some(gemini_dir) = account_env
-        .get(ANTIGRAVITY_GEMINI_DIR_ENV)
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|dir| !dir.is_empty())
-    {
-        env.insert("GEMINI_HOME".to_string(), gemini_dir.to_string());
-        env.insert("AGY_ACP_FORCE_FILE_STORAGE".to_string(), "1".to_string());
-    }
+    let env = antigravity_acp_profile_env(account_env);
 
     let args = antigravity_acp_profile_args(account_env);
     let mut command = Command::new(executable);

@@ -88,7 +88,8 @@ pub(crate) use account_credential::{
     validate_provider_account_credential_input, verify_account_login, CLAUDE_OAUTH_TOKEN_ENV,
 };
 pub(crate) use antigravity::{
-    antigravity_acp_login_args, antigravity_acp_profile_env, ANTIGRAVITY_GEMINI_DIR_ENV,
+    antigravity_acp_login_args, antigravity_acp_profile_env, antigravity_provider_env_remove,
+    ANTIGRAVITY_GEMINI_DIR_ENV,
 };
 pub use antigravity::{
     antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,

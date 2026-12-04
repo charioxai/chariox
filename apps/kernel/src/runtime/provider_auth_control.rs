@@ -445,6 +445,12 @@ pub(crate) async fn execute_get_provider_login_status_request(
             "Provider login timed out after 10 minutes.\n",
             now_ms,
         )?;
+        runtime_state.provider_login_process_store().set_message(
+            owner_user_id,
+            &request.login_id,
+            "Sign-in timed out. Please try again.",
+            now_ms,
+        )?;
         let login = runtime_state.provider_login_process_store().set_state(
             owner_user_id,
             &request.login_id,
@@ -711,6 +717,7 @@ pub(crate) async fn execute_get_provider_login_status_request(
         };
         let succeeded =
             provider_auth_process_succeeded(record.operation, authenticated, refresh_failed);
+        let now_ms = crate::session::unix_epoch_ms();
         if succeeded
             && record.operation == crate::runtime::state::ProviderAuthProcessOperation::Logout
         {
@@ -721,6 +728,30 @@ pub(crate) async fn execute_get_provider_login_status_request(
             let _ = runtime_state
                 .provider_account_profile_registry()
                 .mark_logged_out(owner_user_id, &record.provider, &record.account_profile);
+        } else if succeeded
+            && record.operation == crate::runtime::state::ProviderAuthProcessOperation::Login
+        {
+            if let Ok(profile) = runtime_state.provider_account_profile_registry().get(
+                owner_user_id,
+                &record.provider,
+                &record.account_profile,
+            ) {
+                let _ = runtime_state.clear_provider_account_sign_in_notice(&profile);
+            }
+        } else if !succeeded {
+            let message = if record.operation
+                == crate::runtime::state::ProviderAuthProcessOperation::Logout
+            {
+                "Sign-out could not finish. Please try again."
+            } else {
+                "Sign-in could not finish. Please try again."
+            };
+            runtime_state.provider_login_process_store().set_message(
+                owner_user_id,
+                &request.login_id,
+                message,
+                now_ms,
+            )?;
         }
         status = runtime_state.provider_login_process_store().set_state(
             owner_user_id,
@@ -730,7 +761,7 @@ pub(crate) async fn execute_get_provider_login_status_request(
             } else {
                 ProviderLoginProcessState::Failed
             },
-            crate::session::unix_epoch_ms(),
+            now_ms,
         )?;
         if succeeded {
             runtime_state
