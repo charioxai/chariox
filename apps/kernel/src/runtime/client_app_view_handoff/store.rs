@@ -126,6 +126,10 @@ impl HandoffStore {
     /// 3. If unseen: runs optional `validate_unseen` check (e.g. verifying a pinned `draft_ref`
     ///    for a `prepare_save`), then inserts either `Pending` (when `refuse_reason` is `None`)
     ///    or a durable `NotAdmitted { reason }` receipt retained for >= 24h.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit SQLite transaction inputs for dedupe-lookup-first mutation admission"
+    )]
     pub fn admit_or_dedupe_operation_checked<F>(
         &self,
         key: &OperationKey,

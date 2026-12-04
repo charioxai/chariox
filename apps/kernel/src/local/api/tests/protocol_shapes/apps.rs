@@ -14,6 +14,8 @@ fn app_installation_protocol_shapes_are_versioned_and_preserve_generations() {
         schema_version: 1,
         display_name: None,
         icon: None,
+        window_mode: None,
+        links: vec![],
     };
     let requests = vec![
         LocalDaemonRequest::ListAppInstallations(ListAppInstallationsRequest {
@@ -45,6 +47,8 @@ fn app_installation_protocol_shapes_are_versioned_and_preserve_generations() {
                 active_release: Some(release.clone()),
                 display_name: None,
                 icon: None,
+                window_mode: None,
+                links: vec![],
                 pending_generation: Some("9223372036854775806".into()),
                 admission_paused: false,
                 data_kept: true,
@@ -733,6 +737,8 @@ fn an_app_set_is_versioned_and_carries_no_app_data() {
                 schema_version: 1,
                 display_name: None,
                 icon: None,
+                window_mode: None,
+                links: vec![],
             },
             capabilities: serde_json::json!({"network": []}),
             automations: Vec::new(),
@@ -1123,6 +1129,8 @@ fn app_summaries_pin_the_signed_display_name_and_icon_fields() {
         schema_version: 1,
         display_name: Some("Todo list".into()),
         icon: Some("data:image/svg+xml;base64,PHN2Zy8+".into()),
+        window_mode: None,
+        links: vec![],
     };
     let installation = AppInstallationSummary {
         channel: chariox_app_runtime::installation::channel::InstallationChannel::Release,
@@ -1135,6 +1143,8 @@ fn app_summaries_pin_the_signed_display_name_and_icon_fields() {
         active_release: Some(release.clone()),
         display_name: release.display_name.clone(),
         icon: release.icon.clone(),
+        window_mode: None,
+        links: vec![],
         pending_generation: None,
         admission_paused: false,
         data_kept: false,
@@ -1157,6 +1167,59 @@ fn app_summaries_pin_the_signed_display_name_and_icon_fields() {
         "package_digest": format!("sha256:{:064x}", 1), "schema_version": 1
     });
     let release: AppReleaseSummary = serde_json::from_value(bare.clone()).unwrap();
-    assert!(release.display_name.is_none() && release.icon.is_none());
+    assert!(
+        release.display_name.is_none()
+            && release.icon.is_none()
+            && release.window_mode.is_none()
+            && release.links.is_empty()
+    );
     assert_eq!(serde_json::to_value(&release).unwrap(), bare);
+}
+
+#[test]
+fn app_summaries_round_trip_signed_window_mode_and_links() {
+    let links = vec![chariox_app_package::UiLinkPattern {
+        route: "/issues/:id".into(),
+        external: Some("https://github.com/*/*/issues/*".into()),
+        title: Some("GitHub Issue".into()),
+    }];
+    let release = AppReleaseSummary {
+        version: "1.0.0".into(),
+        publisher_id: "publisher".into(),
+        package_digest: format!("sha256:{:064x}", 2),
+        schema_version: 1,
+        display_name: Some("GitHub".into()),
+        icon: None,
+        window_mode: Some(chariox_app_package::WindowMode::Multiple),
+        links: links.clone(),
+    };
+    let installation = AppInstallationSummary {
+        channel: chariox_app_runtime::installation::channel::InstallationChannel::Release,
+        dev_room_id: None,
+        installation_id: "github".into(),
+        events: vec![],
+        standing_permissions: 0,
+        app_id: "com.chariox.github".into(),
+        generation: "1".into(),
+        active_release: Some(release.clone()),
+        display_name: release.display_name.clone(),
+        icon: None,
+        window_mode: release.window_mode,
+        links,
+        pending_generation: None,
+        admission_paused: false,
+        data_kept: false,
+    };
+    let json = serde_json::to_value(&installation).unwrap();
+    assert_eq!(json["window_mode"], "multiple");
+    assert_eq!(json["active_release"]["window_mode"], "multiple");
+    assert_eq!(json["links"][0]["route"], "/issues/:id");
+    assert_eq!(
+        json["links"][0]["external"],
+        "https://github.com/*/*/issues/*"
+    );
+    assert_eq!(
+        serde_json::from_value::<AppInstallationSummary>(json).unwrap(),
+        installation
+    );
 }

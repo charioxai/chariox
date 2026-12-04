@@ -166,6 +166,11 @@ impl KernelRuntimeState {
     }
 
     pub(super) fn forget_user_app_view(&self, owner: &str, id: &str) {
+        if let Some((binding, _)) = self.app_control().user_views().get(owner, id) {
+            if let Some(handoff) = self.app_control().handoff_handle().get_existing() {
+                let _ = handoff.unregister_open_view(owner, &binding.installation, id);
+            }
+        }
         if self.app_control().user_views().close(owner, id) {
             self.remember_user_app_tabs(owner);
         }

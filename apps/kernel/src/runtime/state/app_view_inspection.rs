@@ -29,6 +29,13 @@ impl KernelRuntimeState {
         {
             return self.inspect_user_browser_app(&owner, tab).await;
         }
+        if let Some(view_id) = request.target_id.as_deref() {
+            if let Some((_, view)) = self.app_control().user_views().get(&owner, view_id) {
+                if view.browser.is_none() {
+                    return self.inspect_native_user_app(&owner, view_id).await;
+                }
+            }
+        }
         let tab = match &request.target_id {
             Some(target) if !target.is_empty() && target.len() <= 256 => target.clone(),
             Some(_) => {
@@ -141,6 +148,44 @@ impl KernelRuntimeState {
         Ok(LocalDaemonResponse::AppViewInspected {
             installation_id: binding.installation.clone(),
             target_id: tab.into(),
+            generation: binding.generation.to_string(),
+            development,
+            catalog_json: serde_json::to_string(&catalog)
+                .map_err(|_| error("The App catalog could not be serialized; reload the view"))?,
+        })
+    }
+
+    async fn inspect_native_user_app(
+        &self,
+        owner: &str,
+        view_id: &str,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        if view_id.is_empty() || view_id.len() > 256 {
+            return Err(error("Invalid App target; reopen the view"));
+        }
+        let views = self.app_control().user_views();
+        let retained = views
+            .get(owner, view_id)
+            .filter(|(_, view)| view.browser.is_none())
+            .ok_or_else(|| error("The App view closed; reopen it"))?;
+        let (binding, _) = &retained;
+        let (development, declared) = self.check_inspected_release(None, binding).await?;
+        if views.get(owner, view_id).as_ref() != Some(&retained) {
+            return Err(error(
+                "The App view changed during inspection; retry /app actions",
+            ));
+        }
+        let catalog = ViewCatalog::from_native_release(
+            &declared,
+            serde_json::json!({
+                "ok": true,
+                "value": { "host": "client_native" },
+            }),
+        )
+        .map_err(error)?;
+        Ok(LocalDaemonResponse::AppViewInspected {
+            installation_id: binding.installation.clone(),
+            target_id: view_id.to_owned(),
             generation: binding.generation.to_string(),
             development,
             catalog_json: serde_json::to_string(&catalog)

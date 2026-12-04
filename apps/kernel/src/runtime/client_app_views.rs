@@ -38,8 +38,11 @@ impl Drop for Delivery {
         self.expiration.abort();
     }
 }
+type ChangeNotifier = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct HandoffSlot {
     db_path: Option<PathBuf>,
+    on_change: Option<ChangeNotifier>,
     state: Result<ClientAppViewHandoffCoordinator, String>,
 }
 
@@ -52,9 +55,14 @@ pub(crate) struct HandoffSlotHandle(Arc<Mutex<HandoffSlot>>);
 impl HandoffSlotHandle {
     pub(crate) fn from_result(
         db_path: Option<PathBuf>,
+        on_change: Option<ChangeNotifier>,
         state: Result<ClientAppViewHandoffCoordinator, String>,
     ) -> Self {
-        Self(Arc::new(Mutex::new(HandoffSlot { db_path, state })))
+        Self(Arc::new(Mutex::new(HandoffSlot {
+            db_path,
+            on_change,
+            state,
+        })))
     }
 
     pub(crate) fn get_or_reopen(&self) -> Result<ClientAppViewHandoffCoordinator, String> {
@@ -68,7 +76,10 @@ impl HandoffSlotHandle {
         if let Some(path) = slot.db_path.clone() {
             match HandoffStore::open(&path) {
                 Ok(store) => {
-                    let coordinator = ClientAppViewHandoffCoordinator::new(store);
+                    let mut coordinator = ClientAppViewHandoffCoordinator::new(store);
+                    if let Some(notifier) = slot.on_change.clone() {
+                        coordinator = coordinator.with_change_notifier(notifier);
+                    }
                     slot.state = Ok(coordinator.clone());
                     return Ok(coordinator);
                 }
@@ -103,7 +114,7 @@ impl Default for ClientAppViews {
             .map_err(|err| err.to_string());
         Self {
             views: Arc::new(Mutex::new(BTreeMap::new())),
-            handoff: HandoffSlotHandle::from_result(None, handoff),
+            handoff: HandoffSlotHandle::from_result(None, None, handoff),
         }
     }
 }
@@ -112,12 +123,29 @@ impl ClientAppViews {
     /// Opens the durable migration-exempt handoff store beside the kernel DB.
     /// Never silently falls back to volatile in-memory storage on failure.
     pub(crate) fn open_durable(db_path: &Path) -> Self {
+        Self::open_durable_with_notifier(db_path, None)
+    }
+
+    pub(crate) fn open_durable_with_notifier(
+        db_path: &Path,
+        on_change: Option<ChangeNotifier>,
+    ) -> Self {
         let handoff = HandoffStore::open(db_path)
-            .map(ClientAppViewHandoffCoordinator::new)
+            .map(|store| {
+                let coordinator = ClientAppViewHandoffCoordinator::new(store);
+                match on_change.clone() {
+                    Some(notifier) => coordinator.with_change_notifier(notifier),
+                    None => coordinator,
+                }
+            })
             .map_err(|err| err.to_string());
         Self {
             views: Arc::new(Mutex::new(BTreeMap::new())),
-            handoff: HandoffSlotHandle::from_result(Some(db_path.to_path_buf()), handoff),
+            handoff: HandoffSlotHandle::from_result(
+                Some(db_path.to_path_buf()),
+                on_change,
+                handoff,
+            ),
         }
     }
 

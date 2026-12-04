@@ -250,6 +250,11 @@ fn run_drill(stall: bool, browser: bool) {
                     view_id: view.view_id.clone(),
                     method: "echo".into(),
                     input: serde_json::json!({"text":"native"}),
+                    operation_id: None,
+                    scope_id: None,
+                    prepare_save: None,
+                    expected_state_revision: None,
+                    draft_ref: None,
                 });
                 assert!(matches!(
                     request(&router, "bob", call.clone()).await, Err(DaemonError::UserDomainRefused { reason: crate::error::UserDomainRefusalReason::NotGranted })
@@ -298,6 +303,7 @@ fn run_drill(stall: bool, browser: bool) {
                     cursor,
                     views,
                     interactions,
+                    ..
                 } = request(&router, "alice", snapshot()).await.unwrap()
                 else {
                     panic!("subscription");
@@ -1230,4 +1236,348 @@ async fn check_app_tab_restore(
         listed_views(router).await.is_empty(),
         "a closed App stays closed"
     );
+}
+
+#[test]
+fn native_user_app_view_handoff_protocol_and_inspection_end_to_end() {
+    std::thread::Builder::new()
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let scratch = Scratch(std::env::temp_dir().join(format!(
+                "chariox-handoff-e2e-{:016x}",
+                rand::random::<u64>()
+            )));
+            std::fs::create_dir(&scratch.0).unwrap();
+            let root = scratch.0.canonicalize().unwrap();
+            let mut config =
+                DaemonConfig::for_tests().with_session_history_root(root.join("history"));
+            config.user_config_path = root.join("config.toml");
+            config.local_socket_path = root.join("kernel.sock");
+            config.user_config.state.path = Some(root.join("state.db").display().to_string());
+            config.user_config.history.operational.path =
+                Some(root.join("events.db").display().to_string());
+            config.user_config.artifacts.operational.root =
+                Some(root.join("artifacts").display().to_string());
+            config.user_config.artifacts.operational.index_path =
+                Some(root.join("artifacts.db").display().to_string());
+            let app = DaemonApp::bootstrap(config).unwrap();
+            let store = app.durable_state_store();
+            let catalog = crate::durable_state::app_state::fixture_tool_catalog(&store);
+            let (bytes, publisher) = crate::durable_state::app_state::fixture_tool_package();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 2);
+            let fixture = Fixture::compile().unwrap();
+            let package = verify(
+                &bytes,
+                &VerificationPolicy::new(LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
+            )
+            .unwrap();
+            ReleaseStore::open_or_create(store.path())
+                .unwrap()
+                .stage(
+                    &package,
+                    &bytes,
+                    StageBudget {
+                        max_stage_bytes: 1024 * 1024,
+                        reserved_bytes: 1024 * 1024,
+                        host_reserve_bytes: 1024 * 1024,
+                    },
+                )
+                .unwrap();
+            let (process, observed) = fixture.spawn_blocking(Mode::ToolEcho, &package).unwrap();
+            let (starting, _events) = crate::runtime::app_worker::AppWorkerOwner::start_blocking(
+                process,
+                &package,
+                catalog,
+                Arc::new(RejectBroker),
+                PeerLimits::default(),
+                runtime.handle().clone(),
+            )
+            .unwrap();
+            let mut registered = starting
+                .await_registered_blocking(std::time::Duration::from_secs(3))
+                .unwrap();
+            let proof = store
+                .confirm_app_activation(
+                    "alice",
+                    registered.catalog().clone(),
+                    registered.take_activation_budget().unwrap(),
+                )
+                .unwrap();
+            let (worker, handle) = registered.activate_blocking(proof).unwrap();
+            router
+                .runtime_state
+                .app_control()
+                .publish_app_worker("alice", handle)
+                .unwrap();
+            let outcome = runtime.block_on(async {
+                use futures_util::FutureExt;
+                let outcome = std::panic::AssertUnwindSafe(async {
+                    // 1. Open a ClientNative view and inspect it through InspectAppView.
+                    let LocalDaemonResponse::UserAppViewOpened { view, .. } = request(
+                        &router,
+                        "alice",
+                        LocalDaemonRequest::OpenUserAppView(OpenUserAppViewRequest {
+                            installation_id: "installed".into(),
+                            host: Some(UserAppViewHost::ClientNative),
+                        }),
+                    )
+                    .await
+                    .unwrap() else {
+                        panic!("expected UserAppViewOpened");
+                    };
+                    assert!(view.browser.is_none());
+                    let inspect = LocalDaemonRequest::InspectAppView(InspectAppViewRequest {
+                        session_id: String::new(),
+                        target_id: Some(view.view_id.clone()),
+                    });
+                    assert!(
+                        request(&router, "bob", inspect.clone()).await.is_err(),
+                        "foreign owner must not inspect another owner's native view"
+                    );
+                    let LocalDaemonResponse::AppViewInspected {
+                        installation_id,
+                        target_id,
+                        generation,
+                        catalog_json,
+                        ..
+                    } = request(&router, "alice", inspect).await.unwrap()
+                    else {
+                        panic!("expected AppViewInspected for mounted native view");
+                    };
+                    assert_eq!(installation_id, "installed");
+                    assert_eq!(target_id, view.view_id);
+                    assert_eq!(generation, "1");
+                    let parsed_catalog: serde_json::Value =
+                        serde_json::from_str(&catalog_json).unwrap();
+                    assert_eq!(parsed_catalog["state"]["value"]["host"], "client_native");
+
+                    // 2. CallUserAppView with operation_id runs once, deduplicates on replay,
+                    //    and persists a durable receipt queryable via GetAppViewOperation.
+                    let op_call = LocalDaemonRequest::CallUserAppView(CallUserAppViewRequest {
+                        view_id: view.view_id.clone(),
+                        method: "echo".into(),
+                        input: serde_json::json!({"text": "handoff-op"}),
+                        operation_id: Some("op-1".into()),
+                        scope_id: Some("scope-a".into()),
+                        prepare_save: None,
+                        expected_state_revision: None,
+                        draft_ref: None,
+                    });
+                    let LocalDaemonResponse::UserAppViewCallResult {
+                        result: Some(first_result),
+                        error: None,
+                    } = request(&router, "alice", op_call.clone()).await.unwrap()
+                    else {
+                        panic!("expected committed CallUserAppView");
+                    };
+                    assert_eq!(first_result, serde_json::json!({"ok": true}));
+                    assert_eq!(observed.tool_invocations(), 1);
+                    let LocalDaemonResponse::UserAppViewCallResult {
+                        result: Some(deduped_result),
+                        error: None,
+                    } = request(&router, "alice", op_call).await.unwrap()
+                    else {
+                        panic!("expected deduplicated CallUserAppView");
+                    };
+                    assert_eq!(deduped_result, first_result);
+                    assert_eq!(
+                        observed.tool_invocations(),
+                        1,
+                        "replaying an admitted operation_id must not re-invoke the worker"
+                    );
+                    let LocalDaemonResponse::AppViewOperation {
+                        receipt: Some(receipt),
+                    } = request(
+                        &router,
+                        "alice",
+                        LocalDaemonRequest::GetAppViewOperation(GetAppViewOperationRequest {
+                            installation_id: "installed".into(),
+                            scope_id: "scope-a".into(),
+                            generation: 1,
+                            operation_id: "op-1".into(),
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected persisted operation receipt");
+                    };
+                    assert_eq!(receipt["state"]["kind"], "committed");
+
+                    // 3. Entering PreparingUpdate wakes SubscribeUserAppViews with PrepareUpdate,
+                    //    refuses unseen ordinary mutations with APP_UPDATE_PREPARING, accepts
+                    //    AppViewPrepareReady, and delivers GenerationChanged on commit.
+                    let LocalDaemonResponse::UserAppViewsChanged { cursor, .. } =
+                        request(&router, "alice", snapshot()).await.unwrap()
+                    else {
+                        panic!("expected initial UserAppViewsChanged");
+                    };
+                    let waiter_router = router.clone();
+                    let sub_waiter = tokio::spawn(async move {
+                        request(
+                            &waiter_router,
+                            "alice",
+                            LocalDaemonRequest::SubscribeUserAppViews(
+                                SubscribeUserAppViewsRequest {
+                                    after: Some(cursor),
+                                    wait_ms: 5_000,
+                                },
+                            ),
+                        )
+                        .await
+                    });
+                    let handoff = router
+                        .runtime_state
+                        .app_control()
+                        .handoff_handle()
+                        .get_or_reopen()
+                        .unwrap();
+                    let now_ms = crate::session::unix_epoch_ms();
+                    let (notice, _) = handoff
+                        .begin_prepare_update_for_request(
+                            "alice",
+                            "installed",
+                            2,
+                            Some("req-update-2"),
+                            now_ms,
+                            None,
+                        )
+                        .unwrap();
+                    let LocalDaemonResponse::UserAppViewsChanged {
+                        cursor: prep_cursor,
+                        handoffs,
+                        ..
+                    } = tokio::time::timeout(std::time::Duration::from_secs(3), sub_waiter)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap()
+                    else {
+                        panic!("expected SubscribeUserAppViews wakeup on PrepareUpdate");
+                    };
+                    assert!(prep_cursor > cursor);
+                    assert_eq!(handoffs.len(), 1);
+                    assert_eq!(handoffs[0].kind, AppViewHandoffNoticeKind::PrepareUpdate);
+                    assert_eq!(handoffs[0].handoff_id, notice.handoff_id);
+                    assert_eq!(handoffs[0].participants, vec![view.view_id.clone()]);
+
+                    // Unseen ordinary mutation during PreparingUpdate is refused without hitting worker.
+                    let LocalDaemonResponse::UserAppViewCallResult {
+                        result: None,
+                        error: Some(refusal),
+                    } = request(
+                        &router,
+                        "alice",
+                        LocalDaemonRequest::CallUserAppView(CallUserAppViewRequest {
+                            view_id: view.view_id.clone(),
+                            method: "echo".into(),
+                            input: serde_json::json!({"text": "blocked"}),
+                            operation_id: Some("op-2".into()),
+                            scope_id: Some("scope-a".into()),
+                            prepare_save: None,
+                            expected_state_revision: None,
+                            draft_ref: None,
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected APP_UPDATE_PREPARING refusal");
+                    };
+                    assert_eq!(refusal.code, "APP_UPDATE_PREPARING");
+                    assert_eq!(observed.tool_invocations(), 1);
+                    let LocalDaemonResponse::AppViewOperation {
+                        receipt: Some(refused_receipt),
+                    } = request(
+                        &router,
+                        "alice",
+                        LocalDaemonRequest::GetAppViewOperation(GetAppViewOperationRequest {
+                            installation_id: "installed".into(),
+                            scope_id: "scope-a".into(),
+                            generation: 1,
+                            operation_id: "op-2".into(),
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected persisted NotAdmitted receipt");
+                    };
+                    assert_eq!(refused_receipt["state"]["kind"], "not_admitted");
+                    assert_eq!(refused_receipt["state"]["reason"], "APP_UPDATE_PREPARING");
+
+                    // Acknowledge prepareReady over the public protocol (without view_id, as Desktop sends it).
+                    let LocalDaemonResponse::AppViewPrepareReadyAck {
+                        handoff_id,
+                        remaining_views,
+                        prepare_saves_closed,
+                    } = request(
+                        &router,
+                        "alice",
+                        LocalDaemonRequest::AppViewPrepareReady(AppViewPrepareReadyRequest {
+                            installation_id: "installed".into(),
+                            handoff_id: notice.handoff_id.clone(),
+                            view_id: None,
+                            draft_ref: None,
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected AppViewPrepareReadyAck");
+                    };
+                    assert_eq!(handoff_id, notice.handoff_id);
+                    assert_eq!(remaining_views, 0);
+                    assert!(prepare_saves_closed);
+                    assert!(handoff
+                        .check_quiescence_ready("alice", "installed", &notice.handoff_id)
+                        .unwrap());
+
+                    // Committing the handoff wakes SubscribeUserAppViews with GenerationChanged.
+                    handoff
+                        .commit_update("alice", "installed", &notice.handoff_id)
+                        .unwrap();
+                    let LocalDaemonResponse::UserAppViewsChanged {
+                        cursor: commit_cursor,
+                        handoffs,
+                        ..
+                    } = request(
+                        &router,
+                        "alice",
+                        LocalDaemonRequest::SubscribeUserAppViews(SubscribeUserAppViewsRequest {
+                            after: Some(prep_cursor),
+                            wait_ms: 1_000,
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected GenerationChanged notice");
+                    };
+                    assert!(commit_cursor > prep_cursor);
+                    assert_eq!(handoffs.len(), 1);
+                    assert_eq!(
+                        handoffs[0].kind,
+                        AppViewHandoffNoticeKind::GenerationChanged
+                    );
+                    assert_eq!(handoffs[0].next_generation.as_deref(), Some("2"));
+                })
+                .catch_unwind()
+                .await;
+                let _ = router.runtime_state.shutdown_cleanup().await;
+                outcome
+            });
+            drop(worker);
+            if let Err(payload) = outcome {
+                std::panic::resume_unwind(payload);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

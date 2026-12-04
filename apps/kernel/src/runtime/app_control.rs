@@ -124,8 +124,14 @@ impl AppControlService {
             store.clone(),
             admission.clone(),
         );
-        let client_views = super::client_app_views::ClientAppViews::open_durable(
+        let user_views = super::user_app_views::UserAppViews::default();
+        let handoff_notifier = {
+            let user_views = user_views.clone();
+            Arc::new(move |owner: &str| user_views.record_change(owner))
+        };
+        let client_views = super::client_app_views::ClientAppViews::open_durable_with_notifier(
             &store.path().with_extension("client-app-view-handoff.db"),
+            Some(handoff_notifier),
         );
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let workers = workers::ActiveWorkers::default();
@@ -172,7 +178,7 @@ impl AppControlService {
             wake_pump: Default::default(),
             wake_scheduler: Arc::new(Semaphore::new(1)),
             views: Default::default(),
-            user_views: Default::default(),
+            user_views,
             client_views,
             validation_pump: Default::default(),
             validation_prompts: Default::default(),
@@ -300,6 +306,10 @@ impl AppControlService {
 
     pub(crate) fn user_views(&self) -> &super::user_app_views::UserAppViews {
         &self.user_views
+    }
+
+    pub(crate) fn handoff_handle(&self) -> super::client_app_views::HandoffSlotHandle {
+        self.client_views.handoff_handle()
     }
 
     pub(crate) fn views(&self) -> &super::app_views::AppViews {

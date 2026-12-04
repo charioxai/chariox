@@ -285,7 +285,10 @@ struct InstallationBarrier {
     fenced_storage_error: Option<String>,
     open_views: BTreeSet<String>,
     preparing: Option<PreparingState>,
+    latest_notice: Option<crate::local::AppViewHandoffNotice>,
 }
+
+type ChangeNotifier = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Coordinates ClientAppView pre-quiescence update barriers, open-view admission
 /// gating, and durable operation receipt / draft-ref persistence.
@@ -293,6 +296,7 @@ struct InstallationBarrier {
 pub struct ClientAppViewHandoffCoordinator {
     store: HandoffStore,
     installations: Arc<Mutex<BTreeMap<(String, String), InstallationBarrier>>>,
+    on_change: Option<ChangeNotifier>,
 }
 
 impl ClientAppViewHandoffCoordinator {
@@ -300,7 +304,35 @@ impl ClientAppViewHandoffCoordinator {
         Self {
             store,
             installations: Arc::new(Mutex::new(BTreeMap::new())),
+            on_change: None,
         }
+    }
+
+    pub fn with_change_notifier(mut self, notifier: ChangeNotifier) -> Self {
+        self.on_change = Some(notifier);
+        self
+    }
+
+    fn notify_change(&self, owner_id: &str) {
+        if let Some(notifier) = &self.on_change {
+            notifier(owner_id);
+        }
+    }
+
+    /// Returns the latest handoff notice per installation for `owner_id` so
+    /// `SubscribeUserAppViews` can drive native clients through `PrepareUpdate`,
+    /// `GenerationChanged`, and `UpdateAborted` transitions.
+    pub fn active_notices_for_owner(
+        &self,
+        owner_id: &str,
+    ) -> Vec<crate::local::AppViewHandoffNotice> {
+        let Ok(map) = self.installations.lock() else {
+            return Vec::new();
+        };
+        map.iter()
+            .filter(|((owner, _), _)| owner == owner_id)
+            .filter_map(|(_, state)| state.latest_notice.clone())
+            .collect()
     }
 
     pub fn store(&self) -> &HandoffStore {
@@ -327,6 +359,7 @@ impl ClientAppViewHandoffCoordinator {
                 fenced_storage_error: None,
                 open_views: BTreeSet::new(),
                 preparing: None,
+                latest_notice: None,
             });
         if entry.preparing.is_none()
             && entry.fenced_storage_error.is_none()
@@ -356,7 +389,7 @@ impl ClientAppViewHandoffCoordinator {
         }
         if let Some(prep) = &state.preparing {
             #[cfg(test)]
-            let _ = prep.held_waiters_tx.send_modify(|count| *count += 1);
+            prep.held_waiters_tx.send_modify(|count| *count += 1);
             return Ok(OpenGate::Held {
                 handoff_id: prep.handoff_id.clone(),
                 waiter: OpenWaiter(prep.open_done_rx.clone()),
@@ -600,6 +633,17 @@ impl ClientAppViewHandoffCoordinator {
         let (progress_tx, _) = watch::channel(0u64);
         #[cfg(test)]
         let (held_waiters_tx, _) = watch::channel(0usize);
+        let participant_list: Vec<String> = participants.iter().cloned().collect();
+        state.latest_notice = Some(crate::local::AppViewHandoffNotice {
+            kind: crate::local::AppViewHandoffNoticeKind::PrepareUpdate,
+            installation_id: installation_id.to_owned(),
+            handoff_id: handoff_id.clone(),
+            from_generation: from_generation.to_string(),
+            next_generation: Some(next_generation.to_string()),
+            deadline_ms: Some(deadline_ms),
+            participants: participant_list.clone(),
+            reason: None,
+        });
         state.preparing = Some(PreparingState {
             handoff_id: handoff_id.clone(),
             owner_request_id: owner_request_id.map(str::to_owned),
@@ -608,7 +652,7 @@ impl ClientAppViewHandoffCoordinator {
             from_generation,
             next_generation,
             deadline_ms,
-            participants: participants.clone(),
+            participants,
             ready_views: BTreeMap::new(),
             prepare_saves_open,
             open_done_tx,
@@ -617,13 +661,15 @@ impl ClientAppViewHandoffCoordinator {
             #[cfg(test)]
             held_waiters_tx,
         });
+        drop(map);
+        self.notify_change(owner_id);
         Ok((
             PrepareUpdateNotice {
                 handoff_id,
                 from_generation,
                 next_generation,
                 deadline_ms,
-                participants: participants.into_iter().collect(),
+                participants: participant_list,
             },
             false,
         ))
@@ -813,6 +859,75 @@ impl ClientAppViewHandoffCoordinator {
         })
     }
 
+    /// Records `prepareReady` either for a specific participant `view_id` or,
+    /// when `view_id` is omitted, for all remaining snapshotted participants of
+    /// `(owner_id, installation_id)` matching `handoff_id`.
+    pub fn mark_prepare_ready_for_owner(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        handoff_id: &str,
+        view_id: Option<&str>,
+        draft_ref: Option<DraftRef>,
+        now_ms: u64,
+    ) -> Result<PrepareReadyResult, HandoffError> {
+        if let Some(view_id) = view_id {
+            return self.mark_prepare_ready(
+                owner_id,
+                installation_id,
+                handoff_id,
+                view_id,
+                draft_ref,
+                now_ms,
+            );
+        }
+        if let Some(ref pinned) = draft_ref {
+            let stored = self
+                .store
+                .read_pinned_draft(owner_id, installation_id, &pinned.ref_id)?;
+            if stored.draft_ref.sha256 != pinned.sha256
+                || stored.draft_ref.total_bytes != pinned.total_bytes
+            {
+                return Err(HandoffError::IntegrityMismatch(
+                    "prepareReady draft_ref failed verification".into(),
+                ));
+            }
+        }
+        let mut map = self
+            .installations
+            .lock()
+            .map_err(|_| HandoffError::Storage("coordinator lock poisoned".into()))?;
+        let Some(state) = map.get_mut(&(owner_id.to_owned(), installation_id.to_owned())) else {
+            return Err(HandoffError::NotFound("installation not registered".into()));
+        };
+        let Some(prep) = state.preparing.as_mut() else {
+            return Err(HandoffError::Conflict(
+                "no update preparation is active".into(),
+            ));
+        };
+        if prep.handoff_id != handoff_id {
+            return Err(HandoffError::Conflict("handoff_id mismatch".into()));
+        }
+        if now_ms >= prep.deadline_ms {
+            return Err(HandoffError::Conflict(
+                "prepareReady arrived after the prepare deadline expired".into(),
+            ));
+        }
+        for participant in prep.participants.clone() {
+            prep.ready_views
+                .entry(participant)
+                .or_insert_with(|| draft_ref.clone());
+        }
+        prep.prepare_saves_open = false;
+        let next = prep.progress_tx.borrow().wrapping_add(1);
+        let _ = prep.progress_tx.send(next);
+        Ok(PrepareReadyResult {
+            handoff_id: prep.handoff_id.clone(),
+            remaining_views: 0,
+            prepare_saves_closed: true,
+        })
+    }
+
     /// Phase 3: atomically verifies both ordinary and prepare-save admission are closed AND
     /// zero unsettled (`Pending`) operations remain for `from_generation`.
     pub fn check_quiescence_ready(
@@ -912,6 +1027,16 @@ impl ClientAppViewHandoffCoordinator {
             state.fenced_generations.insert(prep.from_generation);
             state.active_generation = prep.next_generation;
             state.open_views.clear();
+            state.latest_notice = Some(crate::local::AppViewHandoffNotice {
+                kind: crate::local::AppViewHandoffNoticeKind::GenerationChanged,
+                installation_id: installation_id.to_owned(),
+                handoff_id: prep.handoff_id.clone(),
+                from_generation: prep.from_generation.to_string(),
+                next_generation: Some(prep.next_generation.to_string()),
+                deadline_ms: None,
+                participants: Vec::new(),
+                reason: None,
+            });
             (
                 CommitOutcome {
                     handoff_id: prep.handoff_id,
@@ -925,6 +1050,7 @@ impl ClientAppViewHandoffCoordinator {
             .store
             .cleanup_handoff_uploads(owner_id, installation_id, &outcome.handoff_id);
         let _ = open_done_tx.send(OpenWaitState::Released);
+        self.notify_change(owner_id);
         Ok(outcome)
     }
 
@@ -939,6 +1065,7 @@ impl ClientAppViewHandoffCoordinator {
         handoff_id: &str,
         reason: impl Into<String>,
     ) -> Result<AbortOutcome, HandoffError> {
+        let reason = reason.into();
         let (outcome, open_done_tx) = {
             let mut map = self
                 .installations
@@ -957,11 +1084,21 @@ impl ClientAppViewHandoffCoordinator {
                 return Err(HandoffError::Conflict("handoff_id mismatch".into()));
             }
             let prep = state.preparing.take().expect("checked present");
+            state.latest_notice = Some(crate::local::AppViewHandoffNotice {
+                kind: crate::local::AppViewHandoffNoticeKind::UpdateAborted,
+                installation_id: installation_id.to_owned(),
+                handoff_id: prep.handoff_id.clone(),
+                from_generation: state.active_generation.to_string(),
+                next_generation: None,
+                deadline_ms: None,
+                participants: Vec::new(),
+                reason: Some(reason.clone()),
+            });
             (
                 AbortOutcome {
                     handoff_id: prep.handoff_id,
                     restored_generation: state.active_generation,
-                    reason: reason.into(),
+                    reason,
                 },
                 prep.open_done_tx,
             )
@@ -970,6 +1107,7 @@ impl ClientAppViewHandoffCoordinator {
             .store
             .cleanup_handoff_uploads(owner_id, installation_id, &outcome.handoff_id);
         let _ = open_done_tx.send(OpenWaitState::Released);
+        self.notify_change(owner_id);
         Ok(outcome)
     }
 
@@ -1004,6 +1142,16 @@ impl ClientAppViewHandoffCoordinator {
                 return Ok(None);
             }
             let prep = state.preparing.take().expect("checked present");
+            state.latest_notice = Some(crate::local::AppViewHandoffNotice {
+                kind: crate::local::AppViewHandoffNoticeKind::UpdateAborted,
+                installation_id: installation_id.to_owned(),
+                handoff_id: prep.handoff_id.clone(),
+                from_generation: state.active_generation.to_string(),
+                next_generation: None,
+                deadline_ms: None,
+                participants: Vec::new(),
+                reason: Some("prepare_timeout".into()),
+            });
             (
                 PrepareTimeoutOutcome {
                     handoff_id: prep.handoff_id,
@@ -1017,6 +1165,7 @@ impl ClientAppViewHandoffCoordinator {
             self.store
                 .cleanup_handoff_uploads(owner_id, installation_id, &timed_out.0.handoff_id);
         let _ = timed_out.1.send(OpenWaitState::Released);
+        self.notify_change(owner_id);
         Ok(Some(timed_out.0))
     }
 
@@ -1127,6 +1276,7 @@ impl ClientAppViewHandoffCoordinator {
                 fenced_storage_error: None,
                 open_views: BTreeSet::new(),
                 preparing: None,
+                latest_notice: None,
             });
         if let Some(reason) = &state.fenced_storage_error {
             return Err(HandoffError::Storage(reason.clone()));
@@ -1209,6 +1359,7 @@ impl ClientAppViewHandoffCoordinator {
         handoff_id: &str,
         reason: impl Into<String>,
     ) -> Result<Option<AbortOutcome>, HandoffError> {
+        let reason = reason.into();
         let (outcome, open_done_tx) = {
             let mut map = self
                 .installations
@@ -1225,11 +1376,21 @@ impl ClientAppViewHandoffCoordinator {
                 return Ok(None);
             }
             let prep = state.preparing.take().expect("checked present");
+            state.latest_notice = Some(crate::local::AppViewHandoffNotice {
+                kind: crate::local::AppViewHandoffNoticeKind::UpdateAborted,
+                installation_id: installation_id.to_owned(),
+                handoff_id: prep.handoff_id.clone(),
+                from_generation: state.active_generation.to_string(),
+                next_generation: None,
+                deadline_ms: None,
+                participants: Vec::new(),
+                reason: Some(reason.clone()),
+            });
             (
                 AbortOutcome {
                     handoff_id: prep.handoff_id,
                     restored_generation: state.active_generation,
-                    reason: reason.into(),
+                    reason,
                 },
                 prep.open_done_tx,
             )
@@ -1238,6 +1399,7 @@ impl ClientAppViewHandoffCoordinator {
             .store
             .cleanup_handoff_uploads(owner_id, installation_id, &outcome.handoff_id);
         let _ = open_done_tx.send(OpenWaitState::Released);
+        self.notify_change(owner_id);
         Ok(Some(outcome))
     }
 
@@ -1249,6 +1411,7 @@ impl ClientAppViewHandoffCoordinator {
         token: u64,
         reason: impl Into<String>,
     ) -> Result<Option<AbortOutcome>, HandoffError> {
+        let reason = reason.into();
         let (outcome, open_done_tx) = {
             let mut map = self
                 .installations
@@ -1265,11 +1428,21 @@ impl ClientAppViewHandoffCoordinator {
                 return Ok(None);
             }
             let prep = state.preparing.take().expect("checked present");
+            state.latest_notice = Some(crate::local::AppViewHandoffNotice {
+                kind: crate::local::AppViewHandoffNoticeKind::UpdateAborted,
+                installation_id: installation_id.to_owned(),
+                handoff_id: prep.handoff_id.clone(),
+                from_generation: state.active_generation.to_string(),
+                next_generation: None,
+                deadline_ms: None,
+                participants: Vec::new(),
+                reason: Some(reason.clone()),
+            });
             (
                 AbortOutcome {
                     handoff_id: prep.handoff_id,
                     restored_generation: state.active_generation,
-                    reason: reason.into(),
+                    reason,
                 },
                 prep.open_done_tx,
             )
@@ -1278,6 +1451,7 @@ impl ClientAppViewHandoffCoordinator {
             .store
             .cleanup_handoff_uploads(owner_id, installation_id, &outcome.handoff_id);
         let _ = open_done_tx.send(OpenWaitState::Released);
+        self.notify_change(owner_id);
         Ok(Some(outcome))
     }
 
@@ -1305,14 +1479,25 @@ impl ClientAppViewHandoffCoordinator {
                     fenced_storage_error: None,
                     open_views: BTreeSet::new(),
                     preparing: None,
+                    latest_notice: None,
                 });
-            state.fenced_storage_error = Some(reason);
+            state.fenced_storage_error = Some(reason.clone());
             let matches = state.preparing.as_ref().is_some_and(|prep| {
                 request_id.is_none_or(|expected| prep.owner_request_id.as_deref() == Some(expected))
             });
             if matches {
                 let prep = state.preparing.take().expect("checked present");
                 state.fenced_generations.insert(prep.from_generation);
+                state.latest_notice = Some(crate::local::AppViewHandoffNotice {
+                    kind: crate::local::AppViewHandoffNoticeKind::UpdateAborted,
+                    installation_id: installation_id.to_owned(),
+                    handoff_id: prep.handoff_id.clone(),
+                    from_generation: prep.from_generation.to_string(),
+                    next_generation: None,
+                    deadline_ms: None,
+                    participants: Vec::new(),
+                    reason: Some(reason),
+                });
                 Some((prep.handoff_id, prep.open_done_tx, prep.progress_tx))
             } else {
                 None
@@ -1325,6 +1510,7 @@ impl ClientAppViewHandoffCoordinator {
             let _ = open_done_tx.send(OpenWaitState::FencedStorage);
             let next = progress_tx.borrow().wrapping_add(1);
             let _ = progress_tx.send(next);
+            self.notify_change(owner_id);
             return Ok(true);
         }
         Ok(false)
