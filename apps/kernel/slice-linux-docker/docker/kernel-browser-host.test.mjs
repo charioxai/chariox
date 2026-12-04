@@ -15,7 +15,7 @@ import { BrowserMemory } from "./browser-memory.mjs";
 import { BrowserControllerStdioServer } from "./browser-controller.mjs";
 import path from "node:path";
 import { encodePng, decodePng, maskPng } from "./kernel-browser-pixels.mjs";
-import { KernelBrowserHost, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
+import { KernelBrowserHost, SHOWN_IDLE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
 import { candidates as macCandidates, launchEnvironment as macEnvironment } from "./kernel-browser-macos.mjs";
 import { launchEnvironment as linuxEnvironment } from "./kernel-browser-linux.mjs";
 import { launchArguments, HostChromium, chromiumTemporaryEnvironment } from "./kernel-browser-process.mjs";
@@ -5031,3 +5031,7 @@ test("row 664: download-only navigate preserves restored forward history", () =>
     forward: ["https://example.test/next"],
   });
 }));
+
+test('V3: default SHOWN_IDLE_MS lingers for 120s before freezing an unwatched shown tab', () => {
+  assert.equal(SHOWN_IDLE_MS, 120_000);
+});

@@ -212,6 +212,7 @@ impl PumpState {
         self.pauses += 1;
         self.sent.clear();
         self.gated_at = None;
+        self.synced_at = None;
         self.reset = true;
     }
     /// A paused pump parks the host display on its first paused acknowledgement and again on each later one (the
@@ -1077,6 +1078,27 @@ mod tests {
             panic!("watched again resumes the pump")
         };
         assert!(credit.reset && state.sent.is_empty());
+    }
+
+    #[test]
+    fn pause_clears_sync_floor_so_resume_requests_reset_immediately() {
+        let start = Instant::now();
+        let mut state = PumpState::default();
+        state.acknowledge(1, true, start, None);
+        let Gate::Open(first) = state.admit(start) else {
+            panic!("initial independent frame must be admitted");
+        };
+        assert!(first.reset);
+        state.pause();
+        let resumed = start + Duration::from_millis(50);
+        state.acknowledge(1, true, resumed, None);
+        let Gate::Open(after_resume) = state.admit(resumed) else {
+            panic!("resumed pump must reopen immediately");
+        };
+        assert!(
+            after_resume.reset,
+            "pause must clear synced_at so resume does not wait out SYNC_FLOOR"
+        );
     }
 
     #[test]
