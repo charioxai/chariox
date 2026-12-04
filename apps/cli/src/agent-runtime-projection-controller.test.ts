@@ -8,6 +8,9 @@ import type {
   RuntimeProviderRun,
   RuntimeSession,
 } from "./cli-types.js"
+import { registerKernelProviders } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
 
 test("agent runtime projection resolves focused agent, prompt work, and tool activity", () => {
   const session = runtimeSession({

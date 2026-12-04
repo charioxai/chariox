@@ -1,16 +1,17 @@
+import { testProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
 import { buildScopedCommandCenterItems } from "./command-center-scoped-items.js"
 import { loadCommandCenterTestCatalog } from "./command-center-test-catalog.js"
-import { fallbackProviderCommandCatalogs } from "./provider-command-catalog.js"
+
 
 const commandTree = loadCommandCenterTestCatalog()
 
 const context = {
   commandTree,
   focusedProvider: "opencode" as const,
-  providerCommandCatalogs: fallbackProviderCommandCatalogs(),
+  providerCommandCatalogs: testProviderCommandCatalogs(),
 }
 
 test("command center scoped items keep the scoped parent visible while filtering children", () => {

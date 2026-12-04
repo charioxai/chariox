@@ -1,3 +1,4 @@
+import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -22,7 +23,7 @@ import {
   createWaitingRoomInventoryCache,
   waitingRoomInventoryCacheScopeKey,
 } from "./waiting-room-inventory-cache.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import type { MachineAllocationCapability } from "./machine-allocation-api.js"
 
 test("waiting room inventory refresh is idle while kernel is disconnected", async () => {
@@ -732,7 +733,7 @@ function createHarness(options: {
   persistInventory?: (inventory: KernelInventory) => void
   getMachineAllocationCapabilityScope?: (inventory: KernelInventory) => string
 } = {}) {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const hiddenKernelIds = options.hiddenKernelIds ?? new Set<string>()
   let inventoryStatus: "loading" | "ready" | "error" = "loading"
   let startState = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "medium")

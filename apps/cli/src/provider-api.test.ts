@@ -1,3 +1,5 @@
+import { kernelProviderCommandCatalogs } from "./kernel-provider-registry.fixture.js"
+import { backendProviderIds } from "./provider-catalog.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -33,48 +35,16 @@ test("getProviderCatalog marks local fallback when daemon lookup fails", async (
   assert.match(String(warnings[0]?.error ?? ""), /catalog down/)
 })
 
-test("getProviderCommandCatalogs marks daemon catalog source", async () => {
+test("getProviderCommandCatalogs marks daemon catalog source and registers the kernel's providers", async () => {
   const catalogs = await getProviderCommandCatalogs(clientReturning({
-    ProviderCommandCatalogs: {
-      catalogs: {
-        opencode: {
-          provider: "opencode",
-          source: "shipped",
-          discovery: "none",
-          commands: [],
-        },
-        codex: {
-          provider: "codex",
-          source: "shipped",
-          discovery: "none",
-          commands: [],
-        },
-        "claude-headless": {
-          provider: "claude-headless",
-          source: "shipped",
-          discovery: "none",
-          commands: [],
-        },
-        "claude-p": {
-          provider: "claude-p",
-          source: "shipped",
-          discovery: "none",
-          commands: [],
-        },
-        antigravity: {
-          provider: "antigravity",
-          source: "shipped",
-          discovery: "none",
-          commands: [],
-        },
-      } satisfies ProviderCommandCatalogs,
-    },
+    ProviderCommandCatalogs: { catalogs: kernelProviderCommandCatalogs() },
   }))
 
-  assert.equal(catalogs.codex.catalog_source, "daemon")
+  assert.equal(catalogs.codex?.catalog_source, "daemon")
+  assert.deepEqual(backendProviderIds(), ["antigravity", "claude-p", "claude-headless", "codex", "opencode"])
 })
 
-test("getProviderCommandCatalogs marks local fallback when daemon lookup fails", async () => {
+test("getProviderCommandCatalogs invents no catalogs when the daemon lookup fails", async () => {
   const warnings: Array<Record<string, unknown>> = []
   const catalogs = await getProviderCommandCatalogs(clientRejecting(new Error("command catalog down")), {
     warn: (_message: string, fields?: Record<string, unknown>) => {
@@ -82,8 +52,7 @@ test("getProviderCommandCatalogs marks local fallback when daemon lookup fails",
     },
   } as never)
 
-  assert.equal(catalogs.codex.catalog_source, "local_fallback")
-  assert.match(catalogs.codex.unavailable_reason ?? "", /command catalog down/)
+  assert.deepEqual(catalogs, {})
   assert.match(String(warnings[0]?.error ?? ""), /command catalog down/)
 })
 

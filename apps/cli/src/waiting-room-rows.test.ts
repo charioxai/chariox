@@ -3,13 +3,16 @@ import test from "node:test"
 
 import { getProviderCatalog } from "./provider-api.js"
 import type { LocalIpcClient } from "./ipc.js"
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import type { SessionListEntry } from "./sessions.js"
 import { waitingRoomRows } from "./waiting-room-rows.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
+import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
+
+registerKernelProviders()
 
 test("waiting room rows compose start, session, remote, slice, terminal, and theme sections", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const sessions: SessionListEntry[] = [{
     id: "session-1",
     alias: null,
@@ -56,7 +59,7 @@ test("waiting room rows compose start, session, remote, slice, terminal, and the
 })
 
 test("waiting room rows expose local provider catalog fallback", () => {
-  const catalog = fallbackProviderCatalog({ source: "local_fallback" })
+  const catalog = testProviderCatalog({ source: "local_fallback" })
   const state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
   const rows = waitingRoomRows(state, [], catalog)
 
@@ -78,7 +81,8 @@ test("failed catalog plus successful empty inventory leaves retry and kernel sel
       relay: { configured: true, connected: true, daemon_id: "kernel-a" },
       kernels: [{ kernel_id: "kernel-a", machine_id: "machine-a" }, { kernel_id: "kernel-b", machine_id: "machine-b" }],
     })
-    for (const id of ["new", "launch-machine", "launch-kernel", "provider", "model"]) {
+    // With no kernel list there is no provider or model to pick; the kernel and launch rows stay reachable.
+    for (const id of ["new", "launch-machine", "launch-kernel"]) {
       assert.equal(rows.find(row => row.id === id)?.selectable, true, id)
       assert.doesNotMatch(rows.find(row => row.id === id)!.value, /^loading/, id)
     }
@@ -88,7 +92,7 @@ test("failed catalog plus successful empty inventory leaves retry and kernel sel
 
 // MP-08 / MP-10 / MP-11: local inventory need not include itself in remote kernels.
 test("ENV-UX-03 current kernel name is visible without a peer directory entry", () => {
-  const catalog = fallbackProviderCatalog()
+  const catalog = testProviderCatalog()
   const state = createWaitingRoomState([], catalog, "codex", "gpt-6-luna", "low")
   const remote = {
     relay: { configured: true, connected: true, daemon_id: "kernel-local", machine_alias: "My laptop" },

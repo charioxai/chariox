@@ -7,8 +7,8 @@ import type { CharioxLogger } from "./logging.js"
 import type { CharioxPreferences } from "./preferences.js"
 import type { TerminalCommandCatalog } from "@chariox/kernel-client/kernel-types"
 import { extractPromptInputHistoryEntries } from "@chariox/kernel-client/prompt-history"
-import { fallbackProviderCatalog, type ProviderCatalog } from "./provider-catalog.js"
-import { fallbackProviderCommandCatalogs, type ProviderCommandCatalogs } from "./provider-command-catalog.js"
+import { unavailableProviderCatalog, type ProviderCatalog } from "./provider-catalog.js"
+import { unavailableProviderCommandCatalogs, type ProviderCommandCatalogs } from "./provider-command-catalog.js"
 import { selectAttachableSession, decideBootstrapAction } from "./sessions.js"
 import { settleAttachProviderRun, type AttachProviderRunSettlement } from "./attach-provider-run.js"
 import { sessionHistoryCursorForVisibleAgent } from "@chariox/kernel-client/session-history-outline"
@@ -255,8 +255,8 @@ export async function bootstrapSession(
       nextHistoryCursor: null,
     },
     sessions,
-    providerCatalog: fallbackProviderCatalog({ source: "local_fallback" }),
-    providerCommandCatalogs: fallbackProviderCommandCatalogs({ catalogSource: "local_fallback" }),
+    providerCatalog: unavailableProviderCatalog({ source: "local_fallback" }),
+    providerCommandCatalogs: unavailableProviderCommandCatalogs({ catalogSource: "local_fallback" }),
     terminalCommandCatalog: null,
     options,
     preferences,

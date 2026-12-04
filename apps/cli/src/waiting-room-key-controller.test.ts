@@ -1,7 +1,8 @@
+import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { fallbackProviderCatalog } from "./provider-catalog.js"
+
 import type { SessionListEntry } from "./sessions.js"
 import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
 import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
@@ -153,7 +154,7 @@ function createHarness(options: {
     commandCenterQuery: () => options.commandCenterQuery ?? "",
     getWaitingRoomState: () => state,
     getSessions: () => options.sessions ?? [],
-    getProviderCatalog: () => fallbackProviderCatalog(),
+    getProviderCatalog: () => testProviderCatalog(),
     getRemoteState: () => options.remote ?? (options.projects ? { projects: options.projects } : {}),
     reconcileWaitingRoom: (nextState) => {
       calls.push("reconcile")

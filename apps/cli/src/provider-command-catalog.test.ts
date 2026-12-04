@@ -1,30 +1,39 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import { kernelProviderCommandCatalogs, registerKernelProviders } from "./kernel-provider-registry.fixture.js"
+import { backendProviderIds, backendProviderLabel, isBackendProviderId, normalizeBackendProviderId } from "./provider-catalog.js"
 import {
-  fallbackProviderCommandCatalogs,
+  registerProviderCommandCatalogs,
+  unavailableProviderCommandCatalogs,
   parseProviderNamespaceCommand,
-  providerCommandCatalogIsLocalFallback,
   providerNamespace,
   providerNamespaceDescription,
 } from "./provider-command-catalog.js"
 
-test("provider command catalogs default to shipped empty catalogs", () => {
-  const catalog = fallbackProviderCommandCatalogs().opencode
-  assert.equal(catalog.source, "shipped")
-  assert.equal(catalog.commands.length, 0)
-  assert.equal(providerCommandCatalogIsLocalFallback(catalog), false)
+test("with no kernel answer the CLI knows no providers and invents none", () => {
+  registerProviderCommandCatalogs(unavailableProviderCommandCatalogs())
+  assert.deepEqual(unavailableProviderCommandCatalogs({ catalogSource: "local_fallback", unavailableReason: "daemon down" }), {})
+  assert.deepEqual(backendProviderIds(), [])
+  assert.equal(isBackendProviderId("codex"), false)
 })
 
-test("provider command catalogs can mark local fallback source", () => {
-  const catalog = fallbackProviderCommandCatalogs({
-    catalogSource: "local_fallback",
-    unavailableReason: "daemon down",
-  }).codex
-
-  assert.equal(providerCommandCatalogIsLocalFallback(catalog), true)
-  assert.equal(catalog.unavailable_reason, "daemon down")
-  assert.match(providerNamespaceDescription("codex", 0, { localFallback: true }), /local command list/)
+test("the CLI's providers are the kernel's: ids, labels and default backend come from the catalogs", () => {
+  registerKernelProviders()
+  assert.deepEqual(backendProviderIds(), ["antigravity", "claude-p", "claude-headless", "codex", "opencode"])
+  assert.equal(backendProviderLabel("claude-p"), "Claude -p")
+  assert.equal(backendProviderLabel("claude-headless"), "Claude headless")
+  assert.equal(normalizeBackendProviderId("claude"), "claude-p")
+  assert.equal(normalizeBackendProviderId("codex"), "codex")
+  // A provider the kernel adds later needs no CLI change, and an id the CLI does not know is not turned into another provider.
+  registerProviderCommandCatalogs({
+    ...kernelProviderCommandCatalogs(),
+    fifth: { ...kernelProviderCommandCatalogs().codex!, provider: "fifth", display_name: "Fifth", backends: [{ id: "fifth", label: "Fifth" }] },
+  })
+  assert.equal(isBackendProviderId("fifth"), true)
+  assert.equal(backendProviderLabel("fifth"), "Fifth")
+  assert.equal(normalizeBackendProviderId("unheard-of"), "unheard-of")
+  registerKernelProviders()
 })
 
 test("parseProviderNamespaceCommand rewrites focused provider namespaces", () => {
