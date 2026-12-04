@@ -18,8 +18,9 @@
 //!   pinned schema), and use ONE stable occurrence ID across all delivery paths.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
-use chariox_app_package::EventRouting;
+use chariox_app_package::{EventRouting, ScheduleAccess, VerifiedApp};
 use chariox_app_runtime::app_inbox::{InboxError, InboxRoute};
 use chariox_app_runtime::installation::InstallationError;
 use chariox_app_runtime::scheduled_events::{
@@ -29,7 +30,7 @@ use chariox_app_runtime::scheduled_events::{
 };
 use serde_json::Value;
 
-use crate::durable_state::app_active_release::ActiveReleaseError;
+use crate::durable_state::app_active_release::{ActiveRelease, ActiveReleaseError};
 use crate::durable_state::app_inbox::{AppInboxOperation, AppInboxOutcome};
 use crate::durable_state::app_worker_lifecycle::StartGate;
 use crate::durable_state::apps::AppRegistryError;
@@ -39,6 +40,74 @@ use crate::runtime::state::{KernelRuntimeState, RouteSpec, RoutingError, Routing
 
 pub const SCHEDULE_ROUTE_PREFIX: &str = "sched:";
 pub const FILTER_ROUTE_PREFIX: &str = "filter:";
+
+const MAX_SCHEDULE_CAPABILITY_CACHE_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ScheduleCapabilityCacheKey {
+    owner_id: String,
+    installation_id: String,
+    generation: u64,
+    package_digest: String,
+    trust_revision: u64,
+}
+
+/// Bounded in-memory cache of verified `capabilities.schedules` per
+/// `(owner_id, installation_id, generation, package_digest, trust_revision)`.
+/// Avoids re-reading and re-verifying whole signed archives on every periodic
+/// standing sync or scheduled dispatch pass while automatically invalidating on
+/// any generation, package digest, or publisher trust-revision change.
+#[derive(Default)]
+pub(crate) struct ScheduleCapabilitiesCache {
+    entries: Mutex<HashMap<ScheduleCapabilityCacheKey, Option<ScheduleAccess>>>,
+    #[cfg(test)]
+    verify_count: std::sync::atomic::AtomicUsize,
+}
+
+impl ScheduleCapabilitiesCache {
+    pub(crate) fn resolve_schedule_capability(
+        &self,
+        durable: &crate::durable_state::DurableKernelStateStore,
+        owner_id: &str,
+        installation_id: &str,
+    ) -> Result<Option<ScheduleAccess>, ActiveReleaseError> {
+        let (binding, trust) =
+            durable.active_app_release_trust_binding(owner_id, installation_id)?;
+        let key = ScheduleCapabilityCacheKey {
+            owner_id: owner_id.to_owned(),
+            installation_id: installation_id.to_owned(),
+            generation: binding.token().generation,
+            package_digest: binding.package_digest().to_owned(),
+            trust_revision: trust.revision(),
+        };
+        if let Ok(guard) = self.entries.lock() {
+            if let Some(cached) = guard.get(&key) {
+                return Ok(cached.clone());
+            }
+        }
+        let release = ActiveRelease::load(durable.path(), binding, trust)?;
+        let verified = release.verify()?;
+        let sched_cap = verified.manifest().capabilities.schedules.clone();
+        #[cfg(test)]
+        self.verify_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.retain(|k, _| {
+                !(k.owner_id == key.owner_id && k.installation_id == key.installation_id)
+            });
+            if guard.len() >= MAX_SCHEDULE_CAPABILITY_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, sched_cap.clone());
+        }
+        Ok(sched_cap)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_count(&self) -> usize {
+        self.verify_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 
 /// Typed errors returned by the kernel scheduled/filtered event bridge.
 #[derive(Debug, thiserror::Error)]
@@ -236,12 +305,14 @@ impl KernelRuntimeState {
     ) -> Result<bool, AppScheduledEventError> {
         let durable = self.durable_state_store().clone();
         let sched_store = self.app_control().scheduled_events()?.clone();
+        let cap_cache = self.app_control().schedule_capabilities_cache().clone();
         let owner = owner_id.to_owned();
         let installation = installation_id.to_owned();
         tokio::task::spawn_blocking(move || {
             sync_installation_standing_blocking(
                 &durable,
                 &sched_store,
+                &cap_cache,
                 &owner,
                 &installation,
                 lift_user_stop,
@@ -261,6 +332,7 @@ impl KernelRuntimeState {
     ) -> Result<HashSet<(String, String)>, AppScheduledEventError> {
         let durable = self.durable_state_store().clone();
         let sched_store = self.app_control().scheduled_events()?.clone();
+        let cap_cache = self.app_control().schedule_capabilities_cache().clone();
         tokio::task::spawn_blocking(move || {
             let tracked = sched_store.list_tracked_installations()?;
             let mut skipped = HashSet::new();
@@ -268,6 +340,7 @@ impl KernelRuntimeState {
                 if let Err(err) = sync_installation_standing_blocking(
                     &durable,
                     &sched_store,
+                    &cap_cache,
                     &owner,
                     &installation,
                     false,
@@ -487,6 +560,8 @@ impl KernelRuntimeState {
 
     /// Removes a durable cadence schedule, its pending outbox rows, and its associated
     /// schedule inbox route (`sched:<schedule_id>`), freeing a slot against `maxSchedules`.
+    /// Removes the inbox route BEFORE deleting the schedule row so a transient route-removal
+    /// failure remains cleanly retryable and never leaves an orphaned `sched:` route.
     pub async fn remove_app_schedule(
         &self,
         owner_id: &str,
@@ -513,17 +588,27 @@ impl KernelRuntimeState {
             if rec.active.is_none() {
                 return Err(AppScheduledEventError::InstallationNotActive);
             }
-            sched_store.remove_schedule(&owner, &installation, &sched_id)?;
+            let exists = sched_store
+                .list_schedules(&owner, &installation)?
+                .iter()
+                .any(|s| s.schedule_id == sched_id);
+            if !exists {
+                return Err(ScheduledEventError::ScheduleNotFound.into());
+            }
             match durable.app_inbox(AppInboxOperation::RemoveRoute {
-                owner,
-                installation,
+                owner: owner.clone(),
+                installation: installation.clone(),
                 route_id,
             }) {
-                Ok(_) | Err(InboxError::NotFound) => Ok(()),
-                Err(err) => Err(AppScheduledEventError::State(format!(
-                    "app_inbox remove schedule route: {err:?}"
-                ))),
+                Ok(_) | Err(InboxError::NotFound) => {}
+                Err(err) => {
+                    return Err(AppScheduledEventError::State(format!(
+                        "app_inbox remove schedule route: {err:?}"
+                    )));
+                }
             }
+            sched_store.remove_schedule(&owner, &installation, &sched_id)?;
+            Ok(())
         })
         .await
         .map_err(|err| AppScheduledEventError::State(err.to_string()))?
@@ -538,6 +623,7 @@ impl KernelRuntimeState {
     ) -> Result<Vec<EventScheduleRecord>, AppScheduledEventError> {
         let durable = self.durable_state_store().clone();
         let sched_store = self.app_control().scheduled_events()?.clone();
+        let cap_cache = self.app_control().schedule_capabilities_cache().clone();
         let owner = owner_id.to_owned();
         let installation = installation_id.to_owned();
         let now_ms = crate::session::unix_epoch_ms() as i64;
@@ -559,6 +645,7 @@ impl KernelRuntimeState {
                 let _ = reconcile_installation_schedules_against_release(
                     &durable,
                     &sched_store,
+                    &cap_cache,
                     &owner,
                     &installation,
                     now_ms,
@@ -892,12 +979,14 @@ impl KernelRuntimeState {
             } else {
                 let durable = self.durable_state_store().clone();
                 let sched_store_check = sched_store.clone();
+                let cap_cache = self.app_control().schedule_capabilities_cache().clone();
                 let owner_check = occ.owner_id.clone();
                 let inst_check = occ.installation_id.clone();
                 let resolved = tokio::task::spawn_blocking(move || {
                     resolve_dispatch_schedule_grant(
                         &durable,
                         &sched_store_check,
+                        &cap_cache,
                         &owner_check,
                         &inst_check,
                     )
@@ -1109,6 +1198,7 @@ impl KernelRuntimeState {
         let _ = sync_installation_standing_blocking(
             self.durable_state_store(),
             store,
+            self.app_control().schedule_capabilities_cache(),
             owner_id,
             installation_id,
             false,
@@ -1286,22 +1376,26 @@ enum DispatchScheduleGrant {
 fn resolve_dispatch_schedule_grant(
     durable: &crate::durable_state::DurableKernelStateStore,
     sched_store: &chariox_app_runtime::scheduled_events::ScheduledEventStore,
+    cap_cache: &ScheduleCapabilitiesCache,
     owner_id: &str,
     installation_id: &str,
 ) -> DispatchScheduleGrant {
-    let caps = match durable.active_app_connection_capabilities(owner_id, installation_id) {
-        Ok(caps) => caps,
-        Err(ActiveReleaseError::NotActive)
-        | Err(ActiveReleaseError::Untrusted)
-        | Err(ActiveReleaseError::Invalid) => {
-            return DispatchScheduleGrant::Revoked("schedule_capability_revoked");
-        }
-        Err(ActiveReleaseError::Unavailable) | Err(ActiveReleaseError::Storage) => {
+    let sched_cap = match cap_cache.resolve_schedule_capability(durable, owner_id, installation_id)
+    {
+        Ok(Some(sched_cap)) => sched_cap,
+        Ok(None) => return DispatchScheduleGrant::Revoked("schedule_capability_revoked"),
+        // Non-grant release errors (temporary publisher revocation, invalid/unreadable archive,
+        // or transient trust/storage failure) MUST NOT terminally settle outbox rows or wipe
+        // schedules: defer delivery cleanly until the release/trust state recovers.
+        Err(
+            ActiveReleaseError::NotActive
+            | ActiveReleaseError::Untrusted
+            | ActiveReleaseError::Invalid
+            | ActiveReleaseError::Unavailable
+            | ActiveReleaseError::Storage,
+        ) => {
             return DispatchScheduleGrant::TransientUnavailable;
         }
-    };
-    let Some(sched_cap) = caps.schedules else {
-        return DispatchScheduleGrant::Revoked("schedule_capability_revoked");
     };
     let max_schedules = usize::try_from(sched_cap.max_schedules).unwrap_or(usize::MAX);
     if max_schedules == 0 {
@@ -1331,48 +1425,36 @@ fn resolve_dispatch_schedule_grant(
 }
 
 /// Reconciles `(owner_id, installation_id)`'s durable schedules and unacked outbox rows against
-/// its active signed release's `capabilities.schedules`. Returns `Ok(true)` when the release
-/// verified cleanly, `Ok(false)` when the installation is inactive/untrusted/invalid (already
-/// reconciled closed), or `Err(...)` on transient storage/archive read failure.
+/// its active signed release's `capabilities.schedules`.
+/// - Only disables schedules / settles outbox when the active release was verified (`Ok(...)`)
+///   and its signed `capabilities.schedules` grant shrank or was dropped.
+/// - On `Untrusted` / `Invalid`, leaves schedules and outbox untouched and returns `Ok(false)`
+///   so standing moves to `Refused` (re-enrolling the publisher resumes cleanly).
+/// - On `NotActive` (when `get_app_installation` already confirmed `active.is_some()`),
+///   `Unavailable`, or `Storage`, returns `Err(...)` to defer transiently without deleting any
+///   durable installation state.
 fn reconcile_installation_schedules_against_release(
     durable: &crate::durable_state::DurableKernelStateStore,
     sched_store: &chariox_app_runtime::scheduled_events::ScheduledEventStore,
+    cap_cache: &ScheduleCapabilitiesCache,
     owner_id: &str,
     installation_id: &str,
     now_ms: i64,
 ) -> Result<bool, AppScheduledEventError> {
-    match durable.active_app_connection_capabilities(owner_id, installation_id) {
-        Ok(caps) => {
-            match caps.schedules {
-                Some(sched_cap) => {
-                    let allowed: HashSet<String> = sched_cap.incoming.into_iter().collect();
-                    let max_schedules =
-                        usize::try_from(sched_cap.max_schedules).unwrap_or(usize::MAX);
-                    sched_store.reconcile_installation_schedule_grant(
-                        owner_id,
-                        installation_id,
-                        Some(&allowed),
-                        max_schedules,
-                        now_ms,
-                    )?;
-                }
-                None => {
-                    sched_store.reconcile_installation_schedule_grant(
-                        owner_id,
-                        installation_id,
-                        None,
-                        0,
-                        now_ms,
-                    )?;
-                }
-            }
+    match cap_cache.resolve_schedule_capability(durable, owner_id, installation_id) {
+        Ok(Some(sched_cap)) => {
+            let allowed: HashSet<String> = sched_cap.incoming.into_iter().collect();
+            let max_schedules = usize::try_from(sched_cap.max_schedules).unwrap_or(usize::MAX);
+            sched_store.reconcile_installation_schedule_grant(
+                owner_id,
+                installation_id,
+                Some(&allowed),
+                max_schedules,
+                now_ms,
+            )?;
             Ok(true)
         }
-        Err(ActiveReleaseError::NotActive) => {
-            sched_store.remove_installation(owner_id, installation_id)?;
-            Ok(false)
-        }
-        Err(ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid) => {
+        Ok(None) => {
             sched_store.reconcile_installation_schedule_grant(
                 owner_id,
                 installation_id,
@@ -1380,19 +1462,23 @@ fn reconcile_installation_schedules_against_release(
                 0,
                 now_ms,
             )?;
-            Ok(false)
+            Ok(true)
         }
-        Err(ActiveReleaseError::Unavailable | ActiveReleaseError::Storage) => {
-            Err(AppScheduledEventError::State(
-                "active release capabilities temporarily unavailable".to_string(),
-            ))
-        }
+        Err(ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid) => Ok(false),
+        Err(
+            ActiveReleaseError::NotActive
+            | ActiveReleaseError::Unavailable
+            | ActiveReleaseError::Storage,
+        ) => Err(AppScheduledEventError::State(
+            "active release capabilities temporarily unavailable".to_string(),
+        )),
     }
 }
 
 fn sync_installation_standing_blocking(
     durable: &crate::durable_state::DurableKernelStateStore,
     sched_store: &chariox_app_runtime::scheduled_events::ScheduledEventStore,
+    cap_cache: &ScheduleCapabilitiesCache,
     owner_id: &str,
     installation_id: &str,
     lift_user_stop: bool,
@@ -1439,6 +1525,7 @@ fn sync_installation_standing_blocking(
         let release_ok = reconcile_installation_schedules_against_release(
             durable,
             sched_store,
+            cap_cache,
             owner_id,
             installation_id,
             now_ms,
@@ -5536,5 +5623,419 @@ mod tests {
             .unwrap();
         assert_eq!(replacement.schedule_id, "s-replacement");
         assert!(replacement.enabled);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publisher_revoke_and_reenroll_preserves_schedules_and_uses_capability_cache() {
+        let config = DaemonConfig::for_tests();
+        let _scratch = Scratch(config.durable_state_path().parent().unwrap().to_owned());
+        let app = DaemonApp::bootstrap(config).unwrap();
+        let store = app.durable_state_store();
+
+        let events_doc = json!({
+            "events": [
+                {
+                    "name": "scheduled_tick",
+                    "schemaVersion": 1,
+                    "direction": "incoming",
+                    "payloadSchema": default_schedule_event_payload_schema()
+                }
+            ]
+        });
+        let (v1_bytes, publisher) = pack_signed_v2_test_app(
+            "com.example.revoke-resume",
+            "1.0.0",
+            &events_doc,
+            Capabilities {
+                schedules: Some(ScheduleAccess {
+                    incoming: vec!["scheduled_tick".into()],
+                    max_schedules: 2,
+                }),
+                ..Capabilities::default()
+            },
+        );
+        install_or_upgrade_verified_v2_package(
+            &store,
+            "alice",
+            "installed",
+            &v1_bytes,
+            &publisher,
+            None,
+        );
+
+        let router =
+            CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 4);
+        let state = router.runtime_state();
+        let _hold_wake_pump = state
+            .app_control()
+            .wake_pump()
+            .try_begin_requested(0)
+            .unwrap();
+        let t0: i64 = crate::session::unix_epoch_ms() as i64;
+
+        state
+            .register_app_schedule(
+                UpsertScheduleRequest {
+                    owner_id: "alice".into(),
+                    installation_id: "installed".into(),
+                    schedule_id: "s1".into(),
+                    event_name: "scheduled_tick".into(),
+                    spec: ScheduleSpec::Interval {
+                        interval_ms: 60_000,
+                    },
+                    enabled: true,
+                    attestation_ref: None,
+                },
+                t0,
+            )
+            .await
+            .unwrap();
+
+        // Multiple periodic dispatch passes reuse the verified capability cache with 1 archive verify.
+        let r1 = state
+            .poll_and_dispatch_scheduled_events(t0 + 60_000)
+            .await
+            .unwrap();
+        assert_eq!(r1.inbox_enqueued, 1);
+        let r2 = state
+            .poll_and_dispatch_scheduled_events(t0 + 120_000)
+            .await
+            .unwrap();
+        assert_eq!(r2.inbox_enqueued, 1);
+        let cache = state.app_control().schedule_capabilities_cache();
+        assert_eq!(
+            cache.verify_count(),
+            1,
+            "repeated sync & dispatch passes on unchanged (gen, digest, trust_revision) must hit cache"
+        );
+
+        // Seed an unacked outbox occurrence right before temporarily revoking the publisher.
+        let sched_store = state.app_control().scheduled_events().unwrap();
+        let pre_revoke_due = sched_store.poll_due_occurrences(t0 + 180_000).unwrap();
+        assert_eq!(pre_revoke_due.len(), 1);
+
+        // Temporarily revoke the publisher -> standing moves to Refused and dispatch stops,
+        // WITHOUT disabling schedules or terminally settling/wiping pending outbox rows!
+        store
+            .mutate_app_publisher(
+                "alice",
+                AppPublisherMutation::Revoke {
+                    publisher_id: publisher.publisher_id.clone(),
+                    key_id: publisher.key_id.clone(),
+                    expected_revision: 1,
+                    decision: TrustDecision {
+                        decision_id: "temp-revoke".into(),
+                        authority_ref: "kernel-test".into(),
+                    },
+                    now_ms: (t0 + 180_500) as u64,
+                },
+            )
+            .unwrap();
+
+        let while_revoked = state
+            .poll_and_dispatch_scheduled_events(t0 + 181_000)
+            .await
+            .unwrap();
+        assert_eq!(while_revoked.inbox_enqueued, 0);
+        assert_eq!(while_revoked.terminal_failed, 0);
+        assert_eq!(
+            sched_store
+                .subscription_standing("alice", "installed")
+                .unwrap()
+                .unwrap()
+                .lifecycle_standing,
+            LifecycleStanding::Refused
+        );
+        let schedules_while_revoked = sched_store.list_schedules("alice", "installed").unwrap();
+        assert_eq!(schedules_while_revoked.len(), 1);
+        assert!(
+            schedules_while_revoked[0].enabled,
+            "temporary publisher revocation must NOT disable durable schedules"
+        );
+        assert!(
+            sched_store
+                .list_terminal_failed_occurrences("alice", "installed")
+                .unwrap()
+                .is_empty(),
+            "temporary publisher revocation must NOT terminally settle pending outbox rows"
+        );
+
+        // Re-enroll the publisher (trust revision 2 -> 3): cache invalidates automatically,
+        // standing resumes to Allowed, and BOTH the preserved pending outbox row and subsequent
+        // slots deliver cleanly!
+        store
+            .mutate_app_publisher(
+                "alice",
+                AppPublisherMutation::Enroll {
+                    publisher: publisher.clone(),
+                    expected_revision: 2,
+                    decision: TrustDecision {
+                        decision_id: "reenroll-publisher".into(),
+                        authority_ref: "kernel-test".into(),
+                    },
+                    now_ms: (t0 + 182_000) as u64,
+                },
+            )
+            .unwrap();
+
+        let resumed_outbox = state
+            .poll_and_dispatch_scheduled_events(t0 + 183_000)
+            .await
+            .unwrap();
+        assert_eq!(resumed_outbox.inbox_enqueued, 1);
+        assert_eq!(resumed_outbox.acked, 1);
+        assert_eq!(
+            cache.verify_count(),
+            2,
+            "re-enrolling publisher bumps trust_revision and triggers exactly one fresh verify"
+        );
+
+        let resumed_next = state
+            .poll_and_dispatch_scheduled_events(t0 + 240_000)
+            .await
+            .unwrap();
+        assert_eq!(resumed_next.inbox_enqueued, 1);
+        assert_eq!(resumed_next.acked, 1);
+        assert_eq!(cache.verify_count(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_active_trust_error_on_active_installation_preserves_schedules_and_outbox() {
+        let config = DaemonConfig::for_tests();
+        let _scratch = Scratch(config.durable_state_path().parent().unwrap().to_owned());
+        let app = DaemonApp::bootstrap(config).unwrap();
+        let store = app.durable_state_store();
+        install_scheduled_test_app(&store, "alice", "installed");
+
+        let router =
+            CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 4);
+        let state = router.runtime_state();
+        let _hold_wake_pump = state
+            .app_control()
+            .wake_pump()
+            .try_begin_requested(0)
+            .unwrap();
+        let t0: i64 = crate::session::unix_epoch_ms() as i64;
+
+        state
+            .register_app_schedule(
+                UpsertScheduleRequest {
+                    owner_id: "alice".into(),
+                    installation_id: "installed".into(),
+                    schedule_id: "survive-trust-err".into(),
+                    event_name: "scheduled_tick".into(),
+                    spec: ScheduleSpec::Interval {
+                        interval_ms: 60_000,
+                    },
+                    enabled: true,
+                    attestation_ref: None,
+                },
+                t0,
+            )
+            .await
+            .unwrap();
+
+        let sched = state.app_control().scheduled_events().unwrap().clone();
+        let fire_at = t0 + 60_000;
+        let seeded = sched.poll_due_occurrences(fire_at).unwrap();
+        assert_eq!(seeded.len(), 1);
+        sched
+            .upsert_filter_rule_with_route(
+                UpsertFilterRuleRequest {
+                    owner_id: "alice".into(),
+                    installation_id: "installed".into(),
+                    rule_id: "survive-rule".into(),
+                    source_event: "github.push".into(),
+                    target_event: "received".into(),
+                    filter: EventFilterExpr::Exists {
+                        field: "text".into(),
+                    },
+                    enabled: true,
+                    attestation_ref: None,
+                },
+                Some("filter:survive-rule"),
+                t0,
+            )
+            .unwrap();
+
+        // Simulate `active_app_release_trust_binding` returning `NotActive` while
+        // `get_app_installation` still sees `active.is_some()` by temporarily moving
+        // the `app_installation_stage_trust` row aside.
+        let saved_trust_row: (
+            String,
+            i64,
+            i64,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            String,
+        ) = {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            let row = conn
+                .query_row(
+                    "SELECT installation_id, generation, base_generation, owner_id,
+                            package_digest, publisher_id, key_id, trust_revision,
+                            public_key_fingerprint
+                     FROM app_installation_stage_trust
+                     WHERE owner_id = 'alice' AND installation_id = 'installed'
+                     LIMIT 1",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            conn.execute(
+                "DELETE FROM app_installation_stage_trust
+                 WHERE owner_id = 'alice' AND installation_id = 'installed'",
+                [],
+            )
+            .unwrap();
+            row
+        };
+
+        // Sync MUST treat this as transient (skip installation), NEVER calling `remove_installation`!
+        let skipped = state
+            .poll_and_dispatch_scheduled_events(fire_at + 1_000)
+            .await
+            .unwrap();
+        assert_eq!(skipped.skipped_installations, 1);
+        assert_eq!(skipped.inbox_enqueued, 0);
+        assert_eq!(sched.list_schedules("alice", "installed").unwrap().len(), 1);
+        assert!(sched.list_schedules("alice", "installed").unwrap()[0].enabled);
+        assert_eq!(sched.list_pending_occurrences().unwrap().len(), 1);
+        assert_eq!(
+            sched.list_filter_rules("alice", "installed").unwrap().len(),
+            1
+        );
+        assert!(sched
+            .subscription_standing("alice", "installed")
+            .unwrap()
+            .is_some());
+
+        // Restore the trust binding row -> next pass delivers the preserved outbox occurrence!
+        {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            conn.execute(
+                "INSERT INTO app_installation_stage_trust (
+                    installation_id, generation, base_generation, owner_id,
+                    package_digest, publisher_id, key_id, trust_revision,
+                    public_key_fingerprint
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![
+                    saved_trust_row.0,
+                    saved_trust_row.1,
+                    saved_trust_row.2,
+                    saved_trust_row.3,
+                    saved_trust_row.4,
+                    saved_trust_row.5,
+                    saved_trust_row.6,
+                    saved_trust_row.7,
+                    saved_trust_row.8,
+                ],
+            )
+            .unwrap();
+        }
+        let recovered = state
+            .poll_and_dispatch_scheduled_events(fire_at + 2_000)
+            .await
+            .unwrap();
+        assert_eq!(recovered.skipped_installations, 0);
+        assert_eq!(recovered.inbox_enqueued, 1);
+        assert_eq!(recovered.acked, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remove_app_schedule_removes_route_before_schedule_so_retry_leaves_no_orphan() {
+        let config = DaemonConfig::for_tests();
+        let _scratch = Scratch(config.durable_state_path().parent().unwrap().to_owned());
+        let app = DaemonApp::bootstrap(config).unwrap();
+        let store = app.durable_state_store();
+        install_scheduled_test_app(&store, "alice", "installed");
+
+        let router =
+            CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 4);
+        let state = router.runtime_state();
+        let t0: i64 = crate::session::unix_epoch_ms() as i64;
+
+        state
+            .register_app_schedule(
+                UpsertScheduleRequest {
+                    owner_id: "alice".into(),
+                    installation_id: "installed".into(),
+                    schedule_id: "retry-rm".into(),
+                    event_name: "scheduled_tick".into(),
+                    spec: ScheduleSpec::Interval {
+                        interval_ms: 60_000,
+                    },
+                    enabled: true,
+                    attestation_ref: None,
+                },
+                t0,
+            )
+            .await
+            .unwrap();
+
+        // Inject a transient failure on `DELETE FROM app_inbox_routes`.
+        {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_route_delete
+                 BEFORE DELETE ON app_inbox_routes
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected route delete failure');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let err = state
+            .remove_app_schedule("alice", "installed", "retry-rm")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppScheduledEventError::State(_)));
+
+        // Because route removal runs BEFORE schedule deletion, the schedule row MUST still exist
+        // so retrying after the transient failure succeeds and leaves ZERO orphaned `sched:` route.
+        let sched = state.app_control().scheduled_events().unwrap();
+        assert_eq!(sched.list_schedules("alice", "installed").unwrap().len(), 1);
+
+        {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            conn.execute_batch("DROP TRIGGER fail_route_delete;")
+                .unwrap();
+        }
+
+        state
+            .remove_app_schedule("alice", "installed", "retry-rm")
+            .await
+            .unwrap();
+        assert!(sched
+            .list_schedules("alice", "installed")
+            .unwrap()
+            .is_empty());
+        let route_after = store
+            .app_inbox(AppInboxOperation::Route {
+                owner: "alice".into(),
+                installation: "installed".into(),
+                route_id: schedule_route_id("retry-rm"),
+            })
+            .unwrap();
+        assert!(
+            matches!(route_after, AppInboxOutcome::Route(None)),
+            "schedule route must be completely removed after retry"
+        );
     }
 }

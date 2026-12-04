@@ -157,12 +157,6 @@ export interface AppSdk {
     list(options?: CallOptions): Promise<{ wakes: Required<Wake>[] }>;
     onWake(handler: Handler<DeliveredWake>): void;
   };
-  /** Durable cadence schedules against declared incoming events (kernel protocol 1024; requires `capabilities.schedules`). */
-  readonly schedules: {
-    upsert(spec: { scheduleId: string; eventName: string; spec: Json; enabled?: boolean; attestationRef?: string | null }, options?: CallOptions): Promise<{ scheduleId: string; eventName: string; enabled: boolean; nextFireAtMs: number }>;
-    remove(scheduleId: string, options?: CallOptions): Promise<Record<string, never>>;
-    list(options?: CallOptions): Promise<{ schedules: Array<{ scheduleId: string; eventName: string; enabled: boolean; nextFireAtMs: number }> }>;
-  };
   /** Event generator connections the owner granted this App (kernel protocol 359). */
   readonly connections: {
     list(options?: CallOptions): Promise<{ connections: Array<{ generatorId: string; connectionId: string; actions: string[] }> }>;

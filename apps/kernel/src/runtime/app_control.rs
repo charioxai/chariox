@@ -75,6 +75,8 @@ pub(crate) struct AppControlService {
     scheduled_events:
         Arc<std::sync::OnceLock<chariox_app_runtime::scheduled_events::ScheduledEventStore>>,
     scheduled_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
+    schedule_capabilities_cache:
+        Arc<super::app_scheduled_events_runtime::ScheduleCapabilitiesCache>,
     views: super::app_views::AppViews,
     user_views: super::user_app_views::UserAppViews,
     client_views: super::client_app_views::ClientAppViews,
@@ -171,6 +173,9 @@ impl AppControlService {
             wake_scheduler: Arc::new(Semaphore::new(1)),
             scheduled_events: Arc::new(std::sync::OnceLock::new()),
             scheduled_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            schedule_capabilities_cache: Arc::new(
+                super::app_scheduled_events_runtime::ScheduleCapabilitiesCache::default(),
+            ),
             views: Default::default(),
             user_views: Default::default(),
             client_views: Default::default(),
@@ -245,6 +250,12 @@ impl AppControlService {
 
     pub(crate) fn scheduled_dispatch_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {
         &self.scheduled_dispatch_lock
+    }
+
+    pub(crate) fn schedule_capabilities_cache(
+        &self,
+    ) -> &Arc<super::app_scheduled_events_runtime::ScheduleCapabilitiesCache> {
+        &self.schedule_capabilities_cache
     }
 
     pub(crate) fn scheduled_events(
