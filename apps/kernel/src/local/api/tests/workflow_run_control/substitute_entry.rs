@@ -352,3 +352,80 @@ fn a_follow_up_queued_behind_a_substitute_entry_turn_is_its_own_admitted_turn() 
             .any(|notice| notice.starts_with("Queued prompt remained pending")));
     });
 }
+
+// V1, V7: an entry invoked while the agent's turn holds it waits in the queue
+// and is admitted once, when it starts.
+#[test]
+fn an_entry_queued_behind_a_running_turn_is_admitted_once() {
+    run_large_stack("substitute-entry-queued", || {
+        let worktree = crate::test_support::TestWorktree::new("substitute-entry-queued");
+        let harness = LocalRouterTestHarness::new();
+        let flow = substitute_entry(&harness, &worktree);
+        let attachment = match harness
+            .dispatch(LocalDaemonRequest::AttachToSession(
+                AttachToSessionRequest {
+                    session_id: flow.session_id.clone(),
+                    client_id: "client-substitute-busy".to_string(),
+                    capability_level: ClientCapabilityLevel::FullTerminal,
+                },
+            ))
+            .expect("attachment should join")
+        {
+            LocalDaemonResponse::SessionAttached { attachment } => attachment,
+            _ => panic!("unexpected local response"),
+        };
+        match harness
+            .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                session_id: flow.session_id.clone(),
+                attachment_id: attachment.id().to_string(),
+                target_agent_id: Some(flow.agent_id.clone()),
+                prompt: "hold the agent".to_string(),
+                attachments: Vec::new(),
+            }))
+            .expect("the plain turn is admitted")
+        {
+            LocalDaemonResponse::PromptSubmitted {
+                outcome: PromptSubmissionOutcome::Started { .. },
+                ..
+            } => {}
+            _ => panic!("the plain turn starts on the substitute"),
+        }
+        let run = invoke(&harness, &flow);
+        let admissions = |harness: &LocalRouterTestHarness| {
+            notices(harness)
+                .iter()
+                .filter(|notice| notice.starts_with("This turn runs on "))
+                .count()
+        };
+        assert_eq!(
+            admissions(&harness),
+            1,
+            "the queued entry announces nothing before it starts: {:?}",
+            notices(&harness)
+        );
+        match harness.dispatch(LocalDaemonRequest::CompletePrompt(CompletePromptRequest {
+            session_id: flow.session_id.clone(),
+        })) {
+            Ok(LocalDaemonResponse::PromptCompleted { .. }) => {}
+            other => panic!("the plain turn should end: {other:?}"),
+        }
+        serving_run(&harness, &flow, run.id());
+        harness.complete_workflow_test_prompt(&flow.session_id, "solo");
+        let ended = ended_run(&harness, &flow, run.id());
+        assert_eq!(
+            ended.node_runs()[0].status(),
+            WorkflowNodeRunStatus::Completed
+        );
+        assert_eq!(
+            admissions(&harness),
+            2,
+            "one admission for each turn: {:?}",
+            notices(&harness)
+        );
+        assert_eq!(
+            agent_runs(&harness, &flow).len(),
+            2,
+            "one provider run per turn"
+        );
+    });
+}

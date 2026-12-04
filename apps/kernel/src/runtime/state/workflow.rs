@@ -115,7 +115,7 @@ impl KernelRuntimeOwnedState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut existing_run = self.provider_store.get_run_for_agent(session_id, agent_id);
         let previous_run = existing_run.clone();
-        let (agent, turn_substitute) = self.admission_launch_profile(
+        let (agent, turn_substitute, admission_notices) = self.admission_launch_profile(
             self.agent_store.get_agent(agent_id)?,
             workflow_node_run_id,
         )?;
@@ -257,6 +257,14 @@ impl KernelRuntimeOwnedState {
             self.config_projection.snapshot().runtime_mcp_url(),
         )?;
         let started = self.start_provider_launch(request)?;
+        // Only the admission that launches is the turn's decision: a turn that
+        // waits behind another one is admitted when it starts.
+        let attachments = self
+            .attachment_store
+            .list_session_attachment_ids(session_id);
+        for notice in admission_notices {
+            self.record_notice(session_id, None, attachments.clone(), notice);
+        }
         let provider_run_id = started.run.id().to_string();
         let provider_credential_env = started.provider_credential_env;
         // The owned workflow admission path is synchronous, so it cannot use the async app
@@ -279,9 +287,9 @@ impl KernelRuntimeOwnedState {
 
     /// The profile a workflow node's cold launch uses: the agent's own, or the
     /// first substitute that can run when the agent's account is refused for a
-    /// reason a substitute answers. The node's turn is not a prompt yet, so the
-    /// substitute is bound to the node; the dispatch of the active prompt
-    /// relaunches it for that turn. When none can run, the refusal is the answer.
+    /// reason a substitute answers, bound to the node's turn, with the notices
+    /// that tell the Room once that launch happens. When none can run, the
+    /// refusal is the answer.
     pub(super) fn admission_launch_profile(
         &self,
         agent: crate::agent::AgentInstance,
@@ -290,14 +298,15 @@ impl KernelRuntimeOwnedState {
         (
             crate::agent::AgentInstance,
             Option<crate::provider::TurnSubstitute>,
+            Vec<String>,
         ),
         DaemonError,
     > {
         let Some(node_run_id) = workflow_node_run_id else {
-            return Ok((agent, None));
+            return Ok((agent, None, Vec::new()));
         };
         if agent.remote_execution().is_some() {
-            return Ok((agent, None));
+            return Ok((agent, None, Vec::new()));
         }
         let owner = self.provider_account_authority_owner_for_agent(&agent)?;
         let refusal = match self.provider_account_profiles.require_agent_authenticated(
@@ -305,11 +314,11 @@ impl KernelRuntimeOwnedState {
             &agent,
             "admit turn",
         ) {
-            Ok(()) => return Ok((agent, None)),
+            Ok(()) => return Ok((agent, None, Vec::new())),
             Err(refusal) => refusal,
         };
         if !crate::substitute_admission::substitute_can_answer(&refusal) {
-            return Ok((agent, None));
+            return Ok((agent, None, Vec::new()));
         }
         let crate::substitute_admission::SubstituteChoice { index, skipped } =
             crate::substitute_admission::first_usable_substitute(
@@ -318,21 +327,16 @@ impl KernelRuntimeOwnedState {
                 &agent,
                 &[],
             )?;
-        let attachments = self
-            .attachment_store
-            .list_session_attachment_ids(agent.session_id());
-        for (skipped_index, reason) in skipped {
-            self.record_notice(
-                agent.session_id(),
-                None,
-                attachments.clone(),
+        let mut notices = skipped
+            .into_iter()
+            .map(|(skipped_index, reason)| {
                 format!(
                     "Skipping substitute {} for agent `{}`: {reason}.",
                     skipped_index + 1,
                     agent.id()
-                ),
-            );
-        }
+                )
+            })
+            .collect::<Vec<_>>();
         // No profile can run: the entry waits for one, with the configured
         // account's own reason, instead of failing at its credentials.
         let Some(index) = index else {
@@ -344,20 +348,15 @@ impl KernelRuntimeOwnedState {
         } else {
             profile.model.clone()
         };
-        self.record_notice(
-            agent.session_id(),
-            None,
-            attachments,
-            format!(
-                "This turn runs on {label} because {}.",
-                refusal.to_string().trim_end_matches('.')
-            ),
-        );
+        notices.push(format!(
+            "This turn runs on {label} because {}.",
+            refusal.to_string().trim_end_matches('.')
+        ));
         let turn = crate::provider::TurnSubstitute {
             prompt_id: crate::provider::TurnSubstitute::workflow_node_turn(node_run_id),
             tried: vec![profile.clone()],
         };
-        Ok((agent.with_substitute_profile(&profile), Some(turn)))
+        Ok((agent.with_substitute_profile(&profile), Some(turn), notices))
     }
 
     pub(super) fn workflow_prompt_requires_fresh_provider_context(

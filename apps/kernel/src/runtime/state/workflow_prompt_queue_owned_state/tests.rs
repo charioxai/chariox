@@ -2638,7 +2638,7 @@ fn workflow_entry_on_an_exhausted_primary_launches_on_the_substitute() {
         .to_string();
     let agent = runtime.owned.agent_store.get_agent(&agent_id).unwrap();
 
-    let (launch_agent, turn) = runtime
+    let (launch_agent, turn, notices) = runtime
         .owned
         .admission_launch_profile(agent.clone(), Some("node-run-1"))
         .expect("the launch profile resolves");
@@ -2658,12 +2658,12 @@ fn workflow_entry_on_an_exhausted_primary_launches_on_the_substitute() {
         agent.model(),
         "the stored profile never changes"
     );
-    assert!(runtime
-        .owned
-        .terminal_stream
-        .notice_records()
-        .iter()
-        .any(|notice| notice.message.starts_with("This turn runs on substitute-a")));
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.starts_with("This turn runs on substitute-a")),
+        "the launch that uses the substitute tells the Room: {notices:?}"
+    );
 }
 
 // S1 negative / R4 / S2: with every profile used up the node keeps its own
