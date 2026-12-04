@@ -334,6 +334,41 @@ fn a_turn_sees_and_drives_only_the_screens_of_its_person() {
 }
 
 #[test]
+fn a_prompt_from_the_terminal_ui_leaves_the_turn_to_the_only_open_screen() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mut mine, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        let request = world.submit(&world.attachment, "open the Vault");
+        // The owner's local TUI: a person's Terminal connection that can never hold a UI surface.
+        let mut tui = KernelCommand::from_local_request(format!("ui-tui-{:016x}", rand::random::<u64>()), None, None, &request);
+        tui.caller.caller_id = "local-terminal:conn-1".into();
+        tui.caller.user_id = Some(OWNER.into());
+        tui.caller.connection_class = Some(KernelConnectionClass::Terminal);
+        world.router.dispatch(tui, request).await.unwrap();
+        assert!(world.active_prompt().is_some(), "the TUI's prompt started a turn");
+        assert_eq!(world.router.runtime_state().ui_surfaces().origin_client(&world.attachment), None);
+
+        let (ok, state) = world.tool("chariox.ui_state", json!({})).await;
+        assert!(ok, "no origin, so the person's only open screen: {state}");
+        assert_eq!(state["client"], "relay-client-7");
+        let invoke = world.tool("chariox.ui_invoke", json!({"action": "app.open", "input": {"app": "vault"}}));
+        let answer = async {
+            let (call_id, action, _) = pushed_call(&mut mine).await;
+            assert_eq!(action, "app.open");
+            world
+                .router
+                .runtime_state()
+                .ui_surfaces()
+                .answer(&owners_client("relay-client-7"), AnswerUiActionRequest { call_id, ok: true, value: Some(json!("vault")), code: None, message: None })
+                .unwrap();
+        };
+        let ((ok, result), ()) = tokio::join!(invoke, answer);
+        assert!(ok, "{result}");
+        assert_eq!(result["value"], "vault");
+    });
+}
+
+#[test]
 fn the_agents_stop_cancels_its_call_in_flight() {
     run_in_large_stack(async {
         let world = world();

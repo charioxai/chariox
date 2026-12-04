@@ -2987,8 +2987,9 @@ Event    ui_action_cancelled { surface_id, call_id, code }                      
   `check_registration` (`ui_action_mismatch`). State is at most 64 KiB, an answer at most 256 KiB.
 - The subscription belongs to the person client that opened it (its authenticated identity and subscription key);
   Register, UpdateUiState, AnswerUiAction and UnregisterUiSurface from any other client are refused `ui_surface_not_yours`.
-- The surface's client is the requester's authenticated identity (`KernelCaller.client_id`). A person connection's
+- The surface's client is the requester's authenticated identity (`KernelCaller.client_id`). A person relay connection's
   `SubmitPrompt`/`SubmitPrompts` records that identity for the prompt's attachment, which is the origin the turn's UI tools use.
+  Only relay clients hold surfaces, so a prompt from the local TUI or CLI records none.
 - Runtime tools `chariox.ui_clients`, `ui_state`, `ui_catalog`, `ui_invoke`, `ui_point`, `ui_highlight`. Target: named
   (`client`, `name`, `kind`), else the origin client, else the only open client; `UI_CLIENT_NOT_OPEN`, `AMBIGUOUS_CLIENT`.
   One queue per surface, a 20 s deadline counted from the call (queue wait included), the agent's Stop withdraws the

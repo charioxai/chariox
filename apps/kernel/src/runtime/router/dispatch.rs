@@ -46,7 +46,7 @@ impl CommandRouter {
             .await;
         if let Ok(accepted) = &response {
             router.runtime_state.ui_surfaces().note_prompt_origin(
-                &response_command.caller,
+                &response_command,
                 &follow_request,
                 accepted,
             );

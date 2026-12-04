@@ -582,15 +582,19 @@ pub(crate) fn person_client(caller: &crate::runtime::command::KernelCaller) -> O
 
 impl UiSurfaces {
     /// Records the origin of the prompts a person's connection submitted, once the kernel accepted them: a refused
-    /// submission never changes an attachment's origin.
+    /// submission never changes an attachment's origin. Only a relay client can hold a UI surface, so a prompt from
+    /// any other connection (the local TUI or CLI) gives its turn no origin, and the turn uses the only open screen.
     pub(crate) fn note_prompt_origin(
         &self,
-        caller: &crate::runtime::command::KernelCaller,
+        command: &crate::runtime::command::KernelCommand,
         request: &crate::local::LocalDaemonRequest,
         response: &crate::local::LocalDaemonResponse,
     ) {
         use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
-        let Some(client) = person_client(caller) else {
+        if command.source != crate::runtime::command::KernelCommandSource::RelayClient {
+            return;
+        }
+        let Some(client) = person_client(&command.caller) else {
             return;
         };
         match (request, response) {

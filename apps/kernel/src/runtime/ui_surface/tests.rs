@@ -368,8 +368,12 @@ fn a_kind_is_matched_per_tab_like_a_name() {
 #[test]
 fn only_a_persons_connection_gives_a_prompt_an_origin() {
     use crate::local::{KernelConnectionClass, LocalDaemonRequest, SubmitPromptRequest};
-    use crate::runtime::command::KernelCaller;
+    use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
     let surfaces = UiSurfaces::default();
+    let note = |source: KernelCommandSource, caller: &KernelCaller, request: LocalDaemonRequest, accepted: &crate::local::LocalDaemonResponse| {
+        let command = KernelCommand::from_local_request_with_caller("cmd", source, caller.clone(), None, None, &request);
+        surfaces.note_prompt_origin(&command, &request, accepted);
+    };
     let submit = |attachment: &str| {
         LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
             session_id: "room".into(),
@@ -386,19 +390,22 @@ fn only_a_persons_connection_gives_a_prompt_an_origin() {
     person.client_id = Some("relay-client-7".into());
     person.user_id = Some(PERSON.into());
     person.connection_class = Some(KernelConnectionClass::Terminal);
-    surfaces.note_prompt_origin(&person, &submit("att-person"), &accepted);
+    note(KernelCommandSource::RelayClient, &person, submit("att-person"), &accepted);
     assert_eq!(surfaces.origin_client("att-person"), Some(ui_client("relay-client-7")));
 
     let mut agent = person.clone();
     agent.connection_class = Some(KernelConnectionClass::KernelAgent);
-    surfaces.note_prompt_origin(&agent, &submit("att-agent"), &accepted);
+    note(KernelCommandSource::RelayClient, &agent, submit("att-agent"), &accepted);
     let mut metaagent = person.clone();
     metaagent.metaagent_id = Some("meta-1".into());
-    surfaces.note_prompt_origin(&metaagent, &submit("att-meta"), &accepted);
+    note(KernelCommandSource::RelayClient, &metaagent, submit("att-meta"), &accepted);
+    // The person's local TUI or CLI: a Terminal connection, but never one that holds a UI surface.
+    note(KernelCommandSource::LocalCli, &person, submit("att-tui"), &accepted);
+    note(KernelCommandSource::LocalIpc, &person, submit("att-ipc"), &accepted);
     let mut kernel_owned = person;
     kernel_owned.connection_class = None;
-    surfaces.note_prompt_origin(&kernel_owned, &submit("att-kernel"), &accepted);
-    for attachment in ["att-agent", "att-meta", "att-kernel"] {
+    note(KernelCommandSource::RelayClient, &kernel_owned, submit("att-kernel"), &accepted);
+    for attachment in ["att-agent", "att-meta", "att-tui", "att-ipc", "att-kernel"] {
         assert_eq!(surfaces.origin_client(attachment), None, "{attachment}");
     }
 }
