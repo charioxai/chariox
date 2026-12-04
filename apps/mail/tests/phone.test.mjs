@@ -209,4 +209,61 @@ describe('M4 Phone single-pane nav stack, modal composer, swipe, pull-to-refresh
     const vert = sw.onMove({ x: 102, y: 150 });
     assert.equal(vert.lockedVertical, true);
   });
+
+  it('routes swipe delete/archive and notification delete through app handlers and ignores touch >= 768px', async () => {
+    const appDeletes = [];
+    const appArchives = [];
+    const rawCalls = [];
+    let refreshed = 0;
+
+    const ctrl = createPhoneController({
+      viewportWidth: 390,
+      getPreferences: () => ({ swipeLeft: 'delete', swipeRight: 'archive' }),
+      getMessageById: (id) => ({ id, threadMessageIds: [id, `${id}-b`] }),
+      callBackend: async (m, inp) => {
+        rawCalls.push({ m, inp });
+        return {};
+      },
+      onDelete: async (ids) => {
+        appDeletes.push(ids);
+        return { cancelledByConfirm: true };
+      },
+      onArchive: async (ids) => {
+        appArchives.push(ids);
+        return { moved: ids.length };
+      },
+      onRefresh: async () => {
+        refreshed += 1;
+      },
+    });
+
+    const listEl = makeMockEl();
+    const rowEl = makeMockEl({ messageId: 'm-del' });
+    const dom = ctrl.bindDom({ listScrollEl: listEl });
+
+    // Swipe left -> delete invokes onDelete (honoring confirmDelete), never raw callBackend
+    listEl.dispatch('touchstart', { touches: [{ clientX: 240, clientY: 50 }], target: { closest: () => rowEl } });
+    listEl.dispatch('touchmove', { touches: [{ clientX: 80, clientY: 52 }] });
+    listEl.dispatch('touchend', {});
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(appDeletes, [['m-del', 'm-del-b']]);
+    assert.equal(rawCalls.length, 0);
+
+    // Notification quick action delete/archive also routes through onDelete/onArchive
+    await ctrl.handleNotificationAction({ action: 'delete', messageId: 'm-notif' });
+    await ctrl.handleNotificationAction({ action: 'archive', messageId: 'm-notif' });
+    assert.deepEqual(appDeletes[1], ['m-notif']);
+    assert.deepEqual(appArchives[0], ['m-notif']);
+    assert.equal(rawCalls.length, 0);
+
+    // On tablet/desktop (>= 768px), touch swipe and pull-to-refresh are ignored
+    ctrl.nav.setViewportWidth(1024);
+    listEl.scrollTop = 0;
+    listEl.dispatch('touchstart', { touches: [{ clientX: 200, clientY: 20 }], target: { closest: () => rowEl } });
+    listEl.dispatch('touchmove', { touches: [{ clientX: 200, clientY: 160 }] });
+    listEl.dispatch('touchend', {});
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(refreshed, 0, 'pull-to-refresh must not trigger at >= 768px');
+    dom.destroy();
+  });
 });

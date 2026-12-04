@@ -187,12 +187,19 @@ export function createPhoneNavStack({
 /**
  * Executes a resolved swipe action against the Mail backend bridge.
  */
-export async function dispatchSwipeAction(action, message, callBackend) {
+export async function dispatchSwipeAction(action, message, callBackend, handlers = null) {
   const normalized = normalizeSwipeAction(action);
   if (normalized === 'none' || !message?.id) {
-    return { action: 'none', executed: false, undoToken: null, result: null };
+    return { action: 'none', executed: false, handledByApp: false, undoToken: null, result: null };
   }
-  if (typeof callBackend !== 'function') {
+  const onArchive = handlers?.onArchive;
+  const onDelete = handlers?.onDelete;
+  const onFlag = handlers?.onFlag;
+  const hasAppHandler =
+    (normalized === 'archive' && typeof onArchive === 'function') ||
+    (normalized === 'delete' && typeof onDelete === 'function') ||
+    ((normalized === 'toggle_read' || normalized === 'toggle_star') && typeof onFlag === 'function');
+  if (!hasAppHandler && typeof callBackend !== 'function') {
     throw new Error('callBackend function is required to dispatch swipe actions');
   }
 
@@ -201,24 +208,46 @@ export async function dispatchSwipeAction(action, message, callBackend) {
     : [message.id];
 
   let result = null;
+  let handledByApp = false;
   switch (normalized) {
     case 'archive':
-      result = await callBackend('mail_archive', { messageIds });
+      if (typeof onArchive === 'function') {
+        result = await onArchive(messageIds);
+        handledByApp = true;
+      } else {
+        result = await callBackend('mail_archive', { messageIds });
+      }
       break;
     case 'delete':
-      result = await callBackend('mail_delete', { messageIds });
+      if (typeof onDelete === 'function') {
+        result = await onDelete(messageIds);
+        handledByApp = true;
+      } else {
+        result = await callBackend('mail_delete', { messageIds });
+      }
       break;
     case 'toggle_read':
-      result = await callBackend('mail_flag', { messageIds, read: Boolean(message.unread) });
+      if (typeof onFlag === 'function') {
+        result = await onFlag(messageIds, { read: Boolean(message.unread) });
+        handledByApp = true;
+      } else {
+        result = await callBackend('mail_flag', { messageIds, read: Boolean(message.unread) });
+      }
       break;
     case 'toggle_star':
-      result = await callBackend('mail_flag', { messageIds, starred: !message.starred });
+      if (typeof onFlag === 'function') {
+        result = await onFlag(messageIds, { starred: !message.starred });
+        handledByApp = true;
+      } else {
+        result = await callBackend('mail_flag', { messageIds, starred: !message.starred });
+      }
       break;
   }
 
   return {
     action: normalized,
     executed: true,
+    handledByApp,
     messageIds,
     undoToken: result?.undoToken ?? null,
     result,
@@ -234,6 +263,9 @@ export function createSwipeGestureController({
   thresholdPx = DEFAULT_SWIPE_THRESHOLD_PX,
   slopPx = DEFAULT_SWIPE_SLOP_PX,
   callBackend = null,
+  onArchive = null,
+  onDelete = null,
+  onFlag = null,
   onActionComplete = null,
 } = {}) {
   let active = null;
@@ -319,14 +351,24 @@ export function createSwipeGestureController({
       };
     }
 
-    let dispatch = { action: moveSnap.action, executed: false, undoToken: null, result: null };
-    if (typeof callBackend === 'function') {
-      dispatch = await dispatchSwipeAction(moveSnap.action, message, callBackend);
+    let dispatch = { action: moveSnap.action, executed: false, handledByApp: false, undoToken: null, result: null };
+    if (
+      typeof callBackend === 'function' ||
+      typeof onArchive === 'function' ||
+      typeof onDelete === 'function' ||
+      typeof onFlag === 'function'
+    ) {
+      dispatch = await dispatchSwipeAction(moveSnap.action, message, callBackend, {
+        onArchive,
+        onDelete,
+        onFlag,
+      });
     }
     const outcome = {
       triggered: true,
       direction: moveSnap.direction,
       action: moveSnap.action,
+      handledByApp: Boolean(dispatch.handledByApp),
       message,
       undoToken: dispatch.undoToken,
       result: dispatch.result,
@@ -513,6 +555,9 @@ export function createNotificationQuickActionHandler({
   callBackend,
   navStack = null,
   onOpenComposer = null,
+  onArchive = null,
+  onDelete = null,
+  onFlag = null,
   onToast = null,
 } = {}) {
   return async function handleNotificationAction(payload) {
@@ -544,23 +589,40 @@ export function createNotificationQuickActionHandler({
       };
     }
 
-    if (typeof callBackend !== 'function') {
-      throw new Error('callBackend function is required for notification actions');
-    }
-
     if (action === 'archive') {
+      if (typeof onArchive === 'function') {
+        const res = await onArchive([messageId]);
+        return { action: 'archive', messageId, undoToken: res?.undoToken ?? null, result: res };
+      }
+      if (typeof callBackend !== 'function') {
+        throw new Error('callBackend function is required for notification actions');
+      }
       const res = await callBackend('mail_archive', { messageIds: [messageId] });
       onToast?.('Archived from notification', { undoToken: res?.undoToken ?? null });
       return { action: 'archive', messageId, undoToken: res?.undoToken ?? null, result: res };
     }
 
     if (action === 'mark_read') {
+      if (typeof onFlag === 'function') {
+        const res = await onFlag([messageId], { read: true });
+        return { action: 'mark_read', messageId, undoToken: res?.undoToken ?? null, result: res };
+      }
+      if (typeof callBackend !== 'function') {
+        throw new Error('callBackend function is required for notification actions');
+      }
       const res = await callBackend('mail_flag', { messageIds: [messageId], read: true });
       onToast?.('Marked read', { undoToken: res?.undoToken ?? null });
       return { action: 'mark_read', messageId, undoToken: res?.undoToken ?? null, result: res };
     }
 
     if (action === 'delete') {
+      if (typeof onDelete === 'function') {
+        const res = await onDelete([messageId]);
+        return { action: 'delete', messageId, undoToken: res?.undoToken ?? null, result: res };
+      }
+      if (typeof callBackend !== 'function') {
+        throw new Error('callBackend function is required for notification actions');
+      }
       const res = await callBackend('mail_delete', { messageIds: [messageId] });
       onToast?.('Moved to Trash', { undoToken: res?.undoToken ?? null });
       return { action: 'delete', messageId, undoToken: res?.undoToken ?? null, result: res };
@@ -579,6 +641,9 @@ export function createPhoneController({
   getPreferences = () => ({ swipeLeft: 'archive', swipeRight: 'toggle_read' }),
   getMessageById = null,
   callBackend,
+  onArchive = null,
+  onDelete = null,
+  onFlag = null,
   onOpenComposer = null,
   onRefresh = null,
   onSyncComplete = null,
@@ -590,10 +655,15 @@ export function createPhoneController({
   const swipe = createSwipeGestureController({
     getPreferences,
     callBackend,
-    onActionComplete: ({ action, undoToken }) => {
-      const meta = describeSwipeAction(action);
-      if (meta.label) onToast?.(`${meta.label} applied`, { undoToken });
-      onSwipeExecuted?.();
+    onArchive,
+    onDelete,
+    onFlag,
+    onActionComplete: ({ action, handledByApp, undoToken }) => {
+      if (!handledByApp) {
+        const meta = describeSwipeAction(action);
+        if (meta.label) onToast?.(`${meta.label} applied`, { undoToken });
+        onSwipeExecuted?.();
+      }
     },
   });
 
@@ -611,6 +681,9 @@ export function createPhoneController({
   const handleNotificationAction = createNotificationQuickActionHandler({
     callBackend,
     navStack: nav,
+    onArchive,
+    onDelete,
+    onFlag,
     onOpenComposer,
     onToast,
   });
@@ -651,6 +724,7 @@ export function createPhoneController({
       };
 
       const onTouchStart = (ev) => {
+        if (!nav.getState().isPhone) return;
         const t = ev.touches?.[0];
         if (!t) return;
         ptrReady = false;
@@ -670,6 +744,7 @@ export function createPhoneController({
       };
 
       const onTouchMove = (ev) => {
+        if (!nav.getState().isPhone) return;
         const t = ev.touches?.[0];
         if (!t) return;
         if (swipingRow) {
@@ -693,6 +768,7 @@ export function createPhoneController({
       };
 
       const onTouchEnd = () => {
+        if (!nav.getState().isPhone) return;
         if (swipingRow) {
           resetSwipeRow();
           void swipe.onEnd().catch((err) => {

@@ -196,6 +196,7 @@ async function callBackend(method, input = {}) {
 }
 
 function updateHealthBanner() {
+  phoneDom?.updateOfflineBanner({ offline: state.offline, outboxPending: state.outboxPending });
   if (state.offline) {
     showGlobalBanner('Offline mode — showing cached mail. Actions and outgoing messages are queued locally.', {
       tone: 'warn',
@@ -1245,6 +1246,9 @@ phoneController = createPhoneController({
     return items.find((m) => m.id === id) || state.messages.find((m) => m.id === id) || null;
   },
   callBackend,
+  onArchive: (ids) => runArchive(ids),
+  onDelete: (ids) => runDelete(ids),
+  onFlag: (ids, patch) => runFlag(ids, patch),
   onOpenComposer: (opts) => composer.open(state, opts || { mode: 'new' }),
   onRefresh: () => triggerSync(),
   onSwipeExecuted: () => void refreshAll(),
@@ -1260,11 +1264,11 @@ phoneDom = phoneController.bindDom({
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
     state.offline = false;
-    phoneDom?.updateOfflineBanner({ offline: false, outboxPending: state.outboxPending });
+    updateHealthBanner();
   });
   window.addEventListener('offline', () => {
     state.offline = true;
-    phoneDom?.updateOfflineBanner({ offline: true, outboxPending: state.outboxPending });
+    updateHealthBanner();
   });
   window.__charioxMailPhone = phoneController;
 }
