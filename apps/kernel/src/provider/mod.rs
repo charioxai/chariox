@@ -41,7 +41,8 @@ mod codex_runtime;
 mod command_catalog;
 mod descriptors;
 pub(crate) use descriptors::{
-    provider_default_rank, provider_descriptor, provider_descriptor_for_launch_id, PROVIDERS,
+    provider_default_rank, provider_descriptor, provider_descriptor_for_launch_id,
+    provider_descriptor_for_launch_id_in, provider_descriptor_in, ProviderDescriptor, PROVIDERS,
     PROVIDER_IDS,
 };
 mod credential_environment;
@@ -159,6 +160,7 @@ pub use codex_client::{
 pub use codex_runtime::CodexRuntimeState;
 #[cfg(unix)]
 pub(crate) use codex_runtime::{hand_over_codex_turn, CodexHandover};
+pub(crate) use command_catalog::provider_command_catalogs_from;
 pub use command_catalog::{
     default_provider_command_catalogs, ProviderCommandCatalog, ProviderCommandCatalogDiscovery,
     ProviderCommandCatalogSource, ProviderCommandDescriptor,
@@ -282,7 +284,14 @@ pub(crate) fn provider_id_for_launch(provider: &str) -> &str {
 }
 
 pub(crate) fn canonical_provider_family(provider: &str) -> Option<&'static str> {
-    provider_descriptor_for_launch_id(provider).map(|descriptor| descriptor.id)
+    canonical_provider_family_in(&PROVIDERS, provider)
+}
+
+pub(crate) fn canonical_provider_family_in(
+    providers: &[ProviderDescriptor],
+    provider: &str,
+) -> Option<&'static str> {
+    provider_descriptor_for_launch_id_in(providers, provider).map(|descriptor| descriptor.id)
 }
 
 /// First-party harness windows: Codex's effective 258,400-token window and
