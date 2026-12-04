@@ -26,9 +26,38 @@ export function shouldEndSessionOnCliExit(_createdSession: boolean, _connectedCl
 // The kernel and client name each transport step a failure passed through; the person reads only the reason.
 const transportStep = /(?:kernel|local) transport `[^`]*` failed: /g
 
+const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
+  claude: "Claude",
+  codex: "Codex",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
+}
+
+function formatProviderDisplayName(raw: string): string {
+  return PROVIDER_DISPLAY_NAMES[raw.toLowerCase()] ?? (raw[0]!.toUpperCase() + raw.slice(1).toLowerCase())
+}
+
+// An unauthenticated provider refusal carries account/transport detail for the log; the person reads one plain state and the Sign in action.
+function plainUnauthenticatedRefusal(unwrapped: string, code: string | null): string | null {
+  const body = unwrapped.replace(/\s*\(code=[^)]*\)\s*$/i, "").trim()
+  const accountMatch = /^(?:selected\s+)?(\w+) account\b[^:]*:\s*(?:is\s+)?not authenticated\b/i.exec(body)
+    ?? /^selected\s+(\w+) account\b.*\bnot authenticated\b/i.exec(body)
+  if (accountMatch) {
+    return `${formatProviderDisplayName(accountMatch[1]!)} is signed out. Choose Sign in in Provider Accounts, then try again.`
+  }
+  if (code === "provider_profile_unauthenticated" || /\bcode=provider_profile_unauthenticated\b/i.test(unwrapped) || /^provider profile is not authenticated\b/i.test(body)) {
+    const named = /^\s*(\w+) account\b/i.exec(body)?.[1]
+    const subject = named ? formatProviderDisplayName(named) : "This provider"
+    return `${subject} is signed out. Choose Sign in in Provider Accounts, then try again.`
+  }
+  return null
+}
+
 export function describeCliError(error: unknown): string {
   if (error instanceof LocalIpcError || error instanceof Error) {
-    return error.message.replace(transportStep, "")
+    const unwrapped = error.message.replace(transportStep, "")
+    const code = error instanceof LocalIpcError ? error.code : null
+    return plainUnauthenticatedRefusal(unwrapped, code) ?? unwrapped
   }
   return String(error)
 }

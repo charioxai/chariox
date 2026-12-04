@@ -59,6 +59,7 @@ test("MP-08/MP-10/MP-11 kernel quota refusals expose account recovery and quota 
       assert.match(frame, /Open Provider Accounts/)
       assert.match(frame, /Retry/)
       controller.close()
+      await new Promise(resolve => setTimeout(resolve, 10))
     }
   } finally {controller.close();h.renderer.destroy()}
 })
@@ -128,6 +129,17 @@ test("MP-08/MP-10/MP-11 current kernel admission refusals retain recovery action
       for (const action of ["Open Provider Accounts", "Switch account", "Retry"]) assert.ok(frame.includes(action), action)
       controller.handleKey({name:"down"}); controller.handleKey({name:"down"}); controller.handleKey({name:"return"})
       await new Promise(resolve=>setTimeout(resolve, 10))
+    }
+    for (const message of [
+      "Claude is signed out. Choose Sign in in Provider Accounts, then try again.",
+      "claude account `x`: not authenticated; choose Sign in for this account in Provider Accounts, then retry",
+    ]) {
+      controller.show(message)
+      await h.renderOnce()
+      assert.equal(controller.ownsInput(), true, message)
+      assert.match(h.captureCharFrame(), /Open Provider Accounts/)
+      controller.close()
+      await new Promise(resolve => setTimeout(resolve, 10))
     }
     assert.equal(retries, 4)
     controller.show("unrelated prompt rejection")

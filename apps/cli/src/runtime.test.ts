@@ -30,6 +30,47 @@ test("describeCliError prefers structured error messages", () => {
   assert.equal(SILENT_POLL_THRESHOLD, 8)
 })
 
+test("describeCliError turns an unauthenticated provider refusal into one plain state and Sign in action", () => {
+  const cases = [
+    [
+      new LocalIpcError(
+        "handle kernel response",
+        "claude account `x`: not authenticated; choose Sign in for this account in Provider Accounts, then retry",
+        "provider_profile_unauthenticated",
+        false,
+      ),
+      "Claude is signed out. Choose Sign in in Provider Accounts, then try again.",
+    ],
+    [
+      new LocalIpcError(
+        "handle kernel response",
+        "local transport `submit prompt` failed: opencode account `work`: not authenticated; choose Sign in for this account in Provider Accounts, then retry",
+        "provider_profile_unauthenticated",
+        false,
+      ),
+      "OpenCode is signed out. Choose Sign in in Provider Accounts, then try again.",
+    ],
+    [
+      new Error("kernel transport `handle kernel response` failed: codex account `personal`: not authenticated; choose Sign in for this account in Provider Accounts, then retry"),
+      "Codex is signed out. Choose Sign in in Provider Accounts, then try again.",
+    ],
+    [
+      new LocalIpcError(
+        "handle kernel response",
+        "provider profile is not authenticated; choose Sign in for this account in Provider Accounts, then retry",
+        "provider_profile_unauthenticated",
+        false,
+      ),
+      "This provider is signed out. Choose Sign in in Provider Accounts, then try again.",
+    ],
+  ] as const
+  for (const [error, expected] of cases) {
+    const text = describeCliError(error)
+    assert.equal(text, expected)
+    assert.doesNotMatch(text, /kernel transport|handle kernel response|local transport|not authenticated|account `/i)
+  }
+})
+
 test("describeCliError prints a room tool refusal as the kernel's own sentence", () => {
   const sentence = "only the agents above an agent in this room can control it"
   assert.equal(
