@@ -21,6 +21,7 @@ function makeTempDir(prefix) {
 
 import {
   buildHostOAuthStartPayload,
+  createSettingsController,
   describeOAuthErrorCode,
   normalizeAccountLabel,
 } from '../ui/components/settings.mjs';
@@ -61,6 +62,142 @@ describe('Mail Settings Host OAuth UI payload and typed error guidance', () => {
       /App Password/i,
     );
     assert.match(describeOAuthErrorCode('vault_locked', 'google'), /Vault is locked/i);
+  });
+
+  it('clears OAuth polling on close and surfaces mail_account_register errors after binding', async () => {
+    const makeEl = (tag = 'div') => {
+      const classes = new Set();
+      const listeners = new Map();
+      const el = {
+        tagName: tag.toUpperCase(),
+        type: '',
+        value: '',
+        placeholder: '',
+        disabled: false,
+        textContent: '',
+        innerHTML: '',
+        className: '',
+        dataset: {},
+        style: {},
+        children: [],
+        classList: {
+          add: (c) => classes.add(c),
+          remove: (c) => classes.delete(c),
+          toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : force ? classes.add(c) : classes.delete(c)),
+          contains: (c) => classes.has(c),
+        },
+        setAttribute() {},
+        append(...nodes) {
+          for (const n of nodes) if (n) el.children.push(n);
+        },
+        replaceChildren(...nodes) {
+          el.children = nodes.filter(Boolean);
+        },
+        querySelectorAll() {
+          return [];
+        },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        async click() {
+          for (const fn of listeners.get('click') ?? []) await fn({ target: el });
+        },
+      };
+      return el;
+    };
+    const walk = (node, pred, out = []) => {
+      if (pred(node)) out.push(node);
+      for (const c of node.children ?? []) walk(c, pred, out);
+      return out;
+    };
+
+    const origDocument = globalThis.document;
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    const intervals = new Map();
+    let nextTimerId = 1;
+    globalThis.document = { createElement: (tag) => makeEl(tag) };
+    globalThis.setInterval = (fn) => {
+      const id = nextTimerId++;
+      intervals.set(id, fn);
+      return id;
+    };
+    globalThis.clearInterval = (id) => {
+      intervals.delete(id);
+    };
+
+    try {
+      let pollMode = 'awaiting';
+      const calls = [];
+      const setupPanel = makeEl('div');
+      const modalEl = makeEl('div');
+      const closeBtnEl = makeEl('button');
+      const controller = createSettingsController({
+        modalEl,
+        tabsEl: makeEl('div'),
+        panelsByTab: { setup: setupPanel },
+        closeBtnEl,
+        callBackend: async (method, input) => {
+          calls.push({ method, input });
+          if (method === 'mail_setup_discover') {
+            return {
+              found: true,
+              source: 'ispdb',
+              providerId: 'google',
+              oauth: { scopes: ['https://mail.google.com/'] },
+              imap: { host: 'imap.gmail.com', port: 993 },
+              smtp: { host: 'smtp.gmail.com', port: 465 },
+            };
+          }
+          if (method === 'chariox.oauth.start') {
+            return { flow_id: 'oauth-flow-1', status: 'awaiting_callback' };
+          }
+          if (method === 'chariox.oauth.status') {
+            if (pollMode === 'awaiting') return { flow_id: 'oauth-flow-1', status: 'awaiting_callback' };
+            return {
+              flow_id: 'oauth-flow-1',
+              status: 'completed',
+              binding_status: 'bound',
+              bound_account: { account: 'alice' },
+            };
+          }
+          if (method === 'mail_account_register') {
+            throw new Error('SQLite disk full during register');
+          }
+          return {};
+        },
+        callbacks: {},
+      });
+
+      controller.open({ accounts: [], preferences: {}, availableActions: [] }, 'setup');
+      const emailInput = walk(setupPanel, (n) => n.tagName === 'INPUT' && n.type === 'email')[0];
+      emailInput.value = 'alice@gmail.com';
+      const discoverBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Discover'))[0];
+      await discoverBtn.click();
+
+      const oauthBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Sign in with Google'))[0];
+      await oauthBtn.click();
+      assert.equal(intervals.size, 1, 'OAuth start registers poll interval');
+
+      // Closing the modal clears the active poll timer so it never leaks.
+      controller.close();
+      assert.equal(intervals.size, 0, 'close() clears active OAuth poll timer');
+
+      // Re-start and verify mail_account_register failure surfaces in errBox instead of being swallowed.
+      await oauthBtn.click();
+      assert.equal(intervals.size, 1);
+      pollMode = 'bound';
+      const [pollFn] = [...intervals.values()];
+      await pollFn();
+      assert.equal(intervals.size, 0, 'bound outcome stops poll interval');
+      const errNodes = walk(setupPanel, (n) => n.textContent.includes('SQLite disk full during register'));
+      assert.equal(errNodes.length, 1, 'registerAccount error is rendered to the user');
+    } finally {
+      globalThis.document = origDocument;
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+    }
   });
 });
 

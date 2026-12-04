@@ -854,7 +854,9 @@ impl KernelRuntimeState {
                 let Ok(session) = self.owned.session_store.get_session(session_id) else {
                     return failed(AppRequestErrorCode::NotFound);
                 };
-                if !self.is_room_member(&session, &owner) {
+                if session.status() == crate::session::SessionStatus::Ended
+                    || !self.is_room_member(&session, &owner)
+                {
                     return failed(AppRequestErrorCode::InvalidRequest);
                 }
             }

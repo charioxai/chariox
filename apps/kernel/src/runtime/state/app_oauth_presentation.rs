@@ -71,7 +71,10 @@ impl KernelRuntimeState {
             .session_store
             .list_sessions()
             .into_iter()
-            .filter(|session| self.is_room_member(session, owner))
+            .filter(|session| {
+                session.status() != crate::session::SessionStatus::Ended
+                    && self.is_room_member(session, owner)
+            })
             .max_by_key(|session| {
                 (
                     session.owner_user_id()
@@ -108,8 +111,36 @@ impl KernelRuntimeState {
 
         let initial_region = match opened_tab_id.as_deref() {
             Some(tab_id) => {
-                self.rebind_oauth_browser_region(&spec.owner, &card_id, tab_id)
-                    .await
+                let mut found = None;
+                for attempt in 0..3 {
+                    if let Some(region) = self
+                        .rebind_oauth_browser_region(&spec.owner, &card_id, tab_id)
+                        .await
+                    {
+                        found = Some(region);
+                        break;
+                    }
+                    if matches!(
+                        flow_rx.borrow().state,
+                        OAuthFlowState::Completed | OAuthFlowState::Failed
+                    ) {
+                        break;
+                    }
+                    if attempt < 2 {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            _ = flow_rx.changed() => {
+                                if matches!(
+                                    flow_rx.borrow().state,
+                                    OAuthFlowState::Completed | OAuthFlowState::Failed
+                                ) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                found
             }
             None => None,
         };
@@ -217,8 +248,14 @@ impl KernelRuntimeState {
                     }
                     resolution = rx => {
                         let _ = resolution;
-                        let _ = self.app_control().oauth_flows().cancel_flow(&spec.owner, &spec.flow_id);
-                        return OAuthFlowState::Failed;
+                        if let Some(snap) = self
+                            .app_control()
+                            .oauth_flows()
+                            .cancel_flow(&spec.owner, &spec.flow_id)
+                        {
+                            return snap.state;
+                        }
+                        return flow_rx.borrow().state;
                     }
                     _ = rebind_tick.tick() => {
                         if let Some(tab_id) = opened_tab_id {

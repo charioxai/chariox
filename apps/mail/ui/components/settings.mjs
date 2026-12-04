@@ -102,8 +102,12 @@ export function createSettingsController({
   let activeTab = 'setup';
   let latestDiscovery = null;
   let editingAccountId = null;
+  let activeOAuthCleanup = null;
 
   function setTab(tab) {
+    if (tab !== 'setup') {
+      activeOAuthCleanup?.();
+    }
     activeTab = tab;
     tabsEl?.querySelectorAll('button[data-settings-tab]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.settingsTab === tab);
@@ -121,11 +125,15 @@ export function createSettingsController({
     callbacks.onTabChange?.(btn.dataset.settingsTab);
   });
 
-  closeBtnEl?.addEventListener('click', () => modalEl?.classList.add('hidden'));
+  closeBtnEl?.addEventListener('click', () => {
+    activeOAuthCleanup?.();
+    modalEl?.classList.add('hidden');
+  });
 
   // ---- Tab 1: Setup Wizard (Autoconfig -> OAuth / App Password / Manual with port validation) ----
   function renderSetupTab(panel) {
     if (!panel) return;
+    activeOAuthCleanup?.();
     panel.replaceChildren();
 
     const intro = document.createElement('p');
@@ -166,6 +174,7 @@ export function createSettingsController({
     formWrap.style.gap = '10px';
 
     const showConfigForm = (cfg = {}) => {
+      activeOAuthCleanup?.();
       formWrap.classList.remove('hidden');
       formWrap.replaceChildren();
 
@@ -249,15 +258,21 @@ export function createSettingsController({
 
       let activeFlowId = null;
       let pollTimer = null;
+      let pollInFlight = false;
       const stopOAuthPoll = () => {
         if (pollTimer) {
           clearInterval(pollTimer);
           pollTimer = null;
         }
+        pollInFlight = false;
         activeFlowId = null;
         oauthBtn.disabled = false;
         cancelOAuthBtn.classList.add('hidden');
+        if (activeOAuthCleanup === stopOAuthPoll) {
+          activeOAuthCleanup = null;
+        }
       };
+      activeOAuthCleanup = stopOAuthPoll;
 
       const registerAccount = async (accountLabelOverride) => {
         const email = emailInput.value.trim();
@@ -348,9 +363,18 @@ export function createSettingsController({
           cancelOAuthBtn.classList.remove('hidden');
           statusMsg.textContent = `Complete ${providerLabel} sign-in in the live browser card…`;
           pollTimer = setInterval(async () => {
-            if (!activeFlowId) return;
+            if (!activeFlowId || pollInFlight) return;
+            pollInFlight = true;
+            let flow;
             try {
-              const flow = await callBackend('chariox.oauth.status', { flow_id: activeFlowId });
+              flow = await callBackend('chariox.oauth.status', { flow_id: activeFlowId });
+            } catch {
+              // Keep polling across transient hiccups until user cancels or flow settles.
+              pollInFlight = false;
+              return;
+            }
+            try {
+              if (!activeFlowId) return;
               if (flow.status === 'exchanging') {
                 statusMsg.textContent = `Finishing ${providerLabel} token exchange…`;
               } else if (flow.status === 'failed') {
@@ -361,9 +385,13 @@ export function createSettingsController({
                   statusMsg.textContent = 'Approve the account binding card to finish connecting.';
                 } else if (flow.binding_status === 'bound') {
                   stopOAuthPoll();
-                  await registerAccount(flow.bound_account?.account || payload.bind_on_complete.account);
-                  statusMsg.textContent = `Connected ${email} with ${providerLabel} OAuth.`;
-                  callbacks.onAccountsChanged?.();
+                  try {
+                    await registerAccount(flow.bound_account?.account || payload.bind_on_complete.account);
+                    statusMsg.textContent = `Connected ${email} with ${providerLabel} OAuth.`;
+                    callbacks.onAccountsChanged?.();
+                  } catch (regErr) {
+                    errBox.textContent = regErr?.message || 'OAuth succeeded, but registering the mail account failed.';
+                  }
                 } else if (flow.binding_status === 'denied') {
                   stopOAuthPoll();
                   errBox.textContent = 'Account binding was denied; no credentials were kept.';
@@ -372,8 +400,8 @@ export function createSettingsController({
                   errBox.textContent = 'OAuth sign-in succeeded, but binding the account failed. Retry binding.';
                 }
               }
-            } catch {
-              // Keep polling across transient hiccups until user cancels or flow settles.
+            } finally {
+              pollInFlight = false;
             }
           }, 800);
         } catch (err) {
@@ -948,7 +976,10 @@ export function createSettingsController({
   return {
     open,
     render,
-    close: () => modalEl?.classList.add('hidden'),
+    close: () => {
+      activeOAuthCleanup?.();
+      modalEl?.classList.add('hidden');
+    },
     isOpen: () => !modalEl?.classList.contains('hidden'),
   };
 }
