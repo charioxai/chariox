@@ -54,6 +54,7 @@ impl RoomTerminalService {
         let mut wakes = Vec::new();
         let output_changed;
         let interval;
+        let sweep_if_idle;
         {
             let mut state = owner.lock();
             if state.removed || state.shutdown {
@@ -91,11 +92,23 @@ impl RoomTerminalService {
             if output_changed {
                 *active_until = Instant::now() + ACTIVE_PUMP_WINDOW;
             }
+            if !terminal.is_running() {
+                owner.record_busy(false);
+                sweep_if_idle = None;
+            } else if output_changed || terminal.is_busy(pty) || terminal.driver.has_submission() {
+                owner.mark_busy();
+                sweep_if_idle = None;
+            } else {
+                sweep_if_idle = Some(terminal.session_sweep);
+            }
             interval = if Instant::now() < *active_until {
                 ACTIVE_PUMP_INTERVAL
             } else {
                 PUMP_INTERVAL
             };
+        }
+        if let Some(sweep) = sweep_if_idle {
+            owner.record_busy(sweep.is_some_and(|sweep| sweep.has_jobs()));
         }
         if full {
             self.report_work();

@@ -16,6 +16,10 @@ pub(super) struct TerminalOwner {
     pub scope: TerminalScope,
     pub title: String,
     exited: AtomicBool,
+    /// Last observed work state while running. Starts conservatively `true`
+    /// until observed idle so active terminals still fence Stop on lock
+    /// contention, while routine idle pump/persist ticks do not invent work.
+    busy: AtomicBool,
     state: Mutex<TerminalState>,
     pub output_changed: Notify,
     pub pump_wake: Notify,
@@ -43,6 +47,7 @@ impl TerminalOwner {
             scope: terminal.record.scope.clone(),
             title: terminal.record.title.clone(),
             exited: AtomicBool::new(exited),
+            busy: AtomicBool::new(!exited),
             state: Mutex::new(TerminalState {
                 terminal,
                 pty,
@@ -74,6 +79,14 @@ impl TerminalOwner {
         Ok(state)
     }
 
+    pub fn mark_busy(&self) {
+        self.busy.store(true, Ordering::Release);
+    }
+
+    pub fn record_busy(&self, busy: bool) {
+        self.busy.store(busy, Ordering::Release);
+    }
+
     /// A busy parser is conservatively work. Checking a managed stop must
     /// never wait for another terminal's parsing or rendering.
     pub fn has_running_work(&self) -> bool {
@@ -84,19 +97,23 @@ impl TerminalOwner {
         }
         let state = match self.state.try_lock() {
             Ok(state) => state,
-            Err(std::sync::TryLockError::WouldBlock) => return true,
+            Err(std::sync::TryLockError::WouldBlock) => return self.busy.load(Ordering::Acquire),
             Err(std::sync::TryLockError::Poisoned(_)) => panic!("room terminal state poisoned"),
         };
         let terminal = &state.terminal;
         if state.removed || !terminal.is_running() {
             self.exited.store(true, Ordering::Release);
+            self.busy.store(false, Ordering::Release);
             return false;
         }
         if terminal.is_busy(&state.pty) || terminal.driver.has_submission() {
+            self.busy.store(true, Ordering::Release);
             return true;
         }
         let sweep = terminal.session_sweep;
         drop(state);
-        sweep.is_some_and(|sweep| sweep.has_jobs())
+        let has_jobs = sweep.is_some_and(|sweep| sweep.has_jobs());
+        self.busy.store(has_jobs, Ordering::Release);
+        has_jobs
     }
 }

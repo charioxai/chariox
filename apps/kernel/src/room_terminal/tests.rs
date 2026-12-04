@@ -3460,6 +3460,28 @@ async fn live_terminal_state_contention_remains_managed_work() {
     service.end_scope("room-1");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_shell_state_lock_does_not_invent_managed_work() {
+    let root = TempDir::new();
+    let service = service(root.path());
+    service.use_shell_for_test("/bin/bash");
+    let terminal = open(&service, root.path());
+    service
+        .wait_for_settled_shell_for_test(&terminal.terminal_id)
+        .await;
+    assert!(!service.has_running_work());
+    // A routine idle pump/persist lock must not turn an already-idle shell into managed work.
+    let owner = service.terminal_for_test(&terminal.terminal_id);
+    let state = owner.lock();
+    assert!(state.terminal.is_running());
+    assert!(
+        !service.has_running_work(),
+        "an idle shell became managed work solely because its state was locked"
+    );
+    drop(state);
+    service.end_scope("room-1");
+}
+
 #[tokio::test]
 async fn small_live_writes_share_one_terminal_reply() {
     use base64::Engine as _;
