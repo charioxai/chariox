@@ -273,6 +273,30 @@ impl TurnOutcome {
         Self::of(kind, retryable, reason)
     }
 
+    /// Types a prompt admission refusal before a provider run starts: profile refusals keep their
+    /// exact kind and public reason, and any other error falls through normal classification.
+    pub(crate) fn from_admission_error(
+        adapter_key: &str,
+        error: &crate::error::DaemonError,
+    ) -> Self {
+        use crate::error::{DaemonError, ProviderProfileRefusal};
+        let message = error.to_string();
+        match error {
+            DaemonError::ProviderProfileRefused {
+                reason: ProviderProfileRefusal::UsageExhausted,
+                ..
+            } => Self::new(TurnOutcomeKind::UsageLimit, false, &message),
+            DaemonError::ProviderProfileRefused {
+                reason:
+                    ProviderProfileRefusal::Unauthenticated
+                    | ProviderProfileRefusal::Unverified
+                    | ProviderProfileRefusal::Unavailable,
+                ..
+            } => Self::new(TurnOutcomeKind::SignInRequired, false, &message),
+            _ => Self::classify(adapter_key, &message),
+        }
+    }
+
     /// Types a harness error from the code its adapter framed (see
     /// `provider_coded_failure_text`), then from the words of the error.
     pub(crate) fn classify(adapter_key: &str, text: &str) -> Self {
@@ -322,6 +346,7 @@ impl TurnOutcome {
                 "invalid api key",
                 "not logged in",
                 "not signed in",
+                "not authenticated",
                 "log in again",
                 "sign in again",
                 "login required",
@@ -449,6 +474,7 @@ fn rate_limit_clears(normalized: &str) -> bool {
     let exhausted = [
         "hit your",
         "usage limit",
+        "usage allowance",
         "session limit",
         "monthly limit",
         "quota",
@@ -656,5 +682,34 @@ mod tests {
         );
         let bounded = TurnOutcome::classify("claude", &long);
         assert_eq!(bounded.reason.chars().count(), 512);
+    }
+
+    #[test]
+    fn admission_profile_refusals_classify_as_usage_limit_or_sign_in_required() {
+        let exhausted = crate::error::DaemonError::ProviderProfileRefused {
+            provider: "codex".to_string(),
+            account_name: "Copied account 30fea6f9".to_string(),
+            reason: crate::error::ProviderProfileRefusal::UsageExhausted,
+        };
+        let outcome = TurnOutcome::from_admission_error("codex", &exhausted);
+        assert_eq!(outcome.kind, TurnOutcomeKind::UsageLimit);
+        assert!(!outcome.retryable);
+        assert!(outcome.reason.contains("Copied account 30fea6f9"));
+        assert!(outcome
+            .reason
+            .contains("usage allowance and credits are exhausted"));
+
+        let classified = TurnOutcome::classify("codex", &exhausted.to_string());
+        assert_eq!(classified.kind, TurnOutcomeKind::UsageLimit);
+        assert!(!classified.retryable);
+
+        let unauth = crate::error::DaemonError::ProviderProfileRefused {
+            provider: "codex".to_string(),
+            account_name: "Signed out".to_string(),
+            reason: crate::error::ProviderProfileRefusal::Unauthenticated,
+        };
+        let outcome = TurnOutcome::from_admission_error("codex", &unauth);
+        assert_eq!(outcome.kind, TurnOutcomeKind::SignInRequired);
+        assert!(!outcome.retryable);
     }
 }

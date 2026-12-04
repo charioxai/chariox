@@ -396,7 +396,13 @@ impl SessionRuntimeStore {
                     .admit_spawn_follow_and_prompt(&agent, peer_spawn.as_ref(), initial_prompt)
                     .await
                 {
-                    return self.with_session_projection_action_result(Err(error)).await;
+                    let projection_action = self
+                        .state
+                        .session_snapshot(agent.session_id())
+                        .await
+                        .ok()
+                        .map(SessionProjectionAction::Update);
+                    return (Err(error), projection_action);
                 }
                 return self
                     .with_session_projection_action_result(Ok(LocalDaemonResponse::AgentSpawned {
@@ -602,7 +608,13 @@ impl SessionRuntimeStore {
                     .admit_spawn_follow_and_prompt(&agent, peer_spawn.as_ref(), initial_prompt)
                     .await
                 {
-                    return self.with_session_projection_action_result(Err(error)).await;
+                    let projection_action = self
+                        .state
+                        .session_snapshot(&session_id)
+                        .await
+                        .ok()
+                        .map(SessionProjectionAction::Update);
+                    return (Err(error), projection_action);
                 }
                 // A person's new agent becomes the focus and gets the session's
                 // foreground App, like any focus change. An agent-initiated

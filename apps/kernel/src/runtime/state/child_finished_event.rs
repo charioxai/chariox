@@ -259,4 +259,28 @@ impl KernelRuntimeOwnedState {
                     .and_then(|outcome| serde_json::from_value(outcome.clone()).ok())
             })
     }
+
+    /// The latest turn settlement recorded in operational history for `agent`, if any,
+    /// returning `(prompt_id, settled_at_ms, outcome)`.
+    pub(super) fn latest_recorded_turn_outcome(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Option<(Option<String>, u64, TurnOutcome)> {
+        let settlement = self
+            .operational_history_store
+            .load_latest_agent_settlement_event(room, agent)
+            .ok()
+            .flatten()?;
+        let outcome = settlement
+            .metadata
+            .get(crate::history::TURN_OUTCOME_METADATA_KEY)
+            .and_then(|value| serde_json::from_value::<TurnOutcome>(value.clone()).ok())?;
+        let settled_at_ms = settlement
+            .metadata
+            .get(crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        Some((settlement.prompt_id, settled_at_ms, outcome))
+    }
 }

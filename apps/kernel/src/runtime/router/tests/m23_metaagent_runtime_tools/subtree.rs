@@ -7,6 +7,7 @@ mod destructive_children;
 mod owner_delete;
 mod owner_parent;
 mod reply_size;
+mod spawn_admission_refusal;
 mod waiting_children;
 
 pub(super) struct World {

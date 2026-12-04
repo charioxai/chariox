@@ -525,6 +525,7 @@ impl KernelRuntimeState {
             }
             result?;
         } else {
+            let failed_prompt = prompt.clone();
             let result = Box::pin(self.submit_prepared_prompt_with_queue_policy(
                 crate::app::KernelPreparedPromptSubmission {
                     session_id: room.into(),
@@ -604,6 +605,23 @@ impl KernelRuntimeState {
                     if !crate::error::is_agent_deadline_refusal(&e) && !start_will_be_retried {
                         self.owned
                             .settle_failed_delegate_start(room, agent, &e.to_string())?;
+                        if !matches!(
+                            &e,
+                            DaemonError::VaultUnlock {
+                                code: "vault_unlock_declined",
+                                ..
+                            }
+                        ) {
+                            if let Ok(recipient) = self.owned.agent_store.get_agent(agent) {
+                                self.owned.record_prompt_admission_failure(
+                                    room,
+                                    &recipient,
+                                    &failed_prompt,
+                                    &e,
+                                );
+                                self.publish_changed_agent_trees();
+                            }
+                        }
                     }
                     // The parent is told once that the ended limit refused this work, with the way to
                     // extend it; the refused delivery itself stays retired.

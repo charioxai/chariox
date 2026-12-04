@@ -363,6 +363,7 @@ fn provider_normalized_text_reports_resource_limit(normalized: &str) -> bool {
         || normalized.contains("manage your billing")
         || normalized.contains("spend limit")
         || normalized.contains("usage limit")
+        || normalized.contains("usage allowance")
         || normalized.contains("monthly limit")
         || normalized.contains("no credits")
         || normalized.contains("not enough credits")
@@ -373,6 +374,7 @@ fn provider_normalized_text_reports_resource_limit(normalized: &str) -> bool {
         || normalized.contains("don’thaveusagecredits")
         || normalized.contains("donothaveusagecredits")
         || normalized.contains("credits exhausted")
+        || normalized.contains("credits are exhausted")
         || normalized.contains("credit balance")
         || normalized.contains("out of credits");
     let rate_or_run_limit = normalized.contains("rate_limit_exceeded")
