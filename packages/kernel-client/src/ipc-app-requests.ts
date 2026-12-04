@@ -267,7 +267,7 @@ export function restoreAppDataSnapshotRequest(installationId: string, expectedGe
 export const userAppViewsMinimumProtocolVersion = 443
 
 /** User-domain views have no session, Room, slice or agent field. */
-export function openUserAppViewRequest(installationId: string, host?: "client_native" | "kernel_browser") {
+export function openUserAppViewRequest(installationId: string, host?: "client_native") {
   return { OpenUserAppView: { installation_id: installationId, ...(host ? { host } : {}) } }
 }
 

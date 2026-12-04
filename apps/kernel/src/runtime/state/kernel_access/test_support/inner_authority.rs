@@ -281,7 +281,7 @@ require('node:readline').createInterface({{input:process.stdin}}).on('line',line
  const {{id,method}}=JSON.parse(line);let result;
  if(method==='health')result={{state:'ready',process_id:process.pid,diagnostic_code:null}};
  else if(method==='shutdown')result={{state:'stopped',process_id:null,diagnostic_code:null}};
- else {{fs.writeFileSync({started},'waiting');while(!fs.existsSync({release}))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);result={{}};}}
+ else {{fs.writeFileSync({started},'waiting');while(!fs.existsSync({release}))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);result={{browser_generation:1,events:[],next_cursor:0,replay_gap:false}};}}
  process.stdout.write(JSON.stringify({{id,ok:true,result}})+'\n',()=>{{if(method==='shutdown')process.exit(0);}});
 }});
 "#,
@@ -296,18 +296,7 @@ require('node:readline').createInterface({{input:process.stdin}}).on('line',line
     let backend = tokio::task::spawn_blocking({
         let processes = processes.clone();
         let session = room.session_id.clone();
-        move || {
-            processes.app_view(
-                &session,
-                &crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Layout {
-                    target_id: "fixture".into(),
-                    page: crate::runtime::browser_controller_app_view::AppViewPage {
-                        width: 800,
-                        height: 600,
-                    },
-                },
-            )
-        }
+        move || processes.poll_browser_events(&session, 1, 0, 1)
     });
     timeout(Duration::from_secs(3), async {
         while !started.exists() {

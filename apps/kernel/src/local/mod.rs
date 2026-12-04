@@ -310,7 +310,7 @@ pub use api::{
     RevokeAppConnectionRequest, RevokeAppFileGrantsRequest, RevokeAppStandingRequest,
     SaveAppFileExportRequest, SetAppInboxRoutePausedRequest, SetAppViewPanelRequest,
     SubscribeUserAppViewsRequest, TestAppInboxRouteRequest, UninstallAppRequest, UserAppView,
-    UserAppViewBrowser, UserAppViewHost, UserAppViewRequest, APP_SET_SCHEMA,
+    UserAppViewHost, UserAppViewRequest, APP_SET_SCHEMA,
 };
 pub use api::{
     AppConfirmationFrame, AppInstallPresentation, AppInstallPromptOperation, NEVER_EXPIRES_MS,

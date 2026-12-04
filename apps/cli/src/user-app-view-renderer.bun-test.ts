@@ -11,9 +11,9 @@ import { parseSlashCommand } from "./commands.js"
 import { tuiAppHelp } from "./app-command-catalog.js"
 
 test("/app view open shows an installed App's view in the TUI",async()=>{
-    const h=await createTestRenderer({width:100,height:24,useThread:false})
-  const view={view_id:"v",installation_id:"fixture",generation:"g",origin:"https://app.invalid",browser:{tab_id:"host-tab-1",generation:1}}
-  const client={send:async(request:any)=>{if(request.OpenUserAppView)return {UserAppViewOpened:{view}};if(request.ListUserAppViews)return {UserAppViewsListed:{views:[view]}};if(request.CloseUserAppView)return {UserAppViewClosed:{view_id:"v"}};return {KernelBrowser:{result:{generation:1,snapshot:{accessibility_nodes:[{node_ref:"n",role:"button",name:"Call App",disabled:false}]}}}}}}
+  const h=await createTestRenderer({width:100,height:24,useThread:false})
+  const view={view_id:"v",installation_id:"fixture",generation:"g",origin:"https://app.invalid"}
+  const client={send:async(request:any)=>{if(request.OpenUserAppView)return {UserAppViewOpened:{view}};if(request.ListUserAppViews)return {UserAppViewsListed:{views:[view]}};if(request.CloseUserAppView)return {UserAppViewClosed:{view_id:"v"}};throw new Error("unexpected request")}}
   let dispose!:()=>void
   try {
     const views=createRoot(cleanup=>{dispose=cleanup;return createCliUserAppViewsComposition({
@@ -21,32 +21,30 @@ test("/app view open shows an installed App's view in the TUI",async()=>{
     })})
     assert.ok(views,"the App views surface exists")
     await handleAppSlashCommand({userAppViews:views,sendAppRequest:r=>client.send(r),appendNotice(){},flashFooter(){}},parseSlashCommand("/app view open fixture") as never)
-    await h.renderOnce();assert.match(h.captureCharFrame(),/Call App/)
+    await h.renderOnce();assert.match(h.captureCharFrame(),/App fixture · user domain/)
     assert.match(tuiAppHelp().join("\n"),/\/app views \| view open INSTALLATION/)
   }finally{dispose?.();h.renderer.destroy()}
 })
-test("text panel preserves prompt draft/focus and forwards real OpenTUI keys",async()=>{
-    const h=await createTestRenderer({width:100,height:24,useThread:false})
+test("view panel preserves prompt draft/focus and closes on Escape",async()=>{
+  const h=await createTestRenderer({width:100,height:24,useThread:false})
   const prompt=new TextareaRenderable(h.renderer,{initialValue:"draft kept"});h.renderer.root.add(prompt);prompt.focus()
-  const requests:any[]=[];const view={view_id:"v",installation_id:"fixture",generation:"g",origin:"https://app.invalid",browser:{tab_id:"host-tab-1",generation:1}}
+  const requests:any[]=[];const view={view_id:"v",installation_id:"fixture",generation:"g",origin:"https://app.invalid"}
   let dispose!:()=>void
-  const client={send:async(request:any)=>{requests.push(request);if(request.OpenUserAppView)return {UserAppViewOpened:{view}};if(request.ListUserAppViews)return {UserAppViewsListed:{views:[view]}};if(request.CloseUserAppView)return {UserAppViewClosed:{view_id:"v"}};return {KernelBrowser:{result:{generation:1,snapshot:{accessibility_nodes:[{node_ref:"n",role:"button",name:"Call App",disabled:false}]}}}}}}
+  const client={send:async(request:any)=>{requests.push(request);if(request.OpenUserAppView)return {UserAppViewOpened:{view}};if(request.ListUserAppViews)return {UserAppViewsListed:{views:[view]}};if(request.CloseUserAppView)return {UserAppViewClosed:{view_id:"v"}};throw new Error("unexpected request")}}
   const controller=createRoot(cleanup=>{dispose=cleanup;return createCliUserAppViewsComposition({
     client:()=>client, renderer:h.renderer,dimensions:()=>({width:100,height:24}),themeRevision:()=>0,currentFocus:()=>prompt,promptFocus:()=>prompt,notify(){},approvalOwnsInput:()=>false,
   })!})
   h.renderer.keyInput.on("keypress",controller.handleKey)
   try {
     await controller.handle(["view","open","fixture"]);await h.renderOnce()
-    assert.match(h.captureCharFrame(),/Call App/);assert.equal(prompt.focused,false)
-    h.renderer.stdin.emit("data",Buffer.from("\t"));h.mockInput.pressKey("x");h.renderer.stdin.emit("data",Buffer.from("\r"));await controller.idle()
-    assert.deepEqual(requests.filter(r=>r.KernelBrowser?.command.op==="input").map(r=>r.KernelBrowser.command.input),[{kind:"key",key:"Tab"},{kind:"text",text:"x"},{kind:"key",key:"Enter"}])
+    assert.match(h.captureCharFrame(),/App fixture · user domain/);assert.equal(prompt.focused,false)
     h.renderer.stdin.emit("data",Buffer.from("\x1b"));await sleep(50);assert.equal(prompt.focused,true);assert.equal(prompt.plainText,"draft kept")
     assert.equal(controller.ownsInput(),false)
     h.renderer.keyInput.off("keypress",controller.handleKey)
   }finally{dispose();h.renderer.destroy()}
 })
 test("detached approval popup labels user domain and refuses a switched kernel",async()=>{
-    const h=await createTestRenderer({width:100,height:28,useThread:false})
+  const h=await createTestRenderer({width:100,height:28,useThread:false})
   const requests:any[]=[];let listener:(event:any)=>void=()=>{},source:any
   const original={send:async(r:any)=>{requests.push(r);return {UserDomainInteractionAnswered:{interaction_id:"a"}}}}
   source=original

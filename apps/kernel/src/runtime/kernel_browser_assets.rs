@@ -3,24 +3,8 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 const ASSETS: &[(&str, &[u8])] = &[
     (
-        "browser-app-input-callers.mjs",
-        include_bytes!("../../slice-linux-docker/docker/browser-app-input-callers.mjs"),
-    ),
-    (
         "linux-browser-user.mjs",
         include_bytes!("../../slice-linux-docker/docker/linux-browser-user.mjs"),
-    ),
-    (
-        "browser-app-drafts.mjs",
-        include_bytes!("../../slice-linux-docker/docker/browser-app-drafts.mjs"),
-    ),
-    (
-        "browser-app-view-actions.mjs",
-        include_bytes!("../../slice-linux-docker/docker/browser-app-view-actions.mjs"),
-    ),
-    (
-        "browser-app-confirmation-views.mjs",
-        include_bytes!("../../slice-linux-docker/docker/browser-app-confirmation-views.mjs"),
     ),
     (
         "room-shared-display.mjs",
@@ -447,20 +431,8 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-macos.mjs"),
     ),
     (
-        "browser-app-restore.mjs",
-        include_bytes!("../../slice-linux-docker/docker/browser-app-restore.mjs"),
-    ),
-    (
         "browser-controller-actions.mjs",
         include_bytes!("../../slice-linux-docker/docker/browser-controller-actions.mjs"),
-    ),
-    (
-        "browser-controller-app-idle.mjs",
-        include_bytes!("../../slice-linux-docker/docker/browser-controller-app-idle.mjs"),
-    ),
-    (
-        "browser-controller-apps.mjs",
-        include_bytes!("../../slice-linux-docker/docker/browser-controller-apps.mjs"),
     ),
     (
         "browser-controller-web-bot-auth.mjs",
