@@ -983,6 +983,10 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     wake.kind, wake.state
                 )));
             }
+            // Row 868: the person ended the wait of a turn that already ended; the agent reads it as
+            // a notice at its next turn, and the cancellation starts none. A yield on it still gets
+            // the receipt: that task must learn its source is gone.
+            let notice = task.state != ExecutionState::Waiting;
             if !terminal(&wake) && wake.state != "cancelling" {
                 // A watched process or placed job settles once its supervisor confirms exit.
                 let physical = wake.state != "scheduled"
@@ -994,10 +998,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     save_wake(tx, &wake)?;
                 } else {
                     cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
-                    // Row 868: the person ended the wait of a turn that already ended; the agent
-                    // reads it as a notice at its next turn, and the cancellation starts none. A
-                    // yield on it still gets the receipt: that task must learn its source is gone.
-                    if task.state != ExecutionState::Waiting {
+                    if notice {
                         handle_cancel_receipt(tx, &wake)?;
                     }
                     task = load(tx, &wake.task_id)?;
@@ -1013,7 +1014,10 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 task.revision += 1;
                 save(tx, &task)?;
             }
-            Ok(Outcome::Wakes(vec![wake]))
+            Ok(Outcome::OwnerCancelled {
+                wakes: vec![wake],
+                notice,
+            })
         }
         Operation::CancelWake {
             id,
@@ -1195,7 +1199,11 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
                 stopped.push(wake);
             }
-            Ok(Outcome::Wakes(stopped))
+            // The wait itself ended and its registrations are dead: no yield hears the cancel.
+            Ok(Outcome::OwnerCancelled {
+                wakes: stopped,
+                notice: true,
+            })
         }
         Operation::WakeAlerted { id, sequence } => {
             let mut wake = load_wake(tx, &id)?;

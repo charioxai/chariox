@@ -4177,6 +4177,66 @@ async fn a_cancel_that_could_not_stop_the_command_tells_the_agent_it_still_runs(
     let _ = command.wait();
 }
 
+/// Row 868: whether the agent hears a person's cancel by its yield's receipt or by a notice is
+/// decided in the cancel's own transaction. A turn the receipt starts before the kernel tells the
+/// agent does not make it hear the cancel a second time.
+#[tokio::test]
+async fn a_cancel_the_waiting_yield_hears_is_not_told_again_once_its_turn_starts() {
+    let f = fixture("owner-cancel-yield-hears", false).await;
+    let task = f.begin("turn-1");
+    let wake = f.arm(&task, "wake-a").unwrap();
+    f.wait_on(&task, &wake.registration_id);
+    let Outcome::OwnerCancelled { wakes, notice } = f
+        .store()
+        .agent_lifecycle(Operation::CancelOwnerWake {
+            id: wake.id.clone(),
+            room: f.room.clone(),
+            owner: "local".into(),
+        })
+        .unwrap()
+    else {
+        panic!("the owner's cancel answers with how the agent hears it");
+    };
+    assert!(!notice, "the waiting yield hears the cancel by its receipt");
+    let receipt = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.source_id == wake.id && event.state == "pending")
+        .expect("the receipt waits to wake the yield");
+    f.store()
+        .agent_lifecycle(Operation::Attempt {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: receipt.sequence,
+            prompt: format!("agent-event-{}-{}", f.agent, receipt.sequence),
+            target: None,
+            run: None,
+            work: None,
+            now: crate::session::unix_epoch_ms(),
+            through: 0,
+        })
+        .unwrap();
+    assert_eq!(
+        f.task(&task.task_id).state,
+        ExecutionState::Working,
+        "the receipt's turn started before the kernel told the agent"
+    );
+
+    f.runtime
+        .stop_cancelled_wait_source(&wakes[0], notice)
+        .await;
+
+    let inbox = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+    assert!(
+        !inbox
+            .iter()
+            .any(|event| event.source_id == wake.id && event.kind == "work_cancelled"),
+        "the agent heard the cancel by its receipt and gets no second notice: {inbox:?}"
+    );
+}
+
 /// The terminal wake driver holds the runtime and the runtime owns the Room terminal service
 /// and the wake registry the driver is registered in. Dropping the runtime must free all of
 /// it, or a kernel rebuilt in the same process can never take over the durable state lock.

@@ -176,7 +176,7 @@ impl KernelRuntimeState {
                     .get_session(room)?
                     .owner_user_id()
                     .to_owned();
-                let ledger::Outcome::Wakes(wakes) =
+                let ledger::Outcome::OwnerCancelled { wakes, .. } =
                     store.agent_lifecycle(ledger::Operation::CancelOwnerWake {
                         id: record.wake_id,
                         room: room.into(),

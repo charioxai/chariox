@@ -92,16 +92,17 @@ impl KernelRuntimeState {
                 before.state.as_str(),
                 "fired" | "exited" | "lost" | "cancelled"
             );
-            let Outcome::Wakes(wakes) = store.agent_lifecycle(Operation::CancelOwnerWake {
-                id: request.wake_id,
-                room: request.session_id.clone(),
-                owner,
-            })?
+            let Outcome::OwnerCancelled { wakes, notice } =
+                store.agent_lifecycle(Operation::CancelOwnerWake {
+                    id: request.wake_id,
+                    room: request.session_id.clone(),
+                    owner,
+                })?
             else {
                 unreachable!()
             };
             if was_live {
-                self.stop_cancelled_wait_source(&wakes[0]).await;
+                self.stop_cancelled_wait_source(&wakes[0], notice).await;
             }
             return self.agent_cancellation_response(&request.session_id, &wakes[0].task_id);
         }
@@ -139,21 +140,24 @@ impl KernelRuntimeState {
             .ok_or_else(|| {
                 crate::durable_state::agent_lifecycle::error("that agent work is not in this room")
             })?;
-        let Outcome::Wakes(stopped) =
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::CancelOwnerWait {
-                    task: task.task_id.clone(),
-                    room: request.session_id.clone(),
-                    owner,
-                    started_at_ms: request.started_at_ms,
-                })?
+        let Outcome::OwnerCancelled {
+            wakes: stopped,
+            notice,
+        } = self
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::CancelOwnerWait {
+                task: task.task_id.clone(),
+                room: request.session_id.clone(),
+                owner,
+                started_at_ms: request.started_at_ms,
+            })?
         else {
             unreachable!()
         };
         self.owned.record_wait_cancelled(&task);
         for wake in &stopped {
-            self.stop_cancelled_wait_source(wake).await;
+            self.stop_cancelled_wait_source(wake, notice).await;
         }
         self.owned
             .session_store
@@ -163,9 +167,11 @@ impl KernelRuntimeState {
 
     /// The ledger already settled the wake; this stops what still runs for it. A source that does
     /// not stop reports its end to a task that is no longer registered, so nobody is woken.
-    async fn stop_cancelled_wait_source(
+    /// `notice`: the ledger's decision that no yield hears the cancel, so the agent is told.
+    pub(super) async fn stop_cancelled_wait_source(
         &self,
         wake: &crate::durable_state::agent_lifecycle::AgentWake,
+        notice: bool,
     ) {
         // Whether the command the wait was on was stopped, for what the agent is told.
         let mut command_stopped = false;
@@ -220,7 +226,8 @@ impl KernelRuntimeState {
             tracing::warn!(%error, wake = %wake.id, "cancelled wait source not stopped");
         }
         self.close_cards_following(wake);
-        self.tell_agent_wait_cancelled(wake, command_stopped).await;
+        self.tell_agent_wait_cancelled(wake, command_stopped, notice)
+            .await;
     }
 
     /// Row 868: the agent learns at its next turn that the person ended its wait, and what of it
@@ -230,6 +237,7 @@ impl KernelRuntimeState {
         &self,
         wake: &crate::durable_state::agent_lifecycle::AgentWake,
         command_stopped: bool,
+        notice_needed: bool,
     ) {
         let declared = super::turn_start_waits::is_declared(wake);
         if declared {
@@ -273,32 +281,29 @@ impl KernelRuntimeState {
         let notice = format!("The person cancelled your wait on `{}` {what}", wake.label)
             .trim_end()
             .replace(" ;", ";");
-        // A yield on the wait still gets the cancel receipt as its wake. Otherwise the receipt
-        // starts no turn, so the notice waits in the inbox as an owner's cancellation does: the
-        // agent's next turn carries it until the agent handles it.
-        let store = &self.owned.durable_state_store;
-        let yield_hears_it = store
-            .agent_task(&wake.task_id)
-            .ok()
-            .flatten()
-            .is_some_and(|task| {
-                task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
-            });
-        if !yield_hears_it {
-            if let Err(error) = store.agent_lifecycle(Operation::Occur(
-                crate::durable_state::agent_lifecycle::occurrence(
-                    &wake.room_id,
-                    &wake.agent_id,
-                    &wake.id,
-                    "owner-cancelled",
-                    "work_cancelled",
-                    serde_json::json!({
-                        "wait_work_id": wake.task_id,
-                        "wait": wake.label,
-                        "message": notice,
-                    }),
-                ),
-            )) {
+        // A yield on the wait gets the cancel receipt as its wake. Otherwise the receipt starts no
+        // turn, so the notice waits in the inbox as an owner's cancellation does: the agent's next
+        // turn carries it until the agent handles it. The cancel's transaction decided which, so a
+        // turn that starts meanwhile does not make the agent hear it twice or not at all.
+        if notice_needed {
+            if let Err(error) = self
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::Occur(
+                    crate::durable_state::agent_lifecycle::occurrence(
+                        &wake.room_id,
+                        &wake.agent_id,
+                        &wake.id,
+                        "owner-cancelled",
+                        "work_cancelled",
+                        serde_json::json!({
+                            "wait_work_id": wake.task_id,
+                            "wait": wake.label,
+                            "message": notice,
+                        }),
+                    ),
+                ))
+            {
                 tracing::warn!(%error, wake = %wake.id, "the wait's cancel notice was not kept for the agent's next turn");
             }
         }
