@@ -380,24 +380,76 @@ impl KernelRuntimeOwnedState {
 /// Test hook: ending a projected run (named by id) waits here, after the run is marked ended and
 /// before that end is published, until the test lets it go.
 #[cfg(test)]
-pub(super) static PROJECTED_RUN_END_PAUSE: std::sync::Mutex<Option<ProjectedRunEndPause>> =
-    std::sync::Mutex::new(None);
-
-/// The paused run's id, the sender that reports the pause, and the receiver that releases it.
-#[cfg(test)]
-pub(super) type ProjectedRunEndPause = (
-    String,
-    std::sync::mpsc::Sender<()>,
+type ProjectedRunEndPause = (
+    tokio::sync::oneshot::Sender<()>,
     std::sync::mpsc::Receiver<()>,
 );
 
 #[cfg(test)]
-fn pause_projected_run_end(run_id: &str) {
-    let pause = PROJECTED_RUN_END_PAUSE
+static PROJECTED_RUN_END_PAUSES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, ProjectedRunEndPause>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(super) struct ProjectedRunEndPauseGuard {
+    run_id: String,
+    release: Option<std::sync::mpsc::Sender<()>>,
+}
+
+#[cfg(test)]
+impl ProjectedRunEndPauseGuard {
+    pub(super) fn release(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProjectedRunEndPauseGuard {
+    fn drop(&mut self) {
+        PROJECTED_RUN_END_PAUSES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.run_id);
+        self.release();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn pause_projected_run_end_for_test(
+    run_id: impl Into<String>,
+) -> (
+    ProjectedRunEndPauseGuard,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let run_id = run_id.into();
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let replaced = PROJECTED_RUN_END_PAUSES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take_if(|(run, ..)| run == run_id);
-    if let Some((_, reached, release)) = pause {
+        .insert(run_id.clone(), (reached_tx, release_rx));
+    assert!(
+        replaced.is_none(),
+        "projected run end pause already registered for `{run_id}`"
+    );
+    (
+        ProjectedRunEndPauseGuard {
+            run_id,
+            release: Some(release_tx),
+        },
+        reached_rx,
+    )
+}
+
+#[cfg(test)]
+fn pause_projected_run_end(run_id: &str) {
+    let pause = PROJECTED_RUN_END_PAUSES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(run_id);
+    if let Some((reached, release)) = pause {
         let _ = reached.send(());
         let _ = release.recv();
     }
