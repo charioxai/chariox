@@ -605,14 +605,28 @@ impl ScheduledEventStore {
         req: &UpsertScheduleRequest,
         now_ms: i64,
     ) -> Result<()> {
+        self.validate_schedule_request_with_cap(req, now_ms, None)
+    }
+
+    /// Validates a schedule registration request using an optional tighter manifest cap.
+    pub fn validate_schedule_request_with_cap(
+        &self,
+        req: &UpsertScheduleRequest,
+        now_ms: i64,
+        max_schedules_cap: Option<usize>,
+    ) -> Result<()> {
         let _ = self.validate_and_compute_schedule(req, now_ms)?;
+        let limit = match max_schedules_cap {
+            Some(cap) => self.limits.max_schedules_per_installation.min(cap),
+            None => self.limits.max_schedules_per_installation,
+        };
         let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
         store::check_schedule_limit(
             &conn,
             &req.owner_id,
             &req.installation_id,
             &req.schedule_id,
-            self.limits.max_schedules_per_installation,
+            limit,
         )
     }
 
@@ -623,8 +637,22 @@ impl ScheduledEventStore {
         req: UpsertScheduleRequest,
         now_ms: i64,
     ) -> Result<EventScheduleRecord> {
+        self.upsert_schedule_with_cap(req, now_ms, None)
+    }
+
+    /// Registers or updates a durable schedule enforcing an optional tighter manifest cap.
+    pub fn upsert_schedule_with_cap(
+        &self,
+        req: UpsertScheduleRequest,
+        now_ms: i64,
+        max_schedules_cap: Option<usize>,
+    ) -> Result<EventScheduleRecord> {
         let (cron_expr, interval_ms, next_fire_at_ms) =
             self.validate_and_compute_schedule(&req, now_ms)?;
+        let limit = match max_schedules_cap {
+            Some(cap) => self.limits.max_schedules_per_installation.min(cap),
+            None => self.limits.max_schedules_per_installation,
+        };
 
         let mut conn = self.conn.lock().expect("scheduled_events mutex poisoned");
         store::upsert_schedule(
@@ -640,7 +668,7 @@ impl ScheduledEventStore {
                 attestation_ref: req.attestation_ref.as_deref(),
                 next_fire_at_ms,
                 now_ms,
-                max_per_installation: self.limits.max_schedules_per_installation,
+                max_per_installation: limit,
             },
         )
     }

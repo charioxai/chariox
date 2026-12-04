@@ -299,9 +299,22 @@ impl KernelRuntimeState {
     /// 3. Rejects incompatible updates (such as pointing an existing schedule route at a different
     ///    incoming event) cleanly without mutating either the route or the schedule.
     /// 4. Rolls back any newly created route if schedule persistence fails.
+    #[cfg(test)]
     pub async fn register_app_schedule(
         &self,
         req: UpsertScheduleRequest,
+        now_ms: i64,
+    ) -> Result<EventScheduleRecord, AppScheduledEventError> {
+        self.register_app_schedule_with_limit(req, None, now_ms)
+            .await
+    }
+
+    /// Registers or updates a durable cadence schedule, enforcing an optional tighter
+    /// per-installation cap declared in the App's signed `capabilities.schedules.maxSchedules`.
+    pub async fn register_app_schedule_with_limit(
+        &self,
+        req: UpsertScheduleRequest,
+        max_schedules_cap: Option<usize>,
         now_ms: i64,
     ) -> Result<EventScheduleRecord, AppScheduledEventError> {
         let sched_store = self.app_control().scheduled_events()?.clone();
@@ -311,7 +324,13 @@ impl KernelRuntimeState {
         let req_check = req.clone();
         tokio::task::spawn_blocking({
             let sched_store = sched_store.clone();
-            move || sched_store.validate_schedule_request(&req_check, now_ms)
+            move || {
+                sched_store.validate_schedule_request_with_cap(
+                    &req_check,
+                    now_ms,
+                    max_schedules_cap,
+                )
+            }
         })
         .await
         .map_err(|err| AppScheduledEventError::State(err.to_string()))??;
@@ -419,7 +438,7 @@ impl KernelRuntimeState {
         let inst_for_sync = req.installation_id.clone();
         let persist_res = tokio::task::spawn_blocking({
             let sched_store = sched_store.clone();
-            move || sched_store.upsert_schedule(req, now_ms)
+            move || sched_store.upsert_schedule_with_cap(req, now_ms, max_schedules_cap)
         })
         .await
         .map_err(|err| AppScheduledEventError::State(err.to_string()))?;
@@ -460,8 +479,31 @@ impl KernelRuntimeState {
     ///    so a crash before filter rule persistence can NEVER leave an active unfiltered route.
     /// 3. Storing the explicit `route_id` association on `app_event_filter_rules` BEFORE
     ///    activating (unpausing) the route, rolling back cleanly on any failure.
+    #[cfg(test)]
     pub async fn register_app_filter_rule(
         &self,
+        declared: EventRouting,
+        repository: &str,
+        source_event_version: u32,
+        req: UpsertFilterRuleRequest,
+        now_ms: i64,
+    ) -> Result<EventFilterRuleRecord, AppScheduledEventError> {
+        let client = AegsManagementHttpClient::default();
+        self.register_app_filter_rule_with_management(
+            &client,
+            declared,
+            repository,
+            source_event_version,
+            req,
+            now_ms,
+        )
+        .await
+    }
+
+    /// Registers a deterministic event filter rule using the provided AEGS management client.
+    pub async fn register_app_filter_rule_with_management(
+        &self,
+        management: &AegsManagementHttpClient,
         declared: EventRouting,
         repository: &str,
         source_event_version: u32,
@@ -551,11 +593,10 @@ impl KernelRuntimeState {
             installation: req.installation_id.clone(),
             declared,
         };
-        let client = AegsManagementHttpClient::default();
         // Create brand-new filter routes `paused = true` so no unfiltered delivery can ever be
         // admitted before the filter rule row is durably persisted.
         self.app_routing_ensure_route_with_paused(
-            &client,
+            management,
             &scope,
             RouteSpec {
                 route_id: route_id.clone(),
@@ -4026,5 +4067,525 @@ mod tests {
             err_no_grant,
             AppScheduledEventError::Routing("CONNECTION_NOT_GRANTED")
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn packaged_app_schedules_and_filter_rules_enforce_signed_manifest_grants_through_broker()
+    {
+        use crate::local::LOCAL_DAEMON_PROTOCOL_VERSION;
+        use crate::runtime::app_event_routing_broker::{
+            AppEventRoutingBroker, RoutingHost, RoutingHostSlot,
+        };
+        use crate::runtime::app_schedules_broker::AppSchedulesBroker;
+        use crate::runtime::event_catalog_control::AegsManagementHttpClient;
+        use chariox_app_package::{
+            v2, Capabilities, ScheduleAccess, TrustedPublisher, VerifiedApp,
+        };
+        use chariox_app_runtime::worker_peer::{BrokerCancellation, BrokerRequest};
+        use wit_component::{
+            dummy_module, embed_component_metadata, ComponentEncoder, StringEncoding,
+        };
+        use wit_parser::{LiftLowerAbi, ManglingAndAbi, Resolve};
+
+        let component_1_1 = {
+            let root =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/app-wit");
+            let mut resolve = Resolve::default();
+            resolve.push_dir(root.join("wit")).unwrap();
+            let package = resolve
+                .packages
+                .iter()
+                .find(|(_, package)| package.name.to_string() == "chariox:app@1.1.0")
+                .map(|(id, _)| id)
+                .unwrap();
+            let world = resolve.select_world(&[package], Some("app")).unwrap();
+            let mut module = dummy_module(
+                &resolve,
+                world,
+                ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback),
+            );
+            embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8, false)
+                .unwrap();
+            ComponentEncoder::default()
+                .module(&module)
+                .unwrap()
+                .validate(true)
+                .encode()
+                .unwrap()
+        };
+
+        let key = SigningKey::from_bytes(&[41; 32]);
+        let trusted = TrustedPublisher {
+            publisher_id: "com.example".into(),
+            key_id: "developer-1".into(),
+            public_key: key.verifying_key(),
+        };
+        let events_doc = json!({
+            "events": [
+                {
+                    "name": "scheduled_tick",
+                    "schemaVersion": 1,
+                    "direction": "incoming",
+                    "payloadSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "scheduleId": { "type": "string" },
+                            "eventName": { "type": "string" },
+                            "slotMs": { "type": "integer" },
+                            "firedAtMs": { "type": "integer" },
+                            "missedFiresInGap": { "type": "integer" },
+                            "missedFiresTruncated": { "type": "boolean" },
+                            "totalMissedFires": { "type": "integer" }
+                        },
+                        "required": ["scheduleId", "eventName", "slotMs", "firedAtMs"]
+                    }
+                },
+                {
+                    "name": "scheduled_alt",
+                    "schemaVersion": 1,
+                    "direction": "incoming",
+                    "payloadSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "scheduleId": { "type": "string" },
+                            "eventName": { "type": "string" },
+                            "slotMs": { "type": "integer" },
+                            "firedAtMs": { "type": "integer" },
+                            "missedFiresInGap": { "type": "integer" },
+                            "missedFiresTruncated": { "type": "boolean" },
+                            "totalMissedFires": { "type": "integer" }
+                        },
+                        "required": ["scheduleId", "eventName", "slotMs", "firedAtMs"]
+                    }
+                },
+                {
+                    "name": "received",
+                    "schemaVersion": 1,
+                    "direction": "incoming",
+                    "payloadSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "text": { "type": "string" },
+                            "priority": { "type": "string" }
+                        },
+                        "required": ["text"]
+                    }
+                }
+            ]
+        });
+
+        let pack_v2 = |capabilities: Capabilities| -> Vec<u8> {
+            let needs_1_1 = capabilities.event_routing.is_some()
+                || capabilities.schedules.is_some()
+                || capabilities.workspace.is_some();
+            let mut manifest: v2::ManifestV2 = serde_json::from_value(json!({
+                "schema": v2::APP_SCHEMA_V2,
+                "appId": "com.example.packaged-sched",
+                "version": "1.0.0",
+                "publisher": {
+                    "id": "com.example",
+                    "keyId": "developer-1",
+                    "name": "Developer"
+                },
+                "appContractVersion": v2::APP_CONTRACT_VERSION_V2,
+                "resourcePolicy": chariox_app_package::RESOURCE_POLICY,
+                "world": if needs_1_1 { v2::APP_WORLD_1_1 } else { v2::APP_WORLD },
+                "requiredFeatures": ["wasm-component"],
+                "runtime": { "engine": "wasm", "component": "runtime/app.wasm" },
+                "build": {
+                    "language": "fixture",
+                    "toolchain": "wit-component",
+                    "sdkVersion": "1.0.0"
+                },
+                "ui": { "entry": "ui/index.html" },
+                "events": "schemas/events.json",
+                "capabilities": capabilities
+            }))
+            .unwrap();
+            manifest.required_features = manifest.derive_features();
+            let component = if needs_1_1 {
+                component_1_1.clone()
+            } else {
+                // Build a 1.0.0 component when no 1.1.0 capability is declared.
+                let root =
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/app-wit");
+                let mut resolve = Resolve::default();
+                resolve.push_dir(root.join("wit")).unwrap();
+                let source = std::fs::read_to_string(root.join("tests/fixtures/v1.wit")).unwrap();
+                let package = resolve.push_str("probe.wit", &source).unwrap();
+                let world = resolve.select_world(&[package], Some("probe")).unwrap();
+                let mut module = dummy_module(
+                    &resolve,
+                    world,
+                    ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback),
+                );
+                embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8, false)
+                    .unwrap();
+                ComponentEncoder::default()
+                    .module(&module)
+                    .unwrap()
+                    .validate(true)
+                    .encode()
+                    .unwrap()
+            };
+            v2::pack(
+                &manifest,
+                &BTreeMap::from([
+                    ("runtime/app.wasm".into(), component),
+                    (
+                        "ui/index.html".into(),
+                        b"<!doctype html><p>app</p>".to_vec(),
+                    ),
+                    (
+                        "schemas/events.json".into(),
+                        serde_json::to_vec(&events_doc).unwrap(),
+                    ),
+                ]),
+                &key,
+                &[],
+                &Limits::default(),
+            )
+            .unwrap()
+        };
+
+        let policy = VerificationPolicy::new(LOCAL_DAEMON_PROTOCOL_VERSION, vec![trusted.clone()]);
+        let bytes_both = pack_v2(Capabilities {
+            schedules: Some(ScheduleAccess {
+                incoming: vec!["scheduled_tick".into()],
+                max_schedules: 1,
+            }),
+            event_routing: Some(EventRouting {
+                generator: "github".into(),
+                incoming: vec!["received".into()],
+                max_routes: 4,
+            }),
+            ..Capabilities::default()
+        });
+        let bytes_routing_only = pack_v2(Capabilities {
+            event_routing: Some(EventRouting {
+                generator: "github".into(),
+                incoming: vec!["received".into()],
+                max_routes: 4,
+            }),
+            ..Capabilities::default()
+        });
+        let bytes_schedules_only = pack_v2(Capabilities {
+            schedules: Some(ScheduleAccess {
+                incoming: vec!["scheduled_tick".into()],
+                max_schedules: 2,
+            }),
+            ..Capabilities::default()
+        });
+        let bytes_neither = pack_v2(Capabilities::default());
+
+        let verified_both = chariox_app_package::verify_app(&bytes_both, &policy).unwrap();
+        let verified_routing_only =
+            chariox_app_package::verify_app(&bytes_routing_only, &policy).unwrap();
+        let verified_schedules_only =
+            chariox_app_package::verify_app(&bytes_schedules_only, &policy).unwrap();
+        let verified_neither = chariox_app_package::verify_app(&bytes_neither, &policy).unwrap();
+
+        let config = DaemonConfig::for_tests();
+        let _scratch = Scratch(config.durable_state_path().parent().unwrap().to_owned());
+        let app = DaemonApp::bootstrap(config).unwrap();
+        let store = app.durable_state_store();
+        let now: i64 = crate::session::unix_epoch_ms() as i64;
+
+        // Install the verified packaged App's incoming catalog into the kernel store.
+        install_or_upgrade_scheduled_test_app(
+            &store,
+            "alice",
+            "installed",
+            "1.0.0",
+            None,
+            None,
+            vec![],
+        );
+        store
+            .app_connection_grant(ConnectionGrantCommand::Grant {
+                owner: "alice".into(),
+                installation: "installed".into(),
+                generator_id: "github".into(),
+                connection_id: "conn-gh-1".into(),
+                event_owner_id: "alice".into(),
+                now_ms: now as u64,
+            })
+            .unwrap();
+        store
+            .app_inbox(AppInboxOperation::CreateRoute {
+                route: InboxRoute {
+                    route_id: "filter:rule-1".into(),
+                    owner_id: "alice".into(),
+                    installation_id: "installed".into(),
+                    event_name: "received".into(),
+                    source_event_type: "github.pull_request".into(),
+                    source_event_version: 1,
+                    active: true,
+                    paused: true,
+                    app_managed: true,
+                    source: Some(InboxSource {
+                        generator_id: "github".into(),
+                        connection_id: "conn-gh-1".into(),
+                        connection_scope: "org/repo-a".into(),
+                        filter_json: "null".into(),
+                        payload_schema_json: None,
+                        manifest_digest: None,
+                    }),
+                },
+                now_ms: now as u64,
+            })
+            .unwrap();
+
+        let router =
+            CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 4);
+        let state = router.runtime_state();
+        let host = Arc::new(RoutingHost {
+            state: state.clone(),
+            management: AegsManagementHttpClient::default(),
+        });
+        let slot = RoutingHostSlot::default();
+        slot.attach(&host);
+
+        let mut _signals = Vec::new();
+        let mut broker_req = |method: &str, params: serde_json::Value| {
+            let (signal, cancellation) = BrokerCancellation::fixture();
+            _signals.push(signal);
+            BrokerRequest {
+                id: format!("req-{method}"),
+                method: method.into(),
+                params,
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+                cancellation,
+                callers: vec![],
+                open_calls: vec![],
+            }
+        };
+
+        // 1. Packaged App WITH both `capabilities.schedules` (maxSchedules=1, incoming=["scheduled_tick"])
+        //    and `capabilities.eventRouting` registers both a schedule and a filter rule.
+        let schedules_both = AppSchedulesBroker::new(
+            "alice".into(),
+            "installed".into(),
+            verified_both.manifest().capabilities.schedules.clone(),
+            slot.clone(),
+        );
+        let routing_both = AppEventRoutingBroker::new(
+            "alice".into(),
+            "installed".into(),
+            verified_both.manifest().capabilities.event_routing.clone(),
+            slot.clone(),
+        );
+
+        let sched_ok = schedules_both
+            .dispatch(broker_req(
+                "schedules.upsert_schedule",
+                json!({
+                    "scheduleId": "digest-1",
+                    "eventName": "scheduled_tick",
+                    "spec": { "kind": "interval", "interval_ms": 60_000 },
+                    "enabled": true,
+                    "attestationRef": null
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(sched_ok["scheduleId"], "digest-1");
+        assert_eq!(sched_ok["eventName"], "scheduled_tick");
+        assert_eq!(sched_ok["enabled"], true);
+        let next_fire_ms = sched_ok["nextFireAtMs"].as_i64().unwrap();
+
+        // Advancing time past `next_fire_ms` delivers the scheduled event into the App's inbox!
+        let dispatched = state
+            .poll_and_dispatch_scheduled_events(next_fire_ms + 1_000)
+            .await
+            .unwrap();
+        assert_eq!(dispatched.inbox_enqueued, 1);
+        assert_eq!(dispatched.acked, 1);
+
+        // Undeclared event in `capabilities.schedules.incoming` is refused even though it exists in events.json.
+        let err_undeclared = schedules_both
+            .dispatch(broker_req(
+                "schedules.upsert_schedule",
+                json!({
+                    "scheduleId": "digest-undeclared",
+                    "eventName": "scheduled_alt",
+                    "spec": { "kind": "interval", "interval_ms": 60_000 },
+                    "enabled": true
+                }),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err_undeclared.code, "EVENT_NOT_DECLARED");
+
+        // Second schedule exceeds signed `capabilities.schedules.maxSchedules` (= 1).
+        let err_limit = schedules_both
+            .dispatch(broker_req(
+                "schedules.upsert_schedule",
+                json!({
+                    "scheduleId": "digest-2",
+                    "eventName": "scheduled_tick",
+                    "spec": { "kind": "interval", "interval_ms": 60_000 },
+                    "enabled": true
+                }),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err_limit.code, "SCHEDULE_LIMIT_EXCEEDED");
+
+        // Filter rule registration succeeds through `routing.upsert_filter_rule` and activates the route.
+        let rule_ok = routing_both
+            .dispatch(broker_req(
+                "routing.upsert_filter_rule",
+                json!({
+                    "ruleId": "rule-1",
+                    "repository": "org/repo-a",
+                    "sourceEvent": "github.pull_request",
+                    "sourceEventVersion": 1,
+                    "targetEvent": "received",
+                    "filter": { "op": "eq", "field": "priority", "value": "high" },
+                    "enabled": true,
+                    "attestationRef": null
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rule_ok["ruleId"], "rule-1");
+        assert_eq!(rule_ok["routeId"], "filter:rule-1");
+        assert_eq!(rule_ok["enabled"], true);
+        assert_eq!(
+            state
+                .evaluate_route_filter_delivery(
+                    "alice",
+                    "installed",
+                    "filter:rule-1",
+                    "github.pull_request",
+                    Some(("github", "conn-gh-1")),
+                    &json!({ "text": "skip", "priority": "low" }),
+                )
+                .unwrap(),
+            RouteFilterDecision::Suppressed
+        );
+        assert!(matches!(
+            state
+                .evaluate_route_filter_delivery(
+                    "alice",
+                    "installed",
+                    "filter:rule-1",
+                    "github.pull_request",
+                    Some(("github", "conn-gh-1")),
+                    &json!({ "text": "deliver", "priority": "high" }),
+                )
+                .unwrap(),
+            RouteFilterDecision::Matched(matched) if matched.rule_id == "rule-1"
+        ));
+
+        // 2. Packaged App declaring ONLY `capabilities.eventRouting` (NO `capabilities.schedules`) is REFUSED schedules.
+        let schedules_denied = AppSchedulesBroker::new(
+            "alice".into(),
+            "installed".into(),
+            verified_routing_only
+                .manifest()
+                .capabilities
+                .schedules
+                .clone(),
+            slot.clone(),
+        );
+        let err_no_sched_cap = schedules_denied
+            .dispatch(broker_req(
+                "schedules.upsert_schedule",
+                json!({
+                    "scheduleId": "forbidden-sched",
+                    "eventName": "scheduled_tick",
+                    "spec": { "kind": "interval", "interval_ms": 60_000 },
+                    "enabled": true
+                }),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err_no_sched_cap.code, "METHOD_UNAVAILABLE");
+
+        // 3. Packaged App declaring ONLY `capabilities.schedules` (NO `capabilities.eventRouting`) is REFUSED filter rules.
+        let routing_denied = AppEventRoutingBroker::new(
+            "alice".into(),
+            "installed".into(),
+            verified_schedules_only
+                .manifest()
+                .capabilities
+                .event_routing
+                .clone(),
+            slot.clone(),
+        );
+        let err_no_routing_cap = routing_denied
+            .dispatch(broker_req(
+                "routing.upsert_filter_rule",
+                json!({
+                    "ruleId": "forbidden-rule",
+                    "repository": "org/repo-a",
+                    "sourceEvent": "github.pull_request",
+                    "sourceEventVersion": 1,
+                    "targetEvent": "received",
+                    "filter": { "op": "exists", "field": "text" },
+                    "enabled": true
+                }),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err_no_routing_cap.code, "METHOD_UNAVAILABLE");
+
+        // 4. Packaged App declaring NEITHER capability is REFUSED both schedules and filter rules.
+        let schedules_neither = AppSchedulesBroker::new(
+            "alice".into(),
+            "installed".into(),
+            verified_neither.manifest().capabilities.schedules.clone(),
+            slot.clone(),
+        );
+        let routing_neither = AppEventRoutingBroker::new(
+            "alice".into(),
+            "installed".into(),
+            verified_neither
+                .manifest()
+                .capabilities
+                .event_routing
+                .clone(),
+            slot,
+        );
+        assert_eq!(
+            schedules_neither
+                .dispatch(broker_req(
+                    "schedules.upsert_schedule",
+                    json!({
+                        "scheduleId": "none-sched",
+                        "eventName": "scheduled_tick",
+                        "spec": { "kind": "interval", "interval_ms": 60_000 },
+                        "enabled": true
+                    }),
+                ))
+                .await
+                .unwrap_err()
+                .code,
+            "METHOD_UNAVAILABLE"
+        );
+        assert_eq!(
+            routing_neither
+                .dispatch(broker_req(
+                    "routing.upsert_filter_rule",
+                    json!({
+                        "ruleId": "none-rule",
+                        "repository": "org/repo-a",
+                        "sourceEvent": "github.pull_request",
+                        "sourceEventVersion": 1,
+                        "targetEvent": "received",
+                        "filter": { "op": "exists", "field": "text" },
+                        "enabled": true
+                    }),
+                ))
+                .await
+                .unwrap_err()
+                .code,
+            "METHOD_UNAVAILABLE"
+        );
     }
 }

@@ -712,4 +712,6 @@ pub use workspace::*;
 /// per Room Browser pane) and `snapshot` (one JPEG answering `snapshot_wanted`, a new count on `OwnerViewStatus`).
 /// Local 1023 (relay peer 460, Landing 17): one number for the union's members; the "1017" notes above
 /// (Antigravity, service tiers, row 582 managed logins, typed machine `reason`) describe its changes.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;
+/// Local 1024 (additive): adds signed `capabilities.schedules` manifest declarations, `RequiredFeature::Schedules`,
+/// and the guest WIT `chariox:app/schedules@1.1.0` + `event-routing.upsert-filter-rule` interfaces for packaged Apps.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;

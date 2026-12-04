@@ -87,6 +87,38 @@ fn precompile_uses_admission_and_the_same_engine() {
     assert!(engine.precompile(b"not a component", APP_WORLD).is_err());
 }
 
+#[tokio::test]
+async fn minor_1_1_schedules_and_event_routing_component_links_in_real_worker() {
+    use chariox_app_wasm_worker::{
+        limits::Limits,
+        worker::{AppWorker, RetryPolicy, WorkerEngine},
+    };
+    use chariox_app_wit::APP_WORLD_1_1;
+    let source = r#"
+        package chariox:schedules-worker-probe;
+        world probe {
+            import chariox:app/event-routing@1.1.0;
+            import chariox:app/schedules@1.1.0;
+            export chariox:app/handlers@1.0.0;
+        }
+    "#;
+    let bytes = support::vector(source, true);
+    assert_eq!(chariox_app_wit::app_world_of(&bytes), APP_WORLD_1_1);
+    let engine = WorkerEngine::new().unwrap();
+    let component = engine.compile(&bytes, APP_WORLD_1_1).unwrap();
+    let linker = AppWorker::linker(engine.engine()).unwrap();
+    // All 1.1.0 schedules & event-routing (including upsert-filter-rule) imports link directly
+    // into the production worker linker with zero unknown-import traps.
+    AppWorker::with_linker(
+        engine,
+        component,
+        linker,
+        Limits::default(),
+        RetryPolicy::default(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn check_and_precompile_cli_never_replace_existing_native_artifacts() {
     use std::{fs, process::Command};

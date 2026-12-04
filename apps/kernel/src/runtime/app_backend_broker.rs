@@ -90,6 +90,12 @@ fn build(
             package.manifest().capabilities.event_routing.clone(),
             routing_host.clone(),
         ),
+        schedules: super::app_schedules_broker::AppSchedulesBroker::new(
+            owner.clone(),
+            catalog.installation_id().to_owned(),
+            package.manifest().capabilities.schedules.clone(),
+            routing_host.clone(),
+        ),
         workspace: super::app_workspace_broker::AppWorkspaceBroker::new(
             store.clone(),
             owner.clone(),
@@ -163,6 +169,7 @@ struct BackendBroker {
     snapshots: super::app_snapshot_broker::AppSnapshotBroker,
     connections: super::app_connection_broker::AppConnectionBroker,
     routing: super::app_event_routing_broker::AppEventRoutingBroker,
+    schedules: super::app_schedules_broker::AppSchedulesBroker,
     workspace: super::app_workspace_broker::AppWorkspaceBroker,
     /// SDK writes share it; a quiescent snapshot holds it alone.
     fence: Arc<tokio::sync::RwLock<()>>,
@@ -208,6 +215,9 @@ impl Broker for BackendBroker {
                     delegate.connections.dispatch(request).await
                 }
                 name if name.starts_with("routing.") => delegate.routing.dispatch(request).await,
+                name if name.starts_with("schedules.") => {
+                    delegate.schedules.dispatch(request).await
+                }
                 name if name.starts_with("workspace.") => {
                     delegate.workspace.dispatch(request).await
                 }
