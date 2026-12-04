@@ -8,6 +8,7 @@ pub(super) struct Context {
     pub event_config: super::EventConfig,
     pub routing_host: crate::runtime::app_event_routing_broker::RoutingHostSlot,
     pub store: DurableKernelStateStore,
+    pub folder_grants: crate::runtime::app_folder_grants::AppFolderGrantsControl,
     pub publisher: AppWorkerPublisher,
     pub admission: Arc<Semaphore>,
     pub preparation: Arc<Semaphore>,

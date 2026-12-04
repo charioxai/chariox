@@ -206,3 +206,41 @@ pub fn commit_gate(
         Err(CommitRefusal::AuthorityChanged { added })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adding_user_folder_external_files_requires_owner_approval() {
+        let user_selected_only = AuthoritySet::of(
+            &Capabilities {
+                external_files: vec![ExternalFileAccess::UserSelected],
+                ..Capabilities::default()
+            },
+            &[],
+        );
+        let with_user_folder = AuthoritySet::of(
+            &Capabilities {
+                external_files: vec![
+                    ExternalFileAccess::UserSelected,
+                    ExternalFileAccess::UserFolder,
+                ],
+                ..Capabilities::default()
+            },
+            &[],
+        );
+        assert!(with_user_folder.atoms().any(|a| a == "files:user_folder"));
+        assert!(!user_selected_only.atoms().any(|a| a == "files:user_folder"));
+        assert_eq!(
+            approval_requirement(Some(&user_selected_only), &with_user_folder),
+            ApprovalRequirement::Prompt {
+                added: vec!["files:user_folder".into()],
+            }
+        );
+        assert_eq!(
+            approval_requirement(Some(&with_user_folder), &user_selected_only),
+            ApprovalRequirement::Reuse
+        );
+    }
+}

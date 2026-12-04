@@ -712,4 +712,10 @@ pub use workspace::*;
 /// per Room Browser pane) and `snapshot` (one JPEG answering `snapshot_wanted`, a new count on `OwnerViewStatus`).
 /// Local 1023 (relay peer 460, Landing 17): one number for the union's members; the "1017" notes above
 /// (Antigravity, service tiers, row 582 managed logins, typed machine `reason`) describe its changes.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;
+/// Local 1024 (Landing 19): adds user-initiated external file handoff (`OpenAppExternalFiles` ->
+/// `AppExternalFilesOpened`), owner-authenticated permanent folder grant lifecycle
+/// (`ListAppFolderGrants` -> `AppFolderGrantsListed`, `GrantAppFolder` -> `AppFolderGranted`,
+/// `DeclineAppFolderRequest` -> `AppFolderRequestDeclined`, `RevokeAppFolderGrant` ->
+/// `AppFolderGrantRevoked`), typed `installation_id` on `RuntimeInteraction` (including
+/// `app_file_pick`), and structured `folder_request` metadata on kernel-owned folder-request cards.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;

@@ -4,8 +4,8 @@ mod agent_lifetime;
 mod card_registry;
 pub(super) use card_registry::InteractionRequest;
 pub(crate) use card_registry::{
-    antigravity_native_permission_card, antigravity_native_question_card, InteractionSurface,
-    LiveRoomInteraction,
+    antigravity_native_permission_card, antigravity_native_question_card, app_folder_request_card,
+    InteractionSurface, LiveRoomInteraction,
 };
 mod kernel_wide;
 mod maintenance;
