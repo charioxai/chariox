@@ -117,8 +117,7 @@ int cx_codec_release_dir(char *out,size_t size) {
 static void runtime_load(void) {
     const char *encoder=getenv("CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER");
     if(encoder&&!strcmp(encoder,"libx264")){
-        const char *x264_path=getenv("CHARIOX_BROWSER_DISPLAY_X264");
-        const char *target=(x264_path&&x264_path[0]=='/')?x264_path:"libx264.so." CX_TEXT(X264_BUILD);
+        const char *target="libx264.so." CX_TEXT(X264_BUILD);
         void *x264=dlopen(target,RTLD_NOW|RTLD_LOCAL);
         int ready=runtime_resolve(x264,"x264_encoder_open_" CX_TEXT(X264_BUILD),(void **)&cx_x264_encoder_open);
 #define CX_RESOLVE(library,name) ready=ready&&runtime_resolve(library,#name,(void **)&cx_##name);
