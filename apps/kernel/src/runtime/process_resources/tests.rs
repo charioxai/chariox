@@ -900,14 +900,39 @@ fn a_kernel_short_of_resources_for_a_moment_keeps_the_tree_it_watches() {
 #[test]
 fn a_missing_ps_keeps_the_last_snapshot_without_ending_work() {
     let (mut child, _domain, key) = watched_sleep("ps-missing");
+    // Park the watch between ticks once it has recorded an initial good sample,
+    // so no in-flight refresh can overwrite the snapshot after ENOENT is armed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let resume = loop {
+        let resume = pause_sampling_for_key(&key);
+        if samples_for_key(&key)
+            .iter()
+            .any(|sample| sample.pid == child.id())
+        {
+            break resume;
+        }
+        drop(resume);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "watched sleep was never sampled"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
     let before = samples_for_key(&key);
     let failing = TableReadFailing::with(child.id(), libc::ENOENT);
-    std::thread::sleep(Duration::from_millis(600));
+    // Drive two complete watch ticks explicitly while table reads fail with ENOENT.
+    drop(resume);
+    let resume = pause_sampling_for_key(&key);
+    drop(resume);
+    let resume = pause_sampling_for_key(&key);
+    let hits = sampling::table_failure::hits(child.id());
     let alive = child.try_wait().unwrap().is_none();
     let after = samples_for_key(&key);
     drop(failing);
+    drop(resume);
     let _ = child.kill();
     let _ = child.wait();
+    assert!(hits >= 2, "expected failed refresh ticks, saw {hits}");
     assert!(alive, "a failed sampler refresh ended running work");
     assert_eq!(
         before, after,
