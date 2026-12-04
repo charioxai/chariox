@@ -134,9 +134,10 @@ impl AgentPromptCommandService {
         &self,
         request: &crate::local::CancelActivePromptRequest,
         agent: &str,
+        requester: &str,
     ) -> Result<Option<crate::local::LocalDaemonResponse>, DaemonError> {
         self.authorize_command()?;
-        self.state.changed_stop_scope(request, agent)
+        self.state.changed_stop_scope(request, agent, requester)
     }
 
     pub(crate) async fn cancel_parked_agent_task(

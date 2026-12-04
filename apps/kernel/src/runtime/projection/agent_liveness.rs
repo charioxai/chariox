@@ -42,10 +42,10 @@ pub struct AgentLiveness {
     /// Every client confirms a Stop with this list; empty means Stop ends nothing else.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop_ends: Vec<AgentStopTarget>,
-    /// The sub-agents `stop_ends` names, by agent id, so a viewer's copy can drop those the viewer
-    /// may not see. Never sent.
+    /// The sub-agent each `stop_ends` item of that kind stops, so a viewer's copy keeps only those
+    /// the viewer may see. Never sent.
     #[serde(skip)]
-    pub(crate) stop_sub_agents: Vec<(String, AgentStopTarget)>,
+    pub(crate) stop_sub_agents: Vec<(ChildAgent, AgentStopTarget)>,
 }
 
 /// One thing a Stop of the agent ends.
@@ -75,6 +75,15 @@ impl AgentLiveness {
     /// These waits as a viewer reads them: without the running children `visible` refuses, listed
     /// or yielded on, and named by the oldest wait left when a refused child named them.
     pub(crate) fn hide_children(&mut self, visible: impl Fn(&ChildAgent) -> bool) {
+        let (shown_ends, hidden_ends): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stop_sub_agents)
+            .into_iter()
+            .partition(|(child, _)| visible(child));
+        self.stop_sub_agents = shown_ends;
+        for (_, end) in hidden_ends {
+            if let Some(at) = self.stop_ends.iter().position(|listed| *listed == end) {
+                self.stop_ends.remove(at);
+            }
+        }
         let (shown, hidden): (Vec<_>, Vec<_>) = std::mem::take(&mut self.child_waits)
             .into_iter()
             .partition(|wait| visible(&wait.child));
@@ -84,15 +93,6 @@ impl AgentLiveness {
         }
         self.waiting_events
             .retain(|event| !hidden.iter().any(|wait| wait.event_ids.contains(&event.id)));
-        let (hidden_ends, shown_ends): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stop_sub_agents)
-            .into_iter()
-            .partition(|(agent, _)| hidden.iter().any(|wait| wait.child.agent_id == *agent));
-        self.stop_sub_agents = shown_ends;
-        for (_, end) in hidden_ends {
-            if let Some(at) = self.stop_ends.iter().position(|listed| *listed == end) {
-                self.stop_ends.remove(at);
-            }
-        }
         let named_by_hidden = self.waiting_on.as_ref().is_some_and(|on| {
             on.kind == AgentWaitKind::Source
                 && hidden.iter().any(|wait| {
@@ -411,7 +411,7 @@ pub(crate) fn annotate_waits(
         let ends = stop_end_items(agent_id, yielded, labels);
         activity.liveness.stop_sub_agents = ends
             .iter()
-            .filter_map(|(agent, end)| Some((agent.clone()?, end.clone())))
+            .filter_map(|(child, end)| Some((child.clone()?, end.clone())))
             .collect();
         activity.liveness.stop_ends = ends.into_iter().map(|(_, end)| end).collect();
     }
@@ -419,25 +419,28 @@ pub(crate) fn annotate_waits(
 
 /// What a Stop of `agent_id` ends: the open delegates of its tasks (Stop cancels them with their
 /// task) and every live wake of the agent: sub-agents by their task's last progress, waits by when
-/// they began. The order moves as tasks progress, so a list is compared as a set.
+/// they began. The order moves as tasks progress, so a list is compared as a set. A requester
+/// reads it without the sub-agents `visible` refuses, as its copy of the agent's liveness does.
 pub(crate) fn stop_ends(
     agent_id: &str,
     yielded: &YieldedSources,
     labels: &SourceLabels,
+    visible: impl Fn(&ChildAgent) -> bool,
 ) -> Vec<AgentStopTarget> {
     stop_end_items(agent_id, yielded, labels)
         .into_iter()
+        .filter(|(child, _)| child.as_ref().is_none_or(&visible))
         .map(|(_, end)| end)
         .collect()
 }
 
-/// [`stop_ends`], each sub-agent with its agent id.
+/// [`stop_ends`], each sub-agent with the child it stops.
 fn stop_end_items(
     agent_id: &str,
     yielded: &YieldedSources,
     labels: &SourceLabels,
-) -> Vec<(Option<String>, AgentStopTarget)> {
-    let mut ends: Vec<(u64, Option<String>, AgentStopTarget)> = Vec::new();
+) -> Vec<(Option<ChildAgent>, AgentStopTarget)> {
+    let mut ends: Vec<(u64, Option<ChildAgent>, AgentStopTarget)> = Vec::new();
     for task in yielded
         .tasks
         .iter()
@@ -451,9 +454,24 @@ fn stop_end_items(
             let Some(child) = obligation.resource_id.as_deref() else {
                 continue;
             };
+            // A child the store no longer holds is seen as its parent's work only: by its owner.
+            let stopped = yielded
+                .children
+                .iter()
+                .find(|known| known.agent_id == child)
+                .cloned()
+                .unwrap_or_else(|| ChildAgent {
+                    parent_id: agent_id.to_owned(),
+                    agent_id: child.to_owned(),
+                    task_id: None,
+                    room_id: String::new(),
+                    owner_user_id: task.owner_user_id.clone(),
+                    label: child.to_owned(),
+                    since_ms: 0,
+                });
             ends.push((
                 task.last_progress_at_ms,
-                Some(child.to_owned()),
+                Some(stopped),
                 AgentStopTarget {
                     kind: AgentStopTargetKind::SubAgent,
                     label: labels.of(child),

@@ -167,10 +167,14 @@ impl KernelRuntimeState {
     /// Row 868: a Stop carries what the person approved it to end. When that is no longer what a
     /// Stop of the agent ends, or a turn started although the person stopped only its waits,
     /// nothing is cancelled: the answer carries the current list for the person to confirm.
+    /// Both lists are the one `requester` is shown, without the sub-agents it may not see. The Stop
+    /// ends none of those: it ends the agent's sub-agents that the Room's owner owns
+    /// (`cancel_agent_task_resources`), and only the agent's owner may Stop it, who owns its own.
     pub(crate) fn changed_stop_scope(
         &self,
         request: &crate::local::CancelActivePromptRequest,
         agent: &str,
+        requester: &str,
     ) -> Result<Option<crate::local::LocalDaemonResponse>, DaemonError> {
         let Some(expected) = request.expected_stop_ends.as_ref() else {
             return Ok(None);
@@ -181,6 +185,8 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .active_prompt_for_agent(&session, agent)
             .map(|prompt| prompt.id().to_string());
+        // As the requester reads the Room: by the identity the Room keeps for it.
+        let member = self.room_member_user_id_in(session.owner_user_id(), requester);
         let current = crate::runtime::projection::stop_ends(
             agent,
             &crate::runtime::projection::YieldedSources::of_room(
@@ -189,6 +195,15 @@ impl KernelRuntimeState {
                 &self.owned.agent_store.get_session_sub_agents(session.id()),
             ),
             &crate::runtime::projection::SourceLabels::of_session(&session),
+            |child| {
+                crate::runtime::agent_tree_projection::sees_tree_agent(
+                    &session,
+                    &member,
+                    &|owner: &str| owner == member,
+                    &child.owner_user_id,
+                    &child.room_id,
+                )
+            },
         );
         let turn_started = request.expected_prompt_id.is_none() && active_prompt_id.is_some();
         // The list's order moves with the agent's progress; what the person approved is its items.

@@ -1578,6 +1578,126 @@ async fn a_stop_past_its_approved_scope_cancels_nothing_and_names_the_current_li
 
 /// Row 868: the Stop list's order moves as the agent's tasks progress, so a Stop carrying the same
 /// items in another order stops the agent; one missing an item that is now there cancels nothing.
+/// Row 868: a Stop is checked against the list its requester is shown. A requester who may not see
+/// one of the agent's sub-agents approves the items it sees; a refusal lists those alone. The
+/// owner's own Stop still compares against everything the owner sees.
+#[tokio::test]
+async fn a_stop_is_checked_against_and_refused_with_the_list_its_requester_sees() {
+    use crate::runtime::projection::{AgentStopTarget, AgentStopTargetKind};
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.as_deref().unwrap();
+    let prompt = "delegate-and-timer";
+    let now = crate::session::unix_epoch_ms();
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: prompt.into(),
+            run: Some(f.run.id().into()),
+            now,
+        })
+        .unwrap();
+    // A sub-agent the store no longer holds: only its owner reads it as the agent's work.
+    store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: prompt.into(),
+            run: Some(f.run.id().into()),
+            id: "delegate-hidden".into(),
+            kind: "delegate".into(),
+            resource: Some("hidden-child".into()),
+            now,
+        })
+        .unwrap();
+    let wake: AgentWake = serde_json::from_value(serde_json::json!({
+        "id": "timer-review", "task_id": prompt, "room_id": room, "agent_id": agent,
+        "registration_id": "completion-timer-review", "kind": "timer", "label": "review",
+        "state": "scheduled", "created_at_ms": now, "verified_at_ms": null,
+        "next_due_ms": now + 3_600_000, "interval_ms": null, "command": [],
+        "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
+        "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null,
+        "last_sequence": null, "last_delivery": null, "last_delivered_at_ms": null,
+        "last_acknowledged_at_ms": null, "alerted_sequence": null
+    }))
+    .unwrap();
+    store
+        .agent_lifecycle(Operation::CreateWake {
+            task: prompt.into(),
+            prompt: prompt.into(),
+            wake,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Yield {
+            task: prompt.into(),
+            prompt: prompt.into(),
+            registrations: vec!["completion-timer-review".into()],
+            cursor: 0,
+            deadline: Some(now + 3_600_000),
+            reason: "Waiting for the review".into(),
+            now,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: prompt.into(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        })
+        .unwrap();
+    let timer = AgentStopTarget {
+        kind: AgentStopTargetKind::Timer,
+        label: "review".into(),
+    };
+    let hidden = AgentStopTarget {
+        kind: AgentStopTargetKind::SubAgent,
+        label: "task hidden-child".into(),
+    };
+    let check = |requester: &str, expected: Vec<AgentStopTarget>| {
+        let request = CancelActivePromptRequest {
+            session_id: room.clone(),
+            attachment_id: f.request.attachment_id.clone(),
+            target_agent_id: Some(agent.into()),
+            expected_prompt_id: None,
+            expected_stop_ends: Some(expected),
+        };
+        f.state
+            .changed_stop_scope(&request, agent, requester)
+            .unwrap()
+    };
+
+    assert!(
+        check("collaborator", vec![timer.clone()]).is_none(),
+        "the items the requester sees are what its Stop approved"
+    );
+    let Some(LocalDaemonResponse::StopScopeChanged { stop_ends, .. }) =
+        check("collaborator", Vec::new())
+    else {
+        panic!("a list missing an item the requester sees is refused")
+    };
+    assert_eq!(
+        stop_ends,
+        vec![timer.clone()],
+        "the refusal names nothing the requester may not see"
+    );
+    let Some(LocalDaemonResponse::StopScopeChanged { stop_ends, .. }) =
+        check("local", vec![timer.clone()])
+    else {
+        panic!("the owner's Stop still counts the sub-agent the owner sees")
+    };
+    assert_eq!(stop_ends.len(), 2);
+    assert!(stop_ends.contains(&hidden) && stop_ends.contains(&timer));
+}
+
 #[tokio::test]
 async fn a_stop_with_the_approved_items_in_another_order_stops_the_agent() {
     use crate::runtime::projection::{AgentStopTarget, AgentStopTargetKind};

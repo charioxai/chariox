@@ -86,7 +86,10 @@ impl AgentRuntimeCommandExecutor {
             AgentCommand::CancelActivePrompt {
                 request,
                 target_agent_id,
-            } => boxed_agent_handler(|| self.cancel_active_prompt(request, target_agent_id)),
+                requester,
+            } => boxed_agent_handler(|| {
+                self.cancel_active_prompt(request, target_agent_id, requester)
+            }),
             AgentCommand::SteerQueuedPrompt { request } => {
                 boxed_agent_handler(|| self.steer_queued_prompt(request))
             }
@@ -291,11 +294,12 @@ impl AgentRuntimeCommandExecutor {
         &self,
         request: crate::local::CancelActivePromptRequest,
         target_agent_id: String,
+        requester: String,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         // Checked first: a Stop past its approved scope cancels nothing, parked or active.
-        if let Some(response) = self
-            .prompt_commands
-            .changed_stop_scope(&request, &target_agent_id)?
+        if let Some(response) =
+            self.prompt_commands
+                .changed_stop_scope(&request, &target_agent_id, &requester)?
         {
             return Ok(response);
         }
