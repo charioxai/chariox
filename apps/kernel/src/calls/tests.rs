@@ -1,0 +1,555 @@
+use std::sync::Arc;
+
+use super::*;
+use crate::test_temp_dir::TestTempDir;
+
+#[test]
+fn normalize_phone_number_accepts_e164_and_rejects_malformed_inputs() {
+    assert_eq!(
+        normalize_phone_number("+1 (415) 555-0199").unwrap(),
+        "+14155550199"
+    );
+    assert_eq!(
+        normalize_phone_number("  +44 20 7946 0958  ").unwrap(),
+        "+442079460958"
+    );
+    assert_eq!(normalize_phone_number("+1234567").unwrap(), "+1234567");
+    assert_eq!(
+        normalize_phone_number("+123456789012345").unwrap(),
+        "+123456789012345"
+    );
+
+    // Reject empty, missing '+', too short/long, letters, control chars, option injection.
+    for invalid in [
+        "",
+        "   ",
+        "14155550199",
+        "+123456",
+        "+1234567890123456",
+        "+1-415-ABC-0199",
+        "+14155550199\n",
+        "+14155550199\0",
+        "+14155550199\t",
+        "++14155550199",
+        "--help",
+        "+14155550199;rm -rf /",
+    ] {
+        assert!(
+            normalize_phone_number(invalid).is_err(),
+            "expected `{invalid}` to be rejected"
+        );
+    }
+}
+
+#[test]
+fn call_policy_defaults_fail_safe_and_blocklist_always_wins() {
+    let default_policy = CallPolicy::default();
+    assert_eq!(default_policy.inbound_mode, InboundCallMode::RejectAll);
+    assert!(default_policy.outbound_requires_confirmation);
+    assert_eq!(
+        default_policy.max_call_duration_secs,
+        DEFAULT_MAX_CALL_DURATION_SECS
+    );
+
+    assert!(matches!(
+        default_policy.evaluate_inbound("+14155550101", 600),
+        InboundDecision::Decline { .. }
+    ));
+    assert_eq!(
+        default_policy.evaluate_outbound("+1 (415) 555-0101"),
+        OutboundDecision::RequireOwnerConfirmation {
+            number: "+14155550101".to_string()
+        }
+    );
+
+    // Blocklist beats allowlist for both inbound and outbound.
+    let policy = CallPolicy {
+        inbound_mode: InboundCallMode::AutoAnswerAllowed,
+        allowed_numbers: vec!["+1 (415) 555-0101".to_string()],
+        blocked_numbers: vec!["+14155550101".to_string()],
+        outbound_requires_confirmation: false,
+        outbound_allowed_numbers: vec!["+14155550101".to_string()],
+        ..CallPolicy::default()
+    };
+    assert!(matches!(
+        policy.evaluate_inbound("+14155550101", 600),
+        InboundDecision::Decline { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate_outbound("+1-415-555-0101"),
+        OutboundDecision::Deny { .. }
+    ));
+}
+
+#[test]
+fn quiet_hours_midnight_wraparound_downgrades_auto_answer_to_ask_owner() {
+    // 22:00 (1320) to 07:00 (420)
+    let quiet = QuietHours {
+        start_minute: 22 * 60,
+        end_minute: 7 * 60,
+    };
+    assert!(quiet.validate().is_ok());
+    assert!(!quiet.is_active(21 * 60 + 59));
+    assert!(quiet.is_active(22 * 60));
+    assert!(quiet.is_active(23 * 60 + 59));
+    assert!(quiet.is_active(0));
+    assert!(quiet.is_active(6 * 60 + 59));
+    assert!(!quiet.is_active(7 * 60));
+    assert!(!quiet.is_active(12 * 60));
+
+    let policy = CallPolicy {
+        inbound_mode: InboundCallMode::AutoAnswerAllowed,
+        allowed_numbers: vec!["+447700900111".to_string()],
+        quiet_hours: Some(quiet),
+        ..CallPolicy::default()
+    };
+
+    // Daytime -> AutoAnswer for allowed caller
+    assert_eq!(
+        policy.evaluate_inbound("+44 7700 900111", 12 * 60),
+        InboundDecision::AutoAnswer
+    );
+    // Quiet hours -> downgraded to AskOwner for allowed caller
+    assert!(matches!(
+        policy.evaluate_inbound("+44 7700 900111", 23 * 60),
+        InboundDecision::AskOwner { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate_inbound("+44 7700 900111", 3 * 60),
+        InboundDecision::AskOwner { .. }
+    ));
+    // Non-allowed caller is still declined during quiet hours
+    assert!(matches!(
+        policy.evaluate_inbound("+44 7700 900999", 23 * 60),
+        InboundDecision::Decline { .. }
+    ));
+}
+
+#[test]
+fn call_policy_validation_and_persistence_roundtrip() {
+    let dir = TestTempDir::new("calls-policy");
+
+    // Out-of-bounds max_call_duration_secs rejected
+    let too_short = CallPolicy {
+        max_call_duration_secs: 15,
+        ..CallPolicy::default()
+    };
+    assert!(too_short.validate_and_normalize().is_err());
+
+    let too_long = CallPolicy {
+        max_call_duration_secs: 7200,
+        ..CallPolicy::default()
+    };
+    assert!(too_long.validate_and_normalize().is_err());
+
+    // Invalid quiet hours rejected
+    let bad_quiet = CallPolicy {
+        quiet_hours: Some(QuietHours {
+            start_minute: 1440,
+            end_minute: 420,
+        }),
+        ..CallPolicy::default()
+    };
+    assert!(bad_quiet.validate_and_normalize().is_err());
+
+    let policy = CallPolicy {
+        inbound_mode: InboundCallMode::AutoAnswerAllowed,
+        allowed_numbers: vec!["+1 (415) 555-0102".to_string(), "+14155550102".to_string()],
+        blocked_numbers: vec!["+1-415-555-0199".to_string()],
+        outbound_requires_confirmation: true,
+        outbound_allowed_numbers: vec!["+44 20 7946 0958".to_string()],
+        max_call_duration_secs: 300,
+        quiet_hours: Some(QuietHours {
+            start_minute: 22 * 60,
+            end_minute: 7 * 60,
+        }),
+    };
+    let saved = save_policy(dir.path(), &policy).expect("save policy");
+    assert_eq!(saved.allowed_numbers, vec!["+14155550102".to_string()]);
+    assert_eq!(saved.blocked_numbers, vec!["+14155550199".to_string()]);
+    assert_eq!(
+        saved.outbound_allowed_numbers,
+        vec!["+442079460958".to_string()]
+    );
+    assert!(policy_path(dir.path()).exists());
+
+    let loaded = load_policy(dir.path()).expect("load policy");
+    assert_eq!(loaded, saved);
+}
+
+#[test]
+fn mmcli_json_parsers_handle_realistic_oneplus6_sdm845_outputs() {
+    let modem_list_json = r#"{
+        "modem-list": [
+            "/org/freedesktop/ModemManager1/Modem/0"
+        ]
+    }"#;
+    let modem_ids = parse_modem_list_json(modem_list_json).expect("modem list");
+    assert_eq!(modem_ids, vec!["0".to_string()]);
+
+    let modem_detail_json = r#"{
+        "modem": {
+            "dbus-path": "/org/freedesktop/ModemManager1/Modem/0",
+            "generic": {
+                "manufacturer": "QUALCOMM INCORPORATED",
+                "model": "Qualcomm SDM845 (OnePlus 6)",
+                "state": "registered",
+                "own-numbers": ["+447700900123", "--"],
+                "ports": ["qrtr0 (qmi)", "wwan0qmi0 (qmi)"]
+            },
+            "3gpp": {
+                "imei": "000000000000000",
+                "operator-name": "O2 - UK"
+            },
+            "voice": {
+                "emergency-only": "no"
+            }
+        }
+    }"#;
+    let modem = parse_modem_detail_json(modem_detail_json).expect("modem detail");
+    assert_eq!(modem.id, "0");
+    assert_eq!(modem.dbus_path, "/org/freedesktop/ModemManager1/Modem/0");
+    assert_eq!(modem.manufacturer.as_deref(), Some("QUALCOMM INCORPORATED"));
+    assert_eq!(modem.model.as_deref(), Some("Qualcomm SDM845 (OnePlus 6)"));
+    assert_eq!(modem.state, "registered");
+    assert_eq!(modem.own_numbers, vec!["+447700900123".to_string()]);
+    assert!(modem.voice_capable);
+
+    let call_list_json = r#"{
+        "modem": {
+            "voice": {
+                "call": [
+                    "/org/freedesktop/ModemManager1/Call/3",
+                    "/org/freedesktop/ModemManager1/Call/4"
+                ]
+            }
+        }
+    }"#;
+    let call_ids = parse_call_list_json(call_list_json).expect("call list");
+    assert_eq!(call_ids, vec!["3".to_string(), "4".to_string()]);
+
+    let call_detail_json = r#"{
+        "call": {
+            "dbus-path": "/org/freedesktop/ModemManager1/Call/3",
+            "properties": {
+                "number": "+447700900456",
+                "direction": "incoming",
+                "state": "ringing-in",
+                "state-reason": "incoming-new",
+                "multiparty": "no"
+            },
+            "audio": {
+                "port": "pcm",
+                "format": {
+                    "encoding": "pcm",
+                    "resolution": "s16le",
+                    "rate": "16000"
+                }
+            }
+        }
+    }"#;
+    let call = parse_call_detail_json("0", call_detail_json).expect("call detail");
+    assert_eq!(call.id, "3");
+    assert_eq!(call.modem_id, "0");
+    assert_eq!(call.number, "+447700900456");
+    assert_eq!(call.direction, CallDirection::Incoming);
+    assert_eq!(call.state, CallState::RingingIn);
+    assert_eq!(call.state_reason.as_deref(), Some("incoming-new"));
+    assert_eq!(call.audio_port.as_deref(), Some("pcm"));
+    assert_eq!(call.audio_format.as_deref(), Some("pcm/s16le/16000"));
+}
+
+#[test]
+fn modem_and_dtmf_validators_block_argument_injection() {
+    assert!(validate_modem_id("0").is_ok());
+    assert!(validate_call_id("42").is_ok());
+    assert!(validate_dtmf_tones("1234*#ABCD").is_ok());
+
+    for bad_id in ["", "-1", "--help", "0;id", "abc", "0/../../etc"] {
+        assert!(validate_modem_id(bad_id).is_err());
+        assert!(validate_call_id(bad_id).is_err());
+    }
+
+    for bad_dtmf in ["", "123a", "123 ", "--hangup", "1;2", "E", "1\n2"] {
+        assert!(
+            validate_dtmf_tones(bad_dtmf).is_err(),
+            "expected `{bad_dtmf}` to be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vo_08_inbound_allowed_auto_answer_bridge_dtmf_and_hangup() {
+    let dir = TestTempDir::new("calls-vo08-inbound-allow");
+    let backend = Arc::new(MockModemBackend::new());
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service =
+        CallService::with_parts(dir.path().to_path_buf(), backend.clone(), bridge.clone());
+
+    service
+        .update_policy(CallPolicy {
+            inbound_mode: InboundCallMode::AutoAnswerAllowed,
+            allowed_numbers: vec!["+1 (415) 555-0101".to_string()],
+            ..CallPolicy::default()
+        })
+        .expect("update policy");
+
+    let incoming = backend
+        .simulate_incoming_call("0", "+14155550101")
+        .expect("simulate incoming");
+
+    let outcome = service
+        .handle_incoming_call("0", &incoming.id, 10 * 60)
+        .await
+        .expect("handle incoming");
+
+    let IncomingCallOutcome::Answered {
+        call,
+        bridge: handle,
+    } = outcome
+    else {
+        panic!("expected inbound allowed caller to auto-answer, got {outcome:?}");
+    };
+    assert_eq!(call.state, CallState::Active);
+    assert_eq!(handle.call_id, incoming.id);
+    assert!(bridge.is_bridged(&incoming.id));
+
+    // Exchange loopback audio and send DTMF on active call.
+    bridge
+        .push_rx_audio(&incoming.id, &[1, 2, 3, 4])
+        .expect("push rx");
+    assert_eq!(bridge.take_rx_audio(&incoming.id), vec![1, 2, 3, 4]);
+
+    service
+        .send_dtmf("0", &incoming.id, "42#")
+        .await
+        .expect("send dtmf");
+    assert_eq!(backend.dtmf_history(&incoming.id), vec!["42#".to_string()]);
+
+    // Hangup cleans up modem call, active state, and audio bridge.
+    service
+        .hangup_call("0", &incoming.id)
+        .await
+        .expect("hangup");
+    assert!(!bridge.is_bridged(&incoming.id));
+    assert!(service.active_calls().is_empty());
+    assert_eq!(
+        backend.get_call("0", &incoming.id).unwrap().state,
+        CallState::Terminated
+    );
+}
+
+#[tokio::test]
+async fn vo_08_inbound_disallowed_declined_and_never_bridged() {
+    let dir = TestTempDir::new("calls-vo08-inbound-deny");
+    let backend = Arc::new(MockModemBackend::new());
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service =
+        CallService::with_parts(dir.path().to_path_buf(), backend.clone(), bridge.clone());
+
+    service
+        .update_policy(CallPolicy {
+            inbound_mode: InboundCallMode::AutoAnswerAllowed,
+            allowed_numbers: vec!["+14155550101".to_string()],
+            ..CallPolicy::default()
+        })
+        .expect("update policy");
+
+    let incoming = backend
+        .simulate_incoming_call("0", "+14155550999")
+        .expect("simulate incoming");
+    let outcome = service
+        .handle_incoming_call("0", &incoming.id, 10 * 60)
+        .await
+        .expect("handle incoming");
+
+    assert!(matches!(outcome, IncomingCallOutcome::Declined { .. }));
+    assert!(!bridge.is_bridged(&incoming.id));
+    assert!(bridge.started_history().is_empty());
+    assert!(service.active_calls().is_empty());
+    assert_eq!(
+        backend.get_call("0", &incoming.id).unwrap().state,
+        CallState::Terminated
+    );
+}
+
+#[tokio::test]
+async fn vo_08_inbound_ask_owner_waits_until_owner_answers() {
+    let dir = TestTempDir::new("calls-vo08-ask-owner");
+    let backend = Arc::new(MockModemBackend::new());
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service =
+        CallService::with_parts(dir.path().to_path_buf(), backend.clone(), bridge.clone());
+
+    service
+        .update_policy(CallPolicy {
+            inbound_mode: InboundCallMode::AskOwner,
+            ..CallPolicy::default()
+        })
+        .expect("update policy");
+
+    let incoming = backend
+        .simulate_incoming_call("0", "+447700900321")
+        .expect("simulate incoming");
+    let outcome = service
+        .handle_incoming_call("0", &incoming.id, 14 * 60)
+        .await
+        .expect("handle incoming");
+
+    assert!(matches!(outcome, IncomingCallOutcome::AwaitingOwner { .. }));
+    assert!(!bridge.is_bridged(&incoming.id));
+    assert_eq!(
+        backend.get_call("0", &incoming.id).unwrap().state,
+        CallState::RingingIn
+    );
+
+    // Owner approves and answers explicitly.
+    let (answered, _handle) = service
+        .answer_call("0", &incoming.id)
+        .await
+        .expect("owner answer");
+    assert_eq!(answered.state, CallState::Active);
+    assert!(bridge.is_bridged(&incoming.id));
+}
+
+#[tokio::test]
+async fn vo_08_outbound_confirmation_gating_and_remote_lifecycle() {
+    let dir = TestTempDir::new("calls-vo08-outbound");
+    let backend = Arc::new(MockModemBackend::new());
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service =
+        CallService::with_parts(dir.path().to_path_buf(), backend.clone(), bridge.clone());
+
+    service
+        .update_policy(CallPolicy {
+            blocked_numbers: vec!["+14155550666".to_string()],
+            outbound_requires_confirmation: true,
+            outbound_allowed_numbers: vec!["+14155550111".to_string()],
+            ..CallPolicy::default()
+        })
+        .expect("update policy");
+
+    // Blocked destination is denied even when owner_confirmed = true.
+    let blocked = service
+        .place_call("0", "+14155550666", true)
+        .await
+        .expect("blocked call");
+    assert!(matches!(blocked, OutboundCallOutcome::Denied { .. }));
+    assert!(bridge.started_history().is_empty());
+
+    // Non-allowlisted destination requires confirmation.
+    let needs_confirm = service
+        .place_call("0", "+1 (415) 555-0222", false)
+        .await
+        .expect("needs confirm");
+    assert_eq!(
+        needs_confirm,
+        OutboundCallOutcome::ConfirmationRequired {
+            number: "+14155550222".to_string()
+        }
+    );
+    assert!(bridge.started_history().is_empty());
+
+    // Same destination succeeds once owner confirms.
+    let placed = service
+        .place_call("0", "+1 (415) 555-0222", true)
+        .await
+        .expect("confirmed place");
+    let OutboundCallOutcome::Placed { call, .. } = placed else {
+        panic!("expected placed call, got {placed:?}");
+    };
+    assert_eq!(call.direction, CallDirection::Outgoing);
+    assert_eq!(call.state, CallState::Dialing);
+    assert!(bridge.is_bridged(&call.id));
+
+    // Remote answers, then remote hangs up.
+    let active = backend.remote_answer("0", &call.id).expect("remote answer");
+    assert_eq!(active.state, CallState::Active);
+    service
+        .send_dtmf("0", &call.id, "9*1")
+        .await
+        .expect("send dtmf");
+    assert_eq!(backend.dtmf_history(&call.id), vec!["9*1".to_string()]);
+
+    let ended = backend.remote_hangup("0", &call.id).expect("remote hangup");
+    assert_eq!(ended.state, CallState::Terminated);
+    service.hangup_call("0", &call.id).await.expect("cleanup");
+    assert!(!bridge.is_bridged(&call.id));
+
+    // Pre-allowed outbound destination dials without owner_confirmed = true.
+    let preallowed = service
+        .place_call("0", "+14155550111", false)
+        .await
+        .expect("preallowed place");
+    assert!(matches!(preallowed, OutboundCallOutcome::Placed { .. }));
+}
+
+#[tokio::test]
+async fn vo_08_max_duration_auto_hangup_cleans_up_bridge() {
+    let dir = TestTempDir::new("calls-vo08-max-duration");
+    let backend = Arc::new(MockModemBackend::new());
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service =
+        CallService::with_parts(dir.path().to_path_buf(), backend.clone(), bridge.clone());
+
+    service
+        .update_policy(CallPolicy {
+            inbound_mode: InboundCallMode::AutoAnswerAllowed,
+            allowed_numbers: vec!["+14155550101".to_string()],
+            max_call_duration_secs: 60,
+            ..CallPolicy::default()
+        })
+        .expect("update policy");
+
+    let incoming = backend
+        .simulate_incoming_call("0", "+14155550101")
+        .expect("simulate incoming");
+    let IncomingCallOutcome::Answered { call, .. } = service
+        .handle_incoming_call("0", &incoming.id, 12 * 60)
+        .await
+        .expect("handle incoming")
+    else {
+        panic!("expected auto-answer");
+    };
+    let started_at_ms = call.started_at_ms.expect("started_at_ms recorded");
+    assert!(bridge.is_bridged(&call.id));
+
+    // At 59 seconds: still active and bridged.
+    let hung_up_early = service
+        .enforce_max_duration(started_at_ms + 59_000)
+        .await
+        .expect("enforce early");
+    assert!(hung_up_early.is_empty());
+    assert!(bridge.is_bridged(&call.id));
+
+    // At 60 seconds: auto-hung up and bridge stopped.
+    let hung_up = service
+        .enforce_max_duration(started_at_ms + 60_000)
+        .await
+        .expect("enforce deadline");
+    assert_eq!(hung_up, vec![call.id.clone()]);
+    assert!(!bridge.is_bridged(&call.id));
+    assert_eq!(bridge.stopped_history(), vec![call.id.clone()]);
+    assert!(service.active_calls().is_empty());
+    assert_eq!(
+        backend.get_call("0", &call.id).unwrap().state,
+        CallState::Terminated
+    );
+}
+
+#[test]
+fn pipewire_bridge_defaults_and_missing_binary_error_handling() {
+    let bridge = PipeWireCallBridge::new();
+    assert_eq!(bridge.playback_node(), DEFAULT_MODEM_PLAYBACK_NODE);
+    assert_eq!(bridge.capture_node(), DEFAULT_MODEM_CAPTURE_NODE);
+
+    let broken = PipeWireCallBridge::new().with_binaries(
+        "chariox-nonexistent-pw-play-binary",
+        "chariox-nonexistent-pw-record-binary",
+    );
+    let error = broken
+        .start_bridge("1")
+        .expect_err("missing pw-play must fail cleanly");
+    assert!(error.to_string().contains("PipeWire"));
+    assert!(!broken.is_bridged("1"));
+}
