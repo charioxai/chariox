@@ -30,8 +30,8 @@ impl<'a> KernelAgentService<'a> {
         agent_id: &str,
         prompt: &PromptQueueItem,
     ) -> Result<String, DaemonError> {
-        // Admission chose the substitute run for this turn: that run is the turn's
-        // run, never re-admitted on the agent's configured account.
+        // A substitute admitted for this turn already serves it: that run is the
+        // turn's run, never admitted again on the agent's configured account.
         if let Some(run) = self
             .app
             .providers
@@ -40,7 +40,7 @@ impl<'a> KernelAgentService<'a> {
                 run.state() != ProviderRunState::Ended
                     && run
                         .turn_substitute()
-                        .is_some_and(|turn| turn.admitted_for_queued(prompt))
+                        .is_some_and(|turn| turn.serves(prompt))
             })
         {
             return Ok(run.id().to_string());
@@ -59,7 +59,7 @@ impl<'a> KernelAgentService<'a> {
             )
         } else {
             self.app
-                .ensure_prompt_provider_run_for_agent(session_id, agent_id)
+                .ensure_prompt_provider_run_for_turn(session_id, agent_id, prompt.id())
         }
     }
 
@@ -164,14 +164,6 @@ impl<'a> KernelAgentService<'a> {
                 // No head was consumed, so retrying here would spin under the app lock.
                 return Ok(None);
             };
-            let rebound = self
-                .app
-                .providers
-                .write()
-                .bind_turn_substitute_to_activated_prompt(&provider_run_id, &peeked, next.id())?;
-            if let Some(run) = rebound {
-                self.app.update_provider_run_projection(run);
-            }
             if is_workflow_prompt {
                 crate::app::RemoteLeaseRuntime::new(self.app)
                     // `next` has a fresh mirror id after queue activation;

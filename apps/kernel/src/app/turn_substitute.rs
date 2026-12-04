@@ -268,7 +268,7 @@ impl DaemonApp {
         };
         if self
             .prompt_owner_active_prompt_for_agent(session_id, agent_id)?
-            .is_some_and(|active| active.id() == turn.prompt_id)
+            .is_some_and(|active| turn.serves(&active))
         {
             return Ok(());
         }

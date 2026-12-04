@@ -137,12 +137,10 @@ pub(super) fn start_workflow_provider_run_for_agent(
     workflow_node_run_id: Option<&str>,
 ) -> Result<PromptProviderRun, DaemonError> {
     // A workflow node's process can start before its prompt is active: the
-    // substitute is then bound to the node, and the dispatch that finds the
-    // active prompt relaunches it for that turn.
-    let active_prompt_id = app
+    // substitute serves the node's turn either way.
+    let turn_prompt_id = app
         .prompt_owner_active_prompt_for_agent(session_id, agent_id)?
-        .map(|prompt| prompt.id().to_string());
-    let turn_prompt_id = active_prompt_id
+        .map(|prompt| crate::provider::TurnSubstitute::turn_of(&prompt))
         .or_else(|| workflow_node_run_id.map(crate::provider::TurnSubstitute::workflow_node_turn));
     app.with_admission_substitute(session_id, agent_id, turn_prompt_id.as_deref(), |app| {
         launch_workflow_provider_run_for_agent(

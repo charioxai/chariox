@@ -329,18 +329,6 @@ impl ProviderProcessService {
             .then(|| run.clone()))
     }
 
-    pub(crate) fn bind_turn_substitute_to_activated_prompt(
-        &mut self,
-        run_id: &str,
-        queued: &crate::session::PromptQueueItem,
-        active_prompt_id: &str,
-    ) -> Result<Option<RuntimeProviderRun>, DaemonError> {
-        let run = self.get_run_mut(run_id)?;
-        Ok(run
-            .bind_turn_substitute_to_activated_prompt(queued, active_prompt_id)
-            .then(|| run.clone()))
-    }
-
     pub fn get_run(&self, run_id: &str) -> Result<RuntimeProviderRun, DaemonError> {
         self.runs
             .get(run_id)

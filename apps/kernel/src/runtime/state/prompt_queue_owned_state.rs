@@ -879,17 +879,6 @@ impl KernelRuntimeOwnedState {
                 return Err(error);
             }
         };
-        if let Some(run) = self
-            .provider_store
-            .write()
-            .bind_turn_substitute_to_activated_prompt(
-                provider_run_id,
-                &next_prompt,
-                started_next.id(),
-            )?
-        {
-            self.provider_run_projection.update(run);
-        }
         let started_next =
             self.add_pending_wakes_to_notification(&session, agent_id, started_next)?;
         let waiting = self.waits_before_promotion(session_id, agent_id, &started_next);

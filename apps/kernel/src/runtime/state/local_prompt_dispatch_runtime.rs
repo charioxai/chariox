@@ -343,18 +343,15 @@ impl KernelRuntimeState {
         let Ok(run) = self.owned.provider_store.get_run(&dispatch.provider_run_id) else {
             return Ok(None);
         };
-        if run
-            .turn_substitute()
-            .is_none_or(|turn| turn.prompt_id == dispatch.prompt_id)
-        {
+        let Some(turn) = run.turn_substitute() else {
             return Ok(None);
-        }
+        };
         let session = self.owned.session_store.get_session(&dispatch.session_id)?;
         let Some(prompt) = self
             .owned
             .prompt_state_owner
             .active_prompt_for_agent(&session, &dispatch.agent_id)
-            .filter(|prompt| prompt.id() == dispatch.prompt_id)
+            .filter(|prompt| prompt.id() == dispatch.prompt_id && !turn.serves(prompt))
         else {
             return Ok(None);
         };
