@@ -71,7 +71,10 @@ impl KernelRuntimeState {
             let page = list_page::page_with_budget(
                 agents.iter().filter_map(|agent| {
                     let key = CreationKey(agent.created_at_ms(), agent.id().into());
-                    if agent_cursor.as_ref().is_some_and(|before| &key >= before) {
+                    // A hidden agent was put away by its owner: it is history until it comes back.
+                    if agent_cursor.as_ref().is_some_and(|before| &key >= before)
+                        || (agent.hidden() && !include_history)
+                    {
                         return None;
                     }
                     match self.session_agent_description(
@@ -80,7 +83,13 @@ impl KernelRuntimeState {
                         agent,
                         activity.get(agent.id()),
                     ) {
-                        Ok(description) => Some((key, agent_listing_row(&description))),
+                        Ok(description) => {
+                            let mut row = agent_listing_row(&description);
+                            if agent.hidden() {
+                                row["hidden"] = Value::Bool(true);
+                            }
+                            Some((key, row))
+                        }
                         Err(error) => {
                             failure.get_or_insert(error);
                             None

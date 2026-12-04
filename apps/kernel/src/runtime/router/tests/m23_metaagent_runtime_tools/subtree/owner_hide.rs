@@ -36,7 +36,10 @@ async fn session_agents(world: &World, include_history: bool) -> serde_json::Val
 async fn agent_list(world: &World, command: &str) -> serde_json::Value {
     let result = room_command(world, "a", command).await;
     assert!(result.ok, "{result:?}");
-    assert_eq!(result.payload["response"]["type"], "AgentsListed", "{result:?}");
+    assert_eq!(
+        result.payload["response"]["type"], "AgentsListed",
+        "{result:?}"
+    );
     result.payload["response"]["agents"].clone()
 }
 
@@ -139,5 +142,8 @@ async fn refuses_another_owner() {
     assert!(!hidden_in_room(&world, "guest").await);
     let usage = room_command(&world, "a", "agent hide").await;
     assert!(!usage.ok, "{usage:?}");
-    assert!(error_text(&usage).contains("usage: agent hide"), "{usage:?}");
+    assert!(
+        error_text(&usage).contains("usage: agent hide"),
+        "{usage:?}"
+    );
 }

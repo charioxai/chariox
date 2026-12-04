@@ -70,7 +70,7 @@ pub(super) fn meta_command_success_result(
         ok: true,
         payload: serde_json::json!({
             "command": redacted_meta_command_for_payload(command),
-            "response": summarize_meta_command_response(response, metaagent, room_tools),
+            "response": summarize_meta_command_response(response, metaagent, room_tools, command),
         }),
     }
 }
@@ -144,6 +144,7 @@ fn summarize_meta_command_response(
     response: &LocalDaemonResponse,
     metaagent: &crate::agent::AgentInstance,
     room_tools: bool,
+    command: &str,
 ) -> serde_json::Value {
     match response {
         LocalDaemonResponse::AgentSpawned { agent, .. } => serde_json::json!({
@@ -212,17 +213,28 @@ fn summarize_meta_command_response(
             "type": "AccountKernelUnlinked",
             "target_id": target_id,
         }),
-        LocalDaemonResponse::AgentsListed { agents } => serde_json::json!({
-            "type": "AgentsListed",
-            "agents": agents
-                .iter()
-                .filter(|agent| {
-                    agent.session_id() == metaagent.session_id()
-                        && (room_tools || (!agent.is_metaagent() && agent.parent_agent_id() == Some(metaagent.id())))
-                })
-                .map(summarize_meta_agent)
-                .collect::<Vec<_>>(),
+        LocalDaemonResponse::AgentHidden { agent, .. } => serde_json::json!({
+            "type": "AgentHidden",
+            "agent": summarize_listed_agent(agent),
         }),
+        LocalDaemonResponse::AgentsListed { agents } => {
+            // Hidden agents are put away: `agent list --hidden` brings them back into the list.
+            let include_hidden =
+                crate::runtime::metaagent_command_registry::tokenize_command(command)
+                    .is_ok_and(|tokens| tokens.iter().any(|token| token == "--hidden"));
+            serde_json::json!({
+                "type": "AgentsListed",
+                "agents": agents
+                    .iter()
+                    .filter(|agent| {
+                        agent.session_id() == metaagent.session_id()
+                            && (include_hidden || !agent.hidden())
+                            && (room_tools || (!agent.is_metaagent() && agent.parent_agent_id() == Some(metaagent.id())))
+                    })
+                    .map(summarize_listed_agent)
+                    .collect::<Vec<_>>(),
+            })
+        }
         LocalDaemonResponse::PromptCancelled { cancellation } => serde_json::json!({
             "type": "PromptCancelled",
             "cancellation": cancellation,
