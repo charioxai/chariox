@@ -173,6 +173,12 @@ test("saved Claude aliases select the newest native id of their family on both b
   }
 })
 
+test("empty backend provider id selects no models", () => {
+  registerKernelProviders()
+  const catalog = testProviderCatalog()
+  assert.deepEqual(catalogModelOptions(catalog, ""), [])
+})
+
 test("the kernel's development stand-in provider is not listed under the provider that hosts other vendors' models", () => {
   registerKernelProviders()
   const catalog = testProviderCatalog()

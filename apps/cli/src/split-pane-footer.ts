@@ -88,7 +88,7 @@ export function formatSplitPaneFooterParts(
   const provider = nonBlank(activeRun?.provider)
     ?? nonBlank(idleOverride?.provider)
     ?? nonBlank(agent.provider)
-    ?? "opencode"
+    ?? null
   const model = nonBlank(activeRun?.model)
     ?? nonBlank(idleOverride?.model)
     ?? nonBlank(agent.model)

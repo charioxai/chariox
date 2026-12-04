@@ -306,7 +306,7 @@ function renderFooter(
   const provider = activeRun?.provider
     ?? selectionOverride?.provider
     ?? agent?.provider
-    ?? "opencode"
+    ?? ""
   const accountProfile = activeRun?.accountProfile
     ?? selectionOverride?.accountProfile
     ?? agent?.account_profile

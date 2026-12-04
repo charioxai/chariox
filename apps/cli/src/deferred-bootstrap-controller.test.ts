@@ -111,6 +111,7 @@ test("deferred bootstrap controller applies provider catalog hydration", async (
 
   assert.equal(harness.providerCatalog, providerCatalog)
   assert.equal(harness.providerCommandCatalogs, providerCommandCatalogs)
+  assert.equal(harness.reconcileLaunchStateCalls, 2)
   assert.equal(harness.chromeUpdates, 1)
 })
 
@@ -339,6 +340,7 @@ function bootstrapHarness(options: {
     entryCounter: options.entryCounter ?? 0,
     providerCatalog: null as ProviderCatalog | null,
     providerCommandCatalogs: null as ProviderCommandCatalogs | null,
+    reconcileLaunchStateCalls: 0,
     chromeUpdates: 0,
     providerRuns: [] as unknown[],
     promptHistoryEntries: [] as string[],
@@ -359,6 +361,7 @@ function bootstrapHarness(options: {
   }
   harness.controller = createDeferredBootstrapController({
     getDeferred: () => harness.deferred,
+    reconcileLaunchState: () => { harness.reconcileLaunchStateCalls += 1 },
     setProviderRun: (run) => { harness.providerRuns.push(run) },
     currentAttachmentSessionId: () => harness.attachmentSessionId,
     currentAttachmentId: () => harness.attachmentId,

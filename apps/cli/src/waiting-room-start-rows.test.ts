@@ -216,19 +216,17 @@ test("MP-08 OWNER-20 start rows hide discontinued sync modes", () => {
   assert.equal(trackedRows.find((row) => row.id === "live-sync"), undefined)
 })
 
-test("waiting room start rows mark provider choices from local fallback catalog", () => {
-  const catalog = testProviderCatalog({ source: "local_fallback" })
-  const modelOptions = catalogModelOptions(catalog, "opencode")
+test("offline start rows with no provider selected show plain empty states without local list or loading", () => {
   const rows = waitingRoomStartRows(
-    startState(),
+    startState({ providerId: "", modelId: "default", effort: "" }),
     {
-      providerId: "opencode",
-      model: modelOptions[0] ?? null,
-      effort: "high",
+      providerId: "",
+      model: null,
+      effort: "",
       providerCatalogFallback: true,
     },
     {
-      modelOptions,
+      modelOptions: [],
       inventoryLoading: false,
       loadingText: "loading",
       visibleSessionCount: 0,
@@ -236,9 +234,9 @@ test("waiting room start rows mark provider choices from local fallback catalog"
     },
   )
 
-  assert.equal(rows.find((row) => row.id === "provider")?.value, "OpenCode (local list)")
-  assert.equal(rows.find((row) => row.id === "model")?.value, "gpt-5.4 (local list)")
-  assert.equal(rows.find((row) => row.id === "effort")?.value, "High (local list)")
+  assert.equal(rows.find((row) => row.id === "provider")?.value, "No provider selected")
+  assert.equal(rows.find((row) => row.id === "model")?.value, "No models available")
+  assert.equal(rows.find((row) => row.id === "effort")?.value, "None")
 })
 
 test("waiting room start rows include selected slice provider account", () => {

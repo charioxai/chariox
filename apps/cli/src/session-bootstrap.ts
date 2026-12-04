@@ -279,7 +279,7 @@ async function settleAttachLaunch(
   const providerSettlement = await settleAttachProviderRun(
     attachedSession,
     {
-      provider: options.provider ?? "opencode",
+      provider: options.provider ?? "",
       model: options.model,
       effort: options.effort,
     },

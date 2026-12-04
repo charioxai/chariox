@@ -55,6 +55,10 @@ export function backendProviderIds(): BackendProviderId[] {
   return providerRegistry.flatMap((entry) => entry.backends.map((backend) => backend.id))
 }
 
+export function defaultBackendProviderId(): BackendProviderId {
+  return backendProviderIds()[0] ?? ""
+}
+
 export function isBackendProviderId(value: string): value is BackendProviderId {
   return backendProviderIds().includes(value)
 }
@@ -207,8 +211,11 @@ function providerBelongsToBackend(
   providerId: string,
   backendProviderId?: BackendProviderId,
 ) {
-  if (!backendProviderId) {
+  if (backendProviderId === undefined) {
     return true
+  }
+  if (!backendProviderId.trim()) {
+    return false
   }
   const owner = providerRegistry.find((entry) => entry.backends.some((backend) => backend.id === backendProviderId))
   if (!owner) {

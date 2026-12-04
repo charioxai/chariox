@@ -48,8 +48,8 @@ export function derivePromptProviderSelection(
   return {
     provider: providerRun?.provider
       ?? normalizePromptProvider(options.focusedAgent?.provider)
-      ?? options.startState.providerId
-      ?? options.defaultProvider
+      ?? normalizePromptProvider(options.startState.providerId)
+      ?? normalizePromptProvider(options.defaultProvider)
       ?? null,
     model: providerRun?.model
       ?? options.focusedAgent?.model
@@ -138,10 +138,11 @@ export function splitProviderModelRef(modelRef: string): { providerId: string; m
 }
 
 export function normalizePromptProvider(provider?: string | null): string | null {
-  if (!provider || provider === "default") {
+  const trimmed = provider?.trim()
+  if (!trimmed || trimmed === "default") {
     return null
   }
-  return provider
+  return trimmed
 }
 
 // OpenCode runs report their backend provider (e.g. "openai").

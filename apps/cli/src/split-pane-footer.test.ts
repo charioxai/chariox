@@ -31,6 +31,13 @@ test("reflectedDistance bounces the highlight across the badge width", () => {
   assert.equal(reflectedDistance(3, 5, 5), 0)
 })
 
+test("formatSplitPaneFooter shows No provider selected when no provider is known", () => {
+  assert.equal(
+    formatSplitPaneFooter({ ...primaryAgent, provider: "", model: null }, null, null),
+    "Planner • No provider selected",
+  )
+})
+
 test("formatSplitPaneFooter includes alias and runtime config metadata", () => {
   assert.equal(
     formatSplitPaneFooter(primaryAgent, null, null),
