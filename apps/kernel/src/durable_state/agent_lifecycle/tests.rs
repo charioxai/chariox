@@ -4349,6 +4349,11 @@ fn a_cancellation_notice_stored_before_the_rename_stays_passive_after_a_reload()
     .unwrap();
     stored["kind"] = "task_cancelled".into();
     let db = rusqlite::Connection::open(f.root.join("state.sqlite")).unwrap();
+    db.execute(
+        "DELETE FROM durable_state_metadata WHERE owner_id='agent_lifecycle' AND metadata_key='inbox_work_rename_1023'",
+        [],
+    )
+    .unwrap();
     // A stored row's payload names its own sequence, as the kernel writes it.
     let sequence: i64 = db
         .query_row(
