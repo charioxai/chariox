@@ -167,12 +167,10 @@ pub(super) fn map_relay_error(error: &DaemonError) -> RelayError {
             relay_error(code, &error.to_string(), false)
         }
         DaemonError::ProviderAccountCopy {
-            code, retryable, ..
-        } => relay_error(
             code,
-            crate::provider_account_copy::failure_message(code),
-            *retryable,
-        ),
+            message,
+            retryable,
+        } => relay_error(code, message.as_ref(), *retryable),
         DaemonError::VaultUnlock {
             code, retryable, ..
         } => relay_error(code, &error.to_string(), *retryable),
