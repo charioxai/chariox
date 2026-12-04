@@ -209,12 +209,23 @@ impl KernelRuntimeState {
             .capabilities
             .iter()
             .any(|c| c == PROVIDER_ACCOUNT_COPY_CAPABILITY)
-            || !crate::provider_account_copy::kernel_handles_copy_of(
-                &binding.provider,
-                &peer.capabilities,
-            )
         {
-            return Err(failure("provider_account_copy_unsupported"));
+            return Err(crate::provider_account_copy::failure_with_message(
+                "provider_account_copy_unsupported",
+                "The target kernel does not advertise provider account copy support; upgrade the target kernel before retrying.",
+            ));
+        }
+        if !crate::provider_account_copy::kernel_handles_copy_of(
+            &binding.provider,
+            &peer.capabilities,
+        ) {
+            return Err(crate::provider_account_copy::failure_with_message(
+                "provider_account_copy_unsupported",
+                format!(
+                    "The target kernel does not advertise {} account copy support; upgrade the target kernel before retrying.",
+                    binding.provider
+                ),
+            ));
         }
         let target = ClientTarget {
             daemon_id: Some(peer.kernel_id.clone()),
@@ -224,11 +235,11 @@ impl KernelRuntimeState {
             &config, &self.owned.relay_state, target, &peer.public_key,
             RelayPeerRequest::Ping { value: "provider-account-copy".into() }, Duration::from_secs(10),
         ).await.map_err(|_| failure("provider_account_copy_unavailable"))?;
-        if !matches!(probe, RelayPeerResponse::Pong { daemon_id, relay_peer_protocol_version: Some(version), .. }
-            if daemon_id == binding.target_kernel_id && version == crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION)
-        {
-            return Err(failure("provider_account_copy_unsupported"));
-        }
+        crate::provider_account_copy::check_target_peer_protocol(
+            &binding.target_kernel_id,
+            &probe,
+            crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+        )?;
         let read_receipt = {
             let state = self.clone();
             let original = config.clone();
