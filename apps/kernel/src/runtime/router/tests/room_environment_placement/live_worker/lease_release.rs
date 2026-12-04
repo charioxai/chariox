@@ -74,6 +74,8 @@ async fn check_lease_release(fixture: &LiveWorker) {
                 account_profile: "default".to_string(),
                 model: Some("default".to_string()),
                 effort: None,
+                service_tier: None,
+                service_tier_inherited: None,
                 execution_mode: None,
                 permission_level: None,
                 workspace_live_sync_mode: None,

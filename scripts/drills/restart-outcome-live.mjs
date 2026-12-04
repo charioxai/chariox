@@ -428,7 +428,7 @@ const scenarios = {
     const found = [...outline.matchAll(/CHILD_OUTCOME=([a-z_]+)/g)].map(match => match[1])
     const state = unwrap(await client.send(req.getSessionStateRequest(identity.sessionId)), 'SessionState')
     record.agents = Object.fromEntries(Object.entries(state.agent_activity ?? {}).map(([id, item]) => [id, item.last_completed_turn && summary(item.last_completed_turn)]))
-    record.tasks = (state.session.agent_tasks ?? []).map(item => ({ agent: item.agent_id, state: item.state, reason: String(item.reason ?? '').slice(0, 120) }))
+    record.tasks = (state.session.agent_work ?? []).map(item => ({ agent: item.agent_id, state: item.state, reason: String(item.reason ?? '').slice(0, 120) }))
     record.child_outcome_the_parent_reported = found
     record.result = { reported: found.at(-1) }
     assert.ok(found.length > 0, 'the parent never reported the child outcome')
@@ -457,7 +457,7 @@ const scenarios = {
     }, 480000)
     const state = unwrap(await client.send(req.getSessionStateRequest(identity.sessionId)), 'SessionState')
     record.agents = Object.fromEntries(Object.entries(state.agent_activity ?? {}).map(([id, item]) => [id, item.last_completed_turn && summary(item.last_completed_turn)]))
-    record.tasks = (state.session.agent_tasks ?? []).map(item => ({ agent: item.agent_id, state: item.state, reason: String(item.reason ?? '').slice(0, 120) }))
+    record.tasks = (state.session.agent_work ?? []).map(item => ({ agent: item.agent_id, state: item.state, reason: String(item.reason ?? '').slice(0, 120) }))
     record.child_outcome_the_parent_reported = found
     record.result = { reported: found.at(-1) }
     assert.ok(found.length > 0, 'the parent never reported the child outcome')

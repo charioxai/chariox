@@ -12,6 +12,8 @@ fn claude_catalog() -> OpenCodeProviderCatalog {
         aliases: vec![id.split('-').nth(1).unwrap_or_default().to_string()],
         limit: None,
         variants: BTreeMap::from([("low".to_string(), serde_json::json!({}))]),
+        service_tiers: Vec::new(),
+        default_service_tier: None,
     };
     OpenCodeProviderCatalog {
         all: vec![OpenCodeProviderInfo {
@@ -72,6 +74,7 @@ fn spawn_request(session_id: &str, profile_id: &str, model: &str) -> LocalDaemon
         provider: Some("claude-p".to_string()),
         model: Some(model.to_string()),
         effort: None,
+        service_tier: None,
         execution_mode: None,
         permission_level: None,
         worktree_id: None,
@@ -144,6 +147,8 @@ fn changing_an_agent_to_an_unknown_model_is_refused() {
                 model: Some("haiku-5-5".to_string()),
                 effort: None,
                 clear_effort: false,
+                service_tier: None,
+                clear_service_tier: false,
                 reason: None,
             },
         ))
@@ -246,6 +251,7 @@ fn a_batch_spawn_takes_the_same_name_forms() {
                 account_profile: spawn.account_profile,
                 model: spawn.model,
                 effort: None,
+                service_tier: None,
                 max_context_tokens: None,
                 execution_mode: None,
                 permission_level: None,
@@ -296,6 +302,8 @@ fn changing_an_agent_to_an_alias_or_a_qualified_name_stores_the_catalog_id() {
                     model: Some(wanted.to_string()),
                     effort: None,
                     clear_effort: false,
+                    service_tier: None,
+                    clear_service_tier: false,
                     reason: None,
                 },
             ))

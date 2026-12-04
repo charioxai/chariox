@@ -358,11 +358,11 @@ function promptStateHasActivePrompt(state: SessionAgentPromptStateLike | null | 
 
 // MP-08 / MP-09 / MP-10 / MP-11 A02: older unfinished tasks survive newer answers.
 function sessionAgentStatusTask(session: RuntimeSession | null | undefined, agentId: string): { task: AgentTaskExecution; open: number } | null {
-  const tasks = (session?.agent_tasks ?? []).filter((task) => task.agent_id === agentId)
+  const tasks = (session?.agent_work ?? []).filter((task) => task.agent_id === agentId)
   if (!tasks.length) return null
-  const unfinished = tasks.filter((task) => task.state !== "done" && task.state !== "cancelled")
+  const unfinished = tasks.filter((task) => task.state !== "completed" && task.state !== "cancelled")
   const goals = tasks.filter((task) => task.goal)
-  const task = goals.find((task) => task.state !== "done" && task.state !== "cancelled")
+  const task = goals.find((task) => task.state !== "completed" && task.state !== "cancelled")
     ?? unfinished.find((task) => task.state === "blocked")
     ?? unfinished.find((task) => task.state === "working")
     ?? unfinished[0] ?? goals[goals.length - 1] ?? tasks[tasks.length - 1]!
@@ -376,7 +376,7 @@ export function sessionAgentTaskStatus(session: RuntimeSession | null | undefine
   const { task, open } = selected
   if (task.goal) {
     const goal = task.goal
-    const phase = goal.paused ? "PAUSED" : task.state === "working" && goal.evaluation?.result === null && goal.evaluation.prompt_id === (task.pending_prompt_id ?? task.prompt_id) ? "EVALUATING" : task.state.toUpperCase()
+    const phase = goal.paused ? "PAUSED" : task.state === "working" && goal.evaluation?.result === null && goal.evaluation.prompt_id === (task.pending_prompt_id ?? task.prompt_id) ? "EVALUATING" : (task.state === "completed" ? "DONE" : task.state.toUpperCase())
     const elapsed = Number.isFinite(goal.state_since_ms) ? Math.max(0, nowMs - goal.state_since_ms) : 0
     const active = goal.active_elapsed_ms + (task.state === "working" ? elapsed : 0)
     const waiting = goal.waiting_elapsed_ms + (task.state === "waiting" ? elapsed : 0)
@@ -398,11 +398,11 @@ export function sessionAgentLedgerStatus(session: RuntimeSession | null | undefi
   const selected = sessionAgentStatusTask(session, agentId)
   if (!selected) return null
   const { task, open } = selected
-  const plain = !task.goal && (task.state === "done" || task.state === "cancelled" || (task.state === "working" && open === 0))
+  const plain = !task.goal && (task.state === "completed" || task.state === "cancelled" || (task.state === "working" && open === 0))
   return plain ? null : sessionAgentTaskStatus(session, agentId, nowMs)
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11 A12: client display clock, never scheduling authority.
 export function sessionHasActiveGoalClock(session: RuntimeSession | null | undefined): boolean {
-  return (session?.agent_tasks ?? []).some(task => task.goal && !task.goal.paused && (task.state === "working" || task.state === "waiting"))
+  return (session?.agent_work ?? []).some(task => task.goal && !task.goal.paused && (task.state === "working" || task.state === "waiting"))
 }

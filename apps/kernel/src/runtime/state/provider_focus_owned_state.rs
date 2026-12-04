@@ -282,6 +282,26 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// Ends a projected (leased) run. Its end is published before the Room lets go of it, and the
+    /// Room lets go only while it still names that run: a failed launch that hands the Room back
+    /// to the run in between rechecks it, sees it ended and gives the Room up again, and a newer
+    /// owner of the Room keeps it.
+    pub(super) fn end_projected_provider_run(
+        &self,
+        session_id: &str,
+        mut run: crate::provider::RuntimeProviderRun,
+    ) -> Result<(), DaemonError> {
+        run.mark_ended();
+        let run_id = run.id().to_string();
+        #[cfg(test)]
+        pause_projected_run_end(&run_id);
+        self.provider_run_projection.update(run);
+        self.session_store
+            .hand_back_active_provider_run(session_id, Some(&run_id), None)?;
+        self.clear_prompt_activity(&run_id);
+        Ok(())
+    }
+
     pub(super) fn provider_run_has_prompt_work(
         &self,
         session_id: &str,
@@ -354,5 +374,31 @@ impl KernelRuntimeOwnedState {
                     &self.provider_store,
                 )
             }))
+    }
+}
+
+/// Test hook: ending a projected run (named by id) waits here, after the run is marked ended and
+/// before that end is published, until the test lets it go.
+#[cfg(test)]
+pub(super) static PROJECTED_RUN_END_PAUSE: std::sync::Mutex<Option<ProjectedRunEndPause>> =
+    std::sync::Mutex::new(None);
+
+/// The paused run's id, the sender that reports the pause, and the receiver that releases it.
+#[cfg(test)]
+pub(super) type ProjectedRunEndPause = (
+    String,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+#[cfg(test)]
+fn pause_projected_run_end(run_id: &str) {
+    let pause = PROJECTED_RUN_END_PAUSE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_if(|(run, ..)| run == run_id);
+    if let Some((_, reached, release)) = pause {
+        let _ = reached.send(());
+        let _ = release.recv();
     }
 }

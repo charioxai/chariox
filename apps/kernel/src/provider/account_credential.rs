@@ -269,12 +269,14 @@ pub(crate) fn remove_provider_account_credential(
     profile_id: &str,
 ) -> Result<(), DaemonError> {
     let credential_id = provider_account_credential_id(owner_user_id, provider, profile_id);
-    let service = crate::secret::RuntimeSecretService::with_vault_config(
-        Vec::new(),
-        &config.user_config.credential_vault,
-    )?;
-    if service.vault_slot_holds_value(&credential_id)? {
-        service.delete_vault_secret(&credential_id)?;
+    if crate::managed_context::target_vault::target_vault_exists(config)? {
+        let service = crate::secret::RuntimeSecretService::with_vault_config(
+            Vec::new(),
+            &config.user_config.credential_vault,
+        )?;
+        if service.vault_slot_holds_value(&credential_id)? {
+            service.delete_vault_secret(&credential_id)?;
+        }
     }
     let registry = crate::credential::CharioxCredentialRegistry::user()?;
     if registry.get(&credential_id)?.is_some() {

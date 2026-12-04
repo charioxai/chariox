@@ -16,6 +16,9 @@ pub(crate) const LOCK_ORDER: &[(&str, u16)] = &[
     ("provider_managed_admission", 10),
     ("provider_move_admission", 20),
     ("provider_service", 30),
+    // The planned reload's admission gate (a std RwLock): provider work takes it inside the
+    // provider service lock, never the other way round.
+    ("hot_reload_admission", 35),
     ("process_rows_snapshot", 40),
     ("provider_operation_lanes", 50),
 ];
@@ -97,31 +100,13 @@ impl<T> CheckedMutex<T> {
     #[track_caller]
     fn check_order(&self) {
         #[cfg(test)]
-        HELD.with(|held| {
-            let rank = LOCK_ORDER
-                .iter()
-                .find(|(name, _)| *name == self.name)
-                .map_or(0, |(_, rank)| *rank);
-            let identity = self as *const Self as usize;
-            assert!(
-                held.borrow()
-                    .iter()
-                    .all(|(id, previous)| *id != identity && *previous <= rank),
-                "lock order inversion for {} at {}",
-                self.name,
-                std::panic::Location::caller()
-            );
-        });
+        check_order_of(self.name, self as *const Self as usize);
     }
 
     #[cfg(test)]
     fn acquired(&self) -> usize {
         let identity = self as *const Self as usize;
-        let rank = LOCK_ORDER
-            .iter()
-            .find(|(name, _)| *name == self.name)
-            .map_or(0, |(_, rank)| *rank);
-        HELD.with(|held| held.borrow_mut().push((identity, rank)));
+        HELD.with(|held| held.borrow_mut().push((identity, rank_of(self.name))));
         identity
     }
 
@@ -174,6 +159,53 @@ impl<T> Drop for CheckedMutexGuard<'_, T> {
         }
         #[cfg(not(test))]
         let _ = (&self.acquired, self.name);
+    }
+}
+
+#[cfg(test)]
+fn rank_of(name: &str) -> u16 {
+    LOCK_ORDER
+        .iter()
+        .find(|(ranked, _)| *ranked == name)
+        .map_or(0, |(_, rank)| *rank)
+}
+
+#[cfg(test)]
+#[track_caller]
+fn check_order_of(name: &'static str, identity: usize) {
+    let rank = rank_of(name);
+    let location = std::panic::Location::caller();
+    HELD.with(|held| {
+        assert!(
+            held.borrow()
+                .iter()
+                .all(|(id, previous)| *id != identity && *previous <= rank),
+            "lock order inversion for {name} at {location}"
+        );
+    });
+}
+
+/// A lock that is not a [`CheckedMutex`] (the reload admission gate), held in the inventory's
+/// order while this lives.
+#[cfg(test)]
+pub(crate) struct OrderedHold {
+    identity: usize,
+}
+
+#[cfg(test)]
+impl OrderedHold {
+    #[track_caller]
+    pub(crate) fn acquire(name: &'static str, identity: usize) -> Self {
+        check_order_of(name, identity);
+        HELD.with(|held| held.borrow_mut().push((identity, rank_of(name))));
+        Self { identity }
+    }
+}
+
+#[cfg(test)]
+impl Drop for OrderedHold {
+    fn drop(&mut self) {
+        HELD.with(|held| held.borrow_mut().retain(|(id, _)| *id != self.identity));
     }
 }
 

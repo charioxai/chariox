@@ -106,6 +106,40 @@ pub(super) fn agent_settings_details(agent: &crate::agent::AgentInstance) -> ser
     })
 }
 
+fn summarize_agent_move_response(
+    agent: &crate::agent::AgentInstance,
+    completed_type: &str,
+    to_local: bool,
+) -> serde_json::Value {
+    let (response_type, status) = match agent.agent_move().map(|move_status| &move_status.stage) {
+        Some(crate::agent_move::AgentMoveStage::WaitingForTurn) => {
+            ("AgentMoveQueued", "waiting_for_turn")
+        }
+        Some(crate::agent_move::AgentMoveStage::Moving) => ("AgentMoveInProgress", "moving"),
+        Some(crate::agent_move::AgentMoveStage::Failed { .. }) => ("AgentMoveFailed", "failed"),
+        None => (completed_type, "completed"),
+    };
+    let destination = if to_local {
+        Some("local")
+    } else {
+        agent
+            .agent_move()
+            .and_then(|move_status| move_status.target_ref.as_deref())
+            .or_else(|| {
+                agent
+                    .remote_execution()
+                    .map(|remote| remote.worker_machine_id.as_str())
+            })
+    };
+    serde_json::json!({
+        "type": response_type,
+        "status": status,
+        "destination": destination,
+        "agent_move": agent.agent_move(),
+        "agent": summarize_meta_agent(agent),
+    })
+}
+
 fn summarize_meta_command_response(
     response: &LocalDaemonResponse,
     metaagent: &crate::agent::AgentInstance,
@@ -114,6 +148,18 @@ fn summarize_meta_command_response(
     match response {
         LocalDaemonResponse::AgentSpawned { agent, .. } => serde_json::json!({
             "type": "AgentSpawned",
+            "agent": summarize_meta_agent(agent),
+        }),
+        LocalDaemonResponse::AgentMovedToRemote { agent } => {
+            summarize_agent_move_response(agent, "AgentMovedToRemote", false)
+        }
+        LocalDaemonResponse::AgentMovedToLocal { agent } => {
+            summarize_agent_move_response(agent, "AgentMovedToLocal", true)
+        }
+        LocalDaemonResponse::AgentMoveAborted { agent } => serde_json::json!({
+            "type": "AgentMoveAborted",
+            "status": "aborted",
+            "agent_move": agent.agent_move(),
             "agent": summarize_meta_agent(agent),
         }),
         LocalDaemonResponse::AgentAliased { agent, .. } => serde_json::json!({

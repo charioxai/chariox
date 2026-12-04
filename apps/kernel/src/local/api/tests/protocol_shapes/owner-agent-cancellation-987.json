@@ -1,10 +1,10 @@
 {
-  "local_protocol": 1022,
+  "local_protocol": 1023,
   "task": {
-    "CancelAgentTask": {
+    "CancelAgentWork": {
       "session_id": "room",
       "attachment_id": "terminal",
-      "task_id": "task",
+      "work_id": "task",
       "revision": 8
     }
   },

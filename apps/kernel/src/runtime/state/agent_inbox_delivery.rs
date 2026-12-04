@@ -94,27 +94,15 @@ fn wake_disposition(
     WakeDisposition::Deliver
 }
 impl KernelRuntimeState {
+    /// A delivery waits for the person only while the agent's start waits on the Vault unlock
+    /// card. Any open card of the agent held every delivery of it, also one whose attempt was
+    /// lost, which then sat `submitting` until a restart (row 746).
     pub(super) fn agent_inbox_waits_for_vault(&self, room: &str, agent: &str) -> bool {
-        if !self
-            .owned
+        self.owned
             .agent_store
             .get_agent(agent)
             .is_ok_and(|agent| agent.remote_execution().is_none())
-        {
-            return false;
-        }
-        self.owned
-            .session_store
-            .get_session(room)
-            .is_ok_and(|session| {
-                session.active_interactions().iter().any(|card| {
-                    card.agent_id() == Some(agent)
-                        && card
-                            .choices()
-                            .iter()
-                            .any(|choice| choice.vault_unlock().is_some())
-                })
-            })
+            && super::vault_unlock_requests::agent_waits_on_vault(room, agent)
     }
 
     /// The prompt carries these events' text, so they count as read: a turn
@@ -134,6 +122,7 @@ impl KernelRuntimeState {
                 room: room.into(),
                 agent: agent.into(),
                 sequences: sequences.to_vec(),
+                reader: None,
             })?;
         Ok(())
     }
@@ -283,7 +272,7 @@ impl KernelRuntimeState {
             return Ok(());
         }
         // An explicitly stopped agent stays stopped: messages, urgent ones too,
-        // stay pending and visible until the owner prompts it again.
+        // stay pending and visible until the owner prompts it again or gives it a new parent.
         if active.is_none()
             && event.kind == "message"
             && tasks.last().is_some_and(|t| t.stopped_by_owner())
@@ -800,7 +789,7 @@ impl KernelRuntimeState {
         Ok(waits.then(|| {
             let name = self.agent_notice_name(agent);
             format!(
-                "{name} was stopped by its owner and runs nothing until the owner's next prompt to it; this message is held until then. Do not wait for an answer."
+                "{name} was stopped by its owner and runs nothing until the owner's next prompt to it or until it gets a new parent; this message is held until then. Do not wait for an answer."
             )
         }))
     }
@@ -873,7 +862,7 @@ impl KernelRuntimeState {
             Some(agent),
             self.owned.attachment_store.list_session_attachment_ids(room),
             format!(
-                "A message from {} is waiting for {name}, which you stopped. It is delivered after your next prompt to {name}.",
+                "A message from {} is waiting for {name}, which you stopped. It is delivered after your next prompt to {name}, or once {name} gets a new parent.",
                 self.agent_notice_name(&event.source_id)
             ),
         );

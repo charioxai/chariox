@@ -1,9 +1,10 @@
 // What the sub-agents stripe, list card and sub-view show, selected from the kernel's `AgentTree`: plain counts,
 // one state word per agent, the hierarchy in creation order. Status only; a decision is never read here.
+import { cancelActivePromptRequest } from "./ipc-terminal-runtime-requests.js"
 import type { AgentTree, AgentTreeNode } from "./kernel-types-runtime.js"
 import { agentStatusLine } from "./wait-reason.js"
 
-export type SubAgentWord = "running" | "waiting" | "needs you" | "done"
+export type SubAgentWord = "running" | "waiting" | "needs you" | "idle" | "done"
 
 export interface SubAgentRow {
   readonly id: string
@@ -26,13 +27,18 @@ export type SubAgentPanel = Omit<SubAgentRow, "children">
 export interface SubAgentStripe {
   readonly text: string
   readonly needsYou: boolean
+  /** The sub-agents in a turn now, each with that turn and the Room it runs in when it is not the room agent's: what the
+   * stripe's × stops, turn by turn. A child the kernel names no turn for has nothing the × could stop exactly. */
+  readonly running: readonly { readonly agentId: string; readonly promptId: string; readonly roomId?: string }[]
 }
 
 const wordOf = (node: AgentTreeNode): Exclude<SubAgentWord, "needs you"> => {
   switch (node.state) {
     case "starting": case "running": return "running"
     case "waiting": case "unreachable": return "waiting"
-    case "idle": case "ended": case "error": case "time_limit_ended": return "done"
+    // Idle is between turns or not yet started: it takes the next message, so it is not finished.
+    case "idle": return "idle"
+    case "ended": case "error": case "time_limit_ended": return "done"
   }
 }
 
@@ -82,7 +88,7 @@ export function subAgentPanels(tree: AgentTree, now: number = Date.now()): SubAg
   return all(subAgentRows(tree, now)).map(({ children: _children, word, status, ...row }) => ({ ...row, word: word === "needs you" ? "waiting" : word, status: status === "needs you" ? "waiting" : status }))
 }
 
-/** "6 sub-agents running"; with waits, "1 sub-agent needs you · 2 running · 1 waiting · 1 done". */
+/** "6 sub-agents running"; with waits, "1 sub-agent needs you · 2 running · 1 waiting · 1 idle · 1 done". */
 export function subAgentStripe(tree: AgentTree | null): SubAgentStripe | null {
   if (!tree || tree.nodes.length === 0) return null
   const words = tree.nodes.map(wordOf)
@@ -93,10 +99,29 @@ export function subAgentStripe(tree: AgentTree | null): SubAgentStripe | null {
     [needsYou, "needs you"],
     [words.filter(word => word === "running").length, "running"],
     [waiting - needsYou, "waiting"],
+    [words.filter(word => word === "idle").length, "idle"],
     [words.filter(word => word === "done").length, "done"],
   ]
   const text = parts.filter(([n]) => n > 0)
     .map(([n, word], index) => index === 0 ? `${n} ${n === 1 ? "sub-agent" : "sub-agents"} ${word === "needs you" && n > 1 ? "need you" : word}` : `${n} ${word}`)
     .join(" · ")
-  return { text, needsYou: needsYou > 0 }
+  const running = tree.nodes.flatMap(node => wordOf(node) === "running" && node.active_prompt_id
+    ? [{ agentId: node.agent_id, promptId: node.active_prompt_id, ...node.room_id ? { roomId: node.room_id } : {} }] : [])
+  return { text, needsYou: needsYou > 0, running }
+}
+
+/** The stripe's ×: one Stop per counted turn, the same `CancelActivePrompt` a Stop of that agent sends, fenced on that turn
+ * (`expected_prompt_id`): a turn that ended before the click never cancels its successor or the sub-agent's parked work.
+ * Each Stop goes through an attachment of the Room the sub-agent runs in; `attachmentFor` gives the caller's attachment of
+ * a Room, and a sub-agent in a Room the caller is not attached to is returned in `unreachable`, never sent another Room's. */
+export function cancelRunningSubAgentsRequests(stripe: SubAgentStripe, sessionId: string, attachmentFor: (roomId: string) => string | null) {
+  const requests: ReturnType<typeof cancelActivePromptRequest>[] = []
+  const unreachable: string[] = []
+  for (const node of stripe.running) {
+    const room = node.roomId ?? sessionId
+    const attachment = attachmentFor(room)
+    if (attachment) requests.push(cancelActivePromptRequest(room, attachment, node.agentId, node.promptId))
+    else unreachable.push(node.agentId)
+  }
+  return { requests, unreachable }
 }

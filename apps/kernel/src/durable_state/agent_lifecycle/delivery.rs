@@ -139,7 +139,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 return Err(error("message source binding invalid"));
             }
             let admitted = event(tx, e)?;
-            tx.execute("INSERT INTO agent_delegation_messages VALUES(?1,?2) ON CONFLICT(sequence) DO NOTHING",params![sql_integer(admitted.sequence)?,t.task_id]).map_err(sql)?;
+            tx.execute("INSERT INTO agent_delegation_messages VALUES(?1,?2,?3) ON CONFLICT(sequence) DO NOTHING",params![sql_integer(admitted.sequence)?,t.task_id,t.prompt_id]).map_err(sql)?;
             if admitted.reply_requested {
                 let id = format!("reply-{}", admitted.sequence);
                 if !t.obligations.iter().any(|o| o.id == id) {
@@ -213,7 +213,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             // a running turn, or starts a turn past a wake held for its blocked task's Resume.
             let urgent = e.urgent && e.attempted_at_ms.is_none();
             let correlated = super::WORK_CORRELATED.replace("?3", "?5");
-            let earlier:i64=tx.query_row(&format!("SELECT count(*) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence<>?3 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (sequence<?3 AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'task_cancelled' AND NOT ({QUEUED_MESSAGE}) AND (?5 IS NULL OR {correlated}) AND (?4=0 OR (json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL))) ELSE 1 END"),params![room,agent,sql_integer(sequence)?,urgent,work],|r|r.get(0)).map_err(sql)?;
+            let earlier:i64=tx.query_row(&format!("SELECT count(*) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence<>?3 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (sequence<?3 AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND NOT ({QUEUED_MESSAGE}) AND (?5 IS NULL OR {correlated}) AND (?4=0 OR (json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL))) ELSE 1 END"),params![room,agent,sql_integer(sequence)?,urgent,work],|r|r.get(0)).map_err(sql)?;
             if earlier != 0 {
                 return Err(error("earlier recipient delivery must settle first"));
             }
@@ -271,7 +271,19 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             room,
             agent,
             sequences,
+            reader,
         } => {
+            // Shown first: a reply request read while still pending is bound to the reading turn
+            // before an urgent message is promoted out of pending below.
+            apply_row(
+                tx,
+                Operation::MarkShown {
+                    room: room.clone(),
+                    agent: agent.clone(),
+                    sequences: sequences.clone(),
+                    reader,
+                },
+            )?;
             for sequence in &sequences {
                 tx.execute(
                     "INSERT OR IGNORE INTO agent_inbox_read(sequence) SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence=?3",
@@ -289,19 +301,13 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     super::wakes::record_delivery(tx, &event)?;
                 }
             }
-            apply_row(
-                tx,
-                Operation::MarkShown {
-                    room,
-                    agent,
-                    sequences,
-                },
-            )
+            Ok(Outcome::Saved)
         }
         Operation::MarkShown {
             room,
             agent,
             sequences,
+            reader,
         } => {
             for sequence in sequences {
                 tx.execute(
@@ -309,7 +315,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     params![room, agent, sql_integer(sequence)?],
                 )
                 .map_err(sql)?;
-                super::replies::read_in_turn(tx, &room, &agent, sequence)?;
+                super::replies::read_in_turn(tx, &room, &agent, sequence, reader.as_ref())?;
             }
             Ok(Outcome::Saved)
         }
@@ -441,6 +447,8 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             if !matches!(e.state.as_str(), "submitting" | "uncertain" | "blocked") {
                 return Err(error("receipt does not match a pending delivery"));
             }
+            let target_ended =
+                state != "uncertain" && super::unread_steers::take_ended_target(tx, e.sequence)?;
             // A timeout-only task is an owner projection of this delivery,
             // not provider work. Keep a terminal row so the next runtime sweep
             // retracts its interaction, without suppressing the pending retry.
@@ -502,7 +510,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             super::wakes::record_delivery(tx, &e)?;
             super::delegation::bind_message(tx, &e)?;
             if e.state == "accepted" {
-                super::unread_steers::revert_late_receipt(tx, &mut e)?;
+                super::unread_steers::revert_late_receipt(tx, &mut e, target_ended)?;
             }
             // A definite rejection may put a message back in the queue after the deadline's
             // first pass. Settle that message before another worker can try to deliver it.
@@ -529,6 +537,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         sequence,
                         handled: e.is_source_outcome(),
                         now,
+                        reader: None,
                     },
                 )? {
                     e = acked;
@@ -568,6 +577,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             sequence,
             handled,
             now,
+            reader,
         } => {
             let mut e = get_event(tx, &room, &agent, sequence)?;
             if matches!(e.state.as_str(), "submitting" | "uncertain" | "blocked") {
@@ -581,7 +591,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     "handle the child's ended time limit first, then acknowledge with handled: true",
                 ));
             }
-            super::replies::read_in_turn(tx, &room, &agent, sequence)?;
+            super::replies::read_in_turn(tx, &room, &agent, sequence, reader.as_ref())?;
             // Reading a pending check-in during independent work is not admission
             // of its goal continuation. Keep it deliverable through the shared owner.
             if e.state == "pending"
@@ -665,6 +675,47 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             }
             Ok(Outcome::Event(e))
         }
+        Operation::AckEach {
+            room,
+            agent,
+            sequences,
+            handled,
+            now,
+            reader,
+        } => {
+            let (mut acknowledged, mut unsettled) = (Vec::new(), Vec::new());
+            for sequence in sequences {
+                // Delivery may have moved since the caller read the row.
+                if matches!(
+                    get_event(tx, &room, &agent, sequence)?.state.as_str(),
+                    "submitting" | "uncertain" | "blocked"
+                ) {
+                    unsettled.push(sequence);
+                    continue;
+                }
+                apply_row(
+                    tx,
+                    Operation::Ack {
+                        room: room.clone(),
+                        agent: agent.clone(),
+                        sequence,
+                        handled,
+                        now,
+                        reader: reader.clone(),
+                    },
+                )
+                .map_err(|e| {
+                    error(format!(
+                        "event {sequence}: {e}; nothing in this batch was acknowledged"
+                    ))
+                })?;
+                acknowledged.push(sequence);
+            }
+            Ok(Outcome::AckedEach {
+                acknowledged,
+                unsettled,
+            })
+        }
         _ => Err(error("invalid delivery operation")),
     }
 }
@@ -696,7 +747,7 @@ fn revert_refused_wake(
 /// only fresh urgent rows, a sudo-bound wake only rows of the work task.
 pub(crate) fn batch_member(event: &InboxEvent, steer: bool, work: Option<&str>) -> bool {
     event.state == "pending"
-        && event.kind != "task_cancelled"
+        && event.kind != "work_cancelled"
         && !(steer && (!event.urgent || event.attempted_at_ms.is_some()))
         && work.is_none_or(|work| super::work_correlated(event, work))
 }

@@ -492,7 +492,7 @@ impl KernelRuntimeOwnedState {
         let removed_attachments = self.attachment_store.remove_session_attachments(session_id);
         let terminated_runs = self
             .provider_store
-            .terminate_session_runs_provider_only(session_id)?;
+            .terminate_session_runs_provider_only(session_id, crate::provider::RunEnding::Ended)?;
         let terminated_run_ids = terminated_runs
             .runs()
             .iter()
@@ -630,6 +630,9 @@ pub(super) fn agent_request_from_session_defaults(
     }
     if let Some(effort) = defaults.effort.as_deref() {
         request = request.with_effort(effort.to_string());
+    }
+    if let Some(service_tier) = defaults.service_tier.as_deref() {
+        request = request.with_service_tier(service_tier.to_string());
     }
     if let Some(account_profile) = defaults.account_profile.as_deref() {
         request = request.with_account_profile(account_profile.to_string());

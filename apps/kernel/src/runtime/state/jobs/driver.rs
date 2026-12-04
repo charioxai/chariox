@@ -287,6 +287,8 @@ impl KernelRuntimeState {
             cancel_causes: Default::default(),
             remote_samples: Default::default(),
             return_grants: Default::default(),
+            #[cfg(test)]
+            body_reads: Default::default(),
         });
         let _ = driver.this.set(Arc::downgrade(&driver));
         let source: Arc<dyn WakeDriver> = driver.clone();

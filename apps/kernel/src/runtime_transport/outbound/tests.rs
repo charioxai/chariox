@@ -85,6 +85,22 @@ fn enum_names(source: &str, declaration: &str) -> Vec<String> {
         })
         .collect()
 }
+/// A variant's wire name: its `#[serde(rename = "...")]` when the line above carries one, else its snake case.
+fn wire_name(source: &str, name: &str) -> String {
+    let lines = source.lines().collect::<Vec<_>>();
+    lines
+        .windows(2)
+        .find_map(|pair| {
+            let variant = pair[1].trim_start().strip_prefix(name)?;
+            variant.starts_with([' ', '{', '(', ',']).then_some(())?;
+            pair[0]
+                .trim()
+                .strip_prefix("#[serde(rename = \"")?
+                .strip_suffix("\")]")
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| snake(name))
+}
 fn snake(name: &str) -> String {
     let mut out = String::new();
     for (index, c) in name.chars().enumerate() {
@@ -130,15 +146,13 @@ fn outbound_generated_every_response_variant_hides_worker_credentials() {
 }
 #[test]
 fn outbound_generated_every_event_variant_hides_worker_credentials() {
-    let names = enum_names(
-        include_str!("../../transport/kernel_protocol.rs"),
-        "pub(crate) enum KernelEvent {",
-    );
+    let source = include_str!("../../transport/kernel_protocol.rs");
+    let names = enum_names(source, "pub(crate) enum KernelEvent {");
     assert!(names.len() >= 21);
     eprintln!("MP-11 generated event variants: {}", names.len());
     let mut delivered = Vec::new();
     for name in names {
-        let mut event = serde_json::json!({"event":snake(&name),
+        let mut event = serde_json::json!({"event":wire_name(source, &name),
             "session":{"agents":[{"remote_execution":{"relay_token":CANARY}}]},
             "workflow_run":{"nodes":[{"remote_execution":{"relay_token":CANARY}}]}});
         event["credential"] = tainted_body()["credential"].clone();

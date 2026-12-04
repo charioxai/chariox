@@ -183,7 +183,7 @@ fn an_agent_finds_a_notice_in_its_inbox_when_its_command_pauses_and_when_it_cont
                     };
                     let notices = || -> Vec<String> {
                         runtime
-                            .read_agent_inbox(session.id(), "builder", &serde_json::json!({}))
+                            .read_agent_inbox(session.id(), "builder", None, &serde_json::json!({}))
                             .unwrap()["events"]
                             .as_array()
                             .unwrap()
@@ -299,7 +299,7 @@ fn an_agent_hears_each_memory_exhaustion_step_with_the_numbers_and_the_pane_gets
                     };
                     let notices = || -> Vec<String> {
                         runtime
-                            .read_agent_inbox(session.id(), "builder", &serde_json::json!({}))
+                            .read_agent_inbox(session.id(), "builder", None, &serde_json::json!({}))
                             .unwrap()["events"]
                             .as_array()
                             .unwrap()

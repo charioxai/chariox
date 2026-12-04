@@ -590,6 +590,15 @@ impl ProviderProcessServiceStore {
         self.read().structured_prompt_io_in_flight(provider_run_id)
     }
 
+    /// Admission for provider work on `provider_run_id` that the caller registers next, after
+    /// provider calls of its own: see `ProviderRunActorMailbox::reserve_provider_work`.
+    pub(crate) fn reserve_provider_work(
+        &self,
+        provider_run_id: &str,
+    ) -> Result<crate::provider::run_actor::ReservedProviderWork, &'static str> {
+        self.read().reserve_provider_work(provider_run_id)
+    }
+
     pub fn record_run_activity(&self, run_id: &str) -> Result<(), DaemonError> {
         self.write().record_run_activity(run_id)
     }
@@ -700,6 +709,7 @@ impl ProviderProcessServiceStore {
     pub(crate) fn terminate_session_runs_provider_only(
         &self,
         session_id: &str,
+        ending: crate::provider::RunEnding,
     ) -> Result<ProviderSessionRunsTerminatedOutcome, DaemonError> {
         let _session = self.acquire_spawn_permit(&format!("session:{session_id}"))?;
         let mut ids = self
@@ -715,24 +725,11 @@ impl ProviderProcessServiceStore {
             .map(|id| self.acquire_spawn_permit(id))
             .collect::<Result<Vec<_>, _>>()?;
         self.write()
-            .terminate_session_runs_provider_only(session_id)
+            .terminate_session_runs_provider_only(session_id, ending)
     }
 
     pub fn initialize_runtime(&self, run: &RuntimeProviderRun) -> Result<(), DaemonError> {
         let binding = ProviderProcessService::initialize_runtime_binding(run)?;
-        if let Some(binding) = binding {
-            self.write().apply_runtime_binding(run.id(), binding)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn initialize_runtime_with_credentials(
-        &self,
-        run: &RuntimeProviderRun,
-        credentials: &crate::provider::ProviderCredentialEnvironment,
-    ) -> Result<(), DaemonError> {
-        let binding =
-            ProviderProcessService::initialize_runtime_binding_with_credentials(run, credentials)?;
         if let Some(binding) = binding {
             self.write().apply_runtime_binding(run.id(), binding)?;
         }
@@ -1502,7 +1499,9 @@ mod spawn_lock_tests {
             )
         });
         waiting.recv_timeout(Duration::from_secs(2)).unwrap();
-        store.terminate_session_runs_provider_only("s").unwrap();
+        store
+            .terminate_session_runs_provider_only("s", crate::provider::RunEnding::Ended)
+            .unwrap();
         release.send(()).unwrap();
         assert!(launch.join().unwrap().is_err());
         assert!(store.list_runs().is_empty());

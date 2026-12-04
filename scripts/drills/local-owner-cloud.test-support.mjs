@@ -36,8 +36,14 @@ export async function startOwnerCloud({ token, note, realm, relayPort, onServer,
           return answer(res, {})
         }
         if (req.method === "GET" && url.pathname === "/v1/owner-managed-context-tickets/peers") return answer(res, { peers: [...kernels.values()].filter(k => k.publicKey && k.thumbprint).map(k => ({ targetId: k.kernelId, peer: { relayRealmId: realm, machineId: k.machineId, kernelId: k.kernelId, relayPublicKey: k.publicKey, keyThumbprint: k.thumbprint } })) })
+        if (url.pathname === "/kernels/gateway-client") {
+          // Cloud lists a kernel's agent gateway among the owner's clients, taking it only from that kernel's own credential.
+          if (!machineIdsByCredential.has(ask.kernelCredential)) return answer(res, { error: "unknown kernel credential" }, 403)
+          note("owner-cloud-gateway-client", { kernel: ask.kernelId, client: ask.clientId })
+          return answer(res, {})
+        }
         if (url.pathname === "/relay/token") {
-          const actions = ask.allowedActions ?? ["daemon.register", "daemon.heartbeat", "packet.route", "peer.request", "peer.event", "client.metadata.read"]
+          const actions = ask.allowedActions ?? (ask.subjectKind === "client" ? ["client.connect", "client.metadata.read", "packet.route"] : ["daemon.register", "daemon.heartbeat", "packet.route", "peer.request", "peer.event", "client.metadata.read"])
           note("owner-cloud-token", { subject: ask.subject, kind: ask.subjectKind, actions, bound: !!ask.publicKeyThumbprint, targets: ask.allowedTargets ?? null })
           return answer(res, { token: token(ask.subject, ask.subjectKind, actions, ask.publicKeyThumbprint, ask.allowedTargets), expiresAt: new Date(Date.now() + 7000 * 1000).toISOString() })
         }
@@ -51,4 +57,18 @@ export async function startOwnerCloud({ token, note, realm, relayPort, onServer,
   onServer?.(server)
   const profile = { api_url: `http://127.0.0.1:${server.address().port}`, email: "drill@example.invalid", account_id: "drill-account", user_id: "local", account_slug: "drill", realm_id: realm, relay_url: `ws://127.0.0.1:${relayPort}`, issuer_id: realm, machine_id: "machine-drill", machine_credential: randomBytes(16).toString("hex") }
   return { CHARIOX_CLOUD_RELAY_CONFIG_JSON: JSON.stringify(profile) }
+}
+
+// A stand-in kernel that registers on the drill's relay without a kernel process: it enrolls with this loopback Cloud
+// as a kernel would (migrate, presence with its relay key) and returns the relay token bound to that key.
+export async function enrollStandInKernel(apiUrl, { kernelId, machineId, publicKeyBase64, thumbprint, allowedActions }) {
+  const post = async (path, body) => {
+    const response = await fetch(`${apiUrl}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
+    if (!response.ok) throw new Error(`${path}: ${response.status}`)
+    return response.json()
+  }
+  await post("/auth/kernel/migrate", { kernelId, machineId, publicKeyThumbprint: thumbprint })
+  await post("/kernels/presence", { kernelId, machineId, status: "ONLINE", metadata: { relay_public_key: publicKeyBase64 } })
+  const { token } = await post("/relay/token", { subject: kernelId, subjectKind: "kernel", publicKeyThumbprint: thumbprint, allowedActions })
+  return token
 }

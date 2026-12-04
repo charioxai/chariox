@@ -16,7 +16,7 @@ test("AO-UI-01/02/03 F7 opens the card, arrows select, Enter opens the view on t
     const handlers: Array<(event: { event: string }) => void> = []
     const client = { send: async () => ({ AgentTree: { tree } }), onKernelEvent: (handler: (event: { event: string }) => void) => { handlers.push(handler); return () => {} } }
     const session = { id: "s1", agents: [{ id: "room" }] }
-    const sub = createCliSubAgentsComposition({ client: client as never, session: () => session as never, attached: () => true, focusedAgentId: () => "room", width: () => 100 })
+    const sub = createCliSubAgentsComposition({ client: client as never, session: () => session as never, attached: () => true, attachmentId: () => "t1", failed: error => { throw error }, focusedAgentId: () => "room", width: () => 100 })
     let draws = 0
     sub.bindRender(() => { draws += 1 })
     await sub.controller.refresh("room")
@@ -43,7 +43,7 @@ test("AO-UI-01/02/03 F7 opens the card, arrows select, Enter opens the view on t
 test("AO-UI-01 nothing is handled while detached or with no sub-agents", () => {
   createRoot(dispose => {
     const client = { send: async () => ({}), onKernelEvent: () => () => {} }
-    const sub = createCliSubAgentsComposition({ client: client as never, session: () => ({ id: "s1", agents: [] }) as never, attached: () => false, focusedAgentId: () => null, width: () => 80 })
+    const sub = createCliSubAgentsComposition({ client: client as never, session: () => ({ id: "s1", agents: [] }) as never, attached: () => false, attachmentId: () => "t1", failed: error => { throw error }, focusedAgentId: () => null, width: () => 80 })
     assert.equal(sub.handleKey(key("f7")), false)
     assert.equal(sub.stripeFor("room"), null)
     dispose()
@@ -55,7 +55,7 @@ test("AO-UI-01 a click on a stripe selects that agent's sub-agents and opens the
     const other: AgentTree = { ...tree, root: "other", nodes: [node("b1", "other", "running", 1)], totals: { live: 1, running: 1, needs_user: 0 } }
     const client = { send: async (request: { ListDescendants: { agent_id: string } }) => ({ AgentTree: { tree: request.ListDescendants.agent_id === "other" ? other : tree } }), onKernelEvent: () => () => {} }
     const session = { id: "s1", agents: [{ id: "room" }, { id: "other" }] }
-    const sub = createCliSubAgentsComposition({ client: client as never, session: () => session as never, attached: () => true, focusedAgentId: () => "room", width: () => 100 })
+    const sub = createCliSubAgentsComposition({ client: client as never, session: () => session as never, attached: () => true, attachmentId: () => "t1", failed: error => { throw error }, focusedAgentId: () => "room", width: () => 100 })
     await sub.controller.refresh("room"); await sub.controller.refresh("other")
     sub.stripeFor("other")!.open()
     assert.equal(sub.cardOpen(), true)
@@ -67,7 +67,7 @@ test("AO-UI-01 a click on a stripe selects that agent's sub-agents and opens the
 test("A3/A4 a decision a sub-agent asks in the room agent's panel is labelled with the sub-agent's name", async () => {
   await createRoot(async dispose => {
     const client = { send: async () => ({ AgentTree: { tree } }), onKernelEvent: () => () => {} }
-    const sub = createCliSubAgentsComposition({ client: client as never, session: () => ({ id: "s1", agents: [{ id: "room" }] }) as never, attached: () => true, focusedAgentId: () => "room", width: () => 100 })
+    const sub = createCliSubAgentsComposition({ client: client as never, session: () => ({ id: "s1", agents: [{ id: "room" }] }) as never, attached: () => true, attachmentId: () => "t1", failed: error => { throw error }, focusedAgentId: () => "room", width: () => 100 })
     await sub.controller.refresh("room")
     const card = (agent_id: string, shown_in_agent_id: string | null) => ({ id: "card", agent_id, shown_in_agent_id }) as never
     assert.equal(sub.askingAgentLabel(card("a2", "room")), "a2")
@@ -89,7 +89,7 @@ const rooms = () => {
     onKernelEvent: (handler: (event: { event: string }) => void) => { handlers.push(handler); return () => {} },
   }
   const session = { id: "s1", agents: [{ id: "a" }, { id: "b" }] as Array<{ id: string }> }
-  const sub = createCliSubAgentsComposition({ client: client as never, session: () => session as never, attached: () => true, focusedAgentId: () => "a", width: () => 100 })
+  const sub = createCliSubAgentsComposition({ client: client as never, session: () => session as never, attached: () => true, attachmentId: () => "t1", failed: error => { throw error }, focusedAgentId: () => "a", width: () => 100 })
   const roomChanged = async () => { handlers.forEach(handler => handler({ event: "session_snapshot" })); await flush() }
   const tree = (root: string, rev: number, nodes: AgentTreeNode[]): AgentTree => ({ root, rev, nodes, totals: { live: nodes.length, running: nodes.length, needs_user: 0 } })
   return { sub, session, answers, roomChanged, tree }
@@ -167,7 +167,7 @@ test("ordinary Room events do not reread trees; tree changes and new roots do", 
       send: async (request: { ListDescendants: { agent_id: string } }) => { reads++; return { AgentTree: { tree: { ...tree, root: request.ListDescendants.agent_id, rev: reads } } } },
       onKernelEvent: (handler: (event: Record<string, unknown>) => void) => { handlers.push(handler); return () => {} },
     }
-    const sub = createCliSubAgentsComposition({ client: client as never, session: () => session as never, attached: () => true, focusedAgentId: () => "room", width: () => 100 })
+    const sub = createCliSubAgentsComposition({ client: client as never, session: () => session as never, attached: () => true, attachmentId: () => "t1", failed: error => { throw error }, focusedAgentId: () => "room", width: () => 100 })
     await sub.controller.refresh("room"); await flush()
     const before = reads
     const emit = async (event: Record<string, unknown>) => { handlers.forEach(handler => handler(event)); await flush() }
@@ -180,6 +180,28 @@ test("ordinary Room events do not reread trees; tree changes and new roots do", 
     session.agents.push({ id: "new-root" })
     await emit({ event: "session_snapshot", session_id: "s1" })
     assert.equal(reads, before + 3, "changed membership may move children between roots")
+    dispose()
+  })
+})
+
+// Row 816: the stripe's × stops every running sub-agent through the ordinary Stop of each, fenced on its turn, under this
+// terminal's attachment; one in a Room this terminal is not attached to is named instead of sent another Room's Stop.
+test("the sub-agents stripe's × sends one Stop per running sub-agent and none for a waiting one", async () => {
+  await createRoot(async dispose => {
+    const sent: unknown[] = []
+    const mixed: AgentTree = { ...tree, totals: { live: 3, running: 2, needs_user: 0 }, nodes: [{ ...node("a1", "room", "running", 1), active_prompt_id: "p1" }, node("a2", "a1", "waiting", 2), { ...node("a3", "room", "running", 3), active_prompt_id: "p3", room_id: "s2" }] }
+    const client = { send: async (request: Record<string, unknown>) => { if ("CancelActivePrompt" in request) { sent.push(request); return { PromptCancelled: { cancellation: {} } } } return { AgentTree: { tree: mixed } } }, onKernelEvent: () => () => {} }
+    const failures: unknown[] = []
+    const sub = createCliSubAgentsComposition({ client: client as never, session: () => ({ id: "s1", agents: [{ id: "room" }] }) as never, attached: () => true, attachmentId: () => "t1", failed: error => { failures.push(error) }, focusedAgentId: () => "room", width: () => 100 })
+    await sub.controller.refresh("room")
+    const stripe = sub.stripeFor("room")!
+    assert.equal(stripe.running, 2)
+    stripe.cancelRunning()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(sent, [
+      { CancelActivePrompt: { session_id: "s1", attachment_id: "t1", target_agent_id: "a1", expected_prompt_id: "p1" } },
+    ])
+    assert.deepEqual(failures.map(error => String((error as Error).message)), ["Open the Room of a3 to stop it."])
     dispose()
   })
 })

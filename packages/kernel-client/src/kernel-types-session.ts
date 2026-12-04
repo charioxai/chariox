@@ -72,7 +72,7 @@ export type RuntimeSession = {
   active_interactions?: RuntimeInteraction[]
   notification_errors?: { agent_id: string; subscription_id: string; health: "loop_stopped" | "options_changed" | "subscriber_gone" | "source_gone" }[]
   machine_approval_receipts?: import("./machine-approval-receipts.js").MachineApprovalReceipt[]
-  agent_tasks?: AgentTaskExecution[]
+  agent_work?: AgentTaskExecution[]
   // Protocol 460: live sudo windows for every client's status row.
   sudo_windows?: KernelSudoTurn[]
   agent_wakes?: AgentWake[]
@@ -257,6 +257,7 @@ export type SessionAgentDefaults = {
   provider: string
   model?: string | null
   effort?: string | null
+  service_tier?: string | null
   account_profile?: string | null
   execution_mode?: "build" | "plan" | null
   permission_level?: "required" | "yolo" | null
@@ -468,11 +469,13 @@ export type AgentGoal = {
 export type AgentTaskExecution = {
   owner_action?: "question"
   goal?: AgentGoal | null
-  task_id: string; room_id: string; owner_user_id: string; agent_id: string; prompt_id: string
+  /** Local 1023 (row 816): the work is named `work_id` on the wire; the kernel's store keeps `task_id`. */
+  work_id: string; room_id: string; owner_user_id: string; agent_id: string; prompt_id: string
   provider_run_id: string | null; revision: number; blocked_revision: number
-  state: "working" | "waiting" | "blocked" | "done" | "cancelled"
+  /** Local 1023 (row 816): finished work is `completed`. */
+  state: "working" | "waiting" | "blocked" | "completed" | "cancelled"
   reason: string
-  obligations: { id: string; kind: string; resource_id: string | null; completion_task_id: string | null; status: string; dispatch_state: string }[]
+  obligations: { id: string; kind: string; resource_id: string | null; completion_work_id: string | null; status: string; dispatch_state: string }[]
   wait: { registration_ids: string[]; deadline_ms: number | null; started_at_ms: number; inbox_cursor: number; long_wait_notified: boolean; last_checked_at_ms: number } | null
   last_progress_at_ms: number
   correction_used: boolean; pending_prompt_id: string | null
@@ -481,7 +484,7 @@ export type AgentTaskExecution = {
 // `kind` names the driver ("timer", "process", ...); `summary` is the driver's
 // redacted one-line description and `detail` its redacted driver-owned data.
 export type AgentWake = {
-  id: string; task_id: string; room_id: string; agent_id: string; registration_id: string
+  id: string; work_id: string; room_id: string; agent_id: string; registration_id: string
   kind: string; label: string
   state: "scheduled" | "starting" | "running" | "cancelling" | "fired" | "exited" | "lost" | "cancelled"
   created_at_ms: number; verified_at_ms: number | null; next_due_ms: number | null; interval_ms: number | null

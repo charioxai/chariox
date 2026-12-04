@@ -35,7 +35,7 @@ pub(super) fn bind(
             task.obligations
                 .iter()
                 .find(|o| o.id == id)
-                .ok_or_else(|| error("source does not cover this task's obligation"))?,
+                .ok_or_else(|| error("source does not cover this obligation of yours"))?,
         )
     } else {
         task.obligations

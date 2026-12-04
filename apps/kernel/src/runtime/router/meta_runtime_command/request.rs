@@ -4,8 +4,9 @@ use super::*;
 use crate::local::{
     CheckProjectEnvironmentRequest, CreateSliceBackupRequest, GetProjectEnvironmentRequest,
     ImportProjectEnvironmentEntriesRequest, KernelConnectionClass, ListSlicesRequest,
-    RestoreSliceBackupRequest, RunProjectEnvironmentSetupRequest, SliceStateSaveMode,
-    SliceStateSaveRequest, SliceStateSaveScope, SliceStateStatusRequest,
+    MoveAgentToLocalRequest, MoveAgentToRemoteRequest, RestoreSliceBackupRequest,
+    RunProjectEnvironmentSetupRequest, SliceStateSaveMode, SliceStateSaveRequest,
+    SliceStateSaveScope, SliceStateStatusRequest,
 };
 
 pub(super) const PARENT_USAGE: &str = "usage: agent parent <agent-ref> <new-parent-ref|none>";
@@ -64,6 +65,7 @@ pub(super) fn meta_agent_request(
                 effort: spawn
                     .effort
                     .or_else(|| metaagent.effort().map(str::to_string)),
+                service_tier: metaagent.service_tier().map(str::to_string),
                 // Omitted, the child takes the parent's effective limit where it is created.
                 execution_mode: None,
                 permission_level: spawn.permission_level,
@@ -75,6 +77,71 @@ pub(super) fn meta_agent_request(
                 worktree_placement: spawn.worktree_placement,
                 metaagent: false,
             }))
+        }
+        Some("move") => {
+            const MOVE_USAGE: &str = "usage: agent move <agent-ref> (--kernel <machine-ref> | --machine <machine-ref> | --local [--abort-pending])";
+            let Some(reference) = args.get(1) else {
+                return Err(meta_command_error(MOVE_USAGE));
+            };
+            let mut machine_ref: Option<String> = None;
+            let mut to_local = false;
+            let mut abort_pending = false;
+            let mut index = 2;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--kernel" | "--machine" => {
+                        let Some(value) = args.get(index + 1) else {
+                            return Err(meta_command_error(MOVE_USAGE));
+                        };
+                        if value.trim().is_empty()
+                            || value.trim_start().starts_with('-')
+                            || machine_ref.is_some()
+                        {
+                            return Err(meta_command_error(MOVE_USAGE));
+                        }
+                        machine_ref = Some(value.clone());
+                        index += 2;
+                    }
+                    "--local" => {
+                        to_local = true;
+                        index += 1;
+                    }
+                    "--abort-pending" => {
+                        abort_pending = true;
+                        index += 1;
+                    }
+                    _ => return Err(meta_command_error(MOVE_USAGE)),
+                }
+            }
+            if (machine_ref.is_some() && to_local)
+                || (machine_ref.is_none() && !to_local)
+                || (abort_pending && !to_local)
+            {
+                return Err(meta_command_error(MOVE_USAGE));
+            }
+            let agent = room_command_agent(agents, metaagent, reference, room_tools)?;
+            if agent.id() == metaagent.id() {
+                return Err(meta_command_error(
+                    "an agent cannot move itself; ask a parent agent or the owner to move it",
+                ));
+            }
+            if let Some(machine_ref) = machine_ref {
+                Ok(LocalDaemonRequest::MoveAgentToRemote(
+                    MoveAgentToRemoteRequest {
+                        session_id: session.id().to_string(),
+                        agent_ref: agent.id().to_string(),
+                        machine_ref,
+                    },
+                ))
+            } else {
+                Ok(LocalDaemonRequest::MoveAgentToLocal(
+                    MoveAgentToLocalRequest {
+                        abort_pending,
+                        session_id: session.id().to_string(),
+                        agent_ref: agent.id().to_string(),
+                    },
+                ))
+            }
         }
         Some("focus") => {
             let Some(reference) = args.get(1) else {

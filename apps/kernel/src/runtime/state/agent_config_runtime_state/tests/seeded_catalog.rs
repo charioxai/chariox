@@ -18,6 +18,8 @@ pub(super) async fn seed_claude_aliases(app: &Arc<Mutex<DaemonApp>>, provider: &
                 aliases: Vec::new(),
                 limit: None,
                 variants: BTreeMap::new(),
+                service_tiers: Vec::new(),
+                default_service_tier: None,
             },
         )
     });

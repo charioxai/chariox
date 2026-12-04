@@ -46,6 +46,7 @@ impl KernelRuntimeState {
             agent_id,
             model,
             effort,
+            service_tier,
             execution_mode,
             permission_level,
         } = request;
@@ -79,6 +80,15 @@ impl KernelRuntimeState {
                 Some(run.id()),
                 Some("changed in the provider's terminal"),
             )?;
+        }
+        if let Some(service_tier) = service_tier {
+            let mut agents = owned.agent_store.write();
+            let mut current = agents.get_agent(&agent_id)?;
+            if current.service_tier() != Some(service_tier.as_str()) {
+                current.set_service_tier(Some(service_tier));
+                owned.persist_agent_profile_record(&current)?;
+                agents.restore_agent(current);
+            }
         }
         let scope_changed = execution_mode.is_some() || permission_level.is_some();
         if scope_changed {

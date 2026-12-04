@@ -116,7 +116,7 @@ async fn a_full_access_agent_runs_its_watched_command_without_a_card() {
         f.router.dispatch_authenticated_runtime_tool_call(
             "sudo-fixture-bearer",
             "chariox.events.process",
-            serde_json::json!({"task_id":task.task_id, "origin_prompt_id":turn.prompt_id,
+            serde_json::json!({"work_id":task.task_id, "origin_prompt_id":turn.prompt_id,
                 "label":"full access", "argv":["/bin/true"]}),
         ),
     )
@@ -143,7 +143,7 @@ async fn an_ask_mode_agents_watched_command_asks_the_person_and_runs_after_allow
         f.router.dispatch_authenticated_runtime_tool_call(
             "sudo-fixture-bearer",
             "chariox.events.process",
-            serde_json::json!({"task_id":task.task_id, "origin_prompt_id":turn.prompt_id,
+            serde_json::json!({"work_id":task.task_id, "origin_prompt_id":turn.prompt_id,
                 "label":"ask mode", "argv":[argv]}),
         )
     };
@@ -191,7 +191,7 @@ async fn allow_for_this_agent_ends_the_cards_until_a_parent_revokes_it() {
         f.router.dispatch_authenticated_runtime_tool_call(
             "sudo-fixture-bearer",
             "chariox.events.process",
-            serde_json::json!({"task_id":task.task_id, "origin_prompt_id":turn.prompt_id,
+            serde_json::json!({"work_id":task.task_id, "origin_prompt_id":turn.prompt_id,
                 "label":label, "argv":["/bin/true"]}),
         )
     };

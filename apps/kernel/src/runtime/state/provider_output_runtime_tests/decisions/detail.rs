@@ -25,7 +25,7 @@ fn command_card(id: &str, agent: &str, message: &str) -> RuntimeInteraction {
 fn read_payload(t: &Tree, holder: &str) -> serde_json::Value {
     let read = t
         .runtime
-        .read_agent_inbox(&t.room, holder, &serde_json::json!({}))
+        .read_agent_inbox(&t.room, holder, None, &serde_json::json!({}))
         .unwrap();
     let events = read["events"].as_array().unwrap();
     let decision: Vec<_> = events

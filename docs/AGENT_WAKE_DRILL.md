@@ -168,7 +168,7 @@ agent. Build `@chariox/shell`, then run the real `apps/shell/dist/shell.js` clie
 with the same kernel URL and credential scope. Its script selects `session use
 <session-id>`, selects `agent focus <agent-id>`, and runs `stop`. This exercises
 the shared shell Stop handler. Capture
-its `cancelled task <task_id>` result: a successful ledger transition accompanied
+its `cancelled work <task_id>` result: a successful ledger transition accompanied
 by `unexpected response variant: expected PromptCancelled` is a failure. Verify
 the same task becomes Cancelled, its process source physically exits and no
 open/settling obligation remains. Run the repository tests once in an ordinary

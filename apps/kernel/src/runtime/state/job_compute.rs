@@ -613,7 +613,12 @@ impl KernelRuntimeState {
                     "The machine service enrollment is unavailable",
                 )
             })?;
-        let response = crate::runtime::cloud_api_client::post_cloud_json(profile.api_url.clone(), "/control-plane", serde_json::json!({"accountId":profile.account_id,"kernelCredential":credential,"request":request})).await;
+        let response = crate::runtime::control_plane::post_cloud_control_plane(
+            profile.api_url.clone(),
+            serde_json::json!({"accountId":profile.account_id,"kernelCredential":credential,"request":request}),
+        )
+        .await
+        .map(|reply| reply.response);
         if let Ok(ControlPlaneResponse::Machine {
             allocation_ref,
             state,

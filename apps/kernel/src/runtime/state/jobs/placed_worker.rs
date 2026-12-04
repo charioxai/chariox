@@ -72,6 +72,7 @@ impl KernelRuntimeState {
         let mut record = Record::new(&wake, request, workspace, cwd);
         record.room_id = room.clone();
         record.agent_id = agent.clone();
+        record.agent_run_id = Some(run.id().to_string());
         record.machine_label = Some(binding.worker_machine_id.clone());
         // Resolve named entries before committing the launch. The executor resolves
         // them again when it builds the command's environment.

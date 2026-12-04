@@ -47,6 +47,7 @@ impl SessionService {
                 as usize,
             workflow_default_max_concurrent: crate::session::DEFAULT_WORKFLOW_CODE_MAX_CONCURRENT,
             next_workspace_link_number: 0,
+            launch_claims: BTreeMap::new(),
         }
     }
 

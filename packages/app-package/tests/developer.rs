@@ -603,10 +603,10 @@ fn cli_errors_are_stable_json_and_generated_contract_tracks_sdk() {
 mod v2_components;
 
 #[test]
-fn cli_packs_and_validates_the_excalidraw_v2_app() {
+fn cli_packs_and_validates_a_files_view_v2_app() {
     let fixture = Fixture::new();
     let publisher = fixture.keygen();
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/apps/excalidraw");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v2-files-view");
     let mut manifest: Value =
         serde_json::from_slice(&fs::read(source.join("app.json")).unwrap()).unwrap();
     manifest["publisher"] = serde_json::to_value(&publisher.publisher).unwrap();
@@ -675,10 +675,11 @@ fn cli_packs_and_validates_the_excalidraw_v2_app() {
 }
 
 #[test]
-fn cli_packs_and_validates_the_github_v2_app() {
+fn cli_packs_and_validates_an_events_accounts_v2_app() {
     let fixture = Fixture::new();
     let publisher = fixture.keygen();
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/apps/github");
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v2-events-accounts");
     let mut manifest: Value =
         serde_json::from_slice(&fs::read(source.join("app.json")).unwrap()).unwrap();
     manifest["publisher"] = serde_json::to_value(&publisher.publisher).unwrap();
@@ -695,7 +696,7 @@ fn cli_packs_and_validates_the_github_v2_app() {
     fs::create_dir(fixture.path("bundle/schemas")).unwrap();
     for name in ["tools.json", "events.json", "ui-actions.json"] {
         fs::copy(
-            source.join("bundle/schemas").join(name),
+            source.join("schemas").join(name),
             fixture.path("bundle/schemas").join(name),
         )
         .unwrap();
@@ -721,7 +722,7 @@ fn cli_packs_and_validates_the_github_v2_app() {
         ]
         .map(str::to_owned),
     )
-    .expect("the GitHub App must use the normal developer pack command");
+    .expect("v2 events-accounts fixture must use the normal developer pack command");
     assert_eq!(packed["manifest"]["schema"], "chariox.app.v2");
     developer::run_cli(
         &[

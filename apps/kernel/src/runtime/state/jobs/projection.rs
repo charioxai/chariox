@@ -6,7 +6,7 @@ impl KernelRuntimeState {
             .into_iter()
             .map(|summary| summary.view)
             .collect();
-        jobs.sort_by_key(|job| job.started_at_ms);
+        jobs.sort_by(|a, b| (a.started_at_ms, &a.job_id).cmp(&(b.started_at_ms, &b.job_id)));
         jobs
     }
 
@@ -14,13 +14,15 @@ impl KernelRuntimeState {
         &self,
         room: &str,
     ) -> Vec<crate::runtime::process_resources::SessionProcess> {
-        self.queued_job_processes_for(room, None)
+        self.held_job_processes(room, &summary::read(self, room))
     }
 
-    pub(super) fn queued_job_processes_for(
+    /// The held launches among `headers`, built from the headers and the launches alone: no job body
+    /// is opened, so a job that finishes meanwhile is never read whole here.
+    pub(super) fn held_job_processes(
         &self,
         room: &str,
-        agent: Option<&str>,
+        headers: &[summary::Summary],
     ) -> Vec<crate::runtime::process_resources::SessionProcess> {
         use crate::runtime::process_resources::{
             ProcessSample, SessionProcess, SessionProcessOwner, SessionProcessState, Waiting,
@@ -31,13 +33,16 @@ impl KernelRuntimeState {
         let execs = self.owned.room_execs.list(room);
         let now = crate::session::unix_epoch_ms();
         let mut rows = vec![];
-        for job in self.session_jobs(room) {
-            if agent.is_some_and(|agent| job.agent_id != agent) {
-                continue;
-            }
-            if job.result.is_some() || job.state == "finished" || job.read_error.is_some() {
-                continue;
-            }
+        let mut live: Vec<_> = headers
+            .iter()
+            .filter(|header| {
+                let job = &header.view;
+                job.result.is_none() && job.state != "finished" && job.read_error.is_none()
+            })
+            .collect();
+        live.sort_by_key(|header| header.view.started_at_ms);
+        for header in live {
+            let job = &header.view;
             if let Some(samples) = driver
                 .remote_samples
                 .lock()
@@ -46,30 +51,27 @@ impl KernelRuntimeState {
             {
                 rows.extend(samples.clone());
             }
-            let Ok(record) = driver.read(&job.job_id) else {
-                continue;
-            };
-            if record.placement != JobPlacement::Local {
-                continue;
-            }
-            let Some(exec) = execs
-                .iter()
-                .find(|exec| Some(&exec.exec_id) == record.exec_id.as_ref())
+            let Some(exec) = header
+                .live_exec()
+                .and_then(|id| execs.iter().find(|exec| exec.exec_id == id))
             else {
                 continue;
             };
             let crate::room_exec::ExecState::Queued { wait } = &exec.state else {
                 continue;
             };
+            if job.placement != JobPlacement::Local {
+                continue;
+            }
             let position = rows
                 .iter()
                 .filter(|row| matches!(row.state, SessionProcessState::Held(_)))
                 .count() as u32
                 + 1;
             rows.push(SessionProcess {
-                owner: SessionProcessOwner::Agent(record.agent_id),
+                owner: SessionProcessOwner::Agent(job.agent_id.clone()),
                 process: ProcessSample {
-                    process_id: record.job_id,
+                    process_id: job.job_id.clone(),
                     pid: 0,
                     command: exec.command_line.clone(),
                     resident_set_bytes: 0,
@@ -79,7 +81,7 @@ impl KernelRuntimeState {
                     deleted_open_bytes: 0,
                     outlived: false,
                     sampled_at_ms: now,
-                    age_ms: now.saturating_sub(record.started_at_ms),
+                    age_ms: now.saturating_sub(job.started_at_ms),
                 },
                 state: SessionProcessState::Held(Waiting {
                     reason: wait.reason,
@@ -87,26 +89,25 @@ impl KernelRuntimeState {
                     need_bytes: wait.need_bytes,
                     free_bytes: wait.free_bytes,
                     command_line: exec.command_line.clone(),
-                    cwd: Some(record.cwd.to_string_lossy().into_owned()),
-                    since_ms: record.started_at_ms,
+                    cwd: Some(header.cwd.to_string_lossy().into_owned()),
+                    since_ms: job.started_at_ms,
                 }),
-                remote_available: record.remote_available,
-                remote_refusal: record.remote_refusal,
-                estimate: record
+                remote_available: header.remote_available,
+                remote_refusal: header.remote_refusal.clone(),
+                estimate: job
                     .rate_per_minute
+                    .clone()
                     .map(|rate| crate::local::RemoteJobEstimate {
-                        amount_micros: record.estimate_micros.unwrap_or(rate.amount_micros),
+                        amount_micros: job.estimate_micros.unwrap_or(rate.amount_micros),
                         currency: rate.currency,
-                        kind: if record.estimate_micros.is_some() {
+                        kind: if job.estimate_micros.is_some() {
                             "estimate"
                         } else {
                             "per_minute"
                         }
                         .into(),
-                        memory_mib: record.memory_mib.unwrap_or_else(|| {
-                            u64::from(record.request.needs.memory_gib.unwrap_or(0)) * 1024
-                        }),
-                        minutes: record.estimated_minutes,
+                        memory_mib: header.memory_mib,
+                        minutes: header.estimated_minutes,
                     }),
                 placement: None,
             });

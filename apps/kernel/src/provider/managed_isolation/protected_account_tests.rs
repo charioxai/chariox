@@ -116,7 +116,7 @@ fn protected_slice_accounts_and_github_remain_inside_selected_namespace() {
         &gh,
         r#"#!/bin/sh
 set -eu
-case "$GH_CONFIG_DIR" in /home/chariox/.config/gh|/home/chariox/.provider-account/root-8) ;; *) exit 92 ;; esac
+case "$GH_CONFIG_DIR" in /home/chariox/.config/gh|/home/chariox/.provider-account/root-10) ;; *) exit 92 ;; esac
 test "$(cat "$GH_CONFIG_DIR/hosts.yml")" = synthetic-github-account
 case "${1-}" in
   auth) printf 'username=synthetic\npassword=synthetic\n\n' ;;
@@ -285,7 +285,7 @@ printf 'PROTECTED_ACCOUNT_AND_GITHUB_BOUNDARY_PASS\n'
     std::fs::create_dir_all(&explicit_gh).unwrap();
     std::fs::write(explicit_gh.join("hosts.yml"), "synthetic-github-account").unwrap();
     let launch = managed_isolated_utility_launch("/bin/sh", vec!["-ec".into(),
-        r#"test "$GH_CONFIG_DIR" = /home/chariox/.provider-account/root-8; /home/chariox/bin/gh auth status >/dev/null"#.into()],
+        r#"test "$GH_CONFIG_DIR" = /home/chariox/.provider-account/root-10; /home/chariox/bin/gh auth status >/dev/null"#.into()],
         BTreeMap::from([("GH_CONFIG_DIR".into(), explicit_gh.display().to_string())]),
         Some(workspace.clone()), "explicit-github-boundary").unwrap();
     assert!(command_from_provider_launch(launch)

@@ -1047,6 +1047,7 @@ fn receipt_explicit_read_before_ack_is_delivered_on_cross_kernel_urgent_resend()
             .read_agent_inbox(
                 &b.room,
                 b.agent.id(),
+                None,
                 &serde_json::json!({"sequence":row.sequence}),
             )
             .expect("the peer recipient explicitly reads it");

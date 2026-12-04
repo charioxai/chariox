@@ -1140,7 +1140,11 @@ impl RuntimeSession {
         if let Some(queue_id) = queue_id {
             queued_prompt.set_queue_id(queue_id);
         }
-        queued_prompt.set_prompt(prompt);
+        // An absent prompt leaves the queued text alone: moving a head to
+        // another queue must not erase what its run will be asked to do.
+        if let Some(prompt) = prompt {
+            queued_prompt.set_prompt(prompt);
+        }
         Some(queued_prompt.clone())
     }
 

@@ -169,7 +169,7 @@ async fn review971c_relay_subscription_keeps_mixed_task_changes() {
             );
             let delivered = next_snapshot(&mut event_rx, &private_key).await;
             let expected = serde_json::to_value(updated).unwrap();
-            for field in ["agent_tasks", "alias", "agents", "prompt_runtime"] {
+            for field in ["agent_work", "alias", "agents", "prompt_runtime"] {
                 assert_eq!(
                     delivered["session"][field], expected[field],
                     "MP-08 / MP-10 relay {field}"
@@ -1772,10 +1772,10 @@ async fn task_delta_encrypted_relay_subscription_preserves_prompt_completion_and
         let task_event = expect_named_client_event(
             &mut client_socket,
             &subscription_private_key,
-            "agent_task_updated",
+            "agent_work_updated",
         )
         .await;
-        assert_eq!(task_event.1["task"]["state"], "done");
+        assert_eq!(task_event.1["work"]["state"], "completed");
         let snapshot = expect_named_client_event(
             &mut client_socket,
             &subscription_private_key,

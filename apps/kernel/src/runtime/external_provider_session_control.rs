@@ -135,6 +135,12 @@ fn profile_roots(
             roots.dedup();
             roots
         }
+        "antigravity" => environment
+            .get(crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV)
+            .or_else(|| environment.get("GEMINI_HOME"))
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
     }
 }

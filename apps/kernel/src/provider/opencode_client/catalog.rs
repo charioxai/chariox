@@ -26,6 +26,14 @@ pub struct OpenCodeProviderInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelServiceTier {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenCodeProviderModel {
     pub id: String,
     pub name: String,
@@ -39,6 +47,12 @@ pub struct OpenCodeProviderModel {
     /// picker id), as its catalog lists them. A name the person types resolves to `id`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// Optional speed / service tiers offered by the provider for this model (e.g. Fast, Ultrafast).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_tiers: Vec<ProviderModelServiceTier>,
+    /// Default service tier id reported by the provider catalog, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_service_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -19,8 +19,19 @@ mod operation_lanes;
 #[cfg(test)]
 mod refusal_tests;
 mod runtime_slots;
+#[cfg(test)]
+mod safe_point_tests;
 mod worker;
 pub(crate) use command_execution::run_room_commands_on_fresh_claude;
+
+/// Why a run's provider is being stopped. Only the cleanup of a kernel that is handing over to
+/// its replacement may pass a running turn on; every other stop, an agent deletion during a
+/// prepared reload included, ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunEnding {
+    Ended,
+    HandedOverToReload,
+}
 use finished_jobs::push_finished_output_poll;
 use finished_jobs::{
     drain_finished_aborts, drain_finished_output_polls, drain_finished_selection_syncs,
@@ -73,6 +84,20 @@ pub(crate) struct ProviderRunActorMailbox {
     #[cfg(test)]
     production_terminate_wait: Arc<std::sync::atomic::AtomicBool>,
     blocking_executor_permits: Arc<Semaphore>,
+}
+
+/// Work admitted for a run on its way to the mailbox: see `reserve_provider_work`. Never held
+/// across an await: the thread stays admitted while it lives.
+pub(crate) struct ReservedProviderWork {
+    _admission: crate::hot_reload::ProviderWorkAdmission,
+    in_flight: ProviderRunInFlightState,
+    run_id: String,
+}
+
+impl Drop for ReservedProviderWork {
+    fn drop(&mut self) {
+        self.in_flight.clear_reserved(&self.run_id);
+    }
 }
 
 impl Default for ProviderRunActorMailbox {
@@ -199,10 +224,14 @@ impl ProviderRunActorMailbox {
 
     /// Runs a command holds: their turns are not at a safe point for a hot reload.
     pub(crate) fn busy_runs(&self) -> Vec<String> {
-        let mut runs = self.runtime_registry.busy_runs();
-        // A prompt or steer queued behind the worker is work too: it takes the runtime next.
-        runs.extend(self.in_flight.prompt_io_in_flight_runs());
+        // Admitted work and a prompt or steer queued behind the worker are work too: they take
+        // the runtime next. Read before the runtime, the stage that work moves on to.
+        let mut runs = self.in_flight.reserved_or_queued_runs();
+        runs.extend(self.runtime_registry.busy_runs());
         runs.extend(self.in_flight.output_poll_in_flight_runs());
+        // A finished poll not yet published can still end the turn and start the queued prompt:
+        // that start would meet a closed admission and the queued prompt would be cancelled.
+        runs.extend(self.output_publications.pending_runs());
         runs.extend(self.in_flight.plan_publication_in_flight_runs());
         runs.sort();
         runs.dedup();
@@ -245,6 +274,16 @@ impl ProviderRunActorMailbox {
         self.runtime_registry.insert_opencode_runtime(run_id, state);
     }
 
+    pub(crate) fn insert_antigravity_runtime(
+        &self,
+        run_id: String,
+        state: crate::provider::AntigravityRuntimeState,
+    ) {
+        state.bind_output_ready(run_id.clone(), self.output_ready_signal.clone());
+        self.runtime_registry
+            .insert_antigravity_runtime(run_id, state);
+    }
+
     /// Whether any run still has an output poll queued or running: its result
     /// is not yet there to apply.
     pub(crate) fn any_output_poll_in_flight(&self) -> bool {
@@ -257,6 +296,23 @@ impl ProviderRunActorMailbox {
 
     pub(crate) fn structured_runtime_state_bound(&self, run_id: &str) -> bool {
         self.runtime_registry.state_bound(run_id)
+    }
+
+    /// Admits work for `run_id` that reaches this mailbox later on the same thread, and counts
+    /// the run busy until then. The gate's lock is taken inside the provider service lock and
+    /// let go at once: the provider calls on the way (the durable pre-send mark, the submit) keep
+    /// that order, and no planned reload commits before the work is queued or dropped.
+    pub(crate) fn reserve_provider_work(
+        &self,
+        run_id: &str,
+    ) -> Result<ReservedProviderWork, &'static str> {
+        let admission = crate::hot_reload::admit_provider_work()?;
+        self.in_flight.mark_reserved(run_id.to_string());
+        Ok(ReservedProviderWork {
+            _admission: admission.release_gate(),
+            in_flight: self.in_flight.clone(),
+            run_id: run_id.to_string(),
+        })
     }
 
     pub(crate) fn mark_structured_prompt_io_in_flight(&self, run_id: String) {

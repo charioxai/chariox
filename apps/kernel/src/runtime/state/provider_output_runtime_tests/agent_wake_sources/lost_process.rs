@@ -101,6 +101,15 @@ async fn a_watch_whose_process_ended_while_the_kernel_was_down_says_so() {
             text.contains("exit is unknown"),
             "{what} says its exit is unknown: {text}"
         );
+        // Row 740: it may have finished (a deploy, a migration): running it again repeats it.
+        assert!(
+            text.contains("may have finished") && text.contains("before running it again"),
+            "{what} says to check before running it again: {text}"
+        );
+        assert!(
+            !text.contains("start it again"),
+            "{what} must not tell the agent to start finished work again: {text}"
+        );
     }
 }
 
@@ -174,7 +183,7 @@ async fn unisolated_report(
     lost_report_with(&f, false, reap)
 }
 
-fn assert_check_before_restart(tail: &str, notice: &str) {
+fn assert_check_before_restart(tail: &str, notice: &str, after_the_check: &str) {
     for (what, text) in [("the answer", tail), ("the room notice", notice)] {
         assert!(
             text.contains("cannot rule out") && text.contains("may still be running"),
@@ -183,12 +192,12 @@ fn assert_check_before_restart(tail: &str, notice: &str) {
         let check = text
             .find("check for what remains first")
             .unwrap_or_else(|| panic!("{what} tells the owner to check first: {text}"));
-        let restart = text
-            .find("start it again")
+        let then = text
+            .find(after_the_check)
             .unwrap_or_else(|| panic!("{what} still says what to do after the check: {text}"));
         assert!(
-            check < restart,
-            "{what} puts the check before the restart: {text}"
+            check < then,
+            "{what} puts the check before what follows it: {text}"
         );
         assert!(
             !text.contains("is gone"),
@@ -207,7 +216,7 @@ async fn an_unisolated_scan_that_stopped_processes_does_not_claim_the_job_is_gon
         tail.contains("stopped the processes it could attribute"),
         "{tail}"
     );
-    assert_check_before_restart(&tail, &notice);
+    assert_check_before_restart(&tail, &notice, "start it again");
 }
 
 #[tokio::test]
@@ -215,5 +224,17 @@ async fn an_unisolated_scan_that_found_nothing_does_not_claim_the_job_is_gone() 
     let (tail, notice) =
         unisolated_report("lost-process-unisolated-none", |_| Ok(Default::default())).await;
     assert!(tail.contains("no process of it was found"), "{tail}");
-    assert_check_before_restart(&tail, &notice);
+    // Row 740: it most likely ended unwatched, maybe after doing its work (a migration leaves no
+    // survivor), so finding none is no reason to run it again.
+    assert_check_before_restart(
+        &tail,
+        &notice,
+        "check its output and what it changed before deciding to run it again",
+    );
+    for (what, text) in [("the answer", &tail), ("the room notice", &notice)] {
+        assert!(
+            !text.contains("start it again"),
+            "{what} must not tell the agent to start work that may have finished again: {text}"
+        );
+    }
 }

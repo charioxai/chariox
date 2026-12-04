@@ -111,6 +111,7 @@ fn spawn_request(session_id: &str, worktree_id: Option<String>) -> SpawnAgentReq
         account_profile: None,
         model: None,
         effort: None,
+        service_tier: None,
         execution_mode: None,
         permission_level: None,
         worktree_id,

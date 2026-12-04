@@ -1265,6 +1265,7 @@ impl KernelRuntimeState {
             account_profile,
             model,
             effort,
+            None,
             SettingsContext::person(),
         )
         .await
@@ -1287,6 +1288,7 @@ impl KernelRuntimeState {
         account_profile: Option<String>,
         model: Option<String>,
         effort: Option<Option<String>>,
+        service_tier: Option<Option<String>>,
         context: SettingsContext,
     ) -> Result<(crate::agent::AgentInstance, SettingsApplies), DaemonError> {
         self.update_agent_profile_with_selections(
@@ -1298,6 +1300,7 @@ impl KernelRuntimeState {
                 account_profile,
                 model,
                 effort,
+                service_tier,
                 continue_limit: None,
             },
             context,
@@ -1313,6 +1316,7 @@ impl KernelRuntimeState {
         selections: super::agent_profile_owned_state::AgentProfileSelections,
         context: SettingsContext,
     ) -> Result<(crate::agent::AgentInstance, SettingsApplies), DaemonError> {
+        let selections = selections.trimmed();
         let original =
             self.owned
                 .ensure_agent_owner(agent_id, caller_user_id, "update agent profile")?;
@@ -1369,8 +1373,14 @@ impl KernelRuntimeState {
                 selections.clone(),
             )?;
             let selections = if original.remote_execution().is_none() {
-                self.resolve_updated_agent_selection(caller_user_id, &original, &target, selections)
-                    .await?
+                self.resolve_updated_agent_selection(
+                    caller_user_id,
+                    &original,
+                    &target,
+                    selections,
+                    super::agent_model_resolution::CatalogWait::Discover,
+                )
+                .await?
             } else {
                 selections
             };
@@ -1410,6 +1420,7 @@ impl KernelRuntimeState {
                     remote_update.account_profile,
                     remote_update.model,
                     remote_update.effort,
+                    remote_update.service_tier,
                 )?;
                 self.append_agent_durable_event("agent.updated", &agent, None)
                     .await?;

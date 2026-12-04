@@ -246,7 +246,10 @@ def main():
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind((host, int(port)))
     server.listen(16)
-    note("starts", f"app-server {os.getpid()}")
+    # What the kernel launched it for, known before any request: a provider run (a turn) carries
+    # its run id; the kernel's account endpoint, which serves its usage and model reads, has none.
+    run = os.environ.get("CHARIOX_PROVIDER_RUN_ID")
+    note("starts", f"app-server {os.getpid()} for=" + (f"run {run}" if run else "account-reads"))
     threading.Thread(target=call_tools, daemon=True).start()
     while True:
         conn, _ = server.accept()

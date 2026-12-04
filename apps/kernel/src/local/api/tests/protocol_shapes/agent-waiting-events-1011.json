@@ -1,6 +1,6 @@
 {
-  "local": 1022,
-  "peer": 459,
+  "local": 1023,
+  "peer": 460,
   "liveness": {
     "waiting_on": {
       "kind": "source",
@@ -13,7 +13,7 @@
         "kind": "source",
         "label": "sub-agent sub-agent-1",
         "since_ms": 7000,
-        "task_id": "task-1",
+        "work_id": "task-1",
         "wait_started_at_ms": 7000
       },
       {
@@ -21,7 +21,7 @@
         "kind": "timer",
         "label": "timer check the build",
         "since_ms": 9000,
-        "task_id": "task-1",
+        "work_id": "task-1",
         "wait_started_at_ms": 7000,
         "cancel_wake_id": "wake-9"
       }

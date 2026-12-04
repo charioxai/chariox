@@ -27,12 +27,20 @@ pub(crate) enum Recovery {
     Reattached,
     /// Reported as a terminal lost occurrence; the source is never relaunched.
     Lost(String),
+    /// The source ended while no kernel watched it: it may have finished its work, and its exit is
+    /// unknown. Reported like a loss, but the agent is told to check before running it again.
+    EndedUnwatched(String),
+    /// Only the kernel's watch was lost: the source may still be running. Reported like a loss,
+    /// but the agent is told to look at it, since starting it again would run it twice.
+    Unsupervised(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Liveness {
     Live,
     Lost(String),
+    /// Only the kernel's watch is gone: the source may still be running.
+    Unsupervised(String),
 }
 
 /// Drivers are synchronous: one that needs I/O spawns its own task and
@@ -159,12 +167,33 @@ impl KernelRuntimeOwnedState {
             wake: Box::new(wake.clone()),
         })?;
         if let Err(error) = driver.arm(wake) {
-            store.agent_lifecycle(Operation::CancelWake {
+            // The driver started nothing. While the turn runs, its cancel withdraws the wake and
+            // the caller reports the refusal; a turn that ended meanwhile hears it from the wake,
+            // which ends with it once, so it never stays starting (row 234).
+            let cancelled = store.agent_lifecycle(Operation::CancelWake {
                 id: wake.id.clone(),
                 task: task.task_id.clone(),
                 prompt: Some(task.prompt_id.clone()),
                 pending: false,
-            })?;
+            });
+            if cancelled.is_err() {
+                store.agent_lifecycle(Operation::WakeOccurred {
+                    id: wake.id.clone(),
+                    occurrence: format!("{}-start-refused", wake.id),
+                    kind: "start_refused".into(),
+                    payload: serde_json::json!({
+                        "refusal": crate::secret_redaction::redact_secrets(&error.to_string()),
+                    }),
+                    summary: Some(
+                        format!("{} · could not start", wake.label)
+                            .chars()
+                            .take(120)
+                            .collect(),
+                    ),
+                    end: Some(WakeEnd::Failed),
+                    now: crate::session::unix_epoch_ms(),
+                })?;
+            }
             return Err(error);
         }
         Ok(())
@@ -190,6 +219,8 @@ impl WakeSink {
     /// Proof of life for a `starting` wake.
     pub(crate) fn verified(&self, wake_id: &str) -> Result<(), DaemonError> {
         let wake = self.own_wake(wake_id)?;
+        #[cfg(test)]
+        before_verify::run(&wake.room_id);
         self.state
             .owned
             .durable_state_store
@@ -341,5 +372,32 @@ impl KernelRuntimeState {
         }
         self.close_cards_following(wake);
         Ok(())
+    }
+}
+
+/// Lets a test act between a wake's arming and its driver's confirmation, keyed by Room.
+#[cfg(test)]
+pub(crate) mod before_verify {
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: std::sync::Mutex<Vec<(String, Hook)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(crate) fn set(room: &str, hook: impl FnOnce() + Send + 'static) {
+        HOOKS
+            .lock()
+            .unwrap()
+            .push((room.to_owned(), Box::new(hook)));
+    }
+
+    pub(super) fn run(room: &str) {
+        let hook = {
+            let mut hooks = HOOKS.lock().unwrap();
+            hooks
+                .iter()
+                .position(|(owner, _)| owner == room)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }

@@ -3544,7 +3544,7 @@ for (const viewportFirst of [false, true]) test(`MP-08/MP-10 verification ancest
   }, {}, viewportFirst ? { viewport_first: true } : {}));
 
 // MIRROR-P2-FONTS-SUBSET: a face over 32 KiB travels as the glyphs the document shows; text that arrives later brings the glyphs it needs.
-const liberation = readFileSync(new URL("../../../../examples/apps/excalidraw/assets/LiberationSans-Regular.woff2", import.meta.url));
+const liberation = readFileSync(new URL("./fixtures/fonts/LiberationSans-Regular.woff2", import.meta.url));
 test("MIRROR-P2-FONTS-SUBSET: a subset font is sent again, under its key, when the document gains characters it lacks, and lays the new text out as the source does", () => mirrored(
   '<style>@font-face{font-family:T;src:url(/lib.woff2) format("woff2")}p{margin:0;font:24px T,monospace;white-space:pre}</style><p id="t">Hello world</p>', async ({ next, evaluate }) => {
     const fonts = [], collect = packet => fonts.push(...packet.resources.filter(r => r.mime_type === "font/woff2" && r.data_base64));

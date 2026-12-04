@@ -418,6 +418,7 @@ impl Pane {
             agent_id: self.agent_id.clone(),
             model: None,
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
         };

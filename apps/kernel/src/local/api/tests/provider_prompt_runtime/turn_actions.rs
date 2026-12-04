@@ -1216,6 +1216,7 @@ fn fork_agent_clones_config_and_launches_provider_inner() {
             provider: Some("dev-stub".to_string()),
             model: Some("model-source".to_string()),
             effort: Some("high".to_string()),
+            service_tier: None,
             execution_mode: Some(AgentExecutionMode::Plan),
             permission_level: Some(AgentPermissionLevel::Required),
             worktree_id: None,

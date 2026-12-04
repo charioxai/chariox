@@ -147,6 +147,11 @@ pub(crate) struct AccessState {
     /// Grants that ended in memory but whose durable end is not complete. They
     /// authorize nothing; a revoke or the next sweep finishes them.
     pub(crate) owed_ends: Vec<OwedEnd>,
+    /// Grants already taken out of `grants` whose end, with the ending receipt a pending
+    /// wait is answered with, is still being written. `ending_settled` wakes the socket
+    /// writers that wait for it.
+    pub(crate) ending: HashSet<String>,
+    pub(crate) ending_settled: Arc<tokio::sync::Notify>,
     /// Outside agents' Vault value requests by interaction id: who asked and how it ended.
     pub(crate) secret_requests: BTreeMap<String, crate::runtime::state::SecretRequest>,
 }
@@ -328,7 +333,7 @@ impl Refusal {
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::HumanOnly => "Only the person can do this, in a Chariox terminal: payments and secrets stay with them. Ask them.",
-            Self::NotCovered => "This process has no access. From this program, run `chariox access request --until-exit` to request its own access. Only the agent you approved and programs its grant reaches are covered. To preserve access for a background process, run `chariox access cover --pid <its pid>` from the approved agent's shell immediately after starting it, while that grant still reaches it; cover cannot recover access after ancestry is lost.",
+            Self::NotCovered => "This process has no access. From this program, run `chariox access request --until-exit` to request its own access. Only the agent you approved and programs its grant reaches are covered. To preserve access for a background process, run `chariox access cover --pid <its pid>` from the approved agent's or the owner's agent's shell immediately after starting it, while that grant still reaches it; cover cannot recover access after ancestry is lost.",
             Self::Ended => "Access ended. Run `chariox access request --no-wait` if you still need access.",
             Self::EndedExpired => "Access expired. Run `chariox access request --no-wait` to continue.",
             Self::EndedHolderExited => "Access ended when its program exited. Run `chariox access request --no-wait` from the current program.",
@@ -345,7 +350,7 @@ impl Refusal {
             Self::HolderOutside => "That pid is not this process or one of its OS ancestors: `chariox access status` reports only your own access. Run it without --holder-pid.",
             Self::LocalOnly => "This only works on the kernel that holds its authority: run it on the owner's enrolled kernel directly, not through another kernel.",
             Self::AgentUnavailable => "This process is outside a dedicated agent run of the kernel owner. Run `chariox access request --no-wait` from that agent’s shell.",
-            Self::HolderUnavailable => "The kernel cannot tell which program should hold access: this program has no running parent to hold it, or it runs in a sandbox with no installed Codex, Claude Code or OpenCode. Start it from a shell or agent that keeps running, or pass --holder-pid with the host pid of the program that should hold access.",
+            Self::HolderUnavailable => "The kernel cannot tell which program should hold access: this program has no running parent to hold it, or it runs in a sandbox with no installed Codex, Claude Code, OpenCode or Antigravity. Start it from a shell or agent that keeps running, or pass --holder-pid with the host pid of the program that should hold access.",
         }
     }
 

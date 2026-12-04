@@ -477,7 +477,8 @@ fn a02_uncertain_attempt_blocks_fifo_ack_never_repairs_it_and_settlement_sends_i
             agent: "parent".into(),
             sequence: e.sequence,
             handled: true,
-            now: 11
+            now: 11,
+            reader: None,
         })
         .is_err());
     assert!(f
@@ -550,6 +551,7 @@ fn a02_stale_owner_and_foreign_ack_are_denied() {
             task: "p".into(),
             revision: 0,
             resume: true,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now: 2
         })
         .is_err());
@@ -570,7 +572,8 @@ fn a02_stale_owner_and_foreign_ack_are_denied() {
             agent: "parent".into(),
             sequence: e.sequence,
             handled: true,
-            now: 3
+            now: 3,
+            reader: None,
         })
         .is_err());
 }
@@ -1235,6 +1238,7 @@ fn a02_corrupt_source_is_quarantined_without_poisoning_other_tasks() {
             task: "p".into(),
             revision: blocked.blocked_revision,
             resume: true,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now: 20,
         })
         .is_err());
@@ -1242,6 +1246,7 @@ fn a02_corrupt_source_is_quarantined_without_poisoning_other_tasks() {
         task: "p".into(),
         revision: blocked.blocked_revision,
         resume: false,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
         now: 20,
     });
     assert_eq!(
@@ -1418,6 +1423,7 @@ fn a02_steered_request_settles_once_after_late_exact_acceptance() {
         room: "room".into(),
         agent: "child".into(),
         sequences: vec![event.sequence],
+        reader: None,
     });
     f.apply(Operation::Settle {
         room: "room".into(),
@@ -1458,6 +1464,7 @@ fn a02_steered_request_settles_once_after_late_exact_acceptance() {
         sequence: reply[0].sequence,
         handled: true,
         now: 7,
+        reader: None,
     });
     let tasks = f.store.agent_tasks(Some("room"), Some("parent")).unwrap();
     let sender = tasks.iter().find(|t| t.task_id == "p").unwrap();
@@ -2956,6 +2963,7 @@ fn a02_security_g11_workflow_run_receipt_reconciles_fast_and_late_completion() {
             sequence: event.sequence,
             handled: true,
             now: 3,
+            reader: None,
         });
         f.settle("p", true);
         assert_eq!(f.task().state, ExecutionState::Done);
@@ -3135,6 +3143,7 @@ fn a02_requested_reply_survives_deferred_and_rejected_idle_delivery() {
             sequence: replies[0].sequence,
             handled: true,
             now: 9,
+            reader: None,
         });
         assert_eq!(f.task().obligations[0].status, "satisfied");
         f.apply(Operation::SourceOutcome {
@@ -3295,6 +3304,7 @@ fn a12_expired_completion_receipt_can_settle_matching_goal_after_pause() {
             sequence: event.sequence,
             handled: true,
             now: 5,
+            reader: None,
         });
         let after = f.task();
         assert_eq!(
@@ -3347,6 +3357,7 @@ fn a12_expired_message_or_unhandled_ack_never_revives_delivery() {
             sequence: event.sequence,
             handled,
             now: 5,
+            reader: None,
         });
     }
     assert_eq!(f.task(), before);
@@ -3380,6 +3391,7 @@ fn a12_expired_message_or_unhandled_ack_never_revives_delivery() {
         sequence: e.sequence,
         handled: false,
         now: 7,
+        reader: None,
     });
     assert_eq!(f.task().obligations[0].status, "settling");
 }
@@ -3651,7 +3663,7 @@ fn a_stale_origin_prompt_error_names_the_turn_context_to_use() {
         })
         .unwrap_err();
     assert!(
-        error.to_string().contains("<chariox-task-context>"),
+        error.to_string().contains("<chariox-work-context>"),
         "{error}"
     );
 }
@@ -3682,7 +3694,7 @@ fn a02_message_turn_yielding_on_the_earlier_wait_is_told_to_finish() {
         })
         .unwrap_err()
         .to_string();
-    assert!(error.contains("earlier task is still waiting"), "{error}");
+    assert!(error.contains("earlier turn is still waiting"), "{error}");
     assert_eq!(
         f.task().state,
         ExecutionState::Waiting,
@@ -4319,4 +4331,49 @@ fn a_wait_without_a_deadline_times_out_after_the_default_and_wakes() {
     };
     assert!(!timed_out(1 + DEFAULT_WAIT_TIMEOUT_MS));
     assert!(timed_out(2 + DEFAULT_WAIT_TIMEOUT_MS));
+}
+
+/// Review 1868 P2 #4: a cancellation notice a kernel stored before the 1023 rename (`task_cancelled`, `cancelled_task_id`)
+/// is still the passive notice of the next turn after the hot reload, under the new words, and never a wake.
+#[test]
+fn a_cancellation_notice_stored_before_the_rename_stays_passive_after_a_reload() {
+    let f = Fixture::new();
+    let mut stored = serde_json::to_value(super::occurrence(
+        "room",
+        "parent",
+        "owner",
+        "task-cancelled-old",
+        "task_cancelled",
+        serde_json::json!({"cancelled_task_id": "old", "reason": "stopped by the owner"}),
+    ))
+    .unwrap();
+    stored["kind"] = "task_cancelled".into();
+    let db = rusqlite::Connection::open(f.root.join("state.sqlite")).unwrap();
+    // A stored row's payload names its own sequence, as the kernel writes it.
+    let sequence: i64 = db
+        .query_row(
+            "SELECT COALESCE(MAX(sequence),0)+1 FROM agent_inbox",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    stored["sequence"] = sequence.into();
+    db.execute(
+        "INSERT INTO agent_inbox(sequence,room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,'room','parent','owner','task-cancelled-old',?2)",
+        rusqlite::params![sequence, stored.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let reopened = DurableKernelStateStore::open(f.root.join("state.sqlite")).unwrap();
+    let notices = reopened
+        .agent_task_cancellation_notices("room", "parent")
+        .unwrap();
+    assert_eq!(
+        notices.len(),
+        1,
+        "the old notice is still the next turn's passive notice"
+    );
+    assert_eq!(notices[0].kind, "work_cancelled");
+    assert_eq!(notices[0].payload["cancelled_work_id"], "old");
+    assert!(notices[0].payload.get("cancelled_task_id").is_none());
 }

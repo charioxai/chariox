@@ -302,3 +302,187 @@ fn room_admission_admits_the_settings_command() {
             .is_ok()
     );
 }
+
+#[test]
+fn row275_agent_move_parses_remote_and_local_requests_and_rejects_self_or_invalid_flags() {
+    let parent = agent("parent", None);
+    let child = agent("child", Some("parent"));
+    let agents = [parent.clone(), child.clone()];
+    let s = session();
+    let parse = |args: &[&str]| {
+        let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        super::request::meta_agent_request(&s, &parent, &owned, &agents, true)
+    };
+
+    let remote = parse(&["move", "child", "--kernel", "boat-small-1"]).expect("move to kernel");
+    assert!(matches!(
+        remote,
+        crate::local::LocalDaemonRequest::MoveAgentToRemote(req)
+            if req.session_id == s.id() && req.agent_ref == "child" && req.machine_ref == "boat-small-1"
+    ));
+
+    let remote_machine =
+        parse(&["move", "child", "--machine", "hetzner-1"]).expect("move to machine");
+    assert!(matches!(
+        remote_machine,
+        crate::local::LocalDaemonRequest::MoveAgentToRemote(req)
+            if req.agent_ref == "child" && req.machine_ref == "hetzner-1"
+    ));
+
+    let local = parse(&["move", "child", "--local"]).expect("return to local");
+    assert!(matches!(
+        local,
+        crate::local::LocalDaemonRequest::MoveAgentToLocal(req)
+            if req.session_id == s.id() && req.agent_ref == "child" && !req.abort_pending
+    ));
+
+    let abort =
+        parse(&["move", "child", "--local", "--abort-pending"]).expect("abort pending move");
+    assert!(matches!(
+        abort,
+        crate::local::LocalDaemonRequest::MoveAgentToLocal(req)
+            if req.agent_ref == "child" && req.abort_pending
+    ));
+
+    assert!(
+        parse(&["move", "parent", "--kernel", "boat-1"]).is_err(),
+        "self-move refused"
+    );
+    assert!(
+        parse(&["move", "child"]).is_err(),
+        "missing destination refused"
+    );
+    assert!(
+        parse(&["move", "child", "--kernel", "boat-1", "--local"]).is_err(),
+        "conflicting destination flags refused"
+    );
+    assert!(
+        parse(&["move", "child", "--kernel", "boat-1", "--abort-pending"]).is_err(),
+        "abort-pending with --kernel refused"
+    );
+    assert!(
+        parse(&["move", "child", "--kernel"]).is_err(),
+        "missing kernel value refused"
+    );
+    assert!(
+        parse(&["move", "child", "--kernel", "--local"]).is_err(),
+        "option token in --kernel value slot refused"
+    );
+    assert!(
+        parse(&["move", "child", "--machine", "--abort-pending"]).is_err(),
+        "option token in --machine value slot refused"
+    );
+    assert!(
+        parse(&["move", "child", "--kernel", "-x"]).is_err(),
+        "short option token in machine value slot refused"
+    );
+}
+
+#[test]
+fn row275_agent_move_response_distinguishes_queued_and_completed_moves() {
+    let controller = agent("controller", None);
+    let mut child = agent("child", Some("controller"));
+
+    // 1. Queued remote move (busy child)
+    child.set_agent_move(Some(crate::agent_move::AgentMoveStatus::new(
+        Some("boat-1".to_string()),
+        crate::agent_move::AgentMoveStage::WaitingForTurn,
+    )));
+    let queued_remote = super::result::meta_command_success_result(
+        "agent move child --kernel boat-1",
+        &crate::local::LocalDaemonResponse::AgentMovedToRemote {
+            agent: child.clone(),
+        },
+        &controller,
+        true,
+    );
+    assert_eq!(queued_remote.payload["response"]["type"], "AgentMoveQueued");
+    assert_eq!(
+        queued_remote.payload["response"]["status"],
+        "waiting_for_turn"
+    );
+    assert_eq!(queued_remote.payload["response"]["destination"], "boat-1");
+    assert_eq!(
+        queued_remote.payload["response"]["agent_move"]["state"],
+        "waiting_for_turn"
+    );
+
+    // 2. Completed remote move
+    child.set_agent_move(None);
+    child.set_remote_execution(Some(crate::agent::RemoteAgentBinding {
+        worker_kernel_id: "kernel-boat-1".to_string(),
+        worker_machine_id: "boat-1".to_string(),
+        execution_lease_id: "lease-1".to_string(),
+        leased_agent_id: "leased-1".to_string(),
+        active_worker_provider_run_id: None,
+        relay_url: None,
+        relay_token: None,
+        relay_peer_protocol_version: None,
+        worker_worktree_id: Some("/work".to_string()),
+    }));
+    let done_remote = super::result::meta_command_success_result(
+        "agent move child --kernel boat-1",
+        &crate::local::LocalDaemonResponse::AgentMovedToRemote {
+            agent: child.clone(),
+        },
+        &controller,
+        true,
+    );
+    assert_eq!(
+        done_remote.payload["response"]["type"],
+        "AgentMovedToRemote"
+    );
+    assert_eq!(done_remote.payload["response"]["status"], "completed");
+    assert_eq!(done_remote.payload["response"]["destination"], "boat-1");
+    assert!(done_remote.payload["response"]["agent_move"].is_null());
+
+    // 3. Queued local return
+    child.set_agent_move(Some(crate::agent_move::AgentMoveStatus::new(
+        None,
+        crate::agent_move::AgentMoveStage::WaitingForTurn,
+    )));
+    let queued_local = super::result::meta_command_success_result(
+        "agent move child --local",
+        &crate::local::LocalDaemonResponse::AgentMovedToLocal {
+            agent: child.clone(),
+        },
+        &controller,
+        true,
+    );
+    assert_eq!(queued_local.payload["response"]["type"], "AgentMoveQueued");
+    assert_eq!(
+        queued_local.payload["response"]["status"],
+        "waiting_for_turn"
+    );
+    assert_eq!(queued_local.payload["response"]["destination"], "local");
+    assert_eq!(
+        queued_local.payload["response"]["agent_move"]["state"],
+        "waiting_for_turn"
+    );
+
+    // 4. Completed local return
+    child.set_agent_move(None);
+    child.set_remote_execution(None);
+    let done_local = super::result::meta_command_success_result(
+        "agent move child --local",
+        &crate::local::LocalDaemonResponse::AgentMovedToLocal {
+            agent: child.clone(),
+        },
+        &controller,
+        true,
+    );
+    assert_eq!(done_local.payload["response"]["type"], "AgentMovedToLocal");
+    assert_eq!(done_local.payload["response"]["status"], "completed");
+    assert_eq!(done_local.payload["response"]["destination"], "local");
+    assert!(done_local.payload["response"]["agent_move"].is_null());
+
+    // 5. Aborted move
+    let aborted = super::result::meta_command_success_result(
+        "agent move child --local --abort-pending",
+        &crate::local::LocalDaemonResponse::AgentMoveAborted { agent: child },
+        &controller,
+        true,
+    );
+    assert_eq!(aborted.payload["response"]["type"], "AgentMoveAborted");
+    assert_eq!(aborted.payload["response"]["status"], "aborted");
+}

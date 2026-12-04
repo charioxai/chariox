@@ -7,6 +7,7 @@ export type ReportPaneSettingsRequest = {
   readonly agent_id: string
   readonly model?: string
   readonly effort?: string | null
+  readonly service_tier?: string | null
   readonly execution_mode?: "build" | "plan"
   readonly permission_level?: "required" | "yolo"
 }
@@ -27,6 +28,7 @@ export type PaneFeed = {
     readonly account: string | null
     readonly model: string | null
     readonly effort: string | null
+    readonly service_tier?: string | null
     readonly execution_mode: "build" | "plan"
     readonly permission_level: "required" | "yolo"
   }

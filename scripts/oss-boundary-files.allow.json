@@ -92,10 +92,6 @@
     "why": "publisher metadata of the dummy event generator, an identifier and not a service endpoint"
   },
   {
-    "path": "examples/apps/univer/scripts/drill-view.mjs",
-    "why": "sample spreadsheet data with a \"Price\" column"
-  },
-  {
     "path": "packages/kernel-client/src/kernel-types-provider.ts",
     "why": "AI provider account billing class type, observed from the provider tool"
   },

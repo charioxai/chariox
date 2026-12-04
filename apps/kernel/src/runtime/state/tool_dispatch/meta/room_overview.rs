@@ -36,6 +36,7 @@ impl KernelRuntimeState {
             .agent_tasks(Some(session.id()), None)?
             .into_iter()
             .filter(|task| visible_ids.contains(task.agent_id.as_str()))
+            .map(crate::durable_state::agent_lifecycle::AgentWork)
             .collect::<Vec<_>>();
         Ok(RuntimeToolResult {
             ok: true,
@@ -45,7 +46,7 @@ impl KernelRuntimeState {
                 "workflows": if include_workflows { session.workflows().to_vec() } else { Vec::new() },
                 "workflow_runs": workflow_runs,
                 "activity": activity,
-                "agent_tasks": tasks,
+                "agent_work": tasks,
                 "pending_interactions": session.active_interactions().iter().filter(|interaction| {
                     !interaction.provider_login_is_human_only()
                         && interaction.agent_id().map_or(agent.owner_user_id() == session.owner_user_id(), |id| visible_ids.contains(id))

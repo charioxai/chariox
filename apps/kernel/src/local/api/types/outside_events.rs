@@ -75,7 +75,8 @@ pub struct AckEventsRequest {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventRefs {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Local 1023 (row 816): the work the event is about.
+    #[serde(default, rename = "work_id", skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -91,7 +92,13 @@ pub enum OutsideEventValue {
     Agent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_state: Option<EventRunState>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Local 1023 (row 816): `work_state`, finished work `completed`.
+        #[serde(
+            default,
+            rename = "work_state",
+            skip_serializing_if = "Option::is_none",
+            with = "crate::durable_state::agent_lifecycle::work_state_wire"
+        )]
         task_state: Option<crate::durable_state::agent_lifecycle::ExecutionState>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,

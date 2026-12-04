@@ -10,7 +10,7 @@ import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs
 assert(process.env.MIRROR_LAB_NODE_MODULES && path.isAbsolute(process.env.MIRROR_LAB_NODE_MODULES));
 const { chromium } = createRequire(path.join(process.env.MIRROR_LAB_NODE_MODULES, 'x.js'))('playwright-core');
 const launch = () => chromium.launch({ executablePath: process.env.MIRROR_LAB_CHROME ?? '/opt/google/chrome/chrome', headless: true });
-const whole = readFileSync(new URL('../../../../examples/apps/excalidraw/assets/LiberationSans-Regular.woff2', import.meta.url));
+const whole = readFileSync(new URL('./fixtures/fonts/LiberationSans-Regular.woff2', import.meta.url));
 const code = text => [...text].map(char => char.codePointAt(0));
 
 test('MIRROR-P2-FONTS-SUBSET: Chromium loads the subset and measures the page text exactly as the whole face', async () => {

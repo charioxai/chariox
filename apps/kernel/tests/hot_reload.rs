@@ -2786,14 +2786,21 @@ fn codex_turn_across_a_hot_reload(
 }
 
 /// The fake Codex app-servers started for anything but the kernel's usage
-/// timer (989de4d0cd) and model discovery, which only read rate limits, usage
-/// and the model list.
+/// timer (989de4d0cd) and model discovery: its account endpoint, which the fake
+/// marks as launched for no provider run before any request reaches it, and
+/// which only reads rate limits, usage, the account and the model list. Every
+/// other start counts, whether or not anything ever called it.
 fn app_servers_beyond_usage_reads(record: &Path) -> Vec<String> {
     let calls = lines(&record.join("calls"));
     lines(&record.join("starts"))
         .into_iter()
         .filter(|start| {
-            let pid = start.trim_start_matches("app-server ");
+            let Some(pid) = start
+                .strip_prefix("app-server ")
+                .and_then(|start| start.strip_suffix(" for=account-reads"))
+            else {
+                return true;
+            };
             let methods: Vec<&str> = calls
                 .iter()
                 .filter_map(|call| call.split_once(' '))
@@ -2812,7 +2819,7 @@ fn app_servers_beyond_usage_reads(record: &Path) -> Vec<String> {
                         | "model/list"
                 )
             };
-            !(!methods.is_empty() && methods.iter().all(read_only))
+            !methods.iter().all(read_only)
         })
         .collect()
 }
@@ -2947,7 +2954,7 @@ fn a_watched_process_still_wakes_its_agent_after_a_hot_reload() {
             "watch",
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "chariox.events.process", "arguments": {
-                    "task_id": turn, "origin_prompt_id": turn,
+                    "work_id": turn, "origin_prompt_id": turn,
                     "label": "build", "argv": ["sh", "-c", "echo before; sleep 20; echo after; exit 7"]}}}),
         )
         .await;
@@ -2992,7 +2999,7 @@ fn a_watched_process_still_wakes_its_agent_after_a_hot_reload() {
                 &format!("wakes-{round}"),
                 json!({"jsonrpc": "2.0", "id": 100 + round, "method": "tools/call",
                     "params": {"name": "chariox.events.wakes",
-                        "arguments": {"task_id": turn, "origin_prompt_id": turn}}}),
+                        "arguments": {"work_id": turn, "origin_prompt_id": turn}}}),
             )
             .await;
             let text = listed["result"]["content"][0]["text"].as_str().unwrap_or_default();

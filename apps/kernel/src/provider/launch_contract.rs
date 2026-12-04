@@ -32,7 +32,8 @@ pub(super) fn default_provider_owner_user_id() -> String {
     DEFAULT_LOCAL_USER_ID.to_string()
 }
 
-const EXTERNAL_PROVIDER_SESSION_PROVIDERS: &[&str] = &["codex", "claude", "opencode"];
+const EXTERNAL_PROVIDER_SESSION_PROVIDERS: &[&str] =
+    &["codex", "claude", "opencode", "antigravity"];
 
 pub fn external_provider_session_providers() -> &'static [&'static str] {
     EXTERNAL_PROVIDER_SESSION_PROVIDERS
@@ -78,6 +79,10 @@ pub fn normalize_provider_resume_model(provider: &str, model: &str) -> String {
             .strip_prefix("codex/")
             .unwrap_or(trimmed)
             .to_string(),
+        "antigravity" => trimmed
+            .strip_prefix("antigravity/")
+            .unwrap_or(trimmed)
+            .to_string(),
         _ => trimmed.to_string(),
     }
 }
@@ -87,6 +92,9 @@ pub fn provider_resume_failure_notice(provider: &str, provider_session_id: &str)
         "codex" => Some(format!(
             "Codex resume thread `{provider_session_id}` is no longer available. Chariox cleared it from the agent profile so the next prompt can start a new durable Codex thread."
         )),
+        "antigravity" => Some(format!(
+            "Antigravity resume session `{provider_session_id}` is no longer available. Chariox cleared it from the agent profile so the next prompt can start a new Antigravity session."
+        )),
         _ => None,
     }
 }
@@ -94,7 +102,7 @@ pub fn provider_resume_failure_notice(provider: &str, provider_session_id: &str)
 pub fn provider_uses_inferred_runtime_mcp_binding(provider: &str) -> bool {
     matches!(
         provider.trim().to_ascii_lowercase().as_str(),
-        "claude" | "codex" | "opencode"
+        "claude" | "codex" | "opencode" | "antigravity"
     )
 }
 
@@ -148,6 +156,8 @@ pub struct ProviderResumeState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    antigravity_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     required_native_session: Option<super::RequiredNativeSession>,
 }
 
@@ -156,6 +166,7 @@ impl ProviderResumeState {
         self.opencode_session_id.is_none()
             && self.codex_thread_id.is_none()
             && self.claude_session_id.is_none()
+            && self.antigravity_session_id.is_none()
             && self.required_native_session.is_none()
     }
 
@@ -214,6 +225,12 @@ impl ProviderResumeState {
         state
     }
 
+    pub fn from_antigravity_session_id(session_id: impl Into<String>) -> Self {
+        let mut state = Self::default();
+        state.set_antigravity_session_id(session_id);
+        state
+    }
+
     pub fn opencode_session_id(&self) -> Option<&str> {
         self.opencode_session_id.as_deref()
     }
@@ -226,11 +243,16 @@ impl ProviderResumeState {
         self.claude_session_id.as_deref()
     }
 
+    pub fn antigravity_session_id(&self) -> Option<&str> {
+        self.antigravity_session_id.as_deref()
+    }
+
     pub fn provider_session_id(&self, provider: &str) -> Option<&str> {
         match provider.trim().to_ascii_lowercase().as_str() {
             "codex" => self.codex_thread_id(),
             "opencode" => self.opencode_session_id(),
             "claude" => self.claude_session_id(),
+            "antigravity" => self.antigravity_session_id(),
             _ => None,
         }
     }
@@ -247,6 +269,10 @@ impl ProviderResumeState {
         self.claude_session_id = Some(session_id.into());
     }
 
+    pub fn set_antigravity_session_id(&mut self, session_id: impl Into<String>) {
+        self.antigravity_session_id = Some(session_id.into());
+    }
+
     pub(crate) fn set_provider_session_id(
         &mut self,
         provider: &str,
@@ -257,6 +283,7 @@ impl ProviderResumeState {
             "codex" => self.set_codex_thread_id(session_id),
             "opencode" => self.set_opencode_session_id(session_id),
             "claude" => self.set_claude_session_id(session_id),
+            "antigravity" => self.set_antigravity_session_id(session_id),
             _ => return false,
         }
         true
@@ -267,6 +294,7 @@ impl ProviderResumeState {
             opencode_session_id: None,
             codex_thread_id: self.codex_thread_id.clone(),
             claude_session_id: self.claude_session_id.clone(),
+            antigravity_session_id: self.antigravity_session_id.clone(),
             required_native_session: self.required_without_provider("opencode"),
         }
     }
@@ -276,6 +304,7 @@ impl ProviderResumeState {
             opencode_session_id: self.opencode_session_id.clone(),
             codex_thread_id: None,
             claude_session_id: self.claude_session_id.clone(),
+            antigravity_session_id: self.antigravity_session_id.clone(),
             required_native_session: self.required_without_provider("codex"),
         }
     }
@@ -285,7 +314,18 @@ impl ProviderResumeState {
             opencode_session_id: self.opencode_session_id.clone(),
             codex_thread_id: self.codex_thread_id.clone(),
             claude_session_id: None,
+            antigravity_session_id: self.antigravity_session_id.clone(),
             required_native_session: self.required_without_provider("claude"),
+        }
+    }
+
+    pub fn without_antigravity_session_id(&self) -> Self {
+        Self {
+            opencode_session_id: self.opencode_session_id.clone(),
+            codex_thread_id: self.codex_thread_id.clone(),
+            claude_session_id: self.claude_session_id.clone(),
+            antigravity_session_id: None,
+            required_native_session: self.required_without_provider("antigravity"),
         }
     }
 
@@ -294,6 +334,7 @@ impl ProviderResumeState {
             "codex" => self.without_codex_thread_id(),
             "opencode" => self.without_opencode_session_id(),
             "claude" => self.without_claude_session_id(),
+            "antigravity" => self.without_antigravity_session_id(),
             _ => self.clone(),
         }
     }
@@ -338,6 +379,9 @@ impl ProviderResumeState {
             ("codex", "codex_thread_resume" | "thread/resume") => {
                 Some(self.without_provider_session_id(provider))
             }
+            ("antigravity", "antigravity_session_not_found") => {
+                Some(self.without_provider_session_id(provider))
+            }
             ("opencode", "provider_stream/network_error") => {
                 Some(self.without_provider_session_id(provider))
             }
@@ -354,6 +398,7 @@ impl ProviderResumeState {
             required_native_session: self.required_native_session.clone(),
             codex_thread_id: self.codex_thread_id.clone(),
             claude_session_id: self.claude_session_id.clone(),
+            antigravity_session_id: self.antigravity_session_id.clone(),
         }
     }
 
@@ -365,6 +410,7 @@ impl ProviderResumeState {
             "codex" => Self::from_codex_thread_id(provider_session_id),
             "opencode" => Self::from_opencode_session_id(provider_session_id),
             "claude" => Self::from_claude_session_id(provider_session_id),
+            "antigravity" => Self::from_antigravity_session_id(provider_session_id),
             _ => Self::default(),
         }
     }
@@ -379,6 +425,9 @@ impl ProviderResumeState {
         }
         if let Some(provider_session_id) = self.opencode_session_id() {
             sessions.push(("opencode", provider_session_id));
+        }
+        if let Some(provider_session_id) = self.antigravity_session_id() {
+            sessions.push(("antigravity", provider_session_id));
         }
         sessions
     }
@@ -538,6 +587,8 @@ pub struct LaunchProviderRequest {
     pub account_profile: String,
     pub model: String,
     pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     pub working_directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_live_sync_roots: Vec<PathBuf>,
@@ -585,6 +636,10 @@ pub struct LaunchProviderRequest {
     /// Kernel-supplied local endpoint for the agent CLI. It grants no authority on its own.
     #[serde(skip)]
     pub(crate) local_access_socket: Option<PathBuf>,
+    /// A process given a kernel credential (a job) runs `chariox` by name, so its
+    /// namespace gets the command, read-only, wherever the command is installed.
+    #[serde(skip)]
+    pub(crate) chariox_command: bool,
     #[serde(
         default,
         skip_serializing_if = "ProviderWriteAccessMode::is_unrestricted"
@@ -772,6 +827,7 @@ impl LaunchProviderRequest {
             account_profile: account_profile.into(),
             model: model.into(),
             variant: None,
+            service_tier: None,
             working_directory: None,
             workspace_live_sync_roots: Vec::new(),
             skill_cache_roots: Vec::new(),
@@ -788,6 +844,7 @@ impl LaunchProviderRequest {
             project_environment_revision: None,
             preparation_environment: None,
             local_access_socket: None,
+            chariox_command: false,
             write_access_mode: ProviderWriteAccessMode::Unrestricted,
             execution_mode: None,
             permission_level: None,
@@ -803,6 +860,14 @@ impl LaunchProviderRequest {
 
     pub fn with_variant(mut self, variant: Option<String>) -> Self {
         self.variant = variant.and_then(|value| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        });
+        self
+    }
+
+    pub fn with_service_tier(mut self, service_tier: Option<String>) -> Self {
+        self.service_tier = service_tier.and_then(|value| {
             let value = value.trim();
             (!value.is_empty()).then(|| value.to_string())
         });
@@ -1021,6 +1086,7 @@ impl LaunchProviderRequest {
             && run.account_profile() == self.account_profile
             && run.model() == self.model
             && run.variant() == self.variant.as_deref()
+            && run.service_tier() == self.service_tier.as_deref()
             && run.client_interface() == self.client_interface
             && run.working_directory() == self.working_directory.as_ref()
             && run.write_access_mode() == self.write_access_mode

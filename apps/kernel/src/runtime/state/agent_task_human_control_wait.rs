@@ -117,7 +117,7 @@ impl KernelRuntimeState {
                     .terminal_stream
                     .notify_terminal_projection_change(&task.room_id);
             }
-            let id = format!("task-blocked-{}-{}", task.task_id, task.blocked_revision);
+            let id = format!("work-blocked-{}-{}", task.task_id, task.blocked_revision);
             let _ = self.timeout_runtime_interaction(&task.room_id, &id).await;
             return true;
         }

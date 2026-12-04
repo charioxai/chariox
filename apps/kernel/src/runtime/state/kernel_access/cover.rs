@@ -32,15 +32,24 @@ impl KernelRuntimeState {
             .map_err(Refusal::error)?
             .into_iter()
             .find(|grant| bound.is_none_or(|id| id == grant.summary.grant_id))
-            .map(|grant| grant.summary.grant_id)
-            .ok_or_else(|| {
-                match self.access_end_for(peer) {
-                    Some(ended) => ended,
-                    None if bound.is_some() => Refusal::Ended,
-                    None => Refusal::NotCovered,
+            .map(|grant| grant.summary.grant_id);
+        // The owner's agent holds no grant: its own access covers what it started (row 776).
+        if grant.is_none() && bound.is_none_or(|id| id.starts_with(super::reach::REACH_PREFIX)) {
+            if let Ok(reach) = self.reach_for_peer(peer) {
+                if bound.is_none_or(|id| id == reach.id) {
+                    let process = self.cover_agent_process(&reach.run_id, request)?;
+                    return Ok((reach.id, process));
                 }
-                .error()
-            })?;
+            }
+        }
+        let grant = grant.ok_or_else(|| {
+            match self.access_end_for(peer) {
+                Some(ended) => ended,
+                None if bound.is_some() => Refusal::Ended,
+                None => Refusal::NotCovered,
+            }
+            .error()
+        })?;
         let (target, _) = process::inspect(request.pid).map_err(|error| {
             // Another user's process exists but is outside what any grant reaches.
             match error.kind() {

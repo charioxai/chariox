@@ -260,9 +260,9 @@ function renderFooter(
     ? options.metaagentTasks.find((entry) => entry.metaagent_id === agent.id) ?? null
     : null
   renderTaskParts(state.taskParts, task)
-  const goals = options.session?.agent_tasks?.filter((task) => task.goal && task.agent_id === agent?.id) ?? []
+  const goals = options.session?.agent_work?.filter((task) => task.goal && task.agent_id === agent?.id) ?? []
   const goalStatus = agent && options.session && goals.length
-    ? sessionAgentTaskStatus({ ...options.session, agent_tasks: goals }, agent.id) : null
+    ? sessionAgentTaskStatus({ ...options.session, agent_work: goals }, agent.id) : null
   if (state.goalText) {
     state.goalText.visible = Boolean(goalStatus)
     state.goalText.content = goalStatus?.label ?? ""

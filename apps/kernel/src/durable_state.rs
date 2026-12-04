@@ -66,7 +66,8 @@ mod owner_view;
 mod person_inbox;
 pub(crate) use decision_holders::StoredDecisionHolder;
 pub(crate) use person_inbox::{
-    PersonInboxState, StoredNotice, WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
+    PersonInboxState, StoredNotice, CLOUD_MACHINE_NOTICE_PREFIX, RETENTION_MS,
+    WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
 };
 mod event_connection_imports;
 pub(crate) use event_connection_imports::{
@@ -1602,6 +1603,11 @@ impl DurableKernelStateStore {
     #[cfg(test)]
     pub(crate) fn writer_requests_received(&self) -> u64 {
         self.writer.health.received.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_writer_fatal_for_test(&self, fatal: bool) {
+        self.writer.health.fatal.store(fatal, Ordering::Release);
     }
 
     fn lock_connection(

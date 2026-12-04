@@ -18,9 +18,11 @@ mod session_state_projection;
 mod test_support;
 mod transport_health;
 
+#[cfg(test)]
+pub(crate) use agent_liveness::ChildAgent;
 pub(crate) use agent_liveness::{
-    agent_state_label, annotate_cards, annotate_waits, silent_agents, SourceLabels, YieldedSources,
-    STALLED_AFTER_MS,
+    agent_state_label, annotate_cards, annotate_waits, annotate_worker_waits, silent_agents,
+    AwaitedWorker, SourceLabels, YieldedSources, STALLED_AFTER_MS,
 };
 pub use agent_liveness::{
     AgentLiveness, AgentWaitEvent, AgentWaitKind, AgentWaitingOn, SilentAgentHealth,
@@ -40,7 +42,8 @@ pub use daemon_health_model::{
     WorkspaceLiveSyncManagedModeHealthSnapshot, WorktreeClaimSnapshot,
 };
 pub(crate) use provider_projection::{
-    ProviderCatalogProjectionStore, ProviderProcessProjectionStore, ProviderRunProjectionStore,
+    FailureKept, ProviderCatalogProjectionStore, ProviderProcessProjectionStore,
+    ProviderRunProjectionStore,
 };
 pub(crate) use queued_prompt_controls::queued_prompt_controls_projection;
 pub use queued_prompt_controls::AgentQueuedPromptControlProjection;

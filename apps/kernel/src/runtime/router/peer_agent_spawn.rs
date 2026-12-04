@@ -132,6 +132,7 @@ impl CommandRouter {
             account_profile,
             model,
             effort,
+            service_tier: None,
             execution_mode: Some(execution_mode.unwrap_or(limit.mode).lower(limit.mode)),
             permission_level: Some(
                 permission_level

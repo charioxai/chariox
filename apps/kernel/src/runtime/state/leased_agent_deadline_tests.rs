@@ -194,6 +194,7 @@ async fn a_leased_prompt_that_arrives_after_the_deadline_starts_nothing() {
                 account_profile: leased.account_profile.clone(),
                 model: leased.model.clone(),
                 effort: leased.effort.clone(),
+                service_tier: None,
             },
             None,
             "one more thing",

@@ -102,14 +102,22 @@ pub(crate) const KILLABLE_SHELL_PREFIX: &str = concat!(
 );
 
 /// Replaces this program with `command`, keeping the PID, with `inherited`
-/// left open. On Linux it runs on the spawn owner thread: parent-death signals
-/// follow the spawning thread, and only the calling thread survives `exec`.
-/// Returns only when `exec` failed.
+/// left open, unless `stopped` says otherwise once the owner runs it. On Linux
+/// it runs on the spawn owner thread: parent-death signals follow the spawning
+/// thread, and only the calling thread survives `exec`. Returns why `exec`
+/// failed, or `None` when it was stopped.
 #[cfg(unix)]
-pub(crate) fn exec_in_place(mut command: Command, inherited: Vec<i32>) -> io::Error {
+pub(crate) fn exec_in_place(
+    mut command: Command,
+    inherited: Vec<i32>,
+    stopped: fn() -> bool,
+) -> Option<io::Error> {
     use std::os::unix::process::CommandExt;
     let result = on_owner(
         move || {
+            if stopped() {
+                return Ok(());
+            }
             for fd in &inherited {
                 crate::hot_reload::set_close_on_exec(*fd, false);
             }
@@ -121,9 +129,7 @@ pub(crate) fn exec_in_place(mut command: Command, inherited: Vec<i32>) -> io::Er
         },
         |()| {},
     );
-    result
-        .err()
-        .unwrap_or_else(|| io::Error::other("exec returned"))
+    result.err()
 }
 
 pub(crate) fn spawn_pty(
@@ -165,6 +171,23 @@ where
     T: Send + 'static,
 {
     spawn()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+static QUEUED_FOR_TESTS: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, target_os = "linux"))]
+fn lock_queued_for_tests() -> std::sync::MutexGuard<'static, Option<std::sync::mpsc::Sender<()>>> {
+    QUEUED_FOR_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tells `queued` once the next job waits for the owner, so a test can act while it waits.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn notify_next_queued_for_tests(queued: std::sync::mpsc::Sender<()>) {
+    *lock_queued_for_tests() = Some(queued);
 }
 
 #[cfg(target_os = "linux")]
@@ -210,6 +233,10 @@ where
             }
         }))
         .map_err(|_| io::Error::other("process spawn owner disconnected"))?;
+    #[cfg(test)]
+    if let Some(queued) = lock_queued_for_tests().take() {
+        let _ = queued.send(());
+    }
     response
         .recv()
         .map_err(|_| io::Error::other("process spawn owner lost its response"))?

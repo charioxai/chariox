@@ -287,6 +287,8 @@ pub struct PendingAgentProfile {
     pub provider: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     pub account_profile: String,
 }
 
@@ -320,6 +322,11 @@ pub struct AgentInstance {
     provider: String,
     model: Option<String>,
     effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_tier: Option<String>,
+    /// True while an inherited room-default tier is awaiting worker resolution during remote spawn.
+    #[serde(skip)]
+    service_tier_inherited: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_profile: Option<PendingAgentProfile>,
     /// Where the provider compacts the conversation; none leaves the provider's default.
@@ -407,6 +414,8 @@ impl AgentInstance {
             provider: provider.into(),
             model,
             effort,
+            service_tier: None,
+            service_tier_inherited: false,
             pending_profile: None,
             max_context_tokens: None,
             account_profile: None,
@@ -494,8 +503,8 @@ impl AgentInstance {
         self.peer_spawn_limit = limit;
     }
 
-    /// Only spawning and the user-only `SetAgentParent` call this; no agent
-    /// request reaches it.
+    /// Only spawning and `SetAgentParent` (the owner, or an agent with the owner's reach) call
+    /// this.
     pub(crate) fn set_parent_agent(&mut self, parent: Option<AgentRef>) {
         self.parent_agent_id = parent;
     }
@@ -534,6 +543,14 @@ impl AgentInstance {
 
     pub fn effort(&self) -> Option<&str> {
         self.effort.as_deref()
+    }
+
+    pub fn service_tier(&self) -> Option<&str> {
+        self.service_tier.as_deref()
+    }
+
+    pub(crate) fn service_tier_inherited(&self) -> bool {
+        self.service_tier_inherited
     }
 
     pub fn max_context_tokens(&self) -> Option<u64> {
@@ -846,6 +863,18 @@ impl AgentInstance {
 
     pub fn set_effort(&mut self, effort: Option<String>) {
         self.effort = effort;
+    }
+
+    pub fn set_service_tier(&mut self, service_tier: Option<String>) {
+        self.service_tier = service_tier.and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        self.service_tier_inherited = false;
+    }
+
+    pub(crate) fn set_service_tier_inherited(&mut self, inherited: bool) {
+        self.service_tier_inherited = inherited && self.service_tier.is_some();
     }
 
     pub fn set_max_context_tokens(&mut self, max_context_tokens: Option<u64>) {
@@ -1161,6 +1190,10 @@ pub struct CreateAgentRequest {
     pub model: Option<String>,
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(skip)]
+    pub(crate) service_tier_inherited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_profile: Option<String>,
@@ -1185,6 +1218,8 @@ impl CreateAgentRequest {
             provider: provider.into(),
             model: None,
             effort: None,
+            service_tier: None,
+            service_tier_inherited: false,
             max_context_tokens: None,
             account_profile: None,
             execution_mode_override: None,
@@ -1236,6 +1271,18 @@ impl CreateAgentRequest {
 
     pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
         self.effort = Some(effort.into());
+        self
+    }
+
+    pub fn with_service_tier(mut self, service_tier: impl Into<String>) -> Self {
+        let value = service_tier.into();
+        let trimmed = value.trim();
+        self.service_tier = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    pub(crate) fn with_service_tier_inherited(mut self, inherited: bool) -> Self {
+        self.service_tier_inherited = inherited;
         self
     }
 

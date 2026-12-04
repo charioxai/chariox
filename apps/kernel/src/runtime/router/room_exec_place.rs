@@ -88,5 +88,14 @@ impl CommandRouter {
         };
         let names = destinations(kernels, &own_id);
         offer_placement(execs, &placer.requester, &names);
+        // A launch already placed elsewhere and held there is not offered a second placement.
+        for exec in execs.iter_mut() {
+            if self
+                .runtime_state
+                .room_exec_is_placed(session_id, &exec.exec_id)
+            {
+                exec.placeable_on.clear();
+            }
+        }
     }
 }

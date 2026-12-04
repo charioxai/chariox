@@ -102,7 +102,7 @@ async fn card_rules_refused_start_settles_without_an_owner_decision() {
     assert!(
         room.active_interactions()
             .iter()
-            .all(|card| !card.id().starts_with("task-blocked-delivery-")),
+            .all(|card| !card.id().starts_with("work-blocked-delivery-")),
         "the failed receipt already settled the delivery"
     );
     assert_eq!(f.blocked_delivery_tasks(), 0);
@@ -194,6 +194,84 @@ async fn an_interrupted_delivery_before_its_turn_started_is_sent_again_without_a
             .count(),
         1,
         "the same event, not a copy"
+    );
+}
+
+/// Row 746: an unlock card the person left open for an earlier Vault use holds no delivery. A
+/// lost delivery of the idle agent ages out of its window and is sent again.
+#[tokio::test]
+async fn a_vault_card_nobody_waits_on_does_not_hold_a_lost_delivery() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let lost = f.message("lost-while-a-card-is-open", true, false);
+    let store = &f.runtime.owned.durable_state_store;
+    let attempted = crate::session::unix_epoch_ms();
+    store
+        .agent_lifecycle(Operation::Attempt {
+            room: f.room.clone(),
+            agent: f.child.clone(),
+            sequence: lost.sequence,
+            prompt: "lost-prompt".into(),
+            target: None,
+            run: None,
+            now: attempted,
+            work: None,
+            through: lost.sequence,
+        })
+        .unwrap();
+    let card = crate::session::RuntimeInteraction::new(
+        "vault-unlock-left-open",
+        &f.child,
+        crate::session::RuntimeInteractionKind::Choice,
+        crate::session::RuntimeInteractionLevel::Critical,
+        Some("Unlock Chariox Vault".to_string()),
+        "The child needs the Vault.",
+        vec![
+            crate::session::RuntimeInteractionChoice::new("unlock-once", "Once", "once", None)
+                .unlocking_vault(crate::local::VaultUnlockDuration::Once),
+        ],
+        None,
+        None,
+        None,
+    );
+    let _card = f
+        .runtime
+        .create_terminal_credential_interaction(&f.room, card)
+        .unwrap();
+    // The sweep holds the deliveries of an agent it finds waiting for the Vault.
+    assert!(
+        !f.runtime.agent_inbox_waits_for_vault(&f.room, &f.child),
+        "no Vault use of the child waits on the card"
+    );
+    store
+        .agent_lifecycle(Operation::Sweep {
+            now: attempted + 10,
+            busy_recipients: vec![],
+            vault_wait_recipients: f
+                .runtime
+                .agent_inbox_waits_for_vault(&f.room, &f.child)
+                .then(|| (f.room.clone(), f.child.clone()))
+                .into_iter()
+                .collect(),
+            held_work: vec![],
+        })
+        .unwrap();
+    let after_window = attempted + DELIVERY_TIMEOUT_MS + 1;
+    f.runtime
+        .settle_interrupted_deliveries(after_window)
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Sweep {
+            now: after_window,
+            busy_recipients: vec![],
+            vault_wait_recipients: vec![],
+            held_work: vec![],
+        })
+        .unwrap();
+
+    assert_eq!(
+        f.state_of(lost.sequence),
+        "pending",
+        "the lost delivery is sent again, not held for a card nobody waits on"
     );
 }
 

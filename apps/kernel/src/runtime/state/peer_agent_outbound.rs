@@ -166,6 +166,32 @@ pub(crate) struct RoomPeerSpawned {
     pub(crate) follow_registration_id: Option<String>,
 }
 
+/// Another kernel of the owner that a reference named.
+pub(crate) enum PeerKernel {
+    /// A kernel the relay lists live, with the local protocol it registered there with.
+    Live {
+        kernel_id: String,
+        local_protocol: Option<u32>,
+    },
+    /// This slice's provisioned home, which the slice reaches without discovery.
+    SliceHome(String),
+}
+
+impl PeerKernel {
+    fn live(presence: chariox_relay::protocol::RelayKernelPresence) -> Self {
+        Self::Live {
+            kernel_id: presence.kernel_id,
+            local_protocol: presence.local_protocol,
+        }
+    }
+
+    pub(crate) fn kernel_id(&self) -> &str {
+        match self {
+            Self::Live { kernel_id, .. } | Self::SliceHome(kernel_id) => kernel_id,
+        }
+    }
+}
+
 impl KernelRuntimeState {
     /// The other kernel `kernel_ref` names, by id or name as `agent spawn --kernel` takes them,
     /// or by the name of the machine it runs on (`--machine`); `None` when it names this kernel.
@@ -173,6 +199,18 @@ impl KernelRuntimeState {
         &self,
         kernel_ref: &str,
     ) -> Result<Option<String>, DaemonError> {
+        Ok(self
+            .resolve_peer(kernel_ref)
+            .await?
+            .map(|peer| peer.kernel_id().to_owned()))
+    }
+
+    /// The other kernel `kernel_ref` names, as [`Self::resolve_peer_kernel`] finds it, with the
+    /// presence it was found by.
+    pub(crate) async fn resolve_peer(
+        &self,
+        kernel_ref: &str,
+    ) -> Result<Option<PeerKernel>, DaemonError> {
         let kernel_ref = kernel_ref.trim();
         let config = self.owned.config_projection.snapshot();
         if super::session_lifecycle_runtime_state::kernel_ref_matches_local_config(
@@ -185,18 +223,21 @@ impl KernelRuntimeState {
             .slice_home()
             .filter(|home| home.kernel_id == kernel_ref)
         {
-            return Ok(Some(home.kernel_id));
+            return Ok(Some(PeerKernel::SliceHome(home.kernel_id)));
         }
         #[cfg(test)]
         match peer_agent_link_for_tests::resolve(kernel_ref).as_slice() {
             [] => {}
-            [kernel] => return Ok((*kernel != config.daemon_id).then(|| kernel.clone())),
+            [presence] => {
+                return Ok((presence.kernel_id != config.daemon_id)
+                    .then(|| PeerKernel::live(presence.clone())))
+            }
             _ => return Err(ambiguous_machine(kernel_ref)),
         }
         if let Ok(presence) =
             crate::transport::relay_discovery::get_live_kernel(&config, kernel_ref).await
         {
-            return Ok(Some(presence.kernel_id));
+            return Ok(Some(PeerKernel::live(presence)));
         }
         // A machine of the owner names the one kernel it runs.
         let kernels =
@@ -206,7 +247,7 @@ impl KernelRuntimeState {
         match kernels.as_slice() {
             [] => Err(kernel_unreachable(kernel_ref)),
             [kernel] if kernel.kernel_id == config.daemon_id => Ok(None),
-            [kernel] => Ok(Some(kernel.kernel_id.clone())),
+            [kernel] => Ok(Some(PeerKernel::live(kernel.clone()))),
             _ => Err(ambiguous_machine(kernel_ref)),
         }
     }
@@ -768,28 +809,54 @@ pub(crate) mod peer_agent_link_for_tests {
     type Answer = Pin<Box<dyn Future<Output = Result<RelayPeerResponse, DaemonError>> + Send>>;
     pub(crate) type Link = Arc<dyn Fn(String, String, RelayPeerRequest) -> Answer + Send + Sync>;
 
-    static LINKS: LazyLock<Mutex<HashMap<String, (String, Link)>>> =
+    struct Linked {
+        name: String,
+        link: Link,
+        local_protocol: u32,
+    }
+
+    static LINKS: LazyLock<Mutex<HashMap<String, Linked>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
-    /// `kernel` answers under its id and under `name`.
+    /// `kernel` answers under its id and under `name`, and runs this release.
     pub(crate) fn register(kernel: &str, name: &str, link: Link) {
-        LINKS
-            .lock()
-            .unwrap()
-            .insert(kernel.to_string(), (name.to_string(), link));
+        LINKS.lock().unwrap().insert(
+            kernel.to_string(),
+            Linked {
+                name: name.to_string(),
+                link,
+                local_protocol: crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+            },
+        );
+    }
+
+    /// The linked `kernel` advertises `local_protocol`, as an older release does.
+    pub(crate) fn advertise_local_protocol(kernel: &str, local_protocol: u32) {
+        if let Some(linked) = LINKS.lock().unwrap().get_mut(kernel) {
+            linked.local_protocol = local_protocol;
+        }
     }
 
     pub(crate) fn unregister(kernel: &str) {
         LINKS.lock().unwrap().remove(kernel);
     }
 
-    pub(super) fn resolve(kernel_ref: &str) -> Vec<String> {
+    /// The linked kernels `kernel_ref` names, as the relay would list them.
+    pub(super) fn resolve(kernel_ref: &str) -> Vec<chariox_relay::protocol::RelayKernelPresence> {
         LINKS
             .lock()
             .unwrap()
             .iter()
-            .filter(|(id, (name, _))| *id == kernel_ref || name == kernel_ref)
-            .map(|(id, _)| id.clone())
+            .filter(|(id, linked)| *id == kernel_ref || linked.name == kernel_ref)
+            .map(|(id, linked)| {
+                serde_json::from_value(serde_json::json!({
+                    "kernel_id": id,
+                    "machine_id": linked.name,
+                    "public_key": "",
+                    "local_protocol": linked.local_protocol,
+                }))
+                .expect("a presence")
+            })
             .collect()
     }
 
@@ -798,6 +865,6 @@ pub(crate) mod peer_agent_link_for_tests {
             .lock()
             .unwrap()
             .get(kernel)
-            .map(|(_, link)| link.clone())
+            .map(|linked| linked.link.clone())
     }
 }

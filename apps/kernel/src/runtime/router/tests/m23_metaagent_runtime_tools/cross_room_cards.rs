@@ -67,7 +67,9 @@ async fn agents() {
     assert!(agents[0].get("state").is_some());
     assert!(agents[0].get("is_processing").is_some());
     assert!(agents[0].get("active_prompt_id").is_some());
-    assert!(agents[0].get("task").is_some());
+    // Row 816: an agent reads the other Room's work as `work`, named by `work_id`.
+    assert!(agents[0].get("work").is_some());
+    assert!(agents[0].get("task").is_none());
 }
 
 #[test]
@@ -116,7 +118,7 @@ async fn cards() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "7514061fafb470d51b18331c3d8a17b58c8e8e1a8895481d1092e89f118ad54f"
+        "cec46e3ca80974034a843b74e6f244ad88135a57ecbf6209068a49b5dbd85cf2"
     );
 }
 

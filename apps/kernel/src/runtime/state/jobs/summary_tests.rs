@@ -270,3 +270,190 @@ async fn job_summary_own_list_and_status_explain_memory_pressure_and_next_step()
     assert_eq!(list["waiting"][0]["job_id"], id, "{list}");
     assert_eq!(list["waiting"][0]["pressure"]["reason"], "memory");
 }
+
+/// Row 779: a job held for memory is told the room it was held from and what
+/// reserves it, with its own agent's jobs by id, in the sample that held it.
+#[tokio::test]
+async fn a_job_held_for_memory_names_the_room_and_each_reservation_that_took_it() {
+    use crate::runtime::process_resources::size;
+    let (state, run, task, workspace) = tests::fixture().await;
+    let driver = state.job_wake_driver.as_ref().unwrap();
+    let (caller, turn) = (&state, (&run, &task));
+    let job = move |command: serde_json::Value| async move {
+        caller
+            .dispatch_job_tool(Some(turn.0), "chariox.jobs.run", &command, turn.1)
+            .await
+    };
+    let own = job(serde_json::json!({"command":["/bin/sleep","30"],"needs":{"memory_gib":2}}))
+        .await
+        .unwrap();
+    let own = own["job_id"].as_str().unwrap().to_string();
+    let until = move |id: String, wanted: &'static str| async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while driver.read(&id).unwrap().state != wanted {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("job {id} never became {wanted}"));
+    };
+    until(own.clone(), "running").await;
+    // A finished job of the same agent whose saved body claims the running job's
+    // exec: naming reservations reads only live jobs, never a finished result body.
+    let done = job(serde_json::json!({"command":["/bin/true"]}))
+        .await
+        .unwrap();
+    let done = done["job_id"].as_str().unwrap().to_string();
+    until(done.clone(), "finished").await;
+    let mut stale = driver.read(&done).unwrap();
+    assert!(stale.result.is_some());
+    stale.exec_id = driver.read(&own).unwrap().exec_id;
+    driver.save(&stale).unwrap();
+    // The running job finishes while a lookup runs: its body is rewritten after
+    // its header was read, so the body no longer says what the header did. Naming
+    // reservations reads only the header and never opens that body.
+    let body = driver.path(&own).unwrap();
+    let saved = std::fs::read(&body).unwrap();
+    let stamp = std::fs::metadata(&body).unwrap().modified().unwrap();
+    let rewrite = |bytes: &[u8]| {
+        std::fs::write(&body, bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&body)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    };
+    rewrite(&vec![b'x'; saved.len()]);
+    // Another agent's started command reserving more than any host has.
+    let other = 1u64 << 50;
+    let busy = crate::runtime::process_resources::LaunchAdmission::default()
+        .reserve_with_memory(
+            "row779-other",
+            &["cat".into()],
+            workspace.path(),
+            true,
+            other,
+        )
+        .unwrap();
+    let held = job(serde_json::json!({"command":["/bin/true"],"needs":{"memory_gib":1}}))
+        .await
+        .unwrap();
+    let held = held["job_id"].as_str().unwrap().to_string();
+    until(held.clone(), "queued").await;
+    let status = state
+        .dispatch_job_tool(
+            None,
+            "chariox.jobs.status",
+            &serde_json::json!({"job_id":held}),
+            &task,
+        )
+        .await
+        .unwrap();
+    // Listing the agent's jobs, held rows included, opens no job body: a job that finishes during
+    // the list is never read whole (reviewer P2).
+    driver.body_reads.lock().unwrap().clear();
+    let list = state
+        .dispatch_job_tool(None, "chariox.jobs.list", &serde_json::json!({}), &task)
+        .await
+        .unwrap();
+    let opened = std::mem::take(&mut *driver.body_reads.lock().unwrap());
+    drop(busy);
+    rewrite(&saved);
+    for id in [&held, &own] {
+        state
+            .dispatch_job_tool(
+                None,
+                "chariox.jobs.cancel",
+                &serde_json::json!({"job_id":id}),
+                &task,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(opened.is_empty(), "jobs.list opened job bodies: {opened:?}");
+    let action = status["next_action"].as_str().unwrap();
+    assert!(
+        action.starts_with("Held for memory: it needs 1 GB (its declared need) and 0 GB is free."),
+        "{action}"
+    );
+    assert!(action.contains("available above a"), "{action}");
+    assert!(action.contains("margin"), "{action}");
+    // The own job's reservation is its declared 2 GB less the little it uses.
+    assert!(
+        action.contains(&format!("by this agent's job {own}")),
+        "{action}"
+    );
+    assert!(
+        action.contains(&format!("{} by 1 other started command", size(other))),
+        "{action}"
+    );
+    assert!(action.ends_with(super::query::WAIT_ACTION), "{action}");
+    let waiting = list["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["job_id"] == held.as_str())
+        .unwrap_or_else(|| panic!("{list}"));
+    assert!(
+        waiting["next_action"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("by this agent's job {own}")),
+        "{list}"
+    );
+}
+
+// Row 684: a child whose job history passes the 64 KiB result shows its current job first,
+// says how many older jobs were left out, and an agent pages back to the first job with the
+// same status request.
+#[tokio::test]
+async fn an_agent_status_lists_jobs_newest_first_and_pages_back_to_the_first() {
+    let ((state, _run, task, _workspace), record) = completed().await;
+    let driver = state.job_wake_driver.as_ref().unwrap();
+    for n in 0..300u64 {
+        let mut older = record.clone();
+        older.job_id = format!("job-{n:032x}");
+        older.started_at_ms = 1_000 + n;
+        driver.save(&older).unwrap();
+    }
+    let session = state
+        .owned
+        .session_store
+        .get_session(&task.room_id)
+        .unwrap();
+    let agent = state.owned.agent_store.get_agent(&task.agent_id).unwrap();
+    let status = |before: Option<String>| {
+        let mut arguments = serde_json::json!({"agent": agent.id()});
+        if let Some(before) = before {
+            arguments["before"] = before.into();
+        }
+        let result = state.handle_get_session_agent_runtime_tool(&session, &agent, arguments);
+        assert!(result.ok, "{:?}", result.payload);
+        assert!(serde_json::to_vec(&result.payload).unwrap().len() <= 64 * 1024);
+        result.payload["agent"].clone()
+    };
+    let first = status(None);
+    assert_eq!(
+        first["jobs"][0]["job_id"], record.job_id,
+        "the current job comes first"
+    );
+    assert!(
+        first["older_jobs"].is_string(),
+        "the history passes the 64 KiB result"
+    );
+    let mut listed = first["jobs"].as_array().unwrap().len();
+    let mut page = first;
+    while let Some(line) = page["older_jobs"].as_str() {
+        let before = line.split('"').nth(1).unwrap().to_owned();
+        assert!(
+            line.starts_with(&format!("{} older jobs not shown", 301 - listed)),
+            "{line}"
+        );
+        page = status(Some(before));
+        listed += page["jobs"].as_array().unwrap().len();
+    }
+    assert_eq!(listed, 301, "every job is listed once");
+    let jobs = page["jobs"].as_array().unwrap();
+    assert_eq!(jobs.last().unwrap()["job_id"], format!("job-{:032x}", 0));
+}

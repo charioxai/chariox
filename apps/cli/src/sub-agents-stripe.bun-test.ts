@@ -14,7 +14,7 @@ const held = (): SessionProcess => ({
   state: { kind: "held", reason: "memory", position: 1, need_bytes: 2 ** 30, free_bytes: 2 ** 29, command_line: "cargo build", since_ms: 1 },
 })
 
-async function frame(width: number, stripe: { text: string; needsYou: boolean } | null, processes: SessionProcess[] = [], agentId = "room", opened: string[] = []) {
+async function frame(width: number, stripe: { text: string; needsYou: boolean; running?: number } | null, processes: SessionProcess[] = [], agentId = "room", opened: string[] = []) {
   const harness = await createTestRenderer({ width, height: 8, useThread: false })
   const box = new BoxRenderable(harness.renderer, { width })
   harness.renderer.root.add(box)
@@ -26,7 +26,7 @@ async function frame(width: number, stripe: { text: string; needsYou: boolean } 
     customReply: store.customReply, customEditing: store.isCustomEditing,
     queuedPromptStripItemsForAgent: () => [], selectedQueuedPromptIndexForAgent: () => -1, onQueuedPromptAction: () => {}, agentTriggerStripItemsForAgent: () => [],
     queuedJobsForAgent: id => queuedJobsForAgent(processes, id),
-    subAgentStripeForAgent: id => id === "room" ? stripe && { ...stripe, open: () => { opened.push("open") } } : null,
+    subAgentStripeForAgent: id => id === "room" ? stripe && { running: 0, ...stripe, open: () => { opened.push("open") }, cancelRunning: () => { opened.push("cancel") } } : null,
   })
   await harness.renderOnce()
   const rows = harness.captureCharFrame().split("\n").map(row => row.trimEnd()).filter(Boolean)
@@ -60,4 +60,18 @@ test("AO-UI-01 a click on the stripe opens the list card", async () => {
   await new Promise(done => setTimeout(done, 10))
   assert.deepEqual(opened, ["open"])
   harness.renderer.destroy()
+})
+
+// Row 816: the row that says how many run ends in an × that stops them all; a click on it never opens the card.
+test("the stripe with running sub-agents ends in an × and a click on it stops them all", async () => {
+  const opened: string[] = []
+  const { rows, harness } = await frame(100, { text: "3 sub-agents running", needsYou: false, running: 3 }, [], "room", opened)
+  assert.match(rows[0]!, /^\s*Agents 3 sub-agents running\s+×$/, rows.join("\n"))
+  await harness.mockMouse.click(rows[0]!.indexOf("×"), 0)
+  await new Promise(done => setTimeout(done, 10))
+  assert.deepEqual(opened, ["cancel"])
+  harness.renderer.destroy()
+  const waiting = await frame(100, { text: "2 sub-agents waiting", needsYou: false, running: 0 })
+  assert.equal(waiting.rows[0]!.includes("×"), false, "nothing running, no ×")
+  waiting.harness.renderer.destroy()
 })

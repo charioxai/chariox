@@ -582,7 +582,7 @@ Steps:
           if (scenario === "decisions" && !lateDone) { lateDone = true; await lateParentAnswer({ a, R, orch, attached: attachedNow, note }, it.id, "user") }
         }
         else if (!secret && who === "w3" && age > 4000) await ask("race-user", (it.choices ?? []).find(c => /allow|approve|yes/i.test(c.id))?.id ?? it.choices?.[0]?.id)
-        else if (/needs your action/.test(it.title ?? "") && age > 30000) await ask("task-blocked-resume", "resume")
+        else if (/needs your action/.test(it.title ?? "") && age > 30000) await ask("work-blocked-resume", "resume")
         else if (!secret && age > 240000) await ask("driver-fallback", (it.choices ?? []).find(c => /allow|approve|yes|resume|^ok$/i.test(c.id))?.id ?? it.choices?.[0]?.id)
       }
     }

@@ -166,7 +166,10 @@ impl KernelRuntimeOwnedState {
                 ExecutionState::Working | ExecutionState::Waiting | ExecutionState::Blocked
             )
         }) {
-            return Ok(Some(format!("task {} is {:?}", task.task_id, task.state)));
+            return Ok(Some(format!(
+                "its work (work_id {}) is {:?}",
+                task.task_id, task.state
+            )));
         }
         if tasks.last().is_some_and(|task| task.stopped_by_owner()) {
             return Ok(Some("the owner stopped it".into()));
@@ -186,7 +189,7 @@ impl KernelRuntimeOwnedState {
             })
             .map(|wake| {
                 format!(
-                    "wake `{}` ({}) of task {} is {}",
+                    "wake `{}` ({}) of work_id {} is {}",
                     wake.label, wake.kind, wake.task_id, wake.state
                 )
             }))
@@ -272,7 +275,7 @@ impl KernelRuntimeOwnedState {
                     Some(agent),
                     self.attachment_store.list_session_attachment_ids(room),
                     format!(
-                        "Kernel: your turn ended saying \"{phrase}\"; your task waits on {}, and those wakes start your next turn.",
+                        "Kernel: your turn ended saying \"{phrase}\"; you wait on {}, and those wakes start your next turn.",
                         wait.registration_ids.join(", ")
                     ),
                 );

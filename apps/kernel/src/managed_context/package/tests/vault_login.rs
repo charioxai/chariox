@@ -211,6 +211,30 @@ impl Transfer {
         profile_ids: &[&str],
         kernel_context: ManagedContextPackageKernel,
     ) -> ManagedContextPackageExportResult {
+        self.export_with_kernel_and_seed(context_id, profile_ids, kernel_context, None)
+    }
+
+    /// The key of the source Vault, sealed for the target kernel as the outbound service does for a
+    /// machine with no Vault of its own.
+    fn vault_seed_for(&self, target: &Kernel) -> crate::secret::VaultKeySeed {
+        self.source.enter();
+        crate::secret::export_vault_key_seed(
+            &self.source.config.user_config.credential_vault.path,
+            &self.fixture.binding.source_kernel_id,
+            &self.source.config.relay_private_key,
+            &self.fixture.binding.target_kernel_id,
+            &target.config.relay_public_key,
+        )
+        .expect("seal the Vault key")
+    }
+
+    fn export_with_kernel_and_seed(
+        &self,
+        context_id: &str,
+        profile_ids: &[&str],
+        kernel_context: ManagedContextPackageKernel,
+        vault_seed: Option<Box<crate::secret::VaultKeySeed>>,
+    ) -> ManagedContextPackageExportResult {
         self.source.enter();
         let mut ids = profile_ids.to_vec();
         ids.sort_unstable();
@@ -245,6 +269,7 @@ impl Transfer {
         request.provider_accounts = ManagedContextPackageProviderAccounts::Selected {
             materializations: Vec::new(),
             vault_logins,
+            vault_seed,
         };
         request.package_path = self.fixture.root.join(format!("{context_id}.chariox"));
         export_managed_context_package(request).expect("export package")
@@ -914,6 +939,7 @@ fn a_failure_after_the_login_import_leaves_neither_the_login_nor_the_transferred
     request.provider_accounts = ManagedContextPackageProviderAccounts::Selected {
         materializations: Vec::new(),
         vault_logins,
+        vault_seed: None,
     };
     request.package_path = transfer.fixture.root.join(format!("{context_id}.chariox"));
     let exported = export_managed_context_package(request).expect("export package");
@@ -1002,5 +1028,528 @@ fn a_rollback_on_a_locked_vault_keeps_the_profile_so_a_later_rollback_clears_the
             .get(OWNER, "claude", &profile_id)
             .is_err(),
         "and the profile"
+    );
+}
+
+// Row 582: a machine with no Vault of its own gets one from the key the source sealed for it.
+#[test]
+fn a_vault_seed_in_the_package_creates_the_receiving_vault_before_the_login_is_written() {
+    crate::test_support::isolated_env_test!();
+    let transfer = Transfer::with_unopened_target("vault-seed-creates");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let seed = transfer.vault_seed_for(&transfer.target);
+    let exported = transfer.export_with_kernel_and_seed(
+        "context-seed-creates",
+        &[&profile_id],
+        ManagedContextPackageKernel::Empty,
+        Some(Box::new(seed)),
+    );
+    let vault_path = PathBuf::from(&transfer.target.config.user_config.credential_vault.path);
+    assert!(!vault_path.exists(), "the new machine starts with no Vault");
+
+    let receipt = transfer
+        .apply(&exported)
+        .expect("the package creates the Vault and installs the login");
+    let ManagedContextImportedProviderAccounts::Selected { accounts, .. } =
+        &receipt.provider_accounts
+    else {
+        panic!("the selection stays recorded");
+    };
+    assert_eq!(accounts.len(), 1);
+    assert!(
+        vault_path.exists(),
+        "the receiving kernel made its own Vault"
+    );
+    assert_eq!(
+        transfer.target.vault_token(&profile_id).as_deref(),
+        Some(FIRST_TOKEN),
+        "the login is in the new Vault"
+    );
+    assert!(
+        plain_files_containing(&transfer.fixture.root, FIRST_TOKEN).is_empty(),
+        "no secret value sits in a plain file"
+    );
+}
+
+#[test]
+fn a_vault_seed_never_replaces_a_vault_the_receiver_already_has() {
+    crate::test_support::isolated_env_test!();
+    let transfer = Transfer::with_unopened_target("vault-seed-existing");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let seed = transfer.vault_seed_for(&transfer.target);
+    // The receiver made a Vault of its own and then closed it.
+    transfer.target.enter();
+    crate::secret::create_vault_from_key_seed(
+        Path::new(&transfer.target.config.user_config.credential_vault.path),
+        &transfer.vault_seed_for(&transfer.target),
+        &transfer.fixture.binding.target_kernel_id,
+        &transfer.target.config.relay_private_key,
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .expect("an existing Vault");
+    crate::secret::lock_chariox_encrypted_vault(Path::new(
+        &transfer.target.config.user_config.credential_vault.path,
+    ))
+    .expect("close it");
+    let exported = transfer.export_with_kernel_and_seed(
+        "context-seed-existing",
+        &[&profile_id],
+        ManagedContextPackageKernel::Empty,
+        Some(Box::new(seed)),
+    );
+    let error = transfer
+        .apply(&exported)
+        .expect_err("a closed Vault of the receiver stays the owner's to open");
+    assert_target_vault_locked(&error);
+    assert!(transfer
+        .target
+        .registry
+        .get(OWNER, "claude", &profile_id)
+        .is_err());
+}
+
+#[test]
+fn a_vault_seed_sealed_for_another_kernel_creates_nothing() {
+    crate::test_support::isolated_env_test!();
+    let transfer = Transfer::with_unopened_target("vault-seed-wrong-target");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let stranger = Kernel::with_unopened_vault(&transfer.fixture.root, "stranger-kernel");
+    let seed = transfer.vault_seed_for(&stranger);
+    let exported = transfer.export_with_kernel_and_seed(
+        "context-seed-wrong-target",
+        &[&profile_id],
+        ManagedContextPackageKernel::Empty,
+        Some(Box::new(seed)),
+    );
+    let vault_path = PathBuf::from(&transfer.target.config.user_config.credential_vault.path);
+    transfer
+        .apply(&exported)
+        .expect_err("a seed sealed for another kernel is refused");
+    assert!(!vault_path.exists(), "no Vault was created from it");
+    assert!(transfer
+        .target
+        .registry
+        .get(OWNER, "claude", &profile_id)
+        .is_err());
+}
+
+#[test]
+fn a_vault_seed_finds_an_existing_vault_addressed_with_a_home_relative_path() {
+    crate::test_support::isolated_env_test!();
+    let mut transfer = Transfer::with_unopened_target("vault-seed-home-relative");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    // The receiver's configured Vault path is `~/...`, as the default is when CHARIOX_HOME is unset.
+    let home = transfer.fixture.root.join("target-user-home");
+    fs::create_dir_all(&home).expect("create the user home");
+    std::env::set_var("HOME", &home);
+    transfer.target.config.user_config.credential_vault.path = "~/vault.json".to_string();
+    transfer.target.enter();
+    crate::secret::create_vault_from_key_seed(
+        home.join("vault.json"),
+        &transfer.vault_seed_for(&transfer.target),
+        &transfer.fixture.binding.target_kernel_id,
+        &transfer.target.config.relay_private_key,
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .expect("the receiver's own open Vault");
+    let seed = transfer.vault_seed_for(&transfer.target);
+    let exported = transfer.export_with_kernel_and_seed(
+        "context-seed-home-relative",
+        &[&profile_id],
+        ManagedContextPackageKernel::Empty,
+        Some(Box::new(seed)),
+    );
+    transfer
+        .apply(&exported)
+        .expect("an open Vault that exists is used, not created again");
+    assert_eq!(
+        transfer.target.vault_token(&profile_id).as_deref(),
+        Some(FIRST_TOKEN)
+    );
+}
+
+#[test]
+fn a_failed_import_rolls_back_a_seed_created_vault_so_retry_succeeds() {
+    crate::test_support::isolated_env_test!();
+    let transfer = Transfer::with_unopened_target("vault-seed-rollback-retry");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let target_vault = PathBuf::from(&transfer.target.config.user_config.credential_vault.path);
+    assert!(!target_vault.exists(), "target starts with no Vault");
+
+    // 1. Export a package with a Vault seed AND a broken development archive so import fails after the seed creates target_vault.
+    let failing_context_id = "context-seed-rollback";
+    transfer.source.enter();
+    let vault_logins = vec![transfer
+        .source
+        .registry
+        .export_vault_login(
+            &transfer.source.config,
+            OWNER,
+            "claude",
+            &profile_id,
+            &transfer.seal(failing_context_id),
+        )
+        .expect("export Vault login")];
+    let seed = transfer.vault_seed_for(&transfer.target);
+    let mut failing_request = transfer
+        .fixture
+        .export_request(ManagedContextPackageKernel::Empty);
+    failing_request.plan.context_id = failing_context_id.to_string();
+    failing_request.plan.provider_accounts = ManagedContextProviderAccountSelection::Selected {
+        accounts: vec![ManagedContextProviderAccount {
+            provider: "claude".to_string(),
+            account_profile: profile_id.clone(),
+        }],
+    };
+    failing_request.provider_accounts = ManagedContextPackageProviderAccounts::Selected {
+        materializations: Vec::new(),
+        vault_logins,
+        vault_seed: Some(Box::new(seed)),
+    };
+    failing_request.package_path = transfer
+        .fixture
+        .root
+        .join(format!("{failing_context_id}.chariox"));
+    let failing_exported =
+        export_managed_context_package(failing_request).expect("export failing package");
+
+    transfer
+        .apply(&failing_exported)
+        .expect_err("broken development archive fails after seed-created Vault");
+    assert!(
+        !target_vault.exists(),
+        "rollback removes the seed-created target Vault file so a restart never sees a partial locked Vault"
+    );
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&target_vault)
+            .expect("vault status")
+            .unlocked,
+        "rollback also clears the in-memory unlock for the removed Vault"
+    );
+    assert!(
+        transfer
+            .target
+            .registry
+            .get(OWNER, "claude", &profile_id)
+            .is_err(),
+        "imported profile was rolled back"
+    );
+
+    // 2. Retrying with a valid package starting from the rolled-back state succeeds cleanly without asking to unlock a stale Vault.
+    let retry_seed = transfer.vault_seed_for(&transfer.target);
+    let valid_exported = transfer.export_with_kernel_and_seed(
+        "context-seed-retry-ok",
+        &[&profile_id],
+        ManagedContextPackageKernel::Empty,
+        Some(Box::new(retry_seed)),
+    );
+    transfer
+        .apply(&valid_exported)
+        .expect("retry after rollback creates target Vault and installs login");
+    assert!(target_vault.exists());
+    assert_eq!(
+        transfer.target.vault_token(&profile_id).as_deref(),
+        Some(FIRST_TOKEN)
+    );
+}
+
+#[test]
+fn seed_vault_import_keeps_manifest_digest_stable_and_recovers_after_lost_cloud_completion_and_target_restart(
+) {
+    crate::test_support::isolated_env_test!();
+    let transfer = Transfer::with_unopened_target("vault-seed-replay-restart");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let target_vault = PathBuf::from(&transfer.target.config.user_config.credential_vault.path);
+    assert!(!target_vault.exists());
+
+    let context_id = "context-seed-replay";
+    let seed = transfer.vault_seed_for(&transfer.target);
+    let exported = transfer.export_with_kernel_and_seed(
+        context_id,
+        &[&profile_id],
+        ManagedContextPackageKernel::Empty,
+        Some(Box::new(seed)),
+    );
+
+    // 1. First apply creates the target Vault from seed and leaves the ownership marker intact
+    // until Cloud completion + local commit finish.
+    let receipt_1 = transfer.apply(&exported).expect("first seed apply");
+    let receipt_1_json = serde_json::to_string(&receipt_1).expect("serialize receipt 1");
+    let digest_1 =
+        crate::managed_context::cloud_completion::context_manifest_digest(&receipt_1_json).unwrap();
+    assert!(target_vault.exists());
+
+    // 2. Simulate lost Cloud completion response + target restart (Vault is now closed on disk).
+    crate::secret::lock_chariox_encrypted_vault(&target_vault).unwrap();
+    crate::secret::clear_vault_secret_process_cache().unwrap();
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&target_vault)
+            .unwrap()
+            .unlocked
+    );
+
+    // 3. Resumed apply after target restart reopens its own seed Vault (without stalling on an
+    // unlock) and produces the exact same receipt JSON & Cloud manifest digest.
+    let receipt_2 = transfer
+        .apply(&exported)
+        .expect("resumed apply after restart must succeed without unlock stall");
+    let receipt_2_json = serde_json::to_string(&receipt_2).expect("serialize receipt 2");
+    let digest_2 =
+        crate::managed_context::cloud_completion::context_manifest_digest(&receipt_2_json).unwrap();
+    assert_eq!(receipt_1_json, receipt_2_json);
+    assert_eq!(digest_1, digest_2);
+    assert_eq!(
+        transfer.target.vault_token(&profile_id).as_deref(),
+        Some(FIRST_TOKEN)
+    );
+
+    // 4. Recovered rollback across a restart (before commit clears the marker) still removes the
+    // seed-created target Vault cleanly.
+    crate::secret::lock_chariox_encrypted_vault(&target_vault).unwrap();
+    rollback_persisted_managed_context_publication(
+        ManagedContextPackageImportRequest {
+            package_path: exported.package_path.clone(),
+            expected_package_sha256: exported.package_sha256.clone(),
+            expected_binding: ManagedContextPackageBinding {
+                plan: exported.plan.clone(),
+                ..transfer.fixture.binding.clone()
+            },
+        },
+        &transfer.fixture.root.join("unused-development"),
+        &transfer.target.config.relay_private_key,
+        Some(&transfer.target_accounts()),
+        None,
+    )
+    .expect("recovered rollback removes uncommitted seed-created Vault");
+    assert!(!target_vault.exists());
+
+    // 5. After commit clears the ownership marker, a subsequent rollback cannot delete the
+    // committed Vault.
+    transfer.apply(&exported).expect("apply before commit");
+    crate::managed_context::target_vault::finish_seed_created_target_vault(
+        &transfer.target.config,
+        context_id,
+    );
+    crate::managed_context::target_vault::rollback_seed_created_target_vault_for_context(
+        &transfer.target.config,
+        context_id,
+    )
+    .expect("rollback after commit is a no-op");
+    assert!(target_vault.exists());
+}
+
+#[test]
+fn independent_vault_write_without_rekey_preserves_vault_during_managed_context_rollback() {
+    crate::test_support::isolated_env_test!();
+    use crate::secret::CredentialVaultStore;
+
+    let transfer = Transfer::with_unopened_target("independent-vault-write-rollback");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let target_vault = PathBuf::from(&transfer.target.config.user_config.credential_vault.path);
+    assert!(!target_vault.exists());
+
+    let context_id = "context-independent-write";
+    let seed = transfer.vault_seed_for(&transfer.target);
+    let exported = transfer.export_with_kernel_and_seed(
+        context_id,
+        &[&profile_id],
+        ManagedContextPackageKernel::Empty,
+        Some(Box::new(seed)),
+    );
+
+    // 1. Seed import creates the target Vault and installs the imported provider login.
+    let receipt = transfer.apply(&exported).expect("seed apply succeeds");
+    assert!(target_vault.exists());
+    assert_eq!(
+        transfer.target.vault_token(&profile_id).as_deref(),
+        Some(FIRST_TOKEN)
+    );
+
+    // 2. Before Cloud completion, the owner saves an unrelated credential directly into the open
+    // seed-created Vault WITHOUT rekeying.
+    let target_store =
+        crate::secret::CharioxEncryptedCredentialVaultStore::new(target_vault.clone());
+    target_store
+        .set_secret("owner_svc", "independent_token", "keep-owner-secret")
+        .expect("owner saves unrelated credential in open Vault");
+
+    // 3. Cloud rejects completion and triggers terminal managed-context rollback. Rollback must
+    // preserve the Vault file and the owner's unrelated credential while removing only the
+    // imported provider login.
+    transfer.target.enter();
+    rollback_managed_context_package_application(
+        &receipt,
+        &transfer.target.config.relay_private_key,
+        Some(&transfer.target_accounts()),
+        None,
+        None,
+    )
+    .expect("managed-context package rollback succeeds");
+    crate::managed_context::target_vault::rollback_seed_created_target_vault_for_context(
+        &transfer.target.config,
+        context_id,
+    )
+    .expect("seed Vault rollback preserves Vault with independent owner write");
+
+    assert!(
+        target_vault.exists(),
+        "Vault with independent owner write must never be unlinked on terminal rollback"
+    );
+    assert!(
+        transfer.target.vault_token(&profile_id).is_none(),
+        "imported provider login was still rolled back"
+    );
+    assert_eq!(
+        target_store
+            .get_secret("owner_svc", "independent_token")
+            .expect("independent owner credential remains readable"),
+        "keep-owner-secret"
+    );
+    assert!(
+        !crate::managed_context::target_vault::seed_vault_owned_by_context(
+            &transfer.target.config,
+            context_id
+        ),
+        "seed ownership ended when the owner wrote an independent credential"
+    );
+}
+
+#[test]
+fn separate_import_commit_preserves_vault_when_seed_creator_rolls_back() {
+    crate::test_support::isolated_env_test!();
+
+    let transfer = Transfer::with_unopened_target("separate-import-rollback");
+    let profile_a = transfer
+        .source
+        .vault_login_profile("Import A token", FIRST_TOKEN);
+    let profile_b = transfer
+        .source
+        .vault_login_profile("Import B token", SECOND_TOKEN);
+    let target_vault = PathBuf::from(&transfer.target.config.user_config.credential_vault.path);
+    assert!(!target_vault.exists());
+
+    // 1. Import A creates the target Vault from seed and installs profile A, then waits for Cloud completion.
+    let context_a = "context-seed-creator-a";
+    let seed = transfer.vault_seed_for(&transfer.target);
+    let exported_a = transfer.export_with_kernel_and_seed(
+        context_a,
+        &[&profile_a],
+        ManagedContextPackageKernel::Empty,
+        Some(Box::new(seed)),
+    );
+    let receipt_a = transfer.apply(&exported_a).expect("import A seed apply");
+    assert!(target_vault.exists());
+    assert!(
+        crate::managed_context::target_vault::seed_vault_owned_by_context(
+            &transfer.target.config,
+            context_a
+        ),
+        "import A owns the seed-created Vault before any other writer touches it"
+    );
+
+    // 2. While Import A awaits Cloud completion, separate Import B (no seed, distinct context_id)
+    // installs and commits profile B into the now-open target Vault.
+    let context_b = "context-separate-import-b";
+    let exported_b = transfer.export_with_kernel_and_seed(
+        context_b,
+        &[&profile_b],
+        ManagedContextPackageKernel::Empty,
+        None,
+    );
+    transfer
+        .apply(&exported_b)
+        .expect("import B installs into open Vault");
+    assert_eq!(
+        transfer.target.vault_token(&profile_b).as_deref(),
+        Some(SECOND_TOKEN)
+    );
+    assert!(
+        !crate::managed_context::target_vault::seed_vault_deletable_on_rollback(
+            &transfer.target.config,
+            context_a
+        ),
+        "import B's write under a different context_id revokes import A's whole-file Vault deletion permission"
+    );
+    assert!(
+        crate::managed_context::target_vault::seed_vault_owned_by_context(
+            &transfer.target.config,
+            context_a
+        ),
+        "import A retains seed-bound reopen permission across a restart until completion or rekey"
+    );
+
+    // 3. Target restarts while Import A still awaits Cloud completion: Import A's retry must
+    // reopen its seed-created Vault cleanly (not fail with target_vault_locked) while preserving B.
+    crate::secret::lock_chariox_encrypted_vault(&target_vault).unwrap();
+    crate::secret::clear_vault_secret_process_cache().unwrap();
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&target_vault)
+            .unwrap()
+            .unlocked
+    );
+    let receipt_a_retry = transfer
+        .apply(&exported_a)
+        .expect("import A retry after B write and target restart must reopen its own seed Vault");
+    assert_eq!(
+        serde_json::to_string(&receipt_a).unwrap(),
+        serde_json::to_string(&receipt_a_retry).unwrap(),
+        "reopened retry preserves exact receipt and Cloud manifest digest"
+    );
+    assert_eq!(
+        transfer.target.vault_token(&profile_b).as_deref(),
+        Some(SECOND_TOKEN),
+        "import A retry preserves import B's committed login"
+    );
+
+    // 4. Cloud rejects Import A's completion and triggers terminal rollback for Import A.
+    // Rollback must remove Import A's profile while preserving the Vault and Import B's committed profile.
+    transfer.target.enter();
+    rollback_managed_context_package_application(
+        &receipt_a_retry,
+        &transfer.target.config.relay_private_key,
+        Some(&transfer.target_accounts()),
+        None,
+        None,
+    )
+    .expect("import A package rollback succeeds");
+    crate::managed_context::target_vault::rollback_seed_created_target_vault_for_context(
+        &transfer.target.config,
+        context_a,
+    )
+    .expect("import A seed Vault rollback preserves Vault shared with committed import B");
+
+    assert!(
+        target_vault.exists(),
+        "Vault holding Import B's committed login must never be unlinked by Import A's rollback"
+    );
+    assert!(
+        transfer.target.vault_token(&profile_a).is_none(),
+        "Import A's login was rolled back"
+    );
+    assert_eq!(
+        transfer.target.vault_token(&profile_b).as_deref(),
+        Some(SECOND_TOKEN),
+        "Import B's committed login remains intact and readable"
+    );
+    assert!(
+        !crate::managed_context::target_vault::seed_vault_owned_by_context(
+            &transfer.target.config,
+            context_a
+        ),
+        "terminal rollback cleans Import A's marker"
     );
 }
