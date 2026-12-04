@@ -43,7 +43,7 @@ pub fn canonical_external_provider_session_id(
     let provider = provider.trim().to_ascii_lowercase();
     let provider_session_id = provider_session_id.trim();
     (!provider_session_id.is_empty()
-        && EXTERNAL_PROVIDER_SESSION_PROVIDERS.contains(&provider.as_str()))
+        && super::PROVIDER_IDS.contains(&provider.as_str()))
     .then(|| format!("{provider}:{provider_session_id}"))
 }
 
@@ -57,7 +57,7 @@ pub fn canonical_profile_external_provider_session_id(
     let provider_session_id = provider_session_id.trim();
     (!account_profile.is_empty()
         && !provider_session_id.is_empty()
-        && EXTERNAL_PROVIDER_SESSION_PROVIDERS.contains(&provider.as_str()))
+        && super::PROVIDER_IDS.contains(&provider.as_str()))
     .then(|| format!("{provider}:{account_profile}:{provider_session_id}"))
 }
 
