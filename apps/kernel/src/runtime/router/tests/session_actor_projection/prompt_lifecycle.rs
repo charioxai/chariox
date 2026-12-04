@@ -348,6 +348,7 @@ async fn get_session_state_projection_tracks_prompt_cancellation_without_app_loc
         attachment_id: attachment.id().to_string(),
         target_agent_id: None,
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let cancel_command = KernelCommand::from_local_request(
         "cmd-cancel-state-projection",
@@ -466,6 +467,7 @@ async fn prompt_cancel_uses_agent_runtime_projection_when_session_projection_is_
         attachment_id: attachment.id().to_string(),
         target_agent_id: None,
         expected_prompt_id: None,
+        expected_stop_ends: None,
     });
     let cancel_command = KernelCommand::from_local_request(
         "cmd-cancel-owner-projection",

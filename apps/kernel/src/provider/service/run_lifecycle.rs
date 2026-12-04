@@ -115,10 +115,15 @@ impl ProviderProcessService {
         Ok(ProviderRunStartedOutcome { run })
     }
 
+    pub(super) fn refuse_launch_while_stopping(&self) -> Result<(), DaemonError> {
+        self.spawn_gate.refuse_if_closed()
+    }
+
     pub(super) fn commit_prepared_run(
         &mut self,
         mut outcome: ProviderRunStartedOutcome,
     ) -> Result<ProviderRunStartedOutcome, DaemonError> {
+        self.refuse_launch_while_stopping()?;
         if self.runs.contains_key(outcome.run().id()) {
             return Err(DaemonError::LocalTransport {
                 operation: "commit_provider_launch",

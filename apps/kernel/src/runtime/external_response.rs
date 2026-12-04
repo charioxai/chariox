@@ -468,6 +468,7 @@ response_policies! {
         PromptCompleted,
         PromptCancelled,
         NothingToStop,
+        StopScopeChanged,
         QueuedPromptSteered,
         QueuedPromptCancelled,
         QueuedPromptUpdated,

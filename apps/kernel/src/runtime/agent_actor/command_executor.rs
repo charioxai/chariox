@@ -86,7 +86,10 @@ impl AgentRuntimeCommandExecutor {
             AgentCommand::CancelActivePrompt {
                 request,
                 target_agent_id,
-            } => boxed_agent_handler(|| self.cancel_active_prompt(request, target_agent_id)),
+                requester,
+            } => boxed_agent_handler(|| {
+                self.cancel_active_prompt(request, target_agent_id, requester)
+            }),
             AgentCommand::SteerQueuedPrompt { request } => {
                 boxed_agent_handler(|| self.steer_queued_prompt(request))
             }
@@ -291,7 +294,15 @@ impl AgentRuntimeCommandExecutor {
         &self,
         request: crate::local::CancelActivePromptRequest,
         target_agent_id: String,
+        requester: String,
     ) -> Result<LocalDaemonResponse, DaemonError> {
+        // Checked first: a Stop past its approved scope cancels nothing, parked or active.
+        if let Some(response) =
+            self.prompt_commands
+                .changed_stop_scope(&request, &target_agent_id, &requester)?
+        {
+            return Ok(response);
+        }
         if let Some(response) = self
             .prompt_commands
             .cancel_parked_agent_task(&request, &target_agent_id)
@@ -328,6 +339,20 @@ impl AgentRuntimeCommandExecutor {
 
         if let Some(dispatch) = prepared.dispatch {
             self.prompt_commands.spawn_prompt_abort(dispatch);
+        }
+
+        // The turn is stopped and its abort is on its way; what the person approved beside it
+        // ends after, so neither a slow nor a failed cancel there keeps the provider running it.
+        if let Err(error) = self
+            .prompt_commands
+            .cancel_listed_parked_agent_tasks(&request, &target_agent_id)
+            .await
+        {
+            tracing::warn!(%error, agent_id = %target_agent_id,
+                "a turn's Stop could not end all the work listed with it");
+            return Err(crate::durable_state::agent_lifecycle::error(
+                "The turn stopped, but some of the work listed with it is still running.",
+            ));
         }
 
         Ok(LocalDaemonResponse::PromptCancelled {

@@ -46,11 +46,9 @@ pub(crate) struct SetupSpec {
 struct StoredRun {
     view: EnvironmentOperationView,
     script_digest: String,
-    /// Saved before the script starts and inherited by all of its processes, so a later kernel
-    /// finds them even when the previous one died before saving the leader.
-    claim: String,
-    /// The script's session leader: its PID and birth.
-    leader: Option<(u32, String)>,
+    /// The cgroup of the script's run (Linux), where all its processes are: a
+    /// later kernel life ends what an earlier one left by this path.
+    run: Option<std::path::PathBuf>,
 }
 
 struct LiveRun {
@@ -159,14 +157,18 @@ impl SetupRuns {
         {
             return Ok(run);
         }
-        let leader = run
-            .leader
-            .as_ref()
-            .map(|(pid, birth)| (*pid, birth.as_str()));
-        match crate::runtime::owned_process_signals::OwnedProcessSignals::end_claimed_tree(
-            &run.claim, leader,
-        ) {
-            Ok(true) => {
+        // The run the record names is ended, by this kernel life or an earlier one (a restart
+        // gives the kernel another PID and cgroup); one it cannot take keeps the checkout until
+        // it is empty. macOS keeps no path: a group is not proof after a restart.
+        #[cfg(target_os = "linux")]
+        let ended = run
+            .run
+            .as_deref()
+            .is_none_or(crate::runtime::process_resources::Run::end_recorded);
+        #[cfg(not(target_os = "linux"))]
+        let ended = true;
+        match ended {
+            true => {
                 run.view.state = EnvironmentOperationState::Failed;
                 run.view.ended_at_ms = Some(crate::session::unix_epoch_ms());
                 run.view.reason = Some("Kernel restarted".into());
@@ -309,8 +311,7 @@ impl SetupRuns {
         let stored = StoredRun {
             view: view.clone(),
             script_digest: spec.script_digest.clone(),
-            claim: format!("{:032x}", rand::random::<u128>()),
-            leader: None,
+            run: None,
         };
         self.persist(&stored)?;
         fs::write(
@@ -338,13 +339,8 @@ impl SetupRuns {
         live: &Arc<LiveRun>,
         spec: &SetupSpec,
     ) -> Result<std::process::ExitStatus, String> {
-        let claim = lock(&live.run).claim.clone();
         let mut command = crate::process_spawn::async_command("bash");
         command
-            .env(
-                crate::runtime::owned_process_signals::CLAIM_VARIABLE,
-                &claim,
-            )
             .arg("-c")
             .arg(&spec.script)
             .current_dir(&spec.checkout)
@@ -364,32 +360,36 @@ impl SetupRuns {
                 Ok(())
             });
         }
+        // All the script starts, in any session, is in its run and ends with it.
+        let script_run = crate::runtime::process_resources::Run::new("setup")
+            .map_err(|error| format!("Setup could not start: {error}"))?;
+        #[cfg(unix)]
+        script_run.join_async(&mut command);
+        // Its run's path names what it starts for a later kernel life, saved
+        // before the script exists: an unsaved run would outlive this life.
+        let saved = {
+            let mut run = lock(&live.run);
+            #[cfg(target_os = "linux")]
+            let path = Some(script_run.path().to_path_buf());
+            // A group is no proof after a restart (`settle_orphan`).
+            #[cfg(not(target_os = "linux"))]
+            let path = None;
+            run.run = path;
+            self.persist(&run).ok()
+        };
+        if saved.is_none() {
+            return Err("Setup could not save its process".to_string());
+        }
         let mut child = command
             .spawn()
             .map_err(|_| "Setup could not start bash".to_string())?;
         *lock(&live.pid) = child.id();
-        let leader =
-            crate::runtime::owned_process_signals::OwnedProcessSignals::for_claimed_tokio_session_child(
-                &child, &claim,
-            )
-            .map(|signals| signals.root_birth());
-        let saved = leader.ok().and_then(|leader| {
-            let mut run = lock(&live.run);
-            run.leader = Some(leader);
-            self.persist(&run).ok()
-        });
-        if saved.is_none() {
-            if let Some(pid) = child.id() {
-                crate::runtime::process_health::terminate_process_tree(pid);
-            }
-            let _ = child.supervised_wait().await;
-            return Err("Setup could not save its process".to_string());
+        if let Some(pid) = child.id() {
+            script_run.started(pid);
         }
         // A Stop that arrived before the process existed found no PID to end.
         if live.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-            if let Some(pid) = child.id() {
-                crate::runtime::process_health::terminate_process_tree(pid);
-            }
+            script_run.end();
         }
         let secrets: Arc<Vec<(String, Zeroizing<String>)>> = Arc::new(spec.secrets.clone());
         let readers = [
@@ -746,6 +746,21 @@ mod tests {
             runs.start(spec(&dir, "op-second", "echo second")).is_err(),
             "one run per checkout"
         );
+        // The stop ends its run at once: let the script say it started first.
+        let started = std::time::Instant::now();
+        while !runs
+            .get("op-stop")
+            .unwrap()
+            .unwrap()
+            .output_tail
+            .contains("started")
+        {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the script never said it started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         runs.cancel("op-stop").unwrap();
         let view = finished(&runs, "op-stop").await;
         assert_eq!(view.state, EnvironmentOperationState::Cancelled);
@@ -898,49 +913,104 @@ mod tests {
         assert_eq!(view.state, EnvironmentOperationState::Cancelled);
     }
 
-    /// What a kernel that died this moment leaves: a saved running run, and its script.
-    fn orphan(
-        dir: &Scratch,
-        operation_id: &str,
-        script: &str,
-        leader: bool,
-    ) -> std::process::Child {
-        use std::os::unix::process::CommandExt;
-        let claim = format!("{:032x}", rand::random::<u128>());
+    /// What a kernel that died this moment leaves: a saved running run, and
+    /// its script in that run's cgroup.
+    fn orphan(dir: &Scratch, operation_id: &str, script: &str) -> std::process::Child {
+        let earlier = crate::runtime::process_resources::Run::new("setup").unwrap();
         let mut command = std::process::Command::new("bash");
         command
             .args(["-c", script])
-            .current_dir(dir.0.join("checkout"))
-            .env(
-                crate::runtime::owned_process_signals::CLAIM_VARIABLE,
-                &claim,
-            );
-        unsafe {
-            command.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
+            .current_dir(dir.0.join("checkout"));
+        earlier.join(&mut command);
         let child = command.spawn().unwrap();
+        #[cfg(target_os = "linux")]
+        let path = Some(earlier.path().to_path_buf());
+        #[cfg(not(target_os = "linux"))]
+        let path = None;
+        saved_running(dir, operation_id, path);
+        // The earlier kernel life ends without its destructors.
+        std::mem::forget(earlier);
+        child
+    }
+
+    /// `operation_id` saved as still running in the run at `path`.
+    fn saved_running(dir: &Scratch, operation_id: &str, path: Option<PathBuf>) {
         let runs = SetupRuns::new(&dir.0, super::super::OperationChanges::new());
         let mut view = runs.start(spec(dir, operation_id, "true")).unwrap();
         while runs.get(operation_id).unwrap().unwrap().state == EnvironmentOperationState::Running {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         view.state = EnvironmentOperationState::Running;
-        let birth = crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(&child)
-            .unwrap()
-            .root_birth();
         runs.persist(&StoredRun {
             view,
             script_digest: digest(&["true"]),
-            claim,
-            leader: leader.then_some(birth),
+            run: path,
         })
         .unwrap();
-        child
     }
 
+    /// A kernel restart gives the kernel another PID and with it another
+    /// cgroup. The Setup its earlier life left running is ended through the
+    /// run its record names; one in a cgroup this kernel cannot take keeps
+    /// the checkout until nothing runs there.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_an_earlier_kernel_pid_left_running_keeps_its_checkout_until_it_is_gone() {
+        use crate::runtime::process_resources::OtherKernelRun;
+        let script = || {
+            let mut command = std::process::Command::new("sleep");
+            command
+                .arg("303")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            command
+        };
+        let dir = scratch();
+        let mut earlier =
+            OtherKernelRun::spawn(&format!("chariox-{}", rand::random::<u32>()), script());
+        saved_running(&dir, "op-earlier", Some(earlier.path.clone()));
+        let after = SetupRuns::new(&dir.0, super::super::OperationChanges::new());
+        assert!(
+            exited(&mut earlier.child),
+            "the Setup an earlier kernel life left kept running"
+        );
+        let view = after.get("op-earlier").unwrap().unwrap();
+        assert_eq!(view.state, EnvironmentOperationState::Failed);
+        assert_eq!(view.reason.as_deref(), Some("Kernel restarted"));
+
+        let other = scratch();
+        let mut foreign =
+            OtherKernelRun::spawn(&format!("elsewhere-{:x}", rand::random::<u64>()), script());
+        saved_running(&other, "op-foreign", Some(foreign.path.clone()));
+        let after = SetupRuns::new(&other.0, super::super::OperationChanges::new());
+        assert_eq!(
+            after.get("op-foreign").unwrap().unwrap().state,
+            EnvironmentOperationState::Running
+        );
+        assert!(
+            after.start(spec(&other, "op-early", "true")).is_err(),
+            "the checkout was freed while the run its record names still ran"
+        );
+        // Only this test's own child.
+        foreign.child.kill().unwrap();
+        foreign.child.wait().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while foreign.populated() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            after.get("op-foreign").unwrap().unwrap().state,
+            EnvironmentOperationState::Failed
+        );
+        after.start(spec(&other, "op-next", "echo next")).unwrap();
+        assert_eq!(
+            finished(&after, "op-next").await.state,
+            EnvironmentOperationState::Succeeded
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     fn exited(child: &mut std::process::Child) -> bool {
         (0..200).any(|_| {
             let done = child.try_wait().unwrap().is_some();
@@ -949,6 +1019,9 @@ mod tests {
         })
     }
 
+    /// macOS keeps no run of an earlier life: its script runs on (the stated
+    /// limit), and the run still settles as failed.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_restarted_kernel_ends_the_script_the_previous_one_left_before_admitting_another() {
         let dir = scratch();
@@ -957,7 +1030,6 @@ mod tests {
             &dir,
             "op-restart",
             "(sleep 1; touch finished) & echo $! > child.pid; wait",
-            true,
         );
         while !dir.0.join("checkout/child.pid").exists() {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -982,35 +1054,26 @@ mod tests {
         );
     }
 
+    /// A run whose cgroup is gone left nothing: it settles at once and
+    /// nothing is signalled.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_script_started_before_its_leader_was_saved_is_still_found_and_ended() {
+    async fn a_stored_run_that_is_gone_settles_without_ending_anything() {
         let dir = scratch();
-        let mut script = orphan(&dir, "op-claim", "sleep 30", false);
-        let after = SetupRuns::new(&dir.0, super::super::OperationChanges::new());
-        assert!(exited(&mut script), "an unsaved leader kept running");
-        assert_eq!(
-            after.get("op-claim").unwrap().unwrap().state,
-            EnvironmentOperationState::Failed
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_reused_leader_pid_is_neither_signalled_nor_keeps_the_checkout_busy() {
-        let dir = scratch();
-        let mut script = orphan(&dir, "op-reused", "true", false);
+        let mut script = orphan(&dir, "op-gone", "true");
         script.wait().unwrap();
         let mut run = SetupRuns::new(&dir.0, super::super::OperationChanges::new())
-            .load("op-reused")
+            .load("op-gone")
             .unwrap()
             .unwrap();
-        // The saved leader PID now names this test process, with another birth.
         run.view.state = EnvironmentOperationState::Running;
-        run.leader = Some((std::process::id(), "earlier-birth".into()));
+        run.run = Some(std::path::PathBuf::from(
+            "/sys/fs/cgroup/not-a-run-of-this-kernel",
+        ));
         let runs = SetupRuns::new(&dir.0, super::super::OperationChanges::new());
         runs.persist(&run).unwrap();
         let after = SetupRuns::new(&dir.0, super::super::OperationChanges::new());
         assert_eq!(
-            after.get("op-reused").unwrap().unwrap().state,
+            after.get("op-gone").unwrap().unwrap().state,
             EnvironmentOperationState::Failed
         );
     }

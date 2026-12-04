@@ -26,7 +26,6 @@
  {"path":"apps/kernel/src/runtime/app_package_preparation.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/runtime/metaagent_command_registry.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/runtime/metaagent_guides.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
- {"path":"apps/kernel/src/runtime/process_resources.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/runtime/router.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/runtime/router/managed_context_bridge.rs","count":4,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/runtime/router/status_projection_bridge.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},

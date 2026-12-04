@@ -18,6 +18,7 @@ mod handed_over_run;
 mod lost_process;
 mod mcp_paging;
 mod owner_wait;
+mod row868_waits;
 mod stale_waits;
 #[cfg(unix)]
 mod unwatched_work;
@@ -3647,6 +3648,18 @@ async fn runtime_token(f: &Fixture) -> String {
 }
 
 fn open_terminal(f: &Fixture, command: &str) -> String {
+    open_terminal_by(
+        f,
+        crate::room_terminal::TerminalActor::Agent(f.agent.clone()),
+        command,
+    )
+}
+
+fn open_terminal_by(
+    f: &Fixture,
+    opened_by: crate::room_terminal::TerminalActor,
+    command: &str,
+) -> String {
     f.runtime
         .owned
         .room_terminals
@@ -3658,7 +3671,7 @@ fn open_terminal(f: &Fixture, command: &str) -> String {
             cols: 100,
             rows: 30,
             title: None,
-            opened_by: crate::room_terminal::TerminalActor::Agent(f.agent.clone()),
+            opened_by,
             command: Some(vec!["sh".into(), "-c".into(), command.into()]),
         })
         .unwrap()
@@ -3842,6 +3855,386 @@ async fn terminal_wake_refuses_a_terminal_that_is_not_running_here() {
         .unwrap()
         .iter()
         .all(|w| w.kind != "terminal" || w.state != "running"));
+}
+
+/// Row 868: the person's cancel of a terminal wait stops the command the wait watches, and only
+/// while it is the agent's own: a person's command in that terminal keeps running, and the agent
+/// is told what was stopped.
+#[tokio::test]
+async fn the_persons_cancel_of_a_terminal_wait_interrupts_only_the_agents_own_command() {
+    if !crate::test_support::has_user_namespaces() {
+        return;
+    }
+    let f = fixture("terminal-wake-owner-cancel", true).await;
+    let task = f.begin(&f.prompt_id);
+    let token = runtime_token(&f).await;
+    let attachment = f
+        .runtime
+        .owned
+        .attachment_store
+        .list_session_attachment_ids(&f.room)
+        .into_iter()
+        .next()
+        .expect("the room has the owner's terminal attachment");
+    let running = |terminal: &str| {
+        f.runtime
+            .owned
+            .room_terminals
+            .list(&f.room)
+            .iter()
+            .any(|t| {
+                t.terminal_id == terminal
+                    && t.status == crate::room_terminal::RoomTerminalStatus::Running
+            })
+    };
+    let wait_and_cancel = |terminal: String, label: &'static str| {
+        let (f, token, task, attachment) = (&f, &token, &task, &attachment);
+        async move {
+            let armed = call(
+                f,
+                token,
+                "chariox.events.terminal",
+                task,
+                serde_json::json!({"label":label,"terminal_id":terminal,"until":["finished"]}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            let request = crate::local::CancelAgentWakeRequest {
+                session_id: f.room.clone(),
+                attachment_id: attachment.clone(),
+                wake_id: armed["wake_id"].as_str().unwrap().to_string(),
+            };
+            let mut command = crate::runtime::command::KernelCommand::from_local_request(
+                "owner-cancel",
+                None,
+                None,
+                &crate::local::LocalDaemonRequest::CancelAgentWake(request.clone()),
+            );
+            command.caller.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+            f.runtime
+                .cancel_owner_agent_wake(&command, request)
+                .await
+                .unwrap();
+        }
+    };
+
+    // Each command is running before the wait is armed: a cancel during the sandbox's start
+    // would not be a cancel of the command.
+    let started = |terminal: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let terminal = terminal.to_string();
+        let terminals = f.runtime.owned.room_terminals.clone();
+        let room = f.room.clone();
+        async move {
+            while std::time::Instant::now() < deadline {
+                let snapshot = terminals.snapshot(room.as_str(), &terminal).unwrap();
+                if snapshot.screen_text.contains("READY") {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("the command in {terminal} started");
+        }
+    };
+
+    let persons = open_terminal_by(
+        &f,
+        crate::room_terminal::TerminalActor::User,
+        "echo READY; sleep 60",
+    );
+    started(&persons).await;
+    wait_and_cancel(persons.clone(), "the person's sleep").await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(
+        running(&persons),
+        "the cancel left the person's command running"
+    );
+    assert!(
+        f.notices().contains(
+            "cancelled your wait on `the person's sleep`; the kernel did not stop its command"
+        ),
+        "{}",
+        f.notices()
+    );
+
+    let agents = open_terminal(&f, "echo READY; sleep 60");
+    started(&agents).await;
+    wait_and_cancel(agents.clone(), "the agent's sleep").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while running(&agents) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!running(&agents), "the cancel stopped the agent's command");
+    assert!(
+        f.notices().contains(
+            "cancelled your wait on `the agent's sleep` and the kernel stopped the command"
+        ),
+        "{}",
+        f.notices()
+    );
+}
+
+/// A watched command the kernel no longer holds a handle to, as after the kernel lost its
+/// supervisor: its wait still runs, and a cancel cannot stop the command.
+fn arm_unheld_command_wait(
+    f: &Fixture,
+    task: &AgentTaskExecution,
+    label: &str,
+) -> (String, std::process::Child) {
+    let command = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let id = "process-unheld".to_string();
+    let mut wake = f.wake(task, &id);
+    wake.kind = "process".into();
+    wake.label = label.into();
+    wake.command = vec!["sleep".into(), "60".into()];
+    f.store()
+        .agent_lifecycle(Operation::ArmWake {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            wake: Box::new(wake),
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::ProcessStarted {
+            id: id.clone(),
+            pid: command.id(),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    (id, command)
+}
+
+/// The agent's turn ends without a yield, its wait still running.
+fn end_turn(f: &Fixture, task: &AgentTaskExecution) {
+    f.store()
+        .agent_lifecycle(Operation::Settle {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            prompt: task.prompt_id.clone(),
+            run: f.run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    f.runtime
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &f.agent)
+        .expect("the provider turn ends");
+}
+
+/// The person's cancel of one wait, from the Room owner's terminal.
+async fn owner_cancel(f: &Fixture, wake_id: &str) {
+    let request = crate::local::CancelAgentWakeRequest {
+        session_id: f.room.clone(),
+        attachment_id: f
+            .runtime
+            .owned
+            .attachment_store
+            .list_session_attachment_ids(&f.room)
+            .into_iter()
+            .next()
+            .expect("the room has the owner's terminal attachment"),
+        wake_id: wake_id.into(),
+    };
+    let mut command = crate::runtime::command::KernelCommand::from_local_request(
+        "owner-cancel",
+        None,
+        None,
+        &crate::local::LocalDaemonRequest::CancelAgentWake(request.clone()),
+    );
+    command.caller.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+    f.runtime
+        .cancel_owner_agent_wake(&command, request)
+        .await
+        .unwrap();
+}
+
+/// Row 868: a person's cancel of a wait whose turn ended starts no turn; the agent's next turn
+/// carries the notice the Room shows, naming the wait and what became of its command, until the
+/// agent handles it.
+#[tokio::test]
+async fn a_persons_cancel_after_the_turn_ended_reaches_the_agents_next_turn_once() {
+    let f = fixture("owner-cancel-next-turn", true).await;
+    let task = f.begin(&f.prompt_id);
+    let token = runtime_token(&f).await;
+    let (wake_id, mut command) = arm_unheld_command_wait(&f, &task, "the nightly build");
+    end_turn(&f, &task);
+    owner_cancel(&f, &wake_id).await;
+
+    let named = "The person cancelled your wait on `the nightly build`";
+    let notices = f.notices();
+    let told = notices
+        .lines()
+        .find(|line| line.starts_with(named))
+        .unwrap_or_else(|| panic!("the Room shows the cancel: {notices}"));
+    assert!(
+        told.contains("command"),
+        "it says what became of the command: {told}"
+    );
+    assert!(
+        f.store()
+            .agent_work_delivery_front(&f.room, &f.agent, None)
+            .unwrap()
+            .is_none(),
+        "the cancel starts no turn"
+    );
+    let row = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.source_id == wake_id && event.kind == "work_cancelled")
+        .expect("the notice waits for the agent's next turn");
+    assert_eq!(
+        row.payload["wait_work_id"], task.task_id,
+        "the notice belongs to the cancelled wait's task"
+    );
+
+    let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    f.runtime
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(
+            &session,
+            &f.agent,
+            Some(crate::session::PromptQueueItem::new(
+                "the-next-turn",
+                "client-wake-sources",
+                &f.agent,
+                "Next request",
+                crate::session::PromptStatus::Running,
+            )),
+        );
+    let next = f.begin("the-next-turn");
+    let hint = || {
+        f.runtime
+            .owned
+            .agent_task_context_hint(&f.room, &f.agent, &next.prompt_id)
+            .unwrap()
+            .unwrap()
+    };
+    let carried = hint();
+    assert_eq!(carried.matches(named).count(), 1, "{carried}");
+    assert!(
+        carried.contains(told),
+        "the agent reads what the Room shows: {carried}"
+    );
+    call(
+        &f,
+        &token,
+        "chariox.events.ack",
+        &next,
+        serde_json::json!({"sequence": row.sequence, "handled": true}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !hint().contains(named),
+        "a handled notice is not repeated: {}",
+        hint()
+    );
+    let _ = command.kill();
+    let _ = command.wait();
+}
+
+/// A cancel that could not stop the command says so: the agent must stop it itself.
+#[tokio::test]
+async fn a_cancel_that_could_not_stop_the_command_tells_the_agent_it_still_runs() {
+    let f = fixture("owner-cancel-not-stopped", true).await;
+    let task = f.begin(&f.prompt_id);
+    let (wake_id, mut command) = arm_unheld_command_wait(&f, &task, "the nightly build");
+    owner_cancel(&f, &wake_id).await;
+    assert!(
+        command.try_wait().unwrap().is_none(),
+        "the kernel held no handle to stop the command"
+    );
+    let notices = f.notices();
+    assert!(
+        notices.contains(
+            "cancelled your wait on `the nightly build`; the kernel did not stop its command"
+        ),
+        "{notices}"
+    );
+    assert!(!notices.contains("stopped the command"), "{notices}");
+    let next_turn = f
+        .store()
+        .agent_task_cancellation_notices(&f.room, &f.agent)
+        .unwrap();
+    assert!(
+        next_turn.iter().any(|event| event.payload["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("the kernel did not stop its command"))),
+        "{next_turn:?}"
+    );
+    let _ = command.kill();
+    let _ = command.wait();
+}
+
+/// Row 868: whether the agent hears a person's cancel by its yield's receipt or by a notice is
+/// decided in the cancel's own transaction. A turn the receipt starts before the kernel tells the
+/// agent does not make it hear the cancel a second time.
+#[tokio::test]
+async fn a_cancel_the_waiting_yield_hears_is_not_told_again_once_its_turn_starts() {
+    let f = fixture("owner-cancel-yield-hears", false).await;
+    let task = f.begin("turn-1");
+    let wake = f.arm(&task, "wake-a").unwrap();
+    f.wait_on(&task, &wake.registration_id);
+    let Outcome::OwnerCancelled { wakes, notice } = f
+        .store()
+        .agent_lifecycle(Operation::CancelOwnerWake {
+            id: wake.id.clone(),
+            room: f.room.clone(),
+            owner: "local".into(),
+        })
+        .unwrap()
+    else {
+        panic!("the owner's cancel answers with how the agent hears it");
+    };
+    assert!(!notice, "the waiting yield hears the cancel by its receipt");
+    let receipt = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.source_id == wake.id && event.state == "pending")
+        .expect("the receipt waits to wake the yield");
+    f.store()
+        .agent_lifecycle(Operation::Attempt {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: receipt.sequence,
+            prompt: format!("agent-event-{}-{}", f.agent, receipt.sequence),
+            target: None,
+            run: None,
+            work: None,
+            now: crate::session::unix_epoch_ms(),
+            through: 0,
+        })
+        .unwrap();
+    assert_eq!(
+        f.task(&task.task_id).state,
+        ExecutionState::Working,
+        "the receipt's turn started before the kernel told the agent"
+    );
+
+    f.runtime
+        .stop_cancelled_wait_source(&wakes[0], notice)
+        .await;
+
+    let inbox = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+    assert!(
+        !inbox
+            .iter()
+            .any(|event| event.source_id == wake.id && event.kind == "work_cancelled"),
+        "the agent heard the cancel by its receipt and gets no second notice: {inbox:?}"
+    );
 }
 
 /// The terminal wake driver holds the runtime and the runtime owns the Room terminal service

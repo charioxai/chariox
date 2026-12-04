@@ -130,6 +130,16 @@ impl AgentPromptCommandService {
             .await
     }
 
+    pub(crate) fn changed_stop_scope(
+        &self,
+        request: &crate::local::CancelActivePromptRequest,
+        agent: &str,
+        requester: &str,
+    ) -> Result<Option<crate::local::LocalDaemonResponse>, DaemonError> {
+        self.authorize_command()?;
+        self.state.changed_stop_scope(request, agent, requester)
+    }
+
     pub(crate) async fn cancel_parked_agent_task(
         &self,
         request: &crate::local::CancelActivePromptRequest,
@@ -137,6 +147,16 @@ impl AgentPromptCommandService {
     ) -> Result<Option<crate::local::LocalDaemonResponse>, DaemonError> {
         self.authorize_command()?;
         self.state.cancel_parked_agent_task(request, agent).await
+    }
+
+    pub(crate) async fn cancel_listed_parked_agent_tasks(
+        &self,
+        request: &crate::local::CancelActivePromptRequest,
+        agent: &str,
+    ) -> Result<(), DaemonError> {
+        self.state
+            .cancel_listed_parked_agent_tasks(request, agent)
+            .await
     }
 
     pub(crate) async fn steer_queued_prompt(

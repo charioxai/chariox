@@ -541,12 +541,17 @@ fn bounded_github_token(
     let mut command = crate::process_spawn::command(program);
     command.args(["auth", "token", "--hostname", "github.com"]);
     context.configure_command(&mut command);
+    // What `gh` starts ends with it, in any session.
+    let run = crate::runtime::process_resources::Run::new("github-token").ok()?;
+    #[cfg(unix)]
+    run.join(&mut command);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    run.started(child.id());
     let mut stdout = child.stdout.take()?;
     let reader = thread::spawn(move || {
         let mut contents = Zeroizing::new(Vec::new());
@@ -560,7 +565,7 @@ fn bounded_github_token(
     let status = match child.wait_timeout(timeout).ok()? {
         Some(status) => status,
         None => {
-            let _ = crate::runtime::process_health::terminate_process_tree(child.id());
+            run.end();
             let _ = child.kill();
             let _ = child.bounded_wait();
             let _ = reader.join();

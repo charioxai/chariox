@@ -164,6 +164,65 @@ impl KernelRuntimeState {
         })
     }
 
+    /// Row 868: a Stop carries what the person approved it to end. When that is no longer what a
+    /// Stop of the agent ends, or a turn started although the person stopped only its waits,
+    /// nothing is cancelled: the answer carries the current list for the person to confirm.
+    /// Both lists are the one `requester` is shown, without the sub-agents it may not see. The Stop
+    /// ends none of those: it ends the agent's sub-agents that the Room's owner owns
+    /// (`cancel_agent_task_resources`), and only the agent's owner may Stop it, who owns its own.
+    pub(crate) fn changed_stop_scope(
+        &self,
+        request: &crate::local::CancelActivePromptRequest,
+        agent: &str,
+        requester: &str,
+    ) -> Result<Option<crate::local::LocalDaemonResponse>, DaemonError> {
+        let Some(expected) = request.expected_stop_ends.as_ref() else {
+            return Ok(None);
+        };
+        let session = self.owned.session_store.get_session(&request.session_id)?;
+        let active_prompt_id = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .map(|prompt| prompt.id().to_string());
+        // As the requester reads the Room: by the identity the Room keeps for it.
+        let member = self.room_member_user_id_in(session.owner_user_id(), requester);
+        let current = crate::runtime::projection::stop_ends(
+            agent,
+            &crate::runtime::projection::YieldedSources::of_room(
+                &self.owned.durable_state_store,
+                session.id(),
+                &self.owned.agent_store.get_session_sub_agents(session.id()),
+            ),
+            &crate::runtime::projection::SourceLabels::of_session(&session),
+            |child| {
+                crate::runtime::agent_tree_projection::sees_tree_agent(
+                    &session,
+                    &member,
+                    &|owner: &str| owner == member,
+                    &child.owner_user_id,
+                    &child.room_id,
+                )
+            },
+        );
+        let turn_started = request.expected_prompt_id.is_none() && active_prompt_id.is_some();
+        // The list's order moves with the agent's progress; what the person approved is its items.
+        let items = |ends: &[crate::runtime::projection::AgentStopTarget]| {
+            let mut ends = ends.to_vec();
+            ends.sort();
+            ends
+        };
+        if !turn_started && items(&current) == items(expected) {
+            return Ok(None);
+        }
+        Ok(Some(crate::local::LocalDaemonResponse::StopScopeChanged {
+            session_id: session.id().to_string(),
+            agent_id: agent.to_string(),
+            stop_ends: current,
+            active_prompt_id,
+        }))
+    }
+
     /// Stop still owns parked work when its provider turn has already ended.
     pub(crate) async fn cancel_parked_agent_task(
         &self,
@@ -173,7 +232,7 @@ impl KernelRuntimeState {
         let session = self.owned.session_store.get_session(&request.session_id)?;
         self.owned
             .ensure_attachment_in_session(session.id(), &request.attachment_id)?;
-        // A native prompt-specific Stop must never cancel a different task.
+        // A Stop of one turn ends other tasks only as listed: `cancel_listed_parked_agent_tasks`.
         if request.expected_prompt_id.is_some()
             || self
                 .owned
@@ -186,12 +245,76 @@ impl KernelRuntimeState {
         }
         // AgentRuntime already checked the caller against the agent owner,
         // just as it does before cancelling an active prompt.
+        let Some(last) = self
+            .end_parked_agent_tasks(session.id(), &request.attachment_id, agent, None)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.agent_cancellation_response(session.id(), &last)
+            .map(Some)
+    }
+
+    /// Row 868: the person approved this Stop of `turn` with the agent's other work listed, the
+    /// waits of its earlier parked tasks among them. `changed_stop_scope` found that list current,
+    /// so ending those tasks ends the listed items; a Stop of the turn alone (no list) ends only it.
+    pub(crate) async fn cancel_listed_parked_agent_tasks(
+        &self,
+        request: &crate::local::CancelActivePromptRequest,
+        agent: &str,
+    ) -> Result<(), DaemonError> {
+        let Some(turn) = request.expected_prompt_id.as_deref() else {
+            return Ok(());
+        };
+        if request
+            .expected_stop_ends
+            .as_ref()
+            .is_none_or(|ends| ends.is_empty())
+            || !self.owned.config_projection.snapshot().room_agent_tools
+        {
+            return Ok(());
+        }
+        // Checked only once there is listed work: the turn's cancel is already committed, and a
+        // revocation since then refuses what is left, never the Stop of the turn alone.
+        self.authorize_current_external_command()?;
+        let ended = self
+            .end_parked_agent_tasks(
+                &request.session_id,
+                &request.attachment_id,
+                agent,
+                Some(turn),
+            )
+            .await;
+        if !matches!(ended, Ok(None)) {
+            self.owned
+                .terminal_stream
+                .notify_terminal_projection_change(&request.session_id);
+        }
+        ended.map(|_| ())
+    }
+
+    /// Cancels the agent's parked tasks with their resources, besides the task running or
+    /// continuing `turn`, which that turn's own cancel ends. Answers the last one cancelled, or the
+    /// first resource that would not end once every task has been tried.
+    async fn end_parked_agent_tasks(
+        &self,
+        room: &str,
+        attachment_id: &str,
+        agent: &str,
+        turn: Option<&str>,
+    ) -> Result<Option<String>, DaemonError> {
+        let session = self.owned.session_store.get_session(room)?;
         let tasks = self
             .owned
             .durable_state_store
             .agent_tasks(Some(session.id()), Some(agent))?;
         let parked: Vec<_> = tasks
             .into_iter()
+            .filter(|task| {
+                turn.is_none_or(|turn| {
+                    task.prompt_id != turn && task.pending_prompt_id.as_deref() != Some(turn)
+                })
+            })
             .filter(|task| {
                 !matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
                     || task
@@ -201,12 +324,10 @@ impl KernelRuntimeState {
             })
             .map(|task| task.task_id)
             .collect();
-        if parked.is_empty() {
-            return Ok(None);
-        }
         // An agent that wakes on events leaves one parked task per wait; Stop ends them all.
         let owner: String = session.owner_user_id().into();
         let mut last = None;
+        let mut first_error = None;
         for task_id in parked {
             // An earlier cancellation may already have ended this one.
             let Some(task) = self.owned.durable_state_store.agent_task(&task_id)? else {
@@ -220,10 +341,11 @@ impl KernelRuntimeState {
             {
                 continue;
             }
-            let cancel = self
-                .owned
-                .cancel_initiator(&request.attachment_id)
-                .cancel_task(task.task_id, owner.clone(), task.revision);
+            let cancel = self.owned.cancel_initiator(attachment_id).cancel_task(
+                task.task_id,
+                owner.clone(),
+                task.revision,
+            );
             let Outcome::Task(cancelled) =
                 self.owned.durable_state_store.agent_lifecycle(cancel)?
             else {
@@ -231,14 +353,12 @@ impl KernelRuntimeState {
             };
             self.retract_stale_task_owner_interactions(session.id())
                 .await;
-            Box::pin(self.cancel_agent_task_resources(&cancelled)).await?;
+            if let Err(error) = Box::pin(self.cancel_agent_task_resources(&cancelled)).await {
+                first_error.get_or_insert(error);
+            }
             last = Some(cancelled.task_id);
         }
-        let Some(last) = last else {
-            return Ok(None);
-        };
-        self.agent_cancellation_response(session.id(), &last)
-            .map(Some)
+        first_error.map_or(Ok(last), Err)
     }
 
     pub(super) async fn cancel_agent_task_resources(

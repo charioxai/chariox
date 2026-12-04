@@ -1,8 +1,10 @@
 //! Long-lived children must belong to the kernel process, not a temporary caller.
 use crate::runtime::bounded_process::BoundedChildExt as _;
+use crate::runtime::process_resources::Run;
 use portable_pty::{CommandBuilder, SlavePty};
 use std::io;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "process_spawn_tests.rs"]
@@ -83,15 +85,37 @@ fn lifts_adjustment(own: &str) -> bool {
     own.starts_with('-')
 }
 
-pub(crate) fn spawn_command(mut command: Command) -> io::Result<Child> {
+/// Starts `command` inside `run`, which the caller keeps at least until this
+/// returns: the child joins it before exec.
+pub(crate) fn spawn_command(mut command: Command, run: &Run) -> io::Result<Child> {
     make_killable(&mut command);
-    on_owner(
+    #[cfg(unix)]
+    run.join(&mut command);
+    let child = on_owner(
         move || command.spawn(),
         |mut child| {
             let _ = child.kill();
             let _ = child.bounded_wait();
         },
+    )?;
+    run.started(child.id());
+    Ok(child)
+}
+
+/// Refused once the kernel has begun to stop.
+pub(crate) fn kernel_stopping() -> io::Error {
+    io::Error::other(
+        "the kernel is stopping, so it starts no provider; retry after it starts again",
     )
+}
+
+static CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// The stop's start: every later spawn is refused, one still queued for the
+/// owner included. A spawn the owner already runs finishes, into its run,
+/// which the stop or its deadline ends.
+pub(crate) fn close() {
+    CLOSED.store(true, Ordering::Release);
 }
 
 // Keep shell/native entry policies aligned with the standard pre-exec hook.
@@ -132,21 +156,29 @@ pub(crate) fn exec_in_place(
     result.err()
 }
 
+/// Starts `command` on a terminal inside `run`, which the caller keeps at
+/// least until this returns. portable-pty takes no pre-exec hook, so a shell
+/// joins the run before it execs the workload; until then the child is in the
+/// kernel's own cgroup, and a stop of the run kills that child by its PID first.
 pub(crate) fn spawn_pty(
     slave: Box<dyn SlavePty + Send>,
     mut command: CommandBuilder,
+    run: &Run,
 ) -> io::Result<Box<dyn portable_pty::Child + Send + Sync>> {
     #[cfg(target_os = "linux")]
     {
         let argv = std::mem::take(command.get_argv_mut());
-        let entry = format!("{KILLABLE_SHELL_PREFIX} exec \"$@\"");
+        let entry = format!(
+            "{KILLABLE_SHELL_PREFIX} printf 0 > \"$1\" || {{ printf '%s\\n' 'The command did not run because its run could not be contained. It is safe to retry.' >&2; exit 125; }}; shift; exec \"$@\""
+        );
         *command.get_argv_mut() = ["/bin/sh", "-c", &entry, "chariox-owned-process"]
             .into_iter()
             .map(std::ffi::OsString::from)
+            .chain([run.procs_path().into_os_string()])
             .chain(argv)
             .collect();
     }
-    on_owner(
+    let child = on_owner(
         move || {
             slave.spawn_command(command).map_err(|error| {
                 // An erased anyhow root hides a direct IO error's errno.
@@ -159,7 +191,11 @@ pub(crate) fn spawn_pty(
             let _ = child.kill();
             let _ = child.bounded_wait();
         },
-    )
+    )?;
+    if let Some(leader) = child.process_id() {
+        run.started(leader);
+    }
+    Ok(child)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -170,6 +206,9 @@ fn on_owner<T>(
 where
     T: Send + 'static,
 {
+    if CLOSED.load(Ordering::Acquire) {
+        return Err(kernel_stopping());
+    }
     spawn()
 }
 
@@ -223,12 +262,21 @@ where
         })
         .as_ref()
         .map_err(|error| io::Error::other(error.clone()))?;
+    if CLOSED.load(Ordering::Acquire) {
+        return Err(kernel_stopping());
+    }
     // Rendezvous transfers ownership to the waiting caller, never to an
     // abandoned reply buffer. An unavailable caller leaves cleanup here.
     let (reply, response) = mpsc::sync_channel(0);
     owner
         .send(Box::new(move || {
-            if let Err(mpsc::SendError(Ok(child))) = reply.send(spawn()) {
+            // Queued behind a slow spawn, it may come up after the close.
+            let spawned = if CLOSED.load(Ordering::Acquire) {
+                Err(kernel_stopping())
+            } else {
+                spawn()
+            };
+            if let Err(mpsc::SendError(Ok(child))) = reply.send(spawned) {
                 cleanup(child);
             }
         }))

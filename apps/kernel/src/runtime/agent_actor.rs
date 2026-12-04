@@ -342,6 +342,7 @@ impl AgentRuntime {
             AgentCommand::CancelActivePrompt {
                 request,
                 target_agent_id: agent_id.clone(),
+                requester: caller_user_id,
             },
         )
         .await

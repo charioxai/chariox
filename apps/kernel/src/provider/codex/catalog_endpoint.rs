@@ -98,15 +98,14 @@ pub(crate) fn ensure_codex_account_endpoint(
                         }
                     });
                 }
-                let child = crate::process_spawn::spawn_command(command).map_err(|error| {
+                ManagedAccountEndpoint::spawn(endpoint, command, |error| {
                     DaemonError::LocalTransport {
                         operation: "ensure_codex_account_endpoint",
                         message: format!(
                             "failed to start profile-specific Codex app-server: {error}"
                         ),
                     }
-                })?;
-                Ok(ManagedAccountEndpoint::new(endpoint, child))
+                })
             },
         )
 }
@@ -148,11 +147,16 @@ mod stall_tests {
             let grandchild = format!("import os,signal,time,pathlib; signal.signal(signal.SIGTERM,signal.SIG_IGN); pathlib.Path({:?}).write_text(str(os.getpid())); time.sleep(600)", child_pid_file.to_string_lossy());
             let script = format!("import signal,time,subprocess,sys,pathlib; {}; subprocess.Popen([sys.executable,'-c',{:?}]); p=pathlib.Path({:?});\nwhile not p.exists(): time.sleep(0.01)\nprint('ready',flush=True); time.sleep(600)",
                 if ignore_term { "signal.signal(signal.SIGTERM,signal.SIG_IGN)" } else { "pass" }, grandchild, child_pid_file.to_string_lossy());
-            let mut child = crate::process_spawn::command("python3")
-                .args(["-c", &script])
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
+            let mut command = crate::process_spawn::command("python3");
+            command.args(["-c", &script]).stdout(Stdio::piped());
+            let mut endpoint = ManagedAccountEndpoint::spawn("unused".into(), command, |error| {
+                DaemonError::LocalTransport {
+                    operation: "stall_fixture",
+                    message: error.to_string(),
+                }
+            })
+            .unwrap();
+            let child = &mut endpoint.child;
             let mut ready = String::new();
             std::io::BufReader::new(child.stdout.take().unwrap())
                 .read_line(&mut ready)
@@ -163,13 +167,10 @@ mod stall_tests {
                 .unwrap()
                 .parse()
                 .unwrap();
-            let mut cleanup =
-                crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(&child)
-                    .unwrap();
             let key = "stall-owner\0stall-profile".to_string();
             let endpoints =
                 CODEX_ACCOUNT_ENDPOINTS.get_or_init(|| AccountEndpoints::new("codex.catalog"));
-            endpoints.install(key, ManagedAccountEndpoint::new("unused".into(), child));
+            endpoints.install(key, endpoint);
             let (start, started) = std::sync::mpsc::channel();
             let (done, finished) = std::sync::mpsc::channel();
             let worker = std::thread::spawn(move || {
@@ -218,9 +219,6 @@ mod stall_tests {
                 0
             );
             // A failing base run must still release the exact helper it created.
-            if !returned {
-                let _ = cleanup.kill_owned_processes();
-            }
             if !returned && pid > 1 && pid <= i32::MAX as u32 {
                 unsafe {
                     libc::kill(pid as i32, libc::SIGKILL);

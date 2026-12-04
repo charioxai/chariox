@@ -11,91 +11,35 @@ use crate::runtime::{child_shutdown, stall_watchdog};
 pub(super) struct ManagedAccountEndpoint {
     pub endpoint: String,
     pub child: Child,
+    /// Holds the server and every helper it starts, in any session: they end
+    /// with it, and with the kernel's stop or its deadline.
+    run: crate::runtime::process_resources::Run,
     credential_revision: Option<String>,
     pending_login: std::sync::Weak<()>,
     pub opencode_startup: Option<super::opencode::OpenCodeCatalogStartup>,
-    #[cfg(target_os = "linux")]
-    processes: crate::runtime::owned_process_signals::OwnedProcessHandles,
-    #[cfg(target_os = "linux")]
-    witnesses: Option<crate::runtime::owned_process_signals::OwnedProcessSignals>,
-    #[cfg(target_os = "linux")]
-    pin_failed: bool,
 }
 
 impl ManagedAccountEndpoint {
-    pub fn new(endpoint: String, child: Child) -> Self {
-        #[cfg(target_os = "linux")]
-        let witnesses =
-            match crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(&child) {
-                Ok(witnesses) => Some(witnesses),
-                Err(error) => {
-                    report(
-                        "account_endpoint",
-                        "observe_startup_tree",
-                        &error.to_string(),
-                    );
-                    None
-                }
-            };
-        Self {
+    /// Starts an account server in a run of its own; `command` launches it in
+    /// a session of its own. Refused once the kernel has begun to stop.
+    pub fn spawn(
+        endpoint: String,
+        command: std::process::Command,
+        failed: impl FnOnce(std::io::Error) -> DaemonError,
+    ) -> Result<Self, DaemonError> {
+        let run = match crate::runtime::process_resources::Run::new("account-server") {
+            Ok(run) => run,
+            Err(error) => return Err(failed(error)),
+        };
+        let child = crate::process_spawn::spawn_command(command, &run).map_err(failed)?;
+        Ok(Self {
             endpoint,
             child,
+            run,
             credential_revision: None,
             pending_login: Default::default(),
             opencode_startup: None,
-            #[cfg(target_os = "linux")]
-            processes: Default::default(),
-            #[cfg(target_os = "linux")]
-            witnesses,
-            #[cfg(target_os = "linux")]
-            pin_failed: true,
-        }
-    }
-
-    fn pin_processes(&mut self) -> Result<(), DaemonError> {
-        #[cfg(target_os = "linux")]
-        {
-            // Keep birth witnesses and the previous pidfds if a later snapshot
-            // or pin fails. Missing pidfds never imply that descendants exited.
-            self.pin_failed = true;
-            (|| {
-                if self.witnesses.is_none() {
-                    self.witnesses = Some(
-                        crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(
-                            &self.child,
-                        )?,
-                    );
-                }
-                self.witnesses
-                    .as_mut()
-                    .expect("captured startup ownership")
-                    .pin_owned_processes_into(&mut self.processes)
-            })()
-            .map_err(|error: std::io::Error| DaemonError::LocalTransport {
-                operation: "pin_account_helper",
-                message: format!("cannot retain account helper process ownership: {error}"),
-            })?;
-            self.pin_failed = false;
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn tree_exited(&self) -> bool {
-        self.processes.all_exited()
-            && (!self.pin_failed
-                || self
-                    .witnesses
-                    .as_ref()
-                    .is_some_and(|witnesses| witnesses.all_exited().unwrap_or(false)))
-    }
-
-    fn all_exited(&mut self) -> bool {
-        let reaped = matches!(self.child.try_wait(), Ok(Some(_)));
-        #[cfg(target_os = "linux")]
-        return reaped && self.tree_exited();
-        #[cfg(not(target_os = "linux"))]
-        reaped
+        })
     }
 }
 
@@ -226,15 +170,10 @@ fn supervise(name: &'static str, receiver: Receiver<Command>) {
     let mut aliases = BTreeMap::<String, String>::new();
     let mut unreaped = VecDeque::<ManagedAccountEndpoint>::new();
     loop {
-        // Retry one retained tree per iteration, so transient inspection or FD
-        // failures recover without an unbounded sweep ahead of new commands.
-        if let Some(mut endpoint) = unreaped.pop_front() {
-            if !endpoint.all_exited() {
-                if let Err(error) = endpoint.pin_processes() {
-                    report(name, "retry_helper_ownership", &error.to_string());
-                }
-                let _ = stop(name, endpoint, &mut unreaped);
-            }
+        // Retry one retained run per iteration, so a transient failure
+        // recovers without an unbounded sweep ahead of new commands.
+        if let Some(endpoint) = unreaped.pop_front() {
+            let _ = stop(name, endpoint, &mut unreaped);
         }
         match receiver.recv_timeout(Duration::from_millis(250)) {
             Ok(Command::RetainLogin { key, reply }) => {
@@ -304,14 +243,13 @@ fn supervise(name: &'static str, receiver: Receiver<Command>) {
             #[cfg(test)]
             Ok(Command::Install {
                 key,
-                mut endpoint,
+                endpoint,
                 reply,
             }) => {
-                let pinned = endpoint.pin_processes();
                 if let Some(old) = endpoints.insert(key, endpoint) {
                     let _ = stop(name, old, &mut unreaped);
                 }
-                let _ = reply.send(pinned);
+                let _ = reply.send(Ok(()));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -359,10 +297,6 @@ fn ensure(
     let mut startup_exit = None;
     let deadline = Instant::now() + timeout;
     let failure = loop {
-        if let Err(error) = endpoint.pin_processes() {
-            let _ = stop(name, endpoint, unreaped);
-            return Err(error);
-        }
         if healthy(&endpoint.endpoint) {
             let address = endpoint.endpoint.clone();
             endpoints.insert(key, endpoint);
@@ -384,11 +318,6 @@ fn ensure(
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    // A failed health check may have outlived a fork by the wrapper. Observe
-    // that last startup interval before stopping or reaping its direct child.
-    if let Err(error) = endpoint.pin_processes() {
-        report(name, "observe_failed_startup", &error.to_string());
-    }
     let opencode_startup = endpoint.opencode_startup.take();
     if let Err(error) = stop(name, endpoint, unreaped) {
         report(name, "startup_cleanup", &error.to_string());
@@ -407,59 +336,11 @@ fn stop(
     mut endpoint: ManagedAccountEndpoint,
     unreaped: &mut VecDeque<ManagedAccountEndpoint>,
 ) -> Result<(), DaemonError> {
-    #[cfg(target_os = "linux")]
-    {
-        // Ready launchers may fork more helpers between requests. Retain their
-        // identities before signalling the launcher that still proves ownership.
-        if let Err(error) = endpoint.pin_processes() {
-            report(name, "refresh_helper_tree", &error.to_string());
-        }
-        if let Err(error) = endpoint.processes.signal(libc::SIGTERM) {
-            report(name, "signal_helper_tree", &error.to_string());
-        }
-        if endpoint.pin_failed {
-            if let Some(witnesses) = endpoint.witnesses.as_mut() {
-                if let Err(error) = witnesses.signal_owned_processes(libc::SIGTERM) {
-                    report(name, "signal_unpinned_helper_tree", &error.to_string());
-                }
-            }
-        }
-        let deadline = Instant::now() + Duration::from_millis(250);
-        while !endpoint.tree_exited() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if let Err(error) = endpoint.processes.signal(libc::SIGKILL) {
-            report(name, "kill_helper_tree", &error.to_string());
-        }
-    }
-    #[cfg(target_os = "linux")]
-    if endpoint.pin_failed {
-        if let Some(witnesses) = endpoint.witnesses.as_mut() {
-            // Pinning can fail after observing descendants (for example under
-            // descriptor pressure). Recheck each retained birth before KILL.
-            if let Err(error) = witnesses.kill_owned_processes() {
-                report(name, "kill_unpinned_helper_tree", &error.to_string());
-            }
-        }
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    let mut descendants =
-        crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(&endpoint.child).ok();
     let result = child_shutdown::stop(&mut endpoint.child, "stop_account_endpoint");
-    #[cfg(all(unix, not(target_os = "linux")))]
-    if let Some(signals) = descendants.as_mut() {
-        if let Err(error) = signals.kill_owned_processes() {
-            report(name, "kill_helper_tree", &error.to_string());
-        }
-    }
-    if result.is_ok() {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !endpoint.all_exited() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
+    // Its helpers end with its run, in whatever session or group they are.
+    let ended = endpoint.run.end();
     match result {
-        Ok(()) if endpoint.all_exited() => Ok(()),
+        Ok(()) if ended => Ok(()),
         result => {
             let error = result.err().unwrap_or_else(|| {
                 std::io::Error::new(
@@ -495,31 +376,12 @@ fn report(name: &'static str, operation: &'static str, error: &str) {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::shutdown::deadline_exit_test;
     use std::io::BufRead;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
-    fn startup_fixture() -> (
-        crate::test_support::TestWorktree,
-        Child,
-        u32,
-        crate::runtime::owned_process_signals::OwnedProcessSignals,
-    ) {
-        let root = crate::test_support::TestWorktree::new("failed-account-startup");
-        let descendant_path = root.path().join("descendant");
-        let descendant = format!(
-            "import os,signal,time,pathlib; signal.signal(signal.SIGTERM,signal.SIG_IGN); pathlib.Path({:?}).write_text(str(os.getpid())); time.sleep(30)",
-            descendant_path.to_string_lossy()
-        );
-        let script = format!(
-            "import signal,time,subprocess,sys,pathlib; signal.signal(signal.SIGTERM,signal.SIG_IGN); subprocess.Popen([sys.executable,'-c',{:?}]); p=pathlib.Path({:?});\nwhile not p.exists(): time.sleep(.01)\nprint('ready',flush=True); time.sleep(30)",
-            descendant, descendant_path.to_string_lossy()
-        );
-        let mut command = crate::process_spawn::command("python3");
-        command
-            .args(["-c", &script])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+    fn in_own_session(command: &mut std::process::Command) {
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 {
@@ -529,158 +391,418 @@ mod tests {
                 }
             });
         }
-        let mut child = command.spawn().unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        assert_eq!(line.trim(), "ready");
-        let pid: u32 = std::fs::read_to_string(descendant_path)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let cleanup =
-            crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(&child).unwrap();
-        (root, child, pid, cleanup)
     }
 
-    #[test]
-    fn invalidation_settles_descendant_created_after_readiness() {
-        let root = crate::test_support::TestWorktree::new("ready-account-late-child");
-        let gate = root.path().join("fork");
-        let pid_path = root.path().join("descendant");
-        let descendant = format!(
-            "import os,signal,time,pathlib; signal.signal(signal.SIGTERM,signal.SIG_IGN); pathlib.Path({:?}).write_text(str(os.getpid())); time.sleep(30)",
-            pid_path.to_string_lossy()
+    fn spawned(command: std::process::Command) -> ManagedAccountEndpoint {
+        ManagedAccountEndpoint::spawn("unused".into(), command, |error| {
+            DaemonError::LocalTransport {
+                operation: "account_endpoint_fixture",
+                message: error.to_string(),
+            }
+        })
+        .unwrap()
+    }
+
+    /// Running, not a zombie its new parent has yet to reap.
+    fn running(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, rest)| !rest.starts_with(['Z', 'X']))
+        })
+    }
+
+    fn ends_soon(pid: u32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while running(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let survived = running(pid);
+        if survived {
+            // Only this test's own helper, still running a moment ago.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        !survived
+    }
+
+    /// A server whose helper ignores SIGTERM and leaves for a session of its
+    /// own, as soon as `gate` exists (at once when it is `None`).
+    fn server_with_a_helper_in_another_session(
+        root: &crate::test_support::TestWorktree,
+        gate: Option<&std::path::Path>,
+    ) -> (ManagedAccountEndpoint, std::path::PathBuf) {
+        let helper_pid = root.path().join("helper");
+        let helper = format!(
+            "import os,signal,time,pathlib; signal.signal(signal.SIGTERM,signal.SIG_IGN); os.setsid(); pathlib.Path({:?}).write_text(str(os.getpid())); time.sleep(30)",
+            helper_pid.to_string_lossy()
         );
+        let gate = gate.map_or_else(String::new, |gate| {
+            format!(
+                "g=pathlib.Path({:?})\nwhile not g.exists(): time.sleep(.01)\n",
+                gate.to_string_lossy()
+            )
+        });
         let script = format!(
-            "import pathlib,time,subprocess,sys; print('ready',flush=True); p=pathlib.Path({:?});\nwhile not p.exists(): time.sleep(.01)\nsubprocess.Popen([sys.executable,'-c',{:?}]); time.sleep(30)",
-            gate.to_string_lossy(), descendant
+            "import signal,time,subprocess,sys,pathlib; signal.signal(signal.SIGTERM,signal.SIG_IGN); print('ready',flush=True)\n{gate}subprocess.Popen([sys.executable,'-c',{helper:?}]); time.sleep(30)",
         );
         let mut command = crate::process_spawn::command("python3");
         command
             .args(["-c", &script])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().unwrap();
-        let launcher = child.id();
+            .stderr(Stdio::null());
+        in_own_session(&mut command);
+        let mut endpoint = spawned(command);
         let mut ready = String::new();
-        std::io::BufReader::new(child.stdout.take().unwrap())
+        std::io::BufReader::new(endpoint.child.stdout.take().unwrap())
             .read_line(&mut ready)
             .unwrap();
         assert_eq!(ready.trim(), "ready");
+        (endpoint, helper_pid)
+    }
+
+    fn started(pid_file: &std::path::Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(pid_file)
+                .ok()
+                .and_then(|pid| pid.trim().parse().ok())
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "the helper did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn invalidation_ends_a_helper_started_in_another_session_after_readiness() {
+        let root = crate::test_support::TestWorktree::new("ready-account-late-child");
+        let gate = root.path().join("fork");
+        let (endpoint, helper_pid) = server_with_a_helper_in_another_session(&root, Some(&gate));
         let owner = AccountEndpoints::new("late-descendant-fixture");
         owner
             .ensure(
                 "ready".into(),
                 |_| true,
                 Duration::from_secs(2),
-                move || Ok(ManagedAccountEndpoint::new("unused".into(), child)),
+                move || Ok(endpoint),
             )
             .unwrap();
         std::fs::write(gate, "fork").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !pid_path.exists() {
-            assert!(Instant::now() < deadline, "late descendant did not start");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let mut cleanup =
-            crate::runtime::owned_process_signals::OwnedProcessSignals::for_pid(launcher).unwrap();
+        let helper = started(&helper_pid);
         owner.invalidate("ready".into());
-        let descendant_survived = !cleanup.all_exited().unwrap();
-        cleanup.kill_owned_processes().unwrap();
         assert!(
-            !descendant_survived,
-            "invalidation abandoned a descendant created after readiness"
+            ends_soon(helper),
+            "invalidation left a helper in another session running"
         );
     }
 
     #[test]
-    fn failed_readiness_settles_term_ignoring_descendant() {
-        let (_root, child, _pid, mut cleanup) = startup_fixture();
+    fn failed_readiness_ends_a_term_ignoring_helper_in_another_session() {
+        let root = crate::test_support::TestWorktree::new("failed-account-startup");
+        let (endpoint, helper_pid) = server_with_a_helper_in_another_session(&root, None);
+        let helper = started(&helper_pid);
         let owner = AccountEndpoints::new("failed-startup-fixture");
         let result = owner.ensure(
             "failed-readiness".into(),
             |_| false,
             Duration::from_millis(150),
-            move || Ok(ManagedAccountEndpoint::new("unused".into(), child)),
+            move || Ok(endpoint),
         );
-        let descendant_survived = !cleanup.all_exited().unwrap();
-        // The fail-first run must clean its exact observed tree as well.
-        cleanup.kill_owned_processes().unwrap();
         assert!(result.is_err(), "readiness must fail");
         assert!(
-            !descendant_survived,
-            "failed startup abandoned its server descendant"
+            ends_soon(helper),
+            "failed startup left its server's helper running"
         );
     }
 
+    /// Codex and OpenCode account servers run in sessions of their own; their
+    /// supervisor's stop never runs when the stop deadline exits the kernel.
     #[test]
-    fn failed_pidfd_pin_keeps_startup_cleanup_ownership() {
-        use crate::runtime::bounded_process::BoundedCommandExt as _;
-        let helper = format!(
-            "{}::pidfd_failure_helper",
-            module_path!().split_once("::").unwrap().1
-        );
-        let output = crate::process_spawn::command(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                &helper,
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .output_with_deadline(Duration::from_secs(10))
-            .unwrap();
+    fn the_deadline_exit_ends_a_running_account_server() {
+        const NAME: &str =
+            "provider::account_endpoints::tests::the_deadline_exit_ends_a_running_account_server";
+        if let Some(pid_file) = deadline_exit_test::pid_file() {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", deadline_exit_test::LEADER])
+                .arg(&pid_file)
+                // As a real account server: no descriptor shared with the test.
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            in_own_session(&mut command);
+            let _endpoint = spawned(command);
+            deadline_exit_test::exit_at_the_deadline(&pid_file, 1);
+        }
+        let (survivors, diagnostic) = deadline_exit_test::run(NAME, 1);
         assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
-            "the descriptor failure helper must actually run"
+            survivors.is_empty(),
+            "{survivors:?} outlived the deadline exit: {diagnostic}"
         );
     }
 
+    /// A launcher can start a helper in a session of its own and exit, and
+    /// its supervisor reaps it: the helper is still in the launcher's run.
     #[test]
-    #[ignore = "subprocess-only: changes its own descriptor limit"]
-    fn pidfd_failure_helper() {
-        let (_root, child, _pid, mut cleanup) = startup_fixture();
-        let mut endpoint = ManagedAccountEndpoint::new("unused".into(), child);
-        let mut original = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, original.as_mut_ptr()) },
-            0
+    fn the_deadline_exit_ends_a_helper_whose_launcher_was_reaped() {
+        const NAME: &str = "provider::account_endpoints::tests::the_deadline_exit_ends_a_helper_whose_launcher_was_reaped";
+        if let Some(pid_file) = deadline_exit_test::pid_file() {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", deadline_exit_test::LAUNCHER_OF_A_HELPER])
+                .arg(&pid_file)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            in_own_session(&mut command);
+            let mut endpoint = spawned(command);
+            let mut exit_launcher = endpoint.child.stdin.take().unwrap();
+            std::io::Write::write_all(&mut exit_launcher, b"start\n").unwrap();
+            deadline_exit_test::wait_for_providers(&pid_file, 1);
+            drop(exit_launcher);
+            endpoint.child.wait().unwrap();
+            deadline_exit_test::exit_at_the_deadline(&pid_file, 1);
+        }
+        let (survivors, diagnostic) = deadline_exit_test::run(NAME, 1);
+        assert!(
+            survivors.is_empty(),
+            "{survivors:?} outlived the deadline exit: {diagnostic}"
         );
-        let original = unsafe { original.assume_init() };
-        let limited = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: original.rlim_max,
+    }
+
+    /// The deadline exit can come when the kernel has `free` descriptors left:
+    /// it still ends a wide provider session with a helper in another
+    /// session, and an account server's helper whose launcher was reaped.
+    fn short_of_descriptors(name: &str, free: usize) {
+        // The wide session's leader, its helper and its children.
+        const WIDE: usize = 32;
+        let Some(pid_file) = deadline_exit_test::pid_file() else {
+            let (survivors, diagnostic) = deadline_exit_test::run(name, WIDE + 1);
+            assert!(
+                survivors.is_empty(),
+                "{survivors:?} outlived the deadline exit: {diagnostic}"
+            );
+            return;
         };
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limited) }, 0);
-        let failed_pin = endpoint.pin_processes();
+        let mut wide = std::process::Command::new("/bin/sh");
+        wide.args([
+            "-c",
+            "echo $$ >> \"$0\"; python3 -c 'import os, sys, time; os.setsid(); open(sys.argv[1], \"a\").write(str(os.getpid()) + \"\\n\"); time.sleep(301)' \"$0\" & for i in $(seq 30); do sh -c 'echo $$ >> \"$0\"; exec sleep 301' \"$0\" & done; exec sleep 301",
+        ])
+        .arg(&pid_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        in_own_session(&mut wide);
+        // As a Claude process runs: in a run of its own.
+        let run = crate::runtime::process_resources::Run::new("wide-session").unwrap();
+        #[allow(
+            clippy::zombie_processes,
+            reason = "the deadline exit ends this test kernel and the session together"
+        )]
+        let _wide = crate::process_spawn::spawn_command(wide, &run).unwrap();
+        deadline_exit_test::wait_for_providers(&pid_file, WIDE);
+        let mut launcher = std::process::Command::new("/bin/sh");
+        launcher
+            .args(["-c", deadline_exit_test::LAUNCHER_OF_A_HELPER])
+            .arg(&pid_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        in_own_session(&mut launcher);
+        let mut endpoint = spawned(launcher);
+        let mut exit_launcher = endpoint.child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut exit_launcher, b"start\n").unwrap();
+        deadline_exit_test::wait_for_providers(&pid_file, WIDE + 1);
+        drop(exit_launcher);
+        endpoint.child.wait().unwrap();
+        deadline_exit_test::exit_at_the_deadline_with_free_descriptors(&pid_file, WIDE + 1, free);
+    }
+
+    #[test]
+    fn the_deadline_exit_with_no_free_descriptor_ends_helpers_in_other_sessions() {
+        short_of_descriptors("provider::account_endpoints::tests::the_deadline_exit_with_no_free_descriptor_ends_helpers_in_other_sessions", 0);
+    }
+
+    #[test]
+    fn the_deadline_exit_with_one_free_descriptor_ends_helpers_in_other_sessions() {
+        short_of_descriptors("provider::account_endpoints::tests::the_deadline_exit_with_one_free_descriptor_ends_helpers_in_other_sessions", 1);
+    }
+
+    /// An account request queued behind another one reaches its launch only
+    /// after the stop began; the supervisor runs launches one at a time.
+    #[test]
+    fn an_account_server_start_queued_when_the_stop_begins_starts_no_process() {
+        const NAME: &str = "provider::account_endpoints::tests::an_account_server_start_queued_when_the_stop_begins_starts_no_process";
+        let Some(pid_file) = deadline_exit_test::pid_file() else {
+            deadline_exit_test::run_to_completion(NAME);
+            return;
+        };
+        let endpoints = std::sync::Arc::new(AccountEndpoints::new("queued-start-fixture"));
+        let (entered, launching) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let busy = std::thread::spawn({
+            let endpoints = endpoints.clone();
+            move || {
+                endpoints.ensure(
+                    "busy".into(),
+                    |_| true,
+                    Duration::from_secs(5),
+                    move || {
+                        entered.send(()).unwrap();
+                        let _ = released.recv();
+                        Err(DaemonError::LocalTransport {
+                            operation: "busy_account_fixture",
+                            message: "released".into(),
+                        })
+                    },
+                )
+            }
+        });
+        launching.recv().unwrap();
+        let queued = std::thread::spawn({
+            let endpoints = endpoints.clone();
+            let pid_file = pid_file.clone();
+            move || {
+                endpoints.ensure(
+                    "queued".into(),
+                    |_| true,
+                    Duration::from_secs(5),
+                    move || {
+                        let mut command = std::process::Command::new("/bin/sh");
+                        command
+                            .args(["-c", deadline_exit_test::LEADER])
+                            .arg(&pid_file)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        in_own_session(&mut command);
+                        ManagedAccountEndpoint::spawn("unused".into(), command, |error| {
+                            DaemonError::LocalTransport {
+                                operation: "queued_account_fixture",
+                                message: error.to_string(),
+                            }
+                        })
+                    },
+                )
+            }
+        });
+        // Let the request reach the supervisor's queue first.
+        std::thread::sleep(Duration::from_millis(200));
+        let _watchdog = crate::shutdown::ShutdownWatchdog::install().unwrap();
+        crate::shutdown::begin();
+        release.send(()).unwrap();
+        assert!(busy.join().unwrap().is_err());
+        let error = queued
+            .join()
+            .unwrap()
+            .expect_err("an account server started after the stop began");
+        assert!(
+            error.to_string().contains("the kernel is stopping"),
+            "{error}"
+        );
+    }
+
+    /// A child whose spawn stalls between fork and exec, before it joins its
+    /// run, is in the kernel's own cgroup: the deadline ends it too.
+    #[test]
+    fn the_deadline_exit_ends_a_child_stalled_before_it_joins_its_run() {
+        const NAME: &str = "provider::account_endpoints::tests::the_deadline_exit_ends_a_child_stalled_before_it_joins_its_run";
+        let Some(pid_file) = deadline_exit_test::pid_file() else {
+            let (survivors, diagnostic) = deadline_exit_test::run(NAME, 1);
+            assert!(
+                survivors.is_empty(),
+                "{survivors:?} outlived the deadline exit: {diagnostic}"
+            );
+            return;
+        };
+        let (_stalled, _release) = stall_the_spawn_owner(&pid_file);
+        deadline_exit_test::exit_at_the_deadline(&pid_file, 1);
+    }
+
+    /// Stalls the spawn owner in a spawn whose child waits in its pre-exec
+    /// hook, before it joins its run, until the returned descriptor closes.
+    /// The child's PID goes to `pid_file`.
+    fn stall_the_spawn_owner(
+        pid_file: &std::path::Path,
+    ) -> (std::thread::JoinHandle<()>, std::os::fd::OwnedFd) {
+        use std::os::fd::FromRawFd;
+        let (mut ready, mut release) = ([0; 2], [0; 2]);
+        for pipe in [&mut ready, &mut release] {
+            assert_eq!(
+                unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+        }
+        // Once released (or when this kernel ends and the pipe closes), it
+        // runs as long as a provider would.
+        let mut stall = std::process::Command::new("sleep");
+        stall
+            .arg("301")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            stall.pre_exec(move || {
+                let mut byte = 0u8;
+                libc::close(release[1]);
+                let pid = libc::getpid().to_ne_bytes();
+                libc::write(ready[1], pid.as_ptr().cast(), pid.len());
+                libc::read(release[0], (&mut byte as *mut u8).cast(), 1);
+                Ok(())
+            });
+        }
+        let run = crate::runtime::process_resources::Run::new("stalled-spawn").unwrap();
+        let stalled = std::thread::spawn(move || {
+            let _ = crate::process_spawn::spawn_command(stall, &run);
+        });
+        let mut pid = [0u8; 4];
         assert_eq!(
-            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &original) },
-            0
+            unsafe { libc::read(ready[0], pid.as_mut_ptr().cast(), pid.len()) },
+            4
         );
-        let mut unreaped = VecDeque::new();
-        let stopped = stop("pin-failure-fixture", endpoint, &mut unreaped);
-        let descendant_survived = !cleanup.all_exited().unwrap();
-        cleanup.kill_owned_processes().unwrap();
-        assert!(
-            failed_pin.is_err(),
-            "pin must fail under descriptor exhaustion"
-        );
-        assert!(
-            stopped.is_ok(),
-            "owned startup cleanup must recover after a failed pin"
-        );
-        assert!(unreaped.is_empty());
-        assert!(
-            !descendant_survived,
-            "failed pin lost its startup descendant"
-        );
+        std::fs::write(pid_file, format!("{}\n", i32::from_ne_bytes(pid))).unwrap();
+        unsafe { libc::close(release[0]) };
+        (stalled, unsafe {
+            std::os::fd::OwnedFd::from_raw_fd(release[1])
+        })
+    }
+
+    /// A provider start handed to the spawn owner before the stop began runs
+    /// once the owner is free again, after the stop's close: what it starts
+    /// is in its run, and the deadline ends it.
+    #[test]
+    fn a_start_queued_on_the_spawn_owner_before_the_stop_never_survives_it() {
+        const NAME: &str = "provider::account_endpoints::tests::a_start_queued_on_the_spawn_owner_before_the_stop_never_survives_it";
+        let Some(pid_file) = deadline_exit_test::pid_file() else {
+            let (survivors, diagnostic) = deadline_exit_test::run(NAME, 2);
+            assert!(
+                survivors.is_empty(),
+                "{survivors:?} outlived the deadline exit: {diagnostic}"
+            );
+            return;
+        };
+        let (stalled, release) = stall_the_spawn_owner(&pid_file);
+        let queued = std::thread::spawn({
+            let pid_file = pid_file.clone();
+            move || {
+                let mut command = std::process::Command::new("/bin/sh");
+                command
+                    .args(["-c", deadline_exit_test::LEADER])
+                    .arg(&pid_file)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                in_own_session(&mut command);
+                spawned(command)
+            }
+        });
+        // Let the start pass the owner's close check and queue behind the stall.
+        std::thread::sleep(Duration::from_millis(200));
+        crate::process_spawn::close();
+        drop(release);
+        stalled.join().unwrap();
+        let _endpoint = queued.join().unwrap();
+        deadline_exit_test::exit_at_the_deadline(&pid_file, 2);
     }
 }

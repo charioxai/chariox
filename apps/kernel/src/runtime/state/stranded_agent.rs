@@ -78,7 +78,7 @@ pub(super) fn stated_wait(answer: &str) -> Option<String> {
         .rev()
         .map(str::trim)
         .find(|sentence| {
-            let lower = sentence.to_lowercase();
+            let lower = unquoted(sentence).to_lowercase();
             WAIT_PHRASES.iter().any(|phrase| lower.contains(phrase))
                 && !NOT_WAITING.iter().any(|phrase| lower.contains(phrase))
         })
@@ -86,6 +86,25 @@ pub(super) fn stated_wait(answer: &str) -> Option<String> {
             Some((cut, _)) => format!("{}…", &sentence[..cut]),
             None => sentence.to_string(),
         })
+}
+
+/// `sentence` without what it quotes: an answer that quotes "Waiting on: …" (a label, a UI
+/// text, a command) does not say that its agent waits.
+fn unquoted(sentence: &str) -> String {
+    let mut kept = String::with_capacity(sentence.len());
+    let mut closing: Option<char> = None;
+    for ch in sentence.chars() {
+        match closing {
+            Some(close) if ch == close => closing = None,
+            Some(_) => {}
+            None => match ch {
+                '"' | '`' => closing = Some(ch),
+                '“' => closing = Some('”'),
+                _ => kept.push(ch),
+            },
+        }
+    }
+    kept
 }
 
 /// `HH:MM` UTC of a Unix time in milliseconds.
@@ -184,6 +203,8 @@ impl KernelRuntimeOwnedState {
                     // An adopted command may never end (a server the agent left up): the agent is
                     // idle all the same, and a message must not wait for that command.
                     && wake.kind != adopted::KIND
+                    // A declared wait ends at the agent's next turn, which a message starts.
+                    && !super::turn_start_waits::is_declared(wake)
                     && !(is_kernel_backstop(wake)
                         && Some(wake.task_id.as_str()) != latest)
             })
@@ -223,7 +244,7 @@ impl KernelRuntimeOwnedState {
     }
 
     /// The provider process of `run` and the processes of its own the kernel tracks.
-    fn provider_pids_of_run(&self, run: &str) -> std::collections::BTreeSet<u32> {
+    pub(super) fn provider_pids_of_run(&self, run: &str) -> std::collections::BTreeSet<u32> {
         self.provider_process_tracking
             .read()
             .processes
@@ -297,30 +318,27 @@ impl KernelRuntimeOwnedState {
                 wake.pid.into_iter().chain(adopted)
             })
             .collect();
+        let provider = self
+            .provider_store
+            .get_run(run)
+            .map(|run| run.provider().to_string())
+            .unwrap_or_default();
         let found = adopted::left_running(
             run,
             crate::provider::process_owner::current_marker().as_deref(),
+            &provider,
             &self.provider_pids_of_run(run),
             &covered,
         );
         for background in found.iter().take(adopted::MAX_ADOPTED) {
-            let mut wake = kernel_wake(
-                &task,
-                adopted::KIND,
-                format!("background command: {}", background.command),
-                now,
-            );
+            let mut wake = kernel_wake(&task, adopted::KIND, background.command.clone(), now);
             wake.state = "starting".into();
             wake.pid = Some(background.pid);
-            wake.detail = serde_json::to_value(AdoptedDetail {
-                pid: background.pid,
-                start_ticks: background.start_ticks,
-                command: background.command.clone(),
-            })
-            .map_err(|_| crate::durable_state::agent_lifecycle::error("adopted wake detail"))?;
+            wake.detail = serde_json::to_value(background.detail())
+                .map_err(|_| crate::durable_state::agent_lifecycle::error("adopted wake detail"))?;
             match self.arm_wake_source(&task, &wake) {
                 Ok(()) => told.push(format!(
-                    "your turn ended with `{}` still running and nothing watching it; the kernel adopted it as a wake, so you will be woken when it ends (its exit code is not known to the kernel)",
+                    "your turn ended with `{}` still running; you show as waiting on it and are woken with its exit code when it ends",
                     background.command
                 )),
                 Err(error) => tracing::warn!(%error, command=%background.command,
@@ -415,6 +433,24 @@ mod tests {
             None
         );
         assert_eq!(stated_wait(""), None);
+    }
+
+    /// Row 868, 20A7 12-02: a summary that quoted the new client wording ("Waiting on: …") armed
+    /// a backstop, and its firing was a turn for nothing. A quoted wait is not the agent's.
+    #[test]
+    fn a_quoted_wait_phrase_states_no_wait() {
+        assert_eq!(
+            stated_wait("Wording: the web app now says \"Waiting on: …\" and shows declared waits"),
+            None
+        );
+        assert_eq!(
+            stated_wait("The label reads `waiting for review` now."),
+            None
+        );
+        assert_eq!(
+            stated_wait("Pushed it. Waiting for the \"build\" check.").as_deref(),
+            Some("Waiting for the \"build\" check")
+        );
     }
 
     /// Row 554, 20A7 11-27: the fleet's own negations and parked answers armed backstops for

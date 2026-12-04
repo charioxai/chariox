@@ -1,31 +1,26 @@
-//! Linux memory controller domains. Only newly created directories are changed.
+//! Linux run cgroups. Every run is one cgroup under the kernel's own delegated
+//! cgroup (`runtime::containment`), `runs/unit-<owner>/process-<run>`: its
+//! children join it before they exec, so whatever they start, in any session,
+//! is inside, and the run ends with one `cgroup.kill`. An owner's runs share
+//! the unit's memory accounting; a run's own directory carries no memory files.
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-
-use fs2::FileExt;
 
 use super::OomKill;
 
-/// Accounting and ownership for every workload of a pool.
+/// `runs`: accounting and ownership for every workload of a pool.
 pub(super) struct Budget {
     path: PathBuf,
-    /// Held for the budget's life: a neighbour kernel in any PID namespace finds
-    /// the directory locked and leaves it. The OS drops it when this process ends.
-    _owner_lock: File,
+    /// Whether the memory controller reaches the units, so their memory is
+    /// charged here rather than sampled process by process.
+    memory: bool,
     units: Mutex<BTreeMap<String, Weak<Unit>>>,
 }
-impl Drop for Budget {
-    fn drop(&mut self) {
-        remove_empty(&self.path);
-    }
-}
 /// Everything one owner started, however many times its provider restarted, is
-/// one accounting unit, with a leaf per workload under it. A leaf only tells the
+/// one accounting unit, with a run per workload under it. A run only tells the
 /// workloads apart; its memory is charged to the unit.
 struct Unit {
     path: PathBuf,
@@ -43,42 +38,37 @@ impl Drop for Unit {
 const WORKLOAD_CPU_WEIGHT: &str = "10\n";
 
 impl Budget {
-    pub fn create() -> Option<Arc<Self>> {
-        // A systemd scope has internal processes: use a sibling under its already
-        // delegated parent. Do not change controllers on any existing directory.
-        Self::create_under(&delegated_parent()?)
+    /// The kernel's `runs`; refused when the kernel has no cgroup of its own.
+    pub fn create() -> io::Result<Arc<Self>> {
+        Ok(Self::create_at(crate::runtime::containment::runs()?))
     }
 
-    fn create_under(parent: &Path) -> Option<Arc<Self>> {
-        // Creating and locking a budget is one step to a neighbour's cleanup, so it
-        // never sees a fresh budget that is not locked yet.
-        let creating = File::open(parent).ok()?;
-        creating.lock_exclusive().ok()?;
-        remove_leftovers(parent);
-        let path = parent.join(format!(
-            "chariox-{}-{}",
-            std::process::id(),
-            rand::random::<u128>()
-        ));
-        std::fs::create_dir(&path).ok()?;
-        let Some(owner_lock) = hold(&path) else {
-            let _ = std::fs::remove_dir(&path);
-            return None;
-        };
-        let budget = Arc::new(Self {
-            path,
-            _owner_lock: owner_lock,
-            units: Mutex::default(),
-        });
-        (|| -> std::io::Result<()> {
-            // Workload swap can keep physical headroom above the emergency
-            // margin while allocations stall in reclaim. Keep it off.
-            std::fs::write(budget.path.join("cgroup.subtree_control"), "+memory")?;
-            std::fs::write(budget.path.join("memory.swap.max"), "0")
+    fn create_at(path: PathBuf) -> Arc<Self> {
+        // Workload swap can keep physical headroom above the emergency margin
+        // while allocations stall in reclaim. Keep it off.
+        let memory = (|| -> io::Result<()> {
+            std::fs::write(path.join("cgroup.subtree_control"), "+memory")?;
+            std::fs::write(path.join("memory.swap.max"), "0")
         })()
-        .ok()?;
-        weigh_cpu(parent, &budget.path);
-        Some(budget)
+        .is_ok();
+        if !memory {
+            static NOTICE: std::sync::Once = std::sync::Once::new();
+            NOTICE.call_once(|| {
+                crate::logging::warn_with_fields(
+                    "process_resources.cgroup",
+                    "agent memory is sampled per process; give the kernel's service Delegate=yes to charge it to cgroups",
+                    serde_json::json!({"runs": path.display().to_string()}),
+                )
+            });
+        }
+        if let Some(parent) = path.parent() {
+            weigh_cpu(parent, &path);
+        }
+        Arc::new(Self {
+            path,
+            memory,
+            units: Mutex::default(),
+        })
     }
 
     #[cfg(test)]
@@ -91,112 +81,198 @@ impl Budget {
         unreclaimable(&self.path).unwrap_or(0)
     }
 
-    fn unit(self: &Arc<Self>, key: &str) -> Option<Arc<Unit>> {
-        let mut units = self.units.lock().ok()?;
+    fn unit(self: &Arc<Self>, key: &str) -> io::Result<Arc<Unit>> {
+        let mut units = self.units.lock().unwrap_or_else(|e| e.into_inner());
         units.retain(|_, unit| unit.strong_count() > 0);
-        if let Some(unit) = units.get(key).and_then(Weak::upgrade) {
-            return Some(unit);
+        // A unit another hold on the same directory removed (a run this
+        // program took over by its path and ended) is made again.
+        if let Some(unit) = units
+            .get(key)
+            .and_then(Weak::upgrade)
+            .filter(|unit| unit.path.is_dir())
+        {
+            return Ok(unit);
         }
         let path = self.path.join(format!("unit-{}", rand::random::<u128>()));
-        std::fs::create_dir(&path).ok()?;
+        std::fs::create_dir(&path)?;
         let unit = Arc::new(Unit {
             path,
             _budget: self.clone(),
         });
         units.insert(key.to_string(), Arc::downgrade(&unit));
-        drop(units);
-        Some(unit)
+        Ok(unit)
+    }
+
+    /// The unit a run of the previous program (hot reload) was started in:
+    /// the owner's unit from here on, unless this program already made one.
+    fn adopt_unit(self: &Arc<Self>, key: &str, path: &Path) -> Arc<Unit> {
+        let mut units = self.units.lock().unwrap_or_else(|e| e.into_inner());
+        units.retain(|_, unit| unit.strong_count() > 0);
+        if let Some(unit) = units.get(key).and_then(Weak::upgrade) {
+            if unit.path == path {
+                return unit;
+            }
+            return Arc::new(Unit {
+                path: path.to_path_buf(),
+                _budget: self.clone(),
+            });
+        }
+        let unit = Arc::new(Unit {
+            path: path.to_path_buf(),
+            _budget: self.clone(),
+        });
+        units.insert(key.to_string(), Arc::downgrade(&unit));
+        unit
     }
 }
 
-const DRAIN_PASSES: usize = 8;
-/// Lets a test end a takeover after fewer passes than a forking workload takes.
+/// Runs whose freeze a test keeps from completing, each with how many more
+/// freezes fail.
 #[cfg(test)]
-pub(super) static DRAIN_PASSES_OVERRIDE: AtomicUsize = AtomicUsize::new(DRAIN_PASSES);
+pub(super) static UNFREEZABLE: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 
+/// One run's cgroup. Dropping it ends what still runs there.
 pub(super) struct Domain {
     path: PathBuf,
     unit: Arc<Unit>,
-    /// Set when a takeover fell short: what it moved here is the previous
-    /// program's work and outlives this domain.
-    members_outlive: AtomicBool,
+    /// Opened once per run: each child writes "0" here between fork and exec.
+    procs: OwnedFd,
+    /// Opened with it: ending the run needs no free descriptor.
+    kill: OwnedFd,
+    memory: bool,
 }
 impl Domain {
-    pub fn create(budget: &Arc<Budget>, unit_key: &str) -> Option<Self> {
+    pub fn create(budget: &Arc<Budget>, unit_key: &str) -> io::Result<Self> {
         let unit = budget.unit(unit_key)?;
         let path = unit
             .path
             .join(format!("process-{}", rand::random::<u128>()));
-        std::fs::create_dir(&path).ok()?;
-        Some(Self {
-            path,
-            unit,
-            members_outlive: AtomicBool::new(false),
-        })
+        std::fs::create_dir(&path)?;
+        Self::open(path, unit, budget.memory)
     }
-    /// Moves what runs in `previous`, the domain a child of the previous kernel
-    /// program was started in (hot reload), into this one and removes the
-    /// directories that program left. The program keeps its PID across a hot
-    /// reload, so only a domain of this PID's own budget is taken.
-    pub fn take_over(&self, previous: &Path) -> bool {
-        let Some(unit) = previous.parent() else {
-            return false;
-        };
-        let Some(budget) = unit.parent() else {
-            return false;
-        };
+
+    /// The run `previous` that the previous kernel program started (hot
+    /// reload): this program owns it from here, by its path, so it can stop
+    /// it. The PID survives the reload and with it `runs`: only a run there is
+    /// taken.
+    pub fn adopt(budget: &Arc<Budget>, unit_key: &str, previous: &Path) -> Option<Self> {
+        let unit = previous.parent()?;
         let named = |path: &Path, prefix: &str| {
             path.file_name()
                 .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
         };
-        if !(previous.starts_with("/sys/fs/cgroup")
+        if !(unit.parent() == Some(budget.path.as_path())
             && named(previous, "process-")
-            && named(unit, "unit-")
-            && named(budget, &format!("chariox-{}-", std::process::id())))
+            && named(unit, "unit-"))
         {
-            return false;
+            return None;
         }
-        // A member can fork while it moves: its child starts in `previous`.
-        #[cfg(test)]
-        let passes = DRAIN_PASSES_OVERRIDE.load(Ordering::Relaxed);
-        #[cfg(not(test))]
-        let passes = DRAIN_PASSES;
-        let mut moved = false;
-        for _ in 0..passes {
-            let Ok(procs) = std::fs::read_to_string(previous.join("cgroup.procs")) else {
-                return false;
+        let unit = budget.adopt_unit(unit_key, unit);
+        Self::open(previous.to_path_buf(), unit, budget.memory).ok()
+    }
+
+    /// The run `previous` that an earlier life of this kernel started, as its
+    /// own record names it. A restart gives the kernel another PID and with
+    /// it another cgroup beside the earlier one's, in the cgroup both were
+    /// started in: only a run at `chariox-<pid>/runs/unit-*/process-*` there
+    /// is taken, so that it can be ended.
+    pub fn adopt_earlier_life(budget: &Arc<Budget>, previous: &Path) -> Option<Self> {
+        use std::path::Component;
+        let unit = previous.parent()?;
+        let runs = unit.parent()?;
+        let root = runs.parent()?;
+        let start = budget.path.parent()?.parent()?;
+        let named = |path: &Path, prefix: &str| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix(prefix))
+                .is_some_and(|rest| !rest.is_empty())
+        };
+        let a_kernel = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("chariox-"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()));
+        if !(previous
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+            && root.parent() == Some(start)
+            && a_kernel
+            && runs.file_name() == Some("runs".as_ref())
+            && named(unit, "unit-")
+            && named(previous, "process-"))
+        {
+            return None;
+        }
+        // Not the owner's unit: this life's runs of that owner start in its own.
+        let unit = Arc::new(Unit {
+            path: unit.to_path_buf(),
+            _budget: budget.clone(),
+        });
+        Self::open(previous.to_path_buf(), unit, budget.memory).ok()
+    }
+
+    fn open(path: PathBuf, unit: Arc<Unit>, memory: bool) -> io::Result<Self> {
+        let open = |name: &str| -> io::Result<OwnedFd> {
+            Ok(std::fs::OpenOptions::new()
+                .write(true)
+                .open(path.join(name))?
+                .into())
+        };
+        let (procs, kill) =
+            match open("cgroup.procs").and_then(|procs| Ok((procs, open("cgroup.kill")?))) {
+                Ok(descriptors) => descriptors,
+                Err(error) => {
+                    let _ = std::fs::remove_dir(&path);
+                    return Err(error);
+                }
             };
-            let remaining = parse_members(&procs);
-            moved = remaining.is_empty();
-            if moved {
-                break;
-            }
-            for member in remaining {
-                let _ = std::fs::write(self.path.join("cgroup.procs"), member.to_string());
+        Ok(Self {
+            path,
+            unit,
+            procs,
+            kill,
+            memory,
+        })
+    }
+
+    /// Written "0" by a child between fork and exec, it moves the child here.
+    pub fn join_fd(&self) -> RawFd {
+        self.procs.as_raw_fd()
+    }
+
+    /// Every process of the run, including those in cgroups below it (a kernel
+    /// an agent started keeps its own runs there).
+    pub fn pids(&self) -> io::Result<Vec<u32>> {
+        let mut pids = parse_members(&std::fs::read_to_string(self.path.join("cgroup.procs"))?);
+        let mut below = vec![self.path.clone()];
+        while let Some(directory) = below.pop() {
+            let Ok(entries) = std::fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    pids.extend(members(&entry.path()));
+                    below.push(entry.path());
+                }
             }
         }
-        if moved {
-            for directory in [previous, unit, budget] {
-                let _ = std::fs::remove_dir(directory);
-            }
-        }
-        moved
+        Ok(pids)
     }
-    pub fn pids(&self) -> std::io::Result<Vec<u32>> {
-        Ok(parse_members(&std::fs::read_to_string(
-            self.path.join("cgroup.procs"),
-        )?))
-    }
+
     pub fn owns(&self, pid: u32) -> bool {
-        let expected = self
+        let Some(expected) = self
             .path
             .strip_prefix("/sys/fs/cgroup")
             .ok()
-            .map(|path| Path::new("/").join(path));
+            .map(|path| Path::new("/").join(path))
+        else {
+            return false;
+        };
         std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|text| {
             text.lines().any(|line| {
                 line.strip_prefix("0::")
-                    .is_some_and(|path| Some(Path::new(path)) == expected.as_deref())
+                    .is_some_and(|path| Path::new(path).starts_with(&expected))
             })
         })
     }
@@ -208,12 +284,14 @@ impl Domain {
         unreclaimable(&self.unit.path)
     }
 
-    pub fn leave_members_running(&self) {
-        self.members_outlive.store(true, Ordering::Relaxed);
+    /// Whether the run's memory is charged to its unit's cgroup.
+    pub fn accounts_memory(&self) -> bool {
+        self.memory
     }
 
     pub fn terminate(&self) {
-        let _ = std::fs::write(self.path.join("cgroup.kill"), "1");
+        // SAFETY: a descriptor this run holds and a one-byte buffer.
+        unsafe { libc::write(self.kill.as_raw_fd(), b"1".as_ptr().cast(), 1) };
     }
 
     /// Holds or continues every process of the domain at once; whether the
@@ -225,28 +303,121 @@ impl Domain {
         )
         .is_ok()
     }
+
+    /// Ends `leader` and everything it started that still descends from it,
+    /// in any session or group, and leaves the rest of the run: jobs whose
+    /// parent already left, detached on purpose. The run is frozen while its
+    /// members are read, so none forks or exits and no PID read is reused
+    /// before its signal. Only the run's own members are read. Whether all of
+    /// them are gone.
+    pub fn end_tree_of(&self, leader: u32) -> bool {
+        let requested = self.freeze(true);
+        if !(requested && self.wait_frozen()) {
+            // Unfrozen, a member read here may exit and its PID go to another
+            // process before the signal: nothing is signalled, and a later
+            // attempt tries again. The request never stays behind to hold the
+            // jobs the run keeps.
+            if requested {
+                self.freeze(false);
+            }
+            return false;
+        }
+        let members = self.pids().unwrap_or_default();
+        let parents: BTreeMap<u32, u32> = members
+            .iter()
+            .filter_map(|pid| Some((*pid, parent_of(*pid)?)))
+            .collect();
+        let mut tree = std::collections::BTreeSet::from([leader]);
+        loop {
+            let before = tree.len();
+            for (pid, parent) in &parents {
+                if tree.contains(parent) {
+                    tree.insert(*pid);
+                }
+            }
+            if tree.len() == before {
+                break;
+            }
+        }
+        tree.retain(|pid| *pid > 1 && members.contains(pid));
+        for pid in &tree {
+            // SAFETY: a member of the frozen run, which cannot exit before this signal.
+            unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+        }
+        self.freeze(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let alive = || {
+            let members = self.pids().unwrap_or_default();
+            tree.iter().any(|pid| members.contains(pid))
+        };
+        while alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        !alive()
+    }
+
+    fn wait_frozen(&self) -> bool {
+        #[cfg(test)]
+        if let Some(failing) = UNFREEZABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.path)
+            .filter(|failing| **failing > 0)
+        {
+            *failing -= 1;
+            return false;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let frozen = std::fs::read_to_string(self.path.join("cgroup.events"))
+                .is_ok_and(|text| text.lines().any(|line| line == "frozen 1"));
+            if frozen || std::time::Instant::now() >= deadline {
+                return frozen;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Ends every process of the run, whatever session or group it is in, and
+    /// whether nothing runs there any more. Frozen first, so nothing forks
+    /// while the kill goes out.
+    pub fn end(&self) -> bool {
+        self.freeze(true);
+        self.terminate();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while populated(&self.path) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        !populated(&self.path)
+    }
 }
 impl Drop for Domain {
     fn drop(&mut self) {
-        if self.members_outlive.load(Ordering::Relaxed) && !members(&self.path).is_empty() {
-            return;
-        }
-        self.terminate();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while std::fs::read_to_string(self.path.join("cgroup.events"))
-            .is_ok_and(|text| text.lines().any(|line| line == "populated 1"))
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        if let Err(error) = std::fs::remove_dir(&self.path) {
+        self.end();
+        remove_empty(&self.path);
+        if self.path.exists() {
             crate::logging::warn_with_fields(
                 "process_resources.cleanup",
                 "could not remove empty process cgroup",
-                serde_json::json!({"path": self.path, "error": error.to_string()}),
+                serde_json::json!({"path": self.path}),
             );
         }
     }
+}
+
+/// A cgroup that cannot be read (short of descriptors) may still hold processes.
+pub(super) fn populated(path: &Path) -> bool {
+    match std::fs::read_to_string(path.join("cgroup.events")) {
+        Ok(text) => text.lines().any(|line| line == "populated 1"),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+/// The parent of a run's member, from its own stat line.
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(") ")?;
+    rest.split_whitespace().nth(1)?.parse().ok()
 }
 
 fn parse_members(procs: &str) -> Vec<u32> {
@@ -314,56 +485,17 @@ fn weigh_cpu(parent: &Path, budget: &Path) {
     }
 }
 
-fn own() -> Option<PathBuf> {
-    let current = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let relative = current.lines().find_map(|line| line.strip_prefix("0::"))?;
-    Some(Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
-}
-
-/// The parent of the kernel's own cgroup, when it delegates the memory
-/// controller and this user can create the budget's directory there.
-pub(super) fn delegated_parent() -> Option<PathBuf> {
-    static PARENT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    PARENT
-        .get_or_init(|| delegated_parent_of(&own()?, can_create_budget))
-        .clone()
-}
-
-fn delegated_parent_of(own: &Path, can_create: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let parent = own.parent()?;
-    let controllers = std::fs::read_to_string(parent.join("cgroup.subtree_control")).ok()?;
-    (controllers.split_whitespace().any(|name| name == "memory") && can_create(parent))
-        .then(|| parent.to_path_buf())
-}
-
-/// A delegated controller does not make the parent writable for this user.
-fn can_create_budget(parent: &Path) -> bool {
-    let probe = parent.join(format!("chariox-probe-{}", std::process::id()));
-    let created = std::fs::create_dir(&probe).is_ok();
-    let _ = std::fs::remove_dir(&probe);
-    created
-}
-
-/// The cgroups whose limits bound the workloads, where they actually run:
-/// from the delegated parent their budget lives under, else from the kernel's
-/// own cgroup, which they then share.
+/// The cgroups whose limits bound the workloads: the kernel's own and its
+/// ancestors.
 pub(super) fn bounding() -> Vec<PathBuf> {
-    let Some(own) = own() else {
-        return Vec::new();
-    };
-    let parent = delegated_parent();
-    bounding_for(Path::new("/sys/fs/cgroup"), &own, |path| {
-        parent.as_deref() == Some(path)
-    })
-}
-
-fn bounding_for(root: &Path, own: &Path, can_create: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
-    delegated_parent_of(own, can_create)
-        .unwrap_or_else(|| own.to_path_buf())
-        .ancestors()
-        .take_while(|path| path.starts_with(root))
-        .map(Path::to_path_buf)
-        .collect()
+    crate::runtime::containment::root()
+        .map(|root| {
+            root.ancestors()
+                .take_while(|path| path.starts_with("/sys/fs/cgroup"))
+                .map(Path::to_path_buf)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// How much more a limited cgroup can hold before its limit, without swap.
@@ -422,42 +554,6 @@ impl CounterCache {
     }
 }
 
-/// Takes the exclusive lock on a budget directory; `None` when another process
-/// holds it (its owner is alive, in whatever PID namespace) or it cannot be locked.
-fn hold(path: &Path) -> Option<File> {
-    let file = File::open(path).ok()?;
-    file.try_lock_exclusive().ok()?;
-    Some(file)
-}
-
-/// Budgets of kernels that ended without removing them (a crash, a kill): only
-/// those nobody holds the lock of, and only directories already empty. A PID
-/// says nothing here: a kernel in another PID namespace is alive and invisible.
-fn remove_leftovers(parent: &Path) {
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("chariox-"))
-            .and_then(|rest| rest.split_once('-'))
-            .and_then(|(pid, _)| pid.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        // A hot reload keeps its PID and closes the lock on exec: that previous
-        // program's budget is taken over, not swept.
-        if pid == std::process::id() {
-            continue;
-        }
-        if let Some(_unowned) = hold(&entry.path()) {
-            remove_empty(&entry.path());
-        }
-    }
-}
-
 /// Removes a cgroup and its descendants bottom-up; a populated one stays.
 fn remove_empty(path: &Path) {
     if let Ok(entries) = std::fs::read_dir(path) {
@@ -473,146 +569,72 @@ fn remove_empty(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
 
-    /// root/service.slice/kernel.service, the slice delegating memory and the
-    /// kernel's own cgroup limited to 1 GiB.
-    fn service() -> (PathBuf, PathBuf) {
+    fn fixture() -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("pc-cgroup-{:016x}", rand::random::<u64>()));
-        let own = root.join("service.slice/kernel.service");
-        std::fs::create_dir_all(&own).unwrap();
-        std::fs::write(
-            own.parent().unwrap().join("cgroup.subtree_control"),
-            "memory\n",
-        )
-        .unwrap();
-        std::fs::write(own.join("memory.max"), "1073741824\n").unwrap();
-        (root, own)
+        let runs = root.join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        (root, runs)
     }
 
     // b3, 2026-11-18: cargo in agent terminals held every CPU and the kernel's
     // relay link dropped. Agent work runs at a tenth of the kernel's weight.
     #[test]
     fn agent_work_yields_the_cpu_to_the_kernel_where_cpu_is_delegated() {
-        let (root, own) = service();
-        let parent = own.parent().unwrap();
-        std::fs::write(parent.join("cgroup.subtree_control"), "cpu memory\n").unwrap();
-        let budget = Budget::create_under(parent).expect("budget");
+        let (root, runs) = fixture();
+        std::fs::write(root.join("cgroup.subtree_control"), "cpu memory\n").unwrap();
+        let budget = Budget::create_at(runs.clone());
         assert_eq!(
-            std::fs::read_to_string(budget.path.join("cpu.weight")).unwrap(),
+            std::fs::read_to_string(runs.join("cpu.weight")).unwrap(),
             WORKLOAD_CPU_WEIGHT
         );
-        std::fs::write(parent.join("cgroup.subtree_control"), "memory\n").unwrap();
-        let memory_only = Budget::create_under(parent).expect("budget");
-        assert!(!memory_only.path.join("cpu.weight").exists());
+        std::fs::remove_file(runs.join("cpu.weight")).unwrap();
+        std::fs::write(root.join("cgroup.subtree_control"), "memory\n").unwrap();
+        let memory_only = Budget::create_at(runs.clone());
+        assert!(!runs.join("cpu.weight").exists());
         drop((budget, memory_only));
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Ending a run this program took over by its path can remove the unit
+    /// directory another of its runs still names: the next run of that owner
+    /// gets a unit that exists.
     #[test]
-    fn an_unwritable_delegated_parent_leaves_the_kernels_own_limit_in_force() {
-        let (root, own) = service();
-        let bounds = bounding_for(&root, &own, |_| false);
-        assert_eq!(bounds.first(), Some(&own), "{bounds:?}");
+    fn a_unit_removed_under_a_live_hold_is_made_again() {
+        let (root, runs) = fixture();
+        let budget = Budget::create_at(runs.clone());
+        let first = budget.unit("owner").unwrap();
+        std::fs::remove_dir(&first.path).unwrap();
+        let next = budget.unit("owner").unwrap();
+        assert!(next.path.is_dir(), "the owner's next run has no unit");
+        assert_ne!(next.path, first.path);
+        drop((first, next));
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A hot reload hands over the paths of its runs: only one under this
+    /// kernel's `runs` is taken, never a directory elsewhere.
     #[test]
-    fn a_writable_delegated_parent_bounds_the_sibling_budget_by_the_parent_only() {
-        let (root, own) = service();
-        let bounds = bounding_for(&root, &own, |_| true);
-        assert_eq!(bounds.first(), own.parent().map(Path::to_path_buf).as_ref());
-        assert!(!bounds.contains(&own), "{bounds:?}");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// A kernel in another PID namespace owns this budget: its PID is not in this
-    /// namespace's /proc, but it holds the budget's lock.
-    fn foreign_budget(parent: &Path, pid: u32) -> PathBuf {
-        let path = parent.join(format!("chariox-{pid}-{}", rand::random::<u128>()));
-        std::fs::create_dir(&path).unwrap();
-        path
-    }
-
-    // Restart-stall drill, 2026-11-22: a copy of the kernel in a private PID
-    // namespace removed the live kernel's empty budgets because it could not see
-    // the live PID.
-    #[test]
-    fn b1_a_live_owner_in_another_pid_namespace_keeps_its_budgets() {
-        use fs2::FileExt;
-        let (root, own) = service();
-        let parent = own.parent().unwrap();
-        let live = foreign_budget(parent, 4_000_000_001);
-        std::fs::create_dir(live.join("unit-a")).unwrap();
-        let owner = File::open(&live).unwrap();
-        owner.try_lock_exclusive().unwrap();
-        let neighbour = Budget::create_under(parent).expect("budget");
-        assert!(live.join("unit-a").is_dir(), "live owner's unit removed");
-        assert!(live.is_dir(), "live owner's budget removed");
-        drop((neighbour, owner));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn b2_a_budget_nobody_holds_is_a_leftover_and_a_populated_one_stays() {
-        let (root, own) = service();
-        let parent = own.parent().unwrap();
-        let dead = foreign_budget(parent, 4_000_000_002);
-        std::fs::create_dir(dead.join("unit-a")).unwrap();
-        let populated = foreign_budget(parent, 4_000_000_003);
-        std::fs::create_dir(populated.join("unit-a")).unwrap();
-        // A populated cgroup cannot be removed: stands in with a file the
-        // directory removal refuses.
-        std::fs::write(populated.join("unit-a/cgroup.procs"), "1\n").unwrap();
-        let neighbour = Budget::create_under(parent).expect("budget");
-        assert!(!dead.exists(), "leftover kept");
-        assert!(populated.join("unit-a").is_dir(), "populated unit removed");
-        drop(neighbour);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// Runs as the owner process of b3: makes a budget and ends without cleanup.
-    #[test]
-    fn b3_owner_process_helper() {
-        let Ok(parent) = std::env::var("CGROUP_TEST_OWNER_PARENT") else {
-            return;
-        };
-        let budget = Budget::create_under(Path::new(&parent)).expect("budget");
-        std::fs::create_dir(budget.path.join("unit-a")).unwrap();
-        println!("BUDGET {}", budget.path.display());
-        std::mem::forget(budget);
-        std::process::exit(0);
-    }
-
-    // Kernel restart: the previous instance ended (kill -9) and the next one in
-    // the same slice cleans what it left.
-    #[test]
-    fn b3_a_restarted_kernel_cleans_its_previous_instances_budgets() {
-        let (root, own) = service();
-        let parent = own.parent().unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "--nocapture", "--test-threads=1"])
-            .arg("runtime::process_resources::cgroup::tests::b3_owner_process_helper")
-            .env("CGROUP_TEST_OWNER_PARENT", parent)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        let left = text
-            .lines()
-            .find_map(|line| line.split_once("BUDGET ").map(|(_, path)| path.trim()))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| panic!("owner made no budget: {text}"));
-        assert!(left.join("unit-a").is_dir(), "owner left nothing behind");
-        // On cgroupfs the control files (cgroup.subtree_control) are virtual and
-        // vanish with the directory; on this temporary fixture they are plain files.
-        for entry in std::fs::read_dir(&left).unwrap().flatten() {
-            if entry.file_type().unwrap().is_file() {
-                std::fs::remove_file(entry.path()).unwrap();
-            }
+    fn only_a_run_of_this_kernels_runs_is_adopted() {
+        let (root, runs) = fixture();
+        let budget = Budget::create_at(runs.clone());
+        for path in [
+            runs.join("unit-a/process-b"),
+            root.join("elsewhere/unit-a/process-b"),
+            runs.join("unit-a/kernel"),
+        ] {
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("cgroup.procs"), "").unwrap();
+            std::fs::write(path.join("cgroup.kill"), "").unwrap();
         }
-        let restarted = Budget::create_under(parent).expect("budget");
-        assert!(!left.exists(), "previous instance's budget kept");
-        drop(restarted);
+        let adopted = Domain::adopt(&budget, "owner", &runs.join("unit-a/process-b"))
+            .expect("this kernel's run");
+        assert_eq!(adopted.path(), runs.join("unit-a/process-b"));
+        assert!(
+            Domain::adopt(&budget, "owner", &root.join("elsewhere/unit-a/process-b")).is_none()
+        );
+        assert!(Domain::adopt(&budget, "owner", &runs.join("unit-a/kernel")).is_none());
+        std::mem::forget(adopted);
         let _ = std::fs::remove_dir_all(root);
     }
 }

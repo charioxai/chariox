@@ -183,6 +183,8 @@ fn resolve_stdio_environment(
 pub(super) struct StdioMcpProcess {
     name: String,
     child: Child,
+    /// The server and whatever it starts end with it.
+    _run: crate::runtime::process_resources::Run,
     stdin: ChildStdin,
     frames: mpsc::Receiver<Result<serde_json::Value, String>>,
     request_timeout: Duration,
@@ -221,12 +223,18 @@ impl StdioMcpProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = crate::process_spawn::spawn_command(command_builder).map_err(|error| {
-            DaemonError::LocalTransport {
+        let run = crate::runtime::process_resources::Run::new(&format!("mcp:{}", backing.name))
+            .map_err(|error| DaemonError::LocalTransport {
                 operation: "mcp.proxy.stdio.spawn",
                 message: format!("failed to spawn stdio MCP `{}`: {error}", backing.name),
-            }
-        })?;
+            })?;
+        let mut child =
+            crate::process_spawn::spawn_command(command_builder, &run).map_err(|error| {
+                DaemonError::LocalTransport {
+                    operation: "mcp.proxy.stdio.spawn",
+                    message: format!("failed to spawn stdio MCP `{}`: {error}", backing.name),
+                }
+            })?;
         let stdin = child
             .stdin
             .take()
@@ -262,6 +270,7 @@ impl StdioMcpProcess {
         Ok(Self {
             name: backing.name.clone(),
             child,
+            _run: run,
             stdin,
             frames: frame_rx,
             request_timeout: Duration::from_secs(backing.tool_timeout_sec.unwrap_or(30).max(1)),

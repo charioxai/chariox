@@ -13,16 +13,20 @@ Environment=CHARIOX_HOME=%h/.chariox
 Environment=CHARIOX_LOG_DIR=%h/.chariox/logs
 Environment=CHARIOX_KERNEL_HOST=127.0.0.1
 EnvironmentFile=-%h/.config/chariox/kernel.env
-# The kernel and its Apps own only this unit's delegated subtree.
-Delegate=cpu memory pids
+# The kernel and its Apps own only this unit's delegated subtree. Every
+# provider process runs in a cgroup of its run inside it (runs/), which the
+# kernel requires: without delegation it starts no provider.
+Delegate=yes
 # The kernel stays answering when agents use the rest of the machine (Miguel
 # 11-23): this much of its own memory is never reclaimed or swapped out. Only
 # memory it actually uses is protected, so a small kernel costs what it uses.
 # A busier kernel raises its own protection from what it has measurably used
 # (see docs/MEMORY_EXHAUSTION.md).
 MemoryMin=2G
-DelegateSubgroup=supervisor
-# Prepares the `apps` subtree from the supervisor subgroup, then execs the
+# The kernel's own process lives in this leaf, beside runs/ and apps/: cgroup
+# v2 allows controllers only on a cgroup without processes of its own.
+DelegateSubgroup=kernel
+# Prepares the `apps` subtree from the kernel subgroup, then execs the
 # kernel. No ExecStartPre/Post: see start-kernel.sh.
 ExecStart=%h/.local/lib/chariox/start-kernel.sh %h/.local/bin/chariox-kernel
 # Stop signals the kernel only: its shutdown stops Apps as stopped, so they come
@@ -32,6 +36,12 @@ KillMode=mixed
 # running terminals and their commands go on. See hot_reload.rs.
 ExecReload=/bin/kill -USR2 $MAINPID
 TimeoutStopSec=60s
+# A stop past its deadline ends with one write to this unit's cgroup.kill,
+# which kills every run and the kernel itself: that is a completed stop.
+SuccessExitStatus=SIGKILL
+# A stop systemd asked for is never restarted, so any other SIGKILL (the OOM
+# killer, kill -9, the deadline of a stop after a failure) restarts the kernel.
+RestartForceExitStatus=SIGKILL
 # Restart after a crash (owner decision, 2026-09-30); a clean stop stays stopped.
 # Apps and pending work recover through the kernel's own startup recovery.
 Restart=on-failure

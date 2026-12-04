@@ -86,16 +86,24 @@ impl KernelRuntimeState {
             &request.attachment_id,
         )?;
         let store = &self.owned.durable_state_store;
-        if store.agent_wake(&request.wake_id)?.is_some() {
-            let Outcome::Wakes(wakes) = store.agent_lifecycle(Operation::CancelOwnerWake {
-                id: request.wake_id,
-                room: request.session_id.clone(),
-                owner,
-            })?
+        if let Some(before) = store.agent_wake(&request.wake_id)? {
+            // A repeated cancel finds the wait already ended: nothing to stop or tell again.
+            let was_live = !matches!(
+                before.state.as_str(),
+                "fired" | "exited" | "lost" | "cancelled"
+            );
+            let Outcome::OwnerCancelled { wakes, notice } =
+                store.agent_lifecycle(Operation::CancelOwnerWake {
+                    id: request.wake_id,
+                    room: request.session_id.clone(),
+                    owner,
+                })?
             else {
                 unreachable!()
             };
-            self.stop_cancelled_wait_source(&wakes[0]).await;
+            if was_live {
+                self.stop_cancelled_wait_source(&wakes[0], notice).await;
+            }
             return self.agent_cancellation_response(&request.session_id, &wakes[0].task_id);
         }
         let Outcome::Task(holder) = store.agent_lifecycle(Operation::EndOwnerFollow {
@@ -132,21 +140,24 @@ impl KernelRuntimeState {
             .ok_or_else(|| {
                 crate::durable_state::agent_lifecycle::error("that agent work is not in this room")
             })?;
-        let Outcome::Wakes(stopped) =
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::CancelOwnerWait {
-                    task: task.task_id.clone(),
-                    room: request.session_id.clone(),
-                    owner,
-                    started_at_ms: request.started_at_ms,
-                })?
+        let Outcome::OwnerCancelled {
+            wakes: stopped,
+            notice,
+        } = self
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::CancelOwnerWait {
+                task: task.task_id.clone(),
+                room: request.session_id.clone(),
+                owner,
+                started_at_ms: request.started_at_ms,
+            })?
         else {
             unreachable!()
         };
         self.owned.record_wait_cancelled(&task);
         for wake in &stopped {
-            self.stop_cancelled_wait_source(wake).await;
+            self.stop_cancelled_wait_source(wake, notice).await;
         }
         self.owned
             .session_store
@@ -156,15 +167,53 @@ impl KernelRuntimeState {
 
     /// The ledger already settled the wake; this stops what still runs for it. A source that does
     /// not stop reports its end to a task that is no longer registered, so nobody is woken.
-    async fn stop_cancelled_wait_source(
+    /// `notice`: the ledger's decision that no yield hears the cancel, so the agent is told.
+    pub(super) async fn stop_cancelled_wait_source(
         &self,
         wake: &crate::durable_state::agent_lifecycle::AgentWake,
+        notice: bool,
     ) {
+        // Whether the command the wait was on was stopped, for what the agent is told.
+        let mut command_stopped = false;
         let stopped = if wake.kind == "process" {
-            self.cancel_agent_watched_process(&wake.id).await.map(drop)
+            // False when no running command was in the kernel's hands (a leased command is
+            // stopped by its worker): the agent hears it may still run.
+            let stopped = self.cancel_agent_watched_process(&wake.id).await;
+            command_stopped = matches!(stopped, Ok(true));
+            stopped.map(drop)
+        } else if wake.kind == super::adopted_process_wake::KIND {
+            if let Some(driver) = self.adopted_process_wake_driver.as_ref() {
+                command_stopped = driver.stop_command(wake);
+            }
+            Ok(())
         } else if wake.kind == "timer" {
             // The ledger owns the clock; settling the wake stopped it.
             Ok(())
+        } else if wake.kind == super::terminal_wake::KIND {
+            // The person's cancel stops the command the wait watches, as its driver's Ctrl-C;
+            // the terminal checks it is still that command first. A worker's terminal is the
+            // worker's to stop.
+            if let Ok(detail) = serde_json::from_value::<super::terminal_wake::TerminalWakeDetail>(
+                wake.detail.clone(),
+            ) {
+                if detail.host_agent.is_none() {
+                    command_stopped = self
+                        .owned
+                        .room_terminals
+                        .interrupt_watched_command(
+                            wake.room_id.as_str(),
+                            &detail.terminal_id,
+                            &wake.id,
+                        )
+                        .unwrap_or(false);
+                }
+            }
+            self.owned
+                .agent_wakes
+                .drivers
+                .get(&wake.kind)
+                .and_then(|driver| driver.cancel(wake))
+                .map(drop)
         } else {
             self.owned
                 .agent_wakes
@@ -177,6 +226,96 @@ impl KernelRuntimeState {
             tracing::warn!(%error, wake = %wake.id, "cancelled wait source not stopped");
         }
         self.close_cards_following(wake);
+        self.tell_agent_wait_cancelled(wake, command_stopped, notice)
+            .await;
+    }
+
+    /// Row 868: the agent learns at its next turn that the person ended its wait, and what of it
+    /// still runs is its to stop. A declared wait's commands that the kernel adopted at the end of
+    /// the same turn are stopped with it.
+    async fn tell_agent_wait_cancelled(
+        &self,
+        wake: &crate::durable_state::agent_lifecycle::AgentWake,
+        command_stopped: bool,
+        notice_needed: bool,
+    ) {
+        let declared = super::turn_start_waits::is_declared(wake);
+        if declared {
+            let adopted = self
+                .owned
+                .durable_state_store
+                .agent_wakes(Some(&wake.room_id), Some(&wake.agent_id))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|other| {
+                    other.task_id == wake.task_id
+                        && other.kind == super::adopted_process_wake::KIND
+                        && matches!(other.state.as_str(), "starting" | "running")
+                });
+            for other in adopted {
+                if let Ok(crate::durable_state::agent_lifecycle::Outcome::Wakes(stopped)) =
+                    self.owned.durable_state_store.agent_lifecycle(
+                        crate::durable_state::agent_lifecycle::Operation::SettleSupersededWake {
+                            id: other.id.clone(),
+                        },
+                    )
+                {
+                    if let (Some(driver), Some(stopped)) =
+                        (self.adopted_process_wake_driver.as_ref(), stopped.first())
+                    {
+                        driver.stop_command(stopped);
+                    }
+                }
+            }
+        }
+        let what = match wake.kind.as_str() {
+            "process" | "terminal" | super::adopted_process_wake::KIND if command_stopped => {
+                "and the kernel stopped the command; do not start it again unless asked"
+            }
+            "process" | "terminal" | super::adopted_process_wake::KIND => {
+                "; the kernel did not stop its command: if it still runs and is yours, stop it"
+            }
+            _ if declared => "; if work you started for it still runs, stop it",
+            _ => "",
+        };
+        let notice = format!("The person cancelled your wait on `{}` {what}", wake.label)
+            .trim_end()
+            .replace(" ;", ";");
+        // A yield on the wait gets the cancel receipt as its wake. Otherwise the receipt starts no
+        // turn, so the notice waits in the inbox as an owner's cancellation does: the agent's next
+        // turn carries it until the agent handles it. The cancel's transaction decided which, so a
+        // turn that starts meanwhile does not make the agent hear it twice or not at all.
+        if notice_needed {
+            if let Err(error) = self
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::Occur(
+                    crate::durable_state::agent_lifecycle::occurrence(
+                        &wake.room_id,
+                        &wake.agent_id,
+                        &wake.id,
+                        "owner-cancelled",
+                        "work_cancelled",
+                        serde_json::json!({
+                            "wait_work_id": wake.task_id,
+                            "wait": wake.label,
+                            "message": notice,
+                        }),
+                    ),
+                ))
+            {
+                tracing::warn!(%error, wake = %wake.id, "the wait's cancel notice was not kept for the agent's next turn");
+            }
+        }
+        self.owned.record_notice_for_agent(
+            &wake.room_id,
+            None,
+            Some(&wake.agent_id),
+            self.owned
+                .attachment_store
+                .list_session_attachment_ids(&wake.room_id),
+            notice,
+        );
     }
 }
 

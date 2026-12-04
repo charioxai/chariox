@@ -919,6 +919,53 @@ impl RoomTerminalService {
         Ok(())
     }
 
+    /// The person cancelled a wake: interrupt the command it watches, as its driver's Ctrl-C, only
+    /// while that command holds the terminal: a program runs that the wake's agent drives, and it
+    /// is the line the agent typed before arming the wake or a later one. Another actor's command
+    /// and a prompt someone types at are left alone. Returns whether a command was interrupted.
+    pub fn interrupt_watched_command(
+        &self,
+        scope: impl Into<TerminalScope>,
+        terminal_id: &str,
+        wake_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let owner = self.find(&scope.into(), terminal_id)?;
+        self.pump_terminal(&owner, false);
+        let mut state = owner.lock_open()?;
+        let TerminalState { pty, terminal, .. } = &mut *state;
+        let Some(run_id) = terminal.run_id.clone() else {
+            return Ok(false);
+        };
+        let Some((watcher, line)) = terminal.watches.watched_command(wake_id) else {
+            return Ok(false);
+        };
+        let agent = TerminalActor::Agent(watcher.agent_id.clone());
+        let now = Instant::now();
+        let its_command = !terminal.at_prompt(pty, now)
+            && terminal.driver.observe(false)
+                == (RoomTerminalDriver::Busy {
+                    driven_by: agent.clone(),
+                })
+            && line.is_none_or(|line| terminal.commands_started >= line);
+        if !its_command {
+            return Ok(false);
+        }
+        match pty.signal_key_behind_blocked_input(&run_id, b'\x03')? {
+            Some(dropped) => {
+                terminal.dropped_input_bytes += dropped as u64;
+                if dropped > 0 {
+                    terminal.driver.discard_submissions(true);
+                }
+            }
+            None => pty.input_writer(&run_id)?.enqueue_input(b"\x03")?,
+        }
+        terminal.driver.record_write(&agent, 0, b"\x03", now);
+        drop(state);
+        self.pump_soon(&owner);
+        self.report_work();
+        Ok(true)
+    }
+
     /// The wake was cancelled: forget its watches.
     pub fn cancel_watch(&self, scope: impl Into<TerminalScope>, terminal_id: &str, wake_id: &str) {
         if let Ok(owner) = self.find(&scope.into(), terminal_id) {
