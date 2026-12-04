@@ -521,6 +521,8 @@ pub(crate) struct ProviderCatalogProjectionStore {
     /// How the last completed discovery of a scope failed, until one succeeds: a caller that
     /// never waits for discovery is told why instead of being told to wait again.
     load_failures: Arc<StdMutex<BTreeMap<String, String>>>,
+    #[cfg(test)]
+    on_invalidate_failures_lock_contended: Arc<StdMutex<Option<std::sync::mpsc::Sender<()>>>>,
 }
 
 #[derive(Clone)]
@@ -829,6 +831,25 @@ impl ProviderCatalogProjectionStore {
         // A failure was the old settings' answer; the next discovery decides for the new ones.
         // The generation advances under the failures lock, so a lookup sees either the old
         // settings' failures or none, and a failure recorded for the new generation stays.
+        #[cfg(test)]
+        let mut failures = match self.load_failures.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if let Some(contended) = self
+                    .on_invalidate_failures_lock_contended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = contended.send(());
+                }
+                self.load_failures
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+        };
+        #[cfg(not(test))]
         let mut failures = self
             .load_failures
             .lock()
@@ -954,10 +975,14 @@ mod provider_catalog_projection_tests {
         let store = ProviderCatalogProjectionStore::default();
         let before = store.invalidation_generation();
         store.record_load_failure("scope", "the account needs sign-in".into(), before);
+        let (contended_tx, contended_rx) = std::sync::mpsc::channel();
+        *store.on_invalidate_failures_lock_contended.lock().unwrap() = Some(contended_tx);
         std::thread::scope(|scope| {
             let failures = store.load_failures.lock().unwrap();
             let change = scope.spawn(|| store.invalidate());
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            contended_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("invalidate should attempt and block on the failures lock");
             assert_eq!(
                 store.invalidation_generation(),
                 before,
