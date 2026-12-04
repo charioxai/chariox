@@ -223,7 +223,7 @@ impl Pool {
     #[cfg(target_os = "linux")]
     pub(super) fn budget(&self) -> Option<Arc<cgroup::Budget>> {
         let mut slot = self.budget.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(budget) = slot.upgrade() {
+        if let Some(budget) = slot.upgrade().filter(|budget| budget.exists()) {
             return Some(budget);
         }
         let budget = cgroup::Budget::create()?;
