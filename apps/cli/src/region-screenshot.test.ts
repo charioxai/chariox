@@ -26,15 +26,14 @@ test("invalid or changed prompt target creates no screenshot file or attachment"
   await assert.rejects(withRegionScreenshot({...base,args:["tab","t","-1","0","1","1"]}),/usage/)
 })
 
-for (const kind of ["tab", "app"]) test(`region ${kind} capture uses native pixels after a DPR2 display subscription`, async () => {
+test("region tab capture uses native pixels after a DPR2 display subscription", async () => {
   let scale = 1, attached = false
   const send = async<T>(request: unknown): Promise<T> => {
-    const r = request as {KernelBrowser?: {command: {op: string; device_scale_factor?: number; tab_id?: string}}; ListUserAppViews?: unknown; CaptureVisibleRegion?: {capture_id: string; surface: unknown; region: unknown}}
+    const r = request as {KernelBrowser?: {command: {op: string; device_scale_factor?: number; tab_id?: string}}; CaptureVisibleRegion?: {capture_id: string; surface: unknown; region: unknown}}
     if (r.KernelBrowser?.command.op === "display_subscribe") {
       scale = r.KernelBrowser.command.device_scale_factor!; return {} as T
     }
     if (r.KernelBrowser?.command.op === "state") return {KernelBrowser:{result:{generation:4,viewport:{css_width:1280,css_height:800},tabs:[{tab_id:"host-tab-1"}]}}} as T
-    if (r.ListUserAppViews) return {UserAppViewsListed:{views:[{view_id:"view-1",browser:{tab_id:"host-tab-1",generation:4}}]}} as T
     if (r.KernelBrowser?.command.op === "screenshot") {
       assert.equal(r.KernelBrowser.command.tab_id, "host-tab-1")
       return {KernelBrowser:{result:{generation:4,tab_id:"host-tab-1",width:1280*scale,height:800*scale}}} as T
@@ -45,7 +44,7 @@ for (const kind of ["tab", "app"]) test(`region ${kind} capture uses native pixe
     return {VisibleRegionCaptured:{capture:{capture_id:input.capture_id,surface:input.surface,captured_at_ms:12,width:1,height:1,media_type:"image/png",sha256:createHash("sha256").update(png).digest("hex"),data_base64:png.toString("base64")}}} as T
   }
   await send({KernelBrowser:{command:{op:"display_subscribe",tab_id:"host-tab-1",device_scale_factor:2}}})
-  await withRegionScreenshot({args:[kind,kind === "app" ? "view-1" : "host-tab-1","2000","1200","1","1"],sessionId:"s",attachmentId:"a",send,check:()=>{},attach:async()=>{attached=true}})
+  await withRegionScreenshot({args:["tab","host-tab-1","2000","1200","1","1"],sessionId:"s",attachmentId:"a",send,check:()=>{},attach:async()=>{attached=true}})
   assert.equal(attached,true)
 })
 // MP-08 / MP-10 / MP-11: room state exists on 487; capture does not.

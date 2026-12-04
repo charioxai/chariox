@@ -460,13 +460,6 @@ pub(crate) fn fixture_inbox_package() -> (Vec<u8>, chariox_app_package::TrustedP
 }
 
 #[cfg(test)]
-pub(crate) fn fixture_view_package(
-    total_bytes: usize,
-) -> (Vec<u8>, chariox_app_package::TrustedPublisher) {
-    tests::view_package(total_bytes)
-}
-
-#[cfg(test)]
 pub(crate) fn fixture_event_package() -> (Vec<u8>, chariox_app_package::TrustedPublisher) {
     tests::package()
 }
@@ -498,19 +491,6 @@ pub(crate) fn fixture_tool_catalog(store: &DurableKernelStateStore) -> Arc<Event
 #[cfg(test)]
 pub(crate) fn fixture_tool_package() -> (Vec<u8>, chariox_app_package::TrustedPublisher) {
     tests::tool_package()
-}
-
-#[cfg(test)]
-pub(crate) fn fixture_browser_tool_package(
-    store: &DurableKernelStateStore,
-) -> (
-    Arc<EventCatalog>,
-    Vec<u8>,
-    chariox_app_package::TrustedPublisher,
-) {
-    let (bytes, publisher) = tests::browser_tool_package();
-    let catalog = tests::catalog_for_owner(store, "alice", (bytes.clone(), publisher.clone()));
-    (catalog, bytes, publisher)
 }
 
 /// Stages the tool fixture's release again as an update of `installation`

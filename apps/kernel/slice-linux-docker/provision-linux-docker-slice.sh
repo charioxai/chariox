@@ -593,20 +593,10 @@ refresh_slice_support_files() {
     || fail "failed to refresh required slice support overlay: Browser Controller dialogs"
   run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-compatibility.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-compatibility.mjs" \
     || fail "failed to refresh required slice support overlay: Browser Controller compatibility"
-  run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-apps.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-apps.mjs" \
-    || fail "failed to refresh required slice support overlay: Browser Controller App views"
   run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-capture.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-capture.mjs" \
     || fail "failed to refresh required slice support overlay: Browser Controller Vault capture"
   run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-bar.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-bar.mjs" \
     || fail "failed to refresh required slice support overlay: Browser Controller browser bar"
-  run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-app-restore.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-app-restore.mjs" \
-    || fail "failed to refresh required slice support overlay: safe App session restore"
-  run_with_timeout 30 docker exec -u root "$SLICE_NAME" chmod 0644 /opt/chariox-slice/browser-app-restore.mjs \
-    || fail "failed to set permissions on safe App session restore overlay"
-  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-app-drafts.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-app-drafts.mjs" "Browser Controller App drafts"
-  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-app-input-callers.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-app-input-callers.mjs" "Browser Controller App input callers"
-  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-app-view-actions.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-app-view-actions.mjs" "Browser Controller App view actions"
-  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-app-confirmation-views.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-app-confirmation-views.mjs" "Browser Controller App confirmation views"
   run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-events.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-events.mjs" \
     || fail "failed to refresh required slice support overlay: Browser Controller events"
   run_with_timeout 30 docker cp "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-files.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-files.mjs" \
@@ -664,7 +654,6 @@ refresh_slice_support_files() {
     /opt/chariox-slice/browser-controller-cookie-fence.mjs \
     /opt/chariox-slice/browser-controller-dialogs.mjs \
     /opt/chariox-slice/browser-controller-compatibility.mjs \
-    /opt/chariox-slice/browser-controller-apps.mjs \
     /opt/chariox-slice/browser-controller-capture.mjs \
     /opt/chariox-slice/browser-controller-bar.mjs \
     /opt/chariox-slice/browser-controller-events.mjs \

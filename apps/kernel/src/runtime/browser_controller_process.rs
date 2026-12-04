@@ -33,7 +33,6 @@ use super::browser_controller_snapshot::BrowserControllerStructuredSnapshot;
 use super::browser_controller_tab::BrowserControllerTabResult;
 use crate::session::CanonicalViewport;
 
-mod app_view_bridge;
 mod cancellation;
 mod retire_lane;
 pub(crate) use retire_lane::RetireLane;
@@ -208,12 +207,6 @@ pub(crate) trait BrowserControllerProcessBackend {
         _request: &super::browser_artifact::BrowserArtifactRequest,
     ) -> Result<super::browser_artifact::BrowserArtifactCapture, String> {
         Err("browser controller backend does not support Browser artifacts".into())
-    }
-    fn app_view(
-        &mut self,
-        _request: &crate::runtime::browser_controller_app_view::BrowserAppViewRequest,
-    ) -> Result<serde_json::Value, String> {
-        Err("browser controller backend does not support App views".to_string())
     }
     fn poll_browser_events(
         &mut self,
@@ -1142,15 +1135,6 @@ impl BrowserControllerProcessBackend for BrowserControllerProcessStdioBackend {
         result.validate(request)?;
         Ok(result)
     }
-    fn app_view(
-        &mut self,
-        request: &crate::runtime::browser_controller_app_view::BrowserAppViewRequest,
-    ) -> Result<serde_json::Value, String> {
-        let method = request.method();
-        let timeout = self.timeout;
-        self.request_serializable(method, &request.params(), timeout)?
-            .into_result(method)
-    }
 
     fn poll_browser_events(
         &mut self,
@@ -1717,17 +1701,6 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessOwnership<B> {
             .set_browser_permission(target_id, document_id, permission, setting)
     }
 
-    fn require_app_view_lease(&self, session_id: &str) -> Result<(), String> {
-        self.require_lease(session_id).map_err(|_| {
-            match self.owner_session_id.as_deref() {
-                Some(owner) if owner != session_id => format!(
-                    "This browser Environment belongs to Room {owner}, not Room {session_id}. Attach to that Room and use /app open <installation-id>, then /room view; or bind a separate Environment to this Room with /room bind <slice>."
-                ),
-                _ => "This Room's browser Environment is not started. Use /room start, then retry /app open <installation-id>.".to_owned(),
-            }
-        })
-    }
-
     pub(crate) fn browser_artifact(
         &mut self,
         session_id: &str,
@@ -1735,14 +1708,6 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessOwnership<B> {
     ) -> Result<super::browser_artifact::BrowserArtifactCapture, String> {
         self.require_lease(session_id)?;
         self.supervisor.browser_artifact(request)
-    }
-    pub(crate) fn app_view(
-        &mut self,
-        session_id: &str,
-        request: &crate::runtime::browser_controller_app_view::BrowserAppViewRequest,
-    ) -> Result<serde_json::Value, String> {
-        self.require_app_view_lease(session_id)?;
-        self.supervisor.app_view(request)
     }
 
     pub(crate) fn poll_browser_events(
@@ -1824,7 +1789,6 @@ pub(crate) struct BrowserControllerProcessStore {
     authorizer: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     #[cfg(test)]
     lock_wait_probe: Option<Arc<tokio::sync::Notify>>,
-    app_view_replies: Arc<Mutex<()>>,
 }
 
 impl BrowserControllerProcessStore {
@@ -2067,6 +2031,38 @@ impl BrowserControllerProcessStore {
         pending.wait(timeout)?.into_result("browser.page_display")
     }
 
+    /// MD-N2 / MP-08: observations use the existing unlocked CDP response path.
+    pub(crate) fn note_observation(
+        &self,
+        session_id: &str,
+        target_id: &str,
+        document_id: &str,
+    ) -> Result<Option<crate::runtime::notes::observation::BrowserNoteObservation>, String> {
+        let Some(ownership) = &self.ownership else {
+            return Ok(None);
+        };
+        let (pending, timeout) = {
+            let mut ownership = ownership
+                .lock()
+                .map_err(|_| "MD-N2: controller lock unavailable")?;
+            ownership.require_lease(session_id)?;
+            let supervisor = &mut ownership.supervisor;
+            supervisor.prepare_unlocked_request()?;
+            (
+                supervisor.backend.begin_observation_request(
+                    "browser.notes.observe",
+                    serde_json::json!({"target_id":target_id,"document_id":document_id}),
+                )?,
+                supervisor.backend.timeout,
+            )
+        };
+        let observation: crate::runtime::notes::observation::BrowserNoteObservation = pending
+            .wait(timeout)?
+            .into_result("browser.notes.observe")?;
+        observation.validate(Some(target_id), Some(document_id))?;
+        Ok(Some(observation))
+    }
+
     pub(crate) fn capture_browser_snapshot(
         &self,
         session_id: &str,
@@ -2203,32 +2199,6 @@ impl BrowserControllerProcessStore {
             .lock()
             .map_err(|_| "browser controller supervisor lock poisoned".to_string())?;
         ownership.browser_artifact(session_id, request).map(Some)
-    }
-    pub(crate) fn app_view(
-        &self,
-        session_id: &str,
-        request: &crate::runtime::browser_controller_app_view::BrowserAppViewRequest,
-    ) -> Result<Option<serde_json::Value>, String> {
-        let Some(ownership) = &self.ownership else {
-            return Ok(None);
-        };
-        #[cfg(test)]
-        if let Some(probe) = &self.lock_wait_probe {
-            probe.notify_one();
-        }
-        if matches!(
-            request,
-            super::browser_controller_app_view::BrowserAppViewRequest::Calls
-                | super::browser_controller_app_view::BrowserAppViewRequest::Respond { .. }
-                | super::browser_controller_app_view::BrowserAppViewRequest::Agent { .. }
-        ) {
-            return self.app_view_bridge(session_id, request);
-        }
-        let mut ownership = ownership
-            .lock()
-            .map_err(|_| "browser controller supervisor lock poisoned".to_string())?;
-        self.authorize()?;
-        ownership.app_view(session_id, request).map(Some)
     }
 
     pub(crate) fn poll_browser_events(
@@ -2453,13 +2423,6 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessSupervisor<B> {
         self.ensure_started_without_transparent_restart()?;
         self.backend.browser_artifact(request)
     }
-    fn app_view(
-        &mut self,
-        request: &crate::runtime::browser_controller_app_view::BrowserAppViewRequest,
-    ) -> Result<serde_json::Value, String> {
-        self.ensure_started_without_transparent_restart()?;
-        self.backend.app_view(request)
-    }
 
     fn poll_browser_events(
         &mut self,
@@ -2682,10 +2645,9 @@ mod tests {
 
     use super::{
         BrowserControllerBrowserSnapshot, BrowserControllerProcessBackend,
-        BrowserControllerProcessHealth, BrowserControllerProcessOwnership,
-        BrowserControllerProcessState, BrowserControllerProcessStdioBackend,
-        BrowserControllerProcessStore, BrowserControllerProcessSupervisor,
-        CONTROLLER_RESTARTED_BEFORE_OPERATION,
+        BrowserControllerProcessHealth, BrowserControllerProcessState,
+        BrowserControllerProcessStdioBackend, BrowserControllerProcessStore,
+        BrowserControllerProcessSupervisor, CONTROLLER_RESTARTED_BEFORE_OPERATION,
     };
     use crate::runtime::browser_controller_action::{BrowserDialogAction, BrowserLocatorAction};
     use crate::session::CanonicalViewport;
@@ -2909,40 +2871,6 @@ mod tests {
         );
         assert_eq!(supervisor.snapshot().runtime_generation, 1);
         assert_eq!(supervisor.backend().stop_count, 1);
-    }
-
-    #[test]
-    fn app_open_reports_the_environment_owner_and_how_to_view_it() {
-        let mut ownership = BrowserControllerProcessOwnership::new(FakeBackend::default());
-        ownership.owner_session_id = Some("room-1".to_owned());
-        ownership.leased = true;
-        let error = ownership
-            .app_view(
-                "room-2",
-                &crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Calls,
-            )
-            .unwrap_err();
-        assert!(error.contains("belongs to Room room-1, not Room room-2"));
-        assert!(error.contains("/app open <installation-id>"));
-        assert!(error.contains("/room view"));
-        assert_eq!(ownership.owner_session_id.as_deref(), Some("room-1"));
-        assert!(
-            ownership.leased,
-            "failed open must leave the owner's browser alone"
-        );
-    }
-
-    #[test]
-    fn app_open_in_an_unstarted_environment_explains_how_to_start_it() {
-        let mut ownership = BrowserControllerProcessOwnership::new(FakeBackend::default());
-        let error = ownership
-            .app_view(
-                "room-1",
-                &crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Calls,
-            )
-            .unwrap_err();
-        assert!(error.contains("not started"));
-        assert!(error.contains("/room start"));
     }
 
     #[test]

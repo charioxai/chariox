@@ -862,61 +862,6 @@ async fn vopen_ordinary_agent_fills_only_the_bound_origin_without_a_prompt() {
     f.state.shutdown_cleanup().await.unwrap();
 }
 
-// MP-08/MP-11 #1001 P1: a Vault fill into the owner's App Tab is the agent's
-// input to it. It needs the same App view claim as the agent's other input,
-// and the host receives that claim, so the App's field handlers run as the agent.
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-#[tokio::test]
-async fn a06_vault_fill_into_an_app_tab_is_claimed_agent_input() {
-    crate::test_support::isolated_env_test!();
-    let login = login_room().await;
-    let f = &login.f;
-    let views = f.state.app_control().user_views();
-    let view = views
-        .open(
-            "local",
-            crate::runtime::app_views::AppViewBinding {
-                owner: "local".into(),
-                installation: "vault-app".into(),
-                generation: 1,
-                panel: Default::default(),
-                logical_tab: None,
-            },
-            "vault-app",
-        )
-        .unwrap();
-    views
-        .bind_browser(
-            "local",
-            &view.view_id,
-            "target-login".into(),
-            crate::local::UserAppViewBrowser {
-                tab_id: "host-tab-new".into(),
-                generation: 1,
-            },
-        )
-        .unwrap();
-    unlock(f);
-    let _turn = elevated(f);
-    let handle = generate(f, "signup", SITE).await.unwrap()["credential_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let app_view_tab = || std::fs::read_to_string(login.root.path().join("app_view_tab")).ok();
-    // Every agent claims the App view as for any other input, with no focus;
-    // the sudo fill carries that claim to the host.
-    assert_eq!(app_view_tab(), None);
-    assert_eq!(
-        call(f, PASTE, paste_args(&handle)).await.unwrap(),
-        json!({"inserted": true})
-    );
-    assert_eq!(
-        app_view_tab().as_deref().map(str::trim_end),
-        Some("host-tab-new")
-    );
-    f.state.shutdown_cleanup().await.unwrap();
-}
-
 #[tokio::test]
 async fn a06_login_rechecks_the_window_and_protection_after_the_vault_wait() {
     crate::test_support::isolated_env_test!();

@@ -180,9 +180,7 @@ async fn a_standing_permission_covers_only_the_account_it_was_given_for() {
 
 /// The App's own answer to which account a call that names none runs as, in a backend-served view.
 fn backend_context(rig: &Rig, declared: Vec<UiActionDeclaration>) -> ViewContext {
-    let mut context = rig.context(declared);
-    context.host = ViewHost::Backend { changes: false };
-    context
+    rig.context(declared)
 }
 
 #[tokio::test]
@@ -262,9 +260,7 @@ async fn the_backend_runs_an_action_as_approved_only_when_its_context_says_a_per
         rig.runtime
             .backend_view_call(
                 &context,
-                ViewAgentCallKind::Invoke,
-                Some(("approve", json!({"repo": "o/a"}))),
-                None,
+                BackendCall::Invoke("approve", json!({"repo": "o/a"})),
             )
             .await
             .unwrap();
@@ -313,12 +309,11 @@ async fn revoking_the_binding_or_expiry_brings_the_card_back_at_once() {
 async fn a_person_confirmed_action_with_a_standing_permission_needs_no_card_or_app_tab() {
     let mut rig = rig();
     rig.grant().await;
-    let mut context = rig.context(vec![gated(
+    let context = rig.context(vec![gated(
         "merge_pull_request",
         UiActionEffect::PersonConfirmed,
         StandingClass::Merge,
     )]);
-    context.host = ViewHost::Backend { changes: false };
     bind(&rig, "work");
     stand(&rig, "standing-1", "o/a", StandingClass::Merge, None);
     let outcome = rig
@@ -350,7 +345,7 @@ async fn a_person_confirmed_action_with_a_standing_permission_needs_no_card_or_a
 
 #[tokio::test]
 async fn only_the_owners_request_makes_one_and_only_for_a_class_the_app_declares() {
-    let mut rig = rig_for_catalog(true);
+    let mut rig = rig_with(false, true);
     rig.grant().await;
     rig.stage_signed_v2_fixture();
     bind(&rig, "work");

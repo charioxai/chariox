@@ -32,7 +32,6 @@
  {"path":"apps/kernel/src/runtime/router/status_projection_bridge.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/runtime/session_actor/lane_runtime.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/runtime/state/app_control_requests.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
- {"path":"apps/kernel/src/runtime/state/kernel_browser_runtime.rs","count":2,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/runtime/state/mod.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/runtime/state/wake_driver.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/runtime/state/workflow_completion_owned_state.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},

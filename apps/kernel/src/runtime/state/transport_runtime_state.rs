@@ -111,8 +111,6 @@ impl KernelRuntimeState {
         }
         self.owned.sweep_kernel_operation_interactions(false);
         self.owned.withdraw_stale_agent_interactions();
-        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        self.resume_app_view_pumps();
         progress.stage("publish Apps", MAINTENANCE_STALL_THRESHOLD);
         self.app_control().publishers().pump(self).await;
         progress.stage("install Apps", MAINTENANCE_STALL_THRESHOLD);

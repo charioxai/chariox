@@ -233,49 +233,6 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// The App's confirmation preview, found by the browser host in the App's own Tab; the
-    /// agent and the App name no element.
-    pub(super) async fn resolve_app_confirmation_view(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        card_id: &str,
-        tab_id: &str,
-        generation: u64,
-    ) -> Result<RuntimeInteractionView, DaemonError> {
-        let agent = self.owned.agent_store.get_agent(agent_id)?;
-        if agent.session_id() != session_id {
-            return Err(region_error(
-                "browser region agent does not belong to this room",
-            ));
-        }
-        let user = self.provider_account_authority_owner_user_id(agent.owner_user_id());
-        let params = serde_json::json!({"op":"popup_region", "card_id":card_id, "tab_id":tab_id, "generation":generation, "app_confirmation":true});
-        let result = self
-            .kernel_browser_operation(&user, None, "host.browser", params)
-            .await?;
-        match serde_json::from_value(result)
-            .map_err(|_| region_error("browser region observation is invalid"))?
-        {
-            RegionObservation::Present { region, .. } => Ok(RuntimeInteractionView {
-                room_browser: None,
-                browser_region: *region,
-            }),
-            RegionObservation::ConditionMet { reason }
-            | RegionObservation::Unavailable { reason } => Err(region_error(&reason)),
-        }
-    }
-
-    pub(super) async fn release_app_confirmation_view(
-        &self,
-        agent_id: &str,
-        card_id: &str,
-        tab_id: &str,
-    ) {
-        self.release_browser_region_card(agent_id, card_id, tab_id, true, None)
-            .await;
-    }
-
     pub(super) async fn resolve_popup_view(
         &self,
         session_id: &str,

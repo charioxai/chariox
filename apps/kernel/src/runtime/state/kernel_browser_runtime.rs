@@ -415,20 +415,6 @@ impl KernelRuntimeState {
                     }
                     _ => {}
                 }
-                #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-                if matches!(
-                    command,
-                    KernelBrowserCommand::Stop | KernelBrowserCommand::Restart
-                ) {
-                    let views = self.app_control().user_views();
-                    for owner in self.user_domain_owner_aliases(&user) {
-                        for view in views.browser_views(&owner) {
-                            self.suspend_user_app_view(&owner, &view.view_id);
-                        }
-                    }
-                }
-                #[allow(unused_variables)]
-                let stop = matches!(command, KernelBrowserCommand::Stop);
                 let mut params = serde_json::to_value(command)
                     .map_err(|_| host_error("MD-2: invalid command".into()))?;
                 params["observed_by"] = serde_json::json!(actor);
@@ -448,11 +434,6 @@ impl KernelRuntimeState {
                     )
                     .await?;
                 super::kernel_browser_favicons::name_favicons(&mut result, None);
-                // MP-08/MP-11: the owner's live browser brings back its App Tabs.
-                #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-                if !stop {
-                    self.restore_user_app_tabs(&user);
-                }
                 return Ok(result);
             }
         };
@@ -850,40 +831,6 @@ impl KernelRuntimeState {
         }
         Ok(result)
     }
-    /// MD-2/MD-5: appviews retains admission; observations use the same protection.
-    pub(crate) async fn kernel_browser_app_view(
-        &self,
-        user: String,
-        request: crate::runtime::browser_controller_app_view::BrowserAppViewRequest,
-        generation: Option<u64>,
-    ) -> Result<serde_json::Value, DaemonError> {
-        let mut params = request.params();
-        if matches!(
-            request,
-            crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Calls
-        ) {
-            // MP-08/MP-11: the controller retains calls for opening targets until
-            // their owner binding is published. Room drains remain unfiltered.
-            let instances = self.app_control().user_views();
-            let targets: Vec<String> = instances
-                .browser_views(&user)
-                .iter()
-                .filter(|view| {
-                    view.browser
-                        .as_ref()
-                        .is_some_and(|b| Some(b.generation) == generation)
-                })
-                .filter_map(|view| instances.browser_target(&user, &view.view_id))
-                .collect();
-            params["target_ids"] = serde_json::json!(targets);
-        }
-        let user = self.provider_account_authority_owner_user_id(&user);
-        if let Some(generation) = generation {
-            params["_host_generation"] = generation.into();
-        }
-        self.kernel_browser_operation(&user, None, request.method(), params)
-            .await
-    }
     pub(super) fn kernel_browser_agent(
         &self,
         run: &crate::provider::RuntimeProviderRun,
@@ -1046,7 +993,6 @@ impl KernelRuntimeState {
         }
         let op = params["op"].as_str().unwrap_or_default().to_owned();
         let acting_tab = params["tab_id"].as_str().map(str::to_owned);
-        self.mark_app_view_tab(&user, &mut params)?;
         params["_download_session"] = serde_json::json!(agent.session_id());
         let mut payload = if params["op"] == "wait" {
             self.kernel_browser_wait(&user, admission, params).await?
@@ -1078,36 +1024,6 @@ pub(super) fn image_for_mcp(payload: &mut serde_json::Value) {
     }
 }
 impl KernelRuntimeState {
-    /// An agent drives an owner's App Tab (input or Vault fill): the host then runs
-    /// the Tab's bridge calls as the agent.
-    #[cfg_attr(
-        not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))),
-        allow(unused_variables)
-    )]
-    pub(super) fn mark_app_view_tab(
-        &self,
-        user: &str,
-        params: &mut serde_json::Value,
-    ) -> Result<(), DaemonError> {
-        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        if let Some(tab) = params["tab_id"].as_str().map(str::to_owned) {
-            let views = self.app_control().user_views();
-            for view in self
-                .user_domain_owner_aliases(user)
-                .iter()
-                .flat_map(|owner| views.browser_views(owner))
-            {
-                if view
-                    .browser
-                    .as_ref()
-                    .is_some_and(|browser| browser.tab_id == tab)
-                {
-                    params["_app_view_tab"] = tab.clone().into();
-                }
-            }
-        }
-        Ok(())
-    }
     /// Every local agent has the kernel browser, like Apps: loading only lists
     /// its tools; nothing is granted, so there is no card, focus or delegation.
     async fn kernel_browser_loader(
