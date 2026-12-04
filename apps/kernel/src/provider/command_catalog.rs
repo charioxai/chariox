@@ -30,6 +30,10 @@ pub enum ProviderCommandCatalogDiscovery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderCommandCatalog {
     pub provider: String,
+    /// What people call the provider. Clients name providers from this and keep no list of their own.
+    pub display_name: String,
+    /// Other ids a launch or a model id may carry for this provider.
+    pub launch_variants: Vec<String>,
     pub source: ProviderCommandCatalogSource,
     pub discovery: ProviderCommandCatalogDiscovery,
     #[serde(default)]
@@ -37,13 +41,19 @@ pub struct ProviderCommandCatalog {
 }
 
 pub fn default_provider_command_catalogs() -> BTreeMap<String, ProviderCommandCatalog> {
-    super::PROVIDER_IDS
+    super::PROVIDERS
         .iter()
-        .map(|provider| {
+        .map(|descriptor| {
             (
-                provider.to_string(),
+                descriptor.id.to_string(),
                 ProviderCommandCatalog {
-                    provider: provider.to_string(),
+                    provider: descriptor.id.to_string(),
+                    display_name: descriptor.display_name.to_string(),
+                    launch_variants: descriptor
+                        .launch_variants
+                        .iter()
+                        .map(|variant| variant.to_string())
+                        .collect(),
                     source: ProviderCommandCatalogSource::Shipped,
                     discovery: ProviderCommandCatalogDiscovery::None,
                     commands: Vec::new(),

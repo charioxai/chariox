@@ -118,15 +118,9 @@ async fn load(
 
 /// Backends' own providers: a client can still offer them through a slice's
 /// account although this host has not connected them.
-const BACKEND_PROVIDERS: [&str; 7] = [
-    "antigravity",
-    "claude",
-    "claude-headless",
-    "claude-p",
-    "codex",
-    "opencode",
-    "opencode-go",
-];
+fn is_backend_provider(id: &str) -> bool {
+    id == "opencode-go" || crate::provider::provider_descriptor_for_launch_id(id).is_some()
+}
 
 /// Clients offer only providers that are connected, reachable on a remote
 /// machine, or a backend's own. OpenCode lists every other models.dev provider
@@ -136,7 +130,7 @@ fn usable_providers_only(mut catalog: OpenCodeProviderCatalog) -> OpenCodeProvid
     let usable = |provider: &crate::provider::OpenCodeProviderInfo| {
         catalog.connected.contains(&provider.id)
             || !provider.remote_machine_aliases.is_empty()
-            || BACKEND_PROVIDERS.contains(&provider.id.as_str())
+            || is_backend_provider(&provider.id)
     };
     let kept: Vec<_> = catalog.all.into_iter().filter(usable).collect();
     catalog
