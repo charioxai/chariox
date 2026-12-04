@@ -918,7 +918,18 @@ pub struct AppViewChannelError {
     pub message: String,
 }
 
-/// MP-08/09/10/11: worker-free client delivery over the authenticated transport.
+/// Kind of sensitive input registered by a trusted Desktop App view host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientAppViewVaultFieldKind {
+    Password,
+    ApiToken,
+    PaymentSecret,
+    GenericSecret,
+}
+
+/// MP-08/09/10/11: worker-free client delivery and owner-authenticated Desktop Vault fill over
+/// the authenticated transport.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ClientAppViewRequest {
@@ -935,6 +946,18 @@ pub enum ClientAppViewRequest {
     },
     Close {
         view_id: String,
+    },
+    RegisterVaultField {
+        view_id: String,
+        field_name: String,
+        field_kind: ClientAppViewVaultFieldKind,
+    },
+    FillVaultField {
+        view_id: String,
+        field_handle: String,
+        vault_credential_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filling_agent_id: Option<String>,
     },
 }
 
@@ -974,5 +997,24 @@ pub enum ClientAppViewResponse {
     },
     Closed {
         view_id: String,
+    },
+    VaultFieldRegistered {
+        view_id: String,
+        installation_id: String,
+        generation: String,
+        field_handle: String,
+        field_name: String,
+        field_kind: ClientAppViewVaultFieldKind,
+    },
+    VaultFieldFilled {
+        view_id: String,
+        installation_id: String,
+        generation: String,
+        field_handle: String,
+        field_name: String,
+        secret_value: VaultPassphrase,
+        claimed_agent_input: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filling_agent_id: Option<String>,
     },
 }

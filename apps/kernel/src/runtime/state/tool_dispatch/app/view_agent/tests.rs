@@ -298,7 +298,7 @@ done
     assert_eq!(context.queue_session, view_id);
     assert!(
         matches!(&context.host, ViewHost::User { browser_target, .. }
-        if browser_target == "registry-bound-browser-target")
+        if browser_target.as_deref() == Some("registry-bound-browser-target"))
     );
     assert_eq!(
         rig.runtime

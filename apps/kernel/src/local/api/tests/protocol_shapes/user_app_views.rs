@@ -157,10 +157,27 @@ fn client_app_view_delivery_protocol_roundtrip() {
         serde_json::json!({"ClientAppView":{"Read":{"view_id":"v","offset":0,"max_bytes":65536}}}),
         serde_json::json!({"ClientAppView":{"Check":{"view_id":"v"}}}),
         serde_json::json!({"ClientAppView":{"Close":{"view_id":"v"}}}),
+        serde_json::json!({"ClientAppView":{"RegisterVaultField":{"view_id":"v","field_name":"pin","field_kind":"payment_secret"}}}),
+        serde_json::json!({"ClientAppView":{"FillVaultField":{"view_id":"v","field_handle":"avf_1","vault_credential_id":"cred-1","filling_agent_id":"agent-1"}}}),
     ] {
         let parsed: LocalDaemonRequest = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), value);
     }
+
+    let filled = LocalDaemonResponse::ClientAppView(ClientAppViewResponse::VaultFieldFilled {
+        view_id: "v".into(),
+        installation_id: "installed".into(),
+        generation: "7".into(),
+        field_handle: "avf_1".into(),
+        field_name: "pin".into(),
+        secret_value: VaultPassphrase::new("synthetic-desktop-vault-secret"),
+        claimed_agent_input: true,
+        filling_agent_id: Some("agent-1".into()),
+    });
+    assert!(
+        !format!("{filled:?}").contains("synthetic-desktop-vault-secret"),
+        "VaultFieldFilled Debug must redact secret_value"
+    );
 }
 
 #[test]
@@ -194,6 +211,6 @@ fn client_app_view_protocol_999_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "7ed45bee9cee3a20c8c81a37e7f505aa69efcbd4c36b534f6ae1da8940a37084"
+        "9da426a6dd5e8cd0fd5f7e6b7abbf8754d61be4c69bbd8f35105ccd540dafda7"
     );
 }
