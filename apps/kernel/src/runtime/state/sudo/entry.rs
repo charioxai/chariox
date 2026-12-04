@@ -274,13 +274,12 @@ impl KernelRuntimeState {
         let requester_name = if entry.requester.is_none() {
             "You".to_string()
         } else {
-            let harness = match requester.as_ref().and_then(|r| r.provider_harness) {
-                Some(KernelAccessProviderHarness::Claude) => "Claude Code",
-                Some(KernelAccessProviderHarness::Codex) => "Codex",
-                Some(KernelAccessProviderHarness::Opencode) => "OpenCode",
-                Some(KernelAccessProviderHarness::Antigravity) => "Antigravity",
-                None => "An external agent",
-            };
+            let harness = crate::runtime::kernel_access::requester::harness_name(
+                requester
+                    .as_ref()
+                    .and_then(|r| r.provider_harness.as_deref()),
+            )
+            .unwrap_or("An external agent");
             match origin_name {
                 Some(origin) => format!("{harness} via {origin}"),
                 None => harness.to_string(),
