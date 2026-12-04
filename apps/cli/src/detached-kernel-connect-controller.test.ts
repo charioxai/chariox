@@ -2,7 +2,7 @@ import { testProviderCatalog, testProviderCommandCatalogs } from "./kernel-provi
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { createDetachedKernelConnectController } from "./detached-kernel-connect-controller.js"
+import { createDetachedKernelConnectController, type DetachedKernelLaunchDefaults } from "./detached-kernel-connect-controller.js"
 
 
 
@@ -46,6 +46,8 @@ test("detached kernel connect propagates catalog failures before mutating connec
 
 function createHarness(options: {
   getProviderCatalog?: () => Promise<ReturnType<typeof testProviderCatalog>>
+  getConfiguredProviderLaunchDefaults?: () => Promise<DetachedKernelLaunchDefaults>
+  applyLaunchDefaults?: (defaults: DetachedKernelLaunchDefaults) => void
 } = {}) {
   const calls: string[] = []
   const controller = createDetachedKernelConnectController({
@@ -63,6 +65,12 @@ function createHarness(options: {
       calls.push("getProviderCommandCatalogs")
       return testProviderCommandCatalogs()
     },
+    ...(options.getConfiguredProviderLaunchDefaults
+      ? { getConfiguredProviderLaunchDefaults: options.getConfiguredProviderLaunchDefaults }
+      : {}),
+    ...(options.applyLaunchDefaults
+      ? { applyLaunchDefaults: options.applyLaunchDefaults }
+      : {}),
     invalidateWaitingRoomInventory: () => {
       calls.push("invalidateWaitingRoomInventory")
     },
@@ -95,4 +103,24 @@ test("cancelled detached hydration cannot publish catalogs or connection state",
   active = false; release(); await result
   assert.equal(harness.calls.some(call => /^set|^invalidate|^refresh/.test(call)), false)
   assert.equal(harness.calls.includes("flash:info:connected to kernel"), false)
+})
+
+test("detached kernel connect applies kernel configured defaults and falls back to empty defaults on error", async () => {
+  const applied: DetachedKernelLaunchDefaults[] = []
+  const harness = createHarness({
+    getConfiguredProviderLaunchDefaults: async () => ({ provider: "codex", model: "codex/gpt-5.4", effort: "high" }),
+    applyLaunchDefaults: (defaults) => { applied.push(defaults) },
+  })
+
+  await harness.controller.connect()
+  assert.deepEqual(applied, [{ provider: "codex", model: "codex/gpt-5.4", effort: "high" }])
+
+  const fallbackApplied: DetachedKernelLaunchDefaults[] = []
+  const failingHarness = createHarness({
+    getConfiguredProviderLaunchDefaults: async () => { throw new Error("config unavailable") },
+    applyLaunchDefaults: (defaults) => { fallbackApplied.push(defaults) },
+  })
+
+  await failingHarness.controller.connect()
+  assert.deepEqual(fallbackApplied, [{}])
 })

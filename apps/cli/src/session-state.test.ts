@@ -23,6 +23,7 @@ test("buildDetachedSessionState creates a parked local placeholder session", () 
   assert.equal(session.workspace_id, "/workspace")
   assert.equal(session.worktree_id, "/workspace/tree")
   assert.equal(session.active_prompt, null)
+  assert.equal(session.agent_defaults?.provider, "")
   assert.deepEqual(session.agents, [])
 })
 

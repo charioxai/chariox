@@ -52,6 +52,11 @@ test("parseShellCommand rejects invalid assignments and unknown variables", () =
   assert.equal(parseShellCommand("agent list --session $missing").kind, "invalid")
 })
 
+test("createDefaultShellContext leaves provider empty when unset", () => {
+  const context = createDefaultShellContext({ workspace: "/repo" })
+  assert.equal(context.provider, "")
+})
+
 test("applyShellCommandResult updates context and bindings", () => {
   const context = createDefaultShellContext({ workspace: "/repo", provider: "codex" })
   const next = applyShellCommandResult(context, {

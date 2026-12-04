@@ -144,6 +144,23 @@ test("resolveConfiguredCloudRelayApiUrl prefers env and trims trailing slashes",
   }
 })
 
+test("applyProviderPreferenceDefaults does not read opencode preferences when provider is unset", () => {
+  const options = parseArgs([])
+
+  applyProviderPreferenceDefaults(options, {
+    providers: {
+      opencode: {
+        model: "opencode/gpt-5.4",
+        effort: "high",
+      },
+    },
+  })
+
+  assert.equal(options.provider, undefined)
+  assert.equal(options.model, "default")
+  assert.equal(options.effort, "")
+})
+
 test("applyProviderPreferenceDefaults fills default model and blank effort from provider preferences", () => {
   const options = parseArgs(["--provider", "codex"])
 

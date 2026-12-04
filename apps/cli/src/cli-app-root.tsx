@@ -462,7 +462,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     applyWaitingRoomTransportClosed, applyWaitingRoomRowsChanged, applyWaitingRoomSessionLifecycleAction, connectDetachedKernelFromWaitingRoom, currentModelId,
     restoreWaitingRoomProject, renameWaitingRoomProject,
     currentProviderSelection, currentVariantId, promptMetaParts, promptUsageMeta,
-    reconcileWaitingRoom, reconcileWaitingRoomProjection, refreshWaitingRoomData,
+    reconcileWaitingRoom, reconcileWaitingRoomProjection: reconcileLaunchState, refreshWaitingRoomData,
     loadWaitingRoomSessionHistory, refreshWaitingRoomDataNow, startSessionFromWaitingRoomDefaults,
     waitingRoomTargets, editWaitingRoomWorkspace,
   } = createCliWaitingRoomComposition({
@@ -933,6 +933,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
   } = createCliPrimaryTranscriptComposition({
     waitingRoomLaunchOwnershipRevision,
     applyWaitingRoomBootstrapDefaults: reconcileWaitingRoom,
+    reconcileLaunchState,
     client,
     bootstrap: props.bootstrap,
     renderer, appLogger, formatError,
@@ -1050,7 +1051,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     resetPromptStop: () => {
       promptStopController.reset()
     },
-    bumpHistoryLoadGeneration, reconcileWaitingRoom: reconcileWaitingRoomProjection,
+    bumpHistoryLoadGeneration, reconcileWaitingRoom: reconcileLaunchState,
     refreshWaitingRoomData, applyWaitingRoomTransportClosed,
     requestRootRender: () => {
       ;(renderer as { requestRender?: () => void }).requestRender?.()

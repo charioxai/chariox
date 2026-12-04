@@ -74,6 +74,7 @@ export type CliPrimaryTranscriptCompositionDeps = {
   workspaceShellContext: AnyFn
   waitingRoomLaunchOwnershipRevision?: AnyFn
   applyWaitingRoomBootstrapDefaults?: AnyFn
+  reconcileLaunchState?: AnyFn
   startState: AnyFn
   availableSessions: AnyFn
   waitingRoomProjects: AnyFn
@@ -369,6 +370,9 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
   const deferredBootstrapController = createDeferredBootstrapController({
     getDeferred: () => deps.bootstrap.deferred,
     applyWaitingRoomDefaults: bootstrapDefaultsController.apply,
+    reconcileLaunchState: () => {
+      if (!deps.isAttached()) deps.reconcileLaunchState?.()
+    },
     currentAttachmentSessionId: () => deps.attachmentState()?.session_id ?? null,
     currentAttachmentId: () => deps.attachmentState()?.id ?? null,
     ...(deps.promptHistoryEntries ? { currentPromptHistoryEntries: deps.promptHistoryEntries } : {}),

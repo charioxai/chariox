@@ -4,11 +4,36 @@ import test from "node:test"
 import type { SliceRecord } from "./cli-types.js"
 
 import type { SessionListEntry } from "./sessions.js"
-import { createWaitingRoomState, normalizeWaitingRoomState } from "./waiting-room-state.js"
+import { setProviderRegistry, unavailableProviderCatalog } from "./provider-catalog.js"
+import { createWaitingRoomState, createWaitingRoomState as createStartState, normalizeWaitingRoomState, normalizeWaitingRoomState as normalizeStartState } from "./waiting-room-state.js"
 import type { WaitingRoomState } from "./waiting-room-types.js"
 import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 
 registerKernelProviders()
+
+test("offline start screen keeps an empty provider until a kernel list arrives, then picks the first backend", () => {
+  setProviderRegistry([])
+  try {
+    const offlineCatalog = unavailableProviderCatalog({ source: "local_fallback" })
+    const offlineState = createStartState([], offlineCatalog, "", "default", "")
+    assert.equal(offlineState.providerId, "")
+    assert.equal(offlineState.effort, "")
+
+    registerKernelProviders()
+    const onlineCatalog = testProviderCatalog()
+    const connectedState = normalizeStartState(offlineState, [], onlineCatalog)
+    assert.equal(connectedState.providerId, "antigravity")
+
+    const configuredState = normalizeStartState(
+      { ...offlineState, providerId: "codex" },
+      [],
+      onlineCatalog,
+    )
+    assert.equal(configuredState.providerId, "codex")
+  } finally {
+    registerKernelProviders()
+  }
+})
 
 test("waiting room state creation normalizes provider model, variant, and theme", () => {
   const catalog = testProviderCatalog()

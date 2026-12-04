@@ -5,11 +5,35 @@ import { getProviderCatalog } from "./provider-api.js"
 import type { LocalIpcClient } from "./ipc.js"
 
 import type { SessionListEntry } from "./sessions.js"
-import { waitingRoomRows } from "./waiting-room-rows.js"
-import { createWaitingRoomState } from "./waiting-room-state.js"
+import { setProviderRegistry, unavailableProviderCatalog } from "./provider-catalog.js"
+import { waitingRoomRows, waitingRoomRows as buildStartRows } from "./waiting-room-rows.js"
+import { createWaitingRoomState, createWaitingRoomState as createStartState, normalizeWaitingRoomState as normalizeStartState } from "./waiting-room-state.js"
 import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 
 registerKernelProviders()
+
+test("offline start screen shows no provider selected and picks the kernel's first backend on connect", () => {
+  setProviderRegistry([])
+  try {
+    const offlineCatalog = unavailableProviderCatalog({ source: "local_fallback" })
+    const offlineState = createStartState([], offlineCatalog, "", "default", "")
+    const offlineRows = buildStartRows(offlineState, [], offlineCatalog)
+
+    assert.equal(offlineRows.find((row) => row.id === "provider")?.value, "No provider selected")
+    assert.equal(offlineRows.find((row) => row.id === "model")?.value, "No models available")
+    assert.equal(offlineRows.find((row) => row.id === "effort")?.value, "None")
+
+    registerKernelProviders()
+    const onlineCatalog = testProviderCatalog()
+    const onlineState = normalizeStartState(offlineState, [], onlineCatalog)
+    const onlineRows = buildStartRows(onlineState, [], onlineCatalog)
+
+    assert.equal(onlineState.providerId, "antigravity")
+    assert.equal(onlineRows.find((row) => row.id === "provider")?.value, "Antigravity")
+  } finally {
+    registerKernelProviders()
+  }
+})
 
 test("waiting room rows compose start, session, remote, slice, terminal, and theme sections", () => {
   const catalog = testProviderCatalog()
@@ -56,16 +80,6 @@ test("waiting room rows compose start, session, remote, slice, terminal, and the
   assert.equal(rows.find((row) => row.id === "slice:slice-1")?.focused, true)
   assert.equal(rows.some((row) => row.id === "terminal:terminal-1"), true)
   assert.equal(rows.at(-1)?.id, "theme")
-})
-
-test("waiting room rows expose local provider catalog fallback", () => {
-  const catalog = testProviderCatalog({ source: "local_fallback" })
-  const state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
-  const rows = waitingRoomRows(state, [], catalog)
-
-  assert.equal(rows.find((row) => row.id === "provider")?.value, "OpenCode (local list)")
-  assert.equal(rows.find((row) => row.id === "model")?.value, "gpt-5.4 (local list)")
-  assert.equal(rows.find((row) => row.id === "effort")?.value, "High (local list)")
 })
 
 // MP-08/MP-10: a completed failed read is not an in-flight catalog.

@@ -425,7 +425,7 @@ export function createSessionLifecycleController(deps: SessionLifecycleDeps) {
     current: () => boolean,
     session: SessionReference,
     createdSession: boolean,
-    launch: LaunchSelection = { provider: deps.cliOptions.provider ?? "opencode", model: deps.cliOptions.model, effort: deps.cliOptions.effort },
+    launch: LaunchSelection = { provider: deps.cliOptions.provider ?? "", model: deps.cliOptions.model, effort: deps.cliOptions.effort },
   ) => {
     // Selecting the session that was moved aside just restores it on settle.
     if (retained?.session_id === session.id) return
