@@ -424,8 +424,10 @@ Provider kinds/availability are projected from `provider_catalog`; a session's
 live agent roster is never part of this cache. Account selection and admission
 remain kernel-owned and caller-scoped.
 
-Provider names (local 1029): each `provider_commands` entry also carries the provider's `display_name` and its
-`launch_variants` (other ids a launch or a model id may carry for it; Claude: `claude-headless`, `claude-p`). The
+Provider names (local 1029): each `provider_commands` entry also carries the provider's `display_name`, its
+`backends` (what a person can pick when starting an agent, default first, each `{id, label}`; Claude: `claude-p`
+"Claude -p" and `claude-headless` "Claude headless") and `hosts_third_party_models` (its catalog lists other
+vendors' models and owns every catalog id no provider claims; OpenCode). The
 section therefore doubles as the kernel's list of providers: clients name, offer and group providers from it and
 keep no list of their own, so a provider added to the kernel appears without a client change. It adds no section,
 no revision and no credential; the revision of `provider_commands` changes when the list does.
