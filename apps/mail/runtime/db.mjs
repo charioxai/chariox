@@ -528,8 +528,8 @@ export class MailDatabase {
         folder.uidNext ?? 1,
         String(folder.highestModseq ?? '0'),
         folder.syncEnabled === false ? 0 : 1,
-        folder.pushEnabled ?? (isInbox ? 1 : 0),
-        folder.notifyEnabled ?? (isInbox ? 1 : 0),
+        folder.pushEnabled != null ? (folder.pushEnabled ? 1 : 0) : isInbox ? 1 : 0,
+        folder.notifyEnabled != null ? (folder.notifyEnabled ? 1 : 0) : isInbox ? 1 : 0,
         isInbox ? 1 : 0,
         1,
         folder.unreadCount ?? 0,
@@ -668,7 +668,7 @@ export class MailDatabase {
           ON CONFLICT(folder_id, uid) DO UPDATE SET
             modseq = excluded.modseq,
             flags_json = excluded.flags_json,
-            labels_json = excluded.labels_json,
+            labels_json = CASE WHEN excluded.labels_json != '[]' THEN excluded.labels_json ELSE messages.labels_json END,
             snippet = CASE WHEN excluded.snippet != '' THEN excluded.snippet ELSE messages.snippet END,
             body_fetched = MAX(messages.body_fetched, excluded.body_fetched)`,
         )

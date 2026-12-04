@@ -76,6 +76,9 @@
               </span>
               <span id="outbox-summary-pill" class="rail-pill">0</span>
             </button>
+            <button id="btn-triage-drawer" type="button" class="rail-item" title="Standing rules and agent activity">
+              <span class="rail-item-label">Agents &amp; Rules</span>
+            </button>
           </section>
         </div>
 
@@ -226,6 +229,9 @@
 
     <!-- Phone Compose FAB -->
     <button id="btn-mobile-fab" type="button" class="mobile-fab" aria-label="Compose message">✎ Compose</button>
+
+    <!-- Collapsible M5 Agent Triage & Standing Rules Drawer (fixed overlay, outside .mail-shell grid) -->
+    <div id="triage-drawer-host" class="triage-drawer-host" aria-label="Agent triage and standing rules"></div>
   </div>
 
   <!-- ========== COMPOSER MODAL (No <form> submit per sandbox without allow-forms) ========== -->

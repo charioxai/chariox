@@ -670,6 +670,120 @@
           }
         }
       }
+    },
+    {
+      "name": "mail_rules_list",
+      "description": "List durable standing mail triage rules",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "accountId": { "type": "string", "maxLength": 64 },
+          "enabledOnly": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "name": "mail_rule_save",
+      "description": "Create or update a durable standing mail triage rule",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "match", "actions"],
+        "properties": {
+          "id": { "type": "string", "maxLength": 64 },
+          "accountId": { "type": "string", "maxLength": 64 },
+          "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "enabled": { "type": "boolean" },
+          "match": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "fromDomain": { "type": "string", "maxLength": 256 },
+              "fromContains": { "type": "string", "maxLength": 256 },
+              "toContains": { "type": "string", "maxLength": 256 },
+              "subjectContains": { "type": "string", "maxLength": 256 },
+              "folder": { "type": "string", "maxLength": 256 },
+              "hasAttachments": { "type": "boolean" },
+              "matchAll": { "type": "boolean" }
+            }
+          },
+          "actions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type"],
+              "properties": {
+                "type": { "type": "string", "enum": ["label", "move", "archive", "flag", "draft_reply"] },
+                "label": { "type": "string", "maxLength": 128 },
+                "add": { "type": "array", "items": { "type": "string", "maxLength": 128 }, "maxItems": 16 },
+                "remove": { "type": "array", "items": { "type": "string", "maxLength": 128 }, "maxItems": 16 },
+                "targetFolder": { "type": "string", "maxLength": 256 },
+                "read": { "type": "boolean" },
+                "starred": { "type": "boolean" },
+                "bodyTemplate": { "type": "string", "maxLength": 4096 },
+                "subjectPrefix": { "type": "string", "maxLength": 64 },
+                "replyAll": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "mail_rule_delete",
+      "description": "Delete a durable standing mail triage rule",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ruleId"],
+        "properties": {
+          "ruleId": { "type": "string", "minLength": 1, "maxLength": 64 }
+        }
+      }
+    },
+    {
+      "name": "mail_activity_log",
+      "description": "List agent and standing-rule mail activity with undo tokens",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "accountId": { "type": "string", "maxLength": 64 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+        }
+      }
+    },
+    {
+      "name": "mail_send_permission_status",
+      "description": "Advisory summary of per-account standing send_message permission posture from caller-provided grants and /sudo state (enforced solely by the kernel)",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "standingGrants": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": { "type": "string" },
+                "class": { "type": "string" },
+                "account": { "type": "string" },
+                "vaultBindingId": { "type": "string" },
+                "expiresAtMs": { "type": "integer" },
+                "revoked": { "type": "boolean" }
+              }
+            }
+          },
+          "inLiveSudo": { "type": "boolean" }
+        }
+      }
     }
   ]
 }

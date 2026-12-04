@@ -1586,6 +1586,129 @@ input[type="checkbox"]:checked {
   display: none;
 }
 
+/* Collapsible M5 Triage & Agent Activity Drawer (fixed right overlay, never alters .mail-shell grid) */
+.triage-drawer-host {
+  position: fixed;
+  inset: 0 0 0 auto;
+  z-index: var(--z-modal);
+  pointer-events: none;
+}
+.triage-drawer.collapsed {
+  display: none;
+}
+.triage-drawer.open {
+  pointer-events: auto;
+  width: 380px;
+  max-width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  color: var(--text);
+  border-left: 1px solid var(--line);
+  box-shadow: var(--shadow-lg);
+}
+.triage-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-raised);
+}
+.triage-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.triage-pill {
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.triage-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: var(--space-3) var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+.triage-section h3 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.triage-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.triage-item {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--page);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.triage-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.triage-item-summary,
+.triage-rule-meta,
+.triage-rule-actions-desc,
+.triage-empty {
+  font-size: var(--text-xs);
+  color: var(--muted);
+  margin: 0;
+}
+.triage-item-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+.triage-badge {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--line);
+  background: var(--surface-raised);
+  color: var(--text);
+}
+.triage-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.triage-btn.tone-danger {
+  color: var(--color-danger);
+  border-color: var(--color-danger-border);
+}
+.triage-cmd {
+  display: block;
+  margin-top: 4px;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+  font-size: 11px;
+  overflow-x: auto;
+}
+
 /* ========== RESPONSIVE: MEDIUM (768px - 1023px) — 2-pane + collapsible rail ========== */
 @media (max-width: 1023px) and (min-width: 768px) {
   .mail-shell {

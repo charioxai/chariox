@@ -10,6 +10,7 @@ import { createMessageListView, groupMessagesByThread, sortMessageItems } from '
 import { createRailView } from './components/rail.mjs';
 import { createReaderView } from './components/reader.mjs';
 import { createSettingsController } from './components/settings.mjs';
+import { createTriageDrawerView } from './components/triage-drawer.mjs';
 import {
   createRemoteImagePolicy,
   describeAccountError,
@@ -1237,6 +1238,19 @@ async function startChangeFeedLoop() {
     }
   }
 }
+
+const triageDrawer = createTriageDrawerView({
+  containerEl: el('triage-drawer-host'),
+  callBackend,
+  onToast: (msg, opts) => showToast(msg, opts),
+  onOpenDraft: async (draftId) => {
+    composer.open(state, { restoreDraft: { draftId } });
+  },
+});
+el('btn-triage-drawer')?.addEventListener('click', () => {
+  triageDrawer.toggleOpen();
+  if (triageDrawer.isOpen()) void triageDrawer.refresh();
+});
 
 phoneController = createPhoneController({
   viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 390,

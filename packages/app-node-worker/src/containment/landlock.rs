@@ -187,6 +187,11 @@ pub(super) fn prepare(paths: &ContainmentPaths) -> io::Result<PreparedLandlock> 
     ] {
         add_path(ruleset.as_raw_fd(), Path::new(system_lib), read_exec, false)?;
     }
+    // Distro-packaged Node.js (e.g. Debian/Ubuntu libnode) externalizes builtin JS
+    // modules under `/usr/share/nodejs`; grant read-only (non-executable) access.
+    for system_ro in ["/usr/share/nodejs", "/usr/share/zoneinfo"] {
+        add_path(ruleset.as_raw_fd(), Path::new(system_ro), read_only, false)?;
+    }
 
     // Minimal runtime device/CPU metadata reads needed by V8/libuv.
     add_path(
