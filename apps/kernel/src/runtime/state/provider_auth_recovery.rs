@@ -654,13 +654,8 @@ fn agent_id_for(run: &crate::provider::RuntimeProviderRun) -> &str {
     run.agent_instance_id().unwrap_or_default()
 }
 pub(super) fn provider_label(provider: &str) -> &str {
-    match provider {
-        "codex" => "Codex",
-        "claude" => "Claude",
-        "opencode" => "OpenCode",
-        "antigravity" => "Antigravity",
-        other => other,
-    }
+    crate::provider::provider_descriptor(provider)
+        .map_or(provider, |descriptor| descriptor.display_name)
 }
 fn choice(id: &str, label: &str, style: RuntimeInteractionChoiceStyle) -> RuntimeInteractionChoice {
     RuntimeInteractionChoice::new(id, label, id, Some(style))

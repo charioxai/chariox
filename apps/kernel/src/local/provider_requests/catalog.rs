@@ -1661,12 +1661,9 @@ fn remote_only_provider_catalog(
 }
 
 fn display_name_for_provider(provider_id: &str) -> String {
-    match provider_id {
-        "codex" => "Codex".to_string(),
-        "opencode" => "OpenCode".to_string(),
-        "antigravity" => "Antigravity".to_string(),
-        other => other.to_string(),
-    }
+    crate::provider::provider_descriptor(provider_id)
+        .map_or(provider_id, |descriptor| descriptor.display_name)
+        .to_string()
 }
 
 fn annotate_remote_machine_providers(
