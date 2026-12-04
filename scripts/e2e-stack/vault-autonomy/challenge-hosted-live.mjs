@@ -2,12 +2,32 @@
 // with an owned no-email verification page. Supplementary rehearsal, not AU-03 acceptance.
 import assert from 'node:assert/strict'
 import path from 'node:path'
-import {pathToFileURL} from 'node:url'
+import {fileURLToPath,pathToFileURL} from 'node:url'
 import {mkdir,readFile,readlink,writeFile} from 'node:fs/promises'
 import {createHash} from 'node:crypto'
 import {execFileSync} from 'node:child_process'
 import {startChallengeService} from './challenge-service.mjs'
 
+export function askingWorkIdOf(live) {
+  return live?.asking_work_id ?? live?.asking_task_id ?? null
+}
+export function askingWorkOf(session, live) {
+  const workId = askingWorkIdOf(live)
+  return workId ? session?.agent_work?.find(task => task.work_id === workId) : undefined
+}
+export function checkAskingWorkWaitDeadline(session, live, nowMs = Date.now()) {
+  const askingTask = askingWorkOf(session, live)
+  assert.ok(askingTask, `missing asking agent_work row for ${askingWorkIdOf(live)}`)
+  assert.equal(typeof askingTask.wait?.deadline_ms, 'number', 'the asking work must record a wait deadline')
+  const remaining = askingTask.wait.deadline_ms - nowMs
+  assert.ok(remaining >= 60 * 60 * 1000, 'the person has at least an hour to finish')
+  return remaining
+}
+export function isAskingWorkCompleted(session, live) {
+  return askingWorkOf(session, live)?.state === 'completed'
+}
+
+async function main() {
 const root=process.env.VFLAG_CLOUD_ROOT ?? '/root/work/agent-vflag-cloud'
 const {chromium}=await import(pathToFileURL(path.join(root,'node_modules/playwright-core/index.mjs')))
 const {startKernelFixture,waitFor}=await import(pathToFileURL(path.join(root,'apps/web/scripts/lib/external-access-kernel-fixture.mjs')))
@@ -108,22 +128,24 @@ try {
       return false
     },'the provider raises the live verification card',300_000)
     const live=((await state()).active_interactions??[]).find(c=>c.title==='Verification '+tag)
-    assert.ok(live?.asking_task_id&&live.view?.browser_region)
+    const askingWorkId=askingWorkIdOf(live)
+    assert.ok(askingWorkId&&live.view?.browser_region)
 
     assert.equal(live.timeout_sec ?? null,null,'an owner verification card has no automatic expiry')
     row.card_has_no_deadline=true
     row.visible_card_message=live.message
     assert.equal(live.message,'Press Send Code, enter the test code, then select Verify.')
     assert.ok(!/chariox\.|condition_met|attributed result|retained obligations|user_domain_not_granted/.test(await card.innerText()),'the card speaks to the person')
-    const askingTask=(await state()).agent_work?.find(task=>task.task_id===live.asking_task_id)
-    if(askingTask?.wait?.deadline_ms) {
-      row.wait_remaining_ms=askingTask.wait.deadline_ms-Date.now()
-      assert.ok(row.wait_remaining_ms>=60*60*1000,'the person has at least an hour to finish')
-    }
+    let waitSnapshot
+    await waitFor(async()=>{
+      waitSnapshot=await state()
+      return typeof askingWorkOf(waitSnapshot,live)?.wait?.deadline_ms==='number'
+    },'the asking work records its wait deadline',60_000)
+    row.wait_remaining_ms=checkAskingWorkWaitDeadline(waitSnapshot,live)
 
     const activeRun=(await state()).active_provider_run_id;
     if(activeRun){const run=(await fixture.send({GetProviderRun:{provider_run_id:activeRun}})).ProviderRun.provider_run;row.model=run.model;row.effort=run.variant;assert.equal(run.model,'gpt-6-luna')}
-    Object.assign(row,{task_id:live.asking_task_id,card_id:live.id,region:live.view.browser_region})
+    Object.assign(row,{work_id:askingWorkId,task_id:askingWorkId,card_id:live.id,region:live.view.browser_region})
     assert.equal((await(await fetch(challenge.url+'/status')).json()).issued,false,'card precedes first code request')
     assert.equal(await card.locator('[data-choice-id]').count(),1,'no separate Confirm/Done')
     if(expected==='green')assert.equal(await card.evaluate(element=>!!element.closest('.agent-terminal')),true,'card is visible in the transcript beside its work')
@@ -203,11 +225,10 @@ try {
     await waitFor(async()=>{
       const status=await(await fetch(challenge.url+'/status')).json()
       const snapshot=await state()
-      const task=snapshot.agent_work?.find(task=>task.task_id===live.asking_task_id)
-      if(status.authenticated_calls===0||task?.state!=='done')return false
+      if(status.authenticated_calls===0||!isAskingWorkCompleted(snapshot,live))return false
       const entries=(await fixture.send({ListCredentials:{}})).CredentialsListed.credentials
       const captures=entries.filter(entry=>entry.metadata?.created_by_id===agentId&&entry.metadata?.session_id===sessionId)
-      row.capture_removed=captures.length===0;row.agent_continued_without_resume=task.state==='done'
+      row.capture_removed=captures.length===0;row.agent_continued_without_resume=isAskingWorkCompleted(snapshot,live)
       return captures.length===0
     },'real provider Vault capture, authenticated HTTP call and cleanup',300_000)
     const final=await(await fetch(challenge.url+'/status')).json()
@@ -229,7 +250,7 @@ try {
   errors.push(error.message);process.exitCode=1
   if(challengeUrl)await writeFile(path.join(evidence,'failure-service-status.json'),JSON.stringify(await(await fetch(challengeUrl+'/status')).json(),null,2)+'\n').catch(()=>{})
   if(results.length)results.at(-1).status='FAIL'
-  if(fixture&&sessionId) {try {const snapshot=await state();await writeFile(path.join(evidence,'failure-status.json'),JSON.stringify({agents:snapshot.agents?.map(a=>({id:a.id,is_processing:a.is_processing,state:a.state})),cards:(snapshot.active_interactions??[]).map(c=>({id:c.id,title:c.title,task:c.asking_task_id,region:c.view?.browser_region})),tasks:snapshot.agent_work?.map(t=>({id:t.task_id,state:t.state})),wakes:snapshot.agent_wakes?.map(w=>({id:w.id,state:w.state,kind:w.kind}))},null,2)+'\n')}catch{}}
+  if(fixture&&sessionId) {try {const snapshot=await state();await writeFile(path.join(evidence,'failure-status.json'),JSON.stringify({agents:snapshot.agents?.map(a=>({id:a.id,is_processing:a.is_processing,state:a.state})),cards:(snapshot.active_interactions??[]).map(c=>({id:c.id,title:c.title,task:askingWorkIdOf(c),region:c.view?.browser_region})),tasks:snapshot.agent_work?.map(t=>({id:t.work_id,state:t.state})),wakes:snapshot.agent_wakes?.map(w=>({id:w.id,state:w.state,kind:w.kind}))},null,2)+'\n')}catch{}}
   if(fixture&&sessionId&&agentId)try {
     const history=(await fixture.send({GetSessionHistoryOutline:{session_id:sessionId,agent_ids:[agentId],latest_prompt_count:1,include_prefetched_content:false}})).SessionHistoryOutline;
     await writeFile(path.join(evidence,'failure-history.json'),JSON.stringify(history.agents.map(agent=>({agent_id:agent.agent_id,turns:agent.turns.map(turn=>({state:turn.lifecycle,summary:turn.summary?.entry?.text,tools:turn.blobs.filter(blob=>blob.kind==='provider_tool').map(blob=>({id:blob.blob_id,title:blob.title}))}))})),null,2)+'\n')
@@ -242,3 +263,8 @@ try {
   await service.close()
 }
 if(process.exitCode)throw Error('Hosted verification rehearsal failed; see status-only results')
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main()
+}
