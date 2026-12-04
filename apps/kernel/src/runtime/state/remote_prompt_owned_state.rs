@@ -108,16 +108,25 @@ impl KernelRuntimeOwnedState {
                             error.to_string(),
                         )
                     });
-                    // The agent state this commit leaves: a refusal puts the agent in Error,
-                    // a memory wait leaves it Idle, and an acknowledged turn takes it out of a
-                    // failed predecessor's Error.
-                    let agent_state = if delivered_run_id.is_some() {
-                        (agent.state() == crate::agent::AgentState::Error)
-                            .then_some(crate::agent::AgentState::Idle)
-                    } else if waiting_for_memory {
-                        Some(crate::agent::AgentState::Idle)
-                    } else {
-                        Some(crate::agent::AgentState::Error)
+                    // What this commit leaves on the agent, in its own event: an acknowledged
+                    // turn binds its worker run and takes the agent out of a failed
+                    // predecessor's Error; a memory wait leaves it Idle and a refusal in Error,
+                    // both without a worker run.
+                    let committed = crate::durable_prompt_state::CommittedAgentFields {
+                        state: if delivered_run_id.is_some() {
+                            (agent.state() == crate::agent::AgentState::Error)
+                                .then_some(crate::agent::AgentState::Idle)
+                        } else if waiting_for_memory {
+                            Some(crate::agent::AgentState::Idle)
+                        } else {
+                            Some(crate::agent::AgentState::Error)
+                        },
+                        worker_run: Some(match delivered_run_id {
+                            Some(run) => {
+                                crate::durable_prompt_state::CommittedWorkerRun::Bound(run.to_string())
+                            }
+                            None => crate::durable_prompt_state::CommittedWorkerRun::Unbound,
+                        }),
                     };
                     // Persist under the ownership locks so a successor cannot
                     // race the durable commit. This briefly blocks readers.
@@ -126,13 +135,13 @@ impl KernelRuntimeOwnedState {
                             &self.durable_state_store,
                             &mirrored,
                             record,
-                            agent_state,
+                            committed.clone(),
                         ),
-                        None => crate::durable_prompt_state::append_durable_prompt_state_event_leaving_agent_state(
+                        None => crate::durable_prompt_state::append_durable_prompt_state_event_leaving_agent(
                             &self.durable_state_store,
                             &mirrored,
                             &dispatch.agent_id,
-                            agent_state,
+                            committed.clone(),
                         ),
                     };
                     if let Err(error) = persisted {
@@ -144,20 +153,7 @@ impl KernelRuntimeOwnedState {
                         )?;
                         return Err(error);
                     }
-                    if let Some(state) = agent_state {
-                        agents.set_agent_state(&dispatch.agent_id, state)?;
-                    }
-                    if record.is_some() {
-                        // Under the lock a successor's acknowledgement takes: the refused turn's
-                        // worker run leaves the binding in memory, and its ending event
-                        // records that.
-                        agents.clear_ended_remote_worker_run(&dispatch.agent_id);
-                    } else {
-                        agents.set_remote_execution_active_worker_provider_run_id(
-                            &dispatch.agent_id,
-                            delivered_run_id.map(str::to_string),
-                        )?;
-                    }
+                    agents.apply_committed_agent_fields(&dispatch.agent_id, &committed)?;
                     if delivered_run_id.is_none() {
                         agents.set_agent_processing(&dispatch.agent_id, false)?;
                     }
@@ -666,13 +662,18 @@ impl KernelRuntimeOwnedState {
                         None,
                         queued.clone(),
                     )?;
-                    let agent_state = record.failed().then_some(crate::agent::AgentState::Error);
+                    // The ended worker run leaves the binding, and a failed turn puts its
+                    // agent in Error.
+                    let committed = crate::durable_prompt_state::CommittedAgentFields {
+                        state: record.failed().then_some(crate::agent::AgentState::Error),
+                        worker_run: Some(crate::durable_prompt_state::CommittedWorkerRun::Unbound),
+                    };
                     if let Err(error) =
                         crate::durable_prompt_state::append_durable_prompt_state_event_with_remote_settlement(
                             &self.durable_state_store,
                             &mirrored,
                             record.clone(),
-                            agent_state,
+                            committed.clone(),
                         )
                     {
                         sessions.mirror_agent_prompt_state(
@@ -684,12 +685,8 @@ impl KernelRuntimeOwnedState {
                         return Err(error);
                     }
                     // Under the lock a successor's acknowledgement takes, so none is admitted
-                    // in between: the ended worker run leaves the binding and a failed turn
-                    // puts its agent in Error, as the ending event records.
-                    agents.clear_ended_remote_worker_run(agent_id);
-                    if let Some(state) = agent_state {
-                        agents.set_agent_state(agent_id, state)?;
-                    }
+                    // in between.
+                    agents.apply_committed_agent_fields(agent_id, &committed)?;
                     settlement = Some(record);
                     Ok(())
                 },

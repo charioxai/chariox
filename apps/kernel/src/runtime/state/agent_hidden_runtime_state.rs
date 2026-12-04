@@ -21,11 +21,12 @@ impl KernelRuntimeState {
         if agent.archived() || agent.hidden() == request.hidden {
             return Ok(agent);
         }
-        self.owned.agent_store.set_agent_hidden_durably(
-            &self.owned.durable_state_store,
-            agent.id(),
-            request.hidden,
-        )
+        let agent = self
+            .owned
+            .agent_store
+            .set_agent_hidden(agent.id(), request.hidden)?;
+        self.record_agent_durable_event("agent.updated", &agent, None)?;
+        Ok(agent)
     }
 }
 
@@ -38,8 +39,12 @@ impl KernelRuntimeOwnedState {
         if !agent.hidden() {
             return Ok(());
         }
-        self.agent_store
-            .set_agent_hidden_durably(&self.durable_state_store, agent_id, false)?;
+        let agent = self.agent_store.set_agent_hidden(agent_id, false)?;
+        self.durable_state_store.append_event(
+            "agent.updated",
+            Some(agent.id().to_string()),
+            serde_json::json!({ "agent": agent, "capability_name": serde_json::Value::Null }),
+        )?;
         Ok(())
     }
 

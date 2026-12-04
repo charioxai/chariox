@@ -485,16 +485,11 @@ impl<'a> ReplayState<'a> {
                     }
                     Err(error) => return Err(error),
                 }
-                if prompt_state.remote_settlement.is_some() {
-                    // A leased turn's ending also cleared its worker run from the binding, in
-                    // this event's place: a later acknowledgement binds its successor's run.
+                // The agent's state and worker run as this commit left them, in its place.
+                let committed = prompt_state.committed_agent_fields();
+                if !committed.is_empty() {
                     self.agents
-                        .clear_ended_remote_worker_run(&prompt_state.agent_id);
-                }
-                if let Some(state) = prompt_state.agent_state {
-                    self.agents.set_agent_state(&prompt_state.agent_id, state)?;
-                }
-                if prompt_state.remote_settlement.is_some() || prompt_state.agent_state.is_some() {
+                        .apply_committed_agent_fields(&prompt_state.agent_id, &committed)?;
                     self.refresh_restored_agent_session_projection(&prompt_state.session_id)?;
                 }
                 self.sessions.note_session_activity(
@@ -688,7 +683,7 @@ impl<'a> ReplayState<'a> {
             | "agent.extension_revoked"
             | "agent.runtime_profile_updated"
             | "agent.updated" => {
-                let agent: AgentInstance = decode_durable_payload_field(
+                let mut agent: AgentInstance = decode_durable_payload_field(
                     event,
                     "agent",
                     "durable_state.restore_agent_update",
@@ -696,6 +691,22 @@ impl<'a> ReplayState<'a> {
                 let session_id = agent.session_id().to_string();
                 if self.sessions.get_session(&session_id).is_err() {
                     return Ok(());
+                }
+                if let Ok(held) = self.agents.get_agent(agent.id()) {
+                    // The record was read whole, maybe before a prompt commit it lands after:
+                    // only prompt commits restore the state and the worker run.
+                    let recorded_run = agent
+                        .remote_execution()
+                        .and_then(|binding| binding.active_worker_provider_run_id.clone());
+                    agent.keep_prompt_owned_fields(&held);
+                    if event
+                        .payload
+                        .get("source")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(crate::agent::REMOTE_WORKER_RUN_CHANGED)
+                    {
+                        agent.set_remote_execution_active_worker_provider_run_id(recorded_run);
+                    }
                 }
                 self.mark_agent_external_provider_sessions_attached(&agent);
                 self.agents.restore_agent(agent);
