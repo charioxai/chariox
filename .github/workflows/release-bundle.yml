@@ -100,6 +100,7 @@ jobs:
       - name: Build the kernel, relay and helpers
         env:
           CHARIOX_RELEASE_VERSION: ${{ env.VERSION }}
+          CHARIOX_SOURCE_COMMIT: ${{ github.sha }}
         run: |
           # The kernel opens its WASM App worker only beside itself. One cargo invocation builds both, so
           # they share the profile, the feature set and the dependency features (the worker's seccomp filter

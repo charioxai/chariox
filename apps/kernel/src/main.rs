@@ -77,6 +77,17 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
             println!("chariox-kernel {version}");
             return Ok(());
         }
+        kernel_arguments::Command::SourceCommit => {
+            // Set by the farm's cargo-slot builds and the release bundle build; a live-drill record checks it against the PR head.
+            match option_env!("CHARIOX_SOURCE_COMMIT") {
+                Some(commit) => println!("{commit}"),
+                None => {
+                    eprintln!("error: this binary has no recorded source commit; build it with CHARIOX_SOURCE_COMMIT=<commit>");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
         kernel_arguments::Command::ProtocolVersion => {
             println!("{}", chariox_kernel::local::LOCAL_DAEMON_PROTOCOL_VERSION);
             return Ok(());
