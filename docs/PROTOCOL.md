@@ -1610,7 +1610,7 @@ time), a terminal's command with Ctrl-C. The agent gets a notice at its next tur
 wait: to stop the work it started for it) and is not woken. The wire change is the
 `AgentWaitKind` value `declared` (snapshot `agent-declared-wait-1024.json`). A Stop
 carries the list the person approved (`CancelActivePrompt.expected_stop_ends`, the agent's
-`stop_ends`); when the agent's list differs, or a turn started although the Stop expected none
+`stop_ends`); when the agent's list holds other items (order aside), or a turn started although the Stop expected none
 (no `expected_prompt_id`), nothing is cancelled and the answer is `StopScopeChanged {session_id,
 agent_id, stop_ends, active_prompt_id?}` for the person to confirm again (snapshot
 `stop-scope-1024.json`). Without the field, Stop is unchanged. Every agent's runtime

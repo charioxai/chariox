@@ -190,7 +190,13 @@ impl KernelRuntimeState {
             &crate::runtime::projection::SourceLabels::of_session(&session),
         );
         let turn_started = request.expected_prompt_id.is_none() && active_prompt_id.is_some();
-        if !turn_started && current == *expected {
+        // The list's order moves with the agent's progress; what the person approved is its items.
+        let items = |ends: &[crate::runtime::projection::AgentStopTarget]| {
+            let mut ends = ends.to_vec();
+            ends.sort();
+            ends
+        };
+        if !turn_started && items(&current) == items(expected) {
             return Ok(None);
         }
         Ok(Some(crate::local::LocalDaemonResponse::StopScopeChanged {

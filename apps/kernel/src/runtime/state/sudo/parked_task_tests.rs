@@ -1550,3 +1550,119 @@ async fn a_stop_past_its_approved_scope_cancels_nothing_and_names_the_current_li
     assert_eq!(task.state, ExecutionState::Cancelled);
     assert_eq!(wake_state(), "cancelled");
 }
+
+/// Row 868: the Stop list's order moves as the agent's tasks progress, so a Stop carrying the same
+/// items in another order stops the agent; one missing an item that is now there cancels nothing.
+#[tokio::test]
+async fn a_stop_with_the_approved_items_in_another_order_stops_the_agent() {
+    use crate::runtime::projection::{AgentStopTarget, AgentStopTargetKind};
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.as_deref().unwrap();
+    let prompt = "two-waits";
+    let now = crate::session::unix_epoch_ms();
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: prompt.into(),
+            run: Some(f.run.id().into()),
+            now,
+        })
+        .unwrap();
+    let mut registrations = Vec::new();
+    for (at, label) in [(now, "first wait"), (now + 1, "second wait")] {
+        let id = format!("timer-{}", label.replace(' ', "-"));
+        let wake: AgentWake = serde_json::from_value(serde_json::json!({
+            "id": id, "task_id": prompt, "room_id": room, "agent_id": agent,
+            "registration_id": format!("completion-{id}"), "kind": "timer", "label": label,
+            "state": "scheduled", "created_at_ms": at, "verified_at_ms": null,
+            "next_due_ms": now + 3_600_000, "interval_ms": null, "command": [],
+            "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
+            "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null,
+            "last_sequence": null, "last_delivery": null, "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null, "alerted_sequence": null
+        }))
+        .unwrap();
+        store
+            .agent_lifecycle(Operation::CreateWake {
+                task: prompt.into(),
+                prompt: prompt.into(),
+                wake,
+            })
+            .unwrap();
+        registrations.push(format!("completion-{id}"));
+    }
+    store
+        .agent_lifecycle(Operation::Yield {
+            task: prompt.into(),
+            prompt: prompt.into(),
+            registrations,
+            cursor: 0,
+            deadline: Some(now + 3_600_000),
+            reason: "Waiting for both".into(),
+            now,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: prompt.into(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        })
+        .unwrap();
+    let stop = |expected_stop_ends: Vec<AgentStopTarget>| {
+        let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+            session_id: room.clone(),
+            attachment_id: f.request.attachment_id.clone(),
+            target_agent_id: Some(agent.into()),
+            expected_prompt_id: None,
+            expected_stop_ends: Some(expected_stop_ends),
+        });
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "stop-reordered",
+            None,
+            None,
+            &request,
+        );
+        f.router.dispatch(command, request)
+    };
+    let timer = |label: &str| AgentStopTarget {
+        kind: AgentStopTargetKind::Timer,
+        label: label.into(),
+    };
+    let live = |id: &str| store.agent_wake(id).unwrap().unwrap().state == "scheduled";
+
+    let LocalDaemonResponse::StopScopeChanged { stop_ends, .. } =
+        stop(vec![timer("second wait")]).await.unwrap()
+    else {
+        panic!("a list missing an item the Stop now ends is refused")
+    };
+    assert_eq!(stop_ends, vec![timer("first wait"), timer("second wait")]);
+    assert!(live("timer-first-wait") && live("timer-second-wait"));
+    let LocalDaemonResponse::StopScopeChanged { .. } = stop(vec![
+        timer("second wait"),
+        timer("first wait"),
+        timer("first wait"),
+    ])
+    .await
+    .unwrap() else {
+        panic!("a list with an item the Stop no longer ends is refused")
+    };
+    assert!(live("timer-first-wait") && live("timer-second-wait"));
+
+    let response = stop(vec![timer("second wait"), timer("first wait")])
+        .await
+        .unwrap();
+    let LocalDaemonResponse::AgentTaskUpdated { task, .. } = response else {
+        panic!("the approved items in another order stop the agent: {response:?}")
+    };
+    assert_eq!(task.state, ExecutionState::Cancelled);
+    assert!(!live("timer-first-wait") && !live("timer-second-wait"));
+}

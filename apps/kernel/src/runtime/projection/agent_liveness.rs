@@ -45,14 +45,14 @@ pub struct AgentLiveness {
 }
 
 /// One thing a Stop of the agent ends.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AgentStopTarget {
     pub kind: AgentStopTargetKind,
     /// How the person knows it: the sub-agent's name, the command, the wait's label.
     pub label: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStopTargetKind {
     SubAgent,
@@ -400,7 +400,8 @@ pub(crate) fn annotate_waits(
 }
 
 /// What a Stop of `agent_id` ends: the open delegates of its tasks (Stop cancels them with their
-/// task) and every live wake of the agent, in the order they began.
+/// task) and every live wake of the agent: sub-agents by their task's last progress, waits by when
+/// they began. The order moves as tasks progress, so a list is compared as a set.
 pub(crate) fn stop_ends(
     agent_id: &str,
     yielded: &YieldedSources,
