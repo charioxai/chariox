@@ -53,9 +53,12 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   // event-bound document owner. Stored state may lag a committed navigation.
   const tab=await (host.mirrorTarget??host.displayTarget).call(host,command),policy=host.protection,generation=host.generation;
   let document=tab.document_id;
-  const window=host.chromeWindows.current().tabbed;
-  const frameProof=host.browser.currentPageFrame?.(tab.target_id);
-  const {connection,sessionId}=frameProof??await host.browser.resolvePageTarget(tab.target_id);
+  const window=host.chromeWindows.current().tabbed,browser=host.browser;
+  if(window?.role!=='tabbed'||typeof window.isCurrent!=='function'||!window.isCurrent()||!Number.isSafeInteger(window.xid)||window.xid<=1)refuse();
+  const frameProof=browser.currentPageFrame?.(tab.target_id);
+  let connection,sessionId;
+  try{({connection,sessionId}=frameProof??await browser.resolvePageTarget(tab.target_id));}
+  catch(error){if(error?.code!=='browser_action_cancelled'&&(!window.isCurrent()||host.browser!==browser||host.generation!==generation||host.protection!==policy||policy.unknown))refuse();throw error;}
   // P1 (protocol 720): a Tab display keeps this binding for the Tab's later documents on the same connection and
   // session; its source follows each commit (LinuxCapture.followDocument) and this lease follows the source. Between a
   // navigation's start and its commit the page still shows the committed document, so that document stays current.
@@ -65,7 +68,7 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
    if(follows){const committed=host.browser.committedPageDocument(tab.target_id);return committed?.connection===connection&&committed.sessionId===sessionId&&committed.document_id===document;}
    return frameProof?host.browser.currentPageFrame?.(tab.target_id)===frameProof&&frameProof.frame.loaderId===document:host.tabs.get(tab.tab_id)?.document_id===document;
   };
-  const browser=host.browser,metrics=browser.viewportByTarget?.get(tab.target_id);
+  const metrics=browser.viewportByTarget?.get(tab.target_id);
   const reads=layouts.get(browser)??new Map(),key=JSON.stringify([metrics??null,window.window_generation,window.page_rect]);layouts.set(browser,reads);
   // A crop served from the last read is retired when the renderer's delayed read disagrees.
   // A renderer that is late is not a renderer that disagrees: a read that timed out keeps the crop and is read again,
@@ -84,17 +87,25 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   // The existing native observer retires this measurement on resize, zoom,
   // tab/window changes or detach. A cold binding retains fresh measurement.
   const viewportGuard=frameProof&&typeof metrics?.key==='string'?host.tabGroups?.nativeStateGuard?.():null;
-  const viewport=await measure();
-  const geometry=visiblePageGeometry(window,viewport);
-  host.timing.event?.('native_visible_page_geometry',{client_width:viewport.clientWidth,client_height:viewport.clientHeight,crop_width:geometry.width,crop_height:geometry.height,scale:window.scale});
   // Diagnostics only: the first condition that retired this binding, named once.
   let named=false;
   const why=()=>differs?'layout_differs':host.browser!==browser?'browser':host.protection!==policy||policy.unknown?'protection':host.generation!==generation?'generation':!window.isCurrent()?'window':!documentCurrent()?(host.tabs.get(tab.tab_id)?.target_id!==tab.target_id?'tab':frameProof?(host.browser.currentPageFrame?.(tab.target_id)!==frameProof?'frame_record':'loader'):'document_id'):viewportGuard&&!viewportGuard()?`guard ${host.tabGroups?.nativeState?.cause??''}`:'metrics';
   const name=()=>{if(!named){named=true;host.timing?.(`native_lease_dead ${why()}`,performance.timeOrigin+performance.now());}return false;};
   const aliveNow=()=>!differs&&host.browser===browser&&host.protection===policy&&!policy.unknown&&host.generation===generation&&window.isCurrent()&&documentCurrent()&&(!viewportGuard||viewportGuard()&&browser.viewportByTarget?.get(tab.target_id)===metrics);
   const alive=()=>aliveNow()||name();
+  assertNotCancelled(signal);
+  // Row 533: whole-page subscribe runs concurrently with resize/rebind; refuse a retired binding before geometry validation.
+  if(!alive()){closed=true;refuse();}
+  let viewport;
+  try{viewport=await measure();}
+  catch(error){closed=true;if(error?.code!=='browser_action_cancelled'&&!alive())refuse();throw error;}
+  if(signal?.aborted){closed=true;assertNotCancelled(signal);}
+  if(!alive()){closed=true;refuse();}
+  let geometry;
+  try{geometry=visiblePageGeometry(window,viewport);}catch(error){closed=true;throw error;}
+  host.timing.event?.('native_visible_page_geometry',{client_width:viewport.clientWidth,client_height:viewport.clientHeight,crop_width:geometry.width,crop_height:geometry.height,scale:window.scale});
   const current=async()=>alive()&&typeof window.isPageCurrent==='function'&&await window.isPageCurrent(tab.target_id)&&(viewportGuard?viewportGuard():JSON.stringify(await measure())===JSON.stringify(viewport))&&alive();
-  if(!await current())refuse();
+  if(!await current()){closed=true;refuse();}
   // Publication reuses the layout read while a page-side observer proves it current. A native-state guard already answers
   // without a read; the observer installs in the background so a busy renderer delays nothing.
   let observer=null,observerClosed=false,observerEpoch=0;
@@ -144,7 +155,7 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
    stream.regionSource.onDocument(next=>{document=next;lease.document_id=next;installObserver();stream.park(false);});
    stream.tabDisplay=true;
    return {...result,tab_display:true,...rebindable};
-  }catch(error){closeObserver();throw error;}
+  }catch(error){closed=true;closeObserver();throw error;}
   }
 }
 // MP-08/MP-10/MP-11: a private source hint can reuse only this exact live

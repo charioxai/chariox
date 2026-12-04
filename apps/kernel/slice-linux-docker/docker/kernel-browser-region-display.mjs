@@ -122,7 +122,8 @@ function rebindHold(host,stream){
 // binding sequence (window epoch) that input must use. The old source and lease close after the swap.
 export async function rebindRegion(host,stream,{lease,args,window,tab,policy,generation,Capture}){
  let opened;
- try{opened=await openRegionSource({host,target:stream.regionTarget,lease,args,window,tab,policy,generation,Capture});}catch(error){await lease.close();throw error;}
+ try{opened=await openRegionSource({host,target:stream.regionTarget,lease,args,window,tab,policy,generation,Capture});}
+ catch(error){let current;try{current=window.isCurrent()&&await lease.isCurrent();}finally{await lease.close();}if(!current)refuse();throw error;}
  const hold=stream.rebinding;
  try{
   if(!await lease.isCurrent()||args.validateCurrent&&!await args.validateCurrent())refuse();

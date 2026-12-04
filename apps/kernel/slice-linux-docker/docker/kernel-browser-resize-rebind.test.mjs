@@ -115,3 +115,23 @@ test('Row 487 #1723 review 2b: a credit that waited through a whole completed re
  await assert.rejects(displayCredit(host,stream,{generation:1,after_sequence:0},undefined),/refused|stale/);
  assert.equal(checks,2,'it started again against the new lease (the second attempt is the one that saw it retired)');
 });
+
+test('Row 533: a window retiring while resize_rebind opens its source refuses as stale_reference, never kernel-browser-visible-page.mjs:9:9',async()=>{
+ const {hostErrorLabel}=await import('./kernel-browser-error-label.mjs');
+ const r=rig();const marks=[];
+ r.host.timing=Object.assign(label=>marks.push(label),{event:()=>{}});
+ const result=await subscribe(r,{resize_rebind:true});
+ const stream=r.host.displays.get(result.subscription_id);
+ r.resize(1672,846);
+ // Retire the replacement window right before openRegionSource constructs Capture (visiblePageGeometry).
+ r.host.browser.inputCapture.hold=async()=>{r.window.current=false;return async()=>{};};
+ const directError=await stream.rebindSource().then(()=>null,e=>e);
+ assert(directError,'retired rebind must refuse');
+ assert.equal(directError.code,'user_domain_stale_reference',`got ${hostErrorLabel(directError)}`);
+ assert(!hostErrorLabel(directError).includes('kernel-browser-visible-page.mjs'));
+ assert.equal(hostErrorLabel(directError),'navigation_race user_domain_stale_reference');
+ // Through rebindResizedDisplays, the timing mark records the stale_reference code instead of generic error.
+ r.window.current=true;
+ await rebindResizedDisplays(r.host);
+ assert(marks.includes('region_rebind_refused user_domain_stale_reference'),`expected stale_reference mark, got: ${marks.join(', ')}`);
+});
