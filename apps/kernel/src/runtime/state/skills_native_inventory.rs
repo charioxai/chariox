@@ -173,7 +173,13 @@ pub(super) fn native_details(
             locator: details
                 .root
                 .as_ref()
-                .map(|root| root.to_string_lossy().into_owned()),
+                .map(|root| root.to_string_lossy().into_owned())
+                .or_else(|| {
+                    details
+                        .built_in_package
+                        .is_some()
+                        .then(|| "built-in".into())
+                }),
             provider_version: Some(details.provenance.provider_version),
         },
         entry: details.entry,
@@ -187,4 +193,60 @@ pub(super) fn native_details(
             .unwrap_or_default(),
         unavailable_reason,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::skill_inventory::{
+        NativeSkillCandidate, NativeSkillInventory, SkillInventoryBinding,
+        OPENCODE_BUILT_IN_LOCATION,
+    };
+    use crate::skill::v2::NativeSkillExposure;
+
+    #[test]
+    fn opencode_built_in_native_details_exposes_built_in_locator_body_and_file_list() {
+        let body = "# Customizing opencode\n";
+        let binding = SkillInventoryBinding {
+            provider: "opencode".into(),
+            provider_version: "1.19.0".into(),
+            account_profile: "default".into(),
+            execution_id: "exec-1".into(),
+            cwd: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+            project_id: Some("p1".into()),
+            catalog_revision: 1,
+            source_revision: 0,
+            started_at_ms: 0,
+        };
+        let candidate = NativeSkillCandidate {
+            name: "customize-opencode".into(),
+            description: "Configure opencode: opencode.json".into(),
+            skill_file: PathBuf::from(OPENCODE_BUILT_IN_LOCATION),
+            exposure: NativeSkillExposure::Confirmed,
+            supports_load_ack: true,
+            observed_body_digest: None,
+            built_in_body: Some(body.into()),
+            discovery_error: None,
+            plugin: None,
+        };
+        let inventory = NativeSkillInventory::from_candidates(&binding, vec![candidate]).unwrap();
+        let details = native_details(
+            &inventory,
+            &inventory.entries[0].selection,
+            "machine-1".into(),
+        )
+        .unwrap();
+        assert_eq!(details.entry.exposure, NativeSkillExposure::Confirmed);
+        assert!(details.entry.complete_manifest);
+        assert_eq!(details.provenance.locator.as_deref(), Some("built-in"));
+        assert_eq!(
+            details.provenance.provider_version.as_deref(),
+            Some("1.19.0")
+        );
+        assert_eq!(details.unavailable_reason, None);
+        assert_eq!(details.files.len(), 1);
+        assert_eq!(details.files[0].path, "SKILL.md");
+        assert!(details.body.unwrap().contains("# Customizing opencode"));
+    }
 }

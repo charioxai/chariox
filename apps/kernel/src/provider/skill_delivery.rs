@@ -152,6 +152,11 @@ pub(crate) fn prepare_skill_delivery_with_references(
         }
         native_names.push(name.clone());
         if provider == "codex" {
+            if !path.is_absolute() {
+                return Err(failure(
+                    "Codex native skill requires an absolute on-disk path",
+                ));
+            }
             codex_input.push(serde_json::json!({"type":"skill", "name":name, "path":path}));
         }
         if provider == "opencode" {
