@@ -2991,7 +2991,9 @@ Event    ui_action_cancelled { surface_id, call_id, code }                      
   `SubmitPrompt`/`SubmitPrompts` records that identity for the prompt's attachment, which is the origin the turn's UI tools use.
   Only relay clients hold surfaces, so a prompt from the local TUI or CLI records none.
 - Runtime tools `chariox.ui_clients`, `ui_state`, `ui_catalog`, `ui_invoke`, `ui_point`, `ui_highlight`. Target: named
-  (`client`, `name`, `kind`), else the origin client, else the only open client; `UI_CLIENT_NOT_OPEN`, `AMBIGUOUS_CLIENT`.
+  (`client`, `name`, `kind`, each tab matched on both name and kind), else the origin client, else the only open client;
+  `UI_CLIENT_NOT_OPEN`, `AMBIGUOUS_CLIENT`. A turn lists, reads and drives only the surfaces of one person (the surface's
+  `KernelCaller.user_id`): its origin's person, or with no origin the Room's owner (the enrolled owner and `local` are one).
   One queue per surface, a 20 s deadline counted from the call (queue wait included), the agent's Stop withdraws the
   call (`CANCELLED`), and an answer that arrives with the deadline or the Stop wins. Acting tools need a turn (`no_active_turn`). Focused check:
   `cargo test -p chariox-kernel --lib -- ui_surface ui_agent`.
