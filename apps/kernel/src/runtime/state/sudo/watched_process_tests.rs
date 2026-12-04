@@ -58,8 +58,18 @@ async fn sudo_operations_watched_commands_keep_plan_and_write_fences() {
             )
             .await;
         f.state.owned.agent_wakes.processes.shutdown();
-        if result.is_ok() {
-            failures.push(format!("{mode:?}/{write_access:?}"));
+        match result {
+            Ok(_) => failures.push(format!("{mode:?}/{write_access:?}")),
+            Err(error) => {
+                let text = error.to_string();
+                assert!(
+                    text.contains("This Room cannot run this command")
+                        && text.contains("Build access")
+                        && !text.contains("watched processes")
+                        && !text.contains("unrestricted build run"),
+                    "unexpected refusal for {mode:?}/{write_access:?}: {text}"
+                );
+            }
         }
     }
     assert!(failures.is_empty(), "sudo bypassed fences: {failures:?}");
@@ -173,8 +183,18 @@ async fn watched_process_rechecks_modes_after_owner_approval() {
             }
         );
         f.state.owned.agent_wakes.processes.shutdown();
-        if result.is_ok() {
-            failures.push(format!("{mode:?}/{write_access:?}"));
+        match result {
+            Ok(_) => failures.push(format!("{mode:?}/{write_access:?}")),
+            Err(error) => {
+                let text = error.to_string();
+                assert!(
+                    text.contains("This Room cannot run this command")
+                        && text.contains("Build access")
+                        && !text.contains("watched processes")
+                        && !text.contains("unrestricted build run"),
+                    "unexpected refusal for {mode:?}/{write_access:?}: {text}"
+                );
+            }
         }
     }
     assert!(

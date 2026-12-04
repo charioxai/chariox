@@ -600,3 +600,117 @@ async fn privileged_cli_uses_its_bound_agent_run_and_keeps_other_vault_actions_o
         }
     }
 }
+
+#[tokio::test]
+async fn a_privileged_run_in_restricted_mode_explains_mode_and_next_step_and_runs_nothing() {
+    use crate::provider::{AgentExecutionMode, AgentPermissionLevel, ProviderWriteAccessMode};
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    unlock(&f);
+    let dir = with_fake_sudo(&f, SECRET);
+    let handle = sudo_entry(&f, "mode-refusal", SECRET, &origin(&f)).await;
+    let marker = workspace(&f).join("must-not-run-in-restricted-mode");
+
+    let cases = [
+        (
+            AgentExecutionMode::Build,
+            ProviderWriteAccessMode::WorkspaceLiveSyncTracked,
+            false,
+            "tracked mode",
+            "workspace sync off",
+        ),
+        (
+            AgentExecutionMode::Build,
+            ProviderWriteAccessMode::WorkspaceLiveSyncManaged,
+            false,
+            "managed mode",
+            "workspace sync off",
+        ),
+        (
+            AgentExecutionMode::Plan,
+            ProviderWriteAccessMode::Unrestricted,
+            false,
+            "Plan mode",
+            "Build mode",
+        ),
+        (
+            AgentExecutionMode::Build,
+            ProviderWriteAccessMode::Unrestricted,
+            true,
+            "active Build turn",
+            "Build access",
+        ),
+    ];
+
+    for (mode, write_access, ended, state_hint, action_hint) in cases {
+        let mut snapshot = serde_json::to_value(&f.run).unwrap();
+        snapshot["write_access_mode"] = serde_json::to_value(write_access).unwrap();
+        if ended {
+            snapshot["state"] = serde_json::to_value(crate::provider::ProviderRunState::Parked).unwrap();
+        }
+        let run: crate::provider::RuntimeProviderRun = serde_json::from_value(snapshot).unwrap();
+        f.app.lock().await.providers_mut().insert_run_for_test(run);
+        f.state
+            .owned
+            .provider_store
+            .update_run_execution_config(f.run.id(), mode, AgentPermissionLevel::Yolo)
+            .unwrap();
+
+        let refused = call(
+            &f,
+            RUN,
+            json!({"credential_id": handle, "argv": ["/usr/bin/touch", marker]}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refused.contains("This Room cannot run a privileged command"),
+            "missing plain privileged refusal: {refused}"
+        );
+        assert!(
+            refused.contains(state_hint) && refused.contains(action_hint),
+            "expected state ({state_hint}) and action ({action_hint}): {refused}"
+        );
+        for internal in [
+            "watched processes",
+            "unrestricted build run",
+            "workspace_live_sync_mode",
+        ] {
+            assert!(
+                !refused.contains(internal),
+                "internal wording `{internal}` leaked: {refused}"
+            );
+        }
+        assert!(!marker.exists(), "command must not run in {mode:?}/{write_access:?}");
+        assert!(
+            !dir.join("argv").exists(),
+            "sudo must not be invoked in {mode:?}/{write_access:?}"
+        );
+    }
+
+    // Restoring unrestricted Build access lets the same privileged command run.
+    let mut snapshot = serde_json::to_value(&f.run).unwrap();
+    snapshot["write_access_mode"] =
+        serde_json::to_value(ProviderWriteAccessMode::Unrestricted).unwrap();
+    let run: crate::provider::RuntimeProviderRun = serde_json::from_value(snapshot).unwrap();
+    f.app.lock().await.providers_mut().insert_run_for_test(run);
+    f.state
+        .owned
+        .provider_store
+        .update_run_execution_config(
+            f.run.id(),
+            AgentExecutionMode::Build,
+            AgentPermissionLevel::Yolo,
+        )
+        .unwrap();
+    let ok = call(
+        &f,
+        RUN,
+        json!({"credential_id": handle, "argv": ["/bin/echo", "allowed"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok["stdout"], "allowed\n");
+    f.state.shutdown_cleanup().await.unwrap();
+}

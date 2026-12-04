@@ -525,6 +525,12 @@ pub(super) fn workspace_cwd(
     }
 }
 
+pub(super) fn inactive_build_turn_refusal(action: &str) -> String {
+    format!(
+        "This Room cannot run {action} because the agent is not in an active Build turn. Start a Build turn with unrestricted Build access and try again."
+    )
+}
+
 impl KernelRuntimeState {
     /// Sudo replaces command permission, never execution or filesystem mode.
     /// Fetch again after consent: an owner can change modes while it is pending.
@@ -532,16 +538,52 @@ impl KernelRuntimeState {
         &self,
         run_id: &str,
     ) -> Result<crate::provider::RuntimeProviderRun, DaemonError> {
+        self.command_execution_run(run_id, "this command")
+    }
+
+    pub(super) fn command_execution_run(
+        &self,
+        run_id: &str,
+        action: &str,
+    ) -> Result<crate::provider::RuntimeProviderRun, DaemonError> {
+        use crate::provider::{AgentExecutionMode, ProviderRunState, ProviderWriteAccessMode};
         let run = self.owned.provider_store.get_run(run_id)?;
-        if run.state() != crate::provider::ProviderRunState::Running
-            || run.execution_mode() != crate::provider::AgentExecutionMode::Build
-            || run.write_access_mode() != crate::provider::ProviderWriteAccessMode::Unrestricted
-        {
-            return Err(crate::durable_state::agent_lifecycle::error(
-                "watched processes require a current unrestricted build run",
-            ));
-        }
-        Ok(run)
+        let reason = match (run.state(), run.execution_mode(), run.write_access_mode()) {
+            (
+                ProviderRunState::Running,
+                AgentExecutionMode::Build,
+                ProviderWriteAccessMode::Unrestricted,
+            ) => return Ok(run),
+            (state, _, _) if state != ProviderRunState::Running => {
+                inactive_build_turn_refusal(action)
+            }
+            (_, mode, _) if mode != AgentExecutionMode::Build => {
+                format!(
+                    "This Room cannot run {action} while this agent is in Plan mode. Switch this agent to Build mode with unrestricted Build access and start a new turn, then try again."
+                )
+            }
+            (_, _, ProviderWriteAccessMode::WorkspaceLiveSyncTracked) => {
+                format!(
+                    "This Room cannot run {action} while Workspace Live Sync is in tracked mode. Switch Build access by turning Workspace Live Sync off (workspace sync off) and try again."
+                )
+            }
+            (_, _, ProviderWriteAccessMode::WorkspaceLiveSyncManaged) => {
+                format!(
+                    "This Room cannot run {action} while Workspace Live Sync is in managed mode. Switch Build access by turning Workspace Live Sync off (workspace sync off) and try again."
+                )
+            }
+            (_, _, ProviderWriteAccessMode::Unrestricted) => unreachable!(),
+        };
+        tracing::warn!(
+            run_id = %run.id(),
+            session_id = %run.session_id(),
+            run_state = ?run.state(),
+            execution_mode = ?run.execution_mode(),
+            write_access_mode = ?run.write_access_mode(),
+            action,
+            "refused watched_process_run: watched processes require a current unrestricted build run"
+        );
+        Err(crate::durable_state::agent_lifecycle::error(reason))
     }
 
     /// Launch intent is durable before the process starts; a failed or
