@@ -465,7 +465,18 @@ fn sanitize_key(key: &str) -> String {
         .collect()
 }
 
+fn is_tool_schema_diagnostic_key(key: &str) -> bool {
+    let key = key
+        .trim_matches(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    key.starts_with("tools.") || key.ends_with(".input_schema") || key == "input_schema"
+}
+
 fn is_sensitive_key(key: &str) -> bool {
+    if is_tool_schema_diagnostic_key(key) {
+        return false;
+    }
     let key = key
         .trim_matches(|character: char| !character.is_ascii_alphanumeric() && character != '_')
         .to_ascii_lowercase()
@@ -490,6 +501,9 @@ fn is_sensitive_key(key: &str) -> bool {
 }
 
 fn sensitive_value_can_contain_spaces(key: &str) -> bool {
+    if is_tool_schema_diagnostic_key(key) {
+        return false;
+    }
     let key = key.to_ascii_lowercase();
     key.contains("authorization")
         || key.contains("prompt")
@@ -743,5 +757,25 @@ mod tests {
         assert!(!diagnostic.contains("sk-live-secret"));
         assert!(!diagnostic.contains("private prompt"));
         assert!(!diagnostic.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn tool_schema_diagnostic_paths_are_not_redacted_while_tool_payloads_stay_redacted() {
+        let schema_error = "Upstream request failed: [invalid_request_error] tools.62.custom.input_schema: input_schema does not support top-level oneOf";
+        let sanitized = sanitize_provider_failure_message(schema_error);
+        assert!(
+            sanitized.contains(
+                "tools.62.custom.input_schema: input_schema does not support top-level oneOf"
+            ),
+            "{sanitized}"
+        );
+        assert!(!sanitized.contains("[redacted]"), "{sanitized}");
+
+        let payload_error =
+            "provider error tool_output=private output api_key=sk-live-0123456789abcdef";
+        let redacted = sanitize_provider_failure_message(payload_error);
+        assert!(!redacted.contains("private output"), "{redacted}");
+        assert!(!redacted.contains("0123456789abcdef"), "{redacted}");
+        assert!(redacted.contains("[redacted]"), "{redacted}");
     }
 }
