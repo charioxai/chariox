@@ -341,6 +341,15 @@ impl OpenAiRealtimeTransport {
         voice: &str,
         instructions: &str,
     ) -> Result<Self, DaemonError> {
+        Self::connect_url(OPENAI_REALTIME_URL, api_key, voice, instructions).await
+    }
+
+    pub(crate) async fn connect_url(
+        url: &str,
+        api_key: &str,
+        voice: &str,
+        instructions: &str,
+    ) -> Result<Self, DaemonError> {
         let key = api_key.trim();
         if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(duplex_error(
@@ -349,7 +358,7 @@ impl OpenAiRealtimeTransport {
                 false,
             ));
         }
-        let mut request = OPENAI_REALTIME_URL.into_client_request().map_err(|_| {
+        let mut request = url.into_client_request().map_err(|_| {
             duplex_error(
                 "voice_duplex_connect_failed",
                 "Could not prepare the duplex speech connection.",

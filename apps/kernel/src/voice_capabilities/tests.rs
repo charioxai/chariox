@@ -1,13 +1,20 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use base64::Engine as _;
 use chariox_app_package::v2::{Build, ManifestV2, RequiredFeature, RuntimeEngineV2, RuntimeV2};
 use chariox_app_package::{Capabilities, Limits, Publisher, Ui, VoiceCapability};
 use chariox_app_runtime::installation::activation::AuthoritySet;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
 
 use super::duplex::{
     AgentToolInvoker, BoxFuture, DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexSession,
-    DuplexToolCall, OpenAiRealtimeCodec, DUPLEX_AGENT_TOOL_NAME, OPENAI_REALTIME_SAMPLE_RATE_HZ,
+    DuplexToolCall, OpenAiRealtimeCodec, OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME,
+    OPENAI_REALTIME_SAMPLE_RATE_HZ,
 };
 use super::{
     app_voice_setup_plan, app_voice_setup_plan_with_available, providers_matching_capabilities,
@@ -301,5 +308,148 @@ fn openai_realtime_codec_serializes_tool_and_parses_events() {
             name: DUPLEX_AGENT_TOOL_NAME.into(),
             arguments_json: r#"{"prompt":"hi"}"#.into(),
         }))
+    );
+}
+
+async fn next_ws_json(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Value {
+    while let Some(frame) = ws.next().await {
+        match frame.expect("valid websocket frame") {
+            Message::Text(text) => {
+                return serde_json::from_str(text.as_str()).expect("valid JSON websocket frame");
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected websocket frame from duplex client: {other:?}"),
+        }
+    }
+    panic!("websocket closed before expected client frame");
+}
+
+#[tokio::test]
+async fn vo_07_real_loopback_websocket_duplex_front_calls_agent_and_barges_in() {
+    let total_start = Instant::now();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}");
+    let server_audio_pcm: Vec<u8> = vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+    let expected_pcm = server_audio_pcm.clone();
+
+    let server = tokio::spawn(async move {
+        let (stream, _peer) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        // 1. Client must register the ask_chariox_agent tool via session.update on connect.
+        let session_update = next_ws_json(&mut ws).await;
+        assert_eq!(session_update["type"], "session.update");
+        assert_eq!(
+            session_update["session"]["tools"][0]["name"],
+            DUPLEX_AGENT_TOOL_NAME
+        );
+        assert_eq!(
+            session_update["session"]["turn_detection"]["type"],
+            "server_vad"
+        );
+
+        // 2. Server invokes ask_chariox_agent over the real WebSocket.
+        let tool_call_start = Instant::now();
+        let tool_call_frame = json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "fc_vo07_1",
+            "name": DUPLEX_AGENT_TOOL_NAME,
+            "arguments": r#"{"prompt":"check build status"}"#,
+        });
+        ws.send(Message::Text(tool_call_frame.to_string().into()))
+            .await
+            .unwrap();
+
+        // 3. Client must return conversation.item.create + response.create with agent reply.
+        let item_create = next_ws_json(&mut ws).await;
+        assert_eq!(item_create["type"], "conversation.item.create");
+        assert_eq!(item_create["item"]["type"], "function_call_output");
+        assert_eq!(item_create["item"]["call_id"], "fc_vo07_1");
+        assert_eq!(item_create["item"]["output"], "Build passed with 0 errors.");
+
+        let response_create = next_ws_json(&mut ws).await;
+        assert_eq!(response_create["type"], "response.create");
+        let tool_roundtrip_us = tool_call_start.elapsed().as_micros();
+
+        // 4. Server streams PCM audio delta, then signals user speech barge-in.
+        let encoded_pcm = base64::engine::general_purpose::STANDARD.encode(&server_audio_pcm);
+        let audio_frame = json!({
+            "type": "response.audio.delta",
+            "delta": encoded_pcm,
+        });
+        ws.send(Message::Text(audio_frame.to_string().into()))
+            .await
+            .unwrap();
+
+        let barge_in_start = Instant::now();
+        let speech_started = json!({
+            "type": "input_audio_buffer.speech_started",
+        });
+        ws.send(Message::Text(speech_started.to_string().into()))
+            .await
+            .unwrap();
+
+        // 5. Client must send response.cancel over the real WebSocket on barge-in.
+        let cancel_frame = next_ws_json(&mut ws).await;
+        assert_eq!(cancel_frame["type"], "response.cancel");
+        let barge_in_cancel_us = barge_in_start.elapsed().as_micros();
+
+        (tool_roundtrip_us, barge_in_cancel_us)
+    });
+
+    let invoker = Arc::new(RecordingAgentInvoker {
+        calls: Mutex::new(Vec::new()),
+        reply: "Build passed with 0 errors.".into(),
+    });
+    let connect_start = Instant::now();
+    let transport = OpenAiRealtimeTransport::connect_url(
+        &ws_url,
+        "test-loopback-key",
+        "alloy",
+        "Be concise and direct.",
+    )
+    .await
+    .unwrap();
+    let connect_us = connect_start.elapsed().as_micros();
+    let mut session = DuplexSession::new("room-vo07", "agent-vo07", transport, invoker.clone());
+
+    let tool_action = session.step().await.unwrap().unwrap();
+    assert_eq!(
+        tool_action,
+        DuplexAction::AgentToolCompleted {
+            call_id: "fc_vo07_1".into(),
+            prompt: "check build status".into(),
+            reply: "Build passed with 0 errors.".into(),
+        }
+    );
+    assert_eq!(
+        invoker.calls.lock().unwrap().as_slice(),
+        &[(
+            "room-vo07".to_owned(),
+            "agent-vo07".to_owned(),
+            "check build status".to_owned()
+        )]
+    );
+
+    let audio_action = session.step().await.unwrap().unwrap();
+    assert_eq!(
+        audio_action,
+        DuplexAction::PlayAudio {
+            pcm: expected_pcm,
+            sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
+        }
+    );
+    assert!(!session.is_interrupted());
+
+    let barge_in_action = session.step().await.unwrap().unwrap();
+    assert_eq!(barge_in_action, DuplexAction::StopPlayback);
+    assert!(session.is_interrupted());
+
+    session.close().await.unwrap();
+    let (tool_roundtrip_us, barge_in_cancel_us) = server.await.unwrap();
+    let total_us = total_start.elapsed().as_micros();
+    println!(
+        "VO-07 loopback WebSocket: addr={addr} connect_us={connect_us} tool_roundtrip_us={tool_roundtrip_us} barge_in_cancel_us={barge_in_cancel_us} total_us={total_us}"
     );
 }
