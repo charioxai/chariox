@@ -248,6 +248,26 @@ test('readHostEvent and sendExternalFiles validate bounded external-files envelo
     { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'notes.txt', bytes: 42 }] },
   );
   assert.deepEqual(
+    readHostEvent({
+      type: EXTERNAL_FILES,
+      grant_ids: ['g-1'],
+      files: [
+        { name: 'a..b.txt', bytes: 10 },
+        { name: 'draft...pdf', bytes: 20 },
+        { name: '2025..2026.csv', bytes: 30 },
+      ],
+    }),
+    {
+      type: EXTERNAL_FILES,
+      grant_ids: ['g-1'],
+      files: [
+        { name: 'a..b.txt', bytes: 10 },
+        { name: 'draft...pdf', bytes: 20 },
+        { name: '2025..2026.csv', bytes: 30 },
+      ],
+    },
+  );
+  assert.deepEqual(
     readHostEvent({ type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [] }),
     { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [] },
   );
@@ -263,7 +283,7 @@ test('readHostEvent and sendExternalFiles validate bounded external-files envelo
     { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: '/Users/owner/secret.txt', bytes: 10 }] },
     { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'dir\\secret.txt', bytes: 10 }] },
     { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: '../secret.txt', bytes: 10 }] },
-    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'a..b.txt', bytes: 10 }] },
+    { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: '..', bytes: 10 }] },
     { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: '.', bytes: 10 }] },
     { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'bad\x00.txt', bytes: 10 }] },
     { type: EXTERNAL_FILES, grant_ids: ['g-1'], files: [{ name: 'x'.repeat(MAX_EXTERNAL_FILE_NAME_CHARS + 1), bytes: 10 }] },

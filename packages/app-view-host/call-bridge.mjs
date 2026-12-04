@@ -467,7 +467,7 @@ function readNavigateParams(raw) {
 
 function isSafeExternalFileName(name) {
   return typeof name === 'string' && name.trim().length > 0 && name.length <= MAX_EXTERNAL_FILE_NAME_CHARS
-      && !hasAsciiControlChar(name) && name !== '.' && !name.includes('..')
+      && !hasAsciiControlChar(name) && name !== '.' && name !== '..'
       && !name.includes('/') && !name.includes('\\');
 }
 

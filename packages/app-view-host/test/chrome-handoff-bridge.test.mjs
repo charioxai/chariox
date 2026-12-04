@@ -1148,20 +1148,20 @@ test('sendExternalFiles roundtrips through relayCalls into chariox.ui.onExternal
   assert.equal(Object.isFrozen(received[0].files), true);
   assert.equal(Object.isFrozen(received[0].files[0]), true);
 
-  // Subsequent event arrives immediately once a listener is attached.
+  // Subsequent event arrives immediately once a listener is attached (including valid '..' substrings in leaf names).
   await sendExternalFiles(rig.clientPort, {
     grant_ids: ['g-2', 'g-3'],
     files: [
-      { name: 'budget.csv', bytes: 8 },
-      { name: 'empty.md', bytes: 0 },
+      { name: 'budget..2026.csv', bytes: 8 },
+      { name: 'draft...pdf', bytes: 0 },
     ],
   });
   await waitFor(() => received.length === 2, 'second external-files event delivered');
   assert.deepEqual(JSON.parse(JSON.stringify(received[1])), {
     grantIds: ['g-2', 'g-3'],
     files: [
-      { name: 'budget.csv', bytes: 8 },
-      { name: 'empty.md', bytes: 0 },
+      { name: 'budget..2026.csv', bytes: 8 },
+      { name: 'draft...pdf', bytes: 0 },
     ],
   });
 

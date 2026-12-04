@@ -262,8 +262,9 @@ non-configurable guest APIs validated at both the guest boundary and the trusted
   - The host pushes validated `chariox.app-view.external-files` messages
     (`{type, grant_ids, files}`) via `sendExternalFiles` (`1..=64` non-empty `grant_ids`
     of `<= 128` chars, `0..=64` `{name, bytes}` entries where `name` is a sanitized leaf
-    basename `<= 255` chars with no `/`, `\`, `..`, `.`, or ASCII control characters and
-    `bytes` is a non-negative safe integer; invalid payloads fail with `INVALID_HOST_EVENT`).
+    basename `<= 255` chars that is not `.` or `..` and contains no `/`, `\`, or ASCII
+    control characters, and `bytes` is a non-negative safe integer; invalid payloads fail
+    with `INVALID_HOST_EVENT`).
   - `onExternalFiles(fn)` delivers frozen `{grantIds, files}` payloads, buffering up to
     16 events emitted before the first listener attaches and returning an idempotent
     unsubscribe function.
@@ -287,9 +288,9 @@ non-configurable guest APIs validated at both the guest boundary and the trusted
     chunking updated `draftSnapshot` payloads `> 192 KiB`.
 - **Embedding client handle (`client.mjs`):**
   - `mountAppView` preserves `{ready, close}` and adds serialized, pre-mount-buffered
-    host push helpers (`send`, `sendFooterAction`, `navigate`, `requestBeforeUpdate`,
-    `restoreHandoff`, `sendHandoffInput`, `abortHandoff`) with automatic chunking and
-    cleanup on `close()`.
+    host push helpers (`send`, `sendFooterAction`, `navigate`, `sendExternalFiles`,
+    `requestBeforeUpdate`, `restoreHandoff`, `sendHandoffInput`, `abortHandoff`) with
+    automatic chunking and cleanup on `close()`.
 
 ### Automatic Form Fallback Draft Format (`__chariox_forms__`)
 

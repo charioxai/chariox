@@ -768,7 +768,7 @@ export function bootstrap() {
         for (const file of data.files) {
           if (!plain(file) || typeof file.name !== 'string' || !file.name.trim()
               || file.name.length > MAX_EXTERNAL_FILE_NAME_CHARS || hasControlChar(file.name)
-              || file.name === '.' || file.name.includes('..') || file.name.includes('/') || file.name.includes('\\')
+              || file.name === '.' || file.name === '..' || file.name.includes('/') || file.name.includes('\\')
               || !Number.isSafeInteger(file.bytes) || file.bytes < 0) return;
           files.push(Object.freeze({ name: file.name, bytes: file.bytes }));
         }
