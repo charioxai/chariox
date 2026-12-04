@@ -38,6 +38,7 @@ import {
 } from "./lib/live-external-provider-live-parity-observers.mjs"
 import { closeWithTimeout, stopChild } from "./lib/live-external-provider-live-parity-process.mjs"
 
+import { PROVIDER_DISPLAY_NAMES, PROVIDER_IDS } from "../../../scripts/lib/provider-registry.mjs"
 import { LocalIpcClient } from "../dist/ipc.js"
 import {
   importExternalProviderSessionRequest,
@@ -49,7 +50,7 @@ const cliRoot = path.resolve(scriptDir, "..")
 const repoRoot = path.resolve(cliRoot, "..", "..")
 const defaultKernelUrl = process.env.CHARIOX_EXTERNAL_PARITY_KERNEL_URL ?? "ws://127.0.0.1:44120/kernel"
 const defaultWebUrl = process.env.CHARIOX_EXTERNAL_PARITY_WEB_URL ?? "http://127.0.0.1:4321"
-const defaultProviders = ["codex", "claude", "opencode"]
+const defaultProviders = [...PROVIDER_IDS]
 const defaultModels = {
   codex: process.env.CHARIOX_EXTERNAL_PARITY_CODEX_MODEL ?? "gpt-5.5",
   claude: process.env.CHARIOX_EXTERNAL_PARITY_CLAUDE_MODEL ?? "sonnet",
@@ -126,10 +127,10 @@ function readValue(argv, index, flag) {
 function printHelp() {
   console.log(`Usage: node apps/cli/scripts/live-external-provider-live-parity-drill.mjs [options]
 
-Runs live external-provider parity drills for Codex, Claude, and OpenCode.
+Runs live external-provider parity drills for registered providers (${PROVIDER_DISPLAY_NAMES.join(", ")}).
 
 Options:
-  --providers codex,claude,opencode
+  --providers ${PROVIDER_IDS.join(",")}
   --provider-model codex=gpt-5.5
   --provider-model claude=sonnet
   --provider-model opencode=opencode/kimi-k2.6

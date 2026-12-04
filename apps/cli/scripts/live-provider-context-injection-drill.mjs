@@ -1,3 +1,4 @@
+import { PROVIDER_BACKEND_IDS } from "../../../scripts/lib/provider-registry.mjs"
 import { spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { createWriteStream } from "node:fs"
@@ -40,7 +41,7 @@ const defaultTimeoutMs = 240_000
 
 function parseArgs(argv) {
   const options = {
-    providers: ["codex", "opencode", "claude-p", "claude-headless"],
+    providers: [...PROVIDER_BACKEND_IDS],
     timeoutMs: defaultTimeoutMs,
     worktree: repoRoot,
     keepArtifacts: false,
@@ -81,7 +82,7 @@ function printHelp() {
   console.log(`Usage: node scripts/live-provider-context-injection-drill.mjs [options]
 
 Options:
-  --providers codex,opencode,claude-p,claude-headless
+  --providers ${PROVIDER_BACKEND_IDS.join(",")}
   --provider codex                 Alias for --providers.
   --provider-model codex=gpt-5.4-mini
   --provider-model opencode=opencode/gpt-5.4-mini

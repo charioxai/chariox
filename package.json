@@ -28,7 +28,9 @@
     "test:review-regressions": "node --test --test-concurrency=1 apps/cli/scripts/lib/drill-turn-admission.test.mjs apps/cli/scripts/lib/native-permission-workspace.test.mjs",
     "protocol:generate": "node scripts/generate-protocol-versions.mjs",
     "protocol:rehash": "node scripts/rehash-protocol-snapshots.mjs",
-    "protocol:check": "node scripts/generate-protocol-versions.mjs --check"
+    "protocol:check": "node scripts/generate-protocol-versions.mjs --check",
+    "provider-registry:generate": "node scripts/generate-provider-registry.mjs",
+    "provider-registry:check": "node scripts/generate-provider-registry.mjs --check"
   },
   "devDependencies": {
     "typescript": "^5.6.3",

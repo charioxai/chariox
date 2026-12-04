@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { PROVIDER_BACKEND_IDS } from '../../../scripts/lib/provider-registry.mjs'
 import { publicRuntimeDiagnostic, publicProviderRun } from "../../kernel/slice-linux-docker/docker/public-runtime-diagnostics.mjs"
 import http from 'node:http'
 import { spawn } from 'node:child_process'
@@ -10,7 +11,7 @@ import { finalizeDrillArtifacts, prepareDrillArtifacts } from './lib/drill-artif
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const repoRoot = path.resolve(cliRoot, '..', '..')
-const DEFAULT_PROVIDERS = ['codex', 'opencode', 'claude-p', 'claude-headless']
+const DEFAULT_PROVIDERS = [...PROVIDER_BACKEND_IDS]
 const DEFAULT_MODEL = 'gpt-5.2'
 const DEFAULT_TIMEOUT_MS = 420_000
 const DEFAULT_POLL_MS = 1_000

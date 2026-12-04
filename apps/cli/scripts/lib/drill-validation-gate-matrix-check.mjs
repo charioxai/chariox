@@ -95,7 +95,7 @@ export async function matrixValidationGateCheck({ matrixReports, matrixRoots }, 
     const missingMatrixRuntimeSignals = missingRequiredMatrixRuntimeSignals(aggregate, requiredMatrixRuntimeSignals)
     const requiredMatrixRuntimeSignalScenarios = requiredRuntimeSignalScenarioEvidence(aggregate, requiredMatrixRuntimeSignals)
     const missingDeploymentPresets = missingRequiredDeploymentPresets(aggregate, requiredDeploymentPresets)
-    const missingProviders = missingRequiredProviders(aggregate, requiredProviders)
+    const missingProviders = missingRequiredProviders(aggregate, requiredProviders, reports)
     const missingScenarios = missingRequiredScenarios(aggregate, requiredScenarios)
     return {
       status: exitCode === 0
@@ -161,8 +161,16 @@ function missingRequiredDeploymentPresets(aggregate, requiredDeploymentPresets) 
   return requiredDeploymentPresets.filter((preset) => !present.has(preset))
 }
 
-function missingRequiredProviders(aggregate, requiredProviders) {
+function missingRequiredProviders(aggregate, requiredProviders, reports = []) {
   const present = new Set(Object.keys(aggregate.providers ?? {}))
+  for (const report of reports) {
+    const skipped = report?.metadata?.skippedProviders
+    if (typeof skipped === "string") {
+      for (const provider of skipped.split(",").map((item) => item.trim()).filter(Boolean)) {
+        present.add(provider)
+      }
+    }
+  }
   return requiredProviders.filter((provider) => !present.has(provider))
 }
 

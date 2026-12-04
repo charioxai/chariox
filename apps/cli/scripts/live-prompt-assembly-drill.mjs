@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { PROVIDER_BACKEND_IDS } from '../../../scripts/lib/provider-registry.mjs'
 import { spawn } from 'node:child_process'
 import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -10,7 +11,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const cliRoot = path.resolve(scriptDir, '..')
 const repoRoot = path.resolve(cliRoot, '..', '..')
 
-const DEFAULT_PROVIDERS = ['codex', 'opencode', 'claude-p', 'claude-headless']
+const DEFAULT_PROVIDERS = [...PROVIDER_BACKEND_IDS]
 const DEFAULT_TIMEOUT_MS = 240_000
 const DEFAULT_POLL_MS = 1_000
 

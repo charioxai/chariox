@@ -1,6 +1,7 @@
 import { createRequire } from "node:module"
 import { readdir, stat } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
+import { PROVIDER_IDS } from "../../../../scripts/lib/provider-registry.mjs"
 import { createManagedParityObserverHooks } from "./managed-browser-computer-parity-observer-hooks.mjs"
 
 export const MANAGED_BROWSER_COMPUTER_PARITY_ADAPTER_IDENTITY = "chariox-managed-parity-product-transport-v1"
@@ -1500,7 +1501,7 @@ async function runKernelPreflight({
 
 async function readKernelProviderCapabilities({ client, requestApi, targetKernelRef, request, signal }) {
   const providers = {}
-  for (const provider of ["codex", "opencode", "claude"]) {
+  for (const provider of PROVIDER_IDS) {
     if (typeof requestApi.getProviderCatalogRequest !== "function"
       || typeof requestApi.getProviderAuthStatusRequest !== "function") {
       throw new Error("managed parity preflight requires released provider catalog and auth request constructors")

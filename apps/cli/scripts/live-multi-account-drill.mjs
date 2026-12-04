@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { formatProviderChoices } from "../../../scripts/lib/provider-registry.mjs"
 import assert from "node:assert/strict"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
@@ -94,7 +95,7 @@ const execute = process.argv.includes("--execute")
 const timeoutMs = Number(option("timeout-ms", "300000"))
 
 if (!provider || profiles.length !== 2) {
-  console.error("usage: live-multi-account-drill.mjs --provider <codex|claude|opencode> --profiles <profile-a,profile-b> [--kernel-url ws://...] [--model model] [--effort effort] [--workspace path] [--evidence-root path] [--execute]")
+  console.error(`usage: live-multi-account-drill.mjs --provider <${formatProviderChoices()}> --profiles <profile-a,profile-b> [--kernel-url ws://...] [--model model] [--effort effort] [--workspace path] [--evidence-root path] [--execute]`)
   process.exit(2)
 }
 if (execute && (!model || !effort)) {

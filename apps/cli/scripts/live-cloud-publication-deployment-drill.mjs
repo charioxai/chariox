@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { formatProviderChoices } from '../../../scripts/lib/provider-registry.mjs'
 import {withPrivateDrillRuntime} from "./lib/private-drill-runtime.mjs"
 import path from 'node:path'
 import { chmod, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
@@ -120,7 +121,7 @@ function usage() {
     'Options:',
     '  --transport human_http|schedule',
     '  --slug SLUG',
-    '  --provider dev-stub|codex|opencode|claude',
+    `  --provider ${formatProviderChoices(['dev-stub'])}`,
     '  --model MODEL',
     '  --credential-profile NAME',
     '  --cloud-api-url URL',

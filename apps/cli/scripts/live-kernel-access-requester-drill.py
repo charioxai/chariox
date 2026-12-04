@@ -23,6 +23,12 @@ import termios
 import time
 import tomllib
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+PROVIDER_ENV_PREFIXES = tuple(
+    f"{entry['id'].upper().replace('-', '_')}_"
+    for entry in json.loads((REPO_ROOT / "fixtures/provider-registry.json").read_text())["providers"]
+)
+
 import pyte
 from PIL import Image, ImageDraw, ImageFont
 
@@ -127,7 +133,7 @@ def await_text(text, timeout=35):
 
 try:
     sample()
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CHARIOX_", "CODEX_", "CLAUDE_", "OPENCODE_", "XDG_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CHARIOX_", "XDG_") + PROVIDER_ENV_PREFIXES)}
     env.update(CHARIOX_HOME=str(state / "kernel"), CHARIOX_LOG_DIR=str(state / "logs"),
                CHARIOX_DAEMON_SOCKET=str(state / "kernel.sock"), HOME=str(state / "user"),
                CODEX_HOME=str(state / "empty-codex"), CLAUDE_CONFIG_DIR=str(state / "empty-claude"),

@@ -47,12 +47,14 @@ test("native provider TUI matrix dry-run covers authority placement and provider
     assert.equal(report.metadata.deploymentPresets, "local,remote-kernel,same-host-remote,self-hosted-relay")
     assert.equal(report.metadata.providerCount, 3)
     assert.equal(report.metadata.providers, "claude,codex,opencode")
+    assert.equal(report.metadata.skippedProviders, "antigravity")
     assert.equal(report.metadata.defaultModel, "provider-default")
     assert.equal(report.metadata.providerModelOverrides, "")
     assert.equal(report.metadata.providerAccountAliases, "codex=work_codex")
     assert.equal(report.metadata.includeRemoteKernel, true)
     assert.equal(report.metadata.generatedMatrixNames, "native-provider-tui-matrix")
     assert.equal(report.metadata.generatedMatrixRepos, "oss")
+    assert.match(stdout, /skip provider antigravity: antigravity: no native TUI drill implemented/)
     assert.match(stdout, /dry-run local-native-tui classification=provider-error/)
     assert.match(stdout, /dry-run permission-visibility classification=kernel-authority/)
     assert.match(stdout, /dry-run provider-auth-health classification=provider-auth/)
@@ -97,6 +99,46 @@ test("native provider TUI matrix narrows scenario commands and metadata to selec
       const providerIndex = scenario.args.indexOf("--providers")
       assert.equal(scenario.args[providerIndex + 1], "codex")
     }
+  } finally {
+    await rm(rootDir, { recursive: true, force: true })
+  }
+})
+
+test("native provider TUI matrix treats a registered provider without a drill as a named skip, not an error", async () => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "chariox-native-provider-skip-"))
+  const reportPath = path.join(rootDir, "matrix.json")
+  try {
+    const { stdout } = await execFile(process.execPath, [
+      scriptPath,
+      "--dry-run",
+      "--only",
+      "permission-visibility",
+      "--providers",
+      "codex,antigravity",
+      "--report",
+      reportPath,
+    ])
+    const report = JSON.parse(await readFile(reportPath, "utf8"))
+    assert.equal(report.metadata.providers, "codex")
+    assert.equal(report.metadata.skippedProviders, "antigravity")
+    assert.match(stdout, /skip provider antigravity/)
+
+    const onlySkipped = await execFile(process.execPath, [
+      scriptPath,
+      "--dry-run",
+      "--providers",
+      "antigravity",
+    ])
+    assert.match(onlySkipped.stdout, /skip provider antigravity/)
+
+    await assert.rejects(
+      execFile(process.execPath, [scriptPath, "--dry-run", "--providers", "unknown-typo"]),
+      (error) => {
+        assert.equal(error.code, 1)
+        assert.match(error.stderr, /unknown provider "unknown-typo"/)
+        return true
+      },
+    )
   } finally {
     await rm(rootDir, { recursive: true, force: true })
   }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import { PROVIDER_BACKEND_IDS, PROVIDER_IDS } from "../../../../scripts/lib/provider-registry.mjs"
 import {
   DRILL_PROVIDER_IDS,
   applyProviderAccountAlias,
@@ -16,7 +17,11 @@ import {
 } from "./drill-provider-profiles.mjs"
 
 test("defines known drill provider ids", () => {
-  assert.deepEqual(DRILL_PROVIDER_IDS, ["claude", "claude-headless", "claude-p", "codex", "dev-stub", "opencode", "opencode-zen"])
+  assert.deepEqual(
+    DRILL_PROVIDER_IDS,
+    [...new Set([...PROVIDER_IDS, ...PROVIDER_BACKEND_IDS, "dev-stub", "opencode-zen"])].sort(),
+  )
+  assert.equal(isKnownDrillProvider("antigravity"), true)
   assert.equal(isKnownDrillProvider("codex"), true)
   assert.equal(isKnownDrillProvider("cdoex"), false)
   assert.doesNotThrow(() => validateDrillProvider("codex", "provider"))

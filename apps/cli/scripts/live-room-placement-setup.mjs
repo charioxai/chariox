@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { isRegisteredProvider } from "../../../scripts/lib/provider-registry.mjs"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { lstat, mkdir, open, readFile, rename, realpath, stat } from "node:fs/promises"
@@ -301,7 +302,7 @@ export function parseArgs(argv) {
   assert.ok(isLocalKernelEndpoint(options.homeUrl), "--home-url must identify a local kernel endpoint")
   assert.ok(path.isAbsolute(options.workspaceId) && path.isAbsolute(options.worktreeId),
     "--workspace and --worktree must be absolute paths")
-  assert.ok(["codex", "claude", "opencode"].includes(options.provider),
+  assert.ok(isRegisteredProvider(options.provider),
     "--provider must select an official provider")
   assert.ok(Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0
     && options.timeoutMs <= maxTimeoutMs, "--timeout-ms exceeds the bounded setup limit")
