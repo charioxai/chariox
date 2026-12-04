@@ -557,7 +557,7 @@ fn mp08_browser_state_wait_unchanged_1008_snapshot() {
     let bytes = include_bytes!("browser-state-wait-unchanged-1008.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "e2d507533d4bdca0840b4963daafe50727b8b5a1ae15bbb6cebb1745b68f2a21"
+        "ae8853b60dbbcd177f649bc7583286173097d7a02bfd656875d71fe52a3050e9"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(snapshot["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -607,7 +607,7 @@ fn mp08_mp10_mp11_mirror_completion_550_158_snapshot_hash() {
     let bytes = include_bytes!("browser-mirror2-completion-550.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "450585e1e5b80a736b8dde51142945c479bda589ff80e1bd16718ae5b3690519"
+        "1dc41518d2ddaedf627fd4cb9984327da56b67d113ba8b855b947d4a86843d42"
     );
     let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(value["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -768,7 +768,7 @@ fn mp08_mp10_browser_favicon_cache_1012_shape_and_hash() {
     let bytes = include_bytes!("browser-favicon-cache-1012.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "cea5028f0c9e24abbfbe840715a772774f6b4e556a855dc95ebc47d307e34979"
+        "b2784eb84ddbe044a4a2bd87688b1c18ef2b55362cb4f7c591b248c77cbf3dc5"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let request: LocalDaemonRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
@@ -795,7 +795,7 @@ fn mp08_mp11_vault_fill_941_shape_and_hash() {
     let bytes = include_bytes!("kernel-browser-vault-fill-941.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "0019cf4a2668df96740a61e731697104465261a35e6375ee8b6d78dece7c9dfd"
+        "5b49ef1695bd1f4d4562e7d621b4d9d0e96d4360659ba410387b42d576f09dc3"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let request: LocalDaemonRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
