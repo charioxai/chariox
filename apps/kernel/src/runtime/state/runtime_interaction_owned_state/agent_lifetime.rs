@@ -572,6 +572,9 @@ impl KernelRuntimeOwnedState {
 
 impl KernelRuntimeState {
     pub(crate) fn close_provider_decisions_for_shutdown(&self) -> Result<(), DaemonError> {
+        // Mark shutdown before withdrawing decisions so unwinding waiters/dispatches do not
+        // misclassify shutdown teardown as a normal refusal or write stale receipts.
+        self.mark_shutting_down();
         let _mutation = self
             .owned
             .pending_interactions

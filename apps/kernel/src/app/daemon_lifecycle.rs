@@ -397,6 +397,7 @@ impl DaemonApp {
                 None => wait_for_shutdown_signal().await,
             }
             crate::shutdown::begin();
+            runtime_state.mark_shutting_down();
             runtime_state.begin_shutdown().await;
             let _ = shutdown_tx.send(true);
         };
