@@ -145,3 +145,503 @@ fn a_vault_that_will_not_take_the_login_is_locked_only_when_it_is() {
         "provider_account_copy_vault_unreadable"
     );
 }
+
+fn antigravity_profile(
+    root: &crate::test_support::TestWorktree,
+    label: &str,
+    oauth_creds: Option<&[u8]>,
+    user_settings: Option<&[u8]>,
+) -> (ProviderAccountProfileRegistry, String, PathBuf) {
+    let registry = ProviderAccountProfileRegistry::open(root.path().join("registry.json")).unwrap();
+    let profile = registry
+        .create_managed("owner", "antigravity", label)
+        .unwrap();
+    let environment = registry
+        .resolve_environment("owner", "antigravity", &profile.profile_id)
+        .unwrap();
+    let gemini_dir = PathBuf::from(&environment[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV]);
+    let auth_dir = gemini_dir.join("antigravity");
+    fs::create_dir_all(&auth_dir).unwrap();
+    if let Some(oauth_creds) = oauth_creds {
+        fs::write(auth_dir.join("oauth_creds.json"), oauth_creds).unwrap();
+    }
+    if let Some(user_settings) = user_settings {
+        fs::write(auth_dir.join("user_settings.pb"), user_settings).unwrap();
+    }
+    (registry, profile.profile_id, gemini_dir)
+}
+
+fn write_fake_antigravity_cli(path: &Path) {
+    let script = r#"#!/bin/sh
+IFS= read -r _ || exit 1
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"version":"1.5.24"}}}'
+IFS= read -r _ || exit 1
+if [ -s "$GEMINI_HOME/antigravity/oauth_creds.json" ] && [ -s "$GEMINI_HOME/antigravity/user_settings.pb" ] && grep -q "refresh_token" "$GEMINI_HOME/antigravity/oauth_creds.json"; then
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-4-flash","availableModels":[{"modelId":"gemini-4-flash","name":"Gemini 4 Flash"}]}}}'
+else
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+fi
+"#;
+    fs::write(path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[test]
+fn agy_copy_export_picks_up_both_login_files() {
+    let root = crate::test_support::TestWorktree::new("agy-copy-export");
+    let oauth = br#"{"refresh_token":"fixture-agy-refresh","access_token":"fixture-agy-access"}"#;
+    let settings = &[
+        0x0a, 0x07, b'f', b'i', b'x', b't', b'u', b'r', b'e', 0xff, 0x01,
+    ];
+    let (registry, id, gemini_dir) =
+        antigravity_profile(&root, "Source", Some(oauth), Some(settings));
+    fs::write(
+        gemini_dir.join("antigravity/conversation_summaries.db"),
+        b"non-portable-session-history",
+    )
+    .unwrap();
+
+    let config = crate::config::DaemonConfig::for_tests();
+    let credential = registry
+        .export_account_copy_credential(&config, "owner", "antigravity", &id)
+        .expect("Antigravity account copy export must carry both login files");
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(credential.value()).expect("Antigravity copy bundle must be JSON");
+    assert_eq!(parsed["version"], 1);
+    let files = parsed["files"].as_object().expect("bundle files map");
+    assert_eq!(
+        files.len(),
+        2,
+        "only the two Antigravity login files travel"
+    );
+    let decoded_oauth = base64::engine::general_purpose::STANDARD
+        .decode(files["antigravity/oauth_creds.json"].as_str().unwrap())
+        .unwrap();
+    let decoded_settings = base64::engine::general_purpose::STANDARD
+        .decode(files["antigravity/user_settings.pb"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decoded_oauth, oauth);
+    assert_eq!(decoded_settings, settings);
+    assert!(
+        registry
+            .credential_is_shared("owner", "antigravity", &id)
+            .unwrap(),
+        "exporting a renewable Antigravity OAuth login records issued provenance"
+    );
+
+    let mut oversized = oauth.to_vec();
+    oversized.extend(std::iter::repeat_n(b'x', MAX_COPY_CREDENTIAL_BYTES));
+    fs::write(gemini_dir.join("antigravity/user_settings.pb"), oversized).unwrap();
+    let too_large = registry
+        .export_account_copy_credential(&config, "owner", "antigravity", &id)
+        .unwrap_err();
+    assert_eq!(
+        code_of(too_large),
+        "provider_account_copy_credential_too_large"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_copy_install_writes_both_files_mode_600_and_authenticates() {
+    crate::test_support::isolated_env_test!();
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = crate::test_support::TestWorktree::new("agy-copy-install");
+    std::env::set_var("CHARIOX_HOME", root.path().join("chariox-home"));
+    std::env::set_var("HOME", root.path().join("native-home"));
+    let fake_cli = root.path().join("fake-agy");
+    write_fake_antigravity_cli(&fake_cli);
+    std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &fake_cli);
+
+    let oauth = br#"{"refresh_token":"fixture-agy-refresh","access_token":"fixture-agy-access"}"#;
+    let settings = &[0x0a, 0x05, b'p', b'r', b'o', b't', b'o', 0x80, 0xfe];
+    let (source_registry, source_id, _) =
+        antigravity_profile(&root, "Source", Some(oauth), Some(settings));
+    let source_config = crate::config::DaemonConfig::for_tests();
+    let credential = source_registry
+        .export_account_copy_credential(&source_config, "owner", "antigravity", &source_id)
+        .expect("export Antigravity bundle");
+
+    let target_registry =
+        ProviderAccountProfileRegistry::open(root.path().join("target/registry.json")).unwrap();
+    let target_config = crate::config::DaemonConfig::for_tests();
+    let copy_binding = ProviderAccountCopyBinding {
+        operation_id: "agy-install-1".into(),
+        provider: "antigravity".into(),
+        source_profile_id: source_id.clone(),
+        source_kernel_id: "source-kernel".into(),
+        source_key_thumbprint: "a".repeat(64),
+        target_kernel_id: "target-kernel".into(),
+        target_key_thumbprint: "b".repeat(64),
+        replace: false,
+    };
+    let installed = target_registry
+        .install_account_copy(&target_config, "local", &copy_binding, &credential)
+        .expect("install Antigravity copy");
+    let AccountCopyInstall::Fresh(receipt) = installed else {
+        panic!("expected fresh install");
+    };
+
+    let target_env = target_registry
+        .resolve_environment("local", "antigravity", &receipt.account_profile)
+        .unwrap();
+    let target_gemini = PathBuf::from(&target_env[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV]);
+    let oauth_path = target_gemini.join("antigravity/oauth_creds.json");
+    let settings_path = target_gemini.join("antigravity/user_settings.pb");
+    assert_eq!(fs::read(&oauth_path).unwrap(), oauth);
+    assert_eq!(fs::read(&settings_path).unwrap(), settings);
+    assert_eq!(
+        fs::symlink_metadata(&oauth_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::symlink_metadata(&settings_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(
+        !crate::provider::provider_account_credential_uses_vault(
+            "local",
+            "antigravity",
+            &receipt.account_profile,
+        )
+        .unwrap(),
+        "Antigravity copy lives in its native files and never creates a Vault launch record"
+    );
+
+    let status = crate::local::provider_requests::observe_provider_auth_status(
+        &target_registry,
+        "local",
+        "antigravity",
+        &receipt.account_profile,
+        &target_config,
+    )
+    .expect("GetProviderAuthStatus backing probe must succeed on copied profile");
+    assert_eq!(status.auth_state, "authenticated");
+    assert_eq!(
+        target_registry
+            .get("local", "antigravity", &receipt.account_profile)
+            .unwrap()
+            .auth_state,
+        ProviderAccountAuthState::Authenticated
+    );
+
+    // Replica refresh reads the same single per-provider file set cleanly.
+    let first_export = source_registry
+        .export_materialization("owner", "antigravity", &source_id)
+        .unwrap();
+    let replica_registry =
+        ProviderAccountProfileRegistry::open(root.path().join("replica/registry.json")).unwrap();
+    let replica = replica_registry
+        .materialize_replica("owner", &first_export)
+        .unwrap();
+    let rotated_settings = &[0x0a, 0x07, b'r', b'o', b't', b'a', b't', b'e', b'd', 0xff];
+    fs::write(
+        PathBuf::from(
+            &source_registry
+                .resolve_environment("owner", "antigravity", &source_id)
+                .unwrap()[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV],
+        )
+        .join("antigravity/user_settings.pb"),
+        rotated_settings,
+    )
+    .unwrap();
+    let second_export = source_registry
+        .export_materialization("owner", "antigravity", &source_id)
+        .unwrap();
+    replica_registry
+        .materialize_replica("owner", &second_export)
+        .expect("Antigravity replica refresh must update portable login files");
+    let replica_gemini = PathBuf::from(
+        &replica_registry
+            .resolve_environment("owner", "antigravity", &replica.profile_id)
+            .unwrap()[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV],
+    );
+    assert_eq!(
+        fs::read(replica_gemini.join("antigravity/user_settings.pb")).unwrap(),
+        rotated_settings
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_copy_digest_and_conflict_check_cover_the_bundle() {
+    crate::test_support::isolated_env_test!();
+
+    let root = crate::test_support::TestWorktree::new("agy-copy-digest");
+    std::env::set_var("CHARIOX_HOME", root.path().join("chariox-home"));
+    std::env::set_var("HOME", root.path().join("native-home"));
+    std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", root.path().join("missing-agy"));
+
+    let oauth_v1 = br#"{"refresh_token":"agy-refresh-v1","access_token":"agy-access-v1"}"#;
+    let settings_v1 = &[0x0a, 0x02, b'v', b'1', 0xff];
+    let (source_registry, source_id, source_gemini) =
+        antigravity_profile(&root, "Source", Some(oauth_v1), Some(settings_v1));
+    let config = crate::config::DaemonConfig::for_tests();
+    let bundle_v1 = source_registry
+        .export_account_copy_credential(&config, "owner", "antigravity", &source_id)
+        .expect("export initial bundle");
+
+    let target_registry =
+        ProviderAccountProfileRegistry::open(root.path().join("target/registry.json")).unwrap();
+    let copy_binding = ProviderAccountCopyBinding {
+        operation_id: "agy-digest-op".into(),
+        provider: "antigravity".into(),
+        source_profile_id: source_id.clone(),
+        source_kernel_id: "source".into(),
+        source_key_thumbprint: "a".repeat(64),
+        target_kernel_id: "target".into(),
+        target_key_thumbprint: "b".repeat(64),
+        replace: false,
+    };
+
+    // Reserve the operation in Prepared phase before CLI check fails.
+    let missing_cli = target_registry
+        .install_account_copy(&config, "local", &copy_binding, &bundle_v1)
+        .err()
+        .expect("missing CLI must refuse before publication");
+    assert_eq!(code_of(missing_cli), "provider_account_copy_cli_missing");
+
+    // Mutate ONLY user_settings.pb: the bundle digest must catch the change.
+    let settings_v2 = &[0x0a, 0x02, b'v', b'2', 0xfe];
+    fs::write(
+        source_gemini.join("antigravity/user_settings.pb"),
+        settings_v2,
+    )
+    .unwrap();
+    let bundle_settings_changed = source_registry
+        .export_account_copy_credential(&config, "owner", "antigravity", &source_id)
+        .unwrap();
+    let settings_conflict = target_registry
+        .install_account_copy(&config, "local", &copy_binding, &bundle_settings_changed)
+        .err()
+        .expect("changing user_settings.pb on a prepared operation must conflict");
+    assert_eq!(code_of(settings_conflict), "provider_account_copy_conflict");
+
+    // Restore user_settings.pb, mutate ONLY oauth_creds.json: digest catches that too.
+    fs::write(
+        source_gemini.join("antigravity/user_settings.pb"),
+        settings_v1,
+    )
+    .unwrap();
+    fs::write(
+        source_gemini.join("antigravity/oauth_creds.json"),
+        br#"{"refresh_token":"agy-refresh-v2","access_token":"agy-access-v2"}"#,
+    )
+    .unwrap();
+    let bundle_oauth_changed = source_registry
+        .export_account_copy_credential(&config, "owner", "antigravity", &source_id)
+        .unwrap();
+    let oauth_conflict = target_registry
+        .install_account_copy(&config, "local", &copy_binding, &bundle_oauth_changed)
+        .err()
+        .expect("changing oauth_creds.json on a prepared operation must conflict");
+    assert_eq!(code_of(oauth_conflict), "provider_account_copy_conflict");
+
+    // Retrying with the exact original bundle recovers once the CLI is installed.
+    let fake_cli = root.path().join("fake-agy");
+    write_fake_antigravity_cli(&fake_cli);
+    std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &fake_cli);
+    let recovered = target_registry
+        .install_account_copy(&config, "local", &copy_binding, &bundle_v1)
+        .expect("same operation and bundle must recover");
+    let AccountCopyInstall::Fresh(receipt) = recovered else {
+        panic!("expected fresh install after recovery");
+    };
+
+    // Once installed, a retry preserves any target-side refresh and returns Replay.
+    let target_gemini = PathBuf::from(
+        &target_registry
+            .resolve_environment("local", "antigravity", &receipt.account_profile)
+            .unwrap()[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV],
+    );
+    fs::write(
+        target_gemini.join("antigravity/user_settings.pb"),
+        b"target-refreshed-settings",
+    )
+    .unwrap();
+    let replay = target_registry
+        .install_account_copy(&config, "local", &copy_binding, &bundle_v1)
+        .unwrap();
+    assert!(matches!(replay, AccountCopyInstall::Replay(ref r) if r == &receipt));
+    assert_eq!(
+        fs::read(target_gemini.join("antigravity/user_settings.pb")).unwrap(),
+        b"target-refreshed-settings"
+    );
+
+    // Another operation without explicit replacement conflicts; with replace=true it updates.
+    let mut next_binding = copy_binding.clone();
+    next_binding.operation_id = "agy-digest-op-2".into();
+    let conflict = target_registry
+        .install_account_copy(&config, "local", &next_binding, &bundle_oauth_changed)
+        .err()
+        .expect("second operation without replace=true must conflict");
+    assert_eq!(code_of(conflict), "provider_account_copy_conflict");
+
+    next_binding.replace = true;
+    assert!(matches!(
+        target_registry
+            .install_account_copy(&config, "local", &next_binding, &bundle_oauth_changed)
+            .unwrap(),
+        AccountCopyInstall::Fresh(_)
+    ));
+}
+
+#[test]
+fn agy_copy_unsupported_provider_gives_honest_error_while_signed_out_keeps_sign_in_message() {
+    crate::test_support::isolated_env_test!();
+
+    let root = crate::test_support::TestWorktree::new("agy-copy-unsupported-provider");
+    let state_root = root.path().join("state");
+    fs::create_dir_all(&state_root).unwrap();
+    std::env::set_var("CHARIOX_HOME", &state_root);
+    std::env::set_var("HOME", root.path().join("native-home"));
+
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.daemon_id = "source-kernel".into();
+    config.host_machine_id = "source-machine".into();
+    config.user_config_path = state_root.join("config.toml");
+    config.user_config.state.path = Some(state_root.join("state.db").display().to_string());
+    config.user_config.history.operational.path =
+        Some(state_root.join("history.db").display().to_string());
+    config.user_config.credential_vault.path = state_root.join("vault.enc").display().to_string();
+    let config = config.with_session_history_root(state_root.join("sessions"));
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let app = Arc::new(tokio::sync::Mutex::new(
+            crate::app::DaemonApp::bootstrap(config.clone()).unwrap(),
+        ));
+        let registry = app.lock().await.provider_account_profile_registry().clone();
+        {
+            let mut document = registry.write_document().unwrap();
+            for (profile_id, label, auth_state) in [
+                (
+                    "gemini-signed-out",
+                    "Signed out",
+                    ProviderAccountAuthState::NotConfigured,
+                ),
+                (
+                    "gemini-signed-in",
+                    "Signed in",
+                    ProviderAccountAuthState::Authenticated,
+                ),
+            ] {
+                let mut public = new_public_profile(
+                    "local",
+                    "gemini",
+                    profile_id,
+                    label,
+                    ProviderAccountProfileOrigin::CharioxCreated,
+                    false,
+                );
+                public.auth_state = auth_state;
+                document.profiles.push(StoredProviderAccountProfile {
+                    public,
+                    locator: ProviderAccountLocator::Antigravity {
+                        gemini_dir: root.path().join(profile_id),
+                    },
+                    provider_account_id: None,
+                    label_source: Some(ProviderAccountLabelSource::Explicit),
+                    materialized_replica: false,
+                    pending_native_validation: false,
+                    legacy_unpinned_replica: false,
+                    replica_previous_default_profile_id: None,
+                    replica_root_identity: None,
+                    managed_context_replica: None,
+                    transferred_from: None,
+                    local_credential_source: None,
+                });
+            }
+            registry.persist_locked(&document).unwrap();
+        }
+
+        // Direct export entry point: signed-out keeps sign-in message; authenticated says unsupported.
+        let signed_out_export = registry
+            .export_account_copy_credential(&config, "local", "gemini", "gemini-signed-out")
+            .unwrap_err();
+        let signed_out_text = signed_out_export.to_string();
+        assert_eq!(code_of(signed_out_export), "provider_account_copy_profile");
+        assert!(signed_out_text.contains("sign in"));
+
+        let signed_in_export = registry
+            .export_account_copy_credential(&config, "local", "gemini", "gemini-signed-in")
+            .unwrap_err();
+        let export_text = signed_in_export.to_string();
+        assert!(
+            export_text.contains("copying Gemini accounts is not supported yet"),
+            "expected honest unsupported-provider message, got: {export_text}"
+        );
+        assert!(
+            !export_text.to_ascii_lowercase().contains("sign in"),
+            "must never ask an authenticated account to sign in: {export_text}"
+        );
+
+        // Public CopyProviderAccountToKernel router entry point: same contract.
+        let router =
+            crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(app, 16);
+        let dispatch = |account_profile: &str, op: &str| {
+            let router = &router;
+            let req_json = serde_json::json!({"CopyProviderAccountToKernel": {
+                "provider": "gemini",
+                "account_profile": account_profile,
+                "operation_id": op,
+                "target_kernel_id": "target-kernel",
+                "target_key_thumbprint": "b".repeat(64),
+                "replace": false,
+            }});
+            let req: crate::local::LocalDaemonRequest = serde_json::from_value(req_json).unwrap();
+            let mut cmd = crate::runtime::command::KernelCommand::from_local_request(
+                format!("cmd-{op}"),
+                None,
+                None,
+                &req,
+            );
+            async move {
+                cmd.caller = router
+                    .local_terminal_caller(
+                        crate::runtime::command::KernelCommandSource::LocalIpc,
+                        "agy-copy-test",
+                    )
+                    .await;
+                router.dispatch(cmd, req).await.unwrap_err()
+            }
+        };
+
+        let router_signed_out = dispatch("gemini-signed-out", "op-out").await;
+        let public_out = crate::transport::kernel_protocol::map_kernel_error(&router_signed_out);
+        assert_eq!(public_out.code, "provider_account_copy_profile");
+        assert!(public_out.message.contains("sign in"));
+
+        let router_signed_in = dispatch("gemini-signed-in", "op-in").await;
+        let public_in = crate::transport::kernel_protocol::map_kernel_error(&router_signed_in);
+        assert!(
+            public_in
+                .message
+                .contains("copying Gemini accounts is not supported yet"),
+            "expected honest unsupported-provider message from router, got: {}",
+            public_in.message
+        );
+        assert!(
+            !public_in.message.to_ascii_lowercase().contains("sign in"),
+            "must never ask an authenticated account to sign in: {}",
+            public_in.message
+        );
+    });
+}
