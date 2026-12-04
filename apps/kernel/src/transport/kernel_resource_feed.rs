@@ -136,8 +136,8 @@ enum FeedResource {
     OwnerView,
     /// Changes with the Rooms' pending interactions, which no request signals.
     PersonInbox,
-    /// The owner's person document; its revision is the kernel's sequence, so a client
-    /// syncs when it moves.
+    /// The owner's person document: the kernel's sequence, so a client syncs when it moves,
+    /// and the appearance preview an agent shows on this kernel's open clients.
     PersonDoc,
     MachineRoomResources {
         session_id: String,
@@ -364,10 +364,9 @@ impl Feed {
         let mark = matches!(resource, FeedResource::PersonInbox)
             .then(|| self.router.person_inbox_change_sequence());
         let data = self.read(resource).await?;
-        let revision = match (resource, mark) {
-            (FeedResource::PersonDoc, _) => data["sequence"].to_string(),
-            (_, Some(mark)) => revision_of(&serde_json::json!([data, mark])),
-            (_, None) => revision_of(&data),
+        let revision = match mark {
+            Some(mark) => revision_of(&serde_json::json!([data, mark])),
+            None => revision_of(&data),
         };
         Ok((data, revision))
     }
@@ -428,7 +427,11 @@ impl Feed {
                         entries: Vec::new(),
                     }))
                     .await?;
-                Ok(serde_json::json!({ "sequence": synced["sequence"] }))
+                // Read after the owner check the sync made: nobody else sees a preview.
+                Ok(serde_json::json!({
+                    "sequence": synced["sequence"],
+                    "preview": self.router.person_doc_preview(),
+                }))
             }
             FeedResource::MachineRoomResources { session_id } => {
                 self.read_request(LocalDaemonRequest::GetMachineRoomResources(
@@ -554,7 +557,14 @@ fn revision_of(data: &Value) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// When the data stops being true by itself: the Vault locks again, or an appearance preview ends.
 fn lease_end(data: &Value) -> Option<u64> {
+    if let Some(ends_at_ms) = data
+        .get("preview")
+        .and_then(|preview| preview.get("ends_at_ms"))
+    {
+        return ends_at_ms.as_u64();
+    }
     let status = data.get("status")?;
     if status.get("unlocked")?.as_bool()? {
         status.get("expires_at_ms")?.as_u64()

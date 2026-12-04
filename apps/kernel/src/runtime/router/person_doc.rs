@@ -33,7 +33,7 @@ impl CommandRouter {
         let entries = checked_entries(&request.entries)?;
         let merged = self
             .runtime_state
-            .merge_person_doc(request.after, entries)?;
+            .merge_person_doc(request.after, entries, None)?;
         Ok(LocalDaemonResponse::PersonDocSynced {
             entries: merged.unseen.iter().map(Entry::to_json).collect(),
             sequence: merged.sequence,

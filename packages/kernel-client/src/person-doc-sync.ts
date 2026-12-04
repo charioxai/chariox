@@ -13,8 +13,44 @@ export interface PersonDocSynced {
   readonly sequence: number
 }
 
-// The kernel resource whose revision is the kernel's sequence: sync when it moves.
+// The kernel resource of the person document: sync when its sequence moves past the one this client synced.
 export const PERSON_DOC_RESOURCE = "person_doc"
+
+// An appearance an agent shows on this kernel's open clients for a while (`chariox.appearance_preview`); it is
+// never in the document.
+export interface PersonDocPreview {
+  // Token values by the name an override gives them (`accent`, `pane-keyword`), painted over the active theme.
+  readonly tokens: Readonly<Record<string, string>>
+  readonly seconds: number
+  // On the kernel's clock; the kernel sends the resource again without the preview then.
+  readonly ends_at_ms: number
+  // The agent's name.
+  readonly by: string
+}
+
+export interface PersonDocResourceData {
+  readonly sequence: number
+  readonly preview: PersonDocPreview | null
+}
+
+const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
+
+// The `person_doc` resource's data, checked.
+export function readPersonDocResource(data: unknown): PersonDocResourceData {
+  if (typeof data !== "object" || data === null) throw new Error("the person_doc resource is an object")
+  const { sequence, preview } = data as { readonly sequence?: unknown; readonly preview?: unknown }
+  if (!isCount(sequence)) throw new Error("person_doc.sequence is a non-negative integer")
+  if (preview === null) return { sequence, preview: null }
+  if (typeof preview !== "object" || preview === undefined) throw new Error("person_doc.preview is an object or null")
+  const { tokens, seconds, ends_at_ms: endsAtMs, by } = preview as Partial<Record<keyof PersonDocPreview, unknown>>
+  if (typeof tokens !== "object" || tokens === null || Array.isArray(tokens) || !Object.values(tokens).every(value => typeof value === "string")) {
+    throw new Error("person_doc.preview.tokens maps token names to values")
+  }
+  if (!isCount(seconds) || !isCount(endsAtMs) || typeof by !== "string") {
+    throw new Error("person_doc.preview has seconds, ends_at_ms and by")
+  }
+  return { sequence, preview: { tokens: { ...(tokens as Record<string, string>) }, seconds, ends_at_ms: endsAtMs, by } }
+}
 // A kernel that is not the person's answers this: stop syncing with it for the session.
 export const PERSON_DOC_NOT_OWNER = "not_owner"
 // One refused entry refuses the sync; the message names each by index, path and refusal code.

@@ -57,10 +57,120 @@
       }
     }
   ],
-  "resource": {
-    "resource": "person_doc",
-    "params": {},
-    "revision": "9",
-    "data": { "sequence": 9 }
-  }
+  "resources": [
+    { "resource": "person_doc", "params": {}, "data": { "sequence": 9, "preview": null } },
+    {
+      "resource": "person_doc",
+      "params": {},
+      "data": {
+        "sequence": 9,
+        "preview": {
+          "tokens": { "accent": "#ff0000", "pane-keyword": "#123456" },
+          "seconds": 20,
+          "ends_at_ms": 1764806520000,
+          "by": "designer"
+        }
+      }
+    }
+  ],
+  "agent_tools": [
+    {
+      "name": "chariox.appearance_schema",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chariox.appearance_read",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chariox.appearance_set",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "tokens": {
+            "type": "object",
+            "description": "Token name (as chariox.appearance_schema lists it, e.g. accent, pane-keyword) to a value of its type",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "theme": {
+            "type": "string"
+          },
+          "layout": {
+            "type": "object",
+            "properties": {
+              "desktop": {
+                "type": "object"
+              },
+              "phone": {
+                "type": "object"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chariox.appearance_preview",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "tokens",
+          "seconds"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chariox.appearance_undo",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chariox.appearance_reset",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "base": {
+            "type": "string",
+            "enum": [
+              "light",
+              "dark"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  ]
 }

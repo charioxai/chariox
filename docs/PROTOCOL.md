@@ -9154,6 +9154,25 @@ request, `person_doc_entry_refused`, naming each refused entry by its index, pat
 including a Room collaborator over the relay, is answered `not_owner`, and the client stops syncing with that
 kernel for the session.
 
-The `person_doc` kernel resource (no params) is `{sequence}` and its revision is that sequence; it moves when
-the kernel stores a new entry, and the client then syncs. `person-doc-1024.json` and its SHA-256 test pin the
-shape. Local 1024 also removes the unwired user config key `ui.theme`.
+The `person_doc` kernel resource (no params) is `{sequence, preview}`. `sequence` moves when the kernel stores a
+new entry, and the client then syncs. `preview` is null, or the appearance an owner's agent shows on this kernel's
+open clients: `{tokens, seconds, ends_at_ms, by}`, token values by the name an override gives them, painted over
+the active theme and never written to the document. The kernel sends the resource again when `ends_at_ms` passes
+(the same lease wake an unlocked Vault's status uses), and a client also drops a preview `seconds` after it came.
+Only one preview is shown per kernel; a new one replaces it. The revision is the data's hash, as for every other
+resource. `person-doc-1024.json` and its SHA-256 test pin the shapes, the agent tools' input schemas included.
+Local 1024 also removes the unwired user config key `ui.theme`.
+
+The kernel owner's agents change this kernel's copy with the runtime tools `chariox.appearance_schema`,
+`chariox.appearance_read`, `chariox.appearance_set`, `chariox.appearance_preview`, `chariox.appearance_undo` and
+`chariox.appearance_reset` (listed and answered only for an agent whose owner is the kernel's; anyone else's is
+refused `not_owner`). Their entries are written `by` the agent's name and stamped by this copy's own replica id,
+made once when its store is created. Token names, types and values are checked against
+`fixtures/appearance/registry.json`, the copy of Cloud's token registry that Cloud's
+`scripts/generate-appearance-registry.mjs` writes; its `value_checks` hold Cloud's verdicts, which the kernel's check
+must give too. `set` takes `{tokens?, theme?, layout?}`: `theme` becomes `appearance.active`, `tokens` are
+`appearance.overrides.<active>.<token>` (null clears one), `layout` sets fields of `layout.desktop` or
+`layout.phone`; nothing is written when one value is refused. `undo` writes back, as new entries, the values the
+agent's last change replaced (the kernel keeps each agent's last change in its durable store), skipping a path
+someone changed since. `reset` is Reset look: the built-in default for `base` (light or dark; the active theme's
+when omitted) becomes active and its overrides are cleared; the person's own themes stay.

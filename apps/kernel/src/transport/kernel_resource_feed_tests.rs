@@ -359,21 +359,26 @@ impl Kernel {
 }
 
 #[tokio::test]
-async fn the_person_doc_revision_is_the_kernel_sequence_and_moves_only_with_a_new_entry() {
+async fn the_person_doc_resource_is_the_kernel_sequence_and_moves_only_with_a_new_entry() {
     let kernel = Kernel::new();
     let (inbox, mut events) = kernel.feed();
     let refused = submit_watch_set(&inbox, vec![watch("person_doc", None)], owner())
         .await
         .unwrap();
     assert!(refused.is_empty(), "{refused:?}");
-    let (revision, body) = next_change(&mut events).await;
-    assert_eq!(revision, "0");
-    assert_eq!(body["snapshot"]["data"], json!({ "sequence": 0 }));
+    let (first, body) = next_change(&mut events).await;
+    assert_eq!(
+        body["snapshot"]["data"],
+        json!({ "sequence": 0, "preview": null })
+    );
 
     kernel.sync_person_doc(1).await;
-    let (revision, body) = next_change(&mut events).await;
-    assert_eq!(revision, "1");
-    assert_eq!(body["snapshot"]["data"], json!({ "sequence": 1 }));
+    let (second, body) = next_change(&mut events).await;
+    assert_ne!(second, first);
+    assert_eq!(
+        body["snapshot"]["data"],
+        json!({ "sequence": 1, "preview": null })
+    );
 
     // The same entry again changes nothing: no event.
     kernel.sync_person_doc(1).await;
@@ -381,7 +386,8 @@ async fn the_person_doc_revision_is_the_kernel_sequence_and_moves_only_with_a_ne
     assert!(moved.is_err(), "a duplicate moved the revision: {moved:?}");
 
     kernel.sync_person_doc(2).await;
-    assert_eq!(next_change(&mut events).await.0, "2");
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(body["snapshot"]["data"]["sequence"], 2);
 
     let (inbox, _events) = kernel.feed();
     let refused = submit_watch_set(&inbox, vec![watch("person_doc", None)], collaborator())

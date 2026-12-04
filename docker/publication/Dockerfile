@@ -60,6 +60,7 @@ COPY apps/aegs-dummy apps/aegs-dummy
 COPY apps/kernel apps/kernel
 COPY apps/relay apps/relay
 COPY examples/workflow-code examples/workflow-code
+COPY fixtures/appearance fixtures/appearance
 COPY packages/aegs-sdk packages/aegs-sdk
 COPY packages/app-package packages/app-package
 COPY packages/app-runtime packages/app-runtime

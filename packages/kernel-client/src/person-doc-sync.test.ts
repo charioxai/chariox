@@ -4,6 +4,7 @@ import test from "node:test"
 
 import {
   PERSON_DOC_RESOURCE,
+  readPersonDocResource,
   readPersonDocSynced,
   syncPersonDocRequest,
   validatePersonDocEntry,
@@ -19,7 +20,7 @@ const fixture = JSON.parse(
 ) as {
   readonly requests: readonly { readonly SyncPersonDoc: { readonly after: number; readonly entries: readonly unknown[] } }[]
   readonly responses: readonly { readonly PersonDocSynced: unknown }[]
-  readonly resource: { readonly resource: string }
+  readonly resources: readonly { readonly resource: string; readonly data: unknown }[]
 }
 
 test("a sync request is the kernel's SyncPersonDoc shape", () => {
@@ -31,7 +32,7 @@ test("a sync request is the kernel's SyncPersonDoc shape", () => {
     })
     assert.deepEqual(syncPersonDocRequest(wire.after, entries), { SyncPersonDoc: wire })
   }
-  assert.equal(fixture.resource.resource, PERSON_DOC_RESOURCE)
+  for (const { resource } of fixture.resources) assert.equal(resource, PERSON_DOC_RESOURCE)
 })
 
 test("a sync answer is read with every entry checked", () => {
@@ -44,4 +45,13 @@ test("a sync answer is read with every entry checked", () => {
     /entry 0 refused \(shape\)/,
   )
   assert.throws(() => readPersonDocSynced({ entries: [], sequence: -1 }), /sequence/)
+})
+
+test("the person_doc resource is read with its preview checked", () => {
+  const [plain, previewed] = fixture.resources.map(({ data }) => readPersonDocResource(data))
+  assert.deepEqual(plain, { sequence: 9, preview: null })
+  assert.deepEqual(previewed?.preview, { tokens: { accent: "#ff0000", "pane-keyword": "#123456" }, seconds: 20, ends_at_ms: 1764806520000, by: "designer" })
+  assert.throws(() => readPersonDocResource({ sequence: 1 }), /preview/)
+  assert.throws(() => readPersonDocResource({ sequence: 1, preview: { tokens: { accent: 1 }, seconds: 2, ends_at_ms: 3, by: "a" } }), /tokens/)
+  assert.throws(() => readPersonDocResource({ sequence: "1", preview: null }), /sequence/)
 })

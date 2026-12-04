@@ -1,0 +1,1432 @@
+{
+  "schema": 1,
+  "tokens": [
+    {
+      "name": "ink",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#25211f",
+      "description": "Text colour on every surface"
+    },
+    {
+      "name": "muted",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#685f58",
+      "description": "Secondary text: captions, metadata, hints"
+    },
+    {
+      "name": "paper",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#f8f7ef",
+      "description": "The shell's page and chrome background"
+    },
+    {
+      "name": "panel",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#fffef5",
+      "description": "Window, panel and pane background"
+    },
+    {
+      "name": "desktop",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#ffffeb",
+      "description": "The Desktop's background colour"
+    },
+    {
+      "name": "line",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#d5d0c9",
+      "description": "Hairlines and borders"
+    },
+    {
+      "name": "accent",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#75513c",
+      "description": "The accent: selection marks, focus, links"
+    },
+    {
+      "name": "on-accent",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#25211f",
+      "description": "Text drawn on the accent"
+    },
+    {
+      "name": "action-fill",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#25211f",
+      "description": "A primary button's fill"
+    },
+    {
+      "name": "action-label",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#fffef5",
+      "description": "A primary button's label"
+    },
+    {
+      "name": "warning",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#c2410c",
+      "description": "Warnings and cautions"
+    },
+    {
+      "name": "surface-selected",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#eee5dc",
+      "description": "A selected row or item"
+    },
+    {
+      "name": "status-idle",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#38a970",
+      "description": "An agent that finished (idle) and success marks"
+    },
+    {
+      "name": "status-unread",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#438bd3",
+      "description": "An agent with unread output"
+    },
+    {
+      "name": "status-waiting",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#e0872a",
+      "description": "An agent that waits (a timer or a reply)"
+    },
+    {
+      "name": "danger",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#c64840",
+      "description": "Errors and destructive actions"
+    },
+    {
+      "name": "terminal-prompt",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "#c7538d",
+      "description": "The prompt's mark in terminals and the composer"
+    },
+    {
+      "name": "pink",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "var(--accent)",
+      "description": "The pill accent of the Original theme"
+    },
+    {
+      "name": "pink-strong",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "var(--accent)",
+      "description": "The stronger pill accent"
+    },
+    {
+      "name": "pink-soft",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "var(--surface-selected)",
+      "description": "The soft pill background"
+    },
+    {
+      "name": "accent-soft",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "var(--surface-selected)",
+      "description": "A soft accent background (follows the selected surface)"
+    },
+    {
+      "name": "surface-hover",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "color-mix(in srgb, var(--panel) 78%, var(--surface-selected))",
+      "description": "A row or control under the pointer"
+    },
+    {
+      "name": "chrome",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "var(--paper)",
+      "description": "The top bar and other chrome"
+    },
+    {
+      "name": "frame-surface",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "var(--panel)",
+      "description": "A window frame's background"
+    },
+    {
+      "name": "window-header-surface",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "var(--panel)",
+      "description": "A window header's background"
+    },
+    {
+      "name": "room",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "var(--paper)",
+      "description": "A Room window's background"
+    },
+    {
+      "name": "room-panel",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "var(--panel)",
+      "description": "A Room window's side panels"
+    },
+    {
+      "name": "page",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "var(--paper)",
+      "description": "The page behind the shell"
+    },
+    {
+      "name": "text",
+      "layer": "global",
+      "service": null,
+      "type": "colour",
+      "default": "var(--ink)",
+      "description": "The page's text colour"
+    },
+    {
+      "name": "ui-font",
+      "layer": "global",
+      "service": null,
+      "type": "font",
+      "default": "\"Instrument Sans\", \"Avenir Next\", sans-serif",
+      "description": "The UI's font family"
+    },
+    {
+      "name": "ui-text",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "13px",
+      "description": "The text size of everything but sub text (UI rule 7)"
+    },
+    {
+      "name": "ui-text-small",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "11px",
+      "description": "Sub text: secondary lines, captions, counts"
+    },
+    {
+      "name": "top-h",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "34px",
+      "description": "Height of the top bar"
+    },
+    {
+      "name": "system-row-h",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "var(--top-h)",
+      "description": "Height of the system row (the top bar; 0 when it hides)"
+    },
+    {
+      "name": "prompt-h",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "76px",
+      "description": "Height of the prompt bar"
+    },
+    {
+      "name": "prompt-overlay-extra",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "0px",
+      "description": "Extra height the prompt overlay takes"
+    },
+    {
+      "name": "density-row",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "29px",
+      "description": "A list row's height"
+    },
+    {
+      "name": "density-row-compact",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "26px",
+      "description": "A compact list row's height"
+    },
+    {
+      "name": "density-pad-block",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "2px",
+      "description": "A row's vertical padding"
+    },
+    {
+      "name": "density-pad-inline",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "5px",
+      "description": "A row's horizontal padding"
+    },
+    {
+      "name": "density-gap",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "8px",
+      "description": "Gap between items in a row"
+    },
+    {
+      "name": "density-radius",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "6px",
+      "description": "Corner radius of rows and controls"
+    },
+    {
+      "name": "agent-pane-radius",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "8px",
+      "description": "Corner radius of the agent pane"
+    },
+    {
+      "name": "nav-section-height",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "20px",
+      "description": "Height of a navigation section title"
+    },
+    {
+      "name": "nav-icon-size",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "17px",
+      "description": "Navigation icon size"
+    },
+    {
+      "name": "nav-compact-icon-size",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "15px",
+      "description": "Navigation icon size when compact"
+    },
+    {
+      "name": "room-panel-w",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "180px",
+      "description": "Width of a Room's side panel"
+    },
+    {
+      "name": "workflow-panel-w",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "148px",
+      "description": "Width of the Workflows side panel"
+    },
+    {
+      "name": "workflow-settings-width",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "324px",
+      "description": "Width of the workflow settings panel"
+    },
+    {
+      "name": "tooltip-offset",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "5px",
+      "description": "Distance of a tooltip from its control"
+    },
+    {
+      "name": "tooltip-radius",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "5px",
+      "description": "A tooltip's corner radius"
+    },
+    {
+      "name": "tooltip-pad-block",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "4px",
+      "description": "A tooltip's vertical padding"
+    },
+    {
+      "name": "tooltip-pad-inline",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "7px",
+      "description": "A tooltip's horizontal padding"
+    },
+    {
+      "name": "text-fade-width",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "12px",
+      "description": "Width of the fade at the end of cut-off text"
+    },
+    {
+      "name": "overlay-scrollbar-gutter",
+      "layer": "global",
+      "service": null,
+      "type": "length",
+      "default": "12px",
+      "description": "Room kept for overlay scrollbars"
+    },
+    {
+      "name": "rule",
+      "layer": "global",
+      "service": null,
+      "type": "border",
+      "default": "1px solid var(--line)",
+      "description": "A divider line (width, style, colour)"
+    },
+    {
+      "name": "window-shadow",
+      "layer": "global",
+      "service": null,
+      "type": "shadow",
+      "default": "0 8px 20px rgba(37, 33, 31, 0.11)",
+      "description": "A window's shadow"
+    },
+    {
+      "name": "desk-slide-duration",
+      "layer": "global",
+      "service": null,
+      "type": "duration",
+      "default": "260ms",
+      "description": "How long the Desk slides between Desks"
+    },
+    {
+      "name": "pane-surface",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "var(--panel)",
+      "description": "A pane's background"
+    },
+    {
+      "name": "pane-terminal-surface",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "var(--panel)",
+      "description": "A terminal pane's background"
+    },
+    {
+      "name": "pane-active-surface",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "var(--surface-hover)",
+      "description": "The active pane's background"
+    },
+    {
+      "name": "pane-active-header-surface",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "var(--surface-selected)",
+      "description": "The active pane's header background"
+    },
+    {
+      "name": "pane-focus-border",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "var(--accent)",
+      "description": "The focused pane's border"
+    },
+    {
+      "name": "pane-prompt-surface",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "color-mix(in srgb, var(--panel) 62%, var(--surface-selected))",
+      "description": "A pane's prompt area background"
+    },
+    {
+      "name": "pane-active-shadow-deep",
+      "layer": "service",
+      "service": "panes",
+      "type": "percentage",
+      "default": "32%",
+      "description": "Strength of the active pane's deep shadow"
+    },
+    {
+      "name": "pane-active-shadow-side",
+      "layer": "service",
+      "service": "panes",
+      "type": "percentage",
+      "default": "18%",
+      "description": "Strength of the active pane's side shadow"
+    },
+    {
+      "name": "pane-active-shadow-lift",
+      "layer": "service",
+      "service": "panes",
+      "type": "percentage",
+      "default": "82%",
+      "description": "Strength of the active pane's lift"
+    },
+    {
+      "name": "pane-active-shadow-edge",
+      "layer": "service",
+      "service": "panes",
+      "type": "percentage",
+      "default": "28%",
+      "description": "Strength of the active pane's edge line"
+    },
+    {
+      "name": "pane-keyword",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "#75513c",
+      "description": "Code: keywords"
+    },
+    {
+      "name": "pane-string",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "#306d4c",
+      "description": "Code: strings"
+    },
+    {
+      "name": "pane-number",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "#9a456e",
+      "description": "Code: numbers"
+    },
+    {
+      "name": "pane-type",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "#386592",
+      "description": "Code: types"
+    },
+    {
+      "name": "pane-comment",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "#68615a",
+      "description": "Code: comments"
+    },
+    {
+      "name": "pane-ansi-black",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "var(--pane-comment)",
+      "description": "Terminal colour 0 (black)"
+    },
+    {
+      "name": "pane-ansi-red",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "#a64039",
+      "description": "Terminal colour 1 (red)"
+    },
+    {
+      "name": "pane-ansi-green",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "var(--pane-string)",
+      "description": "Terminal colour 2 (green)"
+    },
+    {
+      "name": "pane-ansi-yellow",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "#7b5d2e",
+      "description": "Terminal colour 3 (yellow)"
+    },
+    {
+      "name": "pane-ansi-blue",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "#386592",
+      "description": "Terminal colour 4 (blue)"
+    },
+    {
+      "name": "pane-ansi-magenta",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "#9a456e",
+      "description": "Terminal colour 5 (magenta)"
+    },
+    {
+      "name": "pane-ansi-cyan",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "#316b6c",
+      "description": "Terminal colour 6 (cyan)"
+    },
+    {
+      "name": "pane-ansi-white",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "var(--ink)",
+      "description": "Terminal colour 7 (white)"
+    },
+    {
+      "name": "pane-link",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "var(--pane-ansi-blue)",
+      "description": "Links in panes"
+    },
+    {
+      "name": "pane-added",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "var(--pane-ansi-green)",
+      "description": "Added lines in a diff"
+    },
+    {
+      "name": "pane-removed",
+      "layer": "service",
+      "service": "panes",
+      "type": "colour",
+      "default": "var(--pane-ansi-red)",
+      "description": "Removed lines in a diff"
+    },
+    {
+      "name": "ap-text",
+      "layer": "service",
+      "service": "agent-pane",
+      "type": "length",
+      "default": "15px",
+      "description": "Agent pane: reading text size"
+    },
+    {
+      "name": "ap-small",
+      "layer": "service",
+      "service": "agent-pane",
+      "type": "length",
+      "default": "13px",
+      "description": "Agent pane: the work's text size (notes, thoughts, tables, cards)"
+    },
+    {
+      "name": "ap-meta",
+      "layer": "service",
+      "service": "agent-pane",
+      "type": "length",
+      "default": "12px",
+      "description": "Agent pane: metadata size"
+    },
+    {
+      "name": "ap-code-size",
+      "layer": "service",
+      "service": "agent-pane",
+      "type": "length",
+      "default": "var(--ap-meta)",
+      "description": "Agent pane: code size"
+    },
+    {
+      "name": "ap-chrome",
+      "layer": "service",
+      "service": "agent-pane",
+      "type": "length",
+      "default": "11px",
+      "description": "Agent pane: its frame's text size (header, status lines)"
+    },
+    {
+      "name": "ap-chrome-small",
+      "layer": "service",
+      "service": "agent-pane",
+      "type": "length",
+      "default": "9px",
+      "description": "Agent pane: its smallest text"
+    },
+    {
+      "name": "ap-kind",
+      "layer": "service",
+      "service": "agent-pane",
+      "type": "length",
+      "default": "10px",
+      "description": "Agent pane: a work stripe's kind label"
+    },
+    {
+      "name": "ap-gap",
+      "layer": "service",
+      "service": "agent-pane",
+      "type": "length",
+      "default": "12px",
+      "description": "Agent pane: space between blocks (half a reading line)"
+    },
+    {
+      "name": "ap-gap-small",
+      "layer": "service",
+      "service": "agent-pane",
+      "type": "length",
+      "default": "4px",
+      "description": "Agent pane: space between lines in a block"
+    },
+    {
+      "name": "ap-icon",
+      "layer": "service",
+      "service": "agent-pane",
+      "type": "length",
+      "default": "12px",
+      "description": "Agent pane: icon size in a row"
+    },
+    {
+      "name": "ap-shimmer-duration",
+      "layer": "service",
+      "service": "agent-pane",
+      "type": "duration",
+      "default": "4s",
+      "description": "Agent pane: one pass of the light over a running line"
+    }
+  ],
+  "layers": {
+    "z-raised": 1,
+    "z-overlay": 5,
+    "z-sidebar": 10,
+    "z-dropdown": 20,
+    "z-modal": 50,
+    "z-toast": 100
+  },
+  "services": {
+    "panes": "pane-",
+    "agent-pane": "ap-"
+  },
+  "themes": [
+    {
+      "schema": 1,
+      "id": "original",
+      "name": "Original",
+      "base": "light",
+      "tokens": {
+        "global": {
+          "ink": "#25211f",
+          "muted": "#685f58",
+          "paper": "#f8f7ef",
+          "panel": "#fffef5",
+          "desktop": "#ffffeb",
+          "line": "#d5d0c9",
+          "accent": "#75513c",
+          "on-accent": "#25211f",
+          "action-fill": "#25211f",
+          "action-label": "#fffef5",
+          "warning": "#c2410c",
+          "surface-selected": "#eee5dc",
+          "status-idle": "#38a970",
+          "status-unread": "#438bd3",
+          "danger": "#c64840",
+          "terminal-prompt": "#c7538d",
+          "pink": "#f0a7cf",
+          "pink-strong": "#eb92c4",
+          "pink-soft": "#f8e5f0"
+        },
+        "services": {
+          "panes": {
+            "keyword": "#75513c",
+            "string": "#306d4c",
+            "number": "#9a456e",
+            "type": "#386592",
+            "comment": "#68615a",
+            "ansi-red": "#a64039",
+            "ansi-yellow": "#7b5d2e",
+            "ansi-blue": "#386592",
+            "ansi-magenta": "#9a456e",
+            "ansi-cyan": "#316b6c",
+            "link": "#75513c"
+          }
+        }
+      }
+    },
+    {
+      "schema": 1,
+      "id": "neutral",
+      "name": "Neutral",
+      "base": "light",
+      "tokens": {
+        "global": {
+          "ink": "#24272a",
+          "muted": "#5c6164",
+          "paper": "#ffffff",
+          "panel": "#f3f3f5",
+          "desktop": "#ffffff",
+          "line": "#cfd1d4",
+          "accent": "#555b60",
+          "on-accent": "#ffffff",
+          "action-fill": "#24272a",
+          "action-label": "#f3f3f5",
+          "warning": "#c2410c",
+          "surface-selected": "#dcdde0",
+          "status-idle": "#38a970",
+          "status-unread": "#438bd3",
+          "danger": "#c64840",
+          "terminal-prompt": "#666b6f"
+        },
+        "services": {
+          "panes": {
+            "keyword": "#555b60",
+            "string": "#2e654c",
+            "number": "#585d61",
+            "type": "#355f89",
+            "comment": "#585d60",
+            "ansi-red": "#9a3f3a",
+            "ansi-yellow": "#6e5a29",
+            "ansi-blue": "#355f89",
+            "ansi-magenta": "#824875",
+            "ansi-cyan": "#2c6467",
+            "link": "#555b60"
+          }
+        }
+      }
+    },
+    {
+      "schema": 1,
+      "id": "catppuccin-latte",
+      "name": "Catppuccin Latte",
+      "base": "light",
+      "tokens": {
+        "global": {
+          "ink": "#4c4f69",
+          "muted": "#53566f",
+          "paper": "#eff1f5",
+          "panel": "#e6e9ef",
+          "desktop": "#eff1f5",
+          "line": "#bcc0cc",
+          "accent": "#1e66f5",
+          "on-accent": "#ffffff",
+          "action-fill": "#4c4f69",
+          "action-label": "#e6e9ef",
+          "warning": "#a84300",
+          "surface-selected": "#ccd0da",
+          "status-idle": "#40a02b",
+          "status-unread": "#1e66f5",
+          "danger": "#d20f39",
+          "terminal-prompt": "#8839ef"
+        },
+        "services": {
+          "panes": {
+            "keyword": "#614798",
+            "string": "#4b5862",
+            "number": "#61525e",
+            "type": "#46576f",
+            "comment": "#52546d",
+            "ansi-red": "#9f274b",
+            "ansi-yellow": "#585463",
+            "ansi-blue": "#415489",
+            "ansi-magenta": "#595271",
+            "ansi-cyan": "#465774"
+          }
+        }
+      }
+    },
+    {
+      "schema": 1,
+      "id": "catppuccin-mocha",
+      "name": "Catppuccin Mocha",
+      "base": "dark",
+      "tokens": {
+        "global": {
+          "ink": "#cdd6f4",
+          "muted": "#a6adc8",
+          "paper": "#181825",
+          "panel": "#242438",
+          "desktop": "#11111b",
+          "line": "#45475a",
+          "accent": "#b4befe",
+          "on-accent": "#181825",
+          "action-fill": "#cba6f7",
+          "action-label": "#181825",
+          "warning": "#f9e2af",
+          "surface-selected": "#383a4c",
+          "status-idle": "#a6e3a1",
+          "status-unread": "#89b4fa",
+          "danger": "#f38ba8",
+          "terminal-prompt": "#f5c2e7"
+        },
+        "services": {
+          "panes": {
+            "keyword": "#cba6f7",
+            "string": "#a6e3a1",
+            "number": "#fab387",
+            "type": "#89dceb",
+            "comment": "#a6adc8",
+            "ansi-red": "#f38ba8",
+            "ansi-yellow": "#f9e2af",
+            "ansi-blue": "#89b4fa",
+            "ansi-magenta": "#f5c2e7",
+            "ansi-cyan": "#94e2d5"
+          }
+        }
+      }
+    },
+    {
+      "schema": 1,
+      "id": "tokyonight",
+      "name": "Tokyo Night",
+      "base": "dark",
+      "tokens": {
+        "global": {
+          "ink": "#c0caf5",
+          "muted": "#a9b1d6",
+          "paper": "#1a1b26",
+          "panel": "#24283b",
+          "desktop": "#16161e",
+          "line": "#3b4261",
+          "accent": "#7aa2f7",
+          "on-accent": "#16161e",
+          "action-fill": "#7aa2f7",
+          "action-label": "#1a1b26",
+          "warning": "#e0af68",
+          "surface-selected": "#292e42",
+          "status-idle": "#9ece6a",
+          "status-unread": "#7dcfff",
+          "danger": "#f7768e",
+          "terminal-prompt": "#bb9af7"
+        },
+        "services": {
+          "panes": {
+            "keyword": "#bb9af7",
+            "string": "#9ece6a",
+            "number": "#ff9e64",
+            "type": "#7dcfff",
+            "comment": "#a9b1d6",
+            "ansi-red": "#ea8aa7",
+            "ansi-yellow": "#e0af68",
+            "ansi-blue": "#80a6f7",
+            "ansi-magenta": "#bb9af7",
+            "ansi-cyan": "#7dcfff"
+          }
+        }
+      }
+    },
+    {
+      "schema": 1,
+      "id": "gruvbox",
+      "name": "Gruvbox",
+      "base": "dark",
+      "tokens": {
+        "global": {
+          "ink": "#ebdbb2",
+          "muted": "#bdae93",
+          "paper": "#282828",
+          "panel": "#32302f",
+          "desktop": "#1d2021",
+          "line": "#504945",
+          "accent": "#83a598",
+          "on-accent": "#1d2021",
+          "action-fill": "#fabd2f",
+          "action-label": "#282828",
+          "warning": "#fabd2f",
+          "surface-selected": "#3c3836",
+          "status-idle": "#b8bb26",
+          "status-unread": "#83a598",
+          "danger": "#fb4934",
+          "terminal-prompt": "#d3869b"
+        },
+        "services": {
+          "panes": {
+            "keyword": "#f29979",
+            "string": "#b8bb26",
+            "number": "#dba1a2",
+            "type": "#fabd2f",
+            "comment": "#bdae93",
+            "ansi-red": "#f29979",
+            "ansi-yellow": "#fabd2f",
+            "ansi-blue": "#a1b5a0",
+            "ansi-magenta": "#dba1a2",
+            "ansi-cyan": "#8ec07c"
+          }
+        }
+      }
+    },
+    {
+      "schema": 1,
+      "id": "nord",
+      "name": "Nord",
+      "base": "dark",
+      "tokens": {
+        "global": {
+          "ink": "#eceff4",
+          "muted": "#d8dee9",
+          "paper": "#2e3440",
+          "panel": "#3b4252",
+          "desktop": "#242933",
+          "line": "#4c566a",
+          "accent": "#88c0d0",
+          "on-accent": "#2e3440",
+          "action-fill": "#88c0d0",
+          "action-label": "#2e3440",
+          "warning": "#ebcb8b",
+          "surface-selected": "#434c5e",
+          "status-idle": "#a3be8c",
+          "status-unread": "#81a1c1",
+          "danger": "#bf616a",
+          "terminal-prompt": "#b48ead"
+        },
+        "services": {
+          "panes": {
+            "keyword": "#b9cadc",
+            "string": "#bbceae",
+            "number": "#d3c3d4",
+            "type": "#b0cecf",
+            "comment": "#d8dee9",
+            "ansi-red": "#dec2c8",
+            "ansi-yellow": "#ebcb8b",
+            "ansi-blue": "#b9cadc",
+            "ansi-magenta": "#d3c3d4",
+            "ansi-cyan": "#a7cfdb"
+          }
+        }
+      }
+    },
+    {
+      "schema": 1,
+      "id": "dracula",
+      "name": "Dracula",
+      "base": "dark",
+      "tokens": {
+        "global": {
+          "ink": "#f8f8f2",
+          "muted": "#c7c7d4",
+          "paper": "#282a36",
+          "panel": "#343746",
+          "desktop": "#21222c",
+          "line": "#55576a",
+          "accent": "#bd93f9",
+          "on-accent": "#282a36",
+          "action-fill": "#bd93f9",
+          "action-label": "#282a36",
+          "warning": "#f1fa8c",
+          "surface-selected": "#44475a",
+          "status-idle": "#50fa7b",
+          "status-unread": "#8be9fd",
+          "danger": "#ff5555",
+          "terminal-prompt": "#ff79c6"
+        },
+        "services": {
+          "panes": {
+            "keyword": "#fd9ad1",
+            "string": "#f1fa8c",
+            "number": "#cbabf7",
+            "type": "#8be9fd",
+            "comment": "#c7c7d4",
+            "ansi-red": "#fca29f",
+            "ansi-yellow": "#f1fa8c",
+            "ansi-blue": "#cbabf7",
+            "ansi-magenta": "#fd9ad1",
+            "ansi-cyan": "#8be9fd",
+            "ansi-green": "#50fa7b"
+          }
+        }
+      }
+    }
+  ],
+  "default_theme": "original",
+  "reset": {
+    "light": "original",
+    "dark": "catppuccin-mocha"
+  },
+  "value_checks": [
+    {
+      "type": "colour",
+      "value": "#fff",
+      "fits": true
+    },
+    {
+      "type": "colour",
+      "value": "#FFFF",
+      "fits": true
+    },
+    {
+      "type": "colour",
+      "value": "#7aa2f7",
+      "fits": true
+    },
+    {
+      "type": "colour",
+      "value": "#7aa2f7cc",
+      "fits": true
+    },
+    {
+      "type": "colour",
+      "value": "#12345",
+      "fits": false
+    },
+    {
+      "type": "colour",
+      "value": "rgb(0 0 0 / 40%)",
+      "fits": true
+    },
+    {
+      "type": "colour",
+      "value": "rgba(1, 2, 3, 0.5)",
+      "fits": true
+    },
+    {
+      "type": "colour",
+      "value": "hsl(120deg 50% 50%)",
+      "fits": true
+    },
+    {
+      "type": "colour",
+      "value": "oklch(0.7 0.1 250)",
+      "fits": true
+    },
+    {
+      "type": "colour",
+      "value": "transparent",
+      "fits": true
+    },
+    {
+      "type": "colour",
+      "value": "currentColor",
+      "fits": true
+    },
+    {
+      "type": "colour",
+      "value": "red",
+      "fits": false
+    },
+    {
+      "type": "colour",
+      "value": "url(https://example.com/x.png)",
+      "fits": false
+    },
+    {
+      "type": "colour",
+      "value": "var(--accent)",
+      "fits": false
+    },
+    {
+      "type": "colour",
+      "value": "12px",
+      "fits": false
+    },
+    {
+      "type": "colour",
+      "value": "",
+      "fits": false
+    },
+    {
+      "type": "colour",
+      "value": " #fff ",
+      "fits": true
+    },
+    {
+      "type": "length",
+      "value": "0",
+      "fits": true
+    },
+    {
+      "type": "length",
+      "value": "13px",
+      "fits": true
+    },
+    {
+      "type": "length",
+      "value": "-2.5rem",
+      "fits": true
+    },
+    {
+      "type": "length",
+      "value": ".5em",
+      "fits": true
+    },
+    {
+      "type": "length",
+      "value": "100%",
+      "fits": true
+    },
+    {
+      "type": "length",
+      "value": "10vh",
+      "fits": true
+    },
+    {
+      "type": "length",
+      "value": "2pt",
+      "fits": true
+    },
+    {
+      "type": "length",
+      "value": "12",
+      "fits": false
+    },
+    {
+      "type": "length",
+      "value": "12 px",
+      "fits": false
+    },
+    {
+      "type": "length",
+      "value": "calc(1px + 2px)",
+      "fits": false
+    },
+    {
+      "type": "length",
+      "value": "auto",
+      "fits": false
+    },
+    {
+      "type": "length",
+      "value": "1e3px",
+      "fits": false
+    },
+    {
+      "type": "percentage",
+      "value": "32%",
+      "fits": true
+    },
+    {
+      "type": "percentage",
+      "value": "-5%",
+      "fits": true
+    },
+    {
+      "type": "percentage",
+      "value": "0.5%",
+      "fits": true
+    },
+    {
+      "type": "percentage",
+      "value": "32",
+      "fits": false
+    },
+    {
+      "type": "percentage",
+      "value": "32 %",
+      "fits": false
+    },
+    {
+      "type": "percentage",
+      "value": "50px",
+      "fits": false
+    },
+    {
+      "type": "duration",
+      "value": "260ms",
+      "fits": true
+    },
+    {
+      "type": "duration",
+      "value": "4s",
+      "fits": true
+    },
+    {
+      "type": "duration",
+      "value": "0.2s",
+      "fits": true
+    },
+    {
+      "type": "duration",
+      "value": ".5s",
+      "fits": true
+    },
+    {
+      "type": "duration",
+      "value": "260",
+      "fits": false
+    },
+    {
+      "type": "duration",
+      "value": "2min",
+      "fits": false
+    },
+    {
+      "type": "duration",
+      "value": "1h",
+      "fits": false
+    },
+    {
+      "type": "font",
+      "value": "\"Instrument Sans\", \"Avenir Next\", sans-serif",
+      "fits": true
+    },
+    {
+      "type": "font",
+      "value": "Inter",
+      "fits": true
+    },
+    {
+      "type": "font",
+      "value": "'JetBrains Mono', monospace",
+      "fits": true
+    },
+    {
+      "type": "font",
+      "value": "system-ui",
+      "fits": true
+    },
+    {
+      "type": "font",
+      "value": "\"Inter\", system-ui",
+      "fits": true
+    },
+    {
+      "type": "font",
+      "value": "url(x.woff2)",
+      "fits": false
+    },
+    {
+      "type": "font",
+      "value": "\"Bad\\\"Quote\"",
+      "fits": false
+    },
+    {
+      "type": "font",
+      "value": "",
+      "fits": false
+    },
+    {
+      "type": "font",
+      "value": "1Font",
+      "fits": false
+    },
+    {
+      "type": "shadow",
+      "value": "none",
+      "fits": true
+    },
+    {
+      "type": "shadow",
+      "value": "0 8px 20px rgba(37, 33, 31, 0.11)",
+      "fits": true
+    },
+    {
+      "type": "shadow",
+      "value": "0 8px 20px rgb(0 0 0 / 40%), inset 0 0 0 1px #fff",
+      "fits": true
+    },
+    {
+      "type": "shadow",
+      "value": "inset 0 0 0 1px var(--line)",
+      "fits": false
+    },
+    {
+      "type": "shadow",
+      "value": "0 0 0 1px url(x)",
+      "fits": false
+    },
+    {
+      "type": "shadow",
+      "value": "",
+      "fits": false
+    },
+    {
+      "type": "border",
+      "value": "1px solid var(--line)",
+      "fits": false
+    },
+    {
+      "type": "border",
+      "value": "1px solid #d5d0c9",
+      "fits": true
+    },
+    {
+      "type": "border",
+      "value": "2px dashed #123",
+      "fits": true
+    },
+    {
+      "type": "border",
+      "value": "none",
+      "fits": true
+    },
+    {
+      "type": "border",
+      "value": "0",
+      "fits": true
+    },
+    {
+      "type": "border",
+      "value": "1px wavy #000",
+      "fits": false
+    },
+    {
+      "type": "border",
+      "value": "",
+      "fits": false
+    }
+  ]
+}

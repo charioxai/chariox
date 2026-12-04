@@ -7,6 +7,7 @@ pub mod agent_move;
 mod agent_release_notes;
 pub(crate) mod agent_temp;
 pub mod app;
+pub(crate) mod appearance;
 pub mod artifacts;
 pub mod attachment;
 pub(crate) mod blocking_io;

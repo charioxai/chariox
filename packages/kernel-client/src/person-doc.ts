@@ -30,7 +30,10 @@ export {
   PERSON_DOC_ENTRY_REFUSED,
   PERSON_DOC_NOT_OWNER,
   PERSON_DOC_RESOURCE,
+  readPersonDocResource,
   readPersonDocSynced,
   syncPersonDocRequest,
+  type PersonDocPreview,
+  type PersonDocResourceData,
   type PersonDocSynced,
 } from "./person-doc-sync.js"

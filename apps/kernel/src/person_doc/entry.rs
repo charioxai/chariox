@@ -155,6 +155,31 @@ impl Entry {
         &self.stamp
     }
 
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// "you" or the name of the agent that wrote it.
+    pub fn by(&self) -> &str {
+        &self.by
+    }
+
+    pub fn op(&self) -> &'static str {
+        match self.change {
+            Change::Set(_) => "set",
+            Change::Add => "add",
+            Change::Remove(_) => "remove",
+        }
+    }
+
+    /// The value a set wrote (`Value::Null` clears); `None` for an add or a remove.
+    pub fn written(&self) -> Option<&Value> {
+        match &self.change {
+            Change::Set(value) => Some(value),
+            Change::Add | Change::Remove(_) => None,
+        }
+    }
+
     /// The entry as a client sends it, in its canonical form.
     pub fn to_json(&self) -> Value {
         serde_json::from_str(&self.canonical_json()).expect("canonical JSON is JSON")

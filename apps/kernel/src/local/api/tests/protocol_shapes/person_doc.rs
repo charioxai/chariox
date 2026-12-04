@@ -1,6 +1,6 @@
 //! Local 1024: the person document's sync (docs/PROTOCOL.md, "The person document"): one
 //! request carries entries both ways; the `person_doc` kernel resource carries the kernel's
-//! sequence as its revision.
+//! sequence and the appearance preview an agent shows; the agents' appearance tools.
 use crate::local::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -10,7 +10,7 @@ fn person_doc_1024_snapshot_and_hash() {
     let bytes = include_bytes!("person-doc-1024.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "d5caf89339fcdf878cb4019fe0204620feb75971daec12df6115cf1e6f5e88e2"
+        "ff14b81dee0b7b81e2bd40090c1ff2dfd0388e8c7e89030243685da7f80d15a1"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -22,11 +22,27 @@ fn person_doc_1024_snapshot_and_hash() {
         let parsed: LocalDaemonResponse = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), *wire);
     }
-    let resource = &fixture["resource"];
+    let resources = fixture["resources"].as_array().unwrap();
+    assert_eq!(resources[0]["data"]["preview"], serde_json::Value::Null);
+    let preview = crate::appearance::Preview {
+        tokens: [("accent", "#ff0000"), ("pane-keyword", "#123456")]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+        seconds: 20,
+        ends_at_ms: 1_764_806_520_000,
+        by: "designer".into(),
+    };
     assert_eq!(
-        resource["revision"],
-        resource["data"]["sequence"].to_string()
+        serde_json::to_value(preview).unwrap(),
+        resources[1]["data"]["preview"]
     );
+    let tools: Vec<serde_json::Value> =
+        crate::runtime::state::appearance_tools::appearance_tool_specs()
+            .into_iter()
+            .map(|spec| json!({"name": spec.name, "input_schema": spec.input_schema}))
+            .collect();
+    assert_eq!(json!(tools), fixture["agent_tools"]);
     // A sync names its cursor and its entries; the kernel keeps nothing else about the client.
     for forged in [
         json!({"SyncPersonDoc":{"entries":[]}}),

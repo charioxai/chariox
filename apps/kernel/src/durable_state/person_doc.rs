@@ -4,6 +4,11 @@
 //! keeps its cursor per kernel, so nothing here names a client. A merge and
 //! its answer run in one transaction on the sole writer, so an answer's
 //! sequence covers exactly the entries it reports.
+//!
+//! This copy also writes entries of its own, for the owner's agents
+//! (`chariox.appearance_*`): it stamps them with its replica id, made once
+//! when the store is first opened, and keeps each agent's last change so the
+//! agent can undo it after a restart.
 use std::collections::BTreeSet;
 use std::sync::mpsc;
 
@@ -19,8 +24,22 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             sequence INTEGER PRIMARY KEY AUTOINCREMENT,
             stamp TEXT NOT NULL UNIQUE,
             entry_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS person_doc_replica (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            replica TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS person_doc_agent_changes (
+            agent_id TEXT PRIMARY KEY,
+            change_json TEXT NOT NULL
         );",
-    )
+    )?;
+    // Random, so it names no machine; kept, so this copy's stamps never collide with its own earlier ones.
+    connection.execute(
+        "INSERT OR IGNORE INTO person_doc_replica (id, replica) VALUES (1, ?1)",
+        params![format!("{:016x}", rand::random::<u64>())],
+    )?;
+    Ok(())
 }
 
 /// What one merge stored and what the caller had not seen.
@@ -34,15 +53,40 @@ pub(crate) struct PersonDocMerged {
     pub(crate) sequence: u64,
 }
 
-pub(super) struct PersonDocMergeRequest {
-    after: u64,
-    entries: Vec<Entry>,
-    response: mpsc::Sender<Result<PersonDocMerged, String>>,
+/// What an agent's appearance tool needs of this copy before it writes.
+#[derive(Debug)]
+pub(crate) struct PersonDocAgentView {
+    /// Every entry this copy holds, in sequence order.
+    pub(crate) entries: Vec<Entry>,
+    /// This copy's replica id, for the stamps of the entries it writes.
+    pub(crate) replica: String,
+    /// The agent's last change as it was recorded, if it made one.
+    pub(crate) last_change: Option<String>,
 }
 
-impl std::fmt::Debug for PersonDocMergeRequest {
+/// An agent's change: kept as its last change (`Some`), or its record dropped (`None`, after an undo).
+#[derive(Debug)]
+pub(crate) struct AgentChange {
+    pub(crate) agent_id: String,
+    pub(crate) record: Option<String>,
+}
+
+pub(super) enum PersonDocRequest {
+    Merge {
+        after: u64,
+        entries: Vec<Entry>,
+        agent_change: Option<AgentChange>,
+        response: mpsc::Sender<Result<PersonDocMerged, String>>,
+    },
+    AgentView {
+        agent_id: String,
+        response: mpsc::Sender<Result<PersonDocAgentView, String>>,
+    },
+}
+
+impl std::fmt::Debug for PersonDocRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("PersonDocMergeRequest(..)")
+        formatter.write_str("PersonDocRequest(..)")
     }
 }
 
@@ -54,13 +98,32 @@ impl DurableKernelStateStore {
         &self,
         after: u64,
         entries: Vec<Entry>,
+        agent_change: Option<AgentChange>,
     ) -> Result<PersonDocMerged, DaemonError> {
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::PersonDoc(Box::new(
-                PersonDocMergeRequest {
+                PersonDocRequest::Merge {
                     after,
                     entries,
+                    agent_change,
+                    response,
+                },
+            )))?;
+        super::await_writer_response(receiver)
+            .map_err(|error| state_error(error.to_string()))?
+            .map_err(state_error)
+    }
+
+    pub(crate) fn person_doc_agent_view(
+        &self,
+        agent_id: &str,
+    ) -> Result<PersonDocAgentView, DaemonError> {
+        let (response, receiver) = mpsc::channel();
+        self.writer
+            .enqueue(DurableWriterRequest::PersonDoc(Box::new(
+                PersonDocRequest::AgentView {
+                    agent_id: agent_id.to_owned(),
                     response,
                 },
             )))?;
@@ -70,15 +133,77 @@ impl DurableKernelStateStore {
     }
 }
 
-pub(super) fn execute(connection: &mut Connection, request: PersonDocMergeRequest) {
-    let result = (|| {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let merged = merge_and_read(&transaction, request.after, &request.entries)?;
-        transaction.commit()?;
-        Ok(merged)
-    })()
-    .map_err(|error: StoreError| error.0);
-    let _ = request.response.send(result);
+pub(super) fn execute(connection: &mut Connection, request: PersonDocRequest) {
+    match request {
+        PersonDocRequest::Merge {
+            after,
+            entries,
+            agent_change,
+            response,
+        } => {
+            let result = (|| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let merged = merge_and_read(&transaction, after, &entries)?;
+                if let Some(change) = agent_change {
+                    record_agent_change(&transaction, &change)?;
+                }
+                transaction.commit()?;
+                Ok(merged)
+            })()
+            .map_err(|error: StoreError| error.0);
+            let _ = response.send(result);
+        }
+        PersonDocRequest::AgentView { agent_id, response } => {
+            let result = agent_view(connection, &agent_id).map_err(|error| error.0);
+            let _ = response.send(result);
+        }
+    }
+}
+
+fn record_agent_change(
+    transaction: &Transaction<'_>,
+    change: &AgentChange,
+) -> Result<(), StoreError> {
+    match &change.record {
+        Some(record) => transaction.execute(
+            "INSERT INTO person_doc_agent_changes (agent_id, change_json) VALUES (?1, ?2)
+             ON CONFLICT(agent_id) DO UPDATE SET change_json = excluded.change_json",
+            params![change.agent_id, record],
+        )?,
+        None => transaction.execute(
+            "DELETE FROM person_doc_agent_changes WHERE agent_id = ?1",
+            params![change.agent_id],
+        )?,
+    };
+    Ok(())
+}
+
+fn agent_view(connection: &Connection, agent_id: &str) -> Result<PersonDocAgentView, StoreError> {
+    let mut statement =
+        connection.prepare("SELECT entry_json FROM person_doc_entries ORDER BY sequence")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut entries = Vec::new();
+    for row in rows {
+        entries.push(held_entry(&row?)?);
+    }
+    let replica = connection.query_row(
+        "SELECT replica FROM person_doc_replica WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let last_change = connection
+        .query_row(
+            "SELECT change_json FROM person_doc_agent_changes WHERE agent_id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(PersonDocAgentView {
+        entries,
+        replica,
+        last_change,
+    })
 }
 
 struct StoreError(String);
