@@ -127,4 +127,17 @@ mod tests {
         assert!(provider_descriptor_for_launch_id("dev-stub").is_none());
         assert!(provider_descriptor("claude-p").is_none());
     }
+
+    #[test]
+    fn every_provider_in_the_table_has_an_adapter_and_is_advertised() {
+        let registry = crate::provider::ProviderRegistry::new();
+        let advertised = registry.advertised_provider_ids();
+        for descriptor in &PROVIDERS {
+            assert!(registry.resolve(descriptor.id).is_some(), "{}", descriptor.id);
+            assert!(advertised.iter().any(|id| id == descriptor.id));
+            for variant in descriptor.launch_variants {
+                assert!(advertised.iter().any(|id| id == variant), "{variant}");
+            }
+        }
+    }
 }
