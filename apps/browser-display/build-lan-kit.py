@@ -65,7 +65,7 @@ loader=libs/'ld-linux-x86-64.so.2'
 if not loader.exists():raise SystemExit('MD-DISPLAY: loader missing')
 wrappers=kit/'runtime/bin';wrappers.mkdir()
 for name,program in [('node','node'),('python3','python/bin/python3')]+([('native-worker','native-worker')] if native_worker else []):
- extra='export PYTHONHOME="$base/python"\n' if name=='python3' else 'export CHARIOX_BROWSER_DISPLAY_OPENH264="$base/lib/libopenh264.so.8"\n' if name=='native-worker' else ''
+ extra='export PYTHONHOME="$base/python"\n' if name=='python3' else 'export CHARIOX_BROWSER_DISPLAY_CODEC_DIR="$base/lib"\nexport CHARIOX_BROWSER_DISPLAY_OPENH264="$base/lib/libopenh264.so.8"\n' if name=='native-worker' else ''
  wrapper=f'#!/bin/sh\nset -eu\nbase=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)\n{extra}exec "$base/lib/ld-linux-x86-64.so.2" --library-path "$base/lib" "$base/{program}" "$@"\n'
  (wrappers/name).write_text(wrapper);(wrappers/name).chmod(0o755)
 (kit/'run-lan.sh').write_text('#!/bin/sh\nset -eu\nbase=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$base/runtime/bin/node" "$base/apps/browser-display/lan-run.mjs" "$@"\n');(kit/'run-lan.sh').chmod(0o755)
