@@ -1,4 +1,4 @@
-// MP-08/MP-10/MP-11: real Todo App assets, App Tab interception and v2 CDP path.
+// MP-08/MP-10/MP-11: synthetic App view assets, App Tab interception and v2 CDP path.
 // Supplementary controller regression; hosted client/relay acceptance is separate.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,8 +10,8 @@ import { inflateRawSync, constants as zlib } from 'node:zlib';
 import { KernelBrowserHost } from './kernel-browser-host.mjs';
 
 assert(process.env.CHARIOX_MDACCESS_DRILL_ROOT, 'MP-11: explicit disposable root required');
-// The Todo page as the App Tab path serves it: its source bundled to one script beside its style and a shell document.
-const view = new URL('../../../../examples/apps/todo/view/', import.meta.url);
+// Synthetic App view fixture exercising text selection, styled input controls, and Notes on v2 mirror.
+const view = new URL('./fixtures/app-view/', import.meta.url);
 const { build } = createRequire(import.meta.url)(fileURLToPath(new URL('../../../../packages/app-sdk-tools/node_modules/esbuild/lib/main.js', import.meta.url)));
 const script = (await build({ entryPoints: [fileURLToPath(new URL('app.js', view))], bundle: true, write: false, format: 'esm', target: 'es2022' })).outputFiles[0].text;
 const shell = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Todo</title><link rel="stylesheet" href="style.css"><script type="module" src="app.js"></script></head><body><div id="app"></div></body></html>';

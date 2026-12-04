@@ -48,7 +48,7 @@ pub(crate) use authority::{
 };
 
 const REGISTRY_VERSION: u32 = 1;
-const SUPPORTED_PROVIDERS: [&str; 3] = ["codex", "claude", "opencode"];
+const SUPPORTED_PROVIDERS: [&str; 4] = ["codex", "claude", "opencode", "antigravity"];
 const MAX_MATERIALIZATION_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(test)]
 #[path = "account_profile_authority_tests.rs"]
@@ -76,6 +76,10 @@ thread_local! {
     static FAIL_ACCOUNT_PROFILE_REGISTRY_PARENT_SYNC_ONCE: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
+    /// Runs once on this thread while its next registry read guard is held, so a test can queue
+    /// a writer at exactly the point where a second read on the same thread would freeze.
+    static WHILE_REGISTRY_READ_HELD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Provider accounts belong to the person operating the home kernel. Local
@@ -121,7 +125,7 @@ pub(crate) fn resolve_placeholder_provider(
         Vec::new()
     });
     let rank = |provider: &str| {
-        ["claude", "codex", "opencode"]
+        ["claude", "codex", "opencode", "antigravity"]
             .iter()
             .position(|candidate| *candidate == provider)
             .unwrap_or(usize::MAX)
@@ -251,6 +255,11 @@ pub(crate) fn provider_auth_env_vars(provider: &str) -> &'static [&'static str] 
             "AWS_ACCESS_KEY_ID",
             "AWS_SECRET_ACCESS_KEY",
             "AWS_SESSION_TOKEN",
+        ],
+        Some("antigravity") => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GENERATIVE_AI_API_KEY",
         ],
         _ => &[],
     }
@@ -700,6 +709,7 @@ pub fn supported_provider_enrollment_methods(provider: &str) -> &'static [&'stat
         Some("codex") => &["device_code"],
         Some("claude") => &["setup_token", "terminal"],
         Some("opencode") => &["opencode_go_api_key", "opencode_zen_api_key", "terminal"],
+        Some("antigravity") => &["terminal"],
         _ => &[],
     }
 }
@@ -939,6 +949,9 @@ pub(crate) enum ProviderAccountLocator {
         xdg_cache_home: PathBuf,
         opencode_config_dir: PathBuf,
     },
+    Antigravity {
+        gemini_dir: PathBuf,
+    },
 }
 
 impl ProviderAccountLocator {
@@ -961,6 +974,9 @@ impl ProviderAccountLocator {
                     opencode_config_dir: config.join("opencode"),
                 })
             }
+            "antigravity" => Ok(Self::Antigravity {
+                gemini_dir: root.join("antigravity"),
+            }),
             _ => Err(unsupported_provider(provider)),
         }
     }
@@ -973,6 +989,7 @@ impl ProviderAccountLocator {
                 ambient_default: Some(false),
             }),
             "opencode" => Self::managed(provider, &root),
+            "antigravity" => Ok(Self::Antigravity { gemini_dir: root }),
             _ => Err(unsupported_provider(provider)),
         }
     }
@@ -1011,6 +1028,13 @@ impl ProviderAccountLocator {
                     opencode_config_dir,
                 })
             }
+            "antigravity" => Ok(Self::Antigravity {
+                gemini_dir: std::env::var_os(crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV)
+                    .or_else(|| std::env::var_os("GEMINI_HOME"))
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".gemini")),
+            }),
             _ => Err(unsupported_provider(provider)),
         }
     }
@@ -1034,6 +1058,9 @@ impl ProviderAccountLocator {
                     opencode_config_dir: config.join("opencode"),
                 })
             }
+            "antigravity" => Ok(Self::Antigravity {
+                gemini_dir: home.join(".gemini"),
+            }),
             _ => Err(unsupported_provider(provider)),
         }
     }
@@ -1075,6 +1102,7 @@ impl ProviderAccountLocator {
                 xdg_cache_home,
                 opencode_config_dir,
             ],
+            Self::Antigravity { gemini_dir } => vec![gemini_dir],
         }
     }
 
@@ -1088,6 +1116,10 @@ impl ProviderAccountLocator {
             } => BTreeMap::from([(
                 "CLAUDE_CONFIG_DIR".to_string(),
                 claude_config_dir.display().to_string(),
+            )]),
+            Self::Antigravity { gemini_dir } => BTreeMap::from([(
+                crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV.to_string(),
+                gemini_dir.display().to_string(),
             )]),
             Self::Opencode {
                 xdg_data_home,
@@ -2957,13 +2989,40 @@ impl ProviderAccountProfileRegistry {
         profile_id: &str,
     ) -> Result<ProviderAccountMaterialization, DaemonError> {
         let provider = normalize_provider(provider)?;
-        let document = self.read_document()?;
-        let stored = resolve_stored_profile(&document, owner_user_id, provider, profile_id)?;
-        let mut files = materialization_files(&stored.locator)?;
+        // One read of the registry: a second read_document() while this guard is held deadlocks
+        // the kernel as soon as a writer queues between the two (std's RwLock prefers writers).
+        let (profile, mut files, credential_source) = {
+            let document = self.read_document()?;
+            let stored = resolve_stored_profile(&document, owner_user_id, provider, profile_id)?;
+            let credential_source = (provider == "claude")
+                .then(|| {
+                    account_copy::credential_source_in_document(
+                        &document,
+                        owner_user_id,
+                        provider,
+                        profile_id,
+                    )
+                    .map(|source| source.public.profile_id.clone())
+                })
+                .transpose()?;
+            let profile = ProviderAccountReplicaMetadata {
+                provider_account_id: stored.provider_account_id.clone(),
+                owner_user_id: stored.public.owner_user_id.clone(),
+                provider: stored.public.provider.clone(),
+                profile_id: stored.public.profile_id.clone(),
+                label: stored.public.label.clone(),
+                origin: stored.public.origin,
+                is_default: stored.public.is_default,
+            };
+            (
+                profile,
+                materialization_files(&stored.locator)?,
+                credential_source,
+            )
+        };
         // Row 274: a Claude login held as a Vault setup token is the one that crosses to another
         // machine (the launch carries it). The native refresh credential beside it never does.
-        if provider == "claude" {
-            let source = self.credential_source_profile_id(owner_user_id, provider, profile_id)?;
+        if let Some(source) = credential_source {
             if crate::provider::provider_account_credential_uses_vault(
                 owner_user_id,
                 provider,
@@ -2973,15 +3032,7 @@ impl ProviderAccountProfileRegistry {
             }
         }
         Ok(ProviderAccountMaterialization {
-            profile: ProviderAccountReplicaMetadata {
-                provider_account_id: stored.provider_account_id.clone(),
-                owner_user_id: stored.public.owner_user_id.clone(),
-                provider: stored.public.provider.clone(),
-                profile_id: stored.public.profile_id.clone(),
-                label: stored.public.label.clone(),
-                origin: stored.public.origin,
-                is_default: stored.public.is_default,
-            },
+            profile,
             files,
             generated_at_ms: crate::session::unix_epoch_ms(),
         })
@@ -3096,6 +3147,19 @@ impl ProviderAccountProfileRegistry {
                     provider,
                     profile_id,
                 )?;
+            }
+            ProviderAccountLocator::Antigravity { gemini_dir } => {
+                let auth_root = gemini_dir.join("antigravity");
+                validate_materialization_root(&auth_root)?;
+                for name in ["oauth_creds.json", "user_settings.pb"] {
+                    collect_optional_file_bounded(
+                        &auth_root,
+                        name,
+                        &format!("antigravity/{name}"),
+                        &mut files,
+                        MAX_MANAGED_CONTEXT_MATERIALIZATION_BYTES,
+                    )?;
+                }
             }
         }
         files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
@@ -4140,9 +4204,15 @@ impl ProviderAccountProfileRegistry {
     fn read_document(
         &self,
     ) -> Result<std::sync::RwLockReadGuard<'_, RegistryDocument>, DaemonError> {
-        self.document
+        let document = self
+            .document
             .read()
-            .map_err(|error| registry_error("read account profile registry", error.to_string()))
+            .map_err(|error| registry_error("read account profile registry", error.to_string()))?;
+        #[cfg(test)]
+        if let Some(while_held) = WHILE_REGISTRY_READ_HELD.with(|hook| hook.take()) {
+            while_held();
+        }
+        Ok(document)
     }
 
     fn write_document(
@@ -5126,6 +5196,14 @@ fn materialization_files(
                 &mut files,
             )?;
         }
+        ProviderAccountLocator::Antigravity { gemini_dir } => {
+            collect_optional_profile_files(
+                &gemini_dir.join("antigravity"),
+                "antigravity",
+                &["oauth_creds.json", "user_settings.pb"],
+                &mut files,
+            )?;
+        }
     }
     Ok(files)
 }
@@ -5440,6 +5518,7 @@ fn materialization_destination(
             };
             Ok(root.join(components.as_path()))
         }
+        ProviderAccountLocator::Antigravity { gemini_dir } => Ok(gemini_dir.join(relative)),
     }
 }
 
@@ -7884,8 +7963,8 @@ mod tests {
             .migrate_effective_defaults("owner-a", &home)
             .unwrap();
 
-        assert_eq!(first.len(), 3);
-        assert_eq!(second.len(), 3);
+        assert_eq!(first.len(), SUPPORTED_PROVIDERS.len());
+        assert_eq!(second.len(), SUPPORTED_PROVIDERS.len());
         assert!(first.iter().all(|profile| profile.profile_id != "default"));
         assert!(first
             .iter()
@@ -7901,7 +7980,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert!(first.iter().all(|profile| profile.is_default));
-        for provider in ["codex", "claude", "opencode"] {
+        for provider in SUPPORTED_PROVIDERS {
             let environment = registry
                 .resolve_environment("owner-a", provider, "default")
                 .unwrap();

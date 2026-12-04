@@ -310,7 +310,10 @@ as busy) and probing again. The last step before the reload commits runs under t
 an abort that landed since the safe point, or anything busy, spoils it, admission opens again, the
 terminal handover is released and the kernel prepares again within the caller's deadline. So no
 command can take a turn's runtime between the probe and the commit; a refused reload opens
-admission again. A
+admission again. Admission is taken inside the provider service lock, never before it (an output
+poll holds that lock when it asks). Work that must stay admitted across provider calls of its own,
+a promoted prompt's durable pre-send mark and submit, reserves its run instead: the reservation
+counts as busy and lets the admission lock go. A
 deadline that has passed, before or while the safe point is acquired, is never accepted, even by
 an empty probe. A restart requested through the
 kernel (a person or an agent) takes its requester's own wait, less the verification's time, as

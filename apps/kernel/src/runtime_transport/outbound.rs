@@ -30,7 +30,21 @@ impl OutboundBoundary {
         }
     }
 
+    /// Writes `payload`; `false` stops the writer. A stopped writer answers no wait it
+    /// admitted, so it forgets them all: the reader, which keeps an ended grant's connection
+    /// only for pending waits, then closes the connection.
     pub(super) async fn send<S>(&self, writer: &mut S, payload: Payload) -> bool
+    where
+        S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+    {
+        let sent = self.write(writer, payload).await;
+        if !sent {
+            self.connection.lock().await.outside_wait_requests.clear();
+        }
+        sent
+    }
+
+    async fn write<S>(&self, writer: &mut S, payload: Payload) -> bool
     where
         S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
     {
@@ -54,6 +68,12 @@ impl OutboundBoundary {
                 false
             };
             if admitted {
+                // A teardown that already took the grant away may still be writing its end,
+                // and with it the ending receipt that answers this wait.
+                let bound = self.grant.lock().expect("bound grant poisoned").clone();
+                if let Some(grant) = bound {
+                    self.runtime.kernel_access_end_written(&grant).await;
+                }
                 if !self.replace_ending_receipt(&mut payload) {
                     return false;
                 }
@@ -240,7 +260,7 @@ public_events! {
     SessionProcessesChanged => "session_processes_changed",
     SessionJobsChanged => "session_jobs_changed",
     SessionSnapshot => "session_snapshot",
-    AgentTaskUpdated => "agent_task_updated",
+    AgentTaskUpdated => "agent_work_updated",
     AgentActivityChanged => "agent_activity_changed",
     ProviderRunChanged => "provider_run_changed",
     SessionMetadataChanged => "session_metadata_changed",

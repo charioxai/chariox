@@ -117,7 +117,7 @@ fn cross_room_first_spawn_prompt_binds_and_settles_the_delegate() {
                     &world.tokens["peer"],
                     "chariox.events.ack",
                     serde_json::json!({
-                        "task_id": parent_task.task_id,
+                        "work_id": parent_task.task_id,
                         "origin_prompt_id": parent_task.prompt_id,
                         "sequence": event.sequence,
                         "handled": true,

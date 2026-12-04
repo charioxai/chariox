@@ -902,12 +902,23 @@ unchanged in this PR.
 Local daemon protocol 1000 replaces `spawned_by_agent_id` and the agent's
 `controlled_by_metaagent_id` with one edge, `parent_agent_id` (`{"agent_id"}`,
 absent for a root), and adds `spawn_key`, the parent's command id of the spawn
-that created the agent. A caller controls an agent exactly when the caller is
-an ancestor of it in the same Room, at any depth, whatever either agent's
-permission level or mode. Only the user changes the edge, with
+that created the agent. A caller above an agent controls it, at any depth,
+whatever either agent's permission level or mode; any other agent of the same
+owner, in any of the owner's Rooms, controls it as a peer when its own level
+and mode are at least the agent's (row 405). An agent below it is never its
+peer: it messages the agent, urgently too, and never controls it. The owner
+changes the edge with
 `SetAgentParent {session_id, agent_id, parent_agent_id}` (answered by
-`AgentParentChanged {agent}`); every agent caller, a sudo window included, is
-refused. A Room agent controls its subtree with `agent cancel`, `agent deadline
+`AgentParentChanged {agent}`), and so does an agent of the owner, with the
+owner's reach and no sudo window (`agent parent <agent> <parent|none>`). Both
+agents are in the named Room, the new parent is an agent the caller acts for,
+and it is never the agent itself or one of its descendants. The agent keeps
+its id and history; its sub-agents and open decisions move with it, and their
+next turns run within the new parent chain's limit. It leaves the old
+parent's tree (`agent children`, `child_finished`); the old parent keeps only
+the peer control every agent of the owner has. A message held for an agent
+the owner stopped is delivered once the agent gets a new parent, as after the
+owner's next prompt. A Room agent controls its subtree with `agent cancel`, `agent deadline
 set|get`, `agent children`, `agent steer`, `agent message`, `agent promote` and `agent spawn`, and reads `agent usage` and
 `agent profiles`. A message that is not urgent waits in its receiver's queue and never starts or steers a turn: a session lists it in
 `queued_agent_messages` (`id` `agent-message-<n>`, `agent_id`, `sender`, `preview`: the first 200 characters, secrets redacted,
@@ -1233,7 +1244,7 @@ and Deny only), because a grant would sit on the worker, out of the parent's rea
 
 
 Local protocol 452 projects independent
-`agent_tasks` in the shared session snapshot. The kernel owns their SQLite
+`agent_work` in the shared session snapshot. The kernel owns their SQLite
 ledger, attributed inbox, obligations and exact provider acceptance receipts.
 Task prompt IDs stay stable through admission, queueing, promotion and replay;
 provider-native settlement must reconcile the same task. New user work cannot
@@ -1376,14 +1387,14 @@ recipient handles the request in another task, the sender receives a
 messages do not settle requested replies or create courtesy feedback loops.
 
 A blocked task is status, not a card (Local 1015, the Landing 14 union). The projected task in
-`RuntimeSession.agent_tasks` carries `unblock {steps, resume_command, cancel_command}` (never stored; set only
+`RuntimeSession.agent_work` carries `unblock {steps, resume_command, cancel_command}` (never stored; set only
 while the task is `blocked`, for a task the owner settles by command): what unblocks it, `agent resume <agent>` and
 `agent resume cancel <agent>`. The agent's row shows blocked, the reason and these words. A helper's parent is told
 once, with an urgent `child_blocked` inbox event
 `{child_agent_id, child_alias, task_id, reason, unblock, resume_command, cancel_command, needs_answer: false}`;
 a root agent has no one to tell. The person (`chariox agent resume [cancel] <agent>`, `UpdateAgentConfig.usage_limit`)
 and the agents above the blocked agent resume (`agent resume <agent>`) or cancel (`agent resume cancel <agent>`)
-it: the same authority that answered the retired **Agent needs your action** decision (`task-blocked-…`), which is
+it: the same authority that answered the retired **Agent needs your action** decision (`work-blocked-…`), which is
 no longer raised, and an older one is withdrawn. A card is raised only for what no command can give: the
 agent's own question (below), a secret, a login, a payment or a consent each have their own kind of card.
 A block the agent raises
@@ -1404,7 +1415,7 @@ task; an older independent wait still receives its source completion or deadline
 wake. Historical task ordering is not an agent stop disposition.
 The agent's **Question** decision is the one kernel-operation decision that is not terminal-only: an external access holder, or an owner's agent driving the Room through reach, answers it with `RespondToInteraction`, and its outside event carries the question instead of a pointer. Every other kernel-operation decision stays terminal-only.
 Legacy `/agent task` commands still address Meta tasks;
-they are not selectors for regular `agent_tasks`. Process/timer watcher sources
+they are not selectors for regular `agent_work`. Process/timer watcher sources
 belong to PR3 and leased delivery reconciliation to PR10; unsupported leased
 paths fail visibly instead of fabricating acceptance.
 
@@ -1416,7 +1427,7 @@ The interval defaults to 10 minutes and accepts 1–60. `/sudo /goal` uses the
 existing fresh elevation interaction; goal and elevation duration remain
 independent. Delegates inherit neither goal mode nor elevation.
 
-`agent_tasks[].goal` has schema version 1 and binds its immutable goal/task ID
+`agent_work[].goal` has schema version 1 and binds its immutable goal/task ID
 to owner, room, agent and original prompt. It persists the protected objective,
 objective revision, elapsed active/wait time, interval/next due, continuation
 sequence, evaluation intent/result, check count and verified final answer/evidence.
@@ -6214,9 +6225,9 @@ agent `archived` flag are removed (Rooms are still archived). Drill: `local::api
 
 `CancelActivePrompt` keeps its request shape. When the targeted agent has no active
 prompt but owns parked tasks (Waiting tasks whose provider turns have ended), the
-kernel cancels all those tasks and answers `AgentTaskUpdated { session_id, task }` instead
+kernel cancels all those tasks and answers `AgentWorkUpdated { session_id, work }` instead
 of `PromptCancelled`. A request that names `expected_prompt_id` never cancels a
-parked task. Shared clients accept `AgentTaskUpdated` as a successful Stop.
+parked task. Shared clients accept `AgentWorkUpdated` as a successful Stop.
 An unconditional Stop with no active prompt and no unfinished task succeeds with `NothingToStop { session_id, agent_id }`. A Stop
 that names `expected_prompt_id` still returns `no_active_prompt` when that
 prompt is no longer active. Shared shell Stop and rendered Claude interruption
@@ -6258,7 +6269,7 @@ The kernel keeps one durable task per provider turn and one durable wake per
 kernel-owned wake source (`kind` names the driver, for example `timer`). Both are
 additive; no client minimum is raised, and an old client simply ignores them.
 
-- `RuntimeSession.agent_tasks` is the session's `AgentTaskExecution` list: every
+- `RuntimeSession.agent_work` is the session's `AgentTaskExecution` list: every
   unfinished task plus the 32 most recent finished ones. A task has a `state`
   (`working`, `waiting`, `blocked`, `done`, `cancelled`), its open `obligations`,
   its `wait` (registration ids and finite `deadline_ms`), a monotonic `revision`
@@ -6267,10 +6278,14 @@ additive; no client minimum is raised, and an old client simply ignores them.
   most recent finished ones from the last day, with the driver's one-line
   `summary`, proof of life (`verified_at_ms`), `next_due_ms`, and the receipts of the
   last occurrence (`last_fired_at_ms`, `last_delivery`, `last_delivered_at_ms`,
-  `last_acknowledged_at_ms`). A client shows them and never decides them.
+  `last_acknowledged_at_ms`). A client shows them and never decides them. Each row,
+  like each `agent_work` row, names its work `work_id` (local 1023). A work row's `state` is
+  `working`, `waiting`, `blocked`, `completed` or `cancelled` (local 1023: finished work is
+  `completed`, never `done`, wherever an agent or a client reads it; an outside event says
+  `work_state` and `refs.work_id`).
 - Both lists follow agent trace visibility: a caller who cannot see an agent's
   trace does not receive its tasks or wakes. Empty lists are omitted.
-- Kernel event `agent_task_updated` (`session_id`, `task`) carries one changed
+- Kernel event `agent_work_updated` (`session_id`, `work`; `agent_task_updated` before local 1023) carries one changed
   task. A subscriber that receives it applies it by `task_id` and `revision` and
   need not wait for the next full snapshot. A wake change, or a task leaving the
   bounded list, still sends the full session snapshot, because no event carries it.
@@ -6306,14 +6321,15 @@ an external agent working under the owner's kernel-access grant. A Room agent (i
 member, a peer kernel and a hosted service are refused, and a Room's terminal list never shows a kernel terminal.
 A kernel terminal lives until it is closed or the kernel stops; it survives web reloads, other clients and a hot
 reload (the same handover as a Room terminal). Closing it, or the kernel stopping, ends its whole process tree.
-A kernel terminal opened with a `command` (what `chariox exec` runs; every kernel terminal is opened as the user, so the
-command is what marks it) removes itself: once the command exited and a
-`read_output` reached its last byte it leaves the list and the store, and when no client read it, 60 s after it
-exited. A `close` that arrives after that answers that the kernel has no such terminal; `chariox exec` treats that as
+A kernel terminal opened with a `command` (`chariox terminal open --kernel K -- argv`; every kernel terminal is opened as the user, so the
+command is what marks it) removes itself: once the command exited, a
+`read_output` was answered with its last byte and its end, and a later `read_output` starts at that byte (its reader
+asks past the end it was told), it leaves the list and the store, and when no client read it, 60 s after it
+exited. A `close` that arrives after that answers that the kernel has no such terminal; a client treats that as
 closed. That removal only drops the terminal's record: a process that left the command's session (`setsid nohup job &`) keeps running, as it does after the command ends, and stops with its Room, its agent or the kernel; an explicit `close` still ends it. See "Ended terminals" under Room terminals for every other one.
-A dropped link does not end the command: `chariox exec` keeps its terminal and tries the same `wait` or `read_output` again every 2 s (and says so once) until its own `--timeout` runs out, then stops with `exec_link_lost` without closing the terminal, naming it and the `terminal wait|read|close` verbs that find the command's fate; an unread finished command is still dropped 60 s after it exits. The read that reaches a finished command's last byte removes its terminal as it answers, so a drop that loses that one answer cannot be repeated: `chariox exec` then fails with `exec_output_lost`, never with the command's exit code as a success, naming that exit code and how many of the output's bytes were delivered.
-`chariox terminal [--kernel K] open|list|send|read|wait|close` and `chariox exec [--kernel K] -- argv` (no `--session`,
-no `--workspace`) use it; the one-shot opens a terminal running the argv, waits for it, reads its output and closes it.
+A dropped link does not end the command: the terminal stays, and the same `wait` or `read_output` sent again after the link returns answers it; an unread finished command is still dropped 60 s after it exits. The answer that first carries a finished command's last byte and its end keeps its terminal, so a drop that loses that answer is repeated from the same offset and gets the same bytes and exit code; a later read starting at the last byte answers with the end and no bytes and removes the terminal.
+`chariox terminal [--kernel K] open|list|send|read|wait|close` (no `--session`, no `--workspace`) uses it. `chariox exec
+[--kernel K] -- argv` does not: it runs through `RunCommand` (`exec_open` / `exec_read`, below), whose cursor reads a retry repeats.
 
 `open` with `command` also takes `stdin`, the program's standard input: `{ kind: "inline", data_base64 }` (at most
 64 KiB decoded) or `{ kind: "file", path }` (a file already on that kernel, for example from `chariox files put`;
@@ -7065,11 +7081,12 @@ opening the workflow editor and read run history with `ListWorkflowRuns`. A Room
 reports `connected_cli_count`. Attachments are created with `AttachToSession` or
 `AttachSessionView`, and the creating client receives its own attachment ID.
 
-`ListFinishedRoomTasks {session_id, before}` reads finished tasks visible to the
-caller, 32 at a time from newest to oldest. Omit `before` for the first page. Use
-`FinishedRoomTasks.next_before` unchanged for the next page, or stop when it is
-null. The cursor identifies a position in that Room's durable task order and
-survives a kernel reload. New tasks can arrive above a page already displayed.
+`ListFinishedRoomWork {session_id, before}` reads the finished work visible to the
+caller, 32 entries at a time from newest to oldest; `FinishedRoomWork.work` names each
+entry by `work_id` (local 1023). Omit `before` for the first page. Use
+`FinishedRoomWork.next_before` unchanged for the next page, or stop when it is
+null. The cursor identifies a position in that Room's durable work order and
+survives a kernel reload. New work can arrive above a page already displayed.
 
 Room process rows belong to its visible agents. Machines reads `GetMachineRoomResources
 {session_id}` on demand for process and disk samples grouped by Room. The
@@ -7491,7 +7508,7 @@ The wire changes are small:
 - The kernel sends the same name to the connected service with an agent's `acquire` (`requested_by`; the kernel
   fills it from its own record of the caller, a request cannot carry it), so the service lists the machine under it.
 - The event requests and `RespondToInteraction` are room-level for a reach caller; an event request with a `kernel`
-  is refused (`events_local_only`). The "Agent needs your action" decision (`task-blocked-…`) is answerable by a
+  is refused (`events_local_only`). The "Agent needs your action" decision (`work-blocked-…`) is answerable by a
   holder or reach driver, and its outside event carries `question`.
 - `CreateSession` is room-level for the owner's agents on every kernel. A guest's agent never reaches.
 
@@ -7784,20 +7801,22 @@ runs. A parked state read and the kernel's park of an unwatched display are not 
 
 ### Owner cancellation of retained work — local 987
 
-`CancelAgentTask { session_id, attachment_id, task_id, revision }` lets the room
-owner cancel one exact task at the displayed revision, including when the agent
-has no active provider turn or another task is running. The kernel cancels only
-that task's retained resources and returns `AgentTaskUpdated`. Stale revisions
+`CancelAgentWork { session_id, attachment_id, work_id, revision }` (local 1023;
+`CancelAgentTask { task_id }` before) lets the room owner cancel one exact piece of
+agent work at the displayed revision, including when the agent has no active
+provider turn or other work is running. The kernel cancels only that work's
+retained resources and returns `AgentWorkUpdated { session_id, work }` (local 1023;
+`AgentTaskUpdated { task }` before), the work row named by `work_id`. Stale revisions
 and foreign room or attachment ownership are refused. A completed task cannot
 be cancelled.
 
 `CancelAgentWake { session_id, attachment_id, wake_id }` independently ends one
-event a waiting task holds and returns `AgentTaskUpdated` for its owning task:
+event a waiting task holds and returns `AgentWorkUpdated` for its owning work:
 a wake (a timer, a watched process, any driver source) or the follow of another
 agent, named by the id `liveness.waiting_events[].cancel_wake_id` carries. It
 preserves the task and uses the normal source cancellation receipt to inform the
 agent; a watched process settles on its physical exit. The shared shell exposes
-these controls as `stop task <task-id> <revision>` and `stop timer <wake-id>`;
+these controls as `stop work <work-id> <revision>` and `stop timer <wake-id>`;
 bare `stop` keeps its active-turn or focused-task behavior.
 
 An unconditional, targetless `CancelActivePrompt` still stops an active turn;
@@ -7962,25 +7981,29 @@ card names the chosen option, and its title names the requesting agent and the o
 
 - relay peer 453 (local 1016): `CaptureForHomeVault` `Prepare` carries `env_uses`, the existing Vault entries the worker's `chariox.vault.capture_command` runs with (`origin` and `env`). The home checks each against its origin before it asks for an unlock, so an unknown entry or a wrong origin is refused at once.
 
-### Machines without asking — local 1015 (relay peer 452)
+### No-ask offload and rental budget — local 1015 (relay peer 452)
 
-One owner setting decides whether an agent's machine acquisition (`chariox.machines.acquire`, and the
-machine `chariox.jobs.run` offloads to) waits for the owner's card: `agents.offload_without_asking`, with
-its limits in the same user config:
+An owner's per-kernel no-ask budget decides when an agent's machine acquisition (`chariox.machines.acquire`, and the
+machine `chariox.jobs.run` offloads to) proceeds without an approval card instead of asking every time:
+`agents.offload_without_asking`, together with its budget limits in the same user config:
 
 | key | value | unset |
 |---|---|---|
-| `agents.offload_without_asking` | `true` / `false` | off: every acquisition asks the owner |
+| `agents.offload_without_asking` | `true` (`Within budget`) / `false` (`Ask every time`) | `Ask every time`: every acquisition asks the owner |
 | `agents.offload_classes` | class ids from the machine options, comma-separated | only the smallest class offered |
 | `agents.offload_max_machines` | positive integer | 4 |
 | `agents.offload_daily_cap_micros` | millionths of the account's currency per UTC day | no cap |
 
-Settings (web) shows them as rows under the "without asking" switch of Machines & kernels; the CLI uses
-`config agents-offload [on|off | classes <class,...>|smallest | max <n>|default | cap <amount>|none]`.
-Only the owner changes them: every `agents.*` key is human-only for Room agents, access grants and
-`/sudo`.
+Settings (web) > Machines & kernels shows them as the **Offload and rent without asking** budget (`Ask every time` vs
+`Within budget`, with **Allowed sizes**, **At the same time**, and **Spending cap** rows when `Within budget` is
+chosen). Both the CLI (`chariox config agents-offload`) and TUI (`/config agents-offload`) use the same
+`[budget|ask|on|off | classes <class,...>|smallest | max <n>|default | cap <amount>|none]` syntax and report the full
+budget. Only the owner changes `agents.*` keys: every `agents.*` key is human-only for Room agents, access grants and
+`/sudo`. Account-level machine limits (`machinesAtOnce` and `spendPerDayMicros`, enforced by Cloud across all machines
+in the account) use a separate dedicated limits path: agents may read and lower those account limits, while raising them
+requires the owner (via an approval card showing old → new values or their `/sudo`).
 
-The kernel decides in one place (`machine_acquisition/without_asking.rs`). With the setting on, a request
+The kernel decides in one place (`machine_acquisition/without_asking.rs`). When the budget is active (`Within budget`), a request
 for an allowed class, while fewer than the maximum machines acquired without asking are running and
 today's cost of those machines is below the cap, goes ahead with no card. Each one is recorded in the
 kernel's ledger (class, rate per minute, start, end) and the agent's Room gets a notice when it starts
@@ -8012,6 +8035,18 @@ the owner's ordinary card is raised and says why ("Asked because …").
 A card that closes without the owner's answer (nobody answered within its deadline, or the kernel
 withdrew it) refuses with `acquisition_unanswered`, names what closed it and says nothing was allocated
 or charged; only the owner's Deny refuses with `acquisition_denied`.
+
+### Machine events — local 1016 (peer 453)
+
+A `ControlPlane` machine row may carry `reason`, a closed code the connected service gives when it
+stopped or failed the machine without the owner asking: `copy_failed` (the managed copy of the
+owner's context failed), `hard_stop` (the service's own time-limit stop) or `rental_failed` (the
+machine failed). A machine the owner stopped carries none. The service sends a code, never text.
+While one of the owner's machines can still report an event, the kernel reads the list (every 30 s)
+and raises each reason in the person Inbox as one High notice written by the kernel: the card id
+holds the machine, the reason and the moment it entered that state, so a restart raises nothing
+twice, and the card leaves when the machine leaves that state. Every client and agent reads it with
+`GetPersonInbox`. The shape is pinned by the `machine_event_reason_1016_shapes_and_hash` protocol test.
 
 Protocol 993 (peer 432) adds optional task `owner_action: "browser_access"` and a kernel decision `related_agent_id`. Browser approval stays attached to the blocked task revision and grants access only after an owner answer. Task owner decisions have no automatic expiry; ordinary interaction deadlines are unchanged. Clients place these decisions with the referenced agent and remove them when the authoritative task leaves Blocked.
 
@@ -8196,9 +8231,12 @@ pair's peer number for chunked kernel uploads. Managed upgrades admit 1000 and 1
 Landing 9 sub-agent panes (part of local 1005 and relay peer 444, below) add the optional `account_profile`, `workspace_id`,
 `worktree_id` and `worker_kernel_id` of an `AgentTreeNode` (omitted when the node has none, and for a
 viewer who may not see parameters), so a client shows a sub-agent's machine, workspace, worktree, provider,
-account, model, variant, mode and permissions without reading each agent. An agent's wait is a row of its
+account, model, variant, mode and permissions without reading each agent. Local 1023 (row 816) adds the optional
+`active_prompt_id` of an `AgentTreeNode`, the prompt the node runs now (omitted while it has none): a client's Stop of a
+turn the person saw sends it as `CancelActivePrompt.expected_prompt_id`, so a turn that ended before the Stop reached the
+kernel never cancels a successor or the sub-agent's parked work. An agent's wait is a row of its
 own transcript: when a wait commits at the end of a turn the kernel writes a `provider_tool` row
-`{"tool":"chariox.wait","id":"wait:<task>:<started_at_ms>","status":"running","input":{"reason","deadline_ms"},
+`{"tool":"chariox.wait","id":"wait:<work>:<started_at_ms>","work_id","status":"running","input":{"reason","deadline_ms"},
 "started_at_ms","finished_at_ms":null}` under the merge key `wait:<task>:<started_at_ms>`; when the agent wakes (or the
 owner stops the task) the kernel rewrites that same row in place (same history sequence) as `"status":"completed"` with
 `finished_at_ms` and `woken_by {kind, source_id}` (`kind` is the inbox event kind that woke it, or `cancelled`). Only a wake that
@@ -8531,9 +8569,9 @@ While a step is pending or running, or `git_init` or `worktree` failed and was n
 Focused checks: `cargo test -p chariox-kernel --test kernel_websocket_runtime_integration room_setup`, `cargo test -p chariox-kernel --lib room_setup`.
 
 Landing 10 carries local daemon protocol 1006 and relay peer 445. An agent's wait
-can be ended by its owner: `CancelAgentWait { session_id, attachment_id, task_id, started_at_ms }` (the room owner's terminal,
-like `CancelAgentTask`) stops what the wait is on (its timers, watched processes and sources), ends the task and answers
-`AgentTaskUpdated`. The agent is not woken: nothing is delivered to its inbox, and on its next turn it simply is no longer
+can be ended by its owner: `CancelAgentWait { session_id, attachment_id, work_id, started_at_ms }` (the room owner's terminal,
+like `CancelAgentWork`) stops what the wait is on (its timers, watched processes and sources), ends the task and answers
+`AgentWorkUpdated`. The agent is not woken: nothing is delivered to its inbox, and on its next turn it simply is no longer
 registered for the wait. The wait's `provider_tool` row (which now also carries `task_id`) is rewritten in place as
 `"status":"completed"` with `woken_by {kind:"cancelled"}`. A goal's wait is refused (stop the goal), and so is a task that has
 other open work. `RoomListItemActivitySummary.waiting` and `AgentRuntimeActivity.waiting` (omitted when false) say that
@@ -8875,12 +8913,12 @@ this feature.
 ### What a waiting agent waits on, and questions to the owner — local 1011
 
 `agent_activity[agent].liveness.waiting_events` lists every event the agent's
-waiting task would wake on, oldest first: `{id, kind, label, since_ms, task_id,
+waiting task would wake on, oldest first: `{id, kind, label, since_ms, work_id,
 wait_started_at_ms, cancel_wake_id?}`. A live wake (timer, process, terminal) and
 each other live registration (a sub-agent's end, a workflow run, another task)
 is one entry; `label` is the kernel's plain words ("sub-agent sub-agent-1",
 "timer check the build"). `liveness.waiting_on` keeps naming only the oldest.
-The owner ends the whole wait with `CancelAgentWait{task_id, started_at_ms}`,
+The owner ends the whole wait with `CancelAgentWait{work_id, started_at_ms}`,
 taken from any entry; `cancel_wake_id` is present for a wake and for the follow
 of another agent, the events with an owner cancel of their own
 (`CancelAgentWake`). A sub-agent's end and a workflow run end on their own or

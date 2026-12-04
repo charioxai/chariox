@@ -137,6 +137,7 @@ async fn a02_r8_blocked_subscriber_does_not_suppress_waiting_subscriber() {
             sequence: event.sequence,
             handled: true,
             now,
+            reader: None,
         })
         .unwrap()
     else {
@@ -276,6 +277,7 @@ async fn older_wait_after_newer_cancellation(deadline: bool) {
             task: blocked.task_id,
             revision: blocked.blocked_revision,
             resume: false,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now,
         })
         .unwrap()
@@ -311,7 +313,7 @@ async fn older_wait_after_newer_cancellation(deadline: bool) {
         .agent_inbox(session.id(), agent.id(), 0)
         .unwrap()
         .into_iter()
-        .partition(|event| event.kind == "task_cancelled");
+        .partition(|event| event.kind == "work_cancelled");
     // The owner's cancellation is context for the next turn, never a turn itself.
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].state, "pending");
@@ -338,6 +340,7 @@ async fn older_wait_after_newer_cancellation(deadline: bool) {
             sequence: event.sequence,
             handled: true,
             now,
+            reader: None,
         })
         .unwrap()
     else {

@@ -77,7 +77,7 @@ fn liveness_reads_only_the_wakes_of_waiting_tasks_under_retained_history_load() 
     let root = TestTempDir::new("liveness-retained-wakes");
     let store = waiting_store(&root);
     seed_finished_wakes(&root, false);
-    let yielded = YieldedSources::of_room(&store, "room");
+    let yielded = YieldedSources::of_room(&store, "room", &[]);
     let steps = DurableKernelStateStore::last_waiting_wake_read_steps_for_test();
     assert!(
         steps > 0 && steps < 256,
@@ -101,7 +101,7 @@ fn a_finished_wakes_old_payload_cannot_hide_the_current_wait() {
     let root = TestTempDir::new("liveness-old-wake-payload");
     let store = waiting_store(&root);
     seed_finished_wakes(&root, true);
-    let yielded = YieldedSources::of_room(&store, "room");
+    let yielded = YieldedSources::of_room(&store, "room", &[]);
     assert_eq!(
         yielded.wakes.len(),
         1,

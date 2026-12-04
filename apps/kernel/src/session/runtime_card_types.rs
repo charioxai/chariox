@@ -6,6 +6,9 @@ struct Registration {
     #[serde(rename = "type")]
     name: String,
     class: String,
+    /// The type's static wording by key; `{name}` stands for what the card is about.
+    #[serde(default)]
+    copy: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -69,6 +72,16 @@ pub(crate) fn runtime_card_type(name: &str) -> Option<&'static str> {
         .iter()
         .find(|entry| entry.name == name)
         .map(|entry| entry.name.as_str())
+}
+
+/// A registered type's static wording named `key`.
+pub(crate) fn runtime_card_copy(name: &str, key: &str) -> Option<&'static str> {
+    registered_types()
+        .iter()
+        .find(|entry| entry.name == name)?
+        .copy
+        .get(key)
+        .map(String::as_str)
 }
 
 #[cfg(test)]

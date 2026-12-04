@@ -1,8 +1,8 @@
 mod dev_stub_adapter;
 
 use super::{
-    apply_managed_provider_isolation, apply_workspace_write_fence, plan_claude_launch,
-    plan_codex_launch, plan_opencode_launch, workspace_write_fence_supported,
+    apply_managed_provider_isolation, apply_workspace_write_fence, plan_antigravity_launch,
+    plan_claude_launch, plan_codex_launch, plan_opencode_launch, workspace_write_fence_supported,
     LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
 };
 use crate::error::DaemonError;
@@ -78,12 +78,12 @@ impl ProviderRegistry {
     pub fn registered_adapter_count(&self) -> usize {
         #[cfg(test)]
         {
-            6
+            7
         }
 
         #[cfg(not(test))]
         {
-            4
+            5
         }
     }
 
@@ -93,6 +93,7 @@ impl ProviderRegistry {
             ClaudeAdapter::KEY => Some(&CLAUDE_ADAPTER),
             CodexAdapter::KEY => Some(&CODEX_ADAPTER),
             OpenCodeAdapter::KEY => Some(&OPENCODE_ADAPTER),
+            AntigravityAdapter::KEY => Some(&ANTIGRAVITY_ADAPTER),
             #[cfg(test)]
             ManagedDevStubAdapter::KEY => Some(&MANAGED_DEV_STUB_ADAPTER),
             #[cfg(test)]
@@ -107,6 +108,7 @@ impl ProviderRegistry {
             ClaudeAdapter::KEY.to_string(),
             CodexAdapter::KEY.to_string(),
             OpenCodeAdapter::KEY.to_string(),
+            AntigravityAdapter::KEY.to_string(),
         ];
         #[cfg(not(test))]
         return keys;
@@ -127,6 +129,7 @@ impl ProviderRegistry {
             "claude-p".to_string(),
             CodexAdapter::KEY.to_string(),
             OpenCodeAdapter::KEY.to_string(),
+            AntigravityAdapter::KEY.to_string(),
         ];
         #[cfg(not(test))]
         return ids;
@@ -264,6 +267,60 @@ impl AgentEndpointAdapter for CodexAdapter {
         preflight_provider_working_directory(request)?;
         let mut launch = plan_codex_launch(Some(request))?;
         launch.process_label = format!("codex:{}:{}", request.provider, request.model);
+        launch.pty_target = None;
+        launch.working_directory = request.working_directory.clone();
+        let launch = apply_workspace_write_fence(launch, request)?;
+        apply_managed_provider_isolation(launch, request)
+    }
+
+    fn park(&self, _run: &RuntimeProviderRun) {}
+
+    fn resume(&self, _run: &RuntimeProviderRun) {}
+
+    fn terminate(&self, _run: &RuntimeProviderRun) {}
+}
+
+#[derive(Debug, Default)]
+struct AntigravityAdapter;
+
+impl AntigravityAdapter {
+    const KEY: &'static str = "antigravity";
+}
+
+static ANTIGRAVITY_ADAPTER: AntigravityAdapter = AntigravityAdapter;
+
+impl AgentEndpointAdapter for AntigravityAdapter {
+    fn key(&self) -> &'static str {
+        Self::KEY
+    }
+
+    fn requires_authoritative_turn_completion(&self) -> bool {
+        true
+    }
+
+    fn resumes_conversation_in_new_process(&self) -> bool {
+        true
+    }
+
+    fn supports_workspace_live_sync_write_enforcement(&self) -> bool {
+        workspace_write_fence_supported()
+    }
+
+    fn workspace_live_sync_write_enforcement_unavailable_reason(&self) -> &'static str {
+        "managed workspace live sync needs selective write fencing, which is only implemented on macOS for this adapter; use tracked mode on this worker or run the managed provider on a supported host"
+    }
+
+    fn supports_turn_scoped_execution_config(&self) -> bool {
+        true
+    }
+
+    fn connect(
+        &self,
+        request: &LaunchProviderRequest,
+    ) -> Result<ProviderLaunchResult, DaemonError> {
+        preflight_provider_working_directory(request)?;
+        let mut launch = plan_antigravity_launch(Some(request))?;
+        launch.process_label = format!("antigravity:{}:{}", request.provider, request.model);
         launch.pty_target = None;
         launch.working_directory = request.working_directory.clone();
         let launch = apply_workspace_write_fence(launch, request)?;

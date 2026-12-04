@@ -94,6 +94,7 @@ pub(super) fn start_continuation(f: &Fixture, window: &KernelSudoTurn) -> String
             task: task.clone(),
             revision: blocked.blocked_revision,
             resume: true,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now: crate::session::unix_epoch_ms(),
         })
         .unwrap()
@@ -1107,7 +1108,7 @@ async fn sudo_inbox_read_cannot_import_unrelated_peer_context() {
         .dispatch_authenticated_runtime_tool_call(
             "sudo-fixture-bearer",
             "chariox.events.inbox",
-            serde_json::json!({"origin_prompt_id": window.prompt_id, "task_id": task, "after": 0}),
+            serde_json::json!({"origin_prompt_id": window.prompt_id, "work_id": task, "after": 0}),
         )
         .await
         .unwrap();

@@ -27,6 +27,7 @@ use cloud::{
 pub use context_plan::ManagedKernelContextPlan;
 use release::{verify_release, verify_release_evidence, VerifiedRelease};
 use runtime_identity::{capture_runtime_identity_report, ManagedKernelRuntimeIdentityReport};
+pub(crate) use state::ManagedKernelPurpose;
 use state::{
     default_managed_bootstrap_receipt_path, remove_envelope, trusted_builder_public_key_path,
     valid_identifier, valid_secret, BootstrapConfig, BootstrapReceipt, BootstrapReceiptStatus,
@@ -37,6 +38,28 @@ const MIN_PREPARE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_PREPARE_RETRY_DELAY: Duration = Duration::from_secs(60);
 pub(crate) const MANAGED_REPOSITORY_ROOT_ENV: &str = "CHARIOX_MANAGED_REPOSITORY_ROOT";
 pub(crate) const MANAGED_PROVIDER_TOPOLOGY_ENV: &str = "CHARIOX_MANAGED_PROVIDER_TOPOLOGY";
+pub(crate) const MANAGED_KERNEL_PURPOSE_ENV: &str = "CHARIOX_MANAGED_KERNEL_PURPOSE";
+
+/// Row 804-v: offload worker machines (`purpose = offload_job`) carry no owner logins and start
+/// with an empty, unlocked process-memory Vault by default. Grounded in BOTH the supervisor's
+/// purpose marker AND the exact confirmed managed startup receipt check shared with
+/// `confirmed_managed_kernel_registration_from_env`, so a direct local launch inheriting
+/// `CHARIOX_MANAGED_KERNEL_PURPOSE=offload_job` (even with a co-resident receipt path but no
+/// managed `CHARIOX_HOME`) never silently drops its encrypted Vault.
+pub(crate) fn offload_worker_vault_default_enabled() -> bool {
+    if std::env::var(MANAGED_KERNEL_PURPOSE_ENV)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        != Some(ManagedKernelPurpose::OffloadJob.as_str())
+    {
+        return false;
+    }
+    matches!(
+        confirmed_managed_bootstrap_receipt_with_fallback(default_managed_bootstrap_receipt_path()),
+        Ok(Some(receipt)) if receipt.machine_purpose() == ManagedKernelPurpose::OffloadJob
+    )
+}
 pub(crate) const PATH1_SHARED_HOST_SELECTOR_ENVS: &[&str] = &[
     "CHARIOX_CAPABILITY_ISOLATION_ROOT",
     "CHARIOX_MANAGED_PROVIDER_ISOLATION",
@@ -195,9 +218,9 @@ pub(crate) fn confirmed_managed_kernel_registration_from_env(
     )
 }
 
-fn confirmed_managed_kernel_registration_with_receipt_fallback(
+fn confirmed_managed_bootstrap_receipt_with_fallback(
     default_receipt_path: std::path::PathBuf,
-) -> Result<Option<ConfirmedManagedKernelRegistration>, DaemonError> {
+) -> Result<Option<BootstrapReceipt>, DaemonError> {
     // MP-08: a co-resident managed receipt must not select an ordinary kernel.
     // Explicit managed configuration retains the fail-closed bootstrap checks.
     if std::env::var_os(MANAGED_PROVIDER_TOPOLOGY_ENV).is_none()
@@ -225,12 +248,22 @@ fn confirmed_managed_kernel_registration_with_receipt_fallback(
     if receipt.status != BootstrapReceiptStatus::Confirmed {
         return Ok(None);
     }
-    Ok(Some(ConfirmedManagedKernelRegistration {
-        environment_id: receipt.environment_id,
-        machine_id: receipt.machine_id,
-        kernel_id: receipt.kernel_id,
-        context_plan: receipt.context_plan,
-    }))
+    Ok(Some(receipt))
+}
+
+fn confirmed_managed_kernel_registration_with_receipt_fallback(
+    default_receipt_path: std::path::PathBuf,
+) -> Result<Option<ConfirmedManagedKernelRegistration>, DaemonError> {
+    Ok(
+        confirmed_managed_bootstrap_receipt_with_fallback(default_receipt_path)?.map(|receipt| {
+            ConfirmedManagedKernelRegistration {
+                environment_id: receipt.environment_id,
+                machine_id: receipt.machine_id,
+                kernel_id: receipt.kernel_id,
+                context_plan: receipt.context_plan,
+            }
+        }),
+    )
 }
 
 pub(crate) fn authoritative_managed_release_evidence_from_env(
@@ -368,6 +401,7 @@ fn validate_envelope_receipt_compatibility(
 ) -> Result<(), DaemonError> {
     let envelope_repository_root = envelope.managed_repository_root()?;
     let receipt_repository_root = receipt.managed_repository_root()?;
+    let envelope_purpose = envelope.machine_purpose()?;
     // The envelope names the provisioned release. A confirmed machine may since
     // have been updated in place; its installed release is verified against the
     // receipt instead.
@@ -376,6 +410,7 @@ fn validate_envelope_receipt_compatibility(
         || receipt.status == BootstrapReceiptStatus::Exchanged
             && envelope.runtime_release_digest != receipt.runtime_release_digest
         || envelope_repository_root != receipt_repository_root
+        || envelope_purpose != receipt.machine_purpose()
     {
         return Err(bootstrap_error(
             "managed bootstrap envelope conflicts with its receipt",
@@ -416,6 +451,7 @@ fn begin_registration(
     )?;
     let generation = validate_exchange_response(envelope, identity, &exchanged)?;
     let managed_repository_root = envelope.managed_repository_root()?;
+    let machine_purpose = envelope.machine_purpose()?;
     let profile = persisted_profile(exchanged.cloud_relay);
     persist_managed_cloud_relay_profile(profile.clone())?;
     let receipt = BootstrapReceipt {
@@ -431,6 +467,7 @@ fn begin_registration(
             .then_some(managed_repository_root),
         confirmed_at: None,
         context_plan: Some(exchanged.context_plan),
+        purpose: (machine_purpose != ManagedKernelPurpose::UserMachine).then_some(machine_purpose),
     };
     receipt.persist(&config.receipt_path)?;
     // The pending sidecar was durably written before exchange. Persist the

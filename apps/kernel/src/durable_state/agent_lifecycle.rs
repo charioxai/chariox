@@ -6,6 +6,8 @@ mod batch_task_tests;
 mod batch_tests;
 #[cfg(test)]
 mod catalog_continuation_tests;
+#[cfg(test)]
+mod child_decision_migration_tests;
 pub(crate) mod completion;
 mod continuations;
 mod deadline_clock;
@@ -73,6 +75,8 @@ mod steered_turn_tests;
 mod subscriptions;
 mod supervision;
 #[cfg(test)]
+mod sweep_set_retirement_tests;
+#[cfg(test)]
 mod tests;
 mod transition_log;
 mod transitions;
@@ -97,13 +101,14 @@ use std::sync::mpsc;
 use transitions::apply;
 pub(super) use types::Request;
 pub use types::{
-    AgentObligation, AgentTaskExecution, AgentWait, AgentWake, ExecutionState, QuestionReply,
-    TaskOwnerAction, TaskUnblock,
+    AgentObligation, AgentTaskExecution, AgentWait, AgentWake, AgentWork, ExecutionState,
+    QuestionReply, TaskOwnerAction, TaskUnblock,
 };
 mod wake_receipts;
 pub(crate) use types::{
-    unresolved_source_outcome, CancelInitiator, InboxEvent, Operation, Outcome, Registration,
-    UndeliveredDelegateEnd, WakeEnd,
+    unresolved_source_outcome, work_obligation, work_one, work_payload, work_row, work_rows,
+    work_state, work_state_wire, CancelInitiator, InboxEvent, InboxReader, Operation, Outcome,
+    Registration, UndeliveredDelegateEnd, WakeEnd,
 };
 pub(crate) const SWEEP_MS: u64 = 30_000;
 pub(crate) const DELIVERY_TIMEOUT_MS: u64 = 120_000;
@@ -141,9 +146,11 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE INDEX IF NOT EXISTS agent_tasks_room ON agent_tasks(room_id,agent_id);
     CREATE UNIQUE INDEX IF NOT EXISTS agent_task_turn ON agent_tasks(room_id,agent_id,prompt_id);
     CREATE TABLE IF NOT EXISTS agent_progress_receipts(task_id TEXT NOT NULL,receipt_id TEXT NOT NULL,recorded_at_ms INTEGER NOT NULL,PRIMARY KEY(task_id,receipt_id));
-    CREATE TABLE IF NOT EXISTS agent_delegation_messages(sequence INTEGER PRIMARY KEY,task_id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_delegation_messages(sequence INTEGER PRIMARY KEY,task_id TEXT NOT NULL,prompt_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_reply_turns(sequence INTEGER PRIMARY KEY,task_id TEXT NOT NULL,started_by_request INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS agent_reply_turns_by_task ON agent_reply_turns(task_id);
+    CREATE TABLE IF NOT EXISTS agent_reply_turn_outcomes(sequence INTEGER PRIMARY KEY,success INTEGER NOT NULL,public_answer TEXT NOT NULL,seen INTEGER NOT NULL,reread INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_held_turn_ends(task_id TEXT PRIMARY KEY,prompt_id TEXT NOT NULL,through_sequence INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_registrations(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_interrupted_blocks(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_lifecycle_quarantine(kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT NOT NULL,at_ms INTEGER NOT NULL,PRIMARY KEY(kind,id));
@@ -155,6 +162,7 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE TABLE IF NOT EXISTS agent_inbox_shown(sequence INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS agent_inbox_read(sequence INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS agent_inbox_unread_reverts(sequence INTEGER PRIMARY KEY,count INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_inbox_ended_targets(sequence INTEGER PRIMARY KEY);
     CREATE INDEX IF NOT EXISTS agent_inbox_recipient ON agent_inbox(room_id,agent_id,sequence);
     CREATE INDEX IF NOT EXISTS agent_inbox_occurrence ON agent_inbox(room_id,agent_id,occurrence_id);
     CREATE INDEX IF NOT EXISTS agent_inbox_prompt ON agent_inbox(room_id,agent_id,CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') END);
@@ -170,6 +178,77 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     if !columns.iter().any(|c| c == "public_answer") {
         db.execute_batch("ALTER TABLE agent_source_occurrences ADD COLUMN public_answer TEXT")
             .map_err(sql)?;
+    }
+    let columns: Vec<String> = db
+        .prepare("PRAGMA table_info(agent_delegation_messages)")
+        .map_err(sql)?
+        .query_map([], |r| r.get(1))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    // A message the turn sent answers only a request that same turn read.
+    if !columns.iter().any(|c| c == "prompt_id") {
+        db.execute_batch(
+            "ALTER TABLE agent_delegation_messages ADD COLUMN prompt_id TEXT NOT NULL DEFAULT ''",
+        )
+        .map_err(sql)?;
+    }
+    // Local 1023 (row 816): a cancellation notice stored before the rename is the same passive notice after a hot
+    // reload, never a wake. Its kind and key are moved once; a kernel that stored none changes nothing.
+    db.execute_batch(
+        "UPDATE agent_inbox SET payload=json_set(json_remove(payload,'$.payload.cancelled_task_id'),
+             '$.kind','work_cancelled','$.payload.cancelled_work_id',json_extract(payload,'$.payload.cancelled_task_id'))
+         WHERE json_valid(payload) AND json_extract(payload,'$.kind')='task_cancelled'",
+    )
+    .map_err(sql)?;
+    // Row 816: the urgent `child_decision` notice a parent holds for a blocked work's card stored
+    // before the rename names the card, its key and its Cancel choice the old way. The card loads
+    // under the new id and recovery reopens it with the new wording, so the notice is rewritten
+    // once as this kernel writes it: recovery then finds this notice under its key instead of
+    // adding a second, and the parent's answer reaches the one card. Only those rows are read:
+    // the store opens on every start and keeps every settled and current notice, so the old key
+    // is matched before any payload is parsed.
+    let stored: Vec<(i64, String, String)> = db
+        .prepare(
+            "SELECT sequence,occurrence_id,payload FROM agent_inbox
+             WHERE substr(occurrence_id,1,length(?1||?2))=?1||?2 AND json_valid(payload)
+                 AND json_extract(payload,'$.kind')='child_decision'
+                 AND substr(json_extract(payload,'$.payload.interaction_id'),1,length(?2))=?2",
+        )
+        .map_err(sql)?
+        .query_map(
+            params![
+                "child-decision-",
+                crate::session::PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    for (sequence, occurrence, payload) in stored {
+        let mut event: serde_json::Value = decode(&payload)?;
+        let old = event["payload"]["interaction_id"]
+            .as_str()
+            .unwrap_or_default();
+        let Some(holder) = occurrence
+            .strip_prefix("child-decision-")
+            .and_then(|key| key.strip_prefix(old))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Some(id) = crate::session::rename_stored_blocked_task_notice(&mut event["payload"])
+        else {
+            continue;
+        };
+        let occurrence = format!("child-decision-{id}{holder}");
+        event["occurrence_id"] = occurrence.clone().into();
+        db.execute(
+            "UPDATE OR IGNORE agent_inbox SET occurrence_id=?1,payload=?2 WHERE sequence=?3",
+            params![occurrence, encode(&event)?, sequence],
+        )
+        .map_err(sql)?;
     }
     index_task_lookups(db)?;
     outside::initialize(db)?;
@@ -422,15 +501,18 @@ impl DurableKernelStateStore {
         )
     }
     /// The tasks a lifecycle sweep can act on: unfinished or unreadable ones, cancelled ones whose
-    /// terminal outcome is not recorded yet, and finished ones that carry obligations or still
-    /// owe their terminal outcome. Recorded plain history stays out of the sweep.
+    /// terminal outcome is not recorded yet, and finished ones that carry an obligation still
+    /// requiring resolution or still owe their terminal outcome. Recorded plain history, and
+    /// tasks whose obligations all ended, stay out of the sweep (row 690): a settled obligation
+    /// is never acted on again, and visiting its task on every pass grows with uptime.
     pub(crate) fn agent_tasks_to_sweep(&self) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.sweep_tasks",
             "rowid IN (\
              SELECT rowid FROM agent_tasks WHERE state IN ('working','waiting','blocked') \
              UNION SELECT rowid FROM agent_tasks WHERE state IS NULL \
-             UNION SELECT rowid FROM agent_tasks WHERE obligated=1 \
+             UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_owes_resolution \
+              WHERE owes_resolution=1 \
              UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_cancelled_pending \
               WHERE state='cancelled' AND terminal_outcome_recorded=0 \
              UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_done_pending \
@@ -640,6 +722,24 @@ impl DurableKernelStateStore {
         )
         .map_err(sql)
     }
+    /// The task's recorded terminal: whether it succeeded and the answer published with it.
+    pub(crate) fn agent_task_terminal_outcome(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<Option<(bool, Option<serde_json::Value>)>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.terminal_outcome")?;
+        let stored: Option<(bool, Option<String>)> = db
+            .query_row(
+                "SELECT success,public_answer FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
+                params![task.room_id, task.task_id, format!("task-terminal-{}", task.task_id)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sql)?;
+        stored
+            .map(|(success, answer)| Ok((success, answer.as_deref().map(decode).transpose()?)))
+            .transpose()
+    }
     /// Passive owner notices are delivered with the next ordinary task context,
     /// without creating a provider turn or displacing pending source receipts.
     pub(crate) fn agent_task_cancellation_notices(
@@ -648,7 +748,7 @@ impl DurableKernelStateStore {
         agent: &str,
     ) -> Result<Vec<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.cancellation_notices")?;
-        let mut q = db.prepare("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND json_extract(payload,'$.kind')='task_cancelled' AND json_extract(payload,'$.state') IN ('pending','acknowledged') ORDER BY sequence LIMIT 128").map_err(sql)?;
+        let mut q = db.prepare("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND json_extract(payload,'$.kind')='work_cancelled' AND json_extract(payload,'$.state') IN ('pending','acknowledged') ORDER BY sequence LIMIT 128").map_err(sql)?;
         let rows = q
             .query_map(params![room, agent], |r| {
                 Ok((
@@ -733,7 +833,7 @@ impl DurableKernelStateStore {
         work: Option<&str>,
     ) -> Result<Option<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.front")?;
-        let row:Option<(i64,String,String,String)>=db.query_row(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'task_cancelled' AND NOT ({QUEUED_MESSAGE}) AND (?3 IS NULL OR {WORK_CORRELATED})) ELSE 1 END ORDER BY sequence LIMIT 1"),params![room,agent,work],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
+        let row:Option<(i64,String,String,String)>=db.query_row(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND NOT ({QUEUED_MESSAGE}) AND (?3 IS NULL OR {WORK_CORRELATED})) ELSE 1 END ORDER BY sequence LIMIT 1"),params![room,agent,work],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
         row.map(|(seq, source, id, payload)| decode_inbox(seq, room, agent, &source, &id, &payload))
             .transpose()
     }
@@ -771,7 +871,7 @@ impl DurableKernelStateStore {
         agent: &str,
     ) -> Result<Option<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.urgent")?;
-        let row:Option<(i64,String,String,String)>=db.query_row("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'task_cancelled' AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL) ELSE 1 END ORDER BY CASE WHEN json_valid(payload) AND json_extract(payload,'$.state')='pending' THEN 1 ELSE 0 END,sequence LIMIT 1",params![room,agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
+        let row:Option<(i64,String,String,String)>=db.query_row("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL) ELSE 1 END ORDER BY CASE WHEN json_valid(payload) AND json_extract(payload,'$.state')='pending' THEN 1 ELSE 0 END,sequence LIMIT 1",params![room,agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
         row.map(|(seq, source, id, payload)| decode_inbox(seq, room, agent, &source, &id, &payload))
             .transpose()
     }
@@ -801,7 +901,7 @@ impl DurableKernelStateStore {
         &self,
     ) -> Result<Vec<(String, String)>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.pending_recipients")?;
-        let mut q = db.prepare("SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'task_cancelled' ORDER BY room_id,agent_id").map_err(sql)?;
+        let mut q = db.prepare("SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' ORDER BY room_id,agent_id").map_err(sql)?;
         let rows = q
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(sql)?;
@@ -1438,6 +1538,29 @@ fn write_task(
     }
     Ok(())
 }
+/// Whether the payload `p` holds an obligation that still requires resolution (the SQL of
+/// `AgentObligation::requires_resolution`: open or settling, or failed after a dispatch that was
+/// not rejected), or an obligation entry that is not a readable obligation (a required field that
+/// is not text, or an optional one present as neither text nor null): such a task stays
+/// swept, where reading it quarantines the row for the owner. (`json_each` hands a string element
+/// back as plain text: only an object is read, by its fields.)
+fn owes_resolution(p: &str) -> String {
+    format!(
+        "CASE WHEN json_valid({p}) THEN EXISTS (SELECT 1 FROM json_each({p},'$.obligations') AS o \
+         WHERE CASE WHEN o.type='object' THEN ( \
+                json_type(o.value,'$.id') IS NOT 'text' \
+             OR json_type(o.value,'$.kind') IS NOT 'text' \
+             OR json_type(o.value,'$.status') IS NOT 'text' \
+             OR json_type(o.value,'$.dispatch_state') IS NOT 'text' \
+             OR json_type(o.value,'$.resource_id') NOT IN ('text','null') \
+             OR json_type(o.value,'$.completion_task_id') NOT IN ('text','null') \
+             OR json_extract(o.value,'$.status') IN ('open','settling') \
+             OR (json_extract(o.value,'$.status')='failed' \
+                 AND json_extract(o.value,'$.dispatch_state') IS NOT 'rejected')) \
+            ELSE 1 END) ELSE 0 END"
+    )
+}
+
 /// Tasks are kept after they finish, so the lookups that run on every turn and every sweep
 /// read an index instead of decoding the whole ledger. An unreadable payload indexes as NULL.
 fn index_task_lookups(db: &Connection) -> Result<(), DaemonError> {
@@ -1481,6 +1604,28 @@ fn index_task_lookups(db: &Connection) -> Result<(), DaemonError> {
         )
         .map_err(sql)?;
     }
+    if !columns.iter().any(|column| column == "owes_resolution") {
+        // Stored, and kept by the triggers below on every write of a payload: the sweep reads
+        // only the tasks that still owe something through an index, instead of scanning the
+        // obligations of every task that ever had one on each pass (row 690).
+        db.execute_batch(&format!(
+            "SAVEPOINT task_owes_resolution;
+             ALTER TABLE agent_tasks ADD COLUMN owes_resolution INTEGER NOT NULL DEFAULT 0
+                 CHECK(owes_resolution IN (0,1));
+             UPDATE agent_tasks SET owes_resolution=1 WHERE {};
+             RELEASE task_owes_resolution;",
+            owes_resolution("payload")
+        ))
+        .map_err(sql)?;
+    }
+    db.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS agent_tasks_owes_resolution_insert AFTER INSERT ON agent_tasks
+         BEGIN UPDATE agent_tasks SET owes_resolution=({0}) WHERE rowid=NEW.rowid; END;
+         CREATE TRIGGER IF NOT EXISTS agent_tasks_owes_resolution_update AFTER UPDATE OF payload ON agent_tasks
+         BEGIN UPDATE agent_tasks SET owes_resolution=({0}) WHERE rowid=NEW.rowid; END;",
+        owes_resolution("NEW.payload")
+    ))
+    .map_err(sql)?;
     if !columns
         .iter()
         .any(|column| column == "dismissed_card_revision")
@@ -1515,6 +1660,8 @@ fn index_task_lookups(db: &Connection) -> Result<(), DaemonError> {
          CREATE INDEX IF NOT EXISTS agent_tasks_pending_prompt ON agent_tasks(pending_prompt_id);
          CREATE INDEX IF NOT EXISTS agent_tasks_obligated ON agent_tasks(room_id,obligated,state);
          CREATE INDEX IF NOT EXISTS agent_tasks_obligated_any ON agent_tasks(obligated);
+         CREATE INDEX IF NOT EXISTS agent_tasks_owes_resolution ON agent_tasks(task_id)
+             WHERE owes_resolution=1;
          CREATE INDEX IF NOT EXISTS agent_registrations_task ON agent_registrations(task_id);
          CREATE INDEX IF NOT EXISTS agent_registrations_source ON agent_registrations(source_id);",
     )
@@ -1674,14 +1821,14 @@ fn current_prompt(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonE
         return Err(error("completion_check cannot mutate work or authority"));
     }
     if task.prompt_id != prompt {
-        return Err(error("origin_prompt_id is not this running turn's. Retry with the task_id and origin_prompt_id from this turn's <chariox-task-context>; never reuse ids from an earlier turn"));
+        return Err(error("origin_prompt_id is not this running turn's. Retry with the work_id and origin_prompt_id from this turn's <chariox-work-context>; never reuse ids from an earlier turn"));
     }
     Ok(())
 }
 fn current(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonError> {
     current_prompt(task, prompt)?;
     if task.state != ExecutionState::Working || task.pending_prompt_id.is_some() {
-        return Err(error("this turn can no longer change its task: it is waiting, finished or already ending. End the turn without more tools"));
+        return Err(error("this turn can no longer change its work: it is waiting, finished or already ending. End the turn without more tools"));
     }
     Ok(())
 }
@@ -1792,6 +1939,14 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
                 save_event(tx, &p)?;
                 return Ok(p);
             }
+        }
+        // A holder's `child_decision` notice is the card as it is now. Recovery reopens a card
+        // with the asking agent's current name, so the same holder tenure's notice takes the
+        // reopened card's words and keeps its sequence and delivery state.
+        if e.kind == "child_decision" && p.kind == e.kind && p.payload != e.payload {
+            p.payload = e.payload;
+            save_event(tx, &p)?;
+            return Ok(p);
         }
         if p.payload != e.payload
             || p.kind != e.kind
@@ -2056,14 +2211,18 @@ pub(super) fn is_plain(
 }
 
 /// MP-08/MP-09/MP-10/MP-11: a failed or vanished provider turn ends a Working task
-/// (plain: cancelled; with ledger work: blocked for the owner); an already
-/// blocked/terminal task keeps its disposition.
+/// (plain: cancelled; with ledger work: blocked for the owner); a blocked or
+/// waiting task keeps its disposition while its turn still ends, and a terminal
+/// task is left alone.
 pub(crate) fn end_failed_turn(
     store: &DurableKernelStateStore,
     task: &AgentTaskExecution,
     reason: String,
 ) -> Result<Option<AgentTaskExecution>, DaemonError> {
-    if task.state != ExecutionState::Working {
+    if !matches!(
+        task.state,
+        ExecutionState::Working | ExecutionState::Blocked | ExecutionState::Waiting
+    ) {
         return Ok(None);
     }
     let Outcome::Task(ended) = store.agent_lifecycle(Operation::EndFailedTurn {
@@ -2074,7 +2233,7 @@ pub(crate) fn end_failed_turn(
     else {
         unreachable!()
     };
-    Ok(Some(ended))
+    Ok((task.state == ExecutionState::Working).then_some(ended))
 }
 
 /// MP-08/MP-09/MP-10/MP-11: client-visible text for an exact delivery receipt.

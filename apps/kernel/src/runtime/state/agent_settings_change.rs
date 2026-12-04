@@ -28,6 +28,7 @@ pub(crate) struct AgentSettingsView {
     account: String,
     model: String,
     effort: String,
+    service_tier: String,
     mode: String,
     permission: String,
     directory: String,
@@ -40,6 +41,7 @@ impl AgentSettingsView {
             ("account", &self.account, &after.account),
             ("model", &self.model, &after.model),
             ("effort", &self.effort, &after.effort),
+            ("service_tier", &self.service_tier, &after.service_tier),
             ("mode", &self.mode, &after.mode),
             ("permission", &self.permission, &after.permission),
             ("directory", &self.directory, &after.directory),
@@ -116,6 +118,7 @@ impl KernelRuntimeOwnedState {
             account,
             model: agent.model().unwrap_or("default").to_string(),
             effort: agent.effort().unwrap_or("default").to_string(),
+            service_tier: agent.service_tier().unwrap_or("standard").to_string(),
             mode: format!("{:?}", limit.mode).to_lowercase(),
             permission: format!("{:?}", limit.permission_level).to_lowercase(),
             directory: agent

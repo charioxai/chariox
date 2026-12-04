@@ -62,6 +62,8 @@ pub struct LeasedAgent {
     pub account_profile: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     pub execution_mode: Option<crate::provider::AgentExecutionMode>,
     pub permission_level: Option<crate::provider::AgentPermissionLevel>,
     pub backing_session_id: String,
@@ -184,6 +186,7 @@ impl LeasedAgent {
             account_profile,
             model,
             effort,
+            service_tier: None,
             execution_mode,
             permission_level,
             backing_session_id,

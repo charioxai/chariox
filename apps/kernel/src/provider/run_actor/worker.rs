@@ -65,6 +65,7 @@ pub(super) enum ProviderRunActorCommand {
     Terminate {
         provider_run_id: String,
         run: RuntimeProviderRun,
+        ending: super::RunEnding,
         completion: mpsc::Sender<()>,
         publication: super::OutputPublicationClaim,
     },
@@ -204,10 +205,11 @@ impl ProviderRunWorkerDeps {
             ProviderRunActorCommand::Terminate {
                 provider_run_id,
                 run,
+                ending,
                 completion,
                 publication,
             } => {
-                if let Err(error) = execute_terminate_command(&self.runtime_registry, run) {
+                if let Err(error) = execute_terminate_command(&self.runtime_registry, run, ending) {
                     crate::logging::error_with_fields(
                         "daemon.provider_run_actor",
                         "structured provider termination abort failed",

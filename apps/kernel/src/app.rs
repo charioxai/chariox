@@ -44,6 +44,7 @@ pub(crate) use provider_output_resume::persist_resolved_resume_state;
 mod provider_output_trace;
 mod provider_processes;
 mod provider_prompt_launch;
+pub(crate) use provider_prompt_launch::PromptProviderRun;
 mod provider_run_read;
 mod provider_runtime;
 mod provider_tool_close;
@@ -421,7 +422,7 @@ impl DaemonApp {
                 ProviderProcessService::new()
             }),
             provider_catalog_cache: ProviderCatalogCacheStore::default(),
-            provider_process_tracking: ProviderProcessTrackingStore::default(),
+            provider_process_tracking: ProviderProcessTrackingStore::received(),
             provider_launch_failure_retries: ProviderLaunchFailureRetryStore::default(),
             external_provider_sessions: ExternalProviderSessionIndexStore::default(),
             attached_provider_transcript_cursors: AttachedProviderTranscriptCursorStore::default(),

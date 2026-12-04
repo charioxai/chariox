@@ -479,6 +479,7 @@ fn session_attach_clears_a_missing_active_provider_run() {
             provider: Some("dev-stub".to_string()),
             model: Some("test-model".to_string()),
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,
@@ -557,6 +558,7 @@ fn session_attach_clears_a_projected_leased_run_for_an_unfocused_agent() {
             provider: Some("codex".to_string()),
             model: Some("gpt-5.6-sol".to_string()),
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,
@@ -915,6 +917,7 @@ fn local_request_api_spawns_and_focuses_agents() {
             provider: Some("opencode".to_string()),
             model: Some("openai/gpt-5.4".to_string()),
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,
@@ -1061,6 +1064,8 @@ fn local_request_api_spawns_and_focuses_agents() {
                 model: Some("gpt-5.4".to_string()),
                 effort: Some("low".to_string()),
                 clear_effort: false,
+                service_tier: None,
+                clear_service_tier: false,
                 reason: None,
             },
         ))
@@ -1094,6 +1099,8 @@ fn local_request_api_spawns_and_focuses_agents() {
                 model: None,
                 effort: None,
                 clear_effort: true,
+                service_tier: None,
+                clear_service_tier: false,
                 reason: None,
             },
         ))
@@ -1259,6 +1266,8 @@ fn same_agent_profile_update_keeps_active_provider_run() {
                 model: Some(model),
                 effort: None,
                 clear_effort: false,
+                service_tier: None,
+                clear_service_tier: false,
                 reason: None,
             },
         ))
@@ -1631,6 +1640,8 @@ fn seed_codex_catalog(harness: &LocalRouterTestHarness) {
                 .iter()
                 .map(|variant| (variant.to_string(), serde_json::json!({})))
                 .collect(),
+            service_tiers: Vec::new(),
+            default_service_tier: None,
         };
         app.provider_catalog_projection_store().update_scoped(
             &key,

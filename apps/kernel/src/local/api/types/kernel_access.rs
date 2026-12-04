@@ -187,6 +187,7 @@ pub enum KernelAccessProviderHarness {
     Codex,
     Claude,
     Opencode,
+    Antigravity,
 }
 
 /// Protocol 451: an OS-verified Unix peer asks for local-kernel access. No passkey or token.

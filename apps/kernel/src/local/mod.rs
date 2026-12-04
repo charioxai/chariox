@@ -155,7 +155,7 @@ pub use api::{
     ListEnvironmentsRequest, ListEventConnectionDependenciesRequest,
     ListEventConnectionEventsRequest, ListEventConnectionResourcesRequest,
     ListEventConnectionsRequest, ListEventGeneratorResourcesRequest,
-    ListExternalProviderSessionsRequest, ListFinishedRoomTasksRequest,
+    ListExternalProviderSessionsRequest, ListFinishedRoomWorkRequest,
     ListHomeExtensionAuditRequest, ListMcpServersRequest, ListMetaagentEventsRequest,
     ListPairedClientsRequest, ListProjectsRequest, ListPromptSettingsRequest,
     ListProviderAccountCopyOffersRequest, ListProviderAccountProfilesRequest,
@@ -411,7 +411,7 @@ pub use api::{
 
 pub use api::{
     AccountKernel, AccountKernelStatus, AccountKernelsRequest, ControlPlaneMachineRow,
-    ControlPlaneSavedStateRow,
+    ControlPlaneSavedStateRow, MachineEventReason,
 };
 
 pub use api::{

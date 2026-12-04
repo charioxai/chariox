@@ -478,7 +478,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
             }
             for mut e in events {
-                if e.state == "pending" && e.kind == "task_cancelled" {
+                if e.state == "pending" && e.kind == "work_cancelled" {
                     continue;
                 }
                 if e.state == "submitting"
@@ -652,6 +652,33 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             owner,
             revision,
         } => cancel_task(tx, &task, &owner, revision, true),
+        Operation::HandOverOwnerStop { task, revision } => {
+            let mut stopped = load(tx, &task)?;
+            if stopped.revision == revision && stopped.stopped_by_owner() {
+                stopped.reason = HANDING_OVER_REASON.into();
+                stopped.revision += 1;
+                save(tx, &stopped)?;
+            }
+            Ok(Outcome::Task(stopped))
+        }
+        Operation::KeepOwnerStop { task, revision } => {
+            let mut stopped = load(tx, &task)?;
+            if stopped.revision == revision && stopped.handing_over() {
+                stopped.reason = OWNER_CANCELLED_REASON.into();
+                stopped.revision += 1;
+                save(tx, &stopped)?;
+            }
+            Ok(Outcome::Saved)
+        }
+        Operation::LiftOwnerStop { task, revision } => {
+            let mut stopped = load(tx, &task)?;
+            if stopped.revision == revision && stopped.handing_over() {
+                stopped.reason = HANDED_OVER_REASON.into();
+                stopped.revision += 1;
+                save(tx, &stopped)?;
+            }
+            Ok(Outcome::Saved)
+        }
         Operation::NoteTurnCancel { task, initiator } => {
             let mut t = load(tx, &task)?;
             let noted = match initiator {
@@ -679,7 +706,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             // Admission must not abandon a goal, owned work, or an uncertain receipt. The rows of
             // the later turn itself are its own delivery, not work left behind.
             let unresolved: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') IS NOT ?3 AND (json_extract(payload,'$.state') IN ('blocked','submitting','uncertain') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'task_cancelled')) ELSE 1 END)",
+                "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') IS NOT ?3 AND (json_extract(payload,'$.state') IN ('blocked','submitting','uncertain') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled')) ELSE 1 END)",
                 params![t.room_id, t.agent_id, later_prompt], |r| r.get(0),
             ).map_err(sql)?;
             // A Blocked task is not waiting: its pending prompt and wait are what its ended
@@ -730,6 +757,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         task,
                         revision,
                         resume: false,
+                        initiator: CancelInitiator::Owner,
                         now,
                     },
                 );
@@ -796,6 +824,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             task,
             revision,
             resume,
+            initiator,
             now,
         } => {
             let mut t = load(tx, &task)?;
@@ -850,7 +879,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 ExecutionState::Cancelled
             };
             if !resume {
-                cancel_intent(tx, &mut t, false)?;
+                cancel_intent(tx, &mut t, initiator == CancelInitiator::Agent)?;
             }
             t.owner_action = None;
             if !retry_wake {
@@ -899,6 +928,11 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
 pub(super) const OWNER_CANCELLED_REASON: &str = "Stopped by you";
 /// An agent's cancel ends the turn; the agent stays reachable, so this is not `stopped_by_owner`.
 pub(super) const AGENT_CANCELLED_REASON: &str = "Stopped by an agent";
+/// The owner's Stop ended this task, and the agent is moving to a new parent: it stays stopped
+/// until the moved team runs within the new parent's limits.
+pub(super) const HANDING_OVER_REASON: &str = "Stopped by you, moving to a new parent";
+/// The owner's Stop ended this task, and the agent then got a new parent: it is reachable again.
+pub(super) const HANDED_OVER_REASON: &str = "Stopped by you, then given a new parent";
 fn cancel_task(
     tx: &Transaction<'_>,
     task: &str,
@@ -909,7 +943,7 @@ fn cancel_task(
     let mut t = load(tx, task)?;
     if t.owner_user_id.is_empty() || t.owner_user_id != owner || t.revision != revision {
         return Err(error(
-            "stale or foreign owner cancellation; reload the task in its owning room and retry",
+            "stale or foreign owner cancellation; reload the agent in its owning room and retry",
         ));
     }
     match t.state {
@@ -917,7 +951,9 @@ fn cancel_task(
         // accepted Stop is still a decision to stop: record it, or nothing that goes on with a
         // failed turn (a usage-limit resume) can tell the cancel from the failure.
         ExecutionState::Cancelled => {
-            if !t.cancelled_on_purpose() {
+            // The owner's Stop while the agent moves to a new parent ends that handover: the
+            // agent stays stopped, and the move's completion no longer lifts it.
+            if !t.cancelled_on_purpose() || (!by_agent && t.handing_over()) {
                 t.reason = if by_agent {
                     AGENT_CANCELLED_REASON
                 } else {
@@ -1044,14 +1080,14 @@ pub(super) fn cancel_intent(
         &task.agent_id,
         &task.task_id,
         "owner-cancelled",
-        "task_cancelled",
+        "work_cancelled",
         serde_json::json!({
-            "cancelled_task_id": task.task_id,
+            "cancelled_work_id": task.task_id,
             "reason": task.reason,
             "message": if by_agent {
-                "Another agent cancelled this task and its retained work. Keep it cancelled; a message from an agent is new work."
+                "Another agent cancelled this work and everything it kept open. Keep it cancelled; a message from an agent is new work."
             } else {
-                "The owner cancelled this task and its retained work. Keep it cancelled unless the owner starts new work."
+                "The owner cancelled this work and everything it kept open. Keep it cancelled unless the owner starts new work."
             },
         }),
     );

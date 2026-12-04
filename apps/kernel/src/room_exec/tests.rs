@@ -504,6 +504,7 @@ async fn offload_job_reader_grace_is_ten_minutes_and_normal_exec_stays_five() {
             },
             None,
             Some("agent".into()),
+            None,
         )
         .unwrap();
     super::queue_tests::queued(&service, &normal).await;
@@ -547,6 +548,7 @@ async fn offload_job_declared_memory_queues_before_creating_a_process() {
             },
             None,
             Some("agent".into()),
+            None,
         )
         .unwrap();
     super::queue_tests::queued(&service, &id).await;
@@ -582,6 +584,7 @@ async fn offload_job_memory_stop_retains_typed_reason_after_process_and_pipes_se
             &crate::local::JobNeeds::default(),
             None,
             Some("agent".into()),
+            None,
         )
         .unwrap();
     let input = serde_json::json!({"argv":["python3", "-c", GROWING_PAST_THE_POOL], "env":{}, "job_id":"job-memory-outcome"}).to_string() + "\n";

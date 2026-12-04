@@ -115,6 +115,10 @@ impl SkillInventories {
                     &crate::provider::resolve_claude_executable()?,
                     environment,
                 )?,
+                Some("antigravity") => crate::provider::probe_claude_skill_version(
+                    &crate::provider::resolve_antigravity_executable()?,
+                    environment,
+                )?,
                 _ => return Err(failure("this provider has no native skills inventory seam")),
             };
             execution.version = Some(version);

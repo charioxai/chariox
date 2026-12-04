@@ -20,6 +20,8 @@ pub struct PublicProviderRun {
     account_profile: String,
     model: String,
     variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_tier: Option<String>,
     usage_tokens_total: Option<u64>,
     #[serde(default, skip_serializing_if = "ProviderRunTokenUsage::is_empty")]
     usage: ProviderRunTokenUsage,
@@ -50,6 +52,7 @@ impl From<&RuntimeProviderRun> for PublicProviderRun {
             account_profile: run.account_profile().to_owned(),
             model: run.model().to_owned(),
             variant: run.variant().map(str::to_owned),
+            service_tier: run.service_tier().map(str::to_owned),
             usage_tokens_total: run.usage_tokens_total(),
             usage: run.usage(),
             state: run.state(),

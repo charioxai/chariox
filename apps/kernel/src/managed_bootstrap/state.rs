@@ -59,6 +59,30 @@ pub(super) struct ManagedBootstrapEnvelope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub(crate) enum ManagedKernelPurpose {
+    UserMachine,
+    OffloadJob,
+}
+
+impl ManagedKernelPurpose {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::UserMachine => "user_machine",
+            Self::OffloadJob => "offload_job",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Result<Self, DaemonError> {
+        match value {
+            "user_machine" => Ok(Self::UserMachine),
+            "offload_job" => Ok(Self::OffloadJob),
+            _ => Err(state_error("managed bootstrap purpose is invalid")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum BootstrapReceiptStatus {
     Exchanged,
     Confirmed,
@@ -81,6 +105,8 @@ pub(super) struct BootstrapReceipt {
     pub(super) confirmed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) context_plan: Option<ManagedKernelContextPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) purpose: Option<ManagedKernelPurpose>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,8 +272,23 @@ impl ManagedBootstrapEnvelope {
         {
             return Err(state_error("managed bootstrap envelope is invalid"));
         }
+        self.machine_purpose()?;
         self.expires_at()?;
         validate_cloud_url(&self.control_plane_url)
+    }
+
+    pub(super) fn machine_purpose(&self) -> Result<ManagedKernelPurpose, DaemonError> {
+        let Some(authority_data) = self.authority_data.as_ref() else {
+            return Ok(ManagedKernelPurpose::UserMachine);
+        };
+        let Some(object) = authority_data.as_object() else {
+            return Ok(ManagedKernelPurpose::UserMachine);
+        };
+        match object.get("purpose") {
+            None | Some(serde_json::Value::Null) => Ok(ManagedKernelPurpose::UserMachine),
+            Some(serde_json::Value::String(value)) => ManagedKernelPurpose::parse(value),
+            Some(_) => Err(state_error("managed bootstrap purpose is invalid")),
+        }
     }
 
     pub(super) fn managed_repository_root(&self) -> Result<String, DaemonError> {
@@ -440,6 +481,9 @@ fn receipt_binding_digest(receipt: &BootstrapReceipt) -> String {
     update_binding_component(&mut digest, &receipt.generation.to_be_bytes());
     update_binding_component(&mut digest, receipt.relay_public_key.as_bytes());
     update_optional_binding_component(&mut digest, receipt.managed_repository_root.as_deref());
+    if let Some(purpose) = receipt.purpose {
+        update_binding_component(&mut digest, purpose.as_str().as_bytes());
+    }
     format!("sha256:{:x}", digest.finalize())
 }
 
@@ -489,6 +533,10 @@ impl BootstrapReceipt {
             self.schema_version,
             self.managed_repository_root.as_deref(),
         )
+    }
+
+    pub(super) fn machine_purpose(&self) -> ManagedKernelPurpose {
+        self.purpose.unwrap_or(ManagedKernelPurpose::UserMachine)
     }
 
     pub(super) fn persist(&self, path: &Path) -> Result<(), DaemonError> {

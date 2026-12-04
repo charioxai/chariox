@@ -345,18 +345,19 @@ impl KernelRuntimeState {
                 .provider_store
                 .terminate_run_provider_only(started.run.session_id(), started.run.id())
             {
-                let _ = owned.clear_active_provider_run_session_pointer(
-                    started.run.session_id(),
-                    outcome.run().id(),
-                );
                 owned.provider_run_projection.update(outcome.into_run());
             }
-            if let Some(previous_active_run_id) = started.previous_active_run_id.as_deref() {
-                let _ = owned.resume_provider_run_for_session(
-                    started.run.session_id(),
-                    previous_active_run_id,
-                );
-            }
+            // Only a launch that still holds the Room's active run hands it back to its
+            // predecessor: a later launch in the Room (another agent's recovery) has taken it
+            // over and keeps it, with its process.
+            let previous = started.previous_active_run_id.as_deref().and_then(|id| {
+                owned
+                    .resumable_provider_run(started.run.session_id(), id)
+                    .ok()
+            });
+            #[cfg(test)]
+            pause_before_hand_back(started.run.session_id(), started.run.id()).await;
+            let _ = owned.hand_back_failed_launch(&started.run, previous);
             if advance_workflow_queue {
                 self.spawn_workflow_prompt_dispatches(
                     owned.workflow_maybe_start_next_queued_prompt(started.run.session_id()),
@@ -364,6 +365,32 @@ impl KernelRuntimeState {
             }
             let _ = owned.session_snapshot(started.run.session_id());
         }
+    }
+}
+
+/// Test hook: the cleanup of a failed run (named by its Room and run) waits here, after it checked
+/// the Room's previous run and before it hands the Room back, until the test lets it go.
+#[cfg(test)]
+pub(super) static HAND_BACK_PAUSE: std::sync::Mutex<Option<HandBackPause>> =
+    std::sync::Mutex::new(None);
+
+/// The paused (Room, run), the sender that reports the pause, and the receiver that releases it.
+#[cfg(test)]
+pub(super) type HandBackPause = (
+    (String, String),
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(test)]
+async fn pause_before_hand_back(session_id: &str, failed_run: &str) {
+    let pause = HAND_BACK_PAUSE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_if(|((session, run), ..)| session == session_id && run == failed_run);
+    if let Some((_, reached, release)) = pause {
+        let _ = reached.send(());
+        let _ = release.await;
     }
 }
 

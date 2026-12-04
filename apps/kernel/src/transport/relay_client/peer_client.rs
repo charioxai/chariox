@@ -137,6 +137,19 @@ pub async fn send_peer_request_to_known_kernel_via_relay(
 }
 
 /// The request left on the connected relay and no answer came back in time.
+/// The other kernel answered, but in a form this one cannot read: another release's wire.
+/// Asking again gets the same answer. Both operations name the decode of an authenticated
+/// peer payload; a relay frame that cannot be read names no peer and stays a link error.
+pub(crate) fn peer_reply_unreadable(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::LocalTransport {
+            operation: "decode relay peer response" | "decode temporary relay peer response",
+            ..
+        }
+    )
+}
+
 pub(crate) fn relay_peer_response_timed_out(response_timeout: Option<Duration>) -> DaemonError {
     DaemonError::LocalTransport {
         operation: "read relay peer response",
@@ -974,8 +987,9 @@ async fn send_peer_request_via_temporary_connection_authorized_inner(
                         serde_json::from_str::<RelayEnvelope>(&text).map_err(|error| {
                             let message = error.to_string();
                             trace.log_completed("decode_failed", Some(&message), None);
+                            // No peer is identified yet: a relay frame, not a peer's answer.
                             DaemonError::LocalTransport {
-                                operation: "decode temporary relay peer response",
+                                operation: "decode temporary relay envelope",
                                 message,
                             }
                         })?;
@@ -1560,3 +1574,25 @@ mod relay_rtt_tests {
 #[cfg(test)]
 #[path = "peer_metadata_auth_tests.rs"]
 mod metadata_auth_tests;
+
+#[cfg(test)]
+mod unreadable_reply_tests {
+    use crate::error::DaemonError;
+
+    #[test]
+    fn only_an_identified_peers_payload_is_an_unreadable_answer() {
+        let error = |operation| DaemonError::LocalTransport {
+            operation,
+            message: "missing field `data_base64`".into(),
+        };
+        assert!(super::peer_reply_unreadable(&error(
+            "decode relay peer response"
+        )));
+        assert!(super::peer_reply_unreadable(&error(
+            "decode temporary relay peer response"
+        )));
+        assert!(!super::peer_reply_unreadable(&error(
+            "decode temporary relay envelope"
+        )));
+    }
+}

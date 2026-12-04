@@ -22,12 +22,15 @@ use super::state::{
 };
 use super::supervisor::run_kernel_once;
 use super::{
+    offload_worker_vault_default_enabled, validate_envelope_receipt_compatibility,
     validate_runtime_identity_observation_binding, ConfirmedManagedKernelRegistration,
-    ManagedKernelContextPlan, ManagedProviderTopology, MANAGED_PROVIDER_TOPOLOGY_ENV,
+    ManagedKernelContextPlan, ManagedKernelPurpose, ManagedProviderTopology,
+    MANAGED_KERNEL_PURPOSE_ENV, MANAGED_PROVIDER_TOPOLOGY_ENV,
 };
 use crate::config::{DaemonConfig, ManagedRuntimeIdentity, PersistedCloudRelayProfile};
 use crate::error::DaemonError;
 
+mod all_providers;
 mod disposable_worker;
 mod lease_worker;
 
@@ -86,6 +89,7 @@ fn runtime_identity_observation_binding_requires_exact_confirmed_generation_and_
         managed_repository_root: Some("/srv/path1 managed workspaces".to_string()),
         confirmed_at: Some("2026-09-22T00:00:00Z".to_string()),
         context_plan: None,
+        purpose: None,
     };
     let registration = ConfirmedManagedKernelRegistration {
         environment_id: receipt.environment_id.clone(),
@@ -1694,6 +1698,7 @@ fn path1_test_receipt(
         confirmed_at: (status == BootstrapReceiptStatus::Confirmed)
             .then_some("2026-09-27T00:00:00Z".to_string()),
         context_plan: None,
+        purpose: None,
     }
 }
 
@@ -2452,5 +2457,217 @@ fn bootstrap_forwards_authority_evidence_without_interpreting_its_policy() {
             .confirmation_evidence
             .as_ref(),
         Some(&evidence)
+    );
+}
+
+#[test]
+fn offload_job_purpose_persists_into_receipt_and_rejects_mismatches_or_invalid_values() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let fixture = Fixture::new("offload-job-purpose");
+    let _restore = EnvironmentRestoreGuard::capture(["CHARIOX_HOME"]);
+    std::env::set_var("CHARIOX_HOME", &fixture.config.chariox_home);
+
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fixture.config.envelope_path).unwrap()).unwrap();
+    envelope["authorityData"] = serde_json::json!({"purpose": "bogus_purpose"});
+    fs::write(
+        &fixture.config.envelope_path,
+        serde_json::to_vec(&envelope).unwrap(),
+    )
+    .unwrap();
+    let invalid = ManagedBootstrapEnvelope::read(&fixture.config.envelope_path)
+        .expect_err("unknown authorityData.purpose must fail closed");
+    assert!(invalid.to_string().contains("purpose is invalid"));
+
+    envelope["authorityData"] = serde_json::json!({"purpose": "offload_job"});
+    fs::write(
+        &fixture.config.envelope_path,
+        serde_json::to_vec(&envelope).unwrap(),
+    )
+    .unwrap();
+    let mut user_envelope = ManagedBootstrapEnvelope::read(&fixture.config.envelope_path).unwrap();
+    let cloud = FakeCloud::new(fixture.exchange_response());
+    let prepared = prepare_managed_kernel(&fixture.config, &cloud, fixture.now).unwrap();
+    prepared
+        .confirmation
+        .unwrap()
+        .confirm(&fixture.config, &cloud, fixture.now)
+        .unwrap();
+
+    let receipt = BootstrapReceipt::read(&fixture.config.receipt_path)
+        .unwrap()
+        .expect("confirmed receipt must exist");
+    assert_eq!(receipt.purpose, Some(ManagedKernelPurpose::OffloadJob));
+    assert_eq!(receipt.machine_purpose(), ManagedKernelPurpose::OffloadJob);
+
+    user_envelope.authority_data = None;
+    assert!(
+        validate_envelope_receipt_compatibility(&user_envelope, &receipt).is_err(),
+        "envelope and receipt purpose mismatch must fail closed"
+    );
+}
+
+#[test]
+fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_machine_stays_encrypted(
+) {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let fixture = Fixture::new("offload-vault-default");
+    let _restore = EnvironmentRestoreGuard::capture([
+        "HOME",
+        "CHARIOX_HOME",
+        MANAGED_PROVIDER_TOPOLOGY_ENV,
+        MANAGED_KERNEL_PURPOSE_ENV,
+        "CHARIOX_MANAGED_BOOTSTRAP_RECEIPT",
+        "CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT",
+        "CHARIOX_SLICE_MACHINE_ID",
+    ]);
+    std::env::set_var("HOME", &fixture.config.process_home);
+    std::env::set_var("CHARIOX_HOME", &fixture.config.chariox_home);
+    std::env::set_var(MANAGED_PROVIDER_TOPOLOGY_ENV, "shared_host");
+    std::env::remove_var(MANAGED_KERNEL_PURPOSE_ENV);
+    std::env::remove_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT");
+    std::env::remove_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT");
+    std::env::remove_var("CHARIOX_SLICE_MACHINE_ID");
+
+    let user_receipt_path = fixture.root.join("user-receipt.json");
+    let offload_receipt_path = fixture.root.join("offload-receipt.json");
+    let write_receipt = |path: &std::path::Path, purpose: Option<ManagedKernelPurpose>| {
+        BootstrapReceipt {
+            schema_version: 3,
+            status: BootstrapReceiptStatus::Confirmed,
+            environment_id: "managed-env-vault".to_string(),
+            machine_id: "managed-machine-vault".to_string(),
+            kernel_id: "managed-kernel-vault".to_string(),
+            generation: 1,
+            relay_public_key: "managed-public-key".to_string(),
+            runtime_release_digest: format!("sha256:{}", "a".repeat(64)),
+            managed_repository_root: Some("/home/chariox".to_string()),
+            confirmed_at: Some("2026-09-20T20:00:00Z".to_string()),
+            context_plan: None,
+            purpose,
+        }
+        .persist(path)
+        .unwrap();
+    };
+    write_receipt(&user_receipt_path, None);
+    write_receipt(
+        &offload_receipt_path,
+        Some(ManagedKernelPurpose::OffloadJob),
+    );
+
+    assert!(!offload_worker_vault_default_enabled());
+    let user_vault = crate::config::UserCredentialVaultConfig::default();
+    assert_eq!(
+        user_vault.backend,
+        crate::config::CredentialVaultBackend::CharioxEncrypted,
+        "regular and rented user_machine kernels must keep CharioxEncrypted by default"
+    );
+
+    // Explicit user_machine purpose marker keeps CharioxEncrypted.
+    std::env::set_var(MANAGED_KERNEL_PURPOSE_ENV, "user_machine");
+    std::env::set_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", &offload_receipt_path);
+    assert!(
+        !offload_worker_vault_default_enabled(),
+        "user_machine purpose marker must keep CharioxEncrypted"
+    );
+    assert_eq!(
+        crate::config::UserCredentialVaultConfig::default().backend,
+        crate::config::CredentialVaultBackend::CharioxEncrypted
+    );
+
+    // Direct / local launch with an inherited CHARIOX_MANAGED_KERNEL_PURPOSE=offload_job but NO
+    // confirmed managed bootstrap receipt must keep CharioxEncrypted and reject ProcessMemory.
+    std::env::set_var(MANAGED_KERNEL_PURPOSE_ENV, "offload_job");
+    std::env::remove_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT");
+    assert!(
+        !offload_worker_vault_default_enabled(),
+        "direct local launch with inherited env var must not enable volatile ProcessMemory Vault"
+    );
+    assert_eq!(
+        crate::config::UserCredentialVaultConfig::default().backend,
+        crate::config::CredentialVaultBackend::CharioxEncrypted
+    );
+
+    // Direct local launch inheriting BOTH CHARIOX_MANAGED_KERNEL_PURPOSE=offload_job AND a
+    // co-resident offload receipt path, but with CHARIOX_HOME unset, must stay CharioxEncrypted.
+    std::env::set_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", &offload_receipt_path);
+    std::env::remove_var("CHARIOX_HOME");
+    assert!(
+        !offload_worker_vault_default_enabled(),
+        "direct launch with both purpose and receipt inherited but no managed CHARIOX_HOME must stay encrypted"
+    );
+    assert_eq!(
+        crate::config::UserCredentialVaultConfig::default().backend,
+        crate::config::CredentialVaultBackend::CharioxEncrypted
+    );
+    std::env::set_var("CHARIOX_HOME", &fixture.config.chariox_home);
+
+    // Managed user_machine confirmed receipt must stay CharioxEncrypted even if env is forced.
+    std::env::set_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", &user_receipt_path);
+    assert!(
+        !offload_worker_vault_default_enabled(),
+        "user_machine receipt must stay encrypted even if CHARIOX_MANAGED_KERNEL_PURPOSE is set"
+    );
+    assert_eq!(
+        crate::config::UserCredentialVaultConfig::default().backend,
+        crate::config::CredentialVaultBackend::CharioxEncrypted
+    );
+
+    // Supervised offload_job confirmed receipt + managed home + env enables empty, unlocked ProcessMemory Vault.
+    std::env::set_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", &offload_receipt_path);
+    assert!(offload_worker_vault_default_enabled());
+    let offload_vault = crate::config::UserCredentialVaultConfig::default();
+    assert_eq!(
+        offload_vault.backend,
+        crate::config::CredentialVaultBackend::ProcessMemory,
+        "offload_job workers must default to volatile ProcessMemory Vault"
+    );
+    let secrets =
+        crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &offload_vault)
+            .expect("offload_job must allow ProcessMemory Vault without CHARIOX_SLICE_MACHINE_ID");
+    assert!(
+        secrets.list_handles().is_empty(),
+        "offload worker Vault starts empty"
+    );
+    let status = crate::secret::process_memory_vault_status(&offload_vault.path);
+    assert!(status.unlocked, "offload worker Vault starts unlocked");
+    assert!(
+        !status.awaiting_passphrase,
+        "offload worker Vault must not wait for a passphrase"
+    );
+    assert!(
+        status.path.as_os_str().is_empty(),
+        "in-memory offload worker Vault reports no on-disk file path so clients hide Lock"
+    );
+
+    // LockCredentialVault must explicitly refuse on ProcessMemory rather than reporting locked
+    // while leaving in-memory values usable.
+    let mut daemon_config = crate::config::DaemonConfig::for_tests();
+    daemon_config.user_config.credential_vault = offload_vault;
+    let projection = crate::runtime::projection::DaemonConfigProjectionStore::new(daemon_config);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let lock_err = rt
+        .block_on(
+            crate::runtime::user_config_executor::execute_lock_credential_vault_request(
+                &projection,
+                crate::local::LockCredentialVaultRequest,
+            ),
+        )
+        .expect_err("locking an in-memory offload worker Vault must return an explicit refusal");
+    assert!(
+        matches!(
+            lock_err,
+            DaemonError::VaultUnlock {
+                code: "vault_lock_unsupported",
+                retryable: false,
+                ..
+            }
+        ),
+        "unexpected lock error: {lock_err:?}"
     );
 }

@@ -266,6 +266,9 @@ fn invalidate_profile_endpoint(owner_user_id: &str, provider: &str, account_prof
         Some("opencode") => {
             crate::provider::invalidate_opencode_account_endpoint(owner_user_id, account_profile)
         }
+        Some("antigravity") => {
+            crate::provider::invalidate_antigravity_account_catalog(owner_user_id, account_profile)
+        }
         _ => {}
     }
 }

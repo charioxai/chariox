@@ -1,7 +1,7 @@
 //! Cancellation restores source dispatch only before any target lease can own the move.
 use super::*;
 use crate::agent_move::peer::{AgentMovePeerRequest as Request, AgentMovePeerResponse as Response};
-use crate::agent_move::{error as move_error, AgentMoveIdentity, AgentMoveStage, HomeMovePhase};
+use crate::agent_move::{error as move_error, AgentMoveIdentity, HomeMovePhase};
 
 impl KernelRuntimeState {
     pub(crate) async fn abort_agent_move(
@@ -18,43 +18,52 @@ impl KernelRuntimeState {
             return Err(move_error("The agent does not belong to this Room"));
         }
         // A Move that still waits for the turn holds no operation yet; ending its wait cancels it.
-        if self
+        if let Some(wait_generation) = self
             .owned
             .agent_moves
             .waiting
-            .cancel(&crate::agent_move::wait_key(session_id, agent.id()))
+            .cancel_with_generation(&crate::agent_move::wait_key(session_id, agent.id()))
         {
             // The wait held back the queue behind the turn; release it.
             self.spawn_agent_move_queue_promotion(session_id, agent.id())?;
-            return self.publish_agent_move_status(agent.id(), None).await;
+            return self
+                .settle_agent_move_status(agent.id(), None, Some(wait_generation))
+                .await;
         }
         let _operation = self
             .owned
             .agent_moves
             .operation(format!("home:{session_id}:{}", agent.id()))
             .await;
-        // A deferred Move that failed before it journalled anything has only its status left.
-        let failed = matches!(
-            agent.agent_move().map(|status| &status.stage),
-            Some(AgentMoveStage::Failed { .. })
-        );
+        // Re-check for a live wait under the operation lock.
+        if let Some(wait_generation) = self
+            .owned
+            .agent_moves
+            .waiting
+            .cancel_with_generation(&crate::agent_move::wait_key(session_id, agent.id()))
+        {
+            self.spawn_agent_move_queue_promotion(session_id, agent.id())?;
+            return self
+                .settle_agent_move_status(agent.id(), None, Some(wait_generation))
+                .await;
+        }
         let Some(operation) = self
             .owned
             .agent_moves
             .for_agent(session_id, agent.id())
-            .filter(|operation| {
-                !(failed && matches!(operation.phase, HomeMovePhase::Complete { .. }))
-            })
+            .filter(|operation| !matches!(operation.phase, HomeMovePhase::Complete { .. }))
         else {
-            return if failed {
-                self.publish_agent_move_status(agent.id(), None).await
-            } else {
-                Err(move_error("This agent has no Move to abort"))
-            };
+            // Identify any stale status and its generation together under the app lock so a
+            // concurrent replacement Move registered without the operation lock can never be erased.
+            return self
+                .clear_stale_agent_move_status_atomically(session_id, agent.id())
+                .await;
         };
+        let settled_generation = self.owned.agent_moves.current_status_generation(agent.id());
         self.abort_agent_move_operation(session_id, agent.id(), operation)
             .await?;
-        self.publish_agent_move_status(agent.id(), None).await
+        self.settle_agent_move_status(agent.id(), None, settled_generation)
+            .await
     }
 
     async fn abort_agent_move_operation(
@@ -149,7 +158,7 @@ impl KernelRuntimeState {
     }
 
     /// The target is gone, so the agent returns to the route and workspace it had before binding.
-    async fn restore_agent_move_source_route(
+    pub(super) async fn restore_agent_move_source_route(
         &self,
         operation: &crate::agent_move::HomeMoveOperation,
     ) -> Result<(), DaemonError> {

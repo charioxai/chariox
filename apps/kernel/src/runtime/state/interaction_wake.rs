@@ -99,7 +99,7 @@ impl WakeDriver for InteractionWakeDriver {
     fn cancel(&self, wake: &AgentWake) -> Result<Cancel, DaemonError> {
         self.owned.remove_async_question(
             wake,
-            "Question withdrawn because its task, agent or wake was cancelled",
+            "Question withdrawn because the asking agent or its wait was cancelled",
         )?;
         Ok(Cancel::Done)
     }

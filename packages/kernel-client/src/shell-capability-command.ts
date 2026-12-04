@@ -149,7 +149,7 @@ export async function executeMcpCommand(
       const provider = name
       const importName = parsed.args[2] ?? null
       if (!provider) {
-        return { ok: false, message: "usage: mcp import <codex|opencode|claude> [name]" }
+        return { ok: false, message: "usage: mcp import <codex|opencode|claude|antigravity> [name]" }
       }
       const response = await deps.client.send(importMcpServersRequest(context.workspace, provider, importName))
       const outcome = expectVariant<{ outcome: McpImportOutcome }>(response, "McpServersImported").outcome
@@ -406,7 +406,7 @@ export async function executeExtensionCommand(
   const [action, kind, agentRef, name] = parsed.args
   if (action === "import") {
     if (kind !== "providers") {
-      return { ok: false, message: "usage: extension import providers [--provider codex|opencode|claude] [--kind all|mcp] [--name <capability>] [--dry-run]" }
+      return { ok: false, message: "usage: extension import providers [--provider codex|opencode|claude|antigravity] [--kind all|mcp] [--name <capability>] [--dry-run]" }
     }
     const response = await deps.client.send(importProviderCapabilitiesRequest(context.workspace, {
       providers: readRepeatedOption(parsed.args, "--provider"),

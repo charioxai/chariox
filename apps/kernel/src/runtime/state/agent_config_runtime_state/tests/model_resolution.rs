@@ -14,6 +14,8 @@ fn model(id: &str, variants: &[&str]) -> OpenCodeProviderModel {
             .iter()
             .map(|variant| (variant.to_string(), serde_json::json!({})))
             .collect(),
+        service_tiers: Vec::new(),
+        default_service_tier: None,
     }
 }
 
@@ -201,7 +203,7 @@ async fn a_new_agent_and_a_new_room_get_the_account_default() {
     let owner = crate::session::DEFAULT_LOCAL_USER_ID;
     let profile = registry.create_managed(owner, "claude", "Work").unwrap();
     seed_account_catalog(&app, owner, "claude-p", &profile.profile_id).await;
-    let (model, effort) = runtime
+    let (model, effort, service_tier) = runtime
         .resolve_new_agent_selection(
             owner,
             "claude-p",
@@ -209,11 +211,14 @@ async fn a_new_agent_and_a_new_room_get_the_account_default() {
             None,
             crate::runtime::state::ModelSource::Kept,
             None,
+            None,
+            crate::runtime::state::ModelSource::Inherited,
         )
         .await
         .unwrap();
     assert_eq!(model.as_deref(), Some("claude-sonnet-5-5"));
     assert_eq!(effort.as_deref(), Some("high"));
+    assert_eq!(service_tier, None);
 
     registry
         .set_default(owner, "claude", &profile.profile_id)

@@ -12,6 +12,7 @@ impl KernelRuntimeOwnedState {
             provider,
             model: providers.model,
             effort: providers.effort,
+            service_tier: None,
             // Account defaults are kernel-registry state keyed by owner and provider.
             // They are resolved at launch time rather than duplicated in config.toml.
             account_profile: None,

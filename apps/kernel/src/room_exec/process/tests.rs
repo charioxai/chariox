@@ -18,6 +18,7 @@ async fn supervise_keeps_the_runtime_running_while_cleanup_holds_the_registry() 
         session_id: "supervise-lock".into(),
         owner_user_id: "owner".into(),
         acting_agent: None,
+        agent_run_id: None,
         cwd: dir.clone(),
         command: argv.clone(),
         timeout_ms: None,

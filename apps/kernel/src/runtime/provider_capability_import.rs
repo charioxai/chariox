@@ -7,7 +7,7 @@ use crate::local::{
     ProviderCapabilityImportEntry, ProviderCapabilityImportReport, ProviderCapabilityImportSummary,
 };
 
-const DEFAULT_PROVIDERS: &[&str] = &["codex", "opencode", "claude"];
+const DEFAULT_PROVIDERS: &[&str] = &["codex", "opencode", "claude", "antigravity"];
 
 pub(crate) fn execute_import_provider_capabilities_request(
     request: ImportProviderCapabilitiesRequest,
@@ -68,7 +68,7 @@ fn normalize_providers(providers: &[String]) -> Result<Vec<String>, DaemonError>
         let Some(normalized) = crate::provider::canonical_provider_family(&provider) else {
             return Err(DaemonError::InvalidConfig {
                 field: "provider",
-                message: "providers must be Codex, OpenCode, or Claude",
+                message: "providers must be Codex, OpenCode, Claude, or Antigravity",
             });
         };
         if seen.insert(normalized.to_string()) {
@@ -237,7 +237,8 @@ fn provider_rank(provider: &str) -> u8 {
         "codex" => 0,
         "opencode" => 1,
         "claude" => 2,
-        _ => 3,
+        "antigravity" => 3,
+        _ => 4,
     }
 }
 

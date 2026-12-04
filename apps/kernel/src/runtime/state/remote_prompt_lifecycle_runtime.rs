@@ -602,19 +602,46 @@ impl KernelRuntimeState {
         Ok(true)
     }
 
-    pub(super) fn finalize_remote_prompt_cancellation_and_advance(
+    /// The leased turn ended at home: its prompt clears, and its cancelled task settles at once
+    /// outside the lanes, as a local Stop's does, so the parent hears of it now and not from a
+    /// later supervision sweep that may hold the task behind its ask backoff.
+    pub(super) fn finalize_remote_prompt_cancellation_at_home(
         &self,
         session_id: &str,
         target_agent_id: &str,
         attachment_id: &str,
     ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
-        let mut cancellation = self
+        let cancellation = self
             .owned
             .finalize_remote_prompt_cancellation_after_worker_settled(
                 session_id,
                 target_agent_id,
                 attachment_id,
             )?;
+        let prompt = &cancellation.cancellation.prompt;
+        if let Some(task) =
+            self.owned
+                .remote_prompt_task(session_id, target_agent_id, prompt.id())?
+        {
+            self.spawn_workflow_prompt_dispatches(WorkflowPromptDispatches {
+                stopped_task_settlements: vec![((task, false), prompt.clone())],
+                ..Default::default()
+            });
+        }
+        Ok(cancellation)
+    }
+
+    pub(super) fn finalize_remote_prompt_cancellation_and_advance(
+        &self,
+        session_id: &str,
+        target_agent_id: &str,
+        attachment_id: &str,
+    ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
+        let mut cancellation = self.finalize_remote_prompt_cancellation_at_home(
+            session_id,
+            target_agent_id,
+            attachment_id,
+        )?;
         // Local cancellation finalization cannot dispatch to the worker, so
         // advance the remote queue here and report the promoted prompt.
         if let Some(mut submission) = self

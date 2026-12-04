@@ -54,7 +54,7 @@ for (const width of [80, 140]) test(`AO-UI-02 the card is the dialog popup at ${
 test("row 524 a node's wait reason and age sit at the right edge, a long one leaves the name its columns", () => {
   const now = Date.parse("2026-11-24T05:00:00Z")
   const waiting = (id: string, n: number, liveness: AgentTreeNode["liveness"], state: AgentTreeState = "waiting", needs = false): AgentTreeNode => ({ ...node(id, "room", state, n, needs), ...(liveness ? { liveness } : {}) })
-  const event = (kind: "background_command" | "timer" | "source" | "card", label: string, since: number) => ({ waiting_on: { kind, detail: label, since_ms: since }, waiting_events: [{ id: label, kind, label, since_ms: since, task_id: "t", wait_started_at_ms: since }] })
+  const event = (kind: "background_command" | "timer" | "source" | "card", label: string, since: number) => ({ waiting_on: { kind, detail: label, since_ms: since }, waiting_events: [{ id: label, kind, label, since_ms: since, work_id: "t", wait_started_at_ms: since }] })
   const t: AgentTree = { root: "room", rev: 1, totals: { live: 5, running: 1, needs_user: 1 }, nodes: [
     waiting("builder", 1, event("background_command", "command cargo test", now - 12 * 60_000)),
     waiting("lead", 2, event("source", "sub-agent builder", now - 5 * 60_000)),

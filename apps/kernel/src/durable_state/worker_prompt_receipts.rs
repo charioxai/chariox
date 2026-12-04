@@ -48,13 +48,13 @@ impl WorkerPromptReceiptStore {
     ) -> Result<Self, DaemonError> {
         let mut records: BTreeMap<(String, String), WorkerPromptReceiptRecord> = BTreeMap::new();
         for event in durable_state.load_events_by_kind(EVENT_KIND)? {
-            let record: WorkerPromptReceiptRecord =
-                serde_json::from_value(event.payload).map_err(|error| {
-                    DaemonError::LocalTransport {
-                        operation: "restore worker prompt receipt",
-                        message: error.to_string(),
-                    }
-                })?;
+            let record: WorkerPromptReceiptRecord = serde_json::from_value(
+                with_unrecorded_rejection_reason(event.payload),
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "restore worker prompt receipt",
+                message: error.to_string(),
+            })?;
             if event.subject_id.as_deref() != Some(record.leased_agent_id.as_str())
                 || !receipt_record_has_identity(&record)
             {
@@ -149,6 +149,27 @@ impl WorkerPromptReceiptStore {
         self.records.insert(key, record.clone());
         Ok(record)
     }
+}
+
+/// A worker that rejected a leased prompt before Landing 16 stored the rejection as a bare
+/// `"rejected"`, without its reason. It reads back as a rejection whose reason was not recorded
+/// (`Other`), so the kernel starts and the receipt still fences a late admission of that prompt.
+fn with_unrecorded_rejection_reason(mut payload: serde_json::Value) -> serde_json::Value {
+    if let Some(phase) = payload
+        .pointer_mut("/receipt/phase")
+        .filter(|phase| phase.as_str() == Some("rejected"))
+    {
+        *phase = serde_json::json!({ "rejected": "other" });
+        crate::logging::warn_with_fields(
+            "durable_state.recovery",
+            "a worker prompt rejection stored without its reason reads as a rejection whose reason was not recorded",
+            serde_json::json!({
+                "leased_agent_id": payload.get("leased_agent_id"),
+                "home_prompt_id": payload.pointer("/receipt/home_prompt_id"),
+            }),
+        );
+    }
+    payload
 }
 
 fn receipt_record_has_identity(record: &WorkerPromptReceiptRecord) -> bool {
@@ -318,5 +339,41 @@ mod tests {
         drop(restored);
         drop(reopened);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A worker that rejected a leased prompt before Landing 16 stored the rejection as a bare
+    /// `"rejected"`, without its reason. Such a store restores (the kernel starts), and the receipt
+    /// reads back as a rejection whose reason was not recorded, still fencing a late admission.
+    #[test]
+    fn a_rejection_stored_without_its_reason_restores() {
+        let directory = crate::test_support::TestTempDir::new("worker-prompt-receipts-unreasoned");
+        let durable =
+            crate::durable_state::DurableKernelStateStore::open(directory.path().join("state.db"))
+                .expect("durable state should open");
+        durable
+            .append_event(
+                EVENT_KIND,
+                Some("leased-agent-1".to_string()),
+                serde_json::json!({
+                    "leased_agent_id": "leased-agent-1",
+                    "receipt": {
+                        "home_prompt_id": "home-prompt-1",
+                        "execution_lease_id": "lease-1",
+                        "phase": "rejected",
+                    },
+                }),
+            )
+            .expect("the stored receipt should append");
+        let mut store = WorkerPromptReceiptStore::restore(durable)
+            .expect("a rejection stored without its reason should restore");
+        assert_eq!(
+            store.get("leased-agent-1", "home-prompt-1"),
+            Some(&receipt(WorkerPromptReceiptPhase::Rejected(
+                crate::transport::relay_peer::LeasedPromptRejection::Other,
+            )))
+        );
+        assert!(store
+            .persist(receipt(WorkerPromptReceiptPhase::Dispatching))
+            .is_err());
     }
 }

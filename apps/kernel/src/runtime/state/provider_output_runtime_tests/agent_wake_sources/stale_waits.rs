@@ -38,7 +38,7 @@ async fn c5_the_agent_reads_every_earlier_wait_and_one_wake_without_changing_the
     .payload;
     let waits = listed["waits"].as_array().unwrap();
     assert_eq!(waits.len(), 1, "{listed}");
-    assert_eq!(waits[0]["task_id"], first.task_id.as_str());
+    assert_eq!(waits[0]["work_id"], first.task_id.as_str());
     assert_eq!(
         waits[0]["registration_ids"],
         serde_json::json!(["completion-older"])
@@ -56,8 +56,8 @@ async fn c5_the_agent_reads_every_earlier_wait_and_one_wake_without_changing_the
     .unwrap()
     .payload;
     assert_eq!(one["wake"]["id"], "older", "{one}");
-    assert_eq!(one["task"]["task_id"], first.task_id.as_str());
-    assert_eq!(one["task"]["state"], "waiting");
+    assert_eq!(one["work"]["work_id"], first.task_id.as_str());
+    assert_eq!(one["work"]["state"], "waiting");
     // Reading changed nothing: the wake still runs and the earlier task still waits.
     assert_eq!(f.wake_state("older"), "running");
     assert_eq!(f.task(&first.task_id).state, ExecutionState::Waiting);

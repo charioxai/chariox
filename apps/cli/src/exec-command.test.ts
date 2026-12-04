@@ -377,6 +377,131 @@ test("exec reports a typed memory stop after collecting the command", async () =
   assert.deepEqual(calls, ["exec_open", "exec_read", "exec_close"])
 })
 
+test("exec says why a held command has not started, once, and names the wait at its deadline", async () => {
+  const calls: string[] = []
+  let reads = 0
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+    calls.push(op)
+    if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-1" })
+    if (op === "exec_list") return result({ result: "exec_listed", execs: [
+      { exec_id: "exec-other", state: { kind: "running" }, age_ms: 0, buffered_bytes: 0, command_line: "x", command: ["x"], owner: { kind: "terminal", id: "t" } },
+      { exec_id: "exec-1", state: { kind: "queued", wait: { reason: "memory", need_bytes: 1024 ** 3, free_bytes: 0 } }, age_ms: 0, buffered_bytes: 0, command_line: "true", command: ["true"], owner: { kind: "terminal", id: "t" } },
+    ] })
+    if (op === "exec_read") {
+      reads++
+      // Each held page waits long enough for the previous notice to finish.
+      await new Promise(resolve => setImmediate(resolve))
+      return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: reads < 3 ? null : { kind: "timed_out", timeout_ms: 30_000, exit: { kind: "not_started" } } } })
+    }
+    return result({ result: "exec_closed" })
+  }
+  const stderr: Buffer[] = []
+  await assert.rejects(runExec(options, send, { stdin: new PassThrough(), stdout: sink([]), stderr: sink(stderr) }),
+    (error: unknown) => error instanceof CommandFailure && error.code === "exec_timed_out"
+      && error.message === "command didn't finish in 30 s and did not start before the deadline: it was last seen waiting for memory (about 1 GB needed, 0 GB free)")
+  assert.equal(Buffer.concat(stderr).toString(), "chariox: the command is waiting to start for memory (about 1 GB needed, 0 GB free) on its kernel; it starts by itself when there is room, or Start now in Machines runs it at once.\n")
+  assert.deepEqual(calls, ["exec_open", "exec_read", "exec_list", "exec_read", "exec_list", "exec_read", "exec_close"])
+})
+
+test("exec keeps reading a held command's output while its hold notice is blocked on stderr", { timeout: 5_000 }, async () => {
+  let reads = 0
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+    if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-1" })
+    if (op === "exec_list") return result({ result: "exec_listed", execs: [
+      { exec_id: "exec-1", state: { kind: "queued", wait: { reason: "disk", need_bytes: 1024 ** 3, free_bytes: 0 } }, age_ms: 0, buffered_bytes: 0, command_line: "echo", command: ["echo"], owner: { kind: "terminal", id: "t" } },
+    ] })
+    if (op === "exec_read") {
+      reads++
+      if (reads === 1) return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: null } })
+      if (reads === 2) return result({ result: "exec_output", output: { chunks: [{ cursor: 1, stream: "stdout", data_base64: "b2sK" }], next_cursor: 1, outcome: null } })
+      return result({ result: "exec_output", output: { chunks: [], next_cursor: 1, outcome: { kind: "exited", code: 0 } } })
+    }
+    return result({ result: "exec_closed" })
+  }
+  // The notice write never completes: stderr is backpressured for the whole command.
+  const stderr = new Writable({ write(_chunk, _encoding, _done) {} })
+  const stdout: Buffer[] = []
+  assert.equal(await runExec(options, send, { stdin: new PassThrough(), stdout: sink(stdout), stderr }), 0)
+  assert.equal(Buffer.concat(stdout).toString(), "ok\n")
+  assert.equal(reads, 3)
+})
+
+test("exec names the current hold at its deadline while the first hold notice is blocked on stderr", { timeout: 5_000 }, async () => {
+  const calls: string[] = []
+  let reads = 0
+  let lists = 0
+  const queued = (reason: string) => result({ result: "exec_listed", execs: [
+    { exec_id: "exec-1", state: { kind: "queued", wait: { reason, need_bytes: 1024 ** 3, free_bytes: 0 } }, age_ms: 0, buffered_bytes: 0, command_line: "true", command: ["true"], owner: { kind: "terminal", id: "t" } },
+  ] })
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+    calls.push(op)
+    if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-1" })
+    // Memory holds the launch first; then disk does, while the memory notice is still blocked.
+    if (op === "exec_list") return queued(++lists === 1 ? "memory" : "disk")
+    if (op === "exec_read") {
+      reads++
+      await new Promise(resolve => setImmediate(resolve))
+      return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: reads < 3 ? null : { kind: "timed_out", timeout_ms: 30_000, exit: { kind: "not_started" } } } })
+    }
+    return result({ result: "exec_closed" })
+  }
+  const stderr = new Writable({ write(_chunk, _encoding, _done) {} })
+  await assert.rejects(runExec(options, send, { stdin: new PassThrough(), stdout: sink([]), stderr }),
+    (error: unknown) => error instanceof CommandFailure && error.code === "exec_timed_out"
+      && error.message === "command didn't finish in 30 s and did not start before the deadline: it was last seen waiting for disk space (about 1 GB needed, 0 GB free)")
+  assert.deepEqual(calls, ["exec_open", "exec_read", "exec_list", "exec_read", "exec_list", "exec_read", "exec_close"])
+})
+
+test("exec names the hold it last saw when the deadline arrives during a newer lookup", { timeout: 5_000 }, async () => {
+  let reads = 0
+  let lists = 0
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+    if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-1" })
+    // The first lookup sees memory; the one that could see disk never answers before the deadline.
+    if (op === "exec_list") {
+      if (++lists > 1) return new Promise<never>(() => {})
+      return result({ result: "exec_listed", execs: [
+        { exec_id: "exec-1", state: { kind: "queued", wait: { reason: "memory", need_bytes: 1024 ** 3, free_bytes: 0 } }, age_ms: 0, buffered_bytes: 0, command_line: "true", command: ["true"], owner: { kind: "terminal", id: "t" } },
+      ] })
+    }
+    if (op === "exec_read") {
+      reads++
+      await new Promise(resolve => setImmediate(resolve))
+      return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: reads < 3 ? null : { kind: "timed_out", timeout_ms: 30_000, exit: { kind: "not_started" } } } })
+    }
+    return result({ result: "exec_closed" })
+  }
+  await assert.rejects(runExec(options, send, { stdin: new PassThrough(), stdout: sink([]), stderr: sink([]) }),
+    (error: unknown) => error instanceof CommandFailure && error.code === "exec_timed_out"
+      && error.message === "command didn't finish in 30 s and did not start before the deadline: it was last seen waiting for memory (about 1 GB needed, 0 GB free)")
+  assert.equal(lists, 2)
+})
+
+test("exec stops asking for the hold once the command has started", async () => {
+  const calls: string[] = []
+  let reads = 0
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+    calls.push(op)
+    if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-1" })
+    if (op === "exec_list") return result({ result: "exec_listed", execs: [
+      { exec_id: "exec-1", state: { kind: "running" }, age_ms: 0, buffered_bytes: 0, command_line: "sleep", command: ["sleep"], owner: { kind: "terminal", id: "t" } },
+    ] })
+    reads++
+    return result(op === "exec_read"
+      ? { result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: reads < 3 ? null : { kind: "exited", code: 0 } } }
+      : { result: "exec_closed" })
+  }
+  const stderr: Buffer[] = []
+  assert.equal(await runExec(options, send, { stdin: new PassThrough(), stdout: sink([]), stderr: sink(stderr) }), 0)
+  assert.equal(Buffer.concat(stderr).length, 0)
+  assert.deepEqual(calls, ["exec_open", "exec_read", "exec_list", "exec_read", "exec_read", "exec_close"])
+})
+
 test("exec recovers an admitted cursor after a brief disconnect without replaying bytes or open", async () => {
   const bytes: Buffer[] = [], cursors: number[] = []
   let opens = 0
@@ -409,18 +534,25 @@ test("exec never retries an uncertain open to recover output", async () => {
   assert.equal(requests, 1)
 })
 
-test("exec stops output recovery at the remaining command deadline", async () => {
+test("exec stops output recovery at the remaining command deadline", { timeout: 5_000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
   let reads = 0
-  const began = Date.now()
-  await assert.rejects(runExec({ ...options, timeoutSeconds: 0.03 }, async body => {
+  let failed!: () => void
+  const firstFailure = new Promise<void>(resolve => { failed = resolve })
+  const running = assert.rejects(runExec({ ...options, timeoutSeconds: 1 }, async body => {
     const op = (body.RunCommand as { operation: Record<string, unknown> }).operation
     if (op.operation === "exec_open") return result({ result: "exec_opened", exec_id: "expires" })
     if (op.operation === "exec_stdin_close") return result({ result: "exec_input", next_offset: 0 })
     reads++
+    failed()
     throw new CommandFailure("kernel_connection_lost", "connection remains down")
   }, { stdin: undefined, stdout: sink([]), stderr: sink([]) }))
-  assert.equal(reads, 1)
-  assert.ok(Date.now() - began < 1000, "the retry cadence does not extend the original deadline")
+  await firstFailure
+  // The read loop is now waiting to retry; the 1 s deadline comes before the 2 s retry cadence.
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(1_000)
+  await running
+  assert.equal(reads, 1, "the retry cadence does not extend the original deadline")
 })
 
 test("exec stops output recovery at its last confirmed reader lease", async t => {
@@ -469,4 +601,60 @@ test("exec can interrupt a pending output reconnect without replaying admission"
   assert.equal(ops.filter(op => op === "exec_open").length, 1)
   assert.ok(ops.includes("exec_cancel") && ops.includes("exec_close"))
   assert.equal(signals.listenerCount("SIGINT"), 0)
+})
+
+test("exec asks for no hold once its deadline has passed", { timeout: 5_000 }, async () => {
+  const warnings: string[] = []
+  const onWarning = (warning: Error) => { warnings.push(warning.name) }
+  process.on("warning", onWarning)
+  let reads = 0
+  let lists = 0
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+    if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-1" })
+    if (op === "exec_list" && ++lists) return result({ result: "exec_listed", execs: [
+      { exec_id: "exec-1", state: { kind: "queued", wait: { reason: "memory", need_bytes: 1024 ** 3, free_bytes: 0 } }, age_ms: 0, buffered_bytes: 0, command_line: "true", command: ["true"], owner: { kind: "terminal", id: "t" } },
+    ] })
+    if (op === "exec_read") {
+      reads++
+      // Each read outlasts the whole 5 ms deadline.
+      await new Promise(resolve => setTimeout(resolve, 20))
+      return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: reads < 3 ? null : { kind: "timed_out", timeout_ms: 5, exit: { kind: "not_started" } } } })
+    }
+    return result({ result: "exec_closed" })
+  }
+  try {
+    await assert.rejects(runExec({ ...options, timeoutSeconds: 0.005 }, send, { stdin: new PassThrough(), stdout: sink([]), stderr: sink([]) }),
+      (error: unknown) => error instanceof CommandFailure && error.code === "exec_timed_out")
+    await new Promise(resolve => setImmediate(resolve))
+  } finally {
+    process.off("warning", onWarning)
+  }
+  // A lookup past the deadline gave Node a negative timer, which newer Node prints on the person's terminal.
+  assert.equal(lists, 0, "no hold is asked for after the deadline")
+  assert.deepEqual(warnings, [])
+})
+
+test("exec keeps asking for the hold while its launch is only starting", { timeout: 5_000 }, async () => {
+  let reads = 0
+  let lists = 0
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+    if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-1" })
+    // Placed on another kernel: first not yet confirmed there, then held there.
+    if (op === "exec_list") return result({ result: "exec_listed", execs: [
+      { exec_id: "exec-1", state: ++lists === 1 ? { kind: "starting" } : { kind: "queued", wait: { reason: "memory", need_bytes: 3 * 1024 ** 3, free_bytes: 0 } }, age_ms: 0, buffered_bytes: 0, command_line: "true", command: ["true"], owner: { kind: "terminal", id: "t" } },
+    ] })
+    if (op === "exec_read") {
+      reads++
+      await new Promise(resolve => setImmediate(resolve))
+      return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: reads < 4 ? null : { kind: "timed_out", timeout_ms: 30_000, exit: { kind: "not_started" } } } })
+    }
+    return result({ result: "exec_closed" })
+  }
+  const stderr: Buffer[] = []
+  await assert.rejects(runExec(options, send, { stdin: new PassThrough(), stdout: sink([]), stderr: sink(stderr) }),
+    (error: unknown) => error instanceof CommandFailure && error.code === "exec_timed_out"
+      && error.message.endsWith("it was last seen waiting for memory (about 3 GB needed, 0 GB free)"))
+  assert.match(Buffer.concat(stderr).toString(), /waiting to start for memory \(about 3 GB needed, 0 GB free\)/)
 })

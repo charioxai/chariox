@@ -80,7 +80,7 @@ export async function startDrillKernel({ label, binary, stateRoot, evidence, tok
       const s = await session(r.id)
       for (const c of s.active_interactions ?? []) if (!cards.has(c.id)) { cards.set(c.id, { kind: c.kind, title: c.title, at: Date.now() }); note("card", { kind: c.kind, title: String(c.title).slice(0, 80) }); await onCard?.(c) }
       const agent = (s.agents ?? []).find(a => a.id === r.agent)
-      const working = (s.agent_tasks ?? []).some(t => t.agent_id === r.agent && t.state === "working")
+      const working = (s.agent_work ?? []).some(t => t.agent_id === r.agent && t.state === "working")
       return !s.active_prompt && !(s.queued_prompts ?? []).length && !agent?.is_processing && !working
     }, "agent turn settles", timeoutMs, 3000)
     return [...cards.values()]

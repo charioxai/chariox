@@ -3,7 +3,10 @@ use super::*;
 mod agent_lifetime;
 mod card_registry;
 pub(super) use card_registry::InteractionRequest;
-pub(crate) use card_registry::{InteractionSurface, LiveRoomInteraction};
+pub(crate) use card_registry::{
+    antigravity_native_permission_card, antigravity_native_question_card, InteractionSurface,
+    LiveRoomInteraction,
+};
 mod kernel_wide;
 mod maintenance;
 mod registration;
@@ -705,7 +708,7 @@ impl KernelRuntimeOwnedState {
         {
             let mut room = session
                 .take()
-                .ok_or_else(|| interaction_error("Task card has no Room"))?;
+                .ok_or_else(|| interaction_error("Agent card has no Room"))?;
             if !interaction.room_dismissed() {
                 self.dismiss_blocked_task_card(session_id, interaction_id)?;
                 room.update_active_interaction(interaction_id, |card| {
@@ -714,6 +717,22 @@ impl KernelRuntimeOwnedState {
                 sessions.restore_session(room);
             }
             drop(sessions);
+            // The dismissed card waits for the person in the Inbox, so an agent that held it
+            // holds it no more: its decision event acknowledges once (row 684).
+            if let super::decision_holder::DecisionHolder::Agent(holder) = &pending.holder {
+                let holder_room = self.agent_store.get_agent(holder)?.session_id().to_owned();
+                self.hand_decision_to(
+                    session_id,
+                    interaction_id,
+                    &super::decision_holder::DecisionHolder::User,
+                )?;
+                self.withdraw_child_decision_event(
+                    &holder_room,
+                    holder,
+                    pending.holder_tenure,
+                    interaction_id,
+                );
+            }
             activity_mutation.record();
             self.session_snapshot(session_id)?;
             self.terminal_stream

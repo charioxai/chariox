@@ -303,6 +303,13 @@ public enum CommandCenterCatalog {
             submitsImmediately: true
         ),
         CommandCenterItem(
+            id: "provider-antigravity",
+            label: "antigravity",
+            detail: "Select Antigravity for new agents",
+            value: "/provider antigravity",
+            submitsImmediately: true
+        ),
+        CommandCenterItem(
             id: "provider-list",
             label: "list",
             detail: "Load connected providers and model counts",

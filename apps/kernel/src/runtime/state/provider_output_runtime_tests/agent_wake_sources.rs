@@ -1536,7 +1536,7 @@ async fn call(
     task: &AgentTaskExecution,
     extra: serde_json::Value,
 ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
-    let mut args = serde_json::json!({"task_id": task.task_id, "origin_prompt_id": task.prompt_id});
+    let mut args = serde_json::json!({"work_id": task.task_id, "origin_prompt_id": task.prompt_id});
     args.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
@@ -1635,6 +1635,7 @@ async fn wake_listing_filters_armed_sources_and_pages_retained_receipts() {
                 sequence: wake.last_sequence.unwrap(),
                 handled: true,
                 now: crate::session::unix_epoch_ms(),
+                reader: None,
             })
             .unwrap();
     }
@@ -2024,11 +2025,12 @@ async fn waitprior_mixed_yield_names_the_exact_retry() {
     .await
     .unwrap()
     .payload;
-    assert_eq!(
-        listed["other_tasks"][0]["id"],
-        earlier_watch.registration_id
-    );
+    assert_eq!(listed["other_work"][0]["id"], earlier_watch.registration_id);
     assert_eq!(listed["registrations"][0]["id"], current.registration_id);
+    // Row 816: the agent reads which work holds each registration as `work_id`, never `task_id`.
+    assert_eq!(listed["other_work"][0]["work_id"], earlier.task_id.as_str());
+    assert_eq!(listed["registrations"][0]["work_id"], task.task_id.as_str());
+    assert!(listed["other_work"][0].get("task_id").is_none(), "{listed}");
 
     let refused = call(
         &f,
@@ -2106,10 +2108,163 @@ async fn a_watched_process_lost_in_a_restart_is_reported_with_the_next_step() {
         .map(|event| event.payload.to_string())
         .find(|payload| payload.contains("process_lost"))
         .expect("the agent is told the watch was lost");
+    // No process was found: it may have done its work, so the next step is to check, not rerun.
     assert!(
-        reported.contains("start it again") && reported.contains("watch the new one"),
+        reported.contains("check its output and what it changed before"),
         "the report names what to do next: {reported}"
     );
+}
+
+/// Row 740: a restart of the home kernel ends its watch of a terminal on a worker machine, not
+/// the terminal. The agent is told to look at it there, never that it is gone and to start it again.
+#[tokio::test]
+async fn a_worker_terminal_whose_watch_a_restart_lost_is_not_reported_as_work_to_start_again() {
+    let f = fixture("worker-terminal-unsupervised", true).await;
+    let task = f.begin("worker-terminal-turn");
+    let mut wake = f.wake(&task, "worker-terminal-watch");
+    wake.kind = "terminal".into();
+    wake.detail = serde_json::json!({
+        "terminal_id": "build", "until": [{"kind": "finished"}], "host_agent": "worker-agent"
+    });
+    // Armed by the kernel that is gone.
+    wake.created_at_ms = 1;
+    f.store()
+        .agent_lifecycle(Operation::ArmWake {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            wake: Box::new(wake),
+        })
+        .unwrap();
+    f.runtime
+        .recover_driver_wakes(crate::session::unix_epoch_ms())
+        .unwrap();
+    let outcome = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.source_id == "worker-terminal-watch")
+        .expect("the agent is told its watch ended")
+        .payload["public_answer"]
+        .clone();
+    assert_eq!(outcome["end"], "lost", "{outcome}");
+    let next = outcome["next"].as_str().unwrap_or_default();
+    assert!(
+        next.contains("may still be running") && !next.contains("start it again"),
+        "the inbox outcome says to look at the terminal, not to start it again: {outcome}"
+    );
+    assert!(outcome.to_string().contains("terminal_read"), "{outcome}");
+    let told = f.notices();
+    assert!(!told.contains("start it again"), "{told}");
+}
+
+/// Row 740: when the write of a worker watch's outcome fails, the watch ends without it and the
+/// dead-man check finds the wake unwatched. The terminal on the worker is not known to have ended, so
+/// the agent is told to look at it, never to start it again.
+#[tokio::test]
+async fn a_worker_terminal_watch_that_ended_without_its_outcome_is_not_reported_as_work_to_start_again(
+) {
+    let f = fixture("worker-terminal-outcome-unwritten", true).await;
+    let task = f.begin("worker-terminal-outcome-unwritten-turn");
+    let mut wake = f.wake(&task, "worker-terminal-outcome-unwritten");
+    wake.kind = "terminal".into();
+    wake.detail = serde_json::json!({
+        "terminal_id": "build", "until": [{"kind": "finished"}], "host_agent": "worker-agent"
+    });
+    f.store()
+        .agent_lifecycle(Operation::ArmWake {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            wake: Box::new(wake),
+        })
+        .unwrap();
+    // Watched by this kernel, whose watch task then ended without its outcome committed: what a
+    // rejected first write of the outcome leaves.
+    f.runtime
+        .terminal_wake_driver
+        .as_ref()
+        .expect("the runtime registers the terminal wake driver")
+        .sink()
+        .verified("worker-terminal-outcome-unwritten")
+        .unwrap();
+    // The source probes run apart from the dead-man check: let them end before reading the outcome.
+    f.runtime
+        .spawn_wake_deadman_check(crate::session::unix_epoch_ms());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while f.wake_state("worker-terminal-outcome-unwritten") != "lost"
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let outcome = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.source_id == "worker-terminal-outcome-unwritten")
+        .expect("the dead-man check tells the agent its watch ended")
+        .payload["public_answer"]
+        .clone();
+    assert_eq!(outcome["end"], "lost", "{outcome}");
+    let next = outcome["next"].as_str().unwrap_or_default();
+    assert!(
+        next.contains("may still be running") && !next.contains("start it again"),
+        "the inbox outcome says to look at the terminal, not to start it again: {outcome}"
+    );
+    assert!(outcome.to_string().contains("terminal_read"), "{outcome}");
+}
+
+/// Row 740: a worker kernel that stops answering says nothing about its terminal. The home's
+/// watch ends, and the agent is told to look at the terminal, never to start it again.
+#[tokio::test]
+async fn a_worker_terminal_whose_worker_stops_answering_is_not_reported_as_work_to_start_again() {
+    use crate::runtime::state::terminal_wake_worker::{supervise, Overlap, Settled, Step};
+    // The home asks the silent worker until it gives up; paused time skips the waits. It runs
+    // before the kernel starts, so no kernel timer fires in the skipped time.
+    tokio::time::pause();
+    let settled = supervise(None, Overlap::for_texts(0, std::iter::empty()), |_| {
+        std::future::ready(Step::Unreachable("relay down".into()))
+    })
+    .await;
+    tokio::time::resume();
+    let Settled::Ended(ended) = settled else {
+        panic!("the home's watch of a silent worker ends");
+    };
+    let f = fixture("worker-terminal-unanswered", true).await;
+    let task = f.begin("worker-terminal-unanswered-turn");
+    let mut wake = f.wake(&task, "worker-terminal-unanswered");
+    wake.kind = "terminal".into();
+    wake.detail = serde_json::json!({
+        "terminal_id": "build", "until": [{"kind": "finished"}], "host_agent": "worker-agent"
+    });
+    f.store()
+        .agent_lifecycle(Operation::ArmWake {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            wake: Box::new(wake.clone()),
+        })
+        .unwrap();
+    f.runtime
+        .report_ended_wake(&wake, crate::session::unix_epoch_ms(), ended)
+        .unwrap();
+    let outcome = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.source_id == "worker-terminal-unanswered")
+        .expect("the agent is told its watch ended")
+        .payload["public_answer"]
+        .clone();
+    assert_eq!(outcome["end"], "lost", "{outcome}");
+    let next = outcome["next"].as_str().unwrap_or_default();
+    assert!(
+        next.contains("may still be running") && !next.contains("start it again"),
+        "the inbox outcome says to look at the terminal, not to start it again: {outcome}"
+    );
+    assert!(outcome.to_string().contains("terminal_read"), "{outcome}");
+    let told = f.notices();
+    assert!(!told.contains("start it again"), "{told}");
 }
 
 #[tokio::test]
@@ -2167,7 +2322,7 @@ async fn waitprior_adopts_two_retained_watches_and_keeps_one_receipt_each() {
     .await
     .unwrap()
     .payload;
-    assert_eq!(listed["other_tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["other_work"].as_array().unwrap().len(), 2);
     call(
         &f,
         &token,
@@ -2186,7 +2341,7 @@ async fn waitprior_adopts_two_retained_watches_and_keeps_one_receipt_each() {
     for wake in &retained {
         let earlier = f.task(&wake.task_id);
         assert!(earlier.wait.is_none() && earlier.obligations.is_empty());
-        assert_eq!(earlier.reason, format!("adopted by task {}", task.task_id));
+        assert_eq!(earlier.reason, format!("adopted by work {}", task.task_id));
         assert_eq!(
             f.store().agent_wake(&wake.id).unwrap().unwrap().task_id,
             task.task_id
@@ -2262,7 +2417,7 @@ async fn event_tools_cancel_a_timer_and_block_for_the_owner() {
         "chariox.events.blocked",
         &task,
         serde_json::json!({
-            "task_id": format!("goal:{}", task.task_id),
+            "work_id": format!("goal:{}", task.task_id),
             "reason": "Need the owner to pick a branch",
         }),
     )
@@ -2271,7 +2426,7 @@ async fn event_tools_cancel_a_timer_and_block_for_the_owner() {
     assert!(
         refusal
             .to_string()
-            .contains(&format!("task_id is `{}`", task.task_id)),
+            .contains(&format!("work_id is `{}`", task.task_id)),
         "the agent needs this turn's task id to correct its call: {refusal}"
     );
     assert_eq!(f.task(&task.task_id).state, ExecutionState::Working);
@@ -2408,6 +2563,244 @@ async fn urgent_message_to_an_owner_stopped_agent_waits_for_the_owner() {
     );
 }
 
+/// Row 363: the owner hands a stopped agent to a successor with `SetAgentParent`. The message held
+/// for the stopped agent is delivered then, as after the owner's next prompt, in the new tree.
+#[tokio::test]
+async fn a_message_held_for_a_stopped_agent_runs_once_it_gets_a_new_parent() {
+    let f = fixture("row363-held-reparent", false).await;
+    let stopped = f.begin("stopped-turn");
+    f.store()
+        .agent_lifecycle(Operation::CancelTask {
+            task: stopped.task_id.clone(),
+            owner: "local".into(),
+            revision: stopped.revision,
+        })
+        .unwrap();
+    let successor = row363_spawn(&f, "successor").await;
+    // One queued message and one urgent message: the Stop holds both kinds.
+    let held = [
+        row363_message(&f, "held-queued", false),
+        row363_message(&f, "held-urgent", true),
+    ];
+    let inbox_states = |f: &Fixture| {
+        f.store()
+            .agent_inbox(&f.room, &f.agent, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| held.contains(&e.sequence))
+            .collect::<Vec<_>>()
+    };
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+    assert!(
+        inbox_states(&f).iter().all(|e| e.prompt_id.is_none()),
+        "held while stopped: {:?}",
+        inbox_states(&f)
+    );
+
+    f.runtime
+        .set_agent_parent(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            crate::local::SetAgentParentRequest {
+                session_id: f.room.clone(),
+                agent_id: f.agent.clone(),
+                parent_agent_id: Some(successor.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let delivered = inbox_states(&f);
+    assert_eq!(delivered.len(), 2);
+    assert!(
+        delivered.iter().all(|e| e.prompt_id.is_some()),
+        "the new parent takes the agent up: {delivered:?}"
+    );
+    let moved = f.runtime.owned.agent_store.get_agent(&f.agent).unwrap();
+    assert_eq!(moved.parent_agent_id(), Some(successor.as_str()));
+}
+
+/// Row 363: an agent the owner stopped, placed again under the parent it already has, gets no
+/// one new to take it up: the Stop stays, and so does what it holds. A move retried after a
+/// later Stop is the same request.
+#[tokio::test]
+async fn placing_a_stopped_agent_under_its_own_parent_keeps_it_stopped() {
+    let f = fixture("row363-same-parent", false).await;
+    let parent = row363_spawn(&f, "parent").await;
+    let place = || {
+        f.runtime.set_agent_parent(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            crate::local::SetAgentParentRequest {
+                session_id: f.room.clone(),
+                agent_id: f.agent.clone(),
+                parent_agent_id: Some(parent.clone()),
+            },
+        )
+    };
+    place().await.unwrap();
+    let stopped = f.begin("stopped-turn");
+    f.store()
+        .agent_lifecycle(Operation::CancelTask {
+            task: stopped.task_id.clone(),
+            owner: "local".into(),
+            revision: stopped.revision,
+        })
+        .unwrap();
+    let held = row363_message(&f, "held-urgent", true);
+
+    place().await.unwrap();
+
+    let tasks = f
+        .store()
+        .agent_tasks(Some(&f.room), Some(&f.agent))
+        .unwrap();
+    assert!(
+        tasks
+            .last()
+            .is_some_and(AgentTaskExecution::stopped_by_owner),
+        "the Stop stays: {tasks:?}"
+    );
+    let inbox = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+    assert!(
+        inbox
+            .iter()
+            .filter(|e| e.sequence == held)
+            .all(|e| e.prompt_id.is_none()),
+        "the message stays held: {inbox:?}"
+    );
+}
+
+/// Row 363: the move is committed before the held messages start. The start is tried, and when
+/// the provider refuses it (here an account this kernel has no login for, which may still be
+/// added), the inbox schedules the retry as for any message; the caller is told the agent
+/// moved, because it did.
+#[tokio::test]
+async fn a_refused_start_of_the_held_messages_does_not_fail_the_move() {
+    let worktree = crate::test_support::TestWorktree::new("row363-refused-start");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(
+            worktree.session_request().with_agent_defaults(
+                crate::session::SessionAgentDefaults::new("codex")
+                    .with_account_profile("row363-unlinked"),
+            ),
+        )
+        .unwrap();
+    let successor = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub").with_alias("successor"),
+        )
+        .unwrap()
+        .id()
+        .to_owned();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let store = &runtime.owned.durable_state_store;
+    let Outcome::Task(stopped) = store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: session.id().into(),
+            agent: agent.id().into(),
+            prompt: "stopped-turn".into(),
+            run: None,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("begin returns the task");
+    };
+    store
+        .agent_lifecycle(Operation::CancelTask {
+            task: stopped.task_id.clone(),
+            owner: "local".into(),
+            revision: stopped.revision,
+        })
+        .unwrap();
+    let mut message = crate::durable_state::agent_lifecycle::occurrence(
+        session.id(),
+        agent.id(),
+        "old-parent",
+        "held-urgent",
+        "message",
+        serde_json::json!({"message": "carry on"}),
+    );
+    message.urgent = true;
+    let Outcome::Event(held) = store.agent_lifecycle(Operation::Occur(message)).unwrap() else {
+        panic!("event");
+    };
+
+    let moved = runtime
+        .set_agent_parent(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            crate::local::SetAgentParentRequest {
+                session_id: session.id().into(),
+                agent_id: agent.id().into(),
+                parent_agent_id: Some(successor.clone()),
+            },
+        )
+        .await;
+
+    let Ok(crate::local::LocalDaemonResponse::AgentParentChanged { agent: moved }) = moved else {
+        panic!("the committed move is the answer: {moved:?}");
+    };
+    assert_eq!(moved.parent_agent_id(), Some(successor.as_str()));
+    let refused = store
+        .agent_start_failure(held.sequence)
+        .unwrap()
+        .expect("the held message's start was tried and refused");
+    assert_eq!(refused.attempts, 1);
+    assert!(
+        refused.retry_at_ms > 0 && !refused.error.is_empty(),
+        "the refusal is recorded with its retry: {}",
+        refused.error
+    );
+    let front = store
+        .agent_delivery_front(session.id(), agent.id())
+        .unwrap()
+        .expect("the message waits for its retry");
+    assert_eq!(
+        (front.sequence, front.state.as_str()),
+        (held.sequence, "pending")
+    );
+}
+
+async fn row363_spawn(f: &Fixture, alias: &str) -> String {
+    let mut app = f.app.lock().await;
+    crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(crate::agent::CreateAgentRequest::new(&f.room, "dev-stub").with_alias(alias))
+        .unwrap()
+        .id()
+        .to_owned()
+}
+
+/// A message to the fixture's agent from its old parent; returns its inbox sequence.
+fn row363_message(f: &Fixture, id: &str, urgent: bool) -> u64 {
+    let mut message = crate::durable_state::agent_lifecycle::occurrence(
+        &f.room,
+        &f.agent,
+        "old-parent",
+        id,
+        "message",
+        serde_json::json!({"message": "carry on"}),
+    );
+    message.urgent = urgent;
+    let Outcome::Event(message) = f
+        .store()
+        .agent_lifecycle(Operation::Occur(message))
+        .unwrap()
+    else {
+        panic!("event")
+    };
+    message.sequence
+}
+
 /// amsudo r1: a sweep that stalls on its sources commits a `now` older than a
 /// newer sweep's. That is not a clock rollback and must not wake a live wait
 /// whose deadline has not passed.
@@ -2489,7 +2882,11 @@ async fn a_blocked_durable_wake_read_reports_degradation_before_the_worker_exits
     })
     .await
     .unwrap();
-    assert_eq!(while_blocked, (true, true), "the blocked physical worker keeps admission while its independent supervisor reports degradation");
+    assert_eq!(
+        while_blocked,
+        (true, true),
+        "the blocked physical worker keeps admission while its independent supervisor reports degradation"
+    );
     assert!(
         still_owned && reported,
         "no new worker is admitted before the blocked one exits"
@@ -2895,6 +3292,7 @@ async fn assert_stated_wait_rescue_after_retention(ordinary_timer: bool, prune: 
                     sequence: fired_wake.last_sequence.unwrap(),
                     handled: true,
                     now: fired + n + 1,
+                    reader: None,
                 })
                 .unwrap();
         }
@@ -3228,7 +3626,7 @@ async fn a_turn_that_waits_on_its_yield_is_told_which_wakes_carry_it() {
     );
     assert!(
         f.notices()
-            .contains(&format!("your task waits on {}", wake.registration_id)),
+            .contains(&format!("you wait on {}", wake.registration_id)),
         "the agent is told which wake carries its stated wait: {}",
         f.notices()
     );
@@ -3517,7 +3915,7 @@ async fn an_agents_question_is_a_reply_card_and_the_reply_resumes_the_task() {
     let card = session
         .active_interactions()
         .iter()
-        .find(|card| card.id().starts_with("task-blocked-"))
+        .find(|card| card.id().starts_with("work-blocked-"))
         .cloned()
         .expect("the question is a card");
     assert_eq!(card.title(), Some("Question"));
@@ -3536,7 +3934,7 @@ async fn an_agents_question_is_a_reply_card_and_the_reply_resumes_the_task() {
         "a question offers a reply, Dismiss or Stop, never Resume"
     );
     assert_eq!(card.choices()[0].label(), "Dismiss");
-    assert!(card.choices()[1].label().ends_with("task"));
+    assert!(card.choices()[1].label().ends_with(" wait"));
     f.runtime
         .owned
         .resolve_attributed_terminal_runtime_interaction(
@@ -3593,7 +3991,7 @@ async fn answer_a_question(
     let card = session
         .active_interactions()
         .iter()
-        .find(|card| card.id().starts_with("task-blocked-"))
+        .find(|card| card.id().starts_with("work-blocked-"))
         .cloned()
         .expect("the question is a card");
     let settle = || async {

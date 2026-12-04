@@ -152,13 +152,13 @@ async fn held_job_drill(
     let project = home.scratch.join("project");
     let (room, task) = open_job_room(&mut socket, &project, record).await;
     let started = run_when_the_machine_is_ready(record, json!({
-        "task_id": task, "origin_prompt_id": task, "machine": "held-job-machine", "timeout_s": 90, "wait_s": 1,
+        "work_id": task, "origin_prompt_id": task, "machine": "held-job-machine", "timeout_s": 90, "wait_s": 1,
         "outputs": ["result.txt"],
         "command": ["/bin/sh", "-c", "printf 'before\\npartial-'; while [ ! -f finish ]; do sleep 0.05; done; rm -f finish; printf 'line\\nafter\\n'; printf artifact > result.txt; exit 7"],
     })).await;
     assert_eq!(started["placement"], "remote", "{started}");
     let job = started["job_id"].as_str().unwrap();
-    let args = json!({"task_id": task, "origin_prompt_id": task, "job_id": job});
+    let args = json!({"work_id": task, "origin_prompt_id": task, "job_id": job});
     let before = request(
         &mut socket,
         json!({"GetSessionState": {"session_id": room}}),
@@ -225,11 +225,11 @@ async fn held_job_drill(
         let wake = job_wake(&after, job);
         assert_eq!(wake["id"], wake_id, "{wake}");
         assert!(wake["fire_count"].as_u64().unwrap() <= 1, "{wake}");
-        let obligations = after["SessionState"]["session"]["agent_tasks"]
+        let obligations = after["SessionState"]["session"]["agent_work"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["task_id"] == task)
+            .find(|row| row["work_id"] == task)
             .unwrap()["obligations"]
             .as_array()
             .unwrap();

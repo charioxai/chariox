@@ -20,7 +20,8 @@ async fn a_leased_agent_without_a_folder_runs_in_a_fresh_folder_of_its_own() {
         .unwrap();
     let spawn = |worktree: Option<String>| {
         runtime.create_relay_leased_agent(
-            &lease.id, "dev-stub", "default", None, None, None, None, None, worktree, None,
+            &lease.id, "dev-stub", "default", None, None, None, None, None, None, None, worktree,
+            None,
         )
     };
     let leased = spawn(None).await.unwrap();
@@ -106,7 +107,8 @@ async fn a_spawn_that_finds_no_folder_does_not_use_up_the_lease_authorization() 
         .unwrap();
     let spawn = |worktree: Option<String>| {
         runtime.create_relay_leased_agent(
-            &lease.id, "dev-stub", "default", None, None, None, None, None, worktree, None,
+            &lease.id, "dev-stub", "default", None, None, None, None, None, None, None, worktree,
+            None,
         )
     };
     let refused = spawn(None).await.unwrap_err();
@@ -142,7 +144,8 @@ async fn a_second_lease_of_one_home_agent_does_not_share_the_first_ones_folder()
             .unwrap();
         let spawned = runtime
             .create_relay_leased_agent(
-                &lease.id, "dev-stub", "default", None, None, None, None, None, None, None,
+                &lease.id, "dev-stub", "default", None, None, None, None, None, None, None, None,
+                None,
             )
             .await;
         if attempt == 0 {
@@ -198,6 +201,8 @@ async fn a_refused_leased_spawn_removes_the_folder_it_made() {
             None,
             None,
             None,
+            None,
+            None,
         )
         .await;
     assert!(refused.is_err(), "{refused:?}");
@@ -231,7 +236,7 @@ async fn spawn_folderless(
         .unwrap();
     let leased = runtime
         .create_relay_leased_agent(
-            &lease.id, "dev-stub", "default", None, None, None, None, None, None, None,
+            &lease.id, "dev-stub", "default", None, None, None, None, None, None, None, None, None,
         )
         .await
         .unwrap();
@@ -326,7 +331,7 @@ async fn a_leased_agent_refuses_when_the_recorded_root_is_not_a_valid_root() {
         .unwrap();
     let refused = runtime
         .create_relay_leased_agent(
-            &lease.id, "dev-stub", "default", None, None, None, None, None, None, None,
+            &lease.id, "dev-stub", "default", None, None, None, None, None, None, None, None, None,
         )
         .await
         .expect_err("a root that is not valid refuses the spawn");
@@ -345,7 +350,7 @@ async fn a_leased_agent_refuses_when_the_recorded_root_is_not_a_valid_root() {
     );
     let leased = runtime
         .create_relay_leased_agent(
-            &lease.id, "dev-stub", "default", None, None, None, None, None, None, None,
+            &lease.id, "dev-stub", "default", None, None, None, None, None, None, None, None, None,
         )
         .await
         .expect("the retry on the same lease spawns under the valid root");

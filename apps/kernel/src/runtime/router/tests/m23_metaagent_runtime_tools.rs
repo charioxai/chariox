@@ -416,6 +416,7 @@ mod decisions;
 mod first_spawn_prompt;
 mod hidden_subagents;
 mod kernel_ref_placement;
+mod parent_waits_on_children;
 mod peer_spawn;
 mod person_inbox_notify;
 mod reach_lists;

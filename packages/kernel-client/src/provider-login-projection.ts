@@ -29,7 +29,7 @@ export function providerLoginLines(projection: RuntimeProviderLogin): string[] {
   return lines
 }
 
-const PROVIDER_NAMES: Record<string, string> = { claude: "Claude", codex: "ChatGPT", opencode: "OpenCode" }
+const PROVIDER_NAMES: Record<string, string> = { claude: "Claude", codex: "ChatGPT", opencode: "OpenCode", antigravity: "Antigravity" }
 
 export function providerLoginName(provider: string): string {
   return PROVIDER_NAMES[provider] ?? provider

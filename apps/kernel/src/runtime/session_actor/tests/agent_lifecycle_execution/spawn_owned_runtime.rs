@@ -41,6 +41,7 @@ async fn local_spawn_agent_uses_owned_runtime_state_without_app_lock() {
         provider: Some("dev-stub".to_string()),
         model: Some("default".to_string()),
         effort: None,
+        service_tier: None,
         execution_mode: None,
         permission_level: None,
         worktree_id: Some(worktree.path().display().to_string()),
@@ -141,6 +142,7 @@ async fn local_spawn_agents_batch_uses_owned_runtime_state_without_app_lock() {
                 provider: Some("dev-stub".to_string()),
                 model: Some("default".to_string()),
                 effort: None,
+                service_tier: None,
                 execution_mode: None,
                 permission_level: None,
                 worktree_id: Some(worktree.path().display().to_string()),
@@ -156,6 +158,7 @@ async fn local_spawn_agents_batch_uses_owned_runtime_state_without_app_lock() {
                 provider: Some("dev-stub".to_string()),
                 model: Some("default".to_string()),
                 effort: None,
+                service_tier: None,
                 execution_mode: None,
                 permission_level: None,
                 worktree_id: Some(worktree.path().display().to_string()),
@@ -264,6 +267,7 @@ async fn local_spawn_agents_batch_normalizes_local_kernel_ref_to_bulk_owned_path
                 provider: Some("dev-stub".to_string()),
                 model: Some("default".to_string()),
                 effort: None,
+                service_tier: None,
                 execution_mode: None,
                 permission_level: None,
                 worktree_id: Some(worktree.path().display().to_string()),
@@ -279,6 +283,7 @@ async fn local_spawn_agents_batch_normalizes_local_kernel_ref_to_bulk_owned_path
                 provider: Some("dev-stub".to_string()),
                 model: Some("default".to_string()),
                 effort: None,
+                service_tier: None,
                 execution_mode: None,
                 permission_level: None,
                 worktree_id: Some(worktree.path().display().to_string()),
@@ -318,6 +323,77 @@ async fn local_spawn_agents_batch_normalizes_local_kernel_ref_to_bulk_owned_path
             .count(),
         1,
         "local kernel-ref batch should still persist one compact agents.created event"
+    );
+}
+
+#[tokio::test]
+async fn local_spawn_agents_batch_with_explicit_home_kernel_ref_rejects_unsupported_service_tier() {
+    let worktree = crate::test_support::TestWorktree::new(
+        "local_spawn_agents_batch_home_kernel_ref_rejects_unsupported_service_tier",
+    );
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot"),
+    ));
+    let (session_id, daemon_id, terminal_stream) = {
+        let mut app_locked = app.lock().await;
+        let daemon_id = app_locked.config().daemon_id.clone();
+        crate::test_support::seed_default_account_models(
+            &app_locked,
+            "claude-p",
+            &["claude-sonnet-5-5"],
+        );
+        let (session, _agent) = crate::app::KernelSessionService::new(&mut app_locked)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        (
+            session.id().to_string(),
+            daemon_id,
+            app_locked.terminal_stream_store(),
+        )
+    };
+    let runtime = SessionRuntime::with_queue_limit_and_focus_projection(
+        owned_runtime_state(&app).await,
+        1,
+        FocusedAgentProjection::default(),
+        SessionStateProjectionStore::default(),
+        AgentRuntimeProjectionStore::default(),
+        terminal_stream,
+    );
+
+    let request = LocalDaemonRequest::SpawnAgents(crate::local::SpawnAgentsRequest {
+        no_subscribe: false,
+        session_id,
+        agents: vec![crate::local::SpawnAgentsRequestItem {
+            max_context_tokens: None,
+            account_profile: None,
+            alias: Some("local-claude-bad-tier".to_string()),
+            provider: Some("claude-p".to_string()),
+            model: Some("claude-sonnet-5-5".to_string()),
+            effort: None,
+            service_tier: Some("ultrafast".to_string()),
+            execution_mode: None,
+            permission_level: None,
+            worktree_id: Some(worktree.path().display().to_string()),
+            kernel_ref: Some(daemon_id),
+            slice_ref: None,
+            worktree_placement: None,
+            metaagent: false,
+        }],
+    });
+    let command = KernelCommand::from_local_request(
+        "owned-local-kernel-ref-bad-service-tier",
+        None,
+        None,
+        &request,
+    );
+    let err = runtime
+        .dispatch_session_command(command, request)
+        .await
+        .expect_err("explicit home kernel_ref batch item must reject unsupported service tier")
+        .to_string();
+    assert!(
+        err.contains("ultrafast") && err.contains("claude-sonnet-5-5"),
+        "{err}"
     );
 }
 
@@ -368,6 +444,7 @@ async fn local_spawn_agents_batch_emits_one_compact_metaagent_lifecycle_event() 
                 provider: Some("dev-stub".to_string()),
                 model: Some("default".to_string()),
                 effort: None,
+                service_tier: None,
                 execution_mode: None,
                 permission_level: None,
                 worktree_id: Some(worktree.path().display().to_string()),
@@ -455,6 +532,7 @@ async fn local_spawn_agents_batch_restores_from_compact_durable_event() {
                     provider: Some("dev-stub".to_string()),
                     model: Some("default".to_string()),
                     effort: None,
+                    service_tier: None,
                     execution_mode: None,
                     permission_level: None,
                     worktree_id: Some(worktree.path().display().to_string()),
@@ -470,6 +548,7 @@ async fn local_spawn_agents_batch_restores_from_compact_durable_event() {
                     provider: Some("dev-stub".to_string()),
                     model: Some("default".to_string()),
                     effort: None,
+                    service_tier: None,
                     execution_mode: None,
                     permission_level: None,
                     worktree_id: Some(worktree.path().display().to_string()),

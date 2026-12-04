@@ -108,7 +108,7 @@ async function attach(round) {
   const prompt = outcome.prompt ?? Object.values(outcome)[0].prompt
   let task = await until(async () => {
     const { SessionState: state } = await rpc({ GetSessionState: { session_id: room } })
-    return (state.agent_tasks ?? state.session.agent_tasks)
+    return (state.agent_work ?? state.session.agent_work)
       .find(task => task.agent_id === agent && task.prompt_id === prompt.id && task.state === 'working')
   }, 'active drill turn')
   let sequence = 0
@@ -116,7 +116,7 @@ async function attach(round) {
     const file = join(records, `mcp-${round}-${++sequence}`)
     await writeFile(file + '.tmp', JSON.stringify({
       jsonrpc: '2.0', id: sequence, method: 'tools/call',
-      params: { name, arguments: { ...args, task_id: task.task_id, origin_prompt_id: task.prompt_id } },
+      params: { name, arguments: { ...args, work_id: task.work_id, origin_prompt_id: task.prompt_id } },
     }))
     await rename(file + '.tmp', file)
     const answer = await until(async () => {
@@ -139,9 +139,9 @@ async function attach(round) {
   }
   return async (name, args) => {
     let answer = await invoke(name, args)
-    const turn = answer.error?.message?.match(/task_id is `([^`]+)` and its origin_prompt_id is `([^`]+)`/)
+    const turn = answer.error?.message?.match(/work_id is `([^`]+)` and its origin_prompt_id is `([^`]+)`/)
     if (turn) {
-      task = { task_id: turn[1], prompt_id: turn[2] }
+      task = { work_id: turn[1], prompt_id: turn[2] }
       answer = await invoke(name, args)
     }
     assert(!answer.error && !answer.fake_codex_error, JSON.stringify(answer))

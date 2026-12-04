@@ -24,7 +24,7 @@ pub(super) struct Pool {
     pub(super) ceiling: u64,
     protection: std::sync::RwLock<crate::config::ResourceProtection>,
     /// Pressure starts when less than this is left under the ceiling.
-    margin: u64,
+    pub(super) margin: u64,
     /// The host's own free memory counts too (the kernel's shared pool).
     host: bool,
     /// Whether the machine itself reports memory pressure: little available
@@ -55,9 +55,10 @@ pub(super) struct Pool {
     stopped_at: Mutex<BTreeMap<String, Instant>>,
     pub(super) ledger: Mutex<admission::Ledger>,
     pub(super) launches: Mutex<BTreeMap<String, super::launch::Reservation>>,
-    /// Launches whose hold was logged: one line when it begins, one when it
-    /// starts, however often the queue asks again.
-    pub(super) launch_waiting: Mutex<std::collections::BTreeSet<String>>,
+    /// Launches held for memory and the latest sample that held each: one
+    /// log line when the hold begins, one when it starts, however often the
+    /// queue asks again, and what the waiting job is told in between.
+    pub(super) launch_waiting: Mutex<BTreeMap<String, super::launch::MemoryHold>>,
     pub(super) launch_generation: std::sync::atomic::AtomicU64,
     pub(super) volume: Box<admission::Volume>,
 }

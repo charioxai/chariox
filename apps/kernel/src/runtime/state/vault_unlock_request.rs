@@ -53,7 +53,7 @@ pub(crate) fn vault_locked_error() -> DaemonError {
 
 /// Where the owner's own client leaves the Vault open afterwards: the policy's
 /// lease, and under "ask every time" just the next operation.
-pub(super) fn owner_client_lease(
+pub(crate) fn owner_client_lease(
     config: &crate::config::UserCredentialVaultConfig,
 ) -> crate::secret::VaultUnlockLease {
     match config.unlock_policy {
@@ -118,9 +118,10 @@ impl KernelRuntimeState {
         let config = user_config.credential_vault;
         let path = expand_vault_path(&config.path);
         if config.backend != CredentialVaultBackend::CharioxEncrypted {
-            let mut status = crate::secret::chariox_encrypted_vault_status(&path)?;
-            status.awaiting_passphrase = false;
-            return Ok((status, "not_required"));
+            return Ok((
+                crate::secret::process_memory_vault_status(&path),
+                "not_required",
+            ));
         }
         if request.surface == crate::local::VaultUnlockSurface::Card {
             return Err(refusal(CARD_SURFACE, wording::CARD_SURFACE, false));

@@ -21,27 +21,43 @@ use crate::runtime::projection::DaemonConfigProjectionStore;
 use crate::runtime::state::KernelRuntimeState;
 use std::time::Instant;
 
+/// A recall that names no room searches every room's history. So does an agent-mode semantic
+/// recall: its room only picks the focused agent that runs the search, whose candidates come
+/// from every room. The semantic recall utility is the same search run directly: its room
+/// picks the agent, and its input scopes the candidates, which stay in that room only when
+/// the input names it.
+pub(crate) fn recall_across_rooms(request: &LocalDaemonRequest) -> bool {
+    match request {
+        LocalDaemonRequest::QueryRecall(recall) => recall.session_id.is_none(),
+        LocalDaemonRequest::SearchRecall(recall) => recall.session_id.is_none(),
+        LocalDaemonRequest::SemanticSearchRecall(recall) => {
+            recall.session_id.is_none()
+                || recall.mode.unwrap_or_default() == SemanticSearchRecallMode::Agent
+        }
+        LocalDaemonRequest::RunAgentUtility(RunAgentUtilityRequest {
+            session_id,
+            input: AgentUtilityInput::SemanticRecallSearch(search),
+            ..
+        }) => search.session_id.as_ref() != Some(session_id),
+        _ => false,
+    }
+}
+
 /// MP-08 / MP-11: an agent's history is its trace, so a room member reads only the agents the
 /// room shows them the trace of (`can_view_agent_trace_owned_by`). An outline keeps the visible
 /// agents (a view lists every agent of the room); blob content of a hidden agent is refused.
-/// Recall without a room searches every room's history, so only the kernel's owner may.
+/// Recall across rooms searches every room's history, so only the kernel's owner may.
 pub(crate) async fn authorize_history_request(
     runtime_state: &KernelRuntimeState,
     caller_user_id: &str,
     request: LocalDaemonRequest,
 ) -> Result<LocalDaemonRequest, DaemonError> {
-    let unscoped_recall = match &request {
-        LocalDaemonRequest::QueryRecall(recall) => recall.session_id.is_none(),
-        LocalDaemonRequest::SearchRecall(recall) => recall.session_id.is_none(),
-        LocalDaemonRequest::SemanticSearchRecall(recall) => recall.session_id.is_none(),
-        _ => false,
-    };
-    if unscoped_recall && !runtime_state.acts_for_kernel_owner(caller_user_id) {
+    if recall_across_rooms(&request) && !runtime_state.acts_for_kernel_owner(caller_user_id) {
         return Err(DaemonError::OwnershipAccessDenied {
             user_id: caller_user_id.to_string(),
             owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
             resource: "every room's history".into(),
-            operation: "recall without a room",
+            operation: "recall across rooms",
         });
     }
     let session_id = match &request {

@@ -19,7 +19,7 @@ async fn a_turn_that_ends_with_a_running_process_is_done_and_the_processs_end_wa
         .dispatch_authenticated_runtime_tool_call(
             "sudo-fixture-bearer",
             "chariox.events.process",
-            serde_json::json!({"task_id":task.task_id, "origin_prompt_id":turn.prompt_id,
+            serde_json::json!({"work_id":task.task_id, "origin_prompt_id":turn.prompt_id,
                 "label":"build", "argv":["/bin/sh","-c","sleep 2"]}),
         )
         .await
@@ -40,7 +40,7 @@ async fn a_turn_that_ends_with_a_running_process_is_done_and_the_processs_end_wa
         .map(|card| card.id().to_owned())
         .collect();
     assert!(
-        cards.iter().all(|id| !id.starts_with("task-blocked-")),
+        cards.iter().all(|id| !id.starts_with("work-blocked-")),
         "no Agent needs your action card: {cards:?}"
     );
     let store = &f.state.owned.durable_state_store;
@@ -95,7 +95,7 @@ async fn stop_after_a_turn_ended_with_a_running_process_kills_the_process() {
         .dispatch_authenticated_runtime_tool_call(
             "sudo-fixture-bearer",
             "chariox.events.process",
-            serde_json::json!({"task_id":task.task_id, "origin_prompt_id":turn.prompt_id,
+            serde_json::json!({"work_id":task.task_id, "origin_prompt_id":turn.prompt_id,
                 "label":"long", "argv":["/bin/sh","-c","sleep 600"]}),
         )
         .await

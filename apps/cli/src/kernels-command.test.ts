@@ -436,6 +436,33 @@ test("a process the kernel cannot confirm, inside an agent's shell, is told what
   }
 })
 
+test("a job without a kernel credential is told so instead of to start the kernel", () => {
+  const names = ["CHARIOX_KERNEL_JOB", "CHARIOX_KERNEL_URL", "CHARIOX_KERNEL_STATE_CONFINED"] as const
+  const previous = names.map(name => process.env[name])
+  const refused = () => failureOf(new LocalIpcError("connect kernel websocket", "Unexpected server response: 401", "authentication_failed"))
+  const unreachable = () => failureOf(new LocalIpcError("connect kernel websocket", "connect ECONNREFUSED 127.0.0.1:43118", "connection_closed", true))
+  const undiscovered = () => failureOf(new CommandFailure("kernel_unreachable", "No Chariox kernel is running for this user."))
+  try {
+    for (const name of names) delete process.env[name]
+    // Not a job: the usual advice stands.
+    assert.match(refused().message, /start the kernel/)
+    process.env.CHARIOX_KERNEL_JOB = "1"
+    // A job the kernel gave no credential: whatever fails, the job is told it has none.
+    for (const failure of [refused(), unreachable(), undiscovered()]) {
+      assert.equal(failure.code, "kernel_unreachable")
+      assert.match(failure.message, /This job has no kernel credential/)
+      assert.doesNotMatch(failure.message, /start the kernel/)
+    }
+    // A job with a credential the kernel refused: its run or job ended.
+    process.env.CHARIOX_KERNEL_URL = "ws://127.0.0.1:43118"
+    assert.match(refused().message, /This job has no kernel credential/)
+    // A job with a credential whose kernel is down is told to start it.
+    assert.match(unreachable().message, /start the kernel/)
+  } finally {
+    names.forEach((name, index) => { if (previous[index] === undefined) delete process.env[name]; else process.env[name] = previous[index] })
+  }
+})
+
 // The actual CLI entry and websocket timer must distinguish a typed kernel deadline
 // from uncertain output after a dropped connection.
 const execThroughFakeKernel = async (timeoutSeconds: number, onRead: (socket: WebSocket, frame: FakeKernelFrame, timeoutMs: number) => void) => {

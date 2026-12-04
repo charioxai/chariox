@@ -23,6 +23,7 @@ pub(super) fn remote_record(source: &Path, script: &str, outputs: &[&str]) -> Re
         registration_id: "completion-wake-return-test".into(),
         room_id: "home-room".into(),
         agent_id: "home-agent".into(),
+        agent_run_id: None,
         request: RunJobRequest {
             command: JobCommand::Argv(vec!["/bin/sh".into(), "-c".into(), script.into()]),
             cwd: None,

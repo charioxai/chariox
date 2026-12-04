@@ -374,6 +374,17 @@ fn record_relay_reconnect(router: &CommandRouter, relay_url: &str, reason: &str,
         .record_relay_reconnect_attempt(relay_url, reason, delay);
 }
 
+/// Whether a refreshed registration differs from the one the relay and Cloud already have. The
+/// token is the socket's own and changes only through reauthentication, so it does not count.
+fn registration_changed(
+    sent: &chariox_relay::protocol::DaemonRegistration,
+    refreshed: &chariox_relay::protocol::DaemonRegistration,
+) -> bool {
+    let mut refreshed = refreshed.clone();
+    refreshed.auth_token.clone_from(&sent.auth_token);
+    refreshed != *sent
+}
+
 async fn dynamic_relay_heartbeat_registration<F, Fut>(
     active_relay_url: &str,
     active_relay_token: &mut String,
@@ -1160,7 +1171,14 @@ async fn run_daemon_relay_connector_inner(
                                 payload_tasks.shutdown().await;
                                 abort_subscription_tasks(&router, &subscription_tasks).await;
                                 writer_task.abort();
-                                disconnect_relay(&state, "daemon shutting down", presence).await;
+                                // The kernel log names which stop this is: a restart comes back by itself.
+                                // Cloud's presence request carries only online and the registration.
+                                let reason = if crate::hot_reload::handing_over() {
+                                    "kernel restarting (hot reload)"
+                                } else {
+                                    "daemon shutting down"
+                                };
+                                disconnect_relay(&state, reason, presence).await;
                                 break 'connector;
                             }
                         }
@@ -1340,13 +1358,18 @@ async fn run_daemon_relay_connector_inner(
                             if let Some(refreshed) = registration_refresh.try_join_next() {
                                 match refreshed {
                                     Ok((registration, generation, name)) => {
-                                        registration_template = registration;
-                                        if let Some(presence) = presence {
-                                            presence.update_registration(&registration_template);
-                                        }
                                         published_accounts = generation;
                                         published_machine_name = name;
-                                        heartbeat_registration = Some(registration_template.clone());
+                                        // An account registry write that changed nothing the relay
+                                        // and Cloud see is not re-sent (20A7 11-29: every few seconds).
+                                        if registration_changed(&registration_template, &registration) {
+                                            registration_template = registration;
+                                            if let Some(presence) = presence {
+                                                presence.update_registration(&registration_template);
+                                                presence.publish(true, "relay registration changed");
+                                            }
+                                            heartbeat_registration = Some(registration_template.clone());
+                                        }
                                     }
                                     Err(error) => crate::logging::warn_with_fields(
                                         "daemon.relay_client", "relay registration refresh failed; retrying",
@@ -1376,6 +1399,17 @@ async fn run_daemon_relay_connector_inner(
                                 {
                                     Ok(Some(registration)) => {
                                         heartbeat_registration = Some(registration);
+                                        crate::logging::info_with_fields(
+                                            "daemon.relay_client",
+                                            "relay socket reauthentication queued",
+                                            serde_json::json!({
+                                                "relay_url": relay_url,
+                                                "phase": "heartbeat",
+                                            }),
+                                        );
+                                        if let Some(presence) = presence {
+                                            presence.publish(true, "relay reauthenticated");
+                                        }
                                     }
                                     Ok(None) => {}
                                     Err(reason) => {
@@ -1390,19 +1424,6 @@ async fn run_daemon_relay_connector_inner(
                                         );
                                         // Keep heartbeats flowing while in-flight work drains.
                                         let _ = reconnect_gate.request_reconnect(&outgoing_tx, reason);
-                                    }
-                                }
-                                if heartbeat_registration.is_some() {
-                                    crate::logging::info_with_fields(
-                                        "daemon.relay_client",
-                                        "relay socket reauthentication queued",
-                                        serde_json::json!({
-                                            "relay_url": relay_url,
-                                            "phase": "heartbeat",
-                                        }),
-                                    );
-                                    if let Some(presence) = presence {
-                                        presence.publish(true, "relay reauthenticated");
                                     }
                                 }
                             }

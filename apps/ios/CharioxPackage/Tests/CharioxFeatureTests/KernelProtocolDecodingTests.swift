@@ -627,9 +627,9 @@ import Testing
       "type": "response",
       "request_id": "request-stop",
       "response": {
-        "AgentTaskUpdated": {
+        "AgentWorkUpdated": {
           "session_id": "session-1",
-          "task": { "task_id": "parked-task", "state": "Cancelled" }
+          "work": { "work_id": "parked-task", "state": "Cancelled" }
         }
       },
       "error": null

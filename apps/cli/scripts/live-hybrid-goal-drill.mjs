@@ -109,12 +109,12 @@ try {
   const submitted = await automation.send('submit_prompt',{prompt:`/goal ${args.get('--goal-interval')==='default'?'':`--interval ${args.get('--goal-interval')??1} `}${objective.trim()}`})
   await writeFile(path.join(evidence,'submit-status.json'),JSON.stringify({statusLine:submitted.statusLine,footer:submitted.footer}))
   if (['resume-red','resume-green'].includes(args.get('--expect'))) {
-    const start = await waitUntil(async()=>unwrap(await client.send(getSessionStateRequest(sessionId)))?.agent_tasks?.find(t=>t.goal),Boolean,'real native goal admitted')
+    const start = await waitUntil(async()=>unwrap(await client.send(getSessionStateRequest(sessionId)))?.agent_work?.find(t=>t.goal),Boolean,'real native goal admitted')
     await automation.send('submit_prompt',{prompt:'/goal pause'})
-    const paused = await waitUntil(async()=>unwrap(await client.send(getSessionStateRequest(sessionId)))?.agent_tasks?.find(t=>t.goal),t=>t?.goal.paused,'real owner pause')
+    const paused = await waitUntil(async()=>unwrap(await client.send(getSessionStateRequest(sessionId)))?.agent_work?.find(t=>t.goal),t=>t?.goal.paused,'real owner pause')
     await sleep(3000)
     await automation.send('submit_prompt',{prompt:'/goal resume'})
-    const resumed = await waitUntil(async()=>unwrap(await client.send(getSessionStateRequest(sessionId)))?.agent_tasks?.find(t=>t.goal),t=>t?.revision>paused.revision&&!t.goal.paused,'real owner resume')
+    const resumed = await waitUntil(async()=>unwrap(await client.send(getSessionStateRequest(sessionId)))?.agent_work?.find(t=>t.goal),t=>t?.revision>paused.revision&&!t.goal.paused,'real owner resume')
     await writeFile(path.join(evidence,'resume-counter-red.json'),JSON.stringify({area:'MP-08 / MP-09 / MP-10 / MP-11 A12-S02',start,paused,resumed,ansi_bytes:ptyLog.bytesWritten},null,2))
     assert.equal(resumed.goal.continuation_sequence,paused.goal.continuation_sequence+1,'owner Resume must retain the shared incremented continuation sequence')
     if (args.get('--expect') === 'resume-red') throw Error('counter RED reproduction unexpectedly passed')
@@ -124,7 +124,7 @@ try {
   while (!result && Date.now()<deadline) {
     await resourceSample()
     const session = unwrap(await client.send(getSessionStateRequest(sessionId)))
-    const task = session.agent_tasks?.find(t=>t.goal)
+    const task = session.agent_work?.find(t=>t.goal)
     if (before) {
       if (session.workflow_runs?.length) { assert(!task,'legacy TUI must not create a native goal'); result={status:'EXPECTED RED',ansi_bytes:ptyLog.bytesWritten,reason:'legacy planner/worker/reviewer route',workflow_count:session.workflow_runs.length,agent_count:session.agents.length}; break }
     } else if (task) {
@@ -132,7 +132,7 @@ try {
       const signature = JSON.stringify([task.revision,task.state,task.prompt_id,task.goal.check_count])
       if (signature!==lastSignature) {
         const screen = await automation.send('snapshot')
-        await writeFile(path.join(evidence,`goal-${task.revision}.json`),JSON.stringify({date:new Date().toISOString(),ansi_bytes:ptyLog.bytesWritten,task,plain_tasks:session.agent_tasks.filter(t=>!t.goal&&t.completion_check).map(t=>({task_id:t.task_id,agent_id:t.agent_id,state:t.state,completion_check:t.completion_check})),tui:{statusLine:screen.statusLine,agents:screen.session.agents}},null,2))
+        await writeFile(path.join(evidence,`goal-${task.revision}.json`),JSON.stringify({date:new Date().toISOString(),ansi_bytes:ptyLog.bytesWritten,task,plain_tasks:session.agent_work.filter(t=>!t.goal&&t.completion_check).map(t=>({task_id:t.task_id,agent_id:t.agent_id,state:t.state,completion_check:t.completion_check})),tui:{statusLine:screen.statusLine,agents:screen.session.agents}},null,2))
         lastSignature=signature
       }
       if (['source-loss-restart','source-delete-restart'].includes(args.get('--expect')) && task.state==='waiting' && !restarted) {
@@ -153,10 +153,10 @@ try {
         await new Promise(resolve=>kernel.once('exit',resolve))
         kernel=spawn(kernelBinary,[],{cwd:workspace,env,stdio:['ignore',kernelLog,kernelLog]});await registerRoot(kernel.pid)
         await client.close();client=new LocalIpcClient(url,{localAuthEnvironment:env})
-        const recovered=await waitUntil(async()=>{try {return unwrap(await client.send(getSessionStateRequest(sessionId)))?.agent_tasks?.find(t=>t.goal)}catch{}},Boolean,'same persisted goal after real restart',45000)
+        const recovered=await waitUntil(async()=>{try {return unwrap(await client.send(getSessionStateRequest(sessionId)))?.agent_work?.find(t=>t.goal)}catch{}},Boolean,'same persisted goal after real restart',45000)
         await writeFile(path.join(evidence,'after-restart.json'),JSON.stringify({date:new Date().toISOString(),task:recovered,ansi_bytes:ptyLog.bytesWritten},null,2))
         assert.equal(recovered.goal.id,task.goal.id);assert.equal(recovered.goal.objective,task.goal.objective)
-        let observation=0; const settled=await waitUntil(async()=>{const state=unwrap(await client.send(getSessionStateRequest(sessionId)));const t=state?.agent_tasks?.find(t=>t.goal);if(t)await writeFile(path.join(evidence,`restart-state-${observation++}.json`),JSON.stringify({date:new Date().toISOString(),task:t,agents:state.agents.map(a=>({id:a.id,state:a.state,is_processing:a.is_processing})),ansi_bytes:ptyLog.bytesWritten},null,2));return t},t=>t?.state==='blocked'||t?.state==='done', 'bounded source-loss recovery or verified reconciliation',360000)
+        let observation=0; const settled=await waitUntil(async()=>{const state=unwrap(await client.send(getSessionStateRequest(sessionId)));const t=state?.agent_work?.find(t=>t.goal);if(t)await writeFile(path.join(evidence,`restart-state-${observation++}.json`),JSON.stringify({date:new Date().toISOString(),task:t,agents:state.agents.map(a=>({id:a.id,state:a.state,is_processing:a.is_processing})),ansi_bytes:ptyLog.bytesWritten},null,2));return t},t=>t?.state==='blocked'||t?.state==='done', 'bounded source-loss recovery or verified reconciliation',360000)
         await writeFile(path.join(evidence,'source-loss-recovery.json'),JSON.stringify({date:new Date().toISOString(),task:settled,ansi_bytes:ptyLog.bytesWritten},null,2))
         if(settled.state==='done')assert(settled.obligations.every(o=>['satisfied','cancelled'].includes(o.status))&&settled.goal.final_answer&&settled.goal.evidence.length,'reconciled goal needs verified completion and zero open obligations')
         const lossEvents=db.prepare("SELECT sequence,source_id,occurrence_id,json_extract(payload,'$.kind') AS kind,json_extract(payload,'$.state') AS state FROM agent_inbox WHERE room_id=? AND agent_id=? AND json_extract(payload,'$.kind')='source_lost' AND json_extract(payload,'$.payload.task_id')=?").all(sessionId,task.agent_id,task.task_id)
@@ -176,7 +176,7 @@ try {
         assert(sawWaiting,'goal must visibly wait on real sources')
         assert(sawCheckIn,'a real periodic check-in must be delivered')
         assert(task.goal.final_answer && task.goal.evidence.length,'verified goal conclusion required')
-        if(args.get('--require-plain-check')==='true')assert(session.agent_tasks.some(t=>!t.goal&&t.state==='done'&&t.completion_check?.check_count>=1&&t.completion_check.final_answer&&t.completion_check.evidence.length),'real plain/delegate done candidate must complete a native confirmation without goal mode')
+        if(args.get('--require-plain-check')==='true')assert(session.agent_work.some(t=>!t.goal&&t.state==='done'&&t.completion_check?.check_count>=1&&t.completion_check.final_answer&&t.completion_check.evidence.length),'real plain/delegate done candidate must complete a native confirmation without goal mode')
         result={status:'PASS',session_id:sessionId,goal_id:task.goal.id,check_count:task.goal.check_count,continuations:task.goal.continuation_sequence,saw_waiting:sawWaiting,saw_check_in:sawCheckIn,final_answer:task.goal.final_answer,evidence:task.goal.evidence}; break
       }
     }

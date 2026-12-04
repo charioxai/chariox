@@ -40,6 +40,8 @@ mod agent_auth_tests;
 #[cfg(test)]
 mod card_action_tests;
 #[cfg(test)]
+mod card_parity_tests;
+#[cfg(test)]
 mod catalog_tests;
 #[cfg(test)]
 mod environment_secret_tests;

@@ -159,8 +159,7 @@ async fn mp08_vault_unanswered_launch_ends_naming_the_open_card() {
     tokio::time::advance(std::time::Duration::from_secs(61)).await;
     let error = call
         .await
-        .err()
-        .expect("an unanswered unlock ends the launch")
+        .expect_err("an unanswered unlock ends the launch")
         .to_string();
     assert!(
         error.contains("The Vault is locked. The unlock card is open in this Room")

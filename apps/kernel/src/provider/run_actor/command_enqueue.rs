@@ -227,7 +227,12 @@ impl ProviderRunActorMailbox {
         }
     }
 
-    pub(crate) fn spawn_terminate(&self, provider_run_id: String, run: RuntimeProviderRun) {
+    pub(crate) fn spawn_terminate(
+        &self,
+        provider_run_id: String,
+        run: RuntimeProviderRun,
+        ending: super::RunEnding,
+    ) {
         self.operation_lanes.forget(&provider_run_id);
         let sender = {
             let mut workers = self
@@ -243,6 +248,7 @@ impl ProviderRunActorMailbox {
         match sender.try_send(ProviderRunActorCommand::Terminate {
             provider_run_id: provider_run_id.clone(),
             run,
+            ending,
             completion: completion_tx,
             publication,
         }) {
@@ -634,7 +640,11 @@ mod tests {
         let mailbox = ProviderRunActorMailbox::default();
         let run = runtime_run("run-terminate");
 
-        mailbox.spawn_terminate("run-terminate".to_string(), run);
+        mailbox.spawn_terminate(
+            "run-terminate".to_string(),
+            run,
+            super::super::RunEnding::Ended,
+        );
 
         assert!(!mailbox
             .workers
@@ -655,7 +665,11 @@ mod tests {
         mailbox.mark_structured_prompt_io_in_flight("run-timeout".to_string());
         assert!(mailbox.mark_structured_output_poll_in_flight("run-timeout".to_string()));
 
-        mailbox.spawn_terminate("run-timeout".to_string(), runtime_run("run-timeout"));
+        mailbox.spawn_terminate(
+            "run-timeout".to_string(),
+            runtime_run("run-timeout"),
+            super::super::RunEnding::Ended,
+        );
 
         assert!(!mailbox.structured_prompt_io_in_flight("run-timeout"));
         assert!(!mailbox.structured_output_poll_in_flight("run-timeout"));
@@ -709,7 +723,11 @@ mod tests {
         mailbox.wait_for_terminate_like_production_in_tests();
         mailbox.insert_claude_runtime(run.id().to_string(), binding.state);
 
-        mailbox.spawn_terminate(run.id().to_string(), run.clone());
+        mailbox.spawn_terminate(
+            run.id().to_string(),
+            run.clone(),
+            super::super::RunEnding::Ended,
+        );
 
         let published = mailbox
             .drain_finished_output_polls_for_run(run.id())

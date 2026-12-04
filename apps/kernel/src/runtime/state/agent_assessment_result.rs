@@ -109,7 +109,7 @@ impl PrivateAssessmentDispatch {
             .scrub(room, text.to_string())
             .ok()?;
         let text = crate::secret_redaction::redact_secrets(&text);
-        crate::prompt_assembly::AssessmentEvidence::new(serde_json::json!({"task_id":task.task_id,"work_prompt_id":check.work_prompt_id,"provider_run_id":work_run,"complete":true,"provider_assistant_result":text}).to_string())
+        crate::prompt_assembly::AssessmentEvidence::new(serde_json::json!({"work_id":task.task_id,"work_prompt_id":check.work_prompt_id,"provider_run_id":work_run,"complete":true,"provider_assistant_result":text}).to_string())
     }
 }
 

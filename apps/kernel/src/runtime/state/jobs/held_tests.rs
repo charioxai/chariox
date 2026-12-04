@@ -1082,7 +1082,9 @@ async fn a_queued_job_moves_to_an_enrolled_kernel_after_its_turn_ends() {
         ledger::ExecutionState::Done,
     );
     let rental_refusal = state.job_acquisition_subject(id).unwrap_err();
-    assert!(rental_refusal.to_string().contains("This job's task ended"));
+    assert!(rental_refusal
+        .to_string()
+        .contains("The agent work that started this job ended"));
     let owner = crate::runtime::command::KernelCaller {
         connection_class: Some(crate::local::KernelConnectionClass::Terminal),
         user_id: Some(task.owner_user_id.clone()),

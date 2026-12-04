@@ -3,8 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::DaemonError;
 use crate::provider::opencode_runtime::OpenCodeRuntimeState;
-use crate::provider::{ClaudeRuntimeState, CodexRuntimeState};
+use crate::provider::{AntigravityRuntimeState, ClaudeRuntimeState, CodexRuntimeState};
 
+pub(super) type AntigravityRuntimeSlot = Arc<Mutex<Option<AntigravityRuntimeState>>>;
 pub(super) type ClaudeRuntimeSlot = Arc<Mutex<Option<ClaudeRuntimeState>>>;
 pub(super) type CodexRuntimeSlot = Arc<Mutex<Option<CodexRuntimeState>>>;
 pub(super) type OpenCodeRuntimeSlot = Arc<Mutex<Option<OpenCodeRuntimeState>>>;
@@ -21,6 +22,7 @@ struct RetiringClaudeRuntime {
 
 #[derive(Clone, Default)]
 pub(super) struct ProviderRunRuntimeRegistry {
+    antigravity_runs: Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
     pub(super) finished_output_polls:
         Arc<Mutex<Vec<super::finished_jobs::FinishedProviderOutputPollJob>>>,
     pub(super) output_publications: super::finished_jobs::OutputPublications,
@@ -104,7 +106,32 @@ impl ProviderRunRuntimeRegistry {
             .insert(run_id, Arc::new(Mutex::new(Some(state))));
     }
 
+    pub(super) fn insert_antigravity_runtime(
+        &self,
+        run_id: String,
+        state: AntigravityRuntimeState,
+    ) {
+        self.clear_tombstone(&run_id);
+        self.antigravity_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run_id, Arc::new(Mutex::new(Some(state))));
+    }
+
     pub(super) fn state_bound(&self, run_id: &str) -> bool {
+        if self
+            .antigravity_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .is_some_and(|slot| {
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+            })
+        {
+            return true;
+        }
         if self
             .claude_runs
             .lock()
@@ -315,7 +342,13 @@ impl ProviderRunRuntimeRegistry {
     pub(super) fn clear_runtime_state(&self, run_id: &str, stop_opencode: bool) {
         self.take_assessment_output(run_id);
         self.retire_claude_runtime(run_id);
-        clear_runtime_state(&self.codex_runs, &self.opencode_runs, run_id, stop_opencode);
+        clear_runtime_state(
+            &self.antigravity_runs,
+            &self.codex_runs,
+            &self.opencode_runs,
+            run_id,
+            stop_opencode,
+        );
     }
 
     /// What a terminated Claude run still owes the history (see `take_closing_compaction_chunks`).
@@ -390,6 +423,13 @@ impl ProviderRunRuntimeRegistry {
         take_opencode_runtime(&self.opencode_runs, run_id)
     }
 
+    pub(super) fn take_antigravity_runtime(
+        &self,
+        run_id: &str,
+    ) -> Result<(AntigravityRuntimeSlot, AntigravityRuntimeState), DaemonError> {
+        take_antigravity_runtime(&self.antigravity_runs, run_id)
+    }
+
     pub(super) fn opencode_slot(&self, run_id: &str) -> Result<OpenCodeRuntimeSlot, DaemonError> {
         opencode_slot(&self.opencode_runs, run_id)
     }
@@ -431,6 +471,10 @@ impl ProviderRunRuntimeRegistry {
         runtime_slot_missing_or_empty_opencode(&self.opencode_runs, run_id)
     }
 
+    pub(super) fn runtime_slot_missing_or_empty_antigravity(&self, run_id: &str) -> bool {
+        runtime_slot_missing_or_empty_antigravity(&self.antigravity_runs, run_id)
+    }
+
     pub(super) fn restore_claude_runtime_if_live(
         &self,
         _run_id: &str,
@@ -469,12 +513,28 @@ impl ProviderRunRuntimeRegistry {
         );
     }
 
+    pub(super) fn restore_antigravity_runtime_if_live(
+        &self,
+        run_id: &str,
+        slot: &AntigravityRuntimeSlot,
+        state: AntigravityRuntimeState,
+    ) {
+        restore_antigravity_runtime_if_live(
+            &self.antigravity_runs,
+            &self.cleared_runs,
+            run_id,
+            slot,
+            state,
+        );
+    }
+
     /// Runs a command holds right now, so a hot reload cannot hand their turns
     /// over yet: a command takes the runtime out of its slot while it works and
     /// puts it back when done.
     pub(super) fn busy_runs(&self) -> Vec<String> {
         let mut runs = busy_slot_runs(&self.claude_runs);
         runs.extend(busy_slot_runs(&self.codex_runs));
+        runs.extend(busy_slot_runs(&self.antigravity_runs));
         runs
     }
 
@@ -678,6 +738,66 @@ pub(super) fn restore_opencode_runtime_if_live(
     }
 }
 
+fn antigravity_slot(
+    antigravity_runs: &Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
+    run_id: &str,
+) -> Result<AntigravityRuntimeSlot, DaemonError> {
+    antigravity_runs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(run_id)
+        .cloned()
+        .ok_or_else(|| DaemonError::ProviderProtocol {
+            provider_run_id: run_id.to_string(),
+            operation: "antigravity_session_missing",
+            message: "no Antigravity session is bound to this provider run".to_string(),
+        })
+}
+
+pub(super) fn take_antigravity_runtime(
+    antigravity_runs: &Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
+    run_id: &str,
+) -> Result<(AntigravityRuntimeSlot, AntigravityRuntimeState), DaemonError> {
+    let slot = antigravity_slot(antigravity_runs, run_id)?;
+    let state = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .ok_or_else(|| DaemonError::ProviderProtocol {
+            provider_run_id: run_id.to_string(),
+            operation: "antigravity_session_missing",
+            message: "no Antigravity session is bound to this provider run".to_string(),
+        })?;
+    Ok((slot, state))
+}
+
+pub(super) fn runtime_slot_missing_or_empty_antigravity(
+    antigravity_runs: &Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
+    run_id: &str,
+) -> bool {
+    match antigravity_slot(antigravity_runs, run_id) {
+        Ok(slot) => slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none(),
+        Err(_) => true,
+    }
+}
+
+pub(super) fn restore_antigravity_runtime_if_live(
+    antigravity_runs: &Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
+    cleared_runs: &Arc<Mutex<BTreeSet<String>>>,
+    run_id: &str,
+    slot: &AntigravityRuntimeSlot,
+    state: AntigravityRuntimeState,
+) {
+    if runtime_should_restore(cleared_runs, antigravity_runs, run_id, slot) {
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+    }
+}
+
 #[allow(
     clippy::type_complexity,
     reason = "Keep the explicit runtime_should_restore state or return type at the existing boundary"
@@ -702,11 +822,22 @@ pub(super) fn runtime_should_restore<T>(
 }
 
 pub(super) fn clear_runtime_state(
+    antigravity_runs: &Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
     codex_runs: &Arc<Mutex<BTreeMap<String, CodexRuntimeSlot>>>,
     opencode_runs: &Arc<Mutex<BTreeMap<String, OpenCodeRuntimeSlot>>>,
     run_id: &str,
     stop_opencode: bool,
 ) {
+    if let Some(slot) = antigravity_runs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(run_id)
+    {
+        let _ = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
     if let Some(slot) = codex_runs
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1402,5 +1533,113 @@ while IFS= read -r line; do :; done
             );
             registry.clear_runtime(run.id(), false);
         }
+    }
+
+    /// A run whose real Claude child is in a long turn, and that child's pid.
+    fn claude_run_in_a_turn(run_id: &str) -> (RuntimeProviderRun, ProviderRunRuntimeRegistry, u32) {
+        let run = RuntimeProviderRun::new(
+            run_id,
+            &LaunchProviderRequest::new("s", "claude", "claude", "default", "default"),
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::External,
+                process_label: "fixture-pipe".into(),
+                pty_target: None,
+                pty_program: Some("/bin/sh".into()),
+                pty_args: vec!["-c".into(), "while IFS= read -r line; do :; done".into()],
+                pty_env: Default::default(),
+                pty_env_remove: vec![],
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        let mut binding = crate::provider::initialize_claude_runtime(&run).unwrap();
+        crate::provider::claude_runtime::submit_claude_prompt(
+            &run,
+            &mut binding.state,
+            &crate::prompt_assembly::PromptEnvelope::new(
+                "a long turn",
+                "",
+                vec![],
+                crate::prompt_assembly::PromptManifest::current(),
+            ),
+        )
+        .unwrap();
+        let registry = ProviderRunRuntimeRegistry::default();
+        registry.insert_claude_runtime(run.id().into(), binding.state);
+        let pid = registry.claude_process_identities()[0].1.pid;
+        (run, registry, pid)
+    }
+
+    /// Ends the test's Claude child by its exact pid, whatever the test left.
+    struct EndChild(u32);
+    impl Drop for EndChild {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
+                libc::waitpid(self.0 as libc::pid_t, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_claude_turn_handed_over_to_a_hot_reload_outlives_the_runs_retirement() {
+        crate::test_support::isolated_env_test!();
+        let (run, registry, pid) = claude_run_in_a_turn("handed-over-turn");
+        let _end = EndChild(pid);
+
+        // The kernel stops for a prepared hot reload: the run's termination hands the running
+        // turn over, and the actor then clears the run as for any stop.
+        let prepared = crate::hot_reload::PreparedForTests::new();
+        super::super::command_execution::execute_terminate_command(
+            &registry,
+            run.clone(),
+            super::super::RunEnding::HandedOverToReload,
+        )
+        .unwrap();
+        registry.clear_runtime(run.id(), false);
+
+        assert!(
+            registry.claude_owned_processes(run.id()).is_empty(),
+            "the handed-over process is no longer this program's to retire"
+        );
+        assert!(registry.claude_process_identities().is_empty());
+        // A retirement signals within its first polls; the next program adopts this process.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) },
+            0,
+            "the handed-over Claude process keeps running for the next program"
+        );
+        drop(prepared);
+    }
+
+    // Review P1 on #1873: a prepared reload still serves requests for a moment. Deleting an
+    // agent then is a stop, not a handover, so its Claude turn ends with it.
+    #[test]
+    fn an_agent_deleted_while_a_reload_is_prepared_ends_its_claude_turn() {
+        crate::test_support::isolated_env_test!();
+        let (run, registry, pid) = claude_run_in_a_turn("deleted-during-reload");
+        let _end = EndChild(pid);
+
+        let prepared = crate::hot_reload::PreparedForTests::new();
+        super::super::command_execution::execute_terminate_command(
+            &registry,
+            run.clone(),
+            super::super::RunEnding::Ended,
+        )
+        .unwrap();
+        registry.clear_runtime(run.id(), false);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut status = 0;
+        while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the deleted agent's Claude process still runs during the prepared reload"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        drop(prepared);
     }
 }

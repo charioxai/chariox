@@ -1,8 +1,9 @@
 use super::*;
+use crate::runtime::state::agent_lifecycle_runtime::sender_turn_refusal;
 use sha2::{Digest, Sha256};
 
 impl KernelRuntimeState {
-    pub(super) fn handle_get_session_agent_runtime_tool(
+    pub(in crate::runtime::state) fn handle_get_session_agent_runtime_tool(
         &self,
         session: &crate::session::RuntimeSession,
         requester: &crate::agent::AgentInstance,
@@ -31,11 +32,20 @@ impl KernelRuntimeState {
                     || (agent.parent_agent_id() == Some(requester.id())
                         && agent.owner_user_id() == requester.owner_user_id())
                 {
-                    description["jobs"] = serde_json::json!(self
+                    let jobs = self
                         .session_jobs(session.id())
                         .into_iter()
                         .filter(|job| job.agent_id == agent.id())
-                        .collect::<Vec<_>>());
+                        .collect::<Vec<_>>();
+                    let budget = JOB_PAGE_BYTES.saturating_sub(description.to_string().len());
+                    let page = match newest_jobs_page(jobs, args.before.as_deref(), budget) {
+                        Ok(page) => page,
+                        Err(message) => return agent_message_failure(message),
+                    };
+                    description["jobs"] = serde_json::json!(page.jobs);
+                    if let Some(older) = page.older_jobs {
+                        description["older_jobs"] = older.into();
+                    }
                 }
                 crate::transport::runtime_tools::RuntimeToolResult {
                     ok: true,
@@ -233,14 +243,12 @@ impl KernelRuntimeState {
         let Some(sender_prompt_id) =
             self.running_agent_message_sender_prompt(session.id(), sender.id())?
         else {
-            return Ok(agent_message_failure(
-                "sender turn is no longer running; agent message was not sent",
-            ));
+            return Ok(agent_message_failure(sender_turn_refusal(None)));
         };
         if args.origin_prompt_id != sender_prompt_id {
-            return Ok(agent_message_failure(
-                "agent message belongs to a different sender turn; message was not sent",
-            ));
+            return Ok(agent_message_failure(sender_turn_refusal(Some(
+                &sender_prompt_id,
+            ))));
         }
         self.owned
             .ensure_agent_before_deadline(session.id(), target.id())?;
@@ -324,14 +332,10 @@ impl KernelRuntimeState {
                 .provider_runtime_lanes
                 .acquire(&dispatch.provider_run_id)
                 .await;
-            if !self.agent_message_sender_prompt_is_running(
-                session.id(),
-                sender.id(),
-                &sender_prompt_id,
-            )? {
-                return Ok(agent_message_failure(
-                    "sender turn is no longer running; agent message was not sent",
-                ));
+            if let Some(refusal) =
+                self.stale_agent_message_sender(session.id(), sender.id(), &sender_prompt_id)?
+            {
+                return Ok(agent_message_failure(refusal));
             }
             self.enqueue_prompt_dispatch(&dispatch).await?;
             let mut sequence = None;
@@ -398,14 +402,10 @@ impl KernelRuntimeState {
             }
             return Ok(result);
         }
-        if !self.agent_message_sender_prompt_is_running(
-            session.id(),
-            sender.id(),
-            &sender_prompt_id,
-        )? {
-            return Ok(agent_message_failure(
-                "sender turn is no longer running; agent message was not sent",
-            ));
+        if let Some(refusal) =
+            self.stale_agent_message_sender(session.id(), sender.id(), &sender_prompt_id)?
+        {
+            return Ok(agent_message_failure(refusal));
         }
         if let Some(provider_run_id) = self
             .steer_remote_agent_message(session.id(), &prompt, None, false)
@@ -431,14 +431,10 @@ impl KernelRuntimeState {
             }
             return Ok(result);
         }
-        if !self.agent_message_sender_prompt_is_running(
-            session.id(),
-            sender.id(),
-            &sender_prompt_id,
-        )? {
-            return Ok(agent_message_failure(
-                "sender turn is no longer running; agent message was not sent",
-            ));
+        if let Some(refusal) =
+            self.stale_agent_message_sender(session.id(), sender.id(), &sender_prompt_id)?
+        {
+            return Ok(agent_message_failure(refusal));
         }
         let mut submission = self
             .submit_prepared_prompt_with_queue_policy(
@@ -523,7 +519,7 @@ impl KernelRuntimeState {
         Ok(attachment.id().to_string())
     }
 
-    fn running_agent_message_sender_prompt(
+    pub(super) fn running_agent_message_sender_prompt(
         &self,
         session_id: &str,
         sender_id: &str,
@@ -535,6 +531,21 @@ impl KernelRuntimeState {
             .active_prompt_for_agent(&session, sender_id)
             .filter(|prompt| prompt.status() == crate::session::PromptStatus::Running)
             .map(|prompt| prompt.id().to_string()))
+    }
+
+    /// The refusal of a send whose sender turn `prompt_id` no longer runs, naming the turn that
+    /// runs now, if any; `None` while `prompt_id` still runs.
+    fn stale_agent_message_sender(
+        &self,
+        session_id: &str,
+        sender_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        let running = self.running_agent_message_sender_prompt(session_id, sender_id)?;
+        Ok(
+            (running.as_deref() != Some(prompt_id))
+                .then(|| sender_turn_refusal(running.as_deref())),
+        )
     }
 
     pub(super) fn agent_message_sender_prompt_is_running(
@@ -704,5 +715,146 @@ mod identity_tests {
             );
             agents.reverse();
         }
+    }
+}
+
+/// A tool result is cut at 64 KiB (`mcp_server::tool_content`). The job list keeps the whole
+/// status inside it, with room for its `older_jobs` line.
+const JOB_PAGE_BYTES: usize = 64 * 1024 - 512;
+
+/// One page of an agent's jobs, newest first.
+struct JobPage {
+    jobs: Vec<crate::local::JobView>,
+    /// How many older jobs were left out, and the job id that lists them.
+    older_jobs: Option<String>,
+}
+
+/// Row 684: the newest jobs that fit `budget` bytes, starting after `before` (a job id of the
+/// list), so the current job comes first and a long history never hides it.
+fn newest_jobs_page(
+    mut jobs: Vec<crate::local::JobView>,
+    before: Option<&str>,
+    budget: usize,
+) -> Result<JobPage, String> {
+    // The job store lists jobs in no fixed order and start times can tie, so the job id breaks
+    // ties: each read pages the same order and `before` resumes exactly after its job.
+    jobs.sort_by(|a, b| (b.started_at_ms, &b.job_id).cmp(&(a.started_at_ms, &a.job_id)));
+    if let Some(before) = before {
+        let Some(at) = jobs.iter().position(|job| job.job_id == before) else {
+            return Err(format!(
+                "no job `{before}` of this agent: pass the job id an older_jobs line names"
+            ));
+        };
+        jobs.drain(..=at);
+    }
+    let mut used = 2;
+    let mut shown = 0;
+    for job in &jobs {
+        let size = serde_json::to_string(job).map_or(usize::MAX, |text| text.len() + 1);
+        if used + size > budget {
+            break;
+        }
+        used += size;
+        shown += 1;
+    }
+    let omitted = jobs.len() - shown;
+    jobs.truncate(shown);
+    let older_jobs = (omitted > 0).then(|| match jobs.last() {
+        Some(oldest) => format!(
+            "{omitted} older jobs not shown; pass before: \"{}\" to list them",
+            oldest.job_id
+        ),
+        None => format!("{omitted} older jobs not shown: one job alone exceeds this result"),
+    });
+    Ok(JobPage { jobs, older_jobs })
+}
+
+#[cfg(test)]
+mod job_page_tests {
+    fn job(n: u64) -> crate::local::JobView {
+        serde_json::from_value(serde_json::json!({
+            "job_id": format!("job-{n:04}"),
+            "agent_id": "child",
+            "command": format!("build step {n} {}", "x".repeat(400)),
+            "state": if n == 999 { "running" } else { "finished" },
+            "placement": "local",
+            "started_at_ms": 1_000 + n,
+            "machine_label": null, "address": null, "class_id": null, "rate_per_minute": null,
+            "estimate_micros": null, "deleted": false, "result": null, "read_error": null,
+        }))
+        .unwrap()
+    }
+
+    // Row 684: a child whose job history passes the result bound still shows its current job
+    // first, says how many older jobs were left out, and pages back to its first job.
+    #[test]
+    fn a_long_history_shows_the_current_job_first_and_pages_back_to_the_first() {
+        let jobs: Vec<_> = (0..1_000).map(job).collect();
+        let first = super::newest_jobs_page(jobs.clone(), None, super::JOB_PAGE_BYTES).unwrap();
+        assert_eq!(first.jobs[0].job_id, "job-0999");
+        assert_eq!(first.jobs[0].state, "running");
+        assert!(serde_json::to_string(&first.jobs).unwrap().len() <= super::JOB_PAGE_BYTES);
+        let line = first.older_jobs.clone().expect("older jobs are left out");
+        let oldest = &first.jobs.last().unwrap().job_id;
+        assert_eq!(
+            line,
+            format!(
+                "{} older jobs not shown; pass before: \"{oldest}\" to list them",
+                1_000 - first.jobs.len()
+            )
+        );
+
+        let mut seen = first.jobs.len();
+        let mut page = first;
+        while let Some(line) = page.older_jobs.clone() {
+            let before = line.split('"').nth(1).unwrap().to_owned();
+            page = super::newest_jobs_page(jobs.clone(), Some(&before), super::JOB_PAGE_BYTES)
+                .unwrap();
+            assert!(
+                page.jobs[0].started_at_ms
+                    < jobs
+                        .iter()
+                        .find(|job| job.job_id == before)
+                        .unwrap()
+                        .started_at_ms
+            );
+            seen += page.jobs.len();
+        }
+        assert_eq!(seen, 1_000, "every job is listed exactly once");
+        assert_eq!(page.jobs.last().unwrap().job_id, "job-0000");
+        assert!(super::newest_jobs_page(jobs, Some("job-nope"), 100).is_err());
+    }
+
+    // Jobs can share a start time (unreadable summaries all read as zero) and the job store
+    // lists them in no fixed order, so each read may hand the tied rows over differently.
+    #[test]
+    fn tied_start_times_across_a_page_boundary_list_every_job_once_in_any_source_order() {
+        let tied = |n: u64| {
+            let mut job = job(n);
+            job.started_at_ms = 5_000;
+            job
+        };
+        let jobs: Vec<_> = (0..300).map(tied).collect();
+        let mut reversed = jobs.clone();
+        reversed.reverse();
+        let first = super::newest_jobs_page(jobs.clone(), None, super::JOB_PAGE_BYTES).unwrap();
+        assert!(
+            first.jobs.len() < 300,
+            "the tied rows straddle a page boundary"
+        );
+        let mut listed: Vec<_> = first.jobs.iter().map(|job| job.job_id.clone()).collect();
+        let mut page = first;
+        let mut sources = [reversed, jobs].into_iter().cycle();
+        while let Some(line) = page.older_jobs.clone() {
+            let before = line.split('"').nth(1).unwrap().to_owned();
+            let source = sources.next().unwrap();
+            page = super::newest_jobs_page(source, Some(&before), super::JOB_PAGE_BYTES).unwrap();
+            listed.extend(page.jobs.iter().map(|job| job.job_id.clone()));
+        }
+        let mut unique = listed.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), listed.len(), "no job is listed twice");
+        assert_eq!(listed.len(), 300, "every job is listed");
     }
 }

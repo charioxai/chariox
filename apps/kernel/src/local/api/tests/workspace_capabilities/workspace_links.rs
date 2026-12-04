@@ -274,6 +274,7 @@ fn workspace_link_mutations_preserve_spawned_agents_in_session_projection_inner(
             provider: Some("codex".to_string()),
             model: Some("gpt-5.2".to_string()),
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,

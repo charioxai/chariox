@@ -1,6 +1,6 @@
 // Private real kernels, encrypted relay, provider account enrollment and shipped TUI.
 import assert from "node:assert/strict"
-import { spawn, execFileSync } from "node:child_process"
+import { spawn, spawnSync, execFileSync } from "node:child_process"
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync, rmSync } from "node:fs"
 import { createServer, createConnection } from "node:net"
@@ -22,7 +22,7 @@ async function freePort() {
   await new Promise(r => server.close(r))
   return port
 }
-export async function createDrill(flags, { captureLedgers = true, kernelEnvironment = {}, copyClaudeAccount = true } = {}) {
+export async function createDrill(flags, { captureLedgers = true, kernelEnvironment = {}, copyClaudeAccount = true, accounts = true } = {}) {
   const required = key => { assert(flags.get(key), `${key} is required`); return resolve(flags.get(key)) }
   const stateRoot = required("--state-root"), evidence = required("--evidence-dir")
   assert(stateRoot.startsWith("/root/.chariox/dev/"))
@@ -36,25 +36,28 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
   }
   const save = (name, value) => writeFileSync(join(evidence, name), JSON.stringify(value, null, 2))
   const env = { PATH: process.env.PATH, NODE_OPTIONS: "--max-old-space-size=3072", IS_SANDBOX: "1", SHELL: "/bin/bash" }
+  // Each started process runs in its own transient scope (systemd-run --scope execs it in place, so the
+  // handle is the process itself). Cleanup stops the scopes: everything a process left behind ends with
+  // its scope, and no PID is ever signalled from a process listing.
+  const scopes = []
   function start(binary, args, extra, label, cwd) {
     const fd = openSync(join(evidence, `${label}.log`), "a", 0o600)
-    const child = spawn(binary, args, { env: { ...env, ...extra }, cwd, stdio: ["ignore", fd, fd] })
+    const scope = `drill-${process.pid}-${label}-${scopes.length + 1}.scope`
+    const child = spawn("systemd-run", ["--scope", "--quiet", "--collect", "-p", "TimeoutStopSec=5", `--unit=${scope}`, binary, ...args], { env: { ...env, ...extra }, cwd, stdio: ["ignore", fd, fd] })
     assert(Number.isSafeInteger(child.pid) && child.pid > 1)
-    processes.push(child); record("started", { label, pid: child.pid }); return child
+    scopes.push(scope); processes.push(child); record("started", { label, pid: child.pid, scope }); return child
   }
   let cloud, tui
   const cleanup = async () => {
-    const owned = new Set(processes.map(p => p.pid))
-    const parents = execFileSync("ps", ["-eo", "pid=,ppid="]).toString().trim().split("\n").map(line => line.trim().split(/\s+/).map(Number))
-    for (let n = 0; n < parents.length; n++) for (const [pid, parent] of parents) if (owned.has(parent)) owned.add(pid)
-    const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
-    const signal = (pid, value) => { try { process.kill(pid, value) } catch (e) { if (e.code !== "ESRCH") throw e } }
+    // Evidence capture may fail (a full volume, an unreadable ledger); teardown runs anyway.
+    try {
     for (const name of captureLedgers ? ["a", "b"] : []) {
       const db = join(root, name, "chariox/history/operational.db")
       if (existsSync(db)) save(`public-history-${name}.json`, JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", db, "SELECT sequence,session_id,agent_id,kind,text,document_json FROM public_history ORDER BY sequence"]).toString() || "[]"))
       const stateDb = join(root, name, "chariox/state.db")
       if (existsSync(stateDb)) save(`all-inbox-${name}.json`, JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", stateDb, "SELECT payload FROM agent_inbox ORDER BY sequence"]).toString() || "[]").map(r => JSON.parse(r.payload)))
     }
+    } finally {
     if (tui) { await tui.send("exit").catch(() => {}); tui.socket.destroy() }
     for (const c of clients) await c.close().catch(() => {})
     for (const p of processes.toReversed()) {
@@ -63,13 +66,11 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       try { await until(() => p.exitCode !== null || p.signalCode !== null, `exit ${p.pid}`, 15000) }
       catch { p.kill("SIGKILL"); await until(() => p.exitCode !== null || p.signalCode !== null, `kill ${p.pid}`, 5000) }
     }
-    for (const pid of owned) if (Number.isSafeInteger(pid) && pid > 1 && alive(pid)) signal(pid, "SIGTERM")
-    await delay(500)
-    const remaining = [...owned].filter(alive)
-    for (const pid of remaining) if (Number.isSafeInteger(pid) && pid > 1) signal(pid, "SIGKILL")
+    for (const scope of scopes) spawnSync("systemctl", ["stop", scope], { stdio: "ignore" })
     cloud?.closeAllConnections(); cloud?.close()
     rmSync(root, { recursive: true, force: true })
-    record("cleanup", { stateRemoved: !existsSync(root), liveChildren: processes.filter(p => p.exitCode === null && p.signalCode === null).map(p => p.pid) })
+    record("cleanup", { stateRemoved: !existsSync(root), liveChildren: processes.filter(p => p.exitCode === null && p.signalCode === null).map(p => p.pid), liveScopes: scopes.filter(scope => spawnSync("systemctl", ["is-active", "--quiet", scope]).status === 0) })
+    }
   }
   try {
     const secret = randomBytes(32).toString("base64url"), realm = `ao-${randomUUID()}`
@@ -89,7 +90,7 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       const ports = await Promise.all([freePort(), freePort(), freePort(), freePort()])
       const localEnv = { ...env, ...cloudEnv, ...kernelEnvironment, HOME: join(dir,"home"), TMPDIR: join(dir,"tmp"), XDG_CONFIG_HOME: join(dir,"config"), XDG_CACHE_HOME: join(dir,"cache"), XDG_STATE_HOME: join(dir,"state"), CHARIOX_HOME: join(dir,"chariox"), CHARIOX_LOG_DIR: join(dir,"logs"), CHARIOX_SESSION_HISTORY_DIR: join(dir,"history"), CHARIOX_DAEMON_SOCKET: `/var/tmp/aod2/ao-${process.pid}-${name}.sock`, CHARIOX_DAEMON_ALIAS: `ao-${name}`, CHARIOX_MACHINE_ALIAS: `ao-machine-${name}`, CHARIOX_KERNEL_PORT: String(ports[0]), CHARIOX_MCP_PORT: String(ports[1]), CHARIOX_OPENCODE_PORT: String(ports[2]), CHARIOX_CODEX_PORT: String(ports[3]) }
       mkdirSync("/var/tmp/aod2", { recursive: true })
-      start(required("--kernel-binary"), [], localEnv, name)
+      const kernelProcess = start(required("--kernel-binary"), [], localEnv, name)
       const url = `ws://127.0.0.1:${ports[0]}/kernel`, client = new LocalIpcClient(url, { localAuthEnvironment: localEnv, controlRequestRetryDeadlineMs: 1000 })
       clients.push(client)
       const rpc = async request => {
@@ -103,9 +104,11 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       await rpc({ CreateCredentialVault: { origin: { kind: "passphrase", passphrase } } })
       await rpc({ UnlockCredentialVault: { passphrase, duration: { kind: "until_kernel_stops" }, surface: "terminal" } })
       record("kernel-ready", { name, kernel: status.daemon_id })
-      return { dir, env: localEnv, url, client, rpc, status }
+      return { dir, env: localEnv, url, client, rpc, status, passphrase, process: kernelProcess, start: () => start(required("--kernel-binary"), [], localEnv, name) }
     }
     const a = await kernel("a"), b = await kernel("b")
+    // A drill that only needs the two paired kernels (no provider account, no Room) stops here.
+    if (!accounts) return { a, b, root, evidence, record, save, cleanup }
     const provider = flags.get("--provider") ?? "codex", model = provider === "codex" ? "gpt-6-luna" : "claude-haiku-5-5"
     const work = join(a.dir, "work")
     execFileSync("git", ["init", "-q", "-b", "main", work])

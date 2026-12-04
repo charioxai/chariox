@@ -101,7 +101,7 @@ fn append(
         subscription_id: part.id.clone(),
     };
     let (room, agent) = recipient.address();
-    let inserted = tx.execute("INSERT OR IGNORE INTO agent_inbox(room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,?2,?3,?4,?5)", params![room, agent, event.kernel, occurrence, encode(event)?]).map_err(sql)?;
+    let inserted = tx.execute("INSERT OR IGNORE INTO agent_inbox(room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,?2,?3,?4,?5)", params![room, agent, event.kernel, occurrence, stored_event(event)?]).map_err(sql)?;
     if inserted > 0 {
         part.latest = tx
             .last_insert_rowid()
@@ -109,6 +109,50 @@ fn append(
             .map_err(|_| error("invalid inbox sequence"))?;
     }
     Ok(())
+}
+/// An event as its inbox row keeps it. Rows written before local 1023 name the work `task_id`
+/// and its state `task_state` (`done` once finished), and every row keeps that form, so an
+/// unread event reads the same after a hot reload; a reader gets `work_id` and `work_state`.
+pub(super) fn stored_event(event: &OutsideEvent) -> Result<String, DaemonError> {
+    let mut row =
+        serde_json::to_value(event).map_err(|_| error("outside event encoding failed"))?;
+    rename_event_keys(
+        &mut row,
+        ("work_id", "task_id"),
+        ("work_state", "task_state"),
+    );
+    if let Some(state) = row.pointer_mut("/value/task_state") {
+        if state == "completed" {
+            *state = "done".into();
+        }
+    }
+    encode(&row)
+}
+/// A stored event as a reader gets it. The stored `done` reads as finished work as it is.
+pub(super) fn read_event(payload: &str) -> Result<OutsideEvent, DaemonError> {
+    let mut row: serde_json::Value = decode(payload)?;
+    rename_event_keys(
+        &mut row,
+        ("task_id", "work_id"),
+        ("task_state", "work_state"),
+    );
+    serde_json::from_value(row).map_err(|_| error("state corrupt; quarantine required"))
+}
+fn rename_event_keys(
+    row: &mut serde_json::Value,
+    (id_from, id_to): (&str, &str),
+    (state_from, state_to): (&str, &str),
+) {
+    for (object, from, to) in [("refs", id_from, id_to), ("value", state_from, state_to)] {
+        let fields = row
+            .get_mut(object)
+            .and_then(serde_json::Value::as_object_mut);
+        if let Some(fields) = fields {
+            if let Some(value) = fields.remove(from) {
+                fields.insert(to.into(), value);
+            }
+        }
+    }
 }
 fn end(tx: &Transaction<'_>, part: &mut Part, reason: &str) -> Result<(), DaemonError> {
     if part.ended.is_some() {
@@ -659,7 +703,7 @@ impl DurableKernelStateStore {
         let mut events = Vec::new();
         let mut bytes = 0;
         for (cursor, payload) in rows {
-            let mut event: OutsideEvent = decode(&payload)?;
+            let mut event = read_event(&payload)?;
             event.cursor = cursor;
             let length = serde_json::to_vec(&event)
                 .map_err(|_| error("outside event encoding failed"))?

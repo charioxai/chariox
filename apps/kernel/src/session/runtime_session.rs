@@ -167,12 +167,20 @@ pub struct RuntimeSession {
     machine_approval_receipts: Vec<MachineApprovalReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     metaagent_tasks: Vec<MetaagentTask>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    agent_tasks: Arc<Vec<crate::durable_state::agent_lifecycle::AgentTaskExecution>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::durable_state::agent_lifecycle::work_rows"
+    )]
+    agent_work: Arc<Vec<crate::durable_state::agent_lifecycle::AgentTaskExecution>>,
     /// Protocol 460: live sudo windows projected for every client's status row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sudo_windows: Vec<crate::local::KernelSudoTurn>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::durable_state::agent_lifecycle::work_rows"
+    )]
     agent_wakes: Arc<Vec<crate::durable_state::agent_lifecycle::AgentWake>>,
     /// Messages from other agents waiting for their recipients' next turn, projected from the inbox; never stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -228,13 +236,13 @@ impl RuntimeSession {
     pub(crate) fn agent_tasks(
         &self,
     ) -> &[crate::durable_state::agent_lifecycle::AgentTaskExecution] {
-        &self.agent_tasks
+        &self.agent_work
     }
     pub(crate) fn set_agent_tasks(
         &mut self,
         tasks: Vec<crate::durable_state::agent_lifecycle::AgentTaskExecution>,
     ) {
-        self.agent_tasks = Arc::new(
+        self.agent_work = Arc::new(
             tasks
                 .into_iter()
                 .map(|mut task| {
@@ -375,7 +383,7 @@ impl RuntimeSession {
             notification_errors: Vec::new(),
             machine_approval_receipts: Vec::new(),
             metaagent_tasks: Vec::new(),
-            agent_tasks: Arc::default(),
+            agent_work: Arc::default(),
             sudo_windows: Vec::new(),
             agent_wakes: Arc::default(),
             queued_agent_messages: Arc::default(),
@@ -794,7 +802,7 @@ impl RuntimeSession {
 
     /// The agent has armed work to be woken by: a task in a wait, or a timer or watched source it keeps.
     pub fn agent_is_waiting(&self, agent_id: &str) -> bool {
-        self.agent_tasks.iter().any(|task| {
+        self.agent_work.iter().any(|task| {
             task.agent_id == agent_id
                 && task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
                 && task.wait.is_some()

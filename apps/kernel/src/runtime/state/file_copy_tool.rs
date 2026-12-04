@@ -199,6 +199,12 @@ impl LeasedWorkspace<'_> {
                     "The leased agent's kernel refused the copy: {message}"
                 )))
             }
+            Err(error) if crate::transport::relay_client::peer_reply_unreadable(&error) => {
+                Err(LinkError::Refused(crate::machine_files::unreadable_answer(
+                    "The leased agent's kernel",
+                    &error,
+                )))
+            }
             Err(error) => Err(LinkError::Offline(error.to_string())),
         }
     }

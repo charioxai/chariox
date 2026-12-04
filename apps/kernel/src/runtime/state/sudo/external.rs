@@ -293,6 +293,7 @@ pub(super) fn remote_requester_projection(remote: &RemoteRequester) -> KernelAcc
             ("claude", KernelAccessProviderHarness::Claude),
             ("codex", KernelAccessProviderHarness::Codex),
             ("opencode", KernelAccessProviderHarness::Opencode),
+            ("antigravity", KernelAccessProviderHarness::Antigravity),
         ]
         .into_iter()
         .find_map(|(name, kind)| harness.contains(name).then_some(kind)),

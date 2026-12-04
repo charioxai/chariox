@@ -149,7 +149,7 @@ pub enum LocalDaemonRequest {
     ListSessions(ListSessionsRequest),
     ResolveSession(ResolveSessionRequest),
     GetSessionState(GetSessionStateRequest),
-    ListFinishedRoomTasks(ListFinishedRoomTasksRequest),
+    ListFinishedRoomWork(ListFinishedRoomWorkRequest),
     GetMachineRoomResources(GetMachineRoomResourcesRequest),
     GetRoomEnvironmentState(GetRoomEnvironmentStateRequest),
     PrepareBrowserImport(PrepareBrowserImportRequest),
@@ -389,6 +389,8 @@ pub enum LocalDaemonRequest {
     ResendTriggerDelivery(ResendTriggerDeliveryRequest),
     CompletePrompt(CompletePromptRequest),
     CancelActivePrompt(CancelActivePromptRequest),
+    /// Local 1023 (row 816): agents and people see work, not tasks.
+    #[serde(rename = "CancelAgentWork")]
     CancelAgentTask(CancelAgentTaskRequest),
     CancelAgentWake(CancelAgentWakeRequest),
     CancelAgentWait(CancelAgentWaitRequest),

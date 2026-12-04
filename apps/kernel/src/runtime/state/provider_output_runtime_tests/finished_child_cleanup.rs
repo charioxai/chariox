@@ -44,7 +44,7 @@ async fn parent_waits_and_child_finishes(team: &Family) -> (String, u64) {
         team,
         "chariox.events.subscribe",
         serde_json::json!({
-            "task_id": parent_task.task_id,
+            "work_id": parent_task.task_id,
             "origin_prompt_id": parent_task.prompt_id,
             "source_id": kid.child,
             "obligation_id": parent_task.obligations[0].id,
@@ -60,7 +60,7 @@ async fn parent_waits_and_child_finishes(team: &Family) -> (String, u64) {
         team,
         "chariox.events.yield",
         serde_json::json!({
-            "task_id": parent_task.task_id,
+            "work_id": parent_task.task_id,
             "origin_prompt_id": parent_task.prompt_id,
             "registration_ids": [registration],
             "inbox_cursor": 0,
@@ -148,6 +148,7 @@ async fn ack(team: &Family, sequence: u64, handled: bool) {
         .ack_agent_inbox(
             &team.room,
             &team.parent,
+            None,
             &serde_json::json!({"sequence": sequence, "handled": handled}),
             crate::session::unix_epoch_ms(),
         )
@@ -183,7 +184,7 @@ fn blocked_cards(team: &Family) -> Vec<String> {
         .active_interactions()
         .iter()
         .map(|interaction| interaction.id().to_owned())
-        .filter(|id| id.starts_with("task-blocked-"))
+        .filter(|id| id.starts_with("work-blocked-"))
         .collect()
 }
 

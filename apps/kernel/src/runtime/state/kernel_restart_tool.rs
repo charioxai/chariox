@@ -96,7 +96,12 @@ impl KernelRuntimeState {
             let grant = OriginGrant::new((**router).clone(), reach.origin(), &kernel);
             return restart_through(&grant, &kernel, command_id).await;
         }
-        crate::hot_reload::request_restart()
+        let requester = format!(
+            "agent {} (provider run {})",
+            run.agent_instance_id().unwrap_or("(unknown)"),
+            run.id()
+        );
+        crate::hot_reload::request_restart(requester)
             .await
             .map_err(|reason| restart_refused(&reason))?;
         Ok(RuntimeToolResult {

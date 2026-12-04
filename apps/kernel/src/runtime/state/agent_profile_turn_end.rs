@@ -1,5 +1,6 @@
 //! Persist the next provider profile while leaving the active turn's profile alone.
 
+use super::agent_model_resolution::CatalogWait;
 use super::agent_profile_owned_state::{AgentProfileSelections, ValidatedAgentProfile};
 use super::*;
 use crate::agent::{AgentInstance, PendingAgentProfile};
@@ -64,7 +65,8 @@ impl KernelRuntimeState {
         if original.remote_execution().is_some() {
             return Err(DaemonError::LocalTransport {
                 operation: "defer agent profile update",
-                message: "Use the ordinary profile update for an agent running on a leased kernel."
+                // The worker owns a leased agent's turn: the home cannot hold a change for its end.
+                message: "An agent running on a leased kernel cannot keep a change for its turn end. Run the command again without --at-turn-end to change it now, or once its turn has ended."
                     .to_string(),
             });
         }
@@ -73,13 +75,20 @@ impl KernelRuntimeState {
         };
         let target = validate(selections.clone())?;
         let selections = self
-            .resolve_updated_agent_selection(caller_user_id, original, &target, selections)
+            .resolve_updated_agent_selection(
+                caller_user_id,
+                original,
+                &target,
+                selections,
+                CatalogWait::HeldOnly,
+            )
             .await?;
         let ValidatedAgentProfile {
             provider,
             account_profile,
             model,
             effort,
+            service_tier,
             ..
         } = validate(selections)?;
         let pending = PendingAgentProfile {
@@ -87,6 +96,7 @@ impl KernelRuntimeState {
             account_profile,
             model,
             effort,
+            service_tier,
         };
         let staged = owned
             .prompt_state_owner
@@ -99,6 +109,7 @@ impl KernelRuntimeState {
                 let requested_matches = pending.provider == current.provider()
                     && pending.model.as_deref() == current.model()
                     && pending.effort.as_deref() == current.effort()
+                    && pending.service_tier.as_deref() == current.service_tier()
                     && pending.account_profile == current.provider_account_profile();
                 let mut updated = current.clone();
                 updated.set_pending_profile((!requested_matches).then_some(pending));
@@ -119,6 +130,7 @@ impl KernelRuntimeState {
         next.set_account_profile(Some(pending.account_profile.clone()));
         next.set_model(pending.model.clone());
         next.set_effort(pending.effort.clone());
+        next.set_service_tier(pending.service_tier.clone());
         let changes = owned
             .agent_settings_view(&current)?
             .changes_to(&owned.agent_settings_view(&next)?);
@@ -205,6 +217,7 @@ impl KernelRuntimeOwnedState {
                 current.set_account_profile(Some(pending.account_profile.clone()));
                 current.set_model(pending.model.clone());
                 current.set_effort(pending.effort.clone());
+                current.set_service_tier(pending.service_tier.clone());
                 current.set_provider_resume_state(resume);
                 current.set_pending_profile(None);
                 self.persist_agent_profile_record(&current)?;

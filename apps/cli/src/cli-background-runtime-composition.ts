@@ -760,7 +760,7 @@ export function createCliBackgroundRuntimeComposition(deps: CliBackgroundRuntime
       deps.setWorkingAnimationFrame((value: number) => value + 1)
     },
     sessionStatusMode: deps.sessionStatusMode,
-    hasWaitingDeadline: () => deps.sessionState().agent_tasks?.some((task: { state: string }) => task.state === "waiting") ?? false,
+    hasWaitingDeadline: () => deps.sessionState().agent_work?.some((task: { state: string }) => task.state === "waiting") ?? false,
     hasGoalClock: () => sessionHasActiveGoalClock(deps.sessionState()),
     splitAgentResponseMode: deps.splitAgentResponseMode,
     updateSessionChrome: deps.updateSessionChrome,

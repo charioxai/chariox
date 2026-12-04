@@ -1,14 +1,19 @@
 use super::*;
+use base64::Engine as _;
 
 struct AgentRoom {
     session_id: String,
+    owner_user_id: String,
+    workspace: std::path::PathBuf,
     agent_id: String,
+    run_id: String,
     attachment_id: String,
     credential: String,
 }
 
 struct AgentCliKernel {
     app: Arc<Mutex<DaemonApp>>,
+    router: Arc<CommandRouter>,
     address: std::net::SocketAddr,
     shutdown: oneshot::Sender<()>,
     server: JoinHandle<Result<(), DaemonError>>,
@@ -18,12 +23,16 @@ struct AgentCliKernel {
 
 impl AgentCliKernel {
     fn start() -> Self {
+        Self::start_with(true)
+    }
+
+    fn start_with(room_agent_tools: bool) -> Self {
         let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let mcp_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let mut config = daemon_config_for_runtime_mcp_listener(&mcp_listener);
         config.kernel_websocket_port = address.port();
-        config.room_agent_tools = true;
+        config.room_agent_tools = room_agent_tools;
         let mut app = DaemonApp::bootstrap(config).unwrap();
 
         let worktree = crate::test_support::TestWorktree::new("agent-cli-rooms");
@@ -61,7 +70,10 @@ impl AgentCliKernel {
             assert!(!serde_json::to_string(&run).unwrap().contains(&credential));
             rooms.push(AgentRoom {
                 session_id: session.id().to_string(),
+                owner_user_id: session.owner_user_id().to_string(),
+                workspace: session.worktree_id().into(),
                 agent_id: agent.id().to_string(),
+                run_id: run.id().to_string(),
                 attachment_id: attachment.id().to_string(),
                 credential,
             });
@@ -73,11 +85,15 @@ impl AgentCliKernel {
         );
 
         let app = Arc::new(Mutex::new(app));
-        let (shutdown, shutdown_rx) = oneshot::channel();
-        let server = tokio::spawn(run_kernel_websocket_server_on_listeners_with_auth(
+        let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
             app.clone(),
-            listener,
-            mcp_listener,
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ));
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let server = tokio::spawn(run_kernel_websocket_server_with_bound_listeners(
+            router.clone(),
+            adopt_std_listener(listener, "kernel websocket").unwrap(),
+            adopt_std_listener(mcp_listener, "runtime mcp").unwrap(),
             KernelLocalAuth::HostToken(Arc::from("synthetic-controller-auth")),
             async {
                 let _ = shutdown_rx.await;
@@ -85,6 +101,7 @@ impl AgentCliKernel {
         ));
         Self {
             app,
+            router,
             address,
             shutdown,
             server,
@@ -97,14 +114,108 @@ impl AgentCliKernel {
         &self,
         room: &AgentRoom,
     ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+        self.upgrade_with(&room.credential)
+    }
+
+    fn upgrade_with(
+        &self,
+        credential: &str,
+    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
         let mut request = format!("ws://{}", self.address)
             .into_client_request()
             .unwrap();
         request.headers_mut().insert(
             AUTHORIZATION,
-            format!("Bearer {}", room.credential).parse().unwrap(),
+            format!("Bearer {credential}").parse().unwrap(),
         );
         request
+    }
+
+    /// A job running `script` in the Room, opened the way `chariox.jobs.run` opens
+    /// an agent's job (`started_by`: the agent and the run that accepted the job) and
+    /// a target kernel opens a job another kernel placed on it (no agent of this kernel).
+    fn open_job(&self, room: &AgentRoom, started_by: Option<(&str, &str)>, script: &str) -> String {
+        let state = self.router.runtime_state();
+        let execs = state.room_execs();
+        let argv = vec!["/bin/sh".to_string(), "-c".into(), script.into()];
+        let exec_id = execs
+            .open_job_as(
+                &room.session_id,
+                &room.owner_user_id,
+                &room.workspace,
+                &argv,
+                &crate::local::JobNeeds::default(),
+                Some(state.clone()),
+                started_by.map(|(agent, _)| agent.to_string()),
+                started_by.map(|(_, run)| run.to_string()),
+            )
+            .unwrap();
+        let input = serde_json::json!({"argv": argv, "env": {}, "job_id": "job-agent-cli"})
+            .to_string()
+            + "\n";
+        let next = execs
+            .write(
+                &room.session_id,
+                &exec_id,
+                0,
+                &base64::engine::general_purpose::STANDARD.encode(input),
+            )
+            .unwrap();
+        execs.close_stdin(&room.session_id, &exec_id, next).unwrap();
+        exec_id
+    }
+
+    /// What the job printed before `JOB_ENV_END`, read as `env` output, and the
+    /// output cursor to read on from.
+    async fn job_environment(
+        &self,
+        room: &AgentRoom,
+        exec_id: &str,
+    ) -> (std::collections::BTreeMap<String, String>, u64) {
+        let (printed, cursor) = self.job_printed(room, exec_id, 0).await;
+        let environment = printed
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        (environment, cursor)
+    }
+
+    /// What the job printed from `cursor` on, up to its next `JOB_ENV_END` line, and the
+    /// output cursor after that line's read.
+    async fn job_printed(&self, room: &AgentRoom, exec_id: &str, cursor: u64) -> (String, u64) {
+        let execs = self.router.runtime_state().room_execs().clone();
+        let (mut cursor, mut stdout, mut stderr) = (cursor, Vec::new(), Vec::new());
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let page = execs
+                    .read(&room.session_id, exec_id, cursor, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                for chunk in page.chunks {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(chunk.data_base64)
+                        .unwrap();
+                    match chunk.stream {
+                        crate::room_exec::ExecStream::Stdout => stdout.extend(bytes),
+                        crate::room_exec::ExecStream::Stderr => stderr.extend(bytes),
+                    }
+                }
+                cursor = page.next_cursor;
+                let text = String::from_utf8_lossy(&stdout).into_owned();
+                if let Some((printed, _)) = text.split_once("JOB_ENV_END\n") {
+                    return (printed.to_string(), cursor);
+                }
+                if let Some(outcome) = page.outcome {
+                    panic!(
+                        "the job ended ({outcome:?}) before printing JOB_ENV_END: {}",
+                        String::from_utf8_lossy(&stderr)
+                    );
+                }
+            }
+        })
+        .await
+        .expect("the job printed up to JOB_ENV_END")
     }
 
     async fn stop(self) {
@@ -223,6 +334,1061 @@ async fn agent_cli_credentials_expire_an_idle_subscription_when_the_run_ends() {
     })
     .await
     .expect("an ended run must lose its idle subscription without another request");
+    kernel.stop().await;
+}
+
+/// Row 614: a job the agent starts reaches its kernel exactly like the agent's
+/// own shell: the run's endpoint and credential are in the job's environment,
+/// the kernel admits them, and they stop working when the run ends.
+#[tokio::test]
+async fn a_job_the_agent_starts_reaches_the_kernel_with_its_runs_credential() {
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "env; echo JOB_ENV_END",
+    );
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    assert_eq!(
+        environment.get("CHARIOX_KERNEL_URL"),
+        Some(&format!("ws://{}", kernel.address))
+    );
+    let credential = environment
+        .get("CHARIOX_AGENT_CLI_TOKEN")
+        .expect("the job must receive its agent's CLI credential");
+    assert!(
+        *credential == room.credential,
+        "the job must speak with its agent run's own credential"
+    );
+    let (mut socket, _) = connect_async(kernel.upgrade_with(credential))
+        .await
+        .expect("the job's credential is admitted");
+    let own = request(
+        &mut socket,
+        serde_json::json!({"type": "request", "request": {
+            "GetSessionState": {"session_id": room.session_id},
+        }}),
+    )
+    .await;
+    assert!(
+        own["error"].is_null(),
+        "own Room request denied: {}",
+        own["error"]
+    );
+    socket.close(None).await.unwrap();
+
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    assert_unauthorized(
+        connect_async(kernel.upgrade_with(credential))
+            .await
+            .expect_err("the job's credential must end with its agent's run"),
+    );
+    kernel.stop().await;
+}
+
+/// Row 614: a job another kernel placed here names no agent of this kernel, so no
+/// run credential stands behind it. This kernel signs a credential of the job's own
+/// exec with its own key: it admits it while the exec runs, only for the job's
+/// Room (with or without Room agent tools), and refuses it, closing its
+/// connection, once the exec ended.
+#[tokio::test]
+async fn a_placed_job_gets_a_credential_of_its_own_exec_for_its_room_while_it_runs() {
+    // Not only the Room fences of agents (Room agent tools) hold it to its Room.
+    for room_agent_tools in [false, true] {
+        let kernel = AgentCliKernel::start_with(room_agent_tools);
+        let (room, other) = (&kernel.rooms[0], &kernel.rooms[1]);
+        let exec_id = kernel.open_job(room, None, "env; echo JOB_ENV_END; exec sleep 60");
+        let (environment, mut cursor) = kernel.job_environment(room, &exec_id).await;
+        assert_eq!(
+            environment.get("CHARIOX_KERNEL_URL"),
+            Some(&format!("ws://{}", kernel.address))
+        );
+        let credential = environment
+            .get("CHARIOX_AGENT_CLI_TOKEN")
+            .expect("a placed job must receive a credential of this kernel");
+        assert!(
+            kernel
+                .rooms
+                .iter()
+                .all(|room| *credential != room.credential),
+            "a placed job must not speak with an agent run's credential"
+        );
+        let (mut socket, _) = connect_async(kernel.upgrade_with(credential))
+            .await
+            .expect("the placed job's credential is admitted while the job runs");
+        let status = request(
+            &mut socket,
+            serde_json::json!({"type": "request", "request": {"RelayStatus": {}}}),
+        )
+        .await;
+        assert!(
+            status["error"].is_null(),
+            "RelayStatus refused: {}",
+            status["error"]
+        );
+        let own = request(
+            &mut socket,
+            serde_json::json!({"type": "request", "request": {
+                "GetSessionState": {"session_id": room.session_id},
+            }}),
+        )
+        .await;
+        assert!(
+            own["error"].is_null(),
+            "own Room request denied: {}",
+            own["error"]
+        );
+        let elsewhere = request(
+            &mut socket,
+            serde_json::json!({"type": "request", "request": {
+                "GetSessionState": {"session_id": other.session_id},
+            }}),
+        )
+        .await;
+        assert_eq!(
+            elsewhere["error"]["code"], "kernel_access_denied",
+            "room agent tools {room_agent_tools}: another Room's state: {elsewhere}"
+        );
+        let by_reference = request(
+            &mut socket,
+            serde_json::json!({"type": "request", "request": {
+                "ResolveSession": {"session_ref": other.session_id, "workspace_id": null},
+            }}),
+        )
+        .await;
+        assert_eq!(
+            by_reference["error"]["code"], "kernel_access_denied",
+            "room agent tools {room_agent_tools}: another Room by reference: {by_reference}"
+        );
+        // Every form of the Room list would show the owner's other Rooms too.
+        for listing in [
+            serde_json::json!({"ListSessions": null}),
+            serde_json::json!({"ListRoomListSessions": {"cursor": null, "limit": null}}),
+            serde_json::json!({"GetRoomListSnapshot": null}),
+        ] {
+            let listed = request(
+                &mut socket,
+                serde_json::json!({"type": "request", "request": listing}),
+            )
+            .await;
+            assert_eq!(
+                listed["error"]["code"], "kernel_access_denied",
+                "room agent tools {room_agent_tools}: the Room list as {listing}: {listed}"
+            );
+        }
+        // A recall that names no Room searches every Room's history; one in its Room is its own.
+        for recall in [
+            serde_json::json!({"QueryRecall": {}}),
+            serde_json::json!({"SearchRecall": {"query": "deploy"}}),
+            serde_json::json!({"SemanticSearchRecall": {"query": "deploy"}}),
+            // Agent mode's Room picks the agent that searches; its candidates span every Room.
+            serde_json::json!({"SemanticSearchRecall": {
+                "query": "deploy", "mode": "agent", "session_id": room.session_id,
+            }}),
+            // The same search run directly as an agent utility: its Room picks the agent,
+            // its input scopes the candidates (every Room, or the one it names).
+            semantic_recall_utility(room, None),
+            semantic_recall_utility(room, Some(&other.session_id)),
+        ] {
+            let recalled = request(
+                &mut socket,
+                serde_json::json!({"type": "request", "request": recall}),
+            )
+            .await;
+            assert_eq!(
+                recalled["error"]["code"], "kernel_access_denied",
+                "room agent tools {room_agent_tools}: recall across Rooms as {recall}: {recalled}"
+            );
+        }
+        let own_recall = request(
+            &mut socket,
+            serde_json::json!({"type": "request", "request": {
+                "QueryRecall": {"session_id": room.session_id},
+            }}),
+        )
+        .await;
+        assert!(
+            own_recall["error"].is_null(),
+            "room agent tools {room_agent_tools}: recall in its own Room: {own_recall}"
+        );
+
+        let mut forged = credential.clone();
+        forged.push('x');
+        assert_unauthorized(
+            connect_async(kernel.upgrade_with(&forged))
+                .await
+                .expect_err("a forged job credential must be refused"),
+        );
+
+        let execs = kernel.router.runtime_state().room_execs().clone();
+        execs.cancel(&room.session_id, &exec_id).unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let page = execs
+                    .read(&room.session_id, &exec_id, cursor, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                cursor = page.next_cursor;
+                if page.outcome.is_some() {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the canceled job ends");
+        assert_unauthorized(
+            connect_async(kernel.upgrade_with(credential))
+                .await
+                .expect_err("an ended job's credential must be refused"),
+        );
+        timeout(Duration::from_secs(3), async {
+            while let Some(Ok(message)) = socket.next().await {
+                if matches!(message, Message::Close(_)) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("an ended job must lose its open connection");
+        kernel.stop().await;
+    }
+}
+
+/// A direct semantic recall utility run by the Room's agent, its candidates scoped to
+/// `candidates_room` (every Room when `None`).
+fn semantic_recall_utility(room: &AgentRoom, candidates_room: Option<&str>) -> serde_json::Value {
+    serde_json::json!({"RunAgentUtility": {
+        "session_id": room.session_id,
+        "agent_id": room.agent_id,
+        "kind": "SemanticRecallSearch",
+        "input": {"SemanticRecallSearch": {"query": "deploy", "session_id": candidates_room}},
+    }})
+}
+
+/// Row 614: a job belongs to the run that accepted it. One that waited to start while
+/// its agent's run ended and the agent ran again starts with no credential, never
+/// the newer run's: the newer run did not start it.
+#[tokio::test]
+async fn a_job_that_starts_after_its_run_was_replaced_gets_no_credential() {
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let replacement = {
+        let mut app = kernel.app.lock().await;
+        app.end_agent_provider_run(&room.session_id, &room.agent_id)
+            .unwrap();
+        app.launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                &room.session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "terminal-echo-a",
+            )
+            .with_agent_id(&room.agent_id),
+        )
+        .unwrap()
+    };
+    let replacement_credential = replacement
+        .process_environment()
+        .get("CHARIOX_AGENT_CLI_TOKEN")
+        .expect("the replacement run has its own credential")
+        .clone();
+
+    // Accepted under the first run, started now that the replacement runs.
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "env; echo JOB_ENV_END",
+    );
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    assert_eq!(
+        environment.get("CHARIOX_KERNEL_JOB").map(String::as_str),
+        Some("1")
+    );
+    assert!(
+        environment.get("CHARIOX_AGENT_CLI_TOKEN") != Some(&replacement_credential),
+        "a job must never get the credential of a run that did not start it"
+    );
+    assert!(!environment.contains_key("CHARIOX_AGENT_CLI_TOKEN"));
+    assert!(!environment.contains_key("CHARIOX_KERNEL_URL"));
+
+    // A job the replacement run accepts speaks with that run's credential.
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), replacement.id())),
+        "env; echo JOB_ENV_END",
+    );
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    assert!(environment.get("CHARIOX_AGENT_CLI_TOKEN") == Some(&replacement_credential));
+    kernel.stop().await;
+}
+
+/// Row 614: an agent's job has what the agent's shell has for `chariox`: besides the
+/// endpoint and credential, the command (`CHARIOX_CLI`) and the local access socket
+/// (`CHARIOX_DAEMON_SOCKET`) that `chariox access` uses, reachable inside the job.
+#[tokio::test]
+async fn an_agents_job_gets_the_command_and_access_socket_of_the_agents_shell() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _environment = crate::env_lock::lock();
+    let folder = std::env::temp_dir().join(format!("job-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let cli = folder.join("chariox");
+    std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let previous = std::env::var_os("CHARIOX_CLI_BIN");
+    std::env::set_var("CHARIOX_CLI_BIN", &cli);
+    let command = cli.canonicalize().unwrap();
+
+    let kernel = AgentCliKernel::start();
+    let socket = kernel.router.kernel_local_socket_path();
+    timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the kernel serves its local access socket");
+    let room = &kernel.rooms[0];
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "env; test -S \"$CHARIOX_DAEMON_SOCKET\" && echo SOCKET_REACHABLE=yes; echo JOB_ENV_END",
+    );
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    kernel.stop().await;
+    match previous {
+        Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
+        None => std::env::remove_var("CHARIOX_CLI_BIN"),
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(environment.contains_key("CHARIOX_AGENT_CLI_TOKEN"));
+    assert_eq!(
+        environment.get("CHARIOX_CLI").map(PathBuf::from),
+        Some(command),
+        "the job names the agent's chariox command"
+    );
+    assert_eq!(
+        environment.get("CHARIOX_DAEMON_SOCKET").map(String::as_str),
+        Some(socket.display().to_string().as_str()),
+        "the job names the agent's local access socket"
+    );
+    assert_eq!(
+        environment.get("SOCKET_REACHABLE").map(String::as_str),
+        Some("yes"),
+        "the local access socket is reachable inside the job"
+    );
+}
+
+/// What `chariox access status` sends, from inside a job: one `GetKernelAccessStatus`
+/// on the local access socket the job names, printed as `<label>=<response frame>`. The job
+/// asks once at start and once more after the test creates `run-ended` in its folder.
+const ASK_ACCESS_STATUS: &str = r#"
+import base64, json, os, socket, struct, time
+
+def ask():
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(os.environ["CHARIOX_DAEMON_SOCKET"])
+    key = base64.b64encode(os.urandom(16))
+    s.sendall(b"GET /kernel HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+              b"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + b"\r\n\r\n")
+    data = b""
+    while b"\r\n\r\n" not in data:
+        data += s.recv(4096)
+    data = data.split(b"\r\n\r\n", 1)[1]
+    body = json.dumps({"type": "request", "request_id": "status",
+                       "request": {"GetKernelAccessStatus": {}}}).encode()
+    mask = os.urandom(4)
+    length = bytes([0x80 | len(body)]) if len(body) < 126 else bytes([0x80 | 126]) + struct.pack(">H", len(body))
+    s.sendall(bytes([0x81]) + length + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(body)))
+    while True:
+        while len(data) < 2:
+            data += s.recv(4096)
+        size, start = data[1] & 0x7F, 2
+        if size == 126:
+            while len(data) < 4:
+                data += s.recv(4096)
+            size, start = struct.unpack(">H", data[2:4])[0], 4
+        elif size == 127:
+            while len(data) < 10:
+                data += s.recv(4096)
+            size, start = struct.unpack(">Q", data[2:10])[0], 10
+        while len(data) < start + size:
+            data += s.recv(4096)
+        opcode, payload, data = data[0] & 0x0F, data[start:start + size], data[start + size:]
+        if opcode == 1:
+            frame = json.loads(payload)
+            if frame.get("request_id") == "status":
+                s.close()
+                return frame
+
+print("LIVE=" + json.dumps(ask()), flush=True)
+print("JOB_ENV_END", flush=True)
+while not os.path.exists("run-ended"):
+    time.sleep(0.05)
+print("ENDED=" + json.dumps(ask()), flush=True)
+print("JOB_ENV_END", flush=True)
+"#;
+
+/// Row 614: an agent's job asks `chariox access status` as the run that started it. The
+/// kernel starts the job as its own child, outside the run's process tree, so only the
+/// kernel's record of the job ties the asking process to that run. Once the run ends,
+/// the job speaks for no agent run and is refused like any other kernel child.
+#[tokio::test]
+async fn an_agents_job_asks_for_its_kernel_access_as_the_run_that_started_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // The job names the access socket only beside an installed `chariox`, as the shell does.
+    let _environment = crate::env_lock::lock();
+    let folder = std::env::temp_dir().join(format!("job-access-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let cli = folder.join("chariox");
+    std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let previous = std::env::var_os("CHARIOX_CLI_BIN");
+    std::env::set_var("CHARIOX_CLI_BIN", &cli);
+
+    let kernel = AgentCliKernel::start();
+    let socket = kernel.router.kernel_local_socket_path();
+    timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the kernel serves its local access socket");
+    let room = &kernel.rooms[0];
+    std::fs::write(room.workspace.join("ask-access.py"), ASK_ACCESS_STATUS).unwrap();
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "python3 ask-access.py",
+    );
+
+    let (printed, cursor) = kernel.job_printed(room, &exec_id, 0).await;
+    let live: Value = serde_json::from_str(printed.trim().strip_prefix("LIVE=").unwrap()).unwrap();
+    assert!(
+        live["error"].is_null(),
+        "a job of a live run is that run's process: {live}"
+    );
+    let status = &live["response"]["KernelAccessStatus"]["status"];
+    assert_eq!(status["state"], "not_requested", "{live}");
+    // The holder the kernel names is the job's own process.
+    let holder = status["holder_pid"].as_u64().unwrap() as u32;
+    let (holder, _) = crate::runtime::kernel_access::process::inspect(holder).unwrap();
+    assert_eq!(
+        kernel
+            .router
+            .runtime_state()
+            .room_execs()
+            .running_job_rooted_at(&holder)
+            .map(|job| job.exec_id),
+        Some(exec_id.clone())
+    );
+
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    std::fs::write(room.workspace.join("run-ended"), "").unwrap();
+    let (printed, _) = kernel.job_printed(room, &exec_id, cursor).await;
+    let ended: Value =
+        serde_json::from_str(printed.trim().strip_prefix("ENDED=").unwrap()).unwrap();
+    assert_eq!(
+        ended["error"]["code"], "kernel_access_agent_unavailable",
+        "a job whose run ended speaks for no agent: {ended}"
+    );
+    kernel.stop().await;
+    match previous {
+        Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
+        None => std::env::remove_var("CHARIOX_CLI_BIN"),
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Row 614: a job's local access grant serves its open connections only while the run
+/// that started the job is live. The job outlives that run, so the connection's delivery
+/// check asks about the run, as a fresh request's admission does, not only whether the
+/// grant's holder is still there.
+#[tokio::test]
+async fn a_jobs_bound_delivery_ends_with_the_run_that_started_it() {
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        // `true` keeps the shell from replacing itself with `sleep`, so the job's process
+        // keeps one executable once its wrapper has started the command.
+        "echo JOB_ENV_END; sleep 60; true",
+    );
+    kernel.job_printed(room, &exec_id, 0).await;
+    let state = kernel.router.runtime_state();
+    let root = state
+        .room_execs()
+        .job_root(&exec_id)
+        .expect("the kernel knows the job's own process");
+    // The root was recorded before the wrapper replaced itself with the job's shell; a
+    // connection's peer is the process as it is now, so the test reads it after the marker.
+    let (job, _) = crate::runtime::kernel_access::process::inspect(root.pid)
+        .expect("the job's shell is running");
+    assert_eq!(
+        (job.pid, job.uid, job.start),
+        (root.pid, root.uid, root.start),
+        "the same process the kernel recorded as the job's root"
+    );
+    let grant = state.insert_access_grant_held_by_for_test(job.clone(), "owner");
+    let bound = std::sync::Mutex::new(Some(grant));
+    assert!(
+        crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), &bound),
+        "a job of a live run keeps its grant's deliveries"
+    );
+
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    assert!(
+        !crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), &bound),
+        "a job whose run ended gets no more deliveries on its grant"
+    );
+    kernel.stop().await;
+}
+
+/// A `chariox` installed in a folder of its own and named by `CHARIOX_CLI_BIN`: a job names
+/// the access socket only beside an installed CLI, as the shell does. Dropping the guard
+/// removes the folder and restores the variable, also when the test fails. The caller holds
+/// the environment lock for the guard's whole life.
+struct InstalledCli {
+    _folder: crate::test_temp_dir::TestTempDir,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl InstalledCli {
+    fn install() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = crate::test_temp_dir::TestTempDir::new("job-cli");
+        let cli = folder.join("chariox");
+        std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let previous = std::env::var_os("CHARIOX_CLI_BIN");
+        std::env::set_var("CHARIOX_CLI_BIN", &cli);
+        Self {
+            _folder: folder,
+            previous,
+        }
+    }
+}
+
+impl Drop for InstalledCli {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
+            None => std::env::remove_var("CHARIOX_CLI_BIN"),
+        }
+    }
+}
+
+/// A job's outside-events client on the access socket the job names: once the test creates
+/// `granted` it follows the session named by its first argument and prints that answer.
+/// Then it starts a wait and prints the wait's answer, or with `no-wait` it waits for
+/// nothing, and finally prints whether the kernel closed the connection.
+const WAIT_PAST_THE_RUN: &str = r#"
+import base64, json, os, socket, struct, sys, time
+
+def frame(s, data):
+    while True:
+        while len(data) < 2:
+            more = s.recv(4096)
+            if not more:
+                raise EOFError
+            data += more
+        size, start = data[1] & 0x7F, 2
+        if size == 126:
+            start = 4
+        elif size == 127:
+            start = 10
+        while len(data) < start:
+            more = s.recv(4096)
+            if not more:
+                raise EOFError
+            data += more
+        if size == 126:
+            size = struct.unpack(">H", data[2:4])[0]
+        elif size == 127:
+            size = struct.unpack(">Q", data[2:10])[0]
+        while len(data) < start + size:
+            more = s.recv(4096)
+            if not more:
+                raise EOFError
+            data += more
+        opcode, payload, data = data[0] & 0x0F, data[start:start + size], data[start + size:]
+        if opcode == 8:
+            raise EOFError
+        if opcode == 1:
+            return json.loads(payload), data
+
+def answer(s, data, request_id):
+    while True:
+        message, data = frame(s, data)
+        if message.get("request_id") == request_id:
+            return message, data
+
+def send(s, request_id, request):
+    body = json.dumps({"type": "request", "request_id": request_id, "request": request}).encode()
+    mask = os.urandom(4)
+    length = bytes([0x80 | len(body)]) if len(body) < 126 else bytes([0x80 | 126]) + struct.pack(">H", len(body))
+    s.sendall(bytes([0x81]) + length + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(body)))
+
+print("READY", flush=True)
+print("JOB_ENV_END", flush=True)
+while not os.path.exists("granted"):
+    time.sleep(0.05)
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(8)
+s.connect(os.environ["CHARIOX_DAEMON_SOCKET"])
+key = base64.b64encode(os.urandom(16))
+s.sendall(b"GET /kernel HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+          b"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + b"\r\n\r\n")
+data = b""
+while b"\r\n\r\n" not in data:
+    data += s.recv(4096)
+data = data.split(b"\r\n\r\n", 1)[1]
+send(s, "follow", {"SubscribeEvents": {"targets": [{"kernel": "local", "session_id": sys.argv[1]}]}})
+followed, data = answer(s, data, "follow")
+print("FOLLOWED=" + json.dumps(followed), flush=True)
+if sys.argv[2:] == ["no-wait"]:
+    print("JOB_ENV_END", flush=True)
+else:
+    send(s, "wait", {"WaitEvents": {"timeout_ms": 3000}})
+    print("JOB_ENV_END", flush=True)
+    try:
+        waited, data = answer(s, data, "wait")
+        print("WAITED=" + json.dumps(waited), flush=True)
+    except socket.timeout:
+        print("WAITED=null", flush=True)
+    except EOFError:
+        print("WAITED=\"closed\"", flush=True)
+try:
+    frame(s, data)
+    print("AFTER=open", flush=True)
+except EOFError:
+    print("AFTER=closed", flush=True)
+except socket.timeout:
+    print("AFTER=open", flush=True)
+print("JOB_ENV_END", flush=True)
+"#;
+
+/// Row 614 review: a job follows events and waits on its grant's socket when the run that
+/// started it ends. The wait is told its subscription ended, as on revoke, and the
+/// connection then closes: the subscription delivers nothing more and no wait is left
+/// holding the connection open.
+#[tokio::test]
+async fn a_jobs_pending_wait_is_told_its_subscription_ended_with_the_run() {
+    let _environment = crate::env_lock::lock();
+    let _cli = InstalledCli::install();
+    let kernel = AgentCliKernel::start();
+    let socket = kernel.router.kernel_local_socket_path();
+    timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the kernel serves its local access socket");
+    let room = &kernel.rooms[0];
+    // It follows the other Room, so ending this Room's run adds no event to its inbox.
+    let followed_room = &kernel.rooms[1];
+    std::fs::write(room.workspace.join("wait-past-run.py"), WAIT_PAST_THE_RUN).unwrap();
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        // `true` keeps the shell as the job's own process, the grant's holder.
+        &format!(
+            "python3 wait-past-run.py {}; true",
+            followed_room.session_id
+        ),
+    );
+    let (_, cursor) = kernel.job_printed(room, &exec_id, 0).await;
+    let state = kernel.router.runtime_state();
+    let root = state
+        .room_execs()
+        .job_root(&exec_id)
+        .expect("the kernel knows the job's own process");
+    let (job, _) = crate::runtime::kernel_access::process::inspect(root.pid)
+        .expect("the job's shell is running");
+    let grant = state.insert_access_grant_held_by_for_test(job, &room.owner_user_id);
+    std::fs::write(room.workspace.join("granted"), "").unwrap();
+    let (printed, cursor) = kernel.job_printed(room, &exec_id, cursor).await;
+    let followed: Value =
+        serde_json::from_str(printed.trim().strip_prefix("FOLLOWED=").unwrap()).unwrap();
+    assert!(
+        followed["error"].is_null(),
+        "a job of a live run follows events on its grant: {followed}"
+    );
+
+    // The wait is pending in the kernel when the run ends.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    let (printed, _) = kernel.job_printed(room, &exec_id, cursor).await;
+    let mut lines = printed.lines();
+    let waited: Value =
+        serde_json::from_str(lines.next().unwrap().strip_prefix("WAITED=").unwrap()).unwrap();
+    assert_eq!(
+        waited["response"]["EventsListed"]["events"][0]["type"], "subscription_ended",
+        "the pending wait is told its subscription ended with the run: {waited}"
+    );
+    assert_eq!(
+        lines.next(),
+        Some("AFTER=closed"),
+        "the connection closes once the wait has its answer"
+    );
+    assert!(
+        state.outside_ended_response(&grant).unwrap().is_some(),
+        "the job's subscription ended with the run"
+    );
+    kernel.stop().await;
+}
+
+/// Row 614 review: a job follows events on its grant's socket with no wait pending when the
+/// run that started it ends. The grant ends with the run, so the subscription's inbox ends
+/// too and follows nothing more, instead of filling up while the job's process lives on.
+#[tokio::test]
+async fn a_jobs_subscription_ends_with_the_run_between_waits() {
+    let _environment = crate::env_lock::lock();
+    let _cli = InstalledCli::install();
+    let kernel = AgentCliKernel::start();
+    let socket = kernel.router.kernel_local_socket_path();
+    timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the kernel serves its local access socket");
+    let room = &kernel.rooms[0];
+    let followed_room = &kernel.rooms[1];
+    std::fs::write(room.workspace.join("wait-past-run.py"), WAIT_PAST_THE_RUN).unwrap();
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        &format!(
+            "python3 wait-past-run.py {} no-wait; sleep 60",
+            followed_room.session_id
+        ),
+    );
+    let (_, cursor) = kernel.job_printed(room, &exec_id, 0).await;
+    let state = kernel.router.runtime_state();
+    let root = state
+        .room_execs()
+        .job_root(&exec_id)
+        .expect("the kernel knows the job's own process");
+    let (job, _) = crate::runtime::kernel_access::process::inspect(root.pid)
+        .expect("the job's shell is running");
+    let grant = state.insert_access_grant_held_by_for_test(job.clone(), &room.owner_user_id);
+    std::fs::write(room.workspace.join("granted"), "").unwrap();
+    let (printed, cursor) = kernel.job_printed(room, &exec_id, cursor).await;
+    let followed: Value =
+        serde_json::from_str(printed.trim().strip_prefix("FOLLOWED=").unwrap()).unwrap();
+    assert!(
+        followed["error"].is_null(),
+        "a job of a live run follows events on its grant: {followed}"
+    );
+
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    let (printed, _) = kernel.job_printed(room, &exec_id, cursor).await;
+    assert_eq!(
+        printed.trim(),
+        "AFTER=closed",
+        "the job's connection closes with the run"
+    );
+    let ended = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(ended) = state.outside_ended_response(&grant).unwrap() {
+                return ended;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the job's subscription ends with the run although no wait was pending"
+    );
+    assert!(
+        job.alive(),
+        "the subscription ended with the run, not with the job's process"
+    );
+    kernel.stop().await;
+}
+
+/// Row 614 review: a wait's reply is ready but not yet written when the run that started the
+/// job ends. The writer sends the subscription's ending receipt in its place and forgets
+/// the wait, so the reader, which keeps the connection only for pending waits, closes it.
+#[tokio::test]
+async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
+    use futures_util::SinkExt as _;
+
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "echo JOB_ENV_END; exec sleep 60",
+    );
+    kernel.job_printed(room, &exec_id, 0).await;
+    let state = kernel.router.runtime_state();
+    let job = state
+        .room_execs()
+        .job_root(&exec_id)
+        .expect("the kernel knows the job's own process");
+    let grant = state.insert_access_grant_held_by_for_test(job.clone(), &room.owner_user_id);
+    state
+        .outside_store()
+        .outside_mutate(
+            crate::durable_state::agent_lifecycle::outside::Mutation::Subscribe {
+                open_decisions: vec![],
+                baseline: vec![],
+                id: grant.clone(),
+                home: true,
+                targets: vec![],
+            },
+        )
+        .unwrap();
+    let connection = Arc::new(Mutex::new(ConnectionState {
+        same_computer: true,
+        local_terminal_id: "job-connection".into(),
+        terminal_lifetime: Default::default(),
+        browser_terminal_contexts: Default::default(),
+        subscription: None,
+        watch_task: None,
+        outside_wait_requests: ["wait".to_string()].into(),
+    }));
+    let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
+        state.clone(),
+        Some(job),
+        Arc::new(std::sync::Mutex::new(Some(grant.clone()))),
+        connection.clone(),
+    );
+    // The wait listed no event while the run was live; its reply waits for the writer.
+    let reply = KernelOutgoingFrame::Response {
+        request_id: "wait".into(),
+        kernel: None,
+        response: Box::new(Some(serde_json::json!({
+            "EventsListed": {"events": [], "next_cursor": 0, "oldest_cursor": 0, "timed_out": true}
+        }))),
+        error: None,
+    };
+
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    let mut written = Vec::new();
+    let mut writer = (&mut written).sink_map_err(|never: std::convert::Infallible| match never {});
+    let sent = outbound
+        .send(
+            &mut writer,
+            crate::runtime_transport::outbound::Payload::Frame(reply),
+        )
+        .await;
+    let text = match written.as_slice() {
+        [Message::Text(text)] => text.to_string(),
+        other => panic!("the writer sends the wait one answer: {other:?}"),
+    };
+    assert!(sent, "the ending receipt reaches the job");
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        answer["response"]["EventsListed"]["events"][0]["type"], "subscription_ended",
+        "the queued reply becomes the subscription's ending receipt: {answer}"
+    );
+    assert!(
+        connection.lock().await.outside_wait_requests.is_empty(),
+        "no wait is left to hold the connection open"
+    );
+    kernel.stop().await;
+}
+
+/// Row 614 review: a teardown has taken the job's grant away but is still writing its end
+/// when the writer holds a wait's reply. The writer waits for that end and sends its ending
+/// receipt; a writer that stops forgets every wait it admitted, so none holds the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_receipt() {
+    use futures_util::SinkExt as _;
+
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "echo JOB_ENV_END; exec sleep 60",
+    );
+    kernel.job_printed(room, &exec_id, 0).await;
+    let state = kernel.router.runtime_state();
+    let job = state
+        .room_execs()
+        .job_root(&exec_id)
+        .expect("the kernel knows the job's own process");
+    let grant = state.insert_access_grant_held_by_for_test(job.clone(), &room.owner_user_id);
+    state
+        .outside_store()
+        .outside_mutate(
+            crate::durable_state::agent_lifecycle::outside::Mutation::Subscribe {
+                open_decisions: vec![],
+                baseline: vec![],
+                id: grant.clone(),
+                home: true,
+                targets: vec![],
+            },
+        )
+        .unwrap();
+    let connection = Arc::new(Mutex::new(ConnectionState {
+        same_computer: true,
+        local_terminal_id: "job-connection".into(),
+        terminal_lifetime: Default::default(),
+        browser_terminal_contexts: Default::default(),
+        subscription: None,
+        watch_task: None,
+        outside_wait_requests: ["wait-1".to_string(), "wait-2".into(), "wait-3".into()].into(),
+    }));
+    let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
+        state.clone(),
+        Some(job.clone()),
+        Arc::new(std::sync::Mutex::new(Some(grant.clone()))),
+        connection.clone(),
+    );
+    let reply = |request_id: &str| {
+        crate::runtime_transport::outbound::Payload::Frame(KernelOutgoingFrame::Response {
+            request_id: request_id.into(),
+            kernel: None,
+            response: Box::new(Some(serde_json::json!({
+                "EventsListed": {"events": [], "next_cursor": 0, "oldest_cursor": 0, "timed_out": true}
+            }))),
+            error: None,
+        })
+    };
+
+    // The revocation takes the grant away and stops before it writes the grant's end.
+    let (reached, release) = state.pause_grant_teardown_for_test(&grant);
+    let revoking = {
+        let state = state.clone();
+        let grant = grant.clone();
+        tokio::task::spawn_blocking(move || {
+            state.revoke_kernel_access(None, Some(&grant), "revoked")
+        })
+    };
+    tokio::task::spawn_blocking(move || reached.recv())
+        .await
+        .unwrap()
+        .expect("the revocation took the grant away");
+    let mut written = Vec::new();
+    let mut writer = (&mut written).sink_map_err(|never: std::convert::Infallible| match never {});
+    let (sent, ()) = tokio::join!(outbound.send(&mut writer, reply("wait-1")), async {
+        // The writer meets the teardown in progress first; then the revocation goes on.
+        tokio::task::yield_now().await;
+        release.send(()).unwrap();
+    });
+    revoking
+        .await
+        .unwrap()
+        .expect("the revocation writes the grant's end");
+    let text = match written.as_slice() {
+        [Message::Text(text)] => text.to_string(),
+        other => panic!("the writer sends the wait one answer: {other:?}"),
+    };
+    assert!(sent, "the ending receipt reaches the job");
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        answer["response"]["EventsListed"]["events"][0]["type"], "subscription_ended",
+        "the reply becomes the subscription's ending receipt: {answer}"
+    );
+    assert_eq!(
+        connection.lock().await.outside_wait_requests,
+        std::collections::BTreeSet::from(["wait-2".to_string(), "wait-3".to_string()]),
+        "the other waits still wait for their answers"
+    );
+
+    // A writer whose grant ended without a receipt (its end could not be written) stops.
+    let without_receipt = crate::runtime_transport::outbound::OutboundBoundary::new(
+        state.clone(),
+        Some(job),
+        Arc::new(std::sync::Mutex::new(Some(
+            "held-access-without-receipt".into(),
+        ))),
+        connection.clone(),
+    );
+    let mut unwritten = Vec::new();
+    let mut writer =
+        (&mut unwritten).sink_map_err(|never: std::convert::Infallible| match never {});
+    assert!(
+        !without_receipt.send(&mut writer, reply("wait-2")).await,
+        "a wait without an answer stops the writer"
+    );
+    assert!(
+        connection.lock().await.outside_wait_requests.is_empty(),
+        "a stopped writer leaves no wait to hold the connection open"
+    );
+    kernel.stop().await;
+}
+
+/// Row 614: every job is marked as one, so its CLI can say the job has no kernel
+/// credential instead of "start the kernel"; a job whose agent has no live run
+/// gets the mark and no credential.
+#[tokio::test]
+async fn a_job_is_marked_and_one_without_a_live_run_has_no_credential() {
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "env; echo JOB_ENV_END",
+    );
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    assert_eq!(
+        environment.get("CHARIOX_KERNEL_JOB").map(String::as_str),
+        Some("1")
+    );
+
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "env; echo JOB_ENV_END",
+    );
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    assert_eq!(
+        environment.get("CHARIOX_KERNEL_JOB").map(String::as_str),
+        Some("1")
+    );
+    assert!(!environment.contains_key("CHARIOX_AGENT_CLI_TOKEN"));
+    assert!(!environment.contains_key("CHARIOX_KERNEL_URL"));
     kernel.stop().await;
 }
 

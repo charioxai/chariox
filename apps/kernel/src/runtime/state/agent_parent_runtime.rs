@@ -48,6 +48,21 @@ impl KernelRuntimeState {
             "place the agent again to retry",
         )
         .await?;
+        // The owner's Stop holds an agent's messages until someone takes it up again. A new
+        // parent does, so what waited for the agent runs now, within the new parent's tree.
+        if let Some((task, revision)) = placement.handed_over {
+            self.owned.durable_state_store.agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::LiftOwnerStop { task, revision },
+            )?;
+            // The move is committed by now. A start the provider refuses is the inbox's to
+            // record and retry, as for any message; it does not make the move a failure.
+            if let Err(error) =
+                Box::pin(self.deliver_agent_inbox(&request.session_id, placement.agent.id())).await
+            {
+                tracing::warn!(%error, agent_id = %placement.agent.id(),
+                    "the moved agent's held messages wait for their next start");
+            }
+        }
         Ok(LocalDaemonResponse::AgentParentChanged {
             agent: placement.agent,
         })
@@ -61,6 +76,9 @@ struct AgentPlacement {
     leased: Vec<String>,
     /// The local agents of the moved team.
     local: Vec<String>,
+    /// The owner-stopped task (id, revision) a move to a different parent takes up once the
+    /// moved team's limits are applied.
+    handed_over: Option<(String, u64)>,
 }
 
 impl KernelRuntimeOwnedState {
@@ -107,6 +125,44 @@ impl KernelRuntimeOwnedState {
             )
             .map_err(crate::runtime::room_tool_admission::denied)?;
         }
+        use crate::durable_state::agent_lifecycle::{Operation, Outcome};
+        let newest = self
+            .durable_state_store
+            .agent_tasks(Some(&request.session_id), Some(&request.agent_id))?
+            .pop();
+        let handed_over = match (newest, request.parent_agent_id.as_deref()) {
+            // Placing an agent under the parent it already has takes nobody new up: the Stop
+            // stays. A move there that saved the handover and has not finished it is the same
+            // placement: this request shares that handover, so whichever of them gets the new
+            // limits to the worker takes the agent up.
+            (Some(task), Some(parent)) if agent.parent_agent_id() == Some(parent) => {
+                task.handing_over().then_some((task.task_id, task.revision))
+            }
+            // A move to another parent hands the owner-stopped agent over, anew if a move
+            // elsewhere had begun one: that move no longer takes it up.
+            (Some(task), Some(_)) if task.stopped_by_owner() => {
+                match self
+                    .durable_state_store
+                    .agent_lifecycle(Operation::HandOverOwnerStop {
+                        task: task.task_id,
+                        revision: task.revision,
+                    })? {
+                    Outcome::Task(task) => Some((task.task_id, task.revision)),
+                    _ => None,
+                }
+            }
+            // A root has no parent to take it up: the handover a move began ends here, and the
+            // Stop stays when that move finishes.
+            (Some(task), None) if task.handing_over() => {
+                self.durable_state_store
+                    .agent_lifecycle(Operation::KeepOwnerStop {
+                        task: task.task_id,
+                        revision: task.revision,
+                    })?;
+                None
+            }
+            _ => None,
+        };
         let agent = self.agent_store.set_parent_agent(
             &request.agent_id,
             request.parent_agent_id.clone().map(AgentRef::local),
@@ -119,6 +175,7 @@ impl KernelRuntimeOwnedState {
             moved,
             leased,
             local,
+            handed_over,
         })
     }
 }

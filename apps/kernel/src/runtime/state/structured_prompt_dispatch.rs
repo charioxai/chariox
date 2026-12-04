@@ -57,6 +57,7 @@ impl KernelRuntimeState {
         handoff: Option<PendingAgentContextHandoff>,
         hidden_system_context: &str,
         receipt_policy: SteerReceipt,
+        marks_dispatching: bool,
     ) -> Result<bool, DaemonError> {
         let owned = &self.owned;
         let _room_guard = owned
@@ -138,6 +139,30 @@ impl KernelRuntimeState {
             dispatch.prompt_origin,
             dispatch.steering,
         );
+        // The durable pre-send mark and the mailbox registration share one reload admission
+        // (row 741): a planned reload either refuses both, and the prompt stays Accepted for
+        // the next kernel to submit, or sees the run busy until the submit settles. Marked
+        // before the awaited preparation, a reload committing meanwhile would leave a
+        // Dispatching prompt that never reached the provider. The reservation holds no lock
+        // across the provider calls below.
+        #[cfg(unix)]
+        let reservation = owned
+            .provider_store
+            .reserve_provider_work(&dispatch.provider_run_id)
+            .map_err(|reason| DaemonError::LocalTransport {
+                operation: "submit structured prompt",
+                message: reason.to_string(),
+            })?;
+        if marks_dispatching {
+            owned.mark_active_prompt_delivery(
+                &dispatch.session_id,
+                &dispatch.agent_id,
+                &dispatch.prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                Some(dispatch.provider_run_id.clone()),
+                current.provider_session_id().map(str::to_string),
+            )?;
+        }
         owned.bind_agent_event_submission(dispatch)?;
         let result = owned.provider_store.enqueue_structured_prompt_submit(
             dispatch.session_id.clone(),
@@ -160,6 +185,9 @@ impl KernelRuntimeState {
                 .filter(|handoff| handoff.derived)
                 .map(|_| &render_handoff as &crate::provider::switch_turn::RenderHandoff<'_>),
         );
+        // The submit is queued (or refused): never held across the receipt's await.
+        #[cfg(unix)]
+        drop(reservation);
         let receipt = result?;
         // MP-08/MP-09/MP-10: a trigger's queued steer is recoverable until the
         // structured provider accepts it, even after mailbox admission. Only a

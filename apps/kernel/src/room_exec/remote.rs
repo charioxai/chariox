@@ -33,7 +33,10 @@ pub(super) async fn run(
         )
         .await
     {
-        Ok(id) => id,
+        Ok(id) => {
+            let _ = placed.remote_id.set(id.clone());
+            id
+        }
         Err(failure) => {
             // A lost start may have started the command; it is never sent again.
             let message = if matches!(&failure, crate::error::DaemonError::MachineRequest { code, .. } if code == "kernel_outcome_unknown")

@@ -21,7 +21,7 @@ async fn follow(team: &Family, follower: usize, source: &str) -> serde_json::Val
             &token,
             "chariox.events.subscribe",
             serde_json::json!({
-                "task_id": kid.task.task_id,
+                "work_id": kid.task.task_id,
                 "origin_prompt_id": kid.child_prompt.id(),
                 "source_id": source,
             }),
@@ -94,7 +94,7 @@ async fn a_peers_finished_turn_reaches_its_follower_as_a_peer_event() {
 
     let read = team
         .runtime
-        .read_agent_inbox(&team.room, &follower, &serde_json::json!({}))
+        .read_agent_inbox(&team.room, &follower, None, &serde_json::json!({}))
         .unwrap();
     let view = &read["events"][0];
     assert_eq!(view["kind"], "peer_event");
@@ -224,6 +224,7 @@ async fn a_peer_event_after_a_correction_opens_the_turn_that_ended_the_task() {
                 sequence: event.sequence,
                 handled: true,
                 now: 3,
+                reader: None,
             })
             .unwrap();
     }
@@ -378,6 +379,7 @@ async fn a_steered_request_gets_a_correlated_no_answer_outcome() {
             room: team.room.clone(),
             agent: peer.clone(),
             sequences: vec![sent.sequence],
+            reader: None,
         })
         .unwrap();
     finish(&team, 1, false).await;
@@ -453,7 +455,7 @@ async fn a_decision_a_peer_raises_never_reaches_its_follower() {
     );
     let read = team
         .runtime
-        .read_agent_inbox(&team.room, &follower, &serde_json::json!({}))
+        .read_agent_inbox(&team.room, &follower, None, &serde_json::json!({}))
         .unwrap();
     assert!(
         !read.to_string().contains("perm-peer"),
@@ -489,7 +491,7 @@ async fn three_peers_finishing_together_give_one_wake_and_one_turn() {
             &token,
             "chariox.events.yield",
             serde_json::json!({
-                "task_id": kid.task.task_id,
+                "work_id": kid.task.task_id,
                 "origin_prompt_id": kid.child_prompt.id(),
                 "registration_ids": registrations,
                 "inbox_cursor": 0,

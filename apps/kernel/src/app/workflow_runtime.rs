@@ -1,4 +1,4 @@
-use crate::app::DaemonApp;
+use crate::app::{DaemonApp, PromptProviderRun};
 use crate::error::DaemonError;
 use crate::session::{
     PromptQueueItem, WorkflowDefinition, WorkflowEndpointDefinition, WorkflowFailureEvent,
@@ -535,6 +535,27 @@ pub(crate) fn ensure_workflow_provider_run_for_prompt_from_runtime(
     agent_id: &str,
     prompt: &PromptQueueItem,
 ) -> Result<String, DaemonError> {
+    let (run, fresh_context) =
+        start_workflow_provider_run_for_prompt_from_runtime(app, session_id, agent_id, prompt)?;
+    let provider_run_id = app.initialize_prompt_provider_run(run)?;
+    bind_workflow_prompt_provider_run(
+        app,
+        session_id,
+        agent_id,
+        prompt,
+        fresh_context,
+        provider_run_id,
+    )
+}
+
+/// The run a workflow prompt goes to, without its provider handshake, and whether it starts
+/// with fresh context: [`bind_workflow_prompt_provider_run`] follows once the run is live.
+pub(crate) fn start_workflow_provider_run_for_prompt_from_runtime(
+    app: &mut DaemonApp,
+    session_id: &str,
+    agent_id: &str,
+    prompt: &PromptQueueItem,
+) -> Result<(PromptProviderRun, bool), DaemonError> {
     let fresh_context = workflow_prompt_requires_fresh_provider_context(
         app,
         session_id,
@@ -542,8 +563,8 @@ pub(crate) fn ensure_workflow_provider_run_for_prompt_from_runtime(
         prompt.workflow_run_id(),
         prompt.workflow_node_run_id(),
     )?;
-    let provider_run_id = if fresh_context {
-        crate::scheduler::runtime::ensure_fresh_workflow_provider_run_for_node(
+    let run = if fresh_context {
+        crate::scheduler::runtime::start_fresh_workflow_provider_run_for_node(
             app,
             session_id,
             agent_id,
@@ -552,8 +573,20 @@ pub(crate) fn ensure_workflow_provider_run_for_prompt_from_runtime(
                 .expect("workflow prompt must have a node run"),
         )?
     } else {
-        WorkflowProgression::ensure_provider_run(app, session_id, agent_id)?
+        crate::scheduler::runtime::start_workflow_provider_run_for_agent(app, session_id, agent_id)?
     };
+    Ok((run, fresh_context))
+}
+
+/// A fresh-context run takes over the node's workspace claim.
+pub(crate) fn bind_workflow_prompt_provider_run(
+    app: &mut DaemonApp,
+    session_id: &str,
+    agent_id: &str,
+    prompt: &PromptQueueItem,
+    fresh_context: bool,
+    provider_run_id: String,
+) -> Result<String, DaemonError> {
     if fresh_context {
         let workflow_run_id = prompt
             .workflow_run_id()
@@ -592,6 +625,24 @@ pub(crate) fn ensure_workflow_provider_run_for_node_from_runtime(
     workflow_run_id: &str,
     workflow_node_run_id: &str,
 ) -> Result<String, DaemonError> {
+    let run = start_workflow_provider_run_for_node_from_runtime(
+        app,
+        session_id,
+        agent_id,
+        workflow_run_id,
+        workflow_node_run_id,
+    )?;
+    app.initialize_prompt_provider_run(run)
+}
+
+/// The run a workflow node's turn goes to, without its provider handshake.
+pub(crate) fn start_workflow_provider_run_for_node_from_runtime(
+    app: &mut DaemonApp,
+    session_id: &str,
+    agent_id: &str,
+    workflow_run_id: &str,
+    workflow_node_run_id: &str,
+) -> Result<PromptProviderRun, DaemonError> {
     let agent_is_idle = app
         .prompt_owner_active_prompt_for_agent(session_id, agent_id)?
         .is_none();
@@ -604,16 +655,14 @@ pub(crate) fn ensure_workflow_provider_run_for_node_from_runtime(
             Some(workflow_node_run_id),
         )?;
     if fresh_context {
-        let provider_run_id =
-            crate::scheduler::runtime::ensure_fresh_workflow_provider_run_for_node(
-                app,
-                session_id,
-                agent_id,
-                workflow_node_run_id,
-            )?;
-        Ok(provider_run_id)
+        crate::scheduler::runtime::start_fresh_workflow_provider_run_for_node(
+            app,
+            session_id,
+            agent_id,
+            workflow_node_run_id,
+        )
     } else {
-        WorkflowProgression::ensure_provider_run(app, session_id, agent_id)
+        crate::scheduler::runtime::start_workflow_provider_run_for_agent(app, session_id, agent_id)
     }
 }
 

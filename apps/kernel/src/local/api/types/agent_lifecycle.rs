@@ -25,6 +25,8 @@ pub struct SpawnAgentRequest {
     pub account_profile: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     /// Where the provider compacts the conversation; omitted keeps the provider's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_tokens: Option<u64>,
@@ -69,6 +71,8 @@ pub struct SpawnAgentsRequestItem {
     pub account_profile: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     /// Where the provider compacts the conversation; omitted keeps the provider's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_tokens: Option<u64>,
@@ -100,6 +104,7 @@ impl SpawnAgentsRequestItem {
             account_profile: self.account_profile,
             model: self.model,
             effort: self.effort,
+            service_tier: self.service_tier,
             execution_mode: self.execution_mode,
             permission_level: self.permission_level,
             worktree_id: self.worktree_id,

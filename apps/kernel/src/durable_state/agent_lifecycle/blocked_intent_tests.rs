@@ -32,6 +32,7 @@ fn blocked_intent_refresh_after_handled_orphan_preserves_owner_control() {
         sequence: event.sequence,
         handled: true,
         now: 6,
+        reader: None,
     });
     let result = f.store.agent_lifecycle(Operation::Block {
         task: "p".into(),
@@ -65,6 +66,7 @@ fn blocked_intent_refresh_after_handled_orphan_preserves_owner_control() {
         task: "p".into(),
         revision: blocked.blocked_revision,
         resume: true,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
         now: 7,
     });
     f.apply(Operation::Ack {
@@ -73,6 +75,7 @@ fn blocked_intent_refresh_after_handled_orphan_preserves_owner_control() {
         sequence: event.sequence,
         handled: true,
         now: 8,
+        reader: None,
     });
     assert_eq!(f.task().obligations[0].status, "satisfied");
 }

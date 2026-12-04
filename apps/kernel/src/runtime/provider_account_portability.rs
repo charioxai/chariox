@@ -2,14 +2,14 @@
 //! human Cloud mutations. Preflight reads only existing provider-native exports
 //! and drops their bytes; callers receive an empty acknowledgement.
 use crate::account_profile::{
-    provider_account_authority_owner_user_id, ProviderAccountContextTransfer,
-    ProviderAccountProfile, ProviderAccountProfileRegistry,
+    provider_account_authority_owner_user_id, ProviderAccountAuthState,
+    ProviderAccountContextTransfer, ProviderAccountProfile, ProviderAccountProfileRegistry,
 };
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::local::{
     LocalDaemonResponse, PreflightProviderAccountPortabilityRequest,
-    ProviderAccountTransferSelection,
+    ProviderAccountTransferProfile, ProviderAccountTransferSelection,
 };
 use crate::managed_context::package::ManagedContextKernelSelection;
 use crate::runtime::command::KernelCommand;
@@ -21,7 +21,24 @@ pub(crate) async fn execute_preflight(
     command: &KernelCommand,
     request: &PreflightProviderAccountPortabilityRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    if check_preflight(config, profiles, command, request)? {
+    if !crate::runtime::cloud_relay_authorization::kernel_cloud_owner(config, command) {
+        return Err(error(
+            "only this kernel's owner can preflight provider accounts",
+        ));
+    }
+    execute_authorized_preflight(runtime_state, config, profiles, command, request).await
+}
+
+/// Runs portability preflight and holds the owner's Vault unlock for a caller that has already been
+/// authorized (e.g. an approved `machines.acquire` from a Room).
+pub(crate) async fn execute_authorized_preflight(
+    runtime_state: &crate::runtime::state::KernelRuntimeState,
+    config: &DaemonConfig,
+    profiles: &ProviderAccountProfileRegistry,
+    command: &KernelCommand,
+    request: &PreflightProviderAccountPortabilityRequest,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    if check_preflight_selection(config, profiles, request)? {
         // A locked Vault shows its unlock card in the launching session and the launch goes on
         // when it opens. A caller without a session gets the typed `vault_locked` refusal.
         // The unlock stays open for the export that follows the machine's creation.
@@ -41,6 +58,7 @@ pub(crate) async fn execute_preflight(
 /// The owner's check of the selection; `true` when the export reads the Vault, which must be
 /// found unlocked before the launch goes on: a selected Vault login, or a copy of this kernel,
 /// whose Vault travels sealed to the new machine.
+#[cfg(test)]
 fn check_preflight(
     config: &DaemonConfig,
     profiles: &ProviderAccountProfileRegistry,
@@ -52,6 +70,14 @@ fn check_preflight(
             "only this kernel's owner can preflight provider accounts",
         ));
     }
+    check_preflight_selection(config, profiles, request)
+}
+
+fn check_preflight_selection(
+    config: &DaemonConfig,
+    profiles: &ProviderAccountProfileRegistry,
+    request: &PreflightProviderAccountPortabilityRequest,
+) -> Result<bool, DaemonError> {
     let owner = config
         .cloud_relay
         .as_ref()
@@ -73,17 +99,33 @@ pub(super) fn preflight_selection(
     runtime_owner: &str,
     selection: &ProviderAccountTransferSelection,
 ) -> Result<bool, DaemonError> {
-    let ProviderAccountTransferSelection::Selected { accounts } = selection else {
-        return Ok(false);
-    };
     let owner = provider_account_authority_owner_user_id(config, runtime_owner);
+    let accounts = match selection {
+        ProviderAccountTransferSelection::None => return Ok(false),
+        ProviderAccountTransferSelection::Selected { accounts } => accounts.clone(),
+        ProviderAccountTransferSelection::All => all_owner_accounts(profiles, &owner)?
+            .into_iter()
+            .map(|account| ProviderAccountTransferProfile {
+                provider: account.provider,
+                account_profile: account.account_profile,
+            })
+            .collect(),
+    };
+    let all = matches!(selection, ProviderAccountTransferSelection::All);
     let mut carries_vault_login = false;
-    for account in accounts {
+    for account in &accounts {
         let unavailable = || {
-            error(format!(
-                "selected {} provider account `{}` has no transferable credentials",
-                account.provider, account.account_profile
-            ))
+            if all {
+                error(format!(
+                    "your {} account `{}` cannot be copied as it is. Sign in to it again in Provider Accounts so its login can travel, then start again",
+                    account.provider, account.account_profile
+                ))
+            } else {
+                error(format!(
+                    "selected {} provider account `{}` has no transferable credentials",
+                    account.provider, account.account_profile
+                ))
+            }
         };
         if profiles
             .login_is_vault_credential(&owner, &account.provider, &account.account_profile)
@@ -104,6 +146,29 @@ pub(super) fn preflight_selection(
             .map_err(|_| unavailable())?;
     }
     Ok(carries_vault_login)
+}
+
+/// Row 582: every login the owner holds on this kernel (signed in; a profile that was never signed
+/// in has nothing to move), every provider and every profile, in provider then profile order. A
+/// login that cannot travel stays in the list so the export refuses and names it.
+pub(crate) fn all_owner_accounts(
+    profiles: &ProviderAccountProfileRegistry,
+    owner: &str,
+) -> Result<Vec<crate::managed_context::package::ManagedContextProviderAccount>, DaemonError> {
+    let mut accounts: Vec<_> = profiles
+        .list(owner, None)?
+        .into_iter()
+        .filter(|profile| profile.auth_state == ProviderAccountAuthState::Authenticated)
+        .map(
+            |profile| crate::managed_context::package::ManagedContextProviderAccount {
+                provider: profile.provider,
+                account_profile: profile.profile_id,
+            },
+        )
+        .collect();
+    accounts
+        .sort_by(|a, b| (&a.provider, &a.account_profile).cmp(&(&b.provider, &b.account_profile)));
+    Ok(accounts)
 }
 
 /// Only a Chariox Vault can be sealed for a new machine's own Vault (local 973).

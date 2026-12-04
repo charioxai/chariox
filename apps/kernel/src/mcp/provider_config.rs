@@ -247,6 +247,27 @@ pub(super) fn claude_mcp_config_paths(workspace: &Path) -> Vec<PathBuf> {
     paths
 }
 
+pub(super) fn antigravity_mcp_config_paths(workspace: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(gemini_dir) = std::env::var_os(crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV)
+        .or_else(|| std::env::var_os("GEMINI_HOME"))
+    {
+        paths.push(
+            PathBuf::from(gemini_dir)
+                .join("antigravity")
+                .join("mcp_config.json"),
+        );
+    } else if let Some(home) = home_dir() {
+        paths.push(
+            home.join(".gemini")
+                .join("antigravity")
+                .join("mcp_config.json"),
+        );
+    }
+    paths.push(workspace.join(".gemini").join("mcp_config.json"));
+    paths
+}
+
 fn opencode_files_in_dir(dir: &Path) -> Vec<PathBuf> {
     vec![
         dir.join("opencode.jsonc"),

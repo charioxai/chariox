@@ -297,6 +297,7 @@ fn a_turn_its_task_was_resumed_past_settles_to_the_task_it_left() {
         task: "p".into(),
         revision: f.task().blocked_revision,
         resume: true,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
         now: 3,
     });
     let resume = f

@@ -166,8 +166,14 @@ pub(crate) enum KernelEvent {
         #[serde(default)]
         agent_activity_revision: u64,
     },
+    /// Local 1023 (row 816): `agent_work_updated {work}`.
+    #[serde(rename = "agent_work_updated")]
     AgentTaskUpdated {
         session_id: String,
+        #[serde(
+            rename = "work",
+            with = "crate::durable_state::agent_lifecycle::work_one"
+        )]
         task: Box<crate::durable_state::agent_lifecycle::AgentTaskExecution>,
     },
     AgentActivityChanged {
@@ -430,8 +436,9 @@ pub(crate) fn kernel_event_trace_payload(event_id: u64, event: &KernelEvent) -> 
             "session_id": session_id,
         }),
         KernelEvent::AgentTaskUpdated { session_id, task } => serde_json::json!({
-            "event_id": event_id, "event": "agent_task_updated", "session_id": session_id,
-            "task_id": task.task_id, "revision": task.revision, "state": task.state,
+            "event_id": event_id, "event": "agent_work_updated", "session_id": session_id,
+            "work_id": task.task_id, "revision": task.revision,
+            "state": crate::durable_state::agent_lifecycle::work_state(&task.state),
         }),
         KernelEvent::AgentActivityChanged {
             session_id,
@@ -1001,7 +1008,7 @@ pub(crate) fn kernel_event_name(event: &KernelEvent) -> &'static str {
         KernelEvent::SessionJobsChanged { .. } => "session_jobs_changed",
         KernelEvent::SessionProcessesChanged { .. } => "session_processes_changed",
         KernelEvent::SessionSnapshot { .. } => "session_snapshot",
-        KernelEvent::AgentTaskUpdated { .. } => "agent_task_updated",
+        KernelEvent::AgentTaskUpdated { .. } => "agent_work_updated",
         KernelEvent::AgentActivityChanged { .. } => "agent_activity_changed",
         KernelEvent::AgentTreeChanged { .. } => "agent_tree_changed",
         KernelEvent::ProviderRunChanged { .. } => "provider_run_changed",

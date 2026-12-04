@@ -108,7 +108,7 @@ pub(super) fn redacted_for_user(mut session: RuntimeSession, user_id: &str) -> R
         .metaagent_tasks
         .retain(|task| visible_agent_ids.contains(task.metaagent_id()));
     // MP-08/MP-09/MP-10/MP-11: lifecycle reasons and process argv follow trace visibility.
-    Arc::make_mut(&mut session.agent_tasks)
+    Arc::make_mut(&mut session.agent_work)
         .retain(|task| visible_agent_ids.contains(&task.agent_id));
     Arc::make_mut(&mut session.agent_wakes)
         .retain(|wake| visible_agent_ids.contains(&wake.agent_id));
