@@ -252,6 +252,7 @@ pub(crate) fn response_sessions(response: &LocalDaemonResponse) -> Vec<RuntimeSe
         LocalDaemonResponse::ProjectArchived { sessions, .. }
         | LocalDaemonResponse::ProjectRestored { sessions, .. } => sessions.clone(),
         LocalDaemonResponse::RoomPinned { session }
+        | LocalDaemonResponse::SessionRestored { session }
         | LocalDaemonResponse::SessionCreated { session, .. }
         | LocalDaemonResponse::SessionResolved { session }
         | LocalDaemonResponse::SessionState { session, .. }

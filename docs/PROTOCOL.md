@@ -3016,7 +3016,7 @@ Event    ui_action_cancelled { surface_id, call_id, code }                      
 
 ## 4.1.1 Kernel Resource Subscription
 
-Status: protocol 1015 adds `pane_feed` (section 3.3.2.1). Protocol 1006 serves `vault_status`, `vault_entries`, `provider_accounts`
+Status: protocol 1030 adds `archived_rooms` ("Archived Rooms (1030)"). Protocol 1015 adds `pane_feed` (section 3.3.2.1). Protocol 1006 serves `vault_status`, `vault_entries`, `provider_accounts`
 and `app_installations` (Cloud `docs/CLIENT_DATA_PLANE.md` section 6); the other
 resources listed below, `changes`, multi-part snapshots and the conditional
 `AttachSessionView` are not implemented yet. The relay peer protocol is unchanged
@@ -3098,7 +3098,7 @@ Resources (v1): `vault_status`, `vault_entries`, `provider_accounts`,
 `provider_catalog`, `provider_commands`, `terminal_commands`, `app_installations`,
 `user_app_views`, `extensions`, `notification_sources`, `session_processes`,
 `room_terminals`, `slices`, `user_config`, `dictation_status`,
-`project_environment`, `person_inbox` and `pane_feed` (`{ session_id, agent_id }`, section
+`project_environment`, `person_inbox`, `archived_rooms` and `pane_feed` (`{ session_id, agent_id }`, section
 3.3.2.1). `provider_catalog` and `provider_commands` take the
 scope params `{ provider?, account_profiles?, execution_location? }` of
 `GetProviderCatalog`; the params are part of the watch key and of the revision; later `room_list`, which replaces the
@@ -6237,6 +6237,20 @@ It persists the Room's `pinned` flag on its session and publishes the normal
 session and Room list projections so all of the person's clients see it.
 Like Project stars, the Room owner controls the pin. Room stars do not change
 last-used ordering. Legacy session records default to unpinned.
+
+### Archived Rooms (1030)
+
+The `archived_rooms` kernel resource (section 4.1.1, no params) has the snapshot
+data `{ rooms: [{ id, alias?, project_id, archived_at_ms? }] }`: the watching
+caller's ended Rooms, newest archive first, including Rooms retired from memory.
+Rooms of an archived Project are left out; they come back with `RestoreProject`.
+A Room archived (`EndSession`), restored, deleted, or its Project archived,
+restored or deleted, pushes a new revision. `archived_at_ms` is the Room's last
+use, which ending it records.
+`RestoreSession { session_id }` returns `SessionRestored { session }`: the Room
+is parked again with its own agents and appears in the Room list. It refuses a
+Room that is not ended, one of an archived Project, and a caller who does not
+own the Room.
 
 Clients use these requests only with protocol 588 or newer. Protocol 567 clients
 continue to work; web clients attached to a 567 kernel keep Room stars in their

@@ -26,17 +26,21 @@ fn kernel_resources_protocol_1006_shapes_and_hash() {
         let parsed: LocalDaemonResponse = serde_json::from_value(response.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), *response);
     }
-    let events = serde_json::json!([{"event":"kernel_resource_changed","resource":"vault_entries","params":{},"revision":"r2","body":{"snapshot":{"data":{"credentials":[]}}}},{"event":"kernel_resource_changed","resource":"vault_status","params":{},"revision":"r1","body":{"unchanged":{}}}]);
+    let events = serde_json::json!([{"event":"kernel_resource_changed","resource":"vault_entries","params":{},"revision":"r2","body":{"snapshot":{"data":{"credentials":[]}}}},{"event":"kernel_resource_changed","resource":"vault_status","params":{},"revision":"r1","body":{"unchanged":{}}},{"event":"kernel_resource_changed","resource":"archived_rooms","params":{},"revision":"r3","body":{"snapshot":{"data":{"rooms":[{"id":"room","alias":"notes","project_id":"project-1","archived_at_ms":1}]}}}}]);
     for event in events.as_array().unwrap() {
         let parsed: KernelEvent = serde_json::from_value(event.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), *event);
     }
+    // Protocol 1030: an `archived_rooms` snapshot is a list of archived Room summaries.
+    let rooms: Vec<ArchivedSessionSummary> =
+        serde_json::from_value(events[2]["body"]["snapshot"]["data"]["rooms"].clone()).unwrap();
+    assert_eq!(rooms[0].project_id, "project-1");
     let snapshot = serde_json::json!({"requests":requests,"responses":responses,"events":events});
     assert_eq!(
         format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "ae50764b9a16145a946d1ad8ce811fe73babb35045602493aac03b1684c36c7c"
+        "e86039bae0d869757a5e92330dac26b015bc1037991e186f278f45fe44d79afd"
     );
 }

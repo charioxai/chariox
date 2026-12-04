@@ -717,4 +717,6 @@ pub use workspace::*;
 /// 1025: agents act on the person's UI. A shell tab opens a `ui_surface` relay subscription and registers on it
 /// (`RegisterUiSurface` -> `UiSurfaceRegistered`, `UpdateUiState`, `AnswerUiAction`, `UnregisterUiSurface`); the kernel
 /// pushes `ui_action_requested` / `ui_action_cancelled` on that subscription only. Runtime tools `chariox.ui_*`.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;
+/// 1030: archived Rooms. The `archived_rooms` kernel resource lists the caller's ended Rooms outside archived Projects;
+/// `RestoreSession` -> `SessionRestored` brings one back with its agents.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1030;

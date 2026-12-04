@@ -143,6 +143,7 @@ pub enum LocalDaemonRequest {
     ArchiveProject(ArchiveProjectRequest),
     DeleteProject(DeleteProjectRequest),
     RestoreProject(RestoreProjectRequest),
+    RestoreSession(RestoreSessionRequest),
     ListSessions(ListSessionsRequest),
     ResolveSession(ResolveSessionRequest),
     GetSessionState(GetSessionStateRequest),

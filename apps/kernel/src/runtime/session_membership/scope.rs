@@ -827,6 +827,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::ArchiveProject(_)
         | LocalDaemonRequest::DeleteProject(_)
         | LocalDaemonRequest::RestoreProject(_)
+        | LocalDaemonRequest::RestoreSession(_)
         | LocalDaemonRequest::SearchMetaagentCommands(_)
         | LocalDaemonRequest::GetMetaagentTurnOverview(_)
         | LocalDaemonRequest::GetMetaagentTurnBlob(_)
