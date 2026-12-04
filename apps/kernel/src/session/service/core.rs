@@ -555,6 +555,16 @@ impl SessionService {
         Ok(sessions.into_values().collect())
     }
 
+    /// The project's Rooms its archive ended; Rooms that ended on their own are not among them.
+    pub fn sessions_ended_by_project_archive(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<RuntimeSession>, DaemonError> {
+        self.durable_state.as_ref().map_or(Ok(Vec::new()), |state| {
+            state.project_archive_ended_sessions(&self.host_daemon_id, project_id)
+        })
+    }
+
     pub fn set_project_pinned(
         &mut self,
         project_id: &str,

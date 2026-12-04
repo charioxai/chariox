@@ -409,6 +409,7 @@ mod tests {
             "durable_workflow_dispatch_intents",
             "durable_workflow_hot_entities",
             "durable_workflow_runs",
+            "project_archive_ended_sessions",
             "retired_sessions",
         ];
         // Kept under the identity a Room made before enrollment keeps for its owner

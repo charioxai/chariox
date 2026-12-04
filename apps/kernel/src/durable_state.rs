@@ -77,6 +77,7 @@ mod event_reader;
 mod owner;
 pub(crate) mod owner_handoff;
 mod retired_sessions;
+pub(crate) use retired_sessions::PROJECT_ARCHIVE_END_REASON;
 pub(crate) mod room_environment;
 pub(crate) mod room_setup;
 pub(crate) mod skill_reset;

@@ -1095,6 +1095,24 @@ impl KernelRuntimeState {
         &self,
         session_id: &str,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        self.end_session_for(session_id, "runtime_end_session")
+            .await
+    }
+
+    /// The archive's end carries its own reason: the same durable write marks the Room for the project's restore.
+    pub(super) async fn end_session_for_project_archive(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        self.end_session_for(session_id, crate::durable_state::PROJECT_ARCHIVE_END_REASON)
+            .await
+    }
+
+    async fn end_session_for(
+        &self,
+        session_id: &str,
+        reason: &'static str,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
         let owned = &self.owned;
         let durable_session = owned.session_end_snapshot(session_id)?;
         self.owned.durable_state_store.outside_publish(
@@ -1106,7 +1124,7 @@ impl KernelRuntimeState {
             "session ended",
             crate::local::EventRefs::default(),
         )?;
-        self.append_session_durable_event("session.ended", &durable_session, "runtime_end_session")
+        self.append_session_durable_event("session.ended", &durable_session, reason)
             .await?;
         self.stop_managed_environment_for_session_lifecycle(session_id)
             .await;
