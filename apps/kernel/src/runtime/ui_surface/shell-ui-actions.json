@@ -5059,5 +5059,219 @@
       "additionalProperties": false
     },
     "effect": "write"
+  },
+  {
+    "name": "browser.tab_open",
+    "description": "Open a new tab in the Browser window or a Room's Browser view, optionally at a url (http, https, or about:blank; defaults to the browser home page). window is the id ui_state lists; the focused Browser or Room window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "browser.tab_show",
+    "description": "Bring an existing kernel browser tab (for example an agent's tab, or an interaction card's browser region) into the person's Browser view. Pass tab_id to show that tab in an open Browser view or open the machine's Browser window on it, or pass region (or omit both while an interaction card's browser region is shown) to run Open full tab.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "tab_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "region": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "browser.tab_focus",
+    "description": "Focus a tab in the Browser's tab strip by tab_id or 0-based index, as clicking the tab does. window is the id ui_state lists; the focused Browser or Room window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "tab_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 500
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "browser.tab_close",
+    "description": "Close a tab in the Browser (by tab_id, 0-based index, or the currently selected tab if neither is given), as the tab's close button does. window is the id ui_state lists; the focused Browser or Room window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "tab_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 500
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "browser.navigate",
+    "description": "Navigate the active Browser tab (or a named tab_id) to url (http, https, about:blank, or a search query via the address bar). Dangerous schemes such as javascript: or file: are refused. window is the id ui_state lists; the focused Browser or Room window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "tab_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "browser.back",
+    "description": "Go back one page in the active Browser tab's history, as the Back button does. window is the id ui_state lists; the focused Browser or Room window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "browser.forward",
+    "description": "Go forward one page in the active Browser tab's history, as the Forward button does. window is the id ui_state lists; the focused Browser or Room window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "browser.reload",
+    "description": "Reload the active Browser tab, as the Reload button does. window is the id ui_state lists; the focused Browser or Room window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "browser.view",
+    "description": "Switch a Room Browser between its Room browser tabs (room) and a bound interaction card's page (card). window is the id ui_state lists; the focused Browser or Room window if absent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "room",
+            "card"
+          ]
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
   }
 ]

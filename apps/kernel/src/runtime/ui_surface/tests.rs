@@ -87,7 +87,7 @@ fn answer_ok(call_id: &str, value: Value) -> AnswerUiActionRequest {
 #[test]
 fn the_shell_catalogue_parses_with_unique_names() {
     let names: BTreeSet<&str> = catalogue().iter().map(|action| action.name.as_str()).collect();
-    assert_eq!(catalogue().len(), 173);
+    assert_eq!(catalogue().len(), 182);
     assert_eq!(names.len(), catalogue().len(), "every catalogue name is unique");
 }
 
@@ -105,12 +105,15 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
         "agent.setting",
         // Owner 12-04 (Q3): an archived Room comes back from Settings > Archived Rooms.
         "room.restore",
+        // Row 908: Browser chrome is declared UI actions like any App; page content stays with the browser tools.
+        "browser.tab_open", "browser.tab_show", "browser.tab_focus", "browser.tab_close",
+        "browser.navigate", "browser.back", "browser.forward", "browser.reload", "browser.view",
     ] {
         assert!(names.contains(name), "{name} is in the catalogue");
     }
     let person_only = [
         "prompt.", "vault.unlock", "vault.reveal", "vault.copy", "vault.fill", "passkey.", "payment.", "card.",
-        "account.", "sign_out", "app_view.", "browser.",
+        "account.", "sign_out", "app_view.",
     ];
     for action in catalogue() {
         assert_eq!(action.effect, UiActionEffect::Write, "{} runs with no card", action.name);
