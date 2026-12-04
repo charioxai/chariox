@@ -2,6 +2,7 @@
 // fixtures/provider-registry.json plus <!-- provider-registry:start/end --> doc blocks.
 export const DESCRIPTORS_PATH = 'apps/kernel/src/provider/descriptors.rs'
 export const REGISTRY_FIXTURE_PATH = 'fixtures/provider-registry.json'
+export const CLIS_FIXTURE_PATH = 'fixtures/provider-clis.json'
 export const REGENERATE_COMMAND = 'pnpm provider-registry:generate'
 export const DOC_BLOCK_START = '<!-- provider-registry:start -->'
 export const DOC_BLOCK_END = '<!-- provider-registry:end -->'
@@ -195,4 +196,99 @@ export function refreshProviderRegistryDocBlocks(markdown, registry) {
     cursor = end + DOC_BLOCK_END.length
   }
   return out
+}
+
+const CLI_SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
+
+function lineOfJsonKey(text, key) {
+  const escaped = JSON.stringify(key).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = new RegExp(`^\\s*${escaped}\\s*:`, 'm').exec(text)
+  if (!match) return 1
+  return text.slice(0, match.index).split('\n').length
+}
+
+function validateProviderCliEntryShape(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    return 'entry must be a JSON object'
+  }
+  if (entry.install === 'not-npm') {
+    if (typeof entry.comment !== 'string' || !entry.comment.trim()) {
+      return 'non-npm entry must include a non-empty "comment"'
+    }
+    return null
+  }
+  if (typeof entry.package !== 'string' || !entry.package.trim()) {
+    return 'npm entry must include a non-empty "package" (or {"install": "not-npm", "comment": "..."})'
+  }
+  if (typeof entry.binary !== 'string' || !entry.binary.trim()) {
+    return 'npm entry must include a non-empty "binary"'
+  }
+  if (typeof entry.version !== 'string' || !CLI_SEMVER_PATTERN.test(entry.version)) {
+    return 'npm entry must include a pinned semver "version"'
+  }
+  if (entry.version_output !== undefined && (typeof entry.version_output !== 'string' || !entry.version_output.includes('{version}'))) {
+    return '"version_output" must be a string containing "{version}"'
+  }
+  return null
+}
+
+export function validateProviderClisManifest(clisText, registry) {
+  if (clisText === null) {
+    return [{
+      file: CLIS_FIXTURE_PATH,
+      line: 1,
+      what: `missing provider CLI manifest ${CLIS_FIXTURE_PATH}; add an entry for every provider in ${DESCRIPTORS_PATH}`,
+    }]
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(clisText)
+  } catch (error) {
+    return [{
+      file: CLIS_FIXTURE_PATH,
+      line: 1,
+      what: `invalid JSON in ${CLIS_FIXTURE_PATH}: ${error.message}; fix ${CLIS_FIXTURE_PATH} so every provider in ${DESCRIPTORS_PATH} has an entry`,
+    }]
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return [{
+      file: CLIS_FIXTURE_PATH,
+      line: 1,
+      what: `${CLIS_FIXTURE_PATH} must be a JSON object keyed by provider id from ${DESCRIPTORS_PATH}`,
+    }]
+  }
+
+  const findings = []
+  const registeredIds = new Set(registry.providers.map((provider) => provider.id))
+
+  for (const id of registeredIds) {
+    if (!Object.prototype.hasOwnProperty.call(parsed, id)) {
+      findings.push({
+        file: CLIS_FIXTURE_PATH,
+        line: 1,
+        what: `missing provider CLI entry for "${id}" from ${DESCRIPTORS_PATH}; add "${id}" ({package, binary, version} or {"install": "not-npm", "comment": "..."}) to ${CLIS_FIXTURE_PATH}`,
+      })
+      continue
+    }
+    const shapeError = validateProviderCliEntryShape(parsed[id])
+    if (shapeError) {
+      findings.push({
+        file: CLIS_FIXTURE_PATH,
+        line: lineOfJsonKey(clisText, id),
+        what: `invalid entry for provider "${id}" in ${CLIS_FIXTURE_PATH}: ${shapeError}; fix "${id}" in ${CLIS_FIXTURE_PATH}`,
+      })
+    }
+  }
+
+  for (const id of Object.keys(parsed)) {
+    if (!registeredIds.has(id)) {
+      findings.push({
+        file: CLIS_FIXTURE_PATH,
+        line: lineOfJsonKey(clisText, id),
+        what: `unknown provider "${id}" not in ${DESCRIPTORS_PATH}; remove "${id}" from ${CLIS_FIXTURE_PATH}`,
+      })
+    }
+  }
+
+  return findings
 }

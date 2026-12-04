@@ -16,8 +16,7 @@ export function renderInstallScript(source, { version, publicKeyHex, releaseBase
     .replaceAll("@SETUP_SIGNATURE_INPUT@", linuxOnly ? "setup.digest" : "chariox-setup")
 }
 export async function linuxProviderArtifacts(repository) {
-  const versions = Object.fromEntries((await readFile(join(repository, "deploy/runtime-release/provider-versions.env"), "utf8"))
-    .trim().split("\n").map(line => line.split("=")))
+  const clis = JSON.parse(await readFile(join(repository, "fixtures/provider-clis.json"), "utf8"))
   const { packages } = JSON.parse(await readFile(join(repository, "apps/kernel/slice-linux-docker/toolchain/package-lock.json"), "utf8"))
   const names = {
     claude: "@anthropic-ai/claude-code-linux-x64",
@@ -25,7 +24,7 @@ export async function linuxProviderArtifacts(repository) {
     opencode: "opencode-linux-x64-baseline",
   }
   return Object.fromEntries(Object.entries(names).map(([cli, pkg]) => {
-    const version = versions[`CHARIOX_${cli.toUpperCase()}_VERSION`]
+    const version = clis[cli]?.version
     const artifact = packages[`node_modules/${pkg}`]
     const expectedVersion = cli === "codex" ? `${version}-linux-x64` : version
     if (!/^\d+\.\d+\.\d+$/.test(version) || artifact?.version !== expectedVersion

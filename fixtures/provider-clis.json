@@ -1,0 +1,24 @@
+{
+  "claude": {
+    "package": "@anthropic-ai/claude-code",
+    "binary": "claude",
+    "version": "2.1.296",
+    "version_output": "{version} (Claude Code)"
+  },
+  "codex": {
+    "package": "@openai/codex",
+    "binary": "codex",
+    "version": "0.159.3",
+    "version_output": "codex-cli {version}"
+  },
+  "opencode": {
+    "package": "opencode-ai",
+    "binary": "opencode",
+    "version": "1.19.0",
+    "version_output": "{version}"
+  },
+  "antigravity": {
+    "install": "not-npm",
+    "comment": "Antigravity CLI (agy) is not distributed as an npm package and is not installed by CI, Dockerfiles, or slice provisioning."
+  }
+}

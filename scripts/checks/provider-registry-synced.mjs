@@ -1,4 +1,5 @@
 import {
+  CLIS_FIXTURE_PATH,
   DESCRIPTORS_PATH,
   DOC_BLOCK_END,
   DOC_BLOCK_START,
@@ -7,15 +8,17 @@ import {
   formatProviderRegistryJson,
   parseProviderDescriptors,
   refreshProviderRegistryDocBlocks,
+  validateProviderClisManifest,
 } from '../lib/provider-registry-source.mjs'
 
-// State check: fixtures/provider-registry.json and any <!-- provider-registry:start/end -->
-// doc blocks must match apps/kernel/src/provider/descriptors.rs PROVIDERS.
+// State check: fixtures/provider-registry.json, fixtures/provider-clis.json, and any
+// <!-- provider-registry:start/end --> doc blocks must stay in sync with
+// apps/kernel/src/provider/descriptors.rs PROVIDERS.
 export default {
   name: 'provider-registry-synced',
   ratchet: 'diff',
-  rule: 'One provider registry: fixtures/provider-registry.json and generated doc blocks are derived from apps/kernel/src/provider/descriptors.rs',
-  rootFix: `run ${REGENERATE_COMMAND} and commit ${REGISTRY_FIXTURE_PATH} and refreshed doc blocks`,
+  rule: `One provider registry: ${REGISTRY_FIXTURE_PATH}, ${CLIS_FIXTURE_PATH}, and generated doc blocks stay synced with ${DESCRIPTORS_PATH}`,
+  rootFix: `run ${REGENERATE_COMMAND}, update ${CLIS_FIXTURE_PATH} for every provider in ${DESCRIPTORS_PATH}, and commit the changes`,
   scan(ctx) {
     const descriptors = ctx.read(DESCRIPTORS_PATH)
     if (descriptors === null) return []
@@ -37,6 +40,8 @@ export default {
         what: `provider registry fixture is stale relative to ${DESCRIPTORS_PATH}; run ${REGENERATE_COMMAND}`,
       })
     }
+
+    findings.push(...validateProviderClisManifest(ctx.read(CLIS_FIXTURE_PATH), registry))
 
     for (const file of ctx.files) {
       if (!file.endsWith('.md')) continue
