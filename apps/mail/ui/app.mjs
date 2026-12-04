@@ -769,7 +769,14 @@ const settings = createSettingsController({
 });
 
 // ---- Core Actions & State Refresh ----
+let phoneController = null;
+let phoneDom = null;
+
 function setMobilePane(pane) {
+  if (phoneController) {
+    phoneController.setPane(pane);
+    return;
+  }
   const shell = el('mail-shell');
   if (shell) {
     shell.dataset.mobilePane = pane;
@@ -986,6 +993,7 @@ async function refreshAll() {
       state.remoteImagePolicy.replaceAllowedEntries(prefRes.remoteImageAllowlist);
     }
     updateHealthBanner();
+    phoneDom?.updateOfflineBanner({ offline: state.offline, outboxPending: state.outboxPending });
     renderAll();
     await refreshMessages();
     setStatus('Ready');
@@ -1206,6 +1214,10 @@ if (window.chariox?.onNavigate) {
       composer.openOutbox(state.outboxPending);
     } else if (nav.route === 'settings') {
       settings.open(state, nav.params?.tab || 'setup');
+    } else if (nav.route === 'notification_action' && nav.params && phoneController) {
+      void phoneController.handleNotificationAction(nav.params).then(() => refreshAll()).catch((err) => {
+        showToast(err?.message || 'Notification action failed');
+      });
     }
   });
 }
@@ -1225,21 +1237,35 @@ async function startChangeFeedLoop() {
   }
 }
 
-const phoneController = createPhoneController({
+phoneController = createPhoneController({
   viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 390,
   getPreferences: () => state.preferences,
+  getMessageById: (id) => {
+    const items = getVisibleListItems();
+    return items.find((m) => m.id === id) || state.messages.find((m) => m.id === id) || null;
+  },
   callBackend,
   onOpenComposer: (opts) => composer.open(state, opts || { mode: 'new' }),
-  onSyncComplete: () => refreshAll(),
+  onRefresh: () => triggerSync(),
+  onSwipeExecuted: () => void refreshAll(),
   onToast: (msg, opts) => showToast(msg, opts),
 });
-phoneController.bindDom({
+phoneDom = phoneController.bindDom({
   shellEl: el('mail-shell'),
   fabEl: el('btn-mobile-fab'),
   listScrollEl: el('message-list'),
-  offlineBannerEl: el('global-banner'),
+  pullIndicatorEl: el('ptr-indicator'),
+  offlineBannerEl: el('phone-offline-bar'),
 });
 if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    state.offline = false;
+    phoneDom?.updateOfflineBanner({ offline: false, outboxPending: state.outboxPending });
+  });
+  window.addEventListener('offline', () => {
+    state.offline = true;
+    phoneDom?.updateOfflineBanner({ offline: true, outboxPending: state.outboxPending });
+  });
   window.__charioxMailPhone = phoneController;
 }
 

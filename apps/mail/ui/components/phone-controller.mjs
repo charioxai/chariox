@@ -505,27 +505,6 @@ export function computeOfflineIndicator({
 }
 
 /**
- * Quiet-hours evaluator (MAIL_PARITY.md NTF-04).
- * Accepts `now` (Date or epoch ms) and `{ enabled, startHour, startMinute, endHour, endMinute }`.
- */
-export function isWithinQuietHours(now, quietHours) {
-  if (!quietHours?.enabled) return false;
-  const date = now instanceof Date ? now : new Date(now);
-  if (Number.isNaN(date.getTime())) return false;
-
-  const currentMin = date.getHours() * 60 + date.getMinutes();
-  const startMin = (Number(quietHours.startHour) || 0) * 60 + (Number(quietHours.startMinute) || 0);
-  const endMin = (Number(quietHours.endHour) || 0) * 60 + (Number(quietHours.endMinute) || 0);
-
-  if (startMin === endMin) return false;
-  if (startMin < endMin) {
-    return currentMin >= startMin && currentMin < endMin;
-  }
-  // Overnight wrap (e.g. 22:00 -> 07:00)
-  return currentMin >= startMin || currentMin < endMin;
-}
-
-/**
  * Notification Center quick-action handler (NTF-02 / M4-PHONE).
  * Supports: `archive`, `mark_read`, `reply` (deep-linking to composer with `replyToMessageId`),
  * and `delete`.
@@ -553,7 +532,6 @@ export function createNotificationQuickActionHandler({
         accountId: payload.accountId || null,
         threadId: payload.threadId || null,
       };
-      if (navStack) navStack.openComposer(composeParams);
       if (typeof onOpenComposer === 'function') {
         await onOpenComposer(composeParams);
       }
@@ -599,9 +577,12 @@ export function createNotificationQuickActionHandler({
 export function createPhoneController({
   viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 390,
   getPreferences = () => ({ swipeLeft: 'archive', swipeRight: 'toggle_read' }),
+  getMessageById = null,
   callBackend,
   onOpenComposer = null,
+  onRefresh = null,
   onSyncComplete = null,
+  onSwipeExecuted = null,
   onToast = null,
 } = {}) {
   const nav = createPhoneNavStack({ viewportWidth });
@@ -612,11 +593,15 @@ export function createPhoneController({
     onActionComplete: ({ action, undoToken }) => {
       const meta = describeSwipeAction(action);
       if (meta.label) onToast?.(`${meta.label} applied`, { undoToken });
+      onSwipeExecuted?.();
     },
   });
 
   const pullToRefresh = createPullToRefreshController({
     onRefresh: async () => {
+      if (typeof onRefresh === 'function') {
+        return await onRefresh();
+      }
       const res = typeof callBackend === 'function' ? await callBackend('mail_sync', {}) : null;
       if (typeof onSyncComplete === 'function') await onSyncComplete(res);
       return res;
@@ -630,61 +615,135 @@ export function createPhoneController({
     onToast,
   });
 
+  function setPane(pane, params = {}) {
+    const normalized = pane === 'rail' ? 'drawer' : pane;
+    // Composer is always rendered as a modal over the active pane — never hide underlying panes.
+    if (normalized === 'composer') return nav.getState();
+    return nav.push(normalized, params);
+  }
+
   function bindDom({ shellEl, fabEl, listScrollEl, pullIndicatorEl, offlineBannerEl } = {}) {
     const cleanups = [];
 
     const syncShellDom = (snap) => {
+      const domPane = snap.pane === 'composer' ? 'list' : snap.pane;
       if (shellEl) {
-        shellEl.dataset.mobilePane = snap.pane;
+        shellEl.dataset.mobilePane = domPane;
+        shellEl.dataset.paneFocus = domPane;
         shellEl.dataset.phoneMode = String(snap.isPhone);
       }
       if (fabEl) {
-        fabEl.classList.toggle('hidden', !snap.showFab);
+        fabEl.classList.toggle('hidden', !snap.isPhone || domPane !== 'list');
       }
     };
     syncShellDom(nav.getState());
     cleanups.push(nav.onChange(syncShellDom));
 
-    if (fabEl) {
-      const onFabClick = () => {
-        nav.openComposer({ mode: 'new' });
-        onOpenComposer?.({ mode: 'new' });
-      };
-      fabEl.addEventListener('click', onFabClick);
-      cleanups.push(() => fabEl.removeEventListener('click', onFabClick));
-    }
-
     if (listScrollEl) {
+      let swipingRow = null;
+      let ptrReady = false;
+
+      const resetSwipeRow = () => {
+        if (!swipingRow) return;
+        swipingRow.dataset.swiping = 'false';
+        swipingRow.style.transform = '';
+        swipingRow = null;
+      };
+
       const onTouchStart = (ev) => {
         const t = ev.touches?.[0];
         if (!t) return;
+        ptrReady = false;
+        const row = ev.target?.closest?.('.msg-row[data-message-id]') || null;
+        if (row && typeof getMessageById === 'function') {
+          const msg = getMessageById(row.dataset.messageId);
+          if (msg) {
+            swipingRow = row;
+            swipe.onStart({ x: t.clientX, y: t.clientY, message: msg });
+          }
+        }
         const s = pullToRefresh.onStart({ y: t.clientY, scrollTop: listScrollEl.scrollTop });
-        if (pullIndicatorEl) pullIndicatorEl.dataset.state = s.state;
+        if (pullIndicatorEl) {
+          pullIndicatorEl.dataset.state = s.state;
+          pullIndicatorEl.textContent = 'Pull to refresh';
+        }
       };
+
       const onTouchMove = (ev) => {
         const t = ev.touches?.[0];
         if (!t) return;
+        if (swipingRow) {
+          const sw = swipe.onMove({ x: t.clientX, y: t.clientY });
+          if (sw.active && !sw.lockedVertical && sw.deltaX !== 0) {
+            swipingRow.dataset.swiping = 'true';
+            swipingRow.style.transform = `translateX(${Math.round(sw.deltaX)}px)`;
+            return;
+          }
+          if (sw.lockedVertical) {
+            resetSwipeRow();
+          }
+        }
         const s = pullToRefresh.onMove({ y: t.clientY, scrollTop: listScrollEl.scrollTop });
+        ptrReady = Boolean(s.ready);
         if (pullIndicatorEl) {
           pullIndicatorEl.dataset.state = s.state;
           pullIndicatorEl.style.setProperty('--ptr-pull', `${s.pullDistance}px`);
+          pullIndicatorEl.textContent = s.state === 'ready' ? 'Release to refresh' : 'Pull to refresh';
         }
       };
-      const onTouchEnd = async () => {
-        if (pullIndicatorEl) pullIndicatorEl.dataset.state = 'refreshing';
-        const res = await pullToRefresh.onEnd();
+
+      const onTouchEnd = () => {
+        if (swipingRow) {
+          resetSwipeRow();
+          void swipe.onEnd().catch((err) => {
+            onToast?.(`Swipe action failed: ${err?.message || 'unknown error'}`);
+          });
+        }
+        if (pullIndicatorEl && ptrReady) {
+          pullIndicatorEl.dataset.state = 'refreshing';
+          pullIndicatorEl.textContent = 'Refreshing…';
+        }
+        ptrReady = false;
+        void pullToRefresh
+          .onEnd()
+          .then((res) => {
+            if (pullIndicatorEl) {
+              pullIndicatorEl.dataset.state = res.state;
+              pullIndicatorEl.style.setProperty('--ptr-pull', '0px');
+              pullIndicatorEl.textContent = 'Pull to refresh';
+            }
+          })
+          .catch((err) => {
+            if (pullIndicatorEl) {
+              pullIndicatorEl.dataset.state = 'idle';
+              pullIndicatorEl.style.setProperty('--ptr-pull', '0px');
+              pullIndicatorEl.textContent = 'Pull to refresh';
+            }
+            onToast?.(`Refresh failed: ${err?.message || 'unknown error'}`);
+          });
+      };
+
+      const onTouchCancel = () => {
+        resetSwipeRow();
+        ptrReady = false;
+        swipe.onCancel();
+        pullToRefresh.onCancel();
         if (pullIndicatorEl) {
-          pullIndicatorEl.dataset.state = res.state;
+          pullIndicatorEl.dataset.state = 'idle';
           pullIndicatorEl.style.setProperty('--ptr-pull', '0px');
+          pullIndicatorEl.textContent = 'Pull to refresh';
         }
       };
+
       listScrollEl.addEventListener('touchstart', onTouchStart, { passive: true });
       listScrollEl.addEventListener('touchmove', onTouchMove, { passive: true });
       listScrollEl.addEventListener('touchend', onTouchEnd);
+      listScrollEl.addEventListener('touchcancel', onTouchCancel);
       cleanups.push(() => {
         listScrollEl.removeEventListener('touchstart', onTouchStart);
         listScrollEl.removeEventListener('touchmove', onTouchMove);
         listScrollEl.removeEventListener('touchend', onTouchEnd);
+        listScrollEl.removeEventListener('touchcancel', onTouchCancel);
       });
     }
 
@@ -714,11 +773,11 @@ export function createPhoneController({
 
   return {
     nav,
+    setPane,
     swipe,
     pullToRefresh,
     handleNotificationAction,
     computeOfflineIndicator,
-    isWithinQuietHours,
     bindDom,
   };
 }
