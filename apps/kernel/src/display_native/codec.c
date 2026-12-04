@@ -1,5 +1,9 @@
 /* MP-08/MP-10/MP-11: native software stripes with identical input/output
  * masking gates. Codec dependencies remain private until admitted delivery. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +16,7 @@ static double cpu_ms(void) {struct timespec t;clock_gettime(CLOCK_THREAD_CPUTIME
 #include <libyuv/convert_from.h>
 #include <libyuv/scale_argb.h>
 #include <libavcodec/avcodec.h>
+#include <libavutil/avutil.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
@@ -28,27 +33,31 @@ static double cpu_ms(void) {struct timespec t;clock_gettime(CLOCK_THREAD_CPUTIME
 
 /* MP-08/MP-10 (owner 2026-10-09, as Selkies): codec libraries are loaded at
  * runtime, never linked into the kernel. OpenH264 is the default encoder;
- * x264 is an optional component (CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER=
- * libx264). libavcodec decodes for the output guard and drives VAAPI. Only
- * the ABIs these headers describe are accepted; with no usable encoder the
- * native codec is unavailable and the host keeps its other paths. */
+ * x264 is an optional developer/operator opt-in (CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER=
+ * libx264) and is not shipped in releases. libavcodec/libavutil decode for the
+ * output guard and are loaded strictly from the release's bundled codec
+ * directory, never from the host library search path. */
 #define CX_X264_FUNCTIONS(F) F(x264_param_default_preset) F(x264_param_apply_profile) F(x264_picture_alloc) \
     F(x264_picture_clean) F(x264_encoder_parameters) F(x264_encoder_reconfig) F(x264_encoder_encode) \
     F(x264_encoder_close)
-#define CX_AV_FUNCTIONS(F) F(av_packet_free) F(av_frame_free) F(avcodec_free_context) F(av_frame_alloc) \
-    F(avcodec_open2) F(avcodec_alloc_context3) F(av_packet_alloc) F(av_dict_set) F(av_buffer_unref) \
+#define CX_AVCODEC_FUNCTIONS(F) F(avcodec_version) F(av_packet_free) F(avcodec_free_context) \
+    F(avcodec_open2) F(avcodec_alloc_context3) F(av_packet_alloc) \
     F(avcodec_send_packet) F(avcodec_send_frame) F(avcodec_receive_packet) F(avcodec_receive_frame) \
-    F(avcodec_find_encoder_by_name) F(avcodec_find_decoder) F(av_strerror) F(av_new_packet) \
+    F(avcodec_find_encoder_by_name) F(avcodec_find_decoder) F(av_new_packet)
+#define CX_AVUTIL_FUNCTIONS(F) F(avutil_version) F(av_frame_free) F(av_frame_alloc) \
+    F(av_dict_set) F(av_buffer_unref) F(av_strerror) \
     F(av_log_set_callback) F(av_log_default_callback) F(av_hwframe_transfer_data) F(av_hwframe_get_buffer) \
     F(av_hwframe_ctx_init) F(av_hwframe_ctx_alloc) F(av_hwdevice_ctx_create) F(av_frame_unref) \
     F(av_frame_make_writable) F(av_frame_get_buffer) F(av_dict_free)
 #define CX_POINTER(name) static __typeof__(&name) cx_##name;
 CX_X264_FUNCTIONS(CX_POINTER)
-CX_AV_FUNCTIONS(CX_POINTER)
+CX_AVCODEC_FUNCTIONS(CX_POINTER)
+CX_AVUTIL_FUNCTIONS(CX_POINTER)
 /* x264 versions its entry point: x264_encoder_open_<X264_BUILD>. */
 static __typeof__(&x264_encoder_open) cx_x264_encoder_open;
 /* openh264.c */
 int cx_openh264_available(void);
+const char *cx_openh264_info(void);
 void *cx_openh264_open(int width,int height,int bitrate,int threads,int max_qp,double *model);
 int cx_openh264_rate(void *encoder,int bitrate);
 int cx_openh264_key_bytes(void *encoder);
@@ -60,24 +69,122 @@ void cx_openh264_close(void *encoder);
 #define CX_TEXT(x) CX_TEXT2(x)
 static pthread_once_t runtime_once=PTHREAD_ONCE_INIT;
 static int runtime_x264,runtime_av;
+static char loaded_avcodec[PATH_MAX+64];
+static char loaded_avutil[PATH_MAX+64];
+static char loaded_x264[PATH_MAX+64];
+static char probe_report[PATH_MAX*3+256];
 static int runtime_resolve(void *library,const char *name,void **slot){return library&&(*slot=dlsym(library,name))!=NULL;}
+static int path_in_dir(const char *path,const char *dir) {
+    if(!path||!dir||path[0]!='/'||dir[0]!='/')return 0;
+    size_t dlen=strlen(dir);
+    if(dlen==1&&dir[0]=='/')return path[0]=='/'&&strchr(path+1,'/')==NULL;
+    return strncmp(path,dir,dlen)==0&&path[dlen]=='/'&&strchr(path+dlen+1,'/')==NULL;
+}
+/* Resolve the release's bundled codec directory: an explicit absolute
+ * CHARIOX_BROWSER_DISPLAY_CODEC_DIR override, or derived from /proc/self/exe
+ * (<prefix>/lib/chariox/display-codecs when the executable lives in
+ * <prefix>/bin, or <exe_dir> for a flat release directory). Never falls back
+ * to host library search paths. */
+int cx_codec_release_dir(char *out,size_t size) {
+    const char *override=getenv("CHARIOX_BROWSER_DISPLAY_CODEC_DIR");
+    if(override&&override[0]){
+        if(override[0]!='/')return -1;
+        size_t len=strlen(override);
+        while(len>1&&override[len-1]=='/')len--;
+        if(len>=size)return -1;
+        memcpy(out,override,len);out[len]='\0';
+        return 0;
+    }
+    char exe[PATH_MAX];
+    ssize_t n=readlink("/proc/self/exe",exe,sizeof(exe)-1);
+    if(n<=0||(size_t)n>=sizeof(exe))return -1;
+    exe[n]='\0';
+    char *slash=strrchr(exe,'/');
+    if(!slash)return -1;
+    if(slash==exe){if(size<2)return -1;out[0]='/';out[1]='\0';return 0;}
+    *slash='\0';
+    char *parent_slash=strrchr(exe,'/');
+    if(parent_slash&&strcmp(parent_slash+1,"bin")==0){
+        size_t prefix_len=(size_t)(parent_slash-exe);
+        int written=snprintf(out,size,"%.*s/lib/chariox/display-codecs",(int)prefix_len,exe);
+        return written>0&&(size_t)written<size?0:-1;
+    }
+    size_t len=strlen(exe);
+    if(len>=size)return -1;
+    memcpy(out,exe,len+1);
+    return 0;
+}
 static void runtime_load(void) {
     const char *encoder=getenv("CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER");
-    void *x264=encoder&&!strcmp(encoder,"libx264")?dlopen("libx264.so." CX_TEXT(X264_BUILD),RTLD_NOW|RTLD_LOCAL):NULL;
-    void *av=dlopen("libavcodec.so." CX_TEXT(LIBAVCODEC_VERSION_MAJOR),RTLD_NOW|RTLD_LOCAL);
-    int ready=runtime_resolve(x264,"x264_encoder_open_" CX_TEXT(X264_BUILD),(void **)&cx_x264_encoder_open);
+    if(encoder&&!strcmp(encoder,"libx264")){
+        const char *x264_path=getenv("CHARIOX_BROWSER_DISPLAY_X264");
+        const char *target=(x264_path&&x264_path[0]=='/')?x264_path:"libx264.so." CX_TEXT(X264_BUILD);
+        void *x264=dlopen(target,RTLD_NOW|RTLD_LOCAL);
+        int ready=runtime_resolve(x264,"x264_encoder_open_" CX_TEXT(X264_BUILD),(void **)&cx_x264_encoder_open);
 #define CX_RESOLVE(library,name) ready=ready&&runtime_resolve(library,#name,(void **)&cx_##name);
 #define CX_RESOLVE_X264(name) CX_RESOLVE(x264,name)
-#define CX_RESOLVE_AV(name) CX_RESOLVE(av,name)
-    CX_X264_FUNCTIONS(CX_RESOLVE_X264)
-    runtime_x264=ready;ready=1;
-    CX_AV_FUNCTIONS(CX_RESOLVE_AV)
-    runtime_av=ready;
-    /* AVCodecContext, AVFrame, AVPacket and AVHWFramesContext are accessed
-     * directly below. Their offsets are only compatible within this major;
-     * trying another distribution's soname can corrupt memory. */
-    if(!runtime_av)fprintf(stderr,"MD-DISPLAY: native codec unavailable: requires libavcodec.so." CX_TEXT(LIBAVCODEC_VERSION_MAJOR) " and its matching libavutil ABI; install that library or rebuild the kernel for this distribution (other FFmpeg majors are incompatible)\n");
-    if(encoder&&!strcmp(encoder,"libx264")&&!runtime_x264)fprintf(stderr,"MD-DISPLAY: native codec unavailable: requires libx264.so." CX_TEXT(X264_BUILD) " ABI; install that library or rebuild the kernel for this distribution\n");
+        CX_X264_FUNCTIONS(CX_RESOLVE_X264)
+        runtime_x264=ready;
+        if(runtime_x264){
+            Dl_info info;memset(&info,0,sizeof(info));
+            const char *path=(dladdr((void *)cx_x264_encoder_open,&info)&&info.dli_fname)?info.dli_fname:target;
+            snprintf(loaded_x264,sizeof(loaded_x264),"%s (build %d)",path,X264_BUILD);
+        } else {
+            fprintf(stderr,"MD-DISPLAY: native codec unavailable: opt-in libx264 requires %s (%s)\n",target,dlerror()?:"not found");
+        }
+    }
+    char dir[PATH_MAX];
+    if(cx_codec_release_dir(dir,sizeof(dir))!=0){
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: could not resolve release codec directory (CHARIOX_BROWSER_DISPLAY_CODEC_DIR must be an absolute path when set)\n");
+        return;
+    }
+    char avutil_path[PATH_MAX],avcodec_path[PATH_MAX];
+    int ulen=snprintf(avutil_path,sizeof(avutil_path),"%s/libavutil.so." CX_TEXT(LIBAVUTIL_VERSION_MAJOR),dir);
+    int clen=snprintf(avcodec_path,sizeof(avcodec_path),"%s/libavcodec.so." CX_TEXT(LIBAVCODEC_VERSION_MAJOR),dir);
+    if(ulen<=0||(size_t)ulen>=sizeof(avutil_path)||clen<=0||(size_t)clen>=sizeof(avcodec_path)){
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: release codec path exceeds PATH_MAX\n");
+        return;
+    }
+    /* Load bundled libavutil by exact path first so a missing release file can
+     * never silently resolve to a host libavutil through libavcodec's DT_NEEDED. */
+    void *avu=dlopen(avutil_path,RTLD_NOW|RTLD_LOCAL);
+    if(!avu){
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: missing bundled release library %s (%s); reinstall the complete Chariox release\n",avutil_path,dlerror()?:"not found");
+        return;
+    }
+    void *avc=dlopen(avcodec_path,RTLD_NOW|RTLD_LOCAL);
+    if(!avc){
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: missing bundled release library %s (%s); reinstall the complete Chariox release\n",avcodec_path,dlerror()?:"not found");
+        return;
+    }
+    int ready=1;
+#define CX_RESOLVE_AVUTIL(name) CX_RESOLVE(avu,name)
+#define CX_RESOLVE_AVCODEC(name) CX_RESOLVE(avc,name)
+    CX_AVUTIL_FUNCTIONS(CX_RESOLVE_AVUTIL)
+    CX_AVCODEC_FUNCTIONS(CX_RESOLVE_AVCODEC)
+    if(!ready){
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: bundled release libraries %s and %s are missing required FFmpeg symbols; reinstall the complete Chariox release\n",avcodec_path,avutil_path);
+        return;
+    }
+    /* Verify runtime major versions match the headers this kernel compiled against. */
+    unsigned uver=cx_avutil_version(),cver=cx_avcodec_version();
+    if(AV_VERSION_MAJOR(uver)!=LIBAVUTIL_VERSION_MAJOR||AV_VERSION_MAJOR(cver)!=LIBAVCODEC_VERSION_MAJOR){
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: bundled release libraries %s (%u.%u.%u) and %s (%u.%u.%u) do not match compiled ABI %d/%d\n",
+            avcodec_path,AV_VERSION_MAJOR(cver),AV_VERSION_MINOR(cver),AV_VERSION_MICRO(cver),
+            avutil_path,AV_VERSION_MAJOR(uver),AV_VERSION_MINOR(uver),AV_VERSION_MICRO(uver),
+            LIBAVCODEC_VERSION_MAJOR,LIBAVUTIL_VERSION_MAJOR);
+        return;
+    }
+    Dl_info uinfo,cinfo;memset(&uinfo,0,sizeof(uinfo));memset(&cinfo,0,sizeof(cinfo));
+    const char *actual_u=(dladdr((void *)cx_avutil_version,&uinfo)&&uinfo.dli_fname)?uinfo.dli_fname:avutil_path;
+    const char *actual_c=(dladdr((void *)cx_avcodec_version,&cinfo)&&cinfo.dli_fname)?cinfo.dli_fname:avcodec_path;
+    if(!path_in_dir(actual_u,dir)||!path_in_dir(actual_c,dir)){
+        fprintf(stderr,"MD-DISPLAY: native codec unavailable: refused non-release codec libraries %s and %s (expected under %s)\n",actual_c,actual_u,dir);
+        return;
+    }
+    snprintf(loaded_avcodec,sizeof(loaded_avcodec),"%s (%u.%u.%u)",actual_c,AV_VERSION_MAJOR(cver),AV_VERSION_MINOR(cver),AV_VERSION_MICRO(cver));
+    snprintf(loaded_avutil,sizeof(loaded_avutil),"%s (%u.%u.%u)",actual_u,AV_VERSION_MAJOR(uver),AV_VERSION_MINOR(uver),AV_VERSION_MICRO(uver));
+    runtime_av=1;
 }
 static int runtime_available(void) {
     pthread_once(&runtime_once,runtime_load);
@@ -327,6 +434,16 @@ static int row_open(struct Codec *c,struct Row *row,int h,int protected) {
 /* MP-08/MP-10/MP-11: admit capture only after the selected encoder and
  * independent H.264 output guard actually open. No display or GPU is needed. */
 const char *cx_codec_decoder_library(void) {return "libavcodec.so." CX_TEXT(LIBAVCODEC_VERSION_MAJOR);}
+const char *cx_codec_probe_report(void) {
+    pthread_once(&runtime_once,runtime_load);
+    const char *encoder=getenv("CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER");
+    const char *enc_info=(encoder&&!strcmp(encoder,"libx264"))?(loaded_x264[0]?loaded_x264:"unavailable"):cx_openh264_info();
+    snprintf(probe_report,sizeof(probe_report),"decoder=%s util=%s encoder=%s",
+        loaded_avcodec[0]?loaded_avcodec:"unavailable",
+        loaded_avutil[0]?loaded_avutil:"unavailable",
+        enc_info&&enc_info[0]?enc_info:"unavailable");
+    return probe_report;
+}
 int cx_codec_available(void) {
     if(!runtime_available())return 0;
     struct Codec c={.width=32,.height=32,.enc_width=32,.enc_height=32,.bitrate=800000,.row_count=1};

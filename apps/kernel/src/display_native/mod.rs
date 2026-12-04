@@ -13,6 +13,11 @@ pub fn codec_decoder_library() -> &'static str {
         .to_str()
         .expect("static decoder library")
 }
+pub fn codec_probe_report() -> String {
+    unsafe { std::ffi::CStr::from_ptr(ffi::cx_codec_probe_report()) }
+        .to_string_lossy()
+        .into_owned()
+}
 pub fn probe_codec() -> Result<(), String> {
     if unsafe { ffi::cx_codec_available() } == 0 {
         return Err("MP-08/MP-10: native codec unavailable".into());

@@ -29,7 +29,13 @@ const ARTIFACTS = [
   "chariox-kernel",
   "chariox-managed-bootstrap",
   "chariox-relay",
+  "libavcodec.so.61",
+  "libavutil.so.59",
 ]
+const LIBRARY_ARTIFACTS = new Set([
+  "libavcodec.so.61",
+  "libavutil.so.59",
+])
 const REQUIRED_OPTIONS = ["source-repository", "source-commit", "builder-signing-key", "output", "builder"]
 const BUILDER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/
 const NODE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,255}$/
@@ -789,7 +795,7 @@ export async function runManagedKernelReleaseBuild(options, {
       if (metadata.isSymbolicLink() || !metadata.isFile()) throw new Error(`build did not export regular ${name}`)
       const sourceBinary = join(pending, name)
       await copyFile(exportedBinary, sourceBinary, constants.COPYFILE_EXCL)
-      await chmod(sourceBinary, 0o755)
+      await chmod(sourceBinary, LIBRARY_ARTIFACTS.has(name) ? 0o644 : 0o755)
     }
     const attestation = Buffer.from(JSON.stringify({
       schemaVersion: 1,
@@ -803,6 +809,8 @@ export async function runManagedKernelReleaseBuild(options, {
         { name: "chariox-app-package", sha256: await sha256File(join(pending, "chariox-app-package")) },
         { name: "chariox-app-wasm-worker", sha256: await sha256File(join(pending, "chariox-app-wasm-worker")) },
         { name: "chariox", sha256: await sha256File(join(pending, "chariox")) },
+        { name: "libavcodec.so.61", sha256: await sha256File(join(pending, "libavcodec.so.61")) },
+        { name: "libavutil.so.59", sha256: await sha256File(join(pending, "libavutil.so.59")) },
       ],
     }))
     await writeFile(join(pending, "build-attestation.json"), attestation, { flag: "wx", mode: 0o644 })

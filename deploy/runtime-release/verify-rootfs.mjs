@@ -174,15 +174,18 @@ async function verifyBuilderAttestation(
     ["artifacts", "schemaVersion", "sourceCommit", "sourceTree", "target"],
     "builder attestation",
   )
-  // A release with the App artifact set attests its two App binaries after the runtime binaries.
+  // A release with the App artifact set attests its two App binaries after the runtime binaries,
+  // and a release with bundled display codecs attests its two pinned FFmpeg libraries.
   const attestsAppBinaries = verifiedArtifactDigests.has("chariox-app-package")
+  const attestsDisplayCodecs = verifiedArtifactDigests.has("libavcodec.so.61")
+  const expectedCount = 3 + (attestsAppBinaries ? 2 : 0) + (attestsDisplayCodecs ? 2 : 0)
   if (
     attestation.schemaVersion !== 1 ||
     attestation.sourceCommit !== manifest.sourceCommit ||
     attestation.sourceTree !== manifest.sourceTree ||
     attestation.target !== BUILD_TARGET ||
     !Array.isArray(attestation.artifacts) ||
-    attestation.artifacts.length !== (attestsAppBinaries ? 5 : 3)
+    attestation.artifacts.length !== expectedCount
   ) {
     fail("builder attestation source identity or target does not match the signed release")
   }
@@ -196,6 +199,10 @@ async function verifyBuilderAttestation(
     ...(attestsAppBinaries ? [
       ["chariox-app-package", verifiedArtifactDigests.get("chariox-app-package")],
       ["chariox-app-wasm-worker", verifiedArtifactDigests.get("chariox-app-wasm-worker")],
+    ] : []),
+    ...(attestsDisplayCodecs ? [
+      ["libavcodec.so.61", verifiedArtifactDigests.get("libavcodec.so.61")],
+      ["libavutil.so.59", verifiedArtifactDigests.get("libavutil.so.59")],
     ] : []),
   ]
   for (const [index, artifact] of attestation.artifacts.entries()) {

@@ -26,6 +26,10 @@ async function bundleInputs(root, target) {
   const executables = join(root, 'executables');
   for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker'])
     await put(join(executables, 'bin', name), `#!/bin/sh\necho ${name}\n`, 0o755);
+  if (target === 'linux-x64') {
+    for (const name of ['libavcodec.so.61', 'libavutil.so.59'])
+      await put(join(executables, 'lib/chariox/display-codecs', name), `ELF-${name}\n`, 0o644);
+  }
   const source = join(root, 'source-root');
   for (const name of ['install-browser-dependencies.sh', 'install-root.sh', 'install-user.sh', 'start-kernel.sh']) await put(join(source, 'deploy/local-linux', name), '#!/bin/sh\n', 0o755);
   for (const name of ['chariox-kernel.service', 'chariox-app-bwrap.apparmor']) await put(join(source, 'deploy/local-linux', name), name);
@@ -71,9 +75,13 @@ test('a Linux bundle is assembled, signed and verified, and any change is refuse
   assert.equal(manifest.macosSigning, null);
   assert.equal(manifest.runtime, undefined);
   assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-wasm-worker'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavcodec.so.61'));
+  assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavutil.so.59'));
   assert.ok(!manifest.files.some(file => /^(runtime|libexec)\//.test(file.path)));
   const mode = path => manifest.files.find(file => file.path === path).mode;
   assert.equal(mode('bin/chariox-app-wasm-worker'), '0555');
+  assert.equal(mode('lib/chariox/display-codecs/libavcodec.so.61'), '0644');
+  assert.equal(mode('lib/chariox/display-codecs/libavutil.so.59'), '0644');
   assert.deepEqual(['bin/chariox', 'install.sh', 'LICENSE',
     'share/chariox/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh'].map(mode),
     ['0755', '0755', '0644', '0755']);
@@ -124,6 +132,11 @@ test('assembly refuses inputs that are not the release it names', async (context
   await rm(executable('bin/chariox-app-wasm-worker'));
   await symlink(executable('bin/chariox-relay'), executable('bin/chariox-app-wasm-worker'));
   await refused({}, /bin\/chariox-app-wasm-worker must be a regular file/);
+  await rm(executable('bin/chariox-app-wasm-worker'));
+  await put(executable('bin/chariox-app-wasm-worker'), '#!/bin/sh\necho chariox-app-wasm-worker\n', 0o755);
+  await rm(executable('lib/chariox/display-codecs/libavcodec.so.61'));
+  await refused({}, /lib\/chariox\/display-codecs\/libavcodec\.so\.61 is missing/);
+  await put(executable('lib/chariox/display-codecs/libavcodec.so.61'), 'ELF-libavcodec.so.61\n', 0o644);
 
   await mkdir(options.output, { recursive: true });
   await assert.rejects(assemble(options), /already exists/);

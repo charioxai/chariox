@@ -16,7 +16,8 @@ async function harness(t) {
   const stubs = join(base, "stubs")
   const home = join(base, "home")
   const bundle = join(base, "bundle/bin")
-  for (const dir of [stubs, home, bundle]) await mkdir(dir, { recursive: true })
+  const bundleCodecs = join(base, "bundle/lib/chariox/display-codecs")
+  for (const dir of [stubs, home, bundle, bundleCodecs]) await mkdir(dir, { recursive: true })
   const stub = async (name, body) => { await writeFile(join(stubs, name), `#!/bin/sh\n${body}\n`); await chmod(join(stubs, name), 0o755) }
   await stub("id", 'case "$1" in -u) echo 1000 ;; -un) echo alice ;; esac')
   await stub("python3", "exit 0")
@@ -25,10 +26,14 @@ async function harness(t) {
     await writeFile(join(bundle, name), `#!/bin/sh\necho ${name}\n`)
     await chmod(join(bundle, name), 0o755)
   }
+  for (const name of ["libavcodec.so.61", "libavutil.so.59"]) {
+    await writeFile(join(bundleCodecs, name), `ELF-${name}\n`)
+    await chmod(join(bundleCodecs, name), 0o644)
+  }
   const run = (...args) => spawnSync("bash", [installer, ...args], {
     encoding: "utf8", env: { PATH: `${stubs}:${process.env.PATH}`, HOME: home, XDG_RUNTIME_DIR: join(base, "run") },
   })
-  return { base, home, bundle, run }
+  return { base, home, bundle, bundleCodecs, run }
 }
 
 const mode = async path => (await stat(path)).mode & 0o777
@@ -85,4 +90,23 @@ test("the user install refuses a kernel without its bundled CLI before installin
   assert.notEqual(result.status, 0)
   assert.match(result.stderr, /chariox is missing/)
   assert.equal(existsSync(join(home, ".local/bin")), false)
+})
+
+test("the user install places bundled display codecs beside the kernel and refuses when missing", async t => {
+  const { home, bundle, bundleCodecs, run } = await harness(t)
+  const avcodec = join(home, ".local/lib/chariox/display-codecs/libavcodec.so.61")
+  const avutil = join(home, ".local/lib/chariox/display-codecs/libavutil.so.59")
+  const ok = run("install", "--kernel", join(bundle, "chariox-kernel"))
+  assert.equal(ok.status, 0, ok.stderr)
+  assert.equal(await mode(avcodec), 0o644)
+  assert.equal(await mode(avutil), 0o644)
+  assert.equal(await readFile(avcodec, "utf8"), "ELF-libavcodec.so.61\n")
+  assert.equal(run("uninstall").status, 0)
+  assert.equal(existsSync(avcodec), false)
+  assert.equal(existsSync(avutil), false)
+
+  await rm(join(bundleCodecs, "libavcodec.so.61"))
+  const missing = run("install", "--kernel", join(bundle, "chariox-kernel"))
+  assert.notEqual(missing.status, 0)
+  assert.match(missing.stderr, /libavcodec\.so\.61 is missing/)
 })

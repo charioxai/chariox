@@ -1600,8 +1600,10 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-relay /chariox-relay",
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-package /chariox-app-package",
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-wasm-worker /chariox-app-wasm-worker",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavcodec.so.61 /libavcodec.so.61",
+            "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavutil.so.59 /libavutil.so.59",
         ],
-        "the release artifact stage must export only the five signed runtime binaries and the CLI (#1611)"
+        "the release artifact stage must export only the five signed runtime binaries, the CLI, and the two pinned LGPL FFmpeg libraries"
     );
     assert!(script.contains("runtime image $SLICE_IMAGE is stale and build policy is never"));
     assert!(script.contains("because its worker image is stale"));

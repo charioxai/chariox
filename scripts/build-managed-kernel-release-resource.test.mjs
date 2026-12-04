@@ -236,6 +236,8 @@ if [ "$1" = buildx ] && [ "$2" = build ]; then
   printf 'app package\\n' > "$destination/chariox-app-package"
   printf 'app wasm worker\\n' > "$destination/chariox-app-wasm-worker"
   printf 'chariox CLI\\n' > "$destination/chariox"
+  printf 'libavcodec\\n' > "$destination/libavcodec.so.61"
+  printf 'libavutil\\n' > "$destination/libavutil.so.59"
   printf '{"buildx.build.ref":"%s"}\\n' "$build_ref" > "$metadata_path"
   exit 0
 fi
@@ -575,8 +577,17 @@ test("managed release build requires a bounded, already-running Buildx builder b
     "build-attestation.json", "build-attestation.sig", "builder-public-key",
     "chariox", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
+    "libavcodec.so.61", "libavutil.so.59",
   ])
   const attestation = await readFile(join(fixture.output, "build-attestation.json"))
+  const parsedAttestation = JSON.parse(attestation.toString("utf8"))
+  assert.deepEqual(parsedAttestation.artifacts.map((entry) => entry.name), [
+    "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
+    "chariox-app-package", "chariox-app-wasm-worker", "chariox",
+    "libavcodec.so.61", "libavutil.so.59",
+  ])
+  assert.equal((await lstat(join(fixture.output, "libavcodec.so.61"))).mode & 0o777, 0o644)
+  assert.equal((await lstat(join(fixture.output, "libavutil.so.59"))).mode & 0o777, 0o644)
   const signature = Buffer.from(await readFile(join(fixture.output, "build-attestation.sig"), "utf8"), "base64")
   assert.equal(verify(null, attestation, fixture.keys.publicKey, signature), true)
 })
@@ -662,6 +673,7 @@ test("a post-rename directory-sync failure retains a prepared barrier for safe r
     "build-attestation.json", "build-attestation.sig", "builder-public-key",
     "chariox", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
+    "libavcodec.so.61", "libavutil.so.59",
   ])
   assert.match(await readFile(join(fixture.output, "build-attestation.sig"), "utf8"), /^[A-Za-z0-9+/]+=*\n?$/)
   const trace = await readFile(fixture.trace, "utf8")
@@ -847,6 +859,7 @@ test("managed release restart keeps the builder leased until the exact prior sou
     "build-attestation.json", "build-attestation.sig", "builder-public-key",
     "chariox", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
+    "libavcodec.so.61", "libavutil.so.59",
   ])
 })
 
