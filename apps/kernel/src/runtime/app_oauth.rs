@@ -205,9 +205,11 @@ pub struct OAuthProviderConfig {
     pub client_id_env: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_client_id_env: Option<String>,
-    /// Vault secret key holding optional `{ "client_id": "...", "client_secret": "..." }`
-    /// for confidential or Vault-configured provider registrations. OAuth client
-    /// secrets are NEVER read from process environment variables.
+    /// Vault secret key holding an optional OAuth client registration payload:
+    /// Google's downloaded client JSON (`{"installed":{...}}` or `{"web":{...}}`),
+    /// flat JSON (`{"client_id":"...","client_secret":"..."}`), or the raw
+    /// client secret alone (pairing with `client_id_env`). OAuth client secrets
+    /// are NEVER read from process environment variables.
     pub vault_client_config_key: String,
     pub redirect_contract: OAuthRedirectContract,
     pub pkce_required: bool,
@@ -1488,6 +1490,7 @@ pub fn oauth_credential_slot_conflicts(
 /// Client secrets live strictly inside Chariox Vault, never in process env.
 #[derive(Clone, Deserialize)]
 pub struct OAuthClientVaultConfig {
+    #[serde(default)]
     pub client_id: String,
     #[serde(
         default,
@@ -1495,6 +1498,58 @@ pub struct OAuthClientVaultConfig {
         with = "serde_opt_zeroizing"
     )]
     pub client_secret: Option<Zeroizing<String>>,
+}
+
+impl OAuthClientVaultConfig {
+    /// Parses a Vault entry for `oauth-client-<provider_id>`.
+    ///
+    /// Accepts:
+    /// - Google's downloaded OAuth client JSON (`{"installed": {"client_id", "client_secret"}}`
+    ///   or `{"web": {"client_id", "client_secret"}}`);
+    /// - flat JSON (`{"client_id": "...", "client_secret": "..."}` or either field alone);
+    /// - a plain single-line client secret string (pairing with the provider's `*_CLIENT_ID` env).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('{') {
+            let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+            let root = value.as_object()?;
+            let source = root
+                .get("installed")
+                .and_then(|v| v.as_object())
+                .or_else(|| root.get("web").and_then(|v| v.as_object()))
+                .unwrap_or(root);
+            let client_id = source
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default()
+                .to_owned();
+            let client_secret = source
+                .get("client_secret")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Zeroizing::new(s.to_owned()));
+            if client_id.is_empty() && client_secret.is_none() {
+                return None;
+            }
+            return Some(Self {
+                client_id,
+                client_secret,
+            });
+        }
+        if trimmed.contains(['\r', '\n']) {
+            return None;
+        }
+        Some(Self {
+            client_id: String::new(),
+            client_secret: Some(Zeroizing::new(trimmed.to_owned())),
+        })
+    }
 }
 
 /// Vault persistence bridge used by `AppOAuthFlowRegistry` when completing an
@@ -2262,6 +2317,74 @@ mod tests {
             http.seen_urls.lock().unwrap().as_slice(),
             &["https://oauth2.googleapis.com/token".to_owned()]
         );
+    }
+
+    #[test]
+    fn oauth_client_vault_config_accepts_google_json_flat_json_and_raw_secret() {
+        let google_installed = r#"{
+            "installed": {
+                "client_id": "123456.apps.googleusercontent.com",
+                "project_id": "chariox-mail",
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "client_secret": "GOCSPX-google-desktop-secret",
+                "redirect_uris": ["http://localhost"]
+            }
+        }"#;
+        let parsed = OAuthClientVaultConfig::parse(google_installed).unwrap();
+        assert_eq!(parsed.client_id, "123456.apps.googleusercontent.com");
+        assert_eq!(
+            parsed.client_secret.as_deref().map(String::as_str),
+            Some("GOCSPX-google-desktop-secret")
+        );
+
+        let google_web = r#"{"web":{"client_id":"web-cid","client_secret":"GOCSPX-web"}}"#;
+        let parsed_web = OAuthClientVaultConfig::parse(google_web).unwrap();
+        assert_eq!(parsed_web.client_id, "web-cid");
+        assert_eq!(
+            parsed_web.client_secret.as_deref().map(String::as_str),
+            Some("GOCSPX-web")
+        );
+
+        let flat = r#"{"client_id":"flat-cid","client_secret":"flat-sec"}"#;
+        let parsed_flat = OAuthClientVaultConfig::parse(flat).unwrap();
+        assert_eq!(parsed_flat.client_id, "flat-cid");
+        assert_eq!(
+            parsed_flat.client_secret.as_deref().map(String::as_str),
+            Some("flat-sec")
+        );
+
+        let flat_secret_only = r#"{"client_secret":"only-sec"}"#;
+        let parsed_flat_sec = OAuthClientVaultConfig::parse(flat_secret_only).unwrap();
+        assert_eq!(parsed_flat_sec.client_id, "");
+        assert_eq!(
+            parsed_flat_sec.client_secret.as_deref().map(String::as_str),
+            Some("only-sec")
+        );
+
+        let raw_secret = "  GOCSPX-raw-pasted-secret  \n";
+        let parsed_raw = OAuthClientVaultConfig::parse(raw_secret).unwrap();
+        assert_eq!(parsed_raw.client_id, "");
+        assert_eq!(
+            parsed_raw.client_secret.as_deref().map(String::as_str),
+            Some("GOCSPX-raw-pasted-secret")
+        );
+
+        // Reject empty, malformed JSON, empty objects, and multi-line non-JSON blobs.
+        for bad in [
+            "",
+            "   \n\t ",
+            "{not valid json",
+            "{}",
+            r#"{"other":"value"}"#,
+            r#"{"installed":{"client_id":" ","client_secret":""}}"#,
+            "line-one\nline-two",
+        ] {
+            assert!(
+                OAuthClientVaultConfig::parse(bad).is_none(),
+                "expected None for {bad:?}"
+            );
+        }
     }
 
     #[test]

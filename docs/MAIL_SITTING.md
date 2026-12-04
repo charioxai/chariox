@@ -4,11 +4,11 @@ Status: Prepared alongside M0–M5 implementation. Do **not** run until all non-
 
 Every manual action requiring Miguel (decisions, OAuth app registrations, test accounts, sign-in/2FA/CAPTCHA/consent cards, and drill provider login) is collected here so all `BLOCKED (sitting)` cells can be completed in one uninterrupted session.
 
-Estimated total sitting time: **~45–60 minutes** (excluding Google's asynchronous verification review, which starts during this sitting).
+Estimated total sitting time: **about 35 minutes**, with the decisions of Part 1 answered beforehand through the coordinator (Google's asynchronous verification review starts during the sitting and is not counted).
 
 ---
 
-## Part 1 — Confirm or Reverse Decisions Taken During Implementation (~5 min)
+## Part 1 — Confirm or Reverse Decisions Taken During Implementation (answered before the sitting)
 
 Review [docs/MAIL.md](MAIL.md) §9:
 
@@ -20,13 +20,9 @@ Review [docs/MAIL.md](MAIL.md) §9:
 
 ---
 
-## Part 2 — Drill Provider Login (~2 min)
+## Part 2 — Drill Kernel and Provider Account (no sitting time)
 
-Needed to re-run `PASS (stand-in)` agent cells (`mail/M1-EVENT-AGENT`, `mail/M5-RULES`, `mail/M5-SEND-PERM`, and agent-driven onboarding cells) with a real provider agent:
-
-| Step | What Miguel does | Where | Prepared inputs |
-|---|---|---|---|
-| 2.1 | Sign in the `ma.gutierrez` Codex account on the drill kernel via Chariox's provider login card | Chariox web UI -> Provider Accounts on the active drill boat | Kernel already booted and enrolled by the Mail agent |
+The sitting kernel runs on the b3 builder, built from the exact M5 head, as a host service with its own Chariox home. It is enrolled in staging before the sitting, which takes one owner enroll card, approved ahead of time. The `ma.gutierrez` Codex account reaches it by the product account copy (`CopyProviderAccountFromKernel`) from a kernel that already holds it, and one short gpt-6-luna (low) turn checks the copy. Miguel signs in to nothing. The real-agent cells (`mail/M1-EVENT-AGENT`, `mail/M5-RULES`, `mail/M5-SEND-PERM`) run on that copied account.
 
 ---
 
@@ -66,6 +62,11 @@ All client secrets are entered directly into the deployment Vault / secret store
   - Allow public client flows: `Yes`
 - **Store:** Record `Application (client) ID` (public).
 
+### 3.4 Handing the registrations to the sitting kernel
+
+- The **client IDs** are public. Miguel types them into the agent's Question card (or skips the Google client ID if pasting Google's downloaded client JSON into Vault), and the agent sets `CHARIOX_OAUTH_GOOGLE_CLIENT_ID`, `CHARIOX_OAUTH_MICROSOFT_CLIENT_ID`, `CHARIOX_OAUTH_YAHOO_CLIENT_ID` (and `CHARIOX_OAUTH_AOL_CLIENT_ID` if AOL needs its own app) on the kernel and restarts it.
+- A **client secret** (Google, and Yahoo if it issues one) goes only into the kernel's Vault card for `oauth-client-google` / `oauth-client-yahoo`. The kernel accepts Google's downloaded OAuth client JSON (`{"installed": {...}}` / `{"web": {...}}`), flat JSON (`{"client_id": "...", "client_secret": "..."}`), or the raw client secret alone (paired with the public `CHARIOX_OAUTH_*_CLIENT_ID` env var). It never reads secrets from the environment.
+
 ### 3.3 Yahoo / AOL Developer App
 
 - **Where:** [Yahoo Developer Network -> My Apps](https://developer.yahoo.com/apps/) under the Chariox developer account.
@@ -97,7 +98,7 @@ All client secrets are entered directly into the deployment Vault / secret store
 
 ## Part 5 — Live Card Run for `BLOCKED (sitting)` Cells (~15 min)
 
-Once Parts 2–4 are ready, the Mail agent runs all blocked cells sequentially on the live drill boat. Miguel only taps the Chariox person cards as they appear in the Notification Center / Room:
+Once Parts 2–4 are ready, the Mail agent runs all blocked cells sequentially on the sitting kernel. Miguel only taps the Chariox person cards as they appear in the Notification Center / Room:
 
 | Order | Cell | Card(s) Miguel will see | Expected outcome |
 |---|---|---|---|
