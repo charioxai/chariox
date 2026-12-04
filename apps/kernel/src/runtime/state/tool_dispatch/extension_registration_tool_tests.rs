@@ -101,3 +101,52 @@ async fn the_room_agent_list_shows_a_child_at_its_parent_chain_limit() {
         "the room agent list shows the child's own setting, not what it runs under"
     );
 }
+
+#[tokio::test]
+async fn timed_out_extension_registration_card_does_not_record_or_return_denial() {
+    let (runtime, session, child) = lowered_parent().await;
+    let gate = runtime.maybe_gate_extension_registration(
+        &session,
+        &child,
+        "mcp",
+        Some("timed-out-mcp"),
+        None,
+    );
+    let (outcome, ()) = tokio::join!(gate, async {
+        let card_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(card) = runtime
+                    .owned
+                    .session_store
+                    .get_session(session.id())
+                    .unwrap()
+                    .active_interactions()
+                    .first()
+                {
+                    return card.id().to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("registration approval card should appear");
+        runtime
+            .timeout_runtime_interaction(session.id(), &card_id)
+            .await
+            .unwrap();
+    });
+    let result = outcome
+        .unwrap()
+        .expect("timed out gate returns a tool result");
+    assert!(!result.ok);
+    assert_eq!(result.payload["reason"]["kind"], "timed_out");
+    let denied = runtime
+        .owned
+        .durable_state_store
+        .load_events_by_kind("extension.registration.denied")
+        .unwrap();
+    assert!(
+        denied.is_empty(),
+        "timeout must never emit extension.registration.denied: {denied:?}"
+    );
+}

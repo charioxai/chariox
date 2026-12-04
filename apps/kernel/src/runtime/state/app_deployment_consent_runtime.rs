@@ -405,9 +405,9 @@ impl KernelRuntimeState {
             let wait = std::time::Duration::from_millis(CONSENT_TTL_MS);
             match tokio::time::timeout(wait, answer).await {
                 Ok(Ok(value)) => {
-                    let approved = value.status == "answered"
-                        && value.choice_id.as_deref() == Some("approve")
-                        && value.reply.as_deref() == Some("approve");
+                    let Some(approved) = deployment_consent_decision(&value) else {
+                        return;
+                    };
                     let _ = tokio::task::spawn_blocking(move || {
                         store.decide_deployment_consent(
                             &owner,
@@ -428,6 +428,51 @@ impl KernelRuntimeState {
     }
 }
 
+fn deployment_consent_decision(resolution: &super::PendingInteractionResolution) -> Option<bool> {
+    match resolution.explicit_choice() {
+        Some("approve") if resolution.reply.as_deref() == Some("approve") => Some(true),
+        Some("decline" | "deny") => Some(false),
+        _ => None,
+    }
+}
+
 fn identity(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::PendingInteractionResolution;
+    use super::deployment_consent_decision;
+
+    #[test]
+    fn timed_out_or_withdrawn_deployment_consent_does_not_record_declined() {
+        let timed_out = PendingInteractionResolution {
+            status: "timed_out",
+            choice_id: None,
+            reply: None,
+        };
+        assert_eq!(deployment_consent_decision(&timed_out), None);
+
+        let timed_out_with_default = PendingInteractionResolution {
+            status: "timed_out",
+            choice_id: Some("decline".into()),
+            reply: Some("decline".into()),
+        };
+        assert_eq!(deployment_consent_decision(&timed_out_with_default), None);
+
+        let declined = PendingInteractionResolution {
+            status: "answered",
+            choice_id: Some("decline".into()),
+            reply: Some("decline".into()),
+        };
+        assert_eq!(deployment_consent_decision(&declined), Some(false));
+
+        let approved = PendingInteractionResolution {
+            status: "answered",
+            choice_id: Some("approve".into()),
+            reply: Some("approve".into()),
+        };
+        assert_eq!(deployment_consent_decision(&approved), Some(true));
+    }
 }

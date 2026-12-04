@@ -690,6 +690,7 @@ mod pending_runtime_state;
 mod remote_agent_profile_runtime;
 mod remote_profile_account_runtime;
 mod room_browser_health;
+pub(crate) use capability_grant_runtime::AppBindingApproval;
 pub(crate) use decision_holder::ChildDecisionStatus;
 use decision_holder::DecisionHolder;
 pub(in crate::runtime) use pending_runtime_state::PendingInteractionResolution;

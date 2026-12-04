@@ -15,6 +15,7 @@ pub(super) const IN_CALL: Duration = super::kernel_enrollment::ANSWER_WINDOW;
 pub(super) const WAITING_FOR_OWNER: &str = "waiting_for_owner";
 
 /// How the person's card ended.
+#[derive(Debug)]
 pub(super) enum OwnerAnswer {
     Chose(String),
     /// The card closed without a decision: `why` says how, `expired` that nobody answered in time.
@@ -211,13 +212,16 @@ fn answer(
         Ok(resolution) if resolution.status == "answered" => {
             OwnerAnswer::Chose(resolution.choice_id.unwrap_or_default())
         }
-        Ok(resolution) => OwnerAnswer::Unanswered {
-            why: match resolution.reply {
-                Some(reason) => format!("it could not be answered: {reason}"),
-                None => format!("nobody answered it within {} s", asked.elapsed().as_secs()),
-            },
-            expired: false,
-        },
+        Ok(resolution) => {
+            let expired = resolution.is_timed_out() && resolution.reply.is_none();
+            OwnerAnswer::Unanswered {
+                why: match resolution.reply {
+                    Some(reason) => format!("it could not be answered: {reason}"),
+                    None => format!("nobody answered it within {} s", asked.elapsed().as_secs()),
+                },
+                expired,
+            }
+        }
         Err(_) => OwnerAnswer::Unanswered {
             why: format!(
                 "the kernel withdrew it after {} s, before anyone answered",
@@ -265,5 +269,39 @@ impl WakeDriver for OwnerWaitDriver {
     }
     fn liveness(&self, _wake: &AgentWake) -> Liveness {
         Liveness::Live
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_sweep_timeout_sets_expired_true_in_owner_wait() {
+        let resolution = PendingInteractionResolution {
+            status: "timed_out",
+            choice_id: None,
+            reply: None,
+        };
+        match answer(Ok(resolution), std::time::Instant::now()) {
+            OwnerAnswer::Unanswered { expired, .. } => assert!(expired),
+            other => panic!("expected Unanswered {{ expired: true }}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unavailable_resolution_with_reason_stays_not_expired() {
+        let resolution = PendingInteractionResolution {
+            status: "unavailable",
+            choice_id: None,
+            reply: Some("card replaced".into()),
+        };
+        match answer(Ok(resolution), std::time::Instant::now()) {
+            OwnerAnswer::Unanswered { expired, why } => {
+                assert!(!expired);
+                assert!(why.contains("card replaced"), "{why}");
+            }
+            other => panic!("expected Unanswered {{ expired: false }}, got {other:?}"),
+        }
     }
 }

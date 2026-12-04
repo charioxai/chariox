@@ -788,12 +788,19 @@ impl KernelRuntimeState {
             }
             () = context.authority.cancelled() => return Err(app_view_authority::not_granted()),
         };
-        if answer.status != "answered"
-            || !matches!(
-                answer.choice_id.as_deref(),
-                Some("allow_once" | "allow_session")
-            )
-        {
+        if !matches!(
+            answer.explicit_choice(),
+            Some("allow_once" | "allow_session")
+        ) {
+            if answer.is_timed_out() || answer.explicit_choice().is_none() {
+                return Err(failure(
+                    "approval_timed_out",
+                    format!(
+                        "The approval request for {} timed out before the user answered.",
+                        action.name
+                    ),
+                ));
+            }
             return Err(failure(
                 "approval_denied",
                 format!(
@@ -804,7 +811,7 @@ impl KernelRuntimeState {
         }
         current_turn()?;
         context.authority.check()?;
-        if answer.choice_id.as_deref() == Some("allow_session") {
+        if answer.explicit_choice() == Some("allow_session") {
             self.app_control().views().approve_action(
                 &context.session,
                 &context.agent_id,

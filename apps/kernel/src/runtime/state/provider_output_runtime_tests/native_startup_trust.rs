@@ -186,7 +186,11 @@ fn claude_workspace_trust_rejection_settles_only_own_prompt_with_reason() {
         .terminal_diagnostic()
         .expect("rejection should preserve a terminal diagnostic");
     assert!(
-        diagnostic.contains("workspace trust was denied"),
+        diagnostic.contains("workspace trust timed out"),
+        "{diagnostic}"
+    );
+    assert!(
+        !diagnostic.contains("workspace trust was denied"),
         "{diagnostic}"
     );
     assert!(!diagnostic.contains(root.to_string_lossy().as_ref()));

@@ -1396,14 +1396,14 @@ fn vault_secret_from_resolution(
     resolution: super::PendingInteractionResolution,
     operation: &'static str,
 ) -> Result<zeroize::Zeroizing<String>, DaemonError> {
-    if resolution.status == "timed_out" {
+    if resolution.is_timed_out() {
         return Err(DaemonError::LocalTransport {
             operation,
             message: "Chariox vault passphrase change timed out".into(),
         });
     }
-    match resolution.choice_id.as_deref() {
-        None | Some("cancel") => Err(DaemonError::LocalTransport {
+    match resolution.explicit_choice() {
+        Some("cancel") => Err(DaemonError::LocalTransport {
             operation,
             message: "Chariox vault passphrase change was cancelled".into(),
         }),
@@ -1414,6 +1414,10 @@ fn vault_secret_from_resolution(
                 operation,
                 message: "Chariox vault passphrase change resolved without a passphrase".into(),
             }),
+        None => Err(DaemonError::LocalTransport {
+            operation,
+            message: "Chariox vault passphrase change closed without an answer".into(),
+        }),
         Some(_) => Err(DaemonError::LocalTransport {
             operation,
             message: "Chariox vault passphrase change resolved without a passphrase".into(),

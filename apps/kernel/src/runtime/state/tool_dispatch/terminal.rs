@@ -315,7 +315,7 @@ impl KernelRuntimeState {
                     format!("approval dropped before resolution: {error}"),
                 )
             })?;
-        match resolution.choice_id.as_deref() {
+        match resolution.explicit_choice() {
             Some("allow_once") => return Ok(None),
             Some("allow_session") => {
                 self.terminal_input_grants.allow(agent_id);
@@ -323,16 +323,40 @@ impl KernelRuntimeState {
             }
             _ => {}
         }
-        Ok(Some(RuntimeToolResult {
+        Ok(terminal_permission_rejection(&interaction_id, &resolution))
+    }
+}
+
+fn terminal_permission_rejection(
+    interaction_id: &str,
+    resolution: &crate::runtime::state::PendingInteractionResolution,
+) -> Option<RuntimeToolResult> {
+    if matches!(
+        resolution.explicit_choice(),
+        Some("allow_once" | "allow_session")
+    ) {
+        return None;
+    }
+    if resolution.is_timed_out() || resolution.explicit_choice().is_none() {
+        return Some(RuntimeToolResult {
             ok: false,
             payload: serde_json::json!({
                 "accepted": false,
                 "interaction_id": interaction_id,
-                "reason": "permission_denied",
-                "next_action": "The terminal input was not approved. Ask the user, or ask them to switch this agent to yolo permissions.",
+                "reason": "timed_out",
+                "next_action": "The terminal input approval timed out before the owner answered.",
             }),
-        }))
+        });
     }
+    Some(RuntimeToolResult {
+        ok: false,
+        payload: serde_json::json!({
+            "accepted": false,
+            "interaction_id": interaction_id,
+            "reason": "permission_denied",
+            "next_action": "The terminal input was not approved. Ask the user, or ask them to switch this agent to yolo permissions.",
+        }),
+    })
 }
 
 fn terminal_input_choices() -> Vec<crate::session::RuntimeInteractionChoice> {
@@ -539,4 +563,31 @@ fn tail_of(text: &str, limit: usize) -> &str {
         start += 1;
     }
     &text[start..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_permission_timeout_returns_timed_out_not_permission_denied() {
+        let timed_out = crate::runtime::state::PendingInteractionResolution {
+            status: "timed_out",
+            choice_id: Some("deny".into()),
+            reply: Some("deny".into()),
+        };
+        let result = terminal_permission_rejection("term-1", &timed_out)
+            .expect("timeout should reject terminal write");
+        assert!(!result.ok);
+        assert_eq!(result.payload["reason"], "timed_out");
+
+        let denied = crate::runtime::state::PendingInteractionResolution {
+            status: "answered",
+            choice_id: Some("deny".into()),
+            reply: Some("deny".into()),
+        };
+        let result = terminal_permission_rejection("term-1", &denied)
+            .expect("explicit deny should reject terminal write");
+        assert_eq!(result.payload["reason"], "permission_denied");
+    }
 }

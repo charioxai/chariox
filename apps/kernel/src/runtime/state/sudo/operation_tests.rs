@@ -458,7 +458,8 @@ async fn sudo_operations_room_app_self_binding_reuses_task_consent() {
     )
     .await
     .expect("covered Room App self binding asked again")
-    .unwrap();
+    .unwrap()
+    .into_permit();
     assert!(permit.is_some());
 }
 
@@ -718,6 +719,7 @@ async fn sudo_operations_non_room_app_binding_reuses_task_consent() {
         .await
         .expect("covered App binding asked again")
         .unwrap()
+        .into_permit()
         .is_some());
     f.state.owned.sudo_turns.lock().unwrap().clear();
     assert!(

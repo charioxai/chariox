@@ -456,9 +456,12 @@ impl KernelRuntimeState {
         let answer = tokio::time::timeout(Duration::from_secs(remaining), rx)
             .await
             .map_err(|_| error("sudo window expired before the extension was approved"))?
-            .map_err(|_| error("sudo extension cancelled"))?;
-        if answer.choice_id.as_deref() != Some("approve") {
-            return Err(error("sudo extension refused or expired"));
+            .map_err(|_| error("sudo extension withdrawn"))?;
+        if answer.is_timed_out() || answer.explicit_choice().is_none() {
+            return Err(error("sudo extension timed out"));
+        }
+        if answer.explicit_choice() != Some("approve") {
+            return Err(error("sudo extension refused"));
         }
         let minutes = sudo_window_minutes(answer.reply.as_deref())?;
         let verified = self

@@ -77,20 +77,23 @@ impl KernelRuntimeState {
             )
             .await?;
         match tokio::time::timeout(Duration::from_secs(900), receiver).await {
-            Ok(Ok(resolution))
-                if resolution.status == "answered"
-                    && resolution.choice_id.as_deref() == Some("continue") =>
-            {
-                Ok(())
+            Ok(Ok(resolution)) if resolution.explicit_choice() == Some("continue") => Ok(()),
+            Ok(Ok(resolution)) if resolution.explicit_choice().is_some() => {
+                Err(DaemonError::ManagedContext {
+                    code: "managed_context_review_cancelled",
+                    operation: "owner-managed context review",
+                    message: "Owner-managed context review was cancelled".into(),
+                    retryable: false,
+                })
             }
             result => {
                 if !matches!(result, Ok(Ok(_))) {
                     self.timeout_runtime_interaction(session.id(), &id).await?;
                 }
                 Err(DaemonError::ManagedContext {
-                    code: "managed_context_review_cancelled",
+                    code: "managed_context_review_timed_out",
                     operation: "owner-managed context review",
-                    message: "Owner-managed context review was cancelled or expired".into(),
+                    message: "Owner-managed context review timed out".into(),
                     retryable: false,
                 })
             }

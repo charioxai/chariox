@@ -1254,11 +1254,7 @@ fn timeout_runtime_interaction_resolution(
         };
     };
     super::PendingInteractionResolution {
-        status: if interaction.asking_task_id().is_some() {
-            "timed_out"
-        } else {
-            "answered"
-        },
+        status: "timed_out",
         choice_id: Some(choice.id().to_string()),
         reply: Some(choice.reply().to_string()),
     }
@@ -1403,11 +1399,40 @@ mod tests {
     }
 
     #[test]
-    fn timeout_with_default_returns_default_choice_reply() {
+    fn timeout_with_default_returns_timed_out_status_never_answered() {
         let resolution = timeout_runtime_interaction_resolution(&interaction(Some("no")));
 
-        assert_eq!(resolution.status, "answered");
+        assert_eq!(resolution.status, "timed_out");
+        assert!(resolution.is_timed_out());
+        assert_eq!(resolution.explicit_choice(), None);
         assert_eq!(resolution.choice_id.as_deref(), Some("no"));
         assert_eq!(resolution.reply.as_deref(), Some("User picked no."));
+    }
+
+    #[test]
+    fn explicit_choice_distinguishes_owner_answer_from_timeout() {
+        let answered = super::super::PendingInteractionResolution {
+            status: "answered",
+            choice_id: Some("deny".to_string()),
+            reply: Some("deny".to_string()),
+        };
+        assert_eq!(answered.explicit_choice(), Some("deny"));
+        assert!(!answered.is_timed_out());
+
+        let timed_out_with_default = super::super::PendingInteractionResolution {
+            status: "timed_out",
+            choice_id: Some("deny".to_string()),
+            reply: Some("deny".to_string()),
+        };
+        assert_eq!(timed_out_with_default.explicit_choice(), None);
+        assert!(timed_out_with_default.is_timed_out());
+
+        let unavailable = super::super::PendingInteractionResolution {
+            status: "unavailable",
+            choice_id: Some("deny".to_string()),
+            reply: Some("replaced".to_string()),
+        };
+        assert_eq!(unavailable.explicit_choice(), None);
+        assert!(!unavailable.is_timed_out());
     }
 }

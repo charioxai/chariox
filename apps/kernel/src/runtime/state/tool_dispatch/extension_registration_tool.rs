@@ -402,7 +402,7 @@ impl KernelRuntimeState {
                 ),
             })?;
         self.authorize_current_forwarded_binding()?;
-        if resolution.choice_id.as_deref() == Some("allow") {
+        if resolution.explicit_choice() == Some("allow") {
             self.append_extension_registration_audit_event(
                 "extension.registration.approved",
                 session,
@@ -414,6 +414,22 @@ impl KernelRuntimeState {
                 Some(serde_json::json!({ "interaction_id": interaction_id })),
             )?;
             return Ok(None);
+        }
+        if resolution.is_timed_out() || resolution.explicit_choice().is_none() {
+            return Ok(Some(crate::transport::runtime_tools::RuntimeToolResult {
+                ok: false,
+                payload: serde_json::json!({
+                    "registered": false,
+                    "interaction_id": interaction_id,
+                    "kind": kind,
+                    "name": name,
+                    "source_path": source_path.map(|path| path.display().to_string()),
+                    "reason": {
+                        "kind": "timed_out",
+                        "message": "The extension registration approval timed out before the owner answered."
+                    }
+                }),
+            }));
         }
         self.append_extension_registration_audit_event(
             "extension.registration.denied",
