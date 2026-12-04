@@ -102,6 +102,7 @@ pub enum LocalDaemonRequest {
     ListAppAccounts(AppWorkerRequest),
     StartAppOAuth(StartAppOAuthRequest),
     GetAppOAuthStatus(GetAppOAuthStatusRequest),
+    CancelAppOAuth(CancelAppOAuthRequest),
     GrantAppStanding(GrantAppStandingRequest),
     RevokeAppStanding(RevokeAppStandingRequest),
     ListAppStanding(AppWorkerRequest),

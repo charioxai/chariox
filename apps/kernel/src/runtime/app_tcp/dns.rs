@@ -27,7 +27,12 @@ pub(crate) struct MxRecordOutput {
 
 fn system_resolver() -> Result<TokioResolver, (&'static str, String)> {
     TokioResolver::builder_tokio()
-        .map_err(|error| ("DNS_ERROR", format!("Failed to initialize resolver: {error}")))?
+        .map_err(|error| {
+            (
+                "DNS_ERROR",
+                format!("Failed to initialize resolver: {error}"),
+            )
+        })?
         .build()
         .map_err(|error| ("DNS_ERROR", format!("Failed to build resolver: {error}")))
 }
@@ -44,7 +49,12 @@ pub(crate) async fn resolve_srv(
     let resolver = system_resolver()?;
     let lookup = tokio::time::timeout(DNS_TIMEOUT, resolver.srv_lookup(trimmed))
         .await
-        .map_err(|_| ("DNS_TIMEOUT", format!("DNS SRV lookup timed out for `{trimmed}`")))?;
+        .map_err(|_| {
+            (
+                "DNS_TIMEOUT",
+                format!("DNS SRV lookup timed out for `{trimmed}`"),
+            )
+        })?;
     let Ok(records) = lookup else {
         return Ok(Vec::new());
     };
@@ -53,7 +63,11 @@ pub(crate) async fn resolve_srv(
         .iter()
         .filter_map(|record| match &record.data {
             RData::SRV(srv) => {
-                let host = srv.target.to_utf8().trim_end_matches('.').to_ascii_lowercase();
+                let host = srv
+                    .target
+                    .to_utf8()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
                 if host.is_empty() {
                     return None;
                 }
@@ -80,7 +94,12 @@ pub(crate) async fn resolve_mx(
     let resolver = system_resolver()?;
     let lookup = tokio::time::timeout(DNS_TIMEOUT, resolver.mx_lookup(normalized.as_str()))
         .await
-        .map_err(|_| ("DNS_TIMEOUT", format!("DNS MX lookup timed out for `{normalized}`")))?;
+        .map_err(|_| {
+            (
+                "DNS_TIMEOUT",
+                format!("DNS MX lookup timed out for `{normalized}`"),
+            )
+        })?;
     let Ok(records) = lookup else {
         return Ok(Vec::new());
     };
@@ -89,7 +108,11 @@ pub(crate) async fn resolve_mx(
         .iter()
         .filter_map(|record| match &record.data {
             RData::MX(mx) => {
-                let host = mx.exchange.to_utf8().trim_end_matches('.').to_ascii_lowercase();
+                let host = mx
+                    .exchange
+                    .to_utf8()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
                 if host.is_empty() {
                     return None;
                 }
@@ -114,7 +137,12 @@ pub(crate) async fn resolve_txt(
     let resolver = system_resolver()?;
     let lookup = tokio::time::timeout(DNS_TIMEOUT, resolver.txt_lookup(normalized.as_str()))
         .await
-        .map_err(|_| ("DNS_TIMEOUT", format!("DNS TXT lookup timed out for `{normalized}`")))?;
+        .map_err(|_| {
+            (
+                "DNS_TIMEOUT",
+                format!("DNS TXT lookup timed out for `{normalized}`"),
+            )
+        })?;
     let Ok(records) = lookup else {
         return Ok(Vec::new());
     };

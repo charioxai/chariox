@@ -813,6 +813,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::ListAppAccounts(_)
         | LocalDaemonRequest::StartAppOAuth(_)
         | LocalDaemonRequest::GetAppOAuthStatus(_)
+        | LocalDaemonRequest::CancelAppOAuth(_)
         | LocalDaemonRequest::InspectAppConfirmationInput(_)
         | LocalDaemonRequest::GrantAppStanding(_)
         | LocalDaemonRequest::RevokeAppStanding(_)

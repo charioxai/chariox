@@ -246,8 +246,12 @@ impl ManifestV2 {
                     .broker_contract
                     .as_deref()
                     .ok_or_else(|| invalid("node runtime requires brokerContract"))?;
-                if ![BROKER_CONTRACT_1_0, BROKER_CONTRACT_1_1, BROKER_CONTRACT_1_2]
-                    .contains(&contract)
+                if ![
+                    BROKER_CONTRACT_1_0,
+                    BROKER_CONTRACT_1_1,
+                    BROKER_CONTRACT_1_2,
+                ]
+                .contains(&contract)
                 {
                     return Err(invalid("brokerContract must be 1.0.0, 1.1.0, or 1.2.0"));
                 }

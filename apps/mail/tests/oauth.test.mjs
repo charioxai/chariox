@@ -19,6 +19,51 @@ function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+import {
+  buildHostOAuthStartPayload,
+  describeOAuthErrorCode,
+  normalizeAccountLabel,
+} from '../ui/components/settings.mjs';
+
+describe('Mail Settings Host OAuth UI payload and typed error guidance', () => {
+  it('builds secret-free chariox.oauth.start payload with bind_on_complete', () => {
+    const payload = buildHostOAuthStartPayload({
+      providerId: 'google',
+      email: 'Alice.Test@gmail.com',
+      vaultAccountLabel: 'Work Gmail!',
+      imap: { host: 'imap.gmail.com', port: 993, starttls: false },
+      smtp: { host: 'smtp.gmail.com', port: 465, starttls: false },
+    });
+    assert.equal(payload.provider_id, 'google');
+    assert.equal(payload.vault_credential_id, 'mail-oauth-google-work-gmail');
+    assert.deepEqual(payload.scopes, ['https://mail.google.com/']);
+    assert.deepEqual(payload.tcp_endpoints, [
+      { host: 'imap.gmail.com', port: 993 },
+      { host: 'smtp.gmail.com', port: 465 },
+    ]);
+    assert.equal(payload.login_hint, 'Alice.Test@gmail.com');
+    assert.deepEqual(payload.bind_on_complete, {
+      account: 'work-gmail',
+      credential: 'mail-account',
+      allow: 'write',
+    });
+    assert.equal(normalizeAccountLabel('  My_Mail@Home  '), 'my-mail-home');
+  });
+
+  it('describes typed OAuth error codes without raw protocol dumps', () => {
+    assert.match(describeOAuthErrorCode('cancelled', 'google'), /cancelled/i);
+    assert.match(
+      describeOAuthErrorCode('imap_disabled_by_tenant', 'microsoft'),
+      /Microsoft organization policy/i,
+    );
+    assert.match(
+      describeOAuthErrorCode('redirect_rejected', 'yahoo'),
+      /App Password/i,
+    );
+    assert.match(describeOAuthErrorCode('vault_locked', 'google'), /Vault is locked/i);
+  });
+});
+
 describe('mail_setup_plan real entry point (MailActions.mailSetupPlan)', () => {
   it('routes email string and preferredRoute through MailActions.mailSetupPlan', async () => {
     const dir = makeTempDir('chariox-mail-m2-tool-');
@@ -26,7 +71,7 @@ describe('mail_setup_plan real entry point (MailActions.mailSetupPlan)', () => {
       const db = new MailDatabase(dir);
       const actions = new MailActions({ db });
 
-      // Gmail default -> OAuth2 with kernel StartAppOAuth/GetAppOAuthStatus step
+      // Gmail default -> OAuth2 with kernel StartAppOAuth/GetAppOAuthStatus/CancelAppOAuth step
       const gmailOAuth = await actions.mailSetupPlan({
         email: 'user@gmail.com',
       });
@@ -34,7 +79,17 @@ describe('mail_setup_plan real entry point (MailActions.mailSetupPlan)', () => {
       assert.equal(gmailOAuth.providerId, 'google');
       assert.equal(gmailOAuth.authMode, 'oauth2');
       assert.equal(gmailOAuth.oauth.redirectContract.mode, 'loopback_ip');
-      assert.deepEqual(gmailOAuth.steps[0].kernelRequests, ['StartAppOAuth', 'GetAppOAuthStatus']);
+      assert.equal(gmailOAuth.steps[0].availability, 'ready');
+      assert.deepEqual(gmailOAuth.steps[0].kernelRequests, [
+        'StartAppOAuth',
+        'GetAppOAuthStatus',
+        'CancelAppOAuth',
+      ]);
+      assert.deepEqual(gmailOAuth.steps[0].hostMethods, [
+        'chariox.oauth.start',
+        'chariox.oauth.status',
+        'chariox.oauth.cancel',
+      ]);
       assertOnlyRegisteredCardTypes(gmailOAuth);
 
       // preferredRoute: 'app_password' is respected through the real action entry point

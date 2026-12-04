@@ -398,8 +398,154 @@ impl KernelRuntimeState {
         if method == "chariox.panel" {
             return Ok(serde_json::json!({"placement": "none", "minimized": false}));
         }
+        if matches!(
+            method,
+            "chariox.oauth.start" | "chariox.oauth.status" | "chariox.oauth.cancel"
+        ) {
+            if caller.agent().is_some() {
+                return Err(super::app_view_runtime::view_error(
+                    "OWNER_ONLY",
+                    "Interactive OAuth flows require the App owner",
+                ));
+            }
+            return self
+                .call_user_app_view_oauth(owner, &binding.installation, method, input)
+                .await;
+        }
         self.invoke_app_view_tool(caller, binding, method, input, tracked)
             .await
+    }
+
+    async fn call_user_app_view_oauth(
+        &self,
+        owner: &str,
+        installation_id: &str,
+        method: &str,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, crate::runtime::browser_controller_app_view::BrowserAppViewError>
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ViewStartOAuthInput {
+            provider_id: String,
+            vault_credential_id: String,
+            #[serde(default)]
+            scopes: Vec<String>,
+            #[serde(default)]
+            tcp_endpoints: Vec<crate::local::AppAccountEndpoint>,
+            #[serde(default)]
+            login_hint: Option<String>,
+            #[serde(default)]
+            session_id: Option<String>,
+            #[serde(default)]
+            bind_on_complete: Option<crate::local::AppOAuthBindOnComplete>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ViewFlowIdInput {
+            flow_id: String,
+        }
+
+        match method {
+            "chariox.oauth.start" => {
+                let parsed: ViewStartOAuthInput = serde_json::from_value(input).map_err(|_| {
+                    super::app_view_runtime::view_error(
+                        "INVALID_INPUT",
+                        "Invalid OAuth start parameters",
+                    )
+                })?;
+                let session_id = parsed
+                    .session_id
+                    .unwrap_or_else(|| self.oauth_presentation_session(owner));
+                let request = crate::local::StartAppOAuthRequest {
+                    installation_id: installation_id.to_owned(),
+                    provider_id: parsed.provider_id,
+                    vault_credential_id: parsed.vault_credential_id,
+                    scopes: parsed.scopes,
+                    tcp_endpoints: parsed.tcp_endpoints,
+                    login_hint: parsed.login_hint,
+                    present_in_session_id: Some(session_id),
+                    bind_on_complete: parsed.bind_on_complete,
+                };
+                match self.start_app_oauth_flow(owner.to_owned(), &request).await {
+                    LocalDaemonResponse::AppOAuthFlow(summary) => serde_json::to_value(summary)
+                        .map_err(|_| {
+                            super::app_view_runtime::view_error(
+                                "INTERNAL_ERROR",
+                                "Failed encoding OAuth flow summary",
+                            )
+                        }),
+                    LocalDaemonResponse::AppRequestFailed { code } => {
+                        let msg = format!("OAuth flow start refused ({code:?})");
+                        Err(super::app_view_runtime::view_error(
+                            "OAUTH_START_REFUSED",
+                            &msg,
+                        ))
+                    }
+                    _ => Err(super::app_view_runtime::view_error(
+                        "INTERNAL_ERROR",
+                        "Unexpected response starting OAuth flow",
+                    )),
+                }
+            }
+            "chariox.oauth.status" => {
+                let parsed: ViewFlowIdInput = serde_json::from_value(input).map_err(|_| {
+                    super::app_view_runtime::view_error("INVALID_INPUT", "flow_id is required")
+                })?;
+                let Some(snap) = self
+                    .app_control()
+                    .oauth_flows()
+                    .get_flow(owner, &parsed.flow_id)
+                    .filter(|snap| snap.installation_id == installation_id)
+                else {
+                    return Err(super::app_view_runtime::view_error(
+                        "NOT_FOUND",
+                        "OAuth flow not found",
+                    ));
+                };
+                serde_json::to_value(super::app_control_requests::map_oauth_flow_summary(snap))
+                    .map_err(|_| {
+                        super::app_view_runtime::view_error(
+                            "INTERNAL_ERROR",
+                            "Failed encoding OAuth flow summary",
+                        )
+                    })
+            }
+            "chariox.oauth.cancel" => {
+                let parsed: ViewFlowIdInput = serde_json::from_value(input).map_err(|_| {
+                    super::app_view_runtime::view_error("INVALID_INPUT", "flow_id is required")
+                })?;
+                let owned_by_app = self
+                    .app_control()
+                    .oauth_flows()
+                    .get_flow(owner, &parsed.flow_id)
+                    .is_some_and(|snap| snap.installation_id == installation_id);
+                if !owned_by_app {
+                    return Err(super::app_view_runtime::view_error(
+                        "NOT_FOUND",
+                        "OAuth flow not found",
+                    ));
+                }
+                let Some(snap) = self
+                    .app_control()
+                    .oauth_flows()
+                    .cancel_flow(owner, &parsed.flow_id)
+                else {
+                    return Err(super::app_view_runtime::view_error(
+                        "NOT_FOUND",
+                        "OAuth flow not found",
+                    ));
+                };
+                serde_json::to_value(super::app_control_requests::map_oauth_flow_summary(snap))
+                    .map_err(|_| {
+                        super::app_view_runtime::view_error(
+                            "INTERNAL_ERROR",
+                            "Failed encoding OAuth flow summary",
+                        )
+                    })
+            }
+            _ => unreachable!(),
+        }
     }
 
     async fn user_app_generation_live(

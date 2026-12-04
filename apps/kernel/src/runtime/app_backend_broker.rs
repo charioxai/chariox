@@ -192,7 +192,13 @@ fn build(
             data.clone(),
             fence.clone(),
         ),
-        files: AppFilesBroker::new(store.clone(), owner.clone(), catalog.clone(), admission, data),
+        files: AppFilesBroker::new(
+            store.clone(),
+            owner.clone(),
+            catalog.clone(),
+            admission,
+            data,
+        ),
         publish_store: store,
         publish_owner: owner,
         publish_installation: catalog.installation_id().to_owned(),
@@ -326,7 +332,9 @@ async fn publish_outgoing_event(
         p0 == Some("evt1")
             && p1 == Some(params.occurred_at_ms.to_string().as_str())
             && p2.is_some_and(|h| {
-                h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                h.len() == 64
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
             && parts.next().is_none()
             && params.occurrence_id.len() <= 87

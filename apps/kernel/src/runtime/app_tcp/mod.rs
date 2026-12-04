@@ -53,7 +53,11 @@ pub(crate) fn register_account_stream(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let entry = guard
-        .entry((owner.to_owned(), installation.to_owned(), account.to_owned()))
+        .entry((
+            owner.to_owned(),
+            installation.to_owned(),
+            account.to_owned(),
+        ))
         .or_default();
     entry.retain(|weak| weak.strong_count() > 0);
     entry.push(Arc::downgrade(stream));
@@ -64,7 +68,11 @@ pub(crate) fn fence_account_streams(owner: &str, installation: &str, account: &s
         let mut guard = account_stream_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(&(owner.to_owned(), installation.to_owned(), account.to_owned()))
+        guard.remove(&(
+            owner.to_owned(),
+            installation.to_owned(),
+            account.to_owned(),
+        ))
     };
     if let Some(list) = streams {
         for weak in list {
@@ -104,16 +112,25 @@ pub(crate) struct KernelTcpAccountVault(pub(crate) EventConfig);
 
 impl KernelTcpAccountVault {
     fn open_service(&self) -> Result<crate::secret::RuntimeSecretService, (&'static str, String)> {
-        let config = self
-            .0
-            .get()
-            .ok_or(("ACCOUNT_UNAVAILABLE", "Kernel secret service unavailable".into()))?;
+        let config = self.0.get().ok_or((
+            "ACCOUNT_UNAVAILABLE",
+            "Kernel secret service unavailable".into(),
+        ))?;
         crate::secret::RuntimeSecretService::with_vault_config(
-            crate::credential::load_user_credentials()
-                .map_err(|_| ("ACCOUNT_UNAVAILABLE", "Failed to load user credentials".into()))?,
+            crate::credential::load_user_credentials().map_err(|_| {
+                (
+                    "ACCOUNT_UNAVAILABLE",
+                    "Failed to load user credentials".into(),
+                )
+            })?,
             &config.snapshot().user_config.credential_vault,
         )
-        .map_err(|_| ("ACCOUNT_UNAVAILABLE", "Failed to initialize Vault service".into()))
+        .map_err(|_| {
+            (
+                "ACCOUNT_UNAVAILABLE",
+                "Failed to initialize Vault service".into(),
+            )
+        })
     }
 }
 
@@ -378,7 +395,11 @@ impl AppTcpBroker {
                 "App manifest does not declare capabilities.tcp",
             ));
         };
-        if self.inner.draining.load(std::sync::atomic::Ordering::SeqCst) {
+        if self
+            .inner
+            .draining
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Err(remote("WORKER_DRAINING", "App worker is shutting down"));
         }
         match request.method.as_str() {
@@ -391,11 +412,18 @@ impl AppTcpBroker {
             "tcp.write" => self.handle_write(request.params).await,
             "tcp.read" => self.handle_read(request.params, request.cancellation).await,
             "tcp.close" => self.handle_close(request.params).await,
-            _ => Err(remote("METHOD_UNAVAILABLE", "TCP/DNS method is unavailable")),
+            _ => Err(remote(
+                "METHOD_UNAVAILABLE",
+                "TCP/DNS method is unavailable",
+            )),
         }
     }
 
-    async fn handle_dns_srv(&self, policy: &AppTcpPolicy, params: Value) -> Result<Value, RemoteError> {
+    async fn handle_dns_srv(
+        &self,
+        policy: &AppTcpPolicy,
+        params: Value,
+    ) -> Result<Value, RemoteError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -408,7 +436,11 @@ impl AppTcpBroker {
         Ok(json!({ "records": records }))
     }
 
-    async fn handle_dns_mx(&self, policy: &AppTcpPolicy, params: Value) -> Result<Value, RemoteError> {
+    async fn handle_dns_mx(
+        &self,
+        policy: &AppTcpPolicy,
+        params: Value,
+    ) -> Result<Value, RemoteError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -421,7 +453,11 @@ impl AppTcpBroker {
         Ok(json!({ "records": records }))
     }
 
-    async fn handle_dns_txt(&self, policy: &AppTcpPolicy, params: Value) -> Result<Value, RemoteError> {
+    async fn handle_dns_txt(
+        &self,
+        policy: &AppTcpPolicy,
+        params: Value,
+    ) -> Result<Value, RemoteError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -434,7 +470,11 @@ impl AppTcpBroker {
         Ok(json!({ "records": records }))
     }
 
-    async fn handle_connect(&self, policy: &AppTcpPolicy, params: Value) -> Result<Value, RemoteError> {
+    async fn handle_connect(
+        &self,
+        policy: &AppTcpPolicy,
+        params: Value,
+    ) -> Result<Value, RemoteError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
@@ -511,15 +551,19 @@ impl AppTcpBroker {
             .filter(|s| !s.is_empty())
             .unwrap_or(&normalized_host);
         let transport = if params.tls {
-            let server_name =
-                AppTcpPolicy::server_name(sni_host).map_err(|(c, m)| remote(c, m))?;
+            let server_name = AppTcpPolicy::server_name(sni_host).map_err(|(c, m)| remote(c, m))?;
             let tls = tokio::time::timeout(
                 connect_timeout,
                 TlsTransport::handshake(io, Arc::clone(&policy.tls_config), server_name),
             )
             .await
             .map_err(|_| remote("TLS_HANDSHAKE_TIMEOUT", "TLS handshake timed out"))?
-            .map_err(|error| remote("TLS_HANDSHAKE_FAILED", format!("TLS handshake failed: {error}")))?;
+            .map_err(|error| {
+                remote(
+                    "TLS_HANDSHAKE_FAILED",
+                    format!("TLS handshake failed: {error}"),
+                )
+            })?;
             StreamTransport::Tls(Box::new(tls))
         } else {
             StreamTransport::Plain(io)
@@ -620,13 +664,17 @@ impl AppTcpBroker {
         let owner = self.inner.owner.clone();
         let installation = self.inner.installation.clone();
         let label = params.account_label.clone();
-        let binding: AccountBinding = tokio::task::spawn_blocking(move || {
-            store.app_account(&owner, &installation, &label)
-        })
-        .await
-        .map_err(|_| remote("STORAGE_UNAVAILABLE", "Account lookup failed"))?
-        .map_err(|_| remote("STORAGE_UNAVAILABLE", "Account lookup failed"))?
-        .ok_or_else(|| remote("ACCOUNT_UNKNOWN", "Account is not bound to this installation"))?;
+        let binding: AccountBinding =
+            tokio::task::spawn_blocking(move || store.app_account(&owner, &installation, &label))
+                .await
+                .map_err(|_| remote("STORAGE_UNAVAILABLE", "Account lookup failed"))?
+                .map_err(|_| remote("STORAGE_UNAVAILABLE", "Account lookup failed"))?
+                .ok_or_else(|| {
+                    remote(
+                        "ACCOUNT_UNKNOWN",
+                        "Account is not bound to this installation",
+                    )
+                })?;
 
         if let Some(expected) = params
             .expected_binding_id
@@ -671,7 +719,11 @@ impl AppTcpBroker {
         } else {
             self.inner
                 .vault
-                .secret(&binding.vault_credential_id, &stream.peer_host, stream.peer_port)
+                .secret(
+                    &binding.vault_credential_id,
+                    &stream.peer_host,
+                    stream.peer_port,
+                )
                 .map_err(|(c, m)| remote(c, m))?
         };
         let effective_user = params.username.filter(|u| !u.is_empty()).or(vault_username);
@@ -700,7 +752,10 @@ impl AppTcpBroker {
             stream.fence_account_revocation();
             return Err(remote(
                 "BINDING_MISMATCH",
-                format!("Account `{}` was revoked or rebound during bind", binding.account),
+                format!(
+                    "Account `{}` was revoked or rebound during bind",
+                    binding.account
+                ),
             ));
         }
         Ok(json!({
@@ -764,7 +819,9 @@ impl AppTcpBroker {
                 Ok(json!({ "dataBase64": data_base64, "eof": false }))
             }
             ReadOutcome::Eof => Ok(json!({ "dataBase64": "", "eof": true })),
-            ReadOutcome::TimedOut => Ok(json!({ "dataBase64": "", "eof": false, "timedOut": true })),
+            ReadOutcome::TimedOut => {
+                Ok(json!({ "dataBase64": "", "eof": false, "timedOut": true }))
+            }
         }
     }
 

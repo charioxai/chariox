@@ -437,7 +437,10 @@ impl TcpAccess {
             ));
         }
         if self.dns_srv_prefixes.len() > MAX_DNS_SRV_PREFIXES
-            || !self.dns_srv_prefixes.iter().all(|prefix| valid_srv_prefix(prefix))
+            || !self
+                .dns_srv_prefixes
+                .iter()
+                .all(|prefix| valid_srv_prefix(prefix))
         {
             return Err(invalid_manifest(
                 "tcp.dnsSrvPrefixes must contain up to 16 valid _service._proto prefixes",

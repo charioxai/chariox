@@ -762,6 +762,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::InspectAppConfirmationInput(_) => "app.confirmation.inspect_input",
         LocalDaemonRequest::StartAppOAuth(_) => "app.oauth.start",
         LocalDaemonRequest::GetAppOAuthStatus(_) => "app.oauth.status",
+        LocalDaemonRequest::CancelAppOAuth(_) => "app.oauth.cancel",
         LocalDaemonRequest::OpenAppView(_) => "app.view.open",
         LocalDaemonRequest::OpenUserAppView(_) => "app.user_view.open",
         LocalDaemonRequest::ListUserAppViews(_) => "app.user_view.list",

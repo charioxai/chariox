@@ -224,10 +224,9 @@ impl OAuthProviderConfig {
             "microsoft" | "outlook" | "office365" | "m365" => Some(Self {
                 provider_id: "microsoft".into(),
                 display_name: "Microsoft".into(),
-                auth_endpoint:
-                    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize".into(),
-                token_endpoint:
-                    "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(),
+                auth_endpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+                    .into(),
+                token_endpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(),
                 client_id_env: ENV_OAUTH_MICROSOFT_CLIENT_ID.into(),
                 fallback_client_id_env: None,
                 vault_client_config_key: "oauth-client-microsoft".into(),
@@ -298,7 +297,10 @@ impl OAuthProviderConfig {
         overrides: Option<&BTreeMap<String, String>>,
     ) -> Result<String, OAuthError> {
         if let Some(map) = overrides {
-            if let Some(val) = map.get(&self.client_id_env).filter(|v| !v.trim().is_empty()) {
+            if let Some(val) = map
+                .get(&self.client_id_env)
+                .filter(|v| !v.trim().is_empty())
+            {
                 return Ok(val.trim().to_owned());
             }
             if let Some(fb) = &self.fallback_client_id_env {
@@ -663,7 +665,8 @@ impl LoopbackCallbackListener {
 
             let parsed = Url::parse(&format!("http://127.0.0.1{target}")).ok();
             let Some(url) = parsed else {
-                let _ = write_http_html(&mut stream, "400 Bad Request", "Invalid callback URL.").await;
+                let _ =
+                    write_http_html(&mut stream, "400 Bad Request", "Invalid callback URL.").await;
                 continue;
             };
             if url.path() != self.expected_path {
@@ -998,9 +1001,10 @@ impl OAuthTokenHttpClient for UreqOAuthHttpClient {
                     body: Zeroizing::new(body),
                 })
             }
-            Err(ureq::Error::Transport(transport)) => {
-                Err(classify_transport_error(provider_id, &transport.to_string()))
-            }
+            Err(ureq::Error::Transport(transport)) => Err(classify_transport_error(
+                provider_id,
+                &transport.to_string(),
+            )),
         }
     }
 }
@@ -1048,10 +1052,7 @@ pub fn classify_oauth_error(
     error_description: Option<&str>,
 ) -> OAuthError {
     let code_lower = error_code.trim().to_ascii_lowercase();
-    let desc_lower = error_description
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let desc_lower = error_description.unwrap_or("").trim().to_ascii_lowercase();
 
     // M365 / Entra ID tenant policy or admin-consent blocks.
     if desc_lower.contains("aadsts65001")
@@ -1320,10 +1321,7 @@ pub struct OAuthTokenManager {
 }
 
 impl OAuthTokenManager {
-    pub fn new(
-        store: Arc<dyn OAuthCredentialStore>,
-        http: Arc<dyn OAuthTokenHttpClient>,
-    ) -> Self {
+    pub fn new(store: Arc<dyn OAuthCredentialStore>, http: Arc<dyn OAuthTokenHttpClient>) -> Self {
         Self {
             store,
             http,
@@ -1564,6 +1562,11 @@ pub trait OAuthVaultFlowStore: Send + Sync {
         username: Option<&str>,
         credential: &StoredOAuthCredential,
     ) -> Result<(), OAuthError>;
+
+    /// Removes an unbound OAuth credential when the owner denies the binding handoff.
+    fn delete_oauth_credential(&self, _credential_id: &str) -> Result<(), OAuthError> {
+        Ok(())
+    }
 }
 
 /// Lifecycle state of an interactive kernel-owned OAuth 2.0 PKCE flow.
@@ -1577,7 +1580,7 @@ pub enum OAuthFlowState {
 }
 
 /// Sanitized, secret-free snapshot returned to the owner's client.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OAuthFlowSnapshot {
     pub flow_id: String,
     pub installation_id: String,
@@ -1588,6 +1591,8 @@ pub struct OAuthFlowSnapshot {
     pub vault_credential_id: Option<String>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+    pub binding_status: Option<crate::local::AppOAuthBindingStatus>,
+    pub bound_account: Option<crate::local::AppAccountSummary>,
 }
 
 /// Parameters to start an interactive kernel-owned OAuth 2.0 PKCE flow.
@@ -1603,11 +1608,12 @@ pub struct StartOAuthFlowParams {
     pub callback_timeout: Option<Duration>,
 }
 
-#[derive(Clone)]
 struct OAuthFlowRecord {
     owner: String,
     created_at_ms: u64,
     snapshot: OAuthFlowSnapshot,
+    abort_handle: Option<tokio::task::AbortHandle>,
+    notify: tokio::sync::watch::Sender<OAuthFlowSnapshot>,
 }
 
 const MAX_OAUTH_FLOW_RECORDS: usize = 32;
@@ -1699,7 +1705,10 @@ impl AppOAuthFlowRegistry {
             vault_credential_id: None,
             error_code: None,
             error_message: None,
+            binding_status: None,
+            bound_account: None,
         };
+        let (notify, _) = tokio::sync::watch::channel(snapshot.clone());
 
         {
             let mut guard = self
@@ -1714,7 +1723,11 @@ impl AppOAuthFlowRegistry {
                     .min_by_key(|(_, rec)| rec.created_at_ms)
                     .map(|(k, _)| k.clone())
                 {
-                    guard.remove(&oldest_key);
+                    if let Some(evicted) = guard.remove(&oldest_key) {
+                        if let Some(handle) = evicted.abort_handle {
+                            handle.abort();
+                        }
+                    }
                 } else {
                     break;
                 }
@@ -1725,6 +1738,8 @@ impl AppOAuthFlowRegistry {
                     owner: params.owner.clone(),
                     created_at_ms: now,
                     snapshot: snapshot.clone(),
+                    abort_handle: None,
+                    notify,
                 },
             );
         }
@@ -1737,7 +1752,7 @@ impl AppOAuthFlowRegistry {
         let timeout = params.callback_timeout;
         let flow_id_bg = flow_id.clone();
 
-        tokio::spawn(async move {
+        let join_handle = tokio::spawn(async move {
             let cb = match listener
                 .wait_for_callback(&pkce.state, Some(&provider.provider_id), timeout)
                 .await
@@ -1812,6 +1827,19 @@ impl AppOAuthFlowRegistry {
                 Err(err) => Self::mark_failed(&flows, &flow_id_bg, err),
             }
         });
+        if let Some(rec) = self
+            .flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&flow_id)
+        {
+            if matches!(
+                rec.snapshot.state,
+                OAuthFlowState::AwaitingCallback | OAuthFlowState::Exchanging
+            ) {
+                rec.abort_handle = Some(join_handle.abort_handle());
+            }
+        }
 
         Ok(snapshot)
     }
@@ -1829,13 +1857,83 @@ impl AppOAuthFlowRegistry {
         Some(rec.snapshot.clone())
     }
 
+    /// Subscribes to state transitions for a live OAuth flow owned by `owner`.
+    pub fn subscribe_flow(
+        &self,
+        owner: &str,
+        flow_id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<OAuthFlowSnapshot>> {
+        let guard = self
+            .flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = guard.get(flow_id)?;
+        if rec.owner != owner {
+            return None;
+        }
+        Some(rec.notify.subscribe())
+    }
+
+    /// Cancels an active OAuth flow, aborting the loopback listener/exchange
+    /// and waking any presentation task watching this flow.
+    pub fn cancel_flow(&self, owner: &str, flow_id: &str) -> Option<OAuthFlowSnapshot> {
+        let mut guard = self
+            .flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = guard.get_mut(flow_id)?;
+        if rec.owner != owner {
+            return None;
+        }
+        if matches!(
+            rec.snapshot.state,
+            OAuthFlowState::AwaitingCallback | OAuthFlowState::Exchanging
+        ) {
+            if let Some(handle) = rec.abort_handle.take() {
+                handle.abort();
+            }
+            rec.snapshot.state = OAuthFlowState::Failed;
+            rec.snapshot.error_code = Some("cancelled".to_owned());
+            rec.snapshot.error_message = Some("OAuth sign-in was cancelled".to_owned());
+            let _ = rec.notify.send(rec.snapshot.clone());
+        }
+        Some(rec.snapshot.clone())
+    }
+
+    /// Records the owner-approved binding handoff status on a flow snapshot.
+    pub fn set_binding_outcome(
+        &self,
+        owner: &str,
+        flow_id: &str,
+        status: crate::local::AppOAuthBindingStatus,
+        bound_account: Option<crate::local::AppAccountSummary>,
+    ) {
+        let mut guard = self
+            .flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(rec) = guard.get_mut(flow_id) else {
+            return;
+        };
+        if rec.owner != owner {
+            return;
+        }
+        rec.snapshot.binding_status = Some(status);
+        rec.snapshot.bound_account = bound_account;
+        let _ = rec.notify.send(rec.snapshot.clone());
+    }
+
     fn mark_exchanging(flows: &Mutex<BTreeMap<String, OAuthFlowRecord>>, flow_id: &str) {
         if let Some(rec) = flows
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(flow_id)
         {
+            if rec.snapshot.state != OAuthFlowState::AwaitingCallback {
+                return;
+            }
             rec.snapshot.state = OAuthFlowState::Exchanging;
+            let _ = rec.notify.send(rec.snapshot.clone());
         }
     }
 
@@ -1849,10 +1947,15 @@ impl AppOAuthFlowRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(flow_id)
         {
+            if rec.snapshot.state == OAuthFlowState::Failed {
+                return;
+            }
+            rec.abort_handle = None;
             rec.snapshot.state = OAuthFlowState::Completed;
             rec.snapshot.vault_credential_id = Some(vault_credential_id);
             rec.snapshot.error_code = None;
             rec.snapshot.error_message = None;
+            let _ = rec.notify.send(rec.snapshot.clone());
         }
     }
 
@@ -1866,9 +1969,14 @@ impl AppOAuthFlowRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(flow_id)
         {
+            if rec.snapshot.state == OAuthFlowState::Failed {
+                return;
+            }
+            rec.abort_handle = None;
             rec.snapshot.state = OAuthFlowState::Failed;
             rec.snapshot.error_code = Some(err.code.as_str().to_owned());
             rec.snapshot.error_message = Some(err.message);
+            let _ = rec.notify.send(rec.snapshot.clone());
         }
     }
 }
@@ -2018,7 +2126,10 @@ mod tests {
         let pair = PkcePair::generate();
         assert_eq!(pair.code_challenge_method, "S256");
         assert_eq!(pair.code_verifier().len(), 43);
-        assert_eq!(pkce_s256_challenge(pair.code_verifier()), pair.code_challenge);
+        assert_eq!(
+            pkce_s256_challenge(pair.code_verifier()),
+            pair.code_challenge
+        );
         let debug_str = format!("{pair:?}");
         assert!(!debug_str.contains(pair.code_verifier()));
         assert!(!debug_str.contains(&pair.state));
@@ -2084,10 +2195,8 @@ mod tests {
         assert_eq!(tenant_blocked.code, OAuthErrorCode::ImapDisabledByTenant);
         assert!(!tenant_blocked.message.contains("AADSTS65001"));
 
-        let cert = classify_transport_error(
-            Some("google"),
-            "invalid peer certificate: UnknownIssuer",
-        );
+        let cert =
+            classify_transport_error(Some("google"), "invalid peer certificate: UnknownIssuer");
         assert_eq!(cert.code, OAuthErrorCode::CertUntrusted);
     }
 
@@ -2132,7 +2241,11 @@ mod tests {
         assert!(listener2.redirect_uri().starts_with("http://localhost:"));
         let server_task2 = tokio::spawn(async move {
             listener2
-                .wait_for_callback("expected-state", Some("microsoft"), Some(Duration::from_secs(5)))
+                .wait_for_callback(
+                    "expected-state",
+                    Some("microsoft"),
+                    Some(Duration::from_secs(5)),
+                )
                 .await
         });
         let mut client2 = tokio::net::TcpStream::connect(("127.0.0.1", port2))
@@ -2228,14 +2341,18 @@ mod tests {
         // Vault lock surfaces typed `vault_locked` on next uncached load.
         manager.invalidate("cred-google-1");
         store.locked.store(true, Ordering::SeqCst);
-        let locked_err = manager.valid_access_token("cred-google-1").await.unwrap_err();
+        let locked_err = manager
+            .valid_access_token("cred-google-1")
+            .await
+            .unwrap_err();
         assert_eq!(locked_err.code, OAuthErrorCode::VaultLocked);
     }
 
     #[tokio::test]
     async fn oauth_flow_registry_runs_pkce_loopback_exchange_and_stores_in_vault() {
         let http = Arc::new(MockOAuthHttp::new(Duration::ZERO));
-        let registry = AppOAuthFlowRegistry::new(Arc::clone(&http) as Arc<dyn OAuthTokenHttpClient>);
+        let registry =
+            AppOAuthFlowRegistry::new(Arc::clone(&http) as Arc<dyn OAuthTokenHttpClient>);
         let vault = Arc::new(InMemoryVaultFlowStore::new());
         vault.clients.lock().unwrap().insert(
             "oauth-client-google".into(),
@@ -2268,7 +2385,10 @@ mod tests {
         let auth_url = Url::parse(&started.authorization_url).unwrap();
         let params: HashMap<String, String> = auth_url.query_pairs().into_owned().collect();
         let state = params.get("state").unwrap().clone();
-        assert_eq!(params.get("code_challenge_method").map(String::as_str), Some("S256"));
+        assert_eq!(
+            params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
         let redirect_url = Url::parse(&started.redirect_uri).unwrap();
         let port = redirect_url.port().unwrap();
 
@@ -2301,7 +2421,13 @@ mod tests {
         assert!(registry.get_flow("other-owner", &started.flow_id).is_none());
 
         // Stored credential in Vault carries the refreshed tokens & Vault client secret.
-        let stored = vault.saved.lock().unwrap().get("mail-gmail-oauth").unwrap().clone();
+        let stored = vault
+            .saved
+            .lock()
+            .unwrap()
+            .get("mail-gmail-oauth")
+            .unwrap()
+            .clone();
         assert_eq!(stored.provider_id, "google");
         assert_eq!(stored.client_id, "google-desktop-cid");
         assert_eq!(&*stored.refresh_token, "rotated-rt-1");
@@ -2447,22 +2573,28 @@ mod tests {
                 } else {
                     (format!("oauth-{idx:04}"), now.saturating_sub(1_000))
                 };
+                let snap = OAuthFlowSnapshot {
+                    flow_id: key.clone(),
+                    installation_id: "inst-mail".into(),
+                    provider_id: "google".into(),
+                    state: OAuthFlowState::AwaitingCallback,
+                    authorization_url: String::new(),
+                    redirect_uri: String::new(),
+                    vault_credential_id: None,
+                    error_code: None,
+                    error_message: None,
+                    binding_status: None,
+                    bound_account: None,
+                };
+                let (notify, _) = tokio::sync::watch::channel(snap.clone());
                 guard.insert(
-                    key.clone(),
+                    key,
                     OAuthFlowRecord {
                         owner: "owner-1".into(),
                         created_at_ms: created,
-                        snapshot: OAuthFlowSnapshot {
-                            flow_id: key,
-                            installation_id: "inst-mail".into(),
-                            provider_id: "google".into(),
-                            state: OAuthFlowState::AwaitingCallback,
-                            authorization_url: String::new(),
-                            redirect_uri: String::new(),
-                            vault_credential_id: None,
-                            error_code: None,
-                            error_message: None,
-                        },
+                        snapshot: snap,
+                        abort_handle: None,
+                        notify,
                     },
                 );
             }
@@ -2472,5 +2604,67 @@ mod tests {
                 .map(|(k, _)| k.clone());
             assert_eq!(oldest_key.as_deref(), Some("oauth-zzzz-oldest"));
         }
+    }
+
+    #[tokio::test]
+    async fn oauth_flow_cancel_aborts_listener_wakes_subscribers_and_records_binding_outcome() {
+        let registry = AppOAuthFlowRegistry::default();
+        let vault = Arc::new(InMemoryVaultFlowStore::new());
+        vault.clients.lock().unwrap().insert(
+            "oauth-client-google".into(),
+            OAuthClientVaultConfig {
+                client_id: "test-google-client".into(),
+                client_secret: Some(Zeroizing::new("test-secret".into())),
+            },
+        );
+        let started = registry
+            .start_flow(
+                StartOAuthFlowParams {
+                    owner: "owner-1".into(),
+                    installation_id: "inst-mail".into(),
+                    provider_id: "google".into(),
+                    vault_credential_id: "mail-google-cancel".into(),
+                    scopes: vec!["https://mail.google.com/".into()],
+                    allowed_hosts: vec!["imap.gmail.com".into()],
+                    login_hint: Some("alice@gmail.com".into()),
+                    callback_timeout: Some(Duration::from_secs(30)),
+                },
+                vault,
+            )
+            .await
+            .expect("flow should start");
+        assert_eq!(started.state, OAuthFlowState::AwaitingCallback);
+
+        let mut rx = registry
+            .subscribe_flow("owner-1", &started.flow_id)
+            .expect("owner subscribes to flow");
+        assert!(registry
+            .subscribe_flow("other-owner", &started.flow_id)
+            .is_none());
+        assert!(registry
+            .cancel_flow("other-owner", &started.flow_id)
+            .is_none());
+
+        let cancelled = registry
+            .cancel_flow("owner-1", &started.flow_id)
+            .expect("owner cancels flow");
+        assert_eq!(cancelled.state, OAuthFlowState::Failed);
+        assert_eq!(cancelled.error_code.as_deref(), Some("cancelled"));
+
+        rx.changed().await.expect("subscriber wakes on cancel");
+        assert_eq!(rx.borrow().state, OAuthFlowState::Failed);
+        assert_eq!(rx.borrow().error_code.as_deref(), Some("cancelled"));
+
+        registry.set_binding_outcome(
+            "owner-1",
+            &started.flow_id,
+            crate::local::AppOAuthBindingStatus::Denied,
+            None,
+        );
+        let updated = registry.get_flow("owner-1", &started.flow_id).unwrap();
+        assert_eq!(
+            updated.binding_status,
+            Some(crate::local::AppOAuthBindingStatus::Denied)
+        );
     }
 }
