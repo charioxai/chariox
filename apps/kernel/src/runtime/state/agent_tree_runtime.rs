@@ -29,7 +29,14 @@ impl KernelRuntimeState {
         let agents = self.owned.agent_store.list_agents();
         let active_turns = self.active_turn_snapshot();
         let (tree, _) = self
-            .read_agent_tree(&session, &request.agent_id, &tasks, &agents, &active_turns)
+            .read_agent_tree(
+                &session,
+                &request.agent_id,
+                &tasks,
+                &agents,
+                &active_turns,
+                false,
+            )
             .ok_or_else(|| DaemonError::AgentNotInSession {
                 session_id: request.session_id.clone(),
                 agent_id: request.agent_id.clone(),
@@ -50,6 +57,7 @@ impl KernelRuntimeState {
         tasks: &[crate::durable_state::agent_lifecycle::AgentTaskExecution],
         agents: &[crate::agent::AgentInstance],
         active_turns: &std::collections::BTreeMap<String, crate::app::ActiveTurnState>,
+        nonblocking_processes: bool,
     ) -> Option<(AgentTree, u64)> {
         let store = &self.owned.durable_state_store;
         let held_by_agent = self.owned.decisions_held_by_agents(session.id());
@@ -111,7 +119,7 @@ impl KernelRuntimeState {
                         // The stored Room has no agents of its own: sub-agents live in the agent store.
                         self.session_with_agents(agent.session_id())
                             .ok()
-                            .map(|room| self.agent_activity_for_tree(&room))
+                            .map(|room| self.agent_activity_for_tree(&room, nonblocking_processes))
                             .unwrap_or_default()
                     });
                 activity
@@ -169,7 +177,7 @@ impl KernelRuntimeState {
             };
             for root in roots {
                 let Some((tree, fingerprint)) =
-                    self.read_agent_tree(&session, &root, &tasks, &agents, &active_turns)
+                    self.read_agent_tree(&session, &root, &tasks, &agents, &active_turns, true)
                 else {
                     continue;
                 };

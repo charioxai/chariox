@@ -127,19 +127,13 @@ impl SessionSnapshotProjection {
                     session.can_view_tree_agent_owned_by(user_id, agent.owner_user_id())
                 })
         });
-        self.jobs.retain(|job| {
-            self.session.agents().iter().any(|agent| {
-                agent.id() == job.agent_id
-                    && self
-                        .session
-                        .can_view_tree_agent_owned_by(user_id, agent.owner_user_id())
-            })
-        });
+        self.jobs
+            .retain(|job| self.session.can_view_agent_work(user_id, &job.agent_id));
+        self.processes
+            .retain(|process| process.visible_to_user(&self.session, user_id));
         self.session = self
             .session
             .redacted_for_user_with_workflow_history(user_id, history)?;
-        self.processes
-            .retain(|process| process.belongs_to_room_agent(&self.session));
         self.agent_activity =
             crate::runtime::session_projection_refresh::redact_agent_activity_for_session(
                 self.agent_activity,

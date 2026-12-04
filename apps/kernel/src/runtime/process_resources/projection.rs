@@ -26,10 +26,26 @@ pub struct SessionProcess {
 }
 
 impl SessionProcess {
-    pub(crate) fn belongs_to_room_agent(&self, session: &crate::session::RuntimeSession) -> bool {
+    /// Whether this process belongs to a freeform (non-archived) Room agent or sub-agent in
+    /// `session` that `viewer` may see in the tree.
+    pub(crate) fn visible_to_user(
+        &self,
+        session: &crate::session::RuntimeSession,
+        viewer: &str,
+    ) -> bool {
+        matches!(&self.owner, SessionProcessOwner::Agent(agent_id)
+            if session.can_view_agent_work(viewer, agent_id))
+    }
+
+    /// Whether this process belongs to an unarchived freeform Room agent or sub-agent in
+    /// `session` (before per-viewer redaction).
+    pub(crate) fn belongs_to_session_agent(
+        &self,
+        session: &crate::session::RuntimeSession,
+    ) -> bool {
         matches!(&self.owner, SessionProcessOwner::Agent(agent_id)
         if session.agents().iter().any(|agent| {
-            agent.id() == agent_id && agent.is_room_agent() && agent.visible_in_freeform()
+            agent.id() == agent_id && agent.visible_in_freeform()
         }))
     }
 }
@@ -136,6 +152,74 @@ pub(crate) fn for_session(
     rows
 }
 
+/// Non-blocking snapshot of observed session processes for callers (such as the wake
+/// scheduler's agent tree publisher) that must never wait on the process registry lock.
+pub(crate) fn try_for_session(
+    session_id: &str,
+    providers: &crate::provider::ProviderProcessServiceStore,
+    terminals: &crate::room_terminal::RoomTerminalService,
+) -> Vec<SessionProcess> {
+    let snapshot = {
+        let Ok(mut registry) = super::registry().try_lock() else {
+            return Vec::new();
+        };
+        registry.retain(|_, state| state.strong_count() > 0);
+        registry
+            .iter()
+            .filter_map(|(key, state)| Some((key.clone(), state.upgrade()?)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let observed_keys = snapshot.keys().cloned().collect::<Vec<_>>();
+    let mut keys = providers
+        .observed_run_owners_for_session(session_id, &observed_keys)
+        .into_iter()
+        .map(|(agent, run)| (SessionProcessOwner::Agent(agent), run))
+        .collect::<Vec<_>>();
+    keys.extend(terminals.process_keys(session_id));
+    for (key, state) in &snapshot {
+        let Ok(observation) = state.try_lock() else {
+            continue;
+        };
+        if let Some(listing) = observation
+            .listed
+            .as_ref()
+            .filter(|listing| listing.session_id == session_id)
+        {
+            keys.push((listing.owner.clone(), key.clone()));
+        }
+    }
+    let now_ms = crate::session::unix_epoch_ms();
+    let mut rows = Vec::new();
+    for (owner, key) in keys {
+        let Some(state) = snapshot.get(&key) else {
+            continue;
+        };
+        let Ok(observation) = state.try_lock() else {
+            continue;
+        };
+        let states = states_of_observation(&observation);
+        rows.extend(
+            observation
+                .samples
+                .iter()
+                .filter(|sample| now_ms.saturating_sub(sample.sampled_at_ms) <= 5000)
+                .cloned()
+                .map(|process| SessionProcess {
+                    remote_available: false,
+                    remote_refusal: None,
+                    estimate: None,
+                    placement: None,
+                    owner: owner.clone(),
+                    state: states.get(&process.pid).cloned().unwrap_or_default(),
+                    process,
+                }),
+        );
+    }
+    rows.sort_by_key(|row| row.process.pid);
+    rows.dedup_by_key(|row| row.process.pid);
+    rows
+}
+
 /// The row for a command: running, or waiting with everything clients show.
 pub(super) fn state_of(entry: &admission::Entry) -> SessionProcessState {
     let Some(wait) = entry.wait else {
@@ -164,17 +248,9 @@ pub(super) fn state_of(entry: &admission::Entry) -> SessionProcessState {
     }
 }
 
-/// The waiting commands of one workload, by their own process.
-pub(super) fn states_for_key(key: &str) -> std::collections::BTreeMap<u32, SessionProcessState> {
-    let Some(state) = super::registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-        .and_then(std::sync::Weak::upgrade)
-    else {
-        return Default::default();
-    };
-    let observation = state.lock().unwrap_or_else(|e| e.into_inner());
+fn states_of_observation(
+    observation: &super::Observation,
+) -> std::collections::BTreeMap<u32, SessionProcessState> {
     observation
         .admission
         .iter()
@@ -189,6 +265,20 @@ pub(super) fn states_for_key(key: &str) -> std::collections::BTreeMap<u32, Sessi
                 .map(|(pid, (since_ms, command))| (*pid, frozen_state(command, *since_ms))),
         )
         .collect()
+}
+
+/// The waiting commands of one workload, by their own process.
+pub(super) fn states_for_key(key: &str) -> std::collections::BTreeMap<u32, SessionProcessState> {
+    let Some(state) = super::registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .and_then(std::sync::Weak::upgrade)
+    else {
+        return Default::default();
+    };
+    let observation = state.lock().unwrap_or_else(|e| e.into_inner());
+    states_of_observation(&observation)
 }
 
 /// A workload memory exhaustion froze reads as paused for memory.

@@ -187,14 +187,21 @@ impl KernelRuntimeState {
         })
     }
 
-    /// What the agent tree reads of a Room's agents. The commands a Room holds for room come from the process
-    /// registry, which the wake scheduler (it publishes tree changes) must never wait on: the tree names waits
-    /// from the durable wakes and the Room's cards only.
+    /// What the agent tree reads of a Room's agents, including held/paused commands from the
+    /// process registry and queued jobs. The wake scheduler passes `nonblocking_processes = true`
+    /// so tree publication never waits on the process registry lock.
     pub(crate) fn agent_activity_for_tree(
         &self,
         session: &crate::session::RuntimeSession,
+        nonblocking_processes: bool,
     ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
-        self.agent_activity_projected(session, None, crate::session::unix_epoch_ms(), &Vec::new)
+        self.agent_activity_projected(session, None, crate::session::unix_epoch_ms(), &|| {
+            if nonblocking_processes {
+                self.session_processes_nonblocking(session.id())
+            } else {
+                self.session_processes(session.id())
+            }
+        })
     }
 
     fn agent_activity_projected(
