@@ -286,7 +286,7 @@ impl KernelRuntimeState {
                     return Ok(failed(AppRequestErrorCode::NotFound));
                 }
                 let result = self
-                    .invoke_user_app_view_call(
+                    .invoke_user_app_view_call_classified(
                         owner,
                         &request.view_id,
                         &binding,
@@ -303,7 +303,7 @@ impl KernelRuntimeState {
                                 result: value.clone(),
                             }
                         }
-                        Err(err) => classify_view_call_error(&err.code),
+                        Err(err) => classify_view_call_error(err),
                     };
                     if guard.settle(settled).is_err() {
                         return Ok(failed(AppRequestErrorCode::StorageUnavailable));
@@ -314,9 +314,9 @@ impl KernelRuntimeState {
                         result: Some(result),
                         error: None,
                     }),
-                    Err(error) => Ok(LocalDaemonResponse::UserAppViewCallResult {
+                    Err(classified) => Ok(LocalDaemonResponse::UserAppViewCallResult {
                         result: None,
-                        error: Some(error),
+                        error: Some(classified.error),
                     }),
                 }
             }
@@ -630,6 +630,25 @@ impl KernelRuntimeState {
         caller: super::app_view_runtime::ViewCaller<'_>,
     ) -> Result<serde_json::Value, crate::runtime::browser_controller_app_view::BrowserAppViewError>
     {
+        self.invoke_user_app_view_call_classified(
+            owner, view_id, binding, method, input, tracked, caller,
+        )
+        .await
+        .map_err(|classified| classified.error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn invoke_user_app_view_call_classified(
+        &self,
+        owner: &str,
+        view_id: &str,
+        binding: &AppViewBinding,
+        method: &str,
+        input: serde_json::Value,
+        tracked: &mut crate::runtime::app_views::ViewCall,
+        caller: super::app_view_runtime::ViewCaller<'_>,
+    ) -> Result<serde_json::Value, super::app_view_runtime::ClassifiedViewCallError> {
+        use super::app_view_runtime::{ClassifiedViewCallError, ViewCallErrorDisposition};
         if self
             .app_control()
             .user_views()
@@ -637,10 +656,10 @@ impl KernelRuntimeState {
             .is_none()
             || tracked.is_cancelled()
         {
-            return Err(super::app_view_runtime::view_error(
-                "CANCELLED",
-                "App view closed",
-            ));
+            return Err(ClassifiedViewCallError {
+                error: super::app_view_runtime::view_error("CANCELLED", "App view closed"),
+                disposition: ViewCallErrorDisposition::NotAdmitted,
+            });
         }
         if let Some(agent) = caller.agent() {
             let user = self.provider_account_authority_owner_user_id(agent.owner_user_id());
@@ -649,7 +668,10 @@ impl KernelRuntimeState {
                 .iter()
                 .any(|alias| alias == owner)
             {
-                return Err(super::app_view_runtime::agent_not_granted());
+                return Err(ClassifiedViewCallError {
+                    error: super::app_view_runtime::agent_not_granted(),
+                    disposition: ViewCallErrorDisposition::DomainRefusal,
+                });
             }
             let fence = self.owned.kernel_browser_host.run_fence(&user, agent.id());
             tracked.retain_run_fence(fence);
@@ -662,7 +684,7 @@ impl KernelRuntimeState {
         if method == "chariox.panel" {
             return Ok(serde_json::json!({"placement": "none", "minimized": false}));
         }
-        self.invoke_app_view_tool(caller, binding, method, input, tracked)
+        self.invoke_app_view_tool_classified(caller, binding, method, input, tracked)
             .await
     }
 
@@ -901,41 +923,44 @@ impl Drop for PendingOperationGuard {
     }
 }
 
-fn classify_view_call_error(code: &str) -> crate::runtime::client_app_view_handoff::OperationState {
+fn classify_view_call_error(
+    classified: &super::app_view_runtime::ClassifiedViewCallError,
+) -> crate::runtime::client_app_view_handoff::OperationState {
+    use super::app_view_runtime::ViewCallErrorDisposition;
     use crate::runtime::client_app_view_handoff::{OperationState, TerminalOutcomeStatus};
-    match code {
-        // Zero-effect transient/capacity refusals before execution: safe to retry with attempt += 1.
-        "APP_BUSY" | "APP_UNAVAILABLE" | "BUSY" | "OVERLOADED" | "QUEUE_FULL" => {
-            OperationState::NotAdmitted {
+    let code = classified.error.code.as_str();
+    match classified.disposition {
+        // Call was refused before the worker saw it (zero effect): safe to retry with attempt += 1.
+        ViewCallErrorDisposition::NotAdmitted => OperationState::NotAdmitted {
+            reason: code.to_owned(),
+        },
+        // Call failed or was interrupted after reaching execution/commit: ambiguous, manual recovery.
+        ViewCallErrorDisposition::AmbiguousExecution => OperationState::UpdatePreempted {
+            reason: code.to_owned(),
+            effect_none: false,
+        },
+        // Schema/method validation failure or typed error returned by the App handler itself.
+        ViewCallErrorDisposition::DomainRefusal => match code {
+            "USER_CANCELED" => OperationState::TerminalOutcome {
+                status: TerminalOutcomeStatus::UserCanceled,
                 reason: code.to_owned(),
-            }
-        }
-        // Mid-call interruptions where side-effect completion is indeterminate: manual recovery.
-        "CANCELLED" | "TIMEOUT" | "WORKER_EXITED" | "CHANNEL_CLOSED" => {
-            OperationState::UpdatePreempted {
+            },
+            "APPROVAL_DENIED" => OperationState::TerminalOutcome {
+                status: TerminalOutcomeStatus::ApprovalDenied,
                 reason: code.to_owned(),
-                effect_none: false,
-            }
-        }
-        "USER_CANCELED" => OperationState::TerminalOutcome {
-            status: TerminalOutcomeStatus::UserCanceled,
-            reason: code.to_owned(),
-        },
-        "APPROVAL_DENIED" => OperationState::TerminalOutcome {
-            status: TerminalOutcomeStatus::ApprovalDenied,
-            reason: code.to_owned(),
-        },
-        "CONFIRMATION_DECLINED" => OperationState::TerminalOutcome {
-            status: TerminalOutcomeStatus::ConfirmationDeclined,
-            reason: code.to_owned(),
-        },
-        "CONFIRMATION_EXPIRED" => OperationState::TerminalOutcome {
-            status: TerminalOutcomeStatus::ConfirmationExpired,
-            reason: code.to_owned(),
-        },
-        _ => OperationState::TerminalOutcome {
-            status: TerminalOutcomeStatus::DomainRefusal,
-            reason: code.to_owned(),
+            },
+            "CONFIRMATION_DECLINED" => OperationState::TerminalOutcome {
+                status: TerminalOutcomeStatus::ConfirmationDeclined,
+                reason: code.to_owned(),
+            },
+            "CONFIRMATION_EXPIRED" => OperationState::TerminalOutcome {
+                status: TerminalOutcomeStatus::ConfirmationExpired,
+                reason: code.to_owned(),
+            },
+            _ => OperationState::TerminalOutcome {
+                status: TerminalOutcomeStatus::DomainRefusal,
+                reason: code.to_owned(),
+            },
         },
     }
 }
@@ -947,41 +972,124 @@ mod lease_tests;
 #[cfg(test)]
 mod handoff_error_classification_tests {
     use super::classify_view_call_error;
+    use crate::durable_state::app_tools::AppToolsError;
+    use crate::runtime::app_call_errors;
+    use crate::runtime::app_worker::AppWorkerError;
     use crate::runtime::client_app_view_handoff::{OperationState, TerminalOutcomeStatus};
+    use crate::runtime::state::app_view_runtime::{
+        app_error_classified, view_error, ClassifiedViewCallError, ViewCallErrorDisposition,
+    };
+    use chariox_app_runtime::app_catalog::CatalogError;
+    use chariox_app_runtime::wire::RemoteError;
+
+    fn mk(code: &str, disposition: ViewCallErrorDisposition) -> ClassifiedViewCallError {
+        ClassifiedViewCallError {
+            error: view_error(code, "test"),
+            disposition,
+        }
+    }
 
     #[test]
-    fn maps_transient_interrupted_and_domain_errors_to_distinct_receipt_states() {
+    fn maps_real_invoke_app_view_tool_errors_by_execution_phase() {
+        // Pre-execution zero-effect refusals -> NotAdmitted (retryable with attempt += 1).
+        let (updating_code, _) = app_call_errors::updating();
+        let (busy_code, _) = app_call_errors::admission_busy();
+        for code in [
+            "APP_VIEW_STALE",
+            updating_code.as_str(),
+            busy_code.as_str(),
+            "APP_UNAVAILABLE",
+            "CANCELLED",
+        ] {
+            assert_eq!(
+                classify_view_call_error(&mk(code, ViewCallErrorDisposition::NotAdmitted)),
+                OperationState::NotAdmitted {
+                    reason: code.to_owned()
+                },
+                "pre-execution {code} must map to NotAdmitted"
+            );
+        }
+
+        // Post-enqueue / post-reply failures -> UpdatePreempted { effect_none: false } (manual recovery).
+        let (uncertain_code, _) = app_call_errors::reply_unrecorded();
+        let (deadline_code, _) = app_call_errors::worker_call_error(&AppWorkerError::Deadline);
+        let (mem_code, _) = app_call_errors::worker_call_error(&AppWorkerError::MemoryLimit);
+        let (in_flight_updating_code, _) =
+            app_call_errors::worker_call_error(&AppWorkerError::Updating);
+        let (worker_err_code, _) = app_call_errors::worker_call_error(&AppWorkerError::Unavailable);
+        for code in [
+            uncertain_code.as_str(),
+            deadline_code.as_str(),
+            mem_code.as_str(),
+            in_flight_updating_code.as_str(),
+            worker_err_code.as_str(),
+            "APP_UNAVAILABLE",
+            "CANCELLED",
+        ] {
+            assert_eq!(
+                classify_view_call_error(&mk(code, ViewCallErrorDisposition::AmbiguousExecution)),
+                OperationState::UpdatePreempted {
+                    reason: code.to_owned(),
+                    effect_none: false
+                },
+                "post-execution {code} must map to ambiguous UpdatePreempted"
+            );
+        }
+
+        // accept_app_tool_reply classification: App's own RemoteError is DomainRefusal,
+        // while output-schema, deadline, worker, or storage failures are AmbiguousExecution.
+        let app_conflict =
+            app_error_classified(AppToolsError::Catalog(CatalogError::Worker(RemoteError {
+                code: "CONFLICT".into(),
+                message: "stale revision".into(),
+                retryable: Some(false),
+            })));
         assert_eq!(
-            classify_view_call_error("APP_BUSY"),
-            OperationState::NotAdmitted {
-                reason: "APP_BUSY".into()
-            }
-        );
-        assert_eq!(
-            classify_view_call_error("APP_UNAVAILABLE"),
-            OperationState::NotAdmitted {
-                reason: "APP_UNAVAILABLE".into()
-            }
-        );
-        assert_eq!(
-            classify_view_call_error("CANCELLED"),
-            OperationState::UpdatePreempted {
-                reason: "CANCELLED".into(),
-                effect_none: false
-            }
-        );
-        assert_eq!(
-            classify_view_call_error("APPROVAL_DENIED"),
-            OperationState::TerminalOutcome {
-                status: TerminalOutcomeStatus::ApprovalDenied,
-                reason: "APPROVAL_DENIED".into()
-            }
-        );
-        assert_eq!(
-            classify_view_call_error("VALIDATION_FAILED"),
+            classify_view_call_error(&app_conflict),
             OperationState::TerminalOutcome {
                 status: TerminalOutcomeStatus::DomainRefusal,
-                reason: "VALIDATION_FAILED".into()
+                reason: "CONFLICT".into(),
+            }
+        );
+
+        let app_declined =
+            app_error_classified(AppToolsError::Catalog(CatalogError::Worker(RemoteError {
+                code: "CONFIRMATION_DECLINED".into(),
+                message: "owner declined".into(),
+                retryable: Some(false),
+            })));
+        assert_eq!(
+            classify_view_call_error(&app_declined),
+            OperationState::TerminalOutcome {
+                status: TerminalOutcomeStatus::ConfirmationDeclined,
+                reason: "CONFIRMATION_DECLINED".into(),
+            }
+        );
+
+        let invalid_output = app_error_classified(AppToolsError::Catalog(CatalogError::Output));
+        assert_eq!(
+            classify_view_call_error(&invalid_output),
+            OperationState::UpdatePreempted {
+                reason: "INVALID_OUTPUT".into(),
+                effect_none: false,
+            }
+        );
+
+        let reply_deadline = app_error_classified(AppToolsError::Catalog(CatalogError::Deadline));
+        assert_eq!(
+            classify_view_call_error(&reply_deadline),
+            OperationState::UpdatePreempted {
+                reason: "DEADLINE_EXCEEDED".into(),
+                effect_none: false,
+            }
+        );
+
+        let worker_mem = app_error_classified(AppToolsError::Worker(AppWorkerError::MemoryLimit));
+        assert_eq!(
+            classify_view_call_error(&worker_mem),
+            OperationState::UpdatePreempted {
+                reason: "APP_MEMORY_LIMIT".into(),
+                effect_none: false,
             }
         );
     }
