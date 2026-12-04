@@ -170,8 +170,11 @@ impl KernelRuntimeState {
         // Whether the command the wait was on was stopped, for what the agent is told.
         let mut command_stopped = false;
         let stopped = if wake.kind == "process" {
-            command_stopped = true;
-            self.cancel_agent_watched_process(&wake.id).await.map(drop)
+            // False when no running command was in the kernel's hands (a leased command is
+            // stopped by its worker): the agent hears it may still run.
+            let stopped = self.cancel_agent_watched_process(&wake.id).await;
+            command_stopped = matches!(stopped, Ok(true));
+            stopped.map(drop)
         } else if wake.kind == super::adopted_process_wake::KIND {
             if let Some(driver) = self.adopted_process_wake_driver.as_ref() {
                 command_stopped = driver.stop_command(wake);

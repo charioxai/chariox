@@ -4144,6 +4144,39 @@ async fn a_persons_cancel_after_the_turn_ended_reaches_the_agents_next_turn_once
     let _ = command.wait();
 }
 
+/// A cancel that could not stop the command says so: the agent must stop it itself.
+#[tokio::test]
+async fn a_cancel_that_could_not_stop_the_command_tells_the_agent_it_still_runs() {
+    let f = fixture("owner-cancel-not-stopped", true).await;
+    let task = f.begin(&f.prompt_id);
+    let (wake_id, mut command) = arm_unheld_command_wait(&f, &task, "the nightly build");
+    owner_cancel(&f, &wake_id).await;
+    assert!(
+        command.try_wait().unwrap().is_none(),
+        "the kernel held no handle to stop the command"
+    );
+    let notices = f.notices();
+    assert!(
+        notices.contains(
+            "cancelled your wait on `the nightly build`; the kernel did not stop its command"
+        ),
+        "{notices}"
+    );
+    assert!(!notices.contains("stopped the command"), "{notices}");
+    let next_turn = f
+        .store()
+        .agent_task_cancellation_notices(&f.room, &f.agent)
+        .unwrap();
+    assert!(
+        next_turn.iter().any(|event| event.payload["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("the kernel did not stop its command"))),
+        "{next_turn:?}"
+    );
+    let _ = command.kill();
+    let _ = command.wait();
+}
+
 /// The terminal wake driver holds the runtime and the runtime owns the Room terminal service
 /// and the wake registry the driver is registered in. Dropping the runtime must free all of
 /// it, or a kernel rebuilt in the same process can never take over the durable state lock.
