@@ -354,7 +354,7 @@ impl KernelRuntimeOwnedState {
             ),
         );
         let turn = crate::provider::TurnSubstitute {
-            prompt_id: format!("pending:{node_run_id}"),
+            prompt_id: crate::provider::TurnSubstitute::workflow_node_turn(node_run_id),
             tried: vec![profile.clone()],
         };
         Ok((agent.with_substitute_profile(&profile), Some(turn)))

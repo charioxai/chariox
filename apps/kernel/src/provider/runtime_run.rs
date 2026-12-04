@@ -647,6 +647,24 @@ impl RuntimeProviderRun {
         Ok(true)
     }
 
+    /// Queue activation gives a turn a fresh id; a substitute admitted for the
+    /// queued turn follows it.
+    pub(crate) fn bind_turn_substitute_to_activated_prompt(
+        &mut self,
+        queued: &crate::session::PromptQueueItem,
+        active_prompt_id: &str,
+    ) -> bool {
+        let Some(turn) = self
+            .turn_substitute
+            .as_mut()
+            .filter(|turn| turn.admitted_for_queued(queued))
+        else {
+            return false;
+        };
+        turn.prompt_id = active_prompt_id.to_string();
+        true
+    }
+
     pub(crate) fn turn_substitute(&self) -> Option<&super::TurnSubstitute> {
         self.turn_substitute.as_ref()
     }

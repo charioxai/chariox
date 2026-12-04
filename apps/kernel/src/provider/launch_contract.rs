@@ -676,6 +676,23 @@ pub(crate) struct TurnSubstitute {
     pub(crate) tried: Vec<crate::agent::AgentSubstituteProfile>,
 }
 
+impl TurnSubstitute {
+    /// The turn a workflow node's substitute is admitted for before the
+    /// node's prompt is active.
+    pub(crate) fn workflow_node_turn(workflow_node_run_id: &str) -> String {
+        format!("pending:{workflow_node_run_id}")
+    }
+
+    /// Whether this substitute was admitted for the queued prompt `queued`:
+    /// by its id, or by its workflow node.
+    pub(crate) fn admitted_for_queued(&self, queued: &crate::session::PromptQueueItem) -> bool {
+        self.prompt_id == queued.id()
+            || queued
+                .workflow_node_run_id()
+                .is_some_and(|node_run_id| self.prompt_id == Self::workflow_node_turn(node_run_id))
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentExecutionMode {

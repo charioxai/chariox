@@ -143,7 +143,7 @@ pub(super) fn start_workflow_provider_run_for_agent(
         .prompt_owner_active_prompt_for_agent(session_id, agent_id)?
         .map(|prompt| prompt.id().to_string());
     let turn_prompt_id = active_prompt_id
-        .or_else(|| workflow_node_run_id.map(|node_run_id| format!("pending:{node_run_id}")));
+        .or_else(|| workflow_node_run_id.map(crate::provider::TurnSubstitute::workflow_node_turn));
     app.with_admission_substitute(session_id, agent_id, turn_prompt_id.as_deref(), |app| {
         launch_workflow_provider_run_for_agent(
             app,
