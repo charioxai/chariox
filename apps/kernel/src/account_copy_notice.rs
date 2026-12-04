@@ -316,7 +316,9 @@ impl ProviderAccountProfileRegistry {
             return Ok(None);
         };
         let provider = crate::provider::provider_descriptor(&profile.provider)
-            .map_or(profile.provider.as_str(), |descriptor| descriptor.display_name);
+            .map_or(profile.provider.as_str(), |descriptor| {
+                descriptor.display_name
+            });
         let message = format!("{provider} credentials on {machine} were copied from {}. The provider may invalidate one copy when another refreshes; you may need to log in on this machine later.", notice.source_machine);
         notice.notified_machines.push(machine.into());
         if let Err(error) = self.persist_locked(&document) {

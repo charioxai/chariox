@@ -42,9 +42,8 @@ pub fn canonical_external_provider_session_id(
 ) -> Option<String> {
     let provider = provider.trim().to_ascii_lowercase();
     let provider_session_id = provider_session_id.trim();
-    (!provider_session_id.is_empty()
-        && super::PROVIDER_IDS.contains(&provider.as_str()))
-    .then(|| format!("{provider}:{provider_session_id}"))
+    (!provider_session_id.is_empty() && super::PROVIDER_IDS.contains(&provider.as_str()))
+        .then(|| format!("{provider}:{provider_session_id}"))
 }
 
 pub fn canonical_profile_external_provider_session_id(
