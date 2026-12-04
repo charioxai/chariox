@@ -79,6 +79,12 @@ fn why_unavailable(
         .filter(|_| holder.state != ExecutionState::Blocked)
     {
         if !settled_waits::sources_settled(tx, holder, wait)? {
+            // Only a source in that wait wakes the agent; the task may finish before another ends.
+            if !wait.registration_ids.contains(&reg.id) {
+                return Ok(Some(format!(
+                    "Registration {watch} is not part of that task's wait, so its end does not wake you. Your earlier task is still waiting on other sources; when they wake you, yield on it from that turn."
+                )));
+            }
             return Ok(Some(format!(
                 "Your earlier task is still waiting on registration {watch}. Its wake is already armed: the source's end wakes you in a new turn, so do not yield on it again."
             )));

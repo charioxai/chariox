@@ -48,6 +48,42 @@ async fn naming_an_earlier_waiting_tasks_watch_says_its_wake_is_armed() {
     assert_eq!(outcome.payload["task_id"], earlier.task_id);
 }
 
+/// Row 38 review (r9): a watch the earlier task holds outside its wait is not woken by that wait;
+/// the earlier task may finish before the watch ends. Naming it is refused without promising a turn.
+#[tokio::test]
+async fn naming_an_earlier_tasks_watch_outside_its_wait_promises_no_wake() {
+    let f = fixture("earlier-task-wait-outside", true).await;
+    let earlier = f.begin("earlier-turn");
+    let waited = f.arm(&earlier, "earlier-waited").unwrap();
+    let outside = f.arm(&earlier, "earlier-outside").unwrap();
+    f.wait_on(&earlier, &waited.registration_id);
+    let task = f.begin(&f.prompt_id);
+    let token = runtime_token(&f).await;
+
+    let refusal = call(
+        &f,
+        &token,
+        "chariox.events.yield",
+        &task,
+        serde_json::json!({
+            "registration_ids": [outside.registration_id],
+            "inbox_cursor": 0,
+            "reason": "wait for the workflow"
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refusal.contains(&format!("`{}`", outside.registration_id))
+            && refusal.contains("not part of that task's wait")
+            && !refusal.contains("wake is already armed")
+            && !refusal.contains("wakes you in a new turn"),
+        "{refusal}"
+    );
+    assert!(f.task(&task.task_id).wait.is_none());
+}
+
 /// Row 38 review: an earlier task that is blocked waits for the owner's Resume, so its source's end
 /// does not wake the agent by itself; the refusal keeps the owner-action guidance and promises no turn.
 #[tokio::test]
