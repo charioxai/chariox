@@ -16,6 +16,16 @@ const refusal = (code: string) => ({ error: { code, message: `refused ${code}`, 
 test("kernel errors keep their code and lose the transport wrapper; local connection loss is kernel_connection_lost", () => {
   const refused = failureOf(new LocalIpcError("handle kernel response", "Access ended.", "kernel_access_ended"))
   assert.deepEqual([refused.code, refused.message], ["kernel_access_ended", "Access ended."])
+  const unauthenticated = failureOf(new LocalIpcError(
+    "handle kernel response",
+    "claude account `x`: not authenticated; choose Sign in for this account in Provider Accounts, then retry",
+    "provider_profile_unauthenticated",
+    false,
+  ))
+  assert.deepEqual(
+    [unauthenticated.code, unauthenticated.message],
+    ["provider_profile_unauthenticated", "Claude is signed out. Choose Sign in in Provider Accounts, then try again."],
+  )
   for (const code of ["connection_closed", "outcome_unknown", "write_failed"]) {
     assert.equal(failureOf(new LocalIpcError("handle kernel response", "gone", code)).code, "kernel_connection_lost")
   }

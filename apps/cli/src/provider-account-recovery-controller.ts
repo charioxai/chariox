@@ -88,7 +88,7 @@ export function createProviderAccountRecoveryController(options: {
       render()
     },
     show(messageText: string, rejectedTarget?: ProviderAccountRecoveryTarget) {
-      if (!/provider profile (?:is not authenticated|has not been verified|is not registered for this owner on this kernel)|selected \S+ account .*not authenticated|needs sign-in\.|sign-in not checked\./i.test(messageText) && !quotaRefusal.test(messageText)) return
+      if (!/provider profile (?:is not authenticated|has not been verified|is not registered for this owner on this kernel)|(?:selected\s+)?\S+ account\b[^:]*:?\s*(?:is\s+)?(?:not authenticated|has not been verified|not registered)|\bis signed out\.|needs sign-in\.|sign-in not checked\./i.test(messageText) && !quotaRefusal.test(messageText)) return
       customActions = null
       customTitle = null
       target = rejectedTarget
