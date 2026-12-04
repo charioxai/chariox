@@ -1,6 +1,7 @@
 //! SDK `host.pick_file`, `host.pick_file_status`, `files.import` and
-//! `files.export`, for Apps whose signed manifest declares
-//! `externalFiles: ["user_selected"]`. A pick or an export returns a pending
+//! `files.export` (`externalFiles: ["user_selected"]`), plus `host.pick_folder`,
+//! `host.pick_folder_status` and `host.pick_folder_cancel`
+//! (`externalFiles: ["user_folder"]`). A pick or an export returns a pending
 //! reference at once; the owner answers through a trusted kernel prompt. An
 //! import copies one granted file into private data, once; an export offers a
 //! copy of one private file for the owner to save.
@@ -33,7 +34,7 @@ pub(crate) struct AppFolderGrantBroker {
     installation_id: String,
     generation: u64,
     admission: Arc<Semaphore>,
-    user_selected: bool,
+    user_folder: bool,
 }
 
 impl AppFolderGrantBroker {
@@ -44,7 +45,7 @@ impl AppFolderGrantBroker {
         installation_id: String,
         generation: u64,
         admission: Arc<Semaphore>,
-        user_selected: bool,
+        user_folder: bool,
     ) -> Self {
         Self {
             store,
@@ -53,12 +54,12 @@ impl AppFolderGrantBroker {
             installation_id,
             generation,
             admission,
-            user_selected,
+            user_folder,
         }
     }
 
     pub(crate) async fn dispatch(&self, request: BrokerRequest) -> Result<Value, RemoteError> {
-        if !self.user_selected {
+        if !self.user_folder {
             return Err(error("CAPABILITY_REQUIRED", false));
         }
         let permit = self
@@ -94,6 +95,28 @@ impl AppFolderGrantBroker {
             })?;
         if installation.active.is_none() || installation.generation != self.generation {
             return Err(error("NOT_FOUND", false));
+        }
+        let caps = self
+            .store
+            .active_app_connection_capabilities(&self.owner, &self.installation_id)
+            .map_err(|err| match err {
+                crate::durable_state::app_active_release::ActiveReleaseError::NotActive => {
+                    error("NOT_FOUND", false)
+                }
+                crate::durable_state::app_active_release::ActiveReleaseError::Untrusted
+                | crate::durable_state::app_active_release::ActiveReleaseError::Invalid => {
+                    error("CAPABILITY_REQUIRED", false)
+                }
+                crate::durable_state::app_active_release::ActiveReleaseError::Unavailable
+                | crate::durable_state::app_active_release::ActiveReleaseError::Storage => {
+                    error("STORAGE_UNAVAILABLE", true)
+                }
+            })?;
+        if !caps
+            .external_files
+            .contains(&ExternalFileAccess::UserFolder)
+        {
+            return Err(error("CAPABILITY_REQUIRED", false));
         }
         let operation_id = format!("folder-pick-{:032x}", rand::random::<u128>());
         let summary = self

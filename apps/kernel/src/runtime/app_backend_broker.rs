@@ -153,7 +153,7 @@ fn build(
                 .manifest()
                 .capabilities
                 .external_files
-                .contains(&chariox_app_package::ExternalFileAccess::UserSelected),
+                .contains(&chariox_app_package::ExternalFileAccess::UserFolder),
         ),
         snapshots: super::app_snapshot_broker::AppSnapshotBroker::new(
             store.clone(),

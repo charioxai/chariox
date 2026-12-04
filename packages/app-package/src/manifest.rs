@@ -237,6 +237,7 @@ pub enum ClipboardAccess {
 #[serde(rename_all = "snake_case")]
 pub enum ExternalFileAccess {
     UserSelected,
+    UserFolder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -905,5 +906,45 @@ mod workspace_tests {
     fn an_app_without_workspace_keeps_its_manifest_bytes() {
         let json = serde_json::to_string(&Capabilities::default()).unwrap();
         assert!(!json.contains("workspace"), "{json}");
+    }
+}
+
+#[cfg(test)]
+mod external_files_tests {
+    use super::*;
+
+    #[test]
+    fn user_folder_serializes_as_snake_case_and_validates_uniquely() {
+        let caps: Capabilities = serde_json::from_value(serde_json::json!({
+            "externalFiles": ["user_selected", "user_folder"]
+        }))
+        .unwrap();
+        assert_eq!(
+            caps.external_files,
+            vec![
+                ExternalFileAccess::UserSelected,
+                ExternalFileAccess::UserFolder
+            ]
+        );
+        caps.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&caps).unwrap()["externalFiles"],
+            serde_json::json!(["user_selected", "user_folder"])
+        );
+
+        let folder_only: Capabilities = serde_json::from_value(serde_json::json!({
+            "externalFiles": ["user_folder"]
+        }))
+        .unwrap();
+        folder_only.validate().unwrap();
+
+        let duplicate = Capabilities {
+            external_files: vec![
+                ExternalFileAccess::UserFolder,
+                ExternalFileAccess::UserFolder,
+            ],
+            ..Capabilities::default()
+        };
+        assert!(duplicate.validate().is_err());
     }
 }

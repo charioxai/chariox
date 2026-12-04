@@ -306,6 +306,25 @@ pub(super) fn revoke_for_installation(
     Ok(changed)
 }
 
+pub(super) fn active_grant_installations(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT owner_id, installation_id
+         FROM app_folder_grants
+         WHERE status = 'active'
+         ORDER BY owner_id ASC, installation_id ASC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 fn parse_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FolderGrantRecord> {
     let access_mode_str: String = row.get(8)?;
     let status_str: String = row.get(9)?;

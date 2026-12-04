@@ -2,10 +2,12 @@
 //! and kernel-owned folder-request interaction cards.
 
 use super::KernelRuntimeState;
+use crate::durable_state::app_active_release::ActiveReleaseError;
 use crate::local::{
     AppFolderAccessMode, AppRequestErrorCode, DeclineAppFolderRequest, GrantAppFolderRequest,
     LocalDaemonResponse, RevokeAppFolderGrantRequest,
 };
+use chariox_app_package::ExternalFileAccess;
 
 const PAGE: usize = 64;
 const MAX_CARD_RETRIES: usize = 5;
@@ -26,17 +28,93 @@ struct FolderRequestCardSpec {
 }
 
 impl KernelRuntimeState {
+    /// Checks the installation's active signed release for `externalFiles: ["user_folder"]`.
+    /// When the installation is inactive/untrusted/invalid or its active release no longer
+    /// declares `user_folder`, revokes all active folder grants, declines pending folder
+    /// requests, closes open folder-request cards, and returns `Ok(false)`.
+    /// Preserves grants on transient storage/archive unavailability (`Err(StorageUnavailable)`).
+    async fn reconcile_installation_folder_capability(
+        &self,
+        owner: &str,
+        installation: &str,
+    ) -> Result<bool, AppRequestErrorCode> {
+        let store = self.owned.durable_state_store.clone();
+        let owner_check = owner.to_owned();
+        let inst_check = installation.to_owned();
+        let cap_check = tokio::task::spawn_blocking(move || {
+            store.active_app_connection_capabilities(&owner_check, &inst_check)
+        })
+        .await
+        .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        match cap_check {
+            Ok(caps)
+                if caps
+                    .external_files
+                    .contains(&ExternalFileAccess::UserFolder) =>
+            {
+                Ok(true)
+            }
+            Ok(_)
+            | Err(
+                ActiveReleaseError::NotActive
+                | ActiveReleaseError::Untrusted
+                | ActiveReleaseError::Invalid,
+            ) => {
+                let folder_grants = self.app_control().folder_grants().clone();
+                let fg_owner = owner.to_owned();
+                let fg_inst = installation.to_owned();
+                let declined_operation_ids = tokio::task::spawn_blocking(move || {
+                    folder_grants.revoke_for_installation(
+                        &fg_owner,
+                        &fg_inst,
+                        crate::session::unix_epoch_ms(),
+                    )
+                })
+                .await
+                .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
+                self.close_folder_request_prompts(&declined_operation_ids)
+                    .await;
+                Ok(false)
+            }
+            Err(ActiveReleaseError::Unavailable | ActiveReleaseError::Storage) => {
+                Err(AppRequestErrorCode::StorageUnavailable)
+            }
+        }
+    }
+
     /// Surfaces any pending durable folder-access requests as kernel-owned
-    /// interaction cards (`card_action`) in the owner's active session.
+    /// interaction cards (`card_action`) in the owner's active session, and
+    /// revokes active grants / declines pending requests for any installation
+    /// whose active signed release dropped `externalFiles: ["user_folder"]`.
     pub(super) async fn app_folder_request_pass(&self) {
         self.close_ended_folder_request_prompts().await;
         let folder_grants = self.app_control().folder_grants().clone();
+        if let Ok(Ok(active_installations)) = tokio::task::spawn_blocking({
+            let fg = folder_grants.clone();
+            move || fg.active_grant_installations(PAGE)
+        })
+        .await
+        {
+            for (owner_id, installation_id) in active_installations {
+                let _ = self
+                    .reconcile_installation_folder_capability(&owner_id, &installation_id)
+                    .await;
+            }
+        }
         let Ok(Ok(pending)) =
             tokio::task::spawn_blocking(move || folder_grants.pending_requests(PAGE)).await
         else {
             return;
         };
         for req in pending {
+            match self
+                .reconcile_installation_folder_capability(&req.owner_id, &req.installation_id)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => continue,
+            }
             let store = self.owned.durable_state_store.clone();
             let owner_lookup = req.owner_id.clone();
             let inst_lookup = req.installation_id.clone();
@@ -61,20 +139,6 @@ impl KernelRuntimeState {
             .ok()
             .flatten();
             let Some(app_name) = active_name else {
-                // Installation was uninstalled or has no active release: decline stale request.
-                let fg = self.app_control().folder_grants().clone();
-                let owner_decline = req.owner_id.clone();
-                let inst_decline = req.installation_id.clone();
-                let op_decline = req.operation_id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    fg.decline_request(
-                        &owner_decline,
-                        &inst_decline,
-                        &op_decline,
-                        crate::session::unix_epoch_ms(),
-                    )
-                })
-                .await;
                 continue;
             };
             let Some(session_id) = self.validation_session(&req.owner_id) else {
@@ -193,26 +257,21 @@ impl KernelRuntimeState {
                         break;
                     }
                     Some("approve_folder") => {
-                        // Verify the App installation is still active before granting.
-                        let store = runtime.owned.durable_state_store.clone();
-                        let (o_check, i_check) = (owner.clone(), installation_id.clone());
-                        let still_active = tokio::task::spawn_blocking(move || {
-                            store
-                                .get_app_installation(&o_check, &i_check)
-                                .ok()
-                                .is_some_and(|inst| inst.active.is_some())
-                        })
-                        .await
-                        .unwrap_or(false);
-                        if !still_active {
-                            let fg = runtime.app_control().folder_grants().clone();
-                            let (o, i, op) =
-                                (owner.clone(), installation_id.clone(), operation_id.clone());
-                            let _ = tokio::task::spawn_blocking(move || {
-                                fg.decline_request(&o, &i, &op, crate::session::unix_epoch_ms())
-                            })
-                            .await;
-                            break;
+                        // Verify the App installation is still active AND its signed release still
+                        // declares `externalFiles: ["user_folder"]` before granting.
+                        match runtime
+                            .reconcile_installation_folder_capability(&owner, &installation_id)
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(_) => {
+                                tracing::warn!(
+                                    operation_id = %operation_id,
+                                    "folder request card approval deferred: release store unavailable"
+                                );
+                                break;
+                            }
                         }
 
                         let reply_path = resolution.reply.unwrap_or_default();
@@ -301,6 +360,9 @@ impl KernelRuntimeState {
         owner: String,
         installation: String,
     ) -> Result<LocalDaemonResponse, AppRequestErrorCode> {
+        let _ = self
+            .reconcile_installation_folder_capability(&owner, &installation)
+            .await;
         let folder_grants = self.app_control().folder_grants().clone();
         let permit = self.app_control().try_admit()?;
         let inst = installation.clone();
@@ -326,6 +388,12 @@ impl KernelRuntimeState {
     ) -> Result<LocalDaemonResponse, AppRequestErrorCode> {
         if !active {
             return Err(AppRequestErrorCode::NotFound);
+        }
+        if !self
+            .reconcile_installation_folder_capability(&owner, &installation)
+            .await?
+        {
+            return Err(AppRequestErrorCode::Conflict);
         }
         let folder_grants = self.app_control().folder_grants().clone();
         let permit = self.app_control().try_admit()?;

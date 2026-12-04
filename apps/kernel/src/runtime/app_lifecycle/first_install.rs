@@ -83,10 +83,28 @@ pub(super) fn activate(
     let commit = context.budget();
     commit.check()?;
     let report = healthy.take_health().map_err(|_| LifecycleError::Health)?;
+    let is_update = admission.binding().token().base_generation > 0;
+    let owner_id = admission.binding().owner_id().to_owned();
+    let installation_id = admission.binding().token().installation_id.clone();
     let committed =
         context
             .store
             .commit_first_app_install(admission, report, commit.fork(|| false))?;
+    // An update removing `externalFiles: ["user_folder"]` immediately revokes
+    // existing folder grants and declines pending folder requests.
+    if is_update && !registered.has_user_folder {
+        if let Err(err) = context.folder_grants.revoke_for_installation(
+            &owner_id,
+            &installation_id,
+            crate::session::unix_epoch_ms(),
+        ) {
+            tracing::warn!(
+                ?err,
+                installation_id = %installation_id,
+                "failed to revoke folder grants after update dropped user_folder capability"
+            );
+        }
+    }
     #[cfg(test)]
     if context
         .fixture

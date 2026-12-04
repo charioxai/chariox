@@ -162,41 +162,237 @@ async fn a_request_that_ended_without_the_owner_closes_its_prompt_at_the_next_pa
     assert!(!still_shown, "an ended request no longer asks the owner");
 }
 
+fn cached_v2_folder_component() -> &'static [u8] {
+    static COMPONENT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    COMPONENT.get_or_init(|| {
+        use wit_component::{
+            dummy_module, embed_component_metadata, ComponentEncoder, StringEncoding,
+        };
+        use wit_parser::{LiftLowerAbi, ManglingAndAbi, Resolve};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/app-wit");
+        let mut resolve = Resolve::default();
+        resolve.push_dir(root.join("wit")).unwrap();
+        let source = std::fs::read_to_string(root.join("tests/fixtures/v1.wit")).unwrap();
+        let package = resolve.push_str("probe.wit", &source).unwrap();
+        let world = resolve.select_world(&[package], Some("probe")).unwrap();
+        let mut module = dummy_module(
+            &resolve,
+            world,
+            ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback),
+        );
+        embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8, false)
+            .unwrap();
+        ComponentEncoder::default()
+            .module(&module)
+            .unwrap()
+            .validate(true)
+            .encode()
+            .unwrap()
+    })
+}
+
+fn pack_signed_docs_app(
+    version: &str,
+    external_files: Vec<chariox_app_package::ExternalFileAccess>,
+) -> (Vec<u8>, chariox_app_package::TrustedPublisher) {
+    use chariox_app_package::{v2, Capabilities, Limits, TrustedPublisher};
+    use ed25519_dalek::SigningKey;
+    use std::collections::BTreeMap;
+
+    let key = SigningKey::from_bytes(&[83; 32]);
+    let publisher = TrustedPublisher {
+        publisher_id: "com.example".into(),
+        key_id: "folder-key".into(),
+        public_key: key.verifying_key(),
+    };
+    let capabilities = Capabilities {
+        external_files,
+        ..Capabilities::default()
+    };
+    let mut manifest: v2::ManifestV2 = serde_json::from_value(serde_json::json!({
+        "schema": v2::APP_SCHEMA_V2,
+        "appId": "com.example.docs",
+        "displayName": "Docs",
+        "version": version,
+        "publisher": {
+            "id": publisher.publisher_id,
+            "keyId": publisher.key_id,
+            "name": "Developer"
+        },
+        "appContractVersion": v2::APP_CONTRACT_VERSION_V2,
+        "resourcePolicy": chariox_app_package::RESOURCE_POLICY,
+        "world": v2::APP_WORLD,
+        "requiredFeatures": ["wasm-component"],
+        "runtime": { "engine": "wasm", "component": "runtime/app.wasm" },
+        "build": {
+            "language": "fixture",
+            "toolchain": "wit-component",
+            "sdkVersion": "1.0.0"
+        },
+        "ui": { "entry": "ui/index.html" },
+        "capabilities": capabilities
+    }))
+    .unwrap();
+    manifest.required_features = manifest.derive_features();
+    let bytes = v2::pack(
+        &manifest,
+        &BTreeMap::from([
+            (
+                "runtime/app.wasm".into(),
+                cached_v2_folder_component().to_vec(),
+            ),
+            (
+                "ui/index.html".into(),
+                b"<!doctype html><p>Docs</p>".to_vec(),
+            ),
+        ]),
+        &key,
+        &[],
+        &Limits::default(),
+    )
+    .unwrap();
+    (bytes, publisher)
+}
+
+fn install_or_upgrade_signed_docs_app(
+    store: &crate::durable_state::DurableKernelStateStore,
+    owner: &str,
+    installation_id: &str,
+    version: &str,
+    expected_generation: Option<u64>,
+    external_files: Vec<chariox_app_package::ExternalFileAccess>,
+) -> (Vec<u8>, chariox_app_package::TrustedPublisher) {
+    use crate::durable_state::{
+        app_installation_staging::AppVerifiedInstallationMutation,
+        app_publishers::AppPublisherMutation,
+        apps::{AppRegistryMutation, AppRegistryOutcome},
+    };
+    use chariox_app_package::{verify_app, VerificationPolicy};
+    use chariox_app_runtime::{
+        installation::{CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate},
+        publisher_trust::TrustDecision,
+        release_store::{ReleaseStore, StageBudget},
+    };
+
+    let (bytes, publisher) = pack_signed_docs_app(version, external_files);
+    let verified = verify_app(
+        &bytes,
+        &VerificationPolicy::new(
+            crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+            vec![publisher.clone()],
+        ),
+    )
+    .unwrap();
+    ReleaseStore::open_or_create(store.path())
+        .unwrap()
+        .stage(
+            &verified,
+            &bytes,
+            StageBudget {
+                max_stage_bytes: 2 * 1024 * 1024,
+                reserved_bytes: 2 * 1024 * 1024,
+                host_reserve_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+    let _ = store.mutate_app_publisher(
+        owner,
+        AppPublisherMutation::Enroll {
+            publisher: publisher.clone(),
+            expected_revision: 0,
+            decision: TrustDecision {
+                decision_id: "enroll-folder-test".into(),
+                authority_ref: "kernel-test".into(),
+            },
+            now_ms: 1,
+        },
+    );
+    let trust = store
+        .trusted_app_publisher(owner, &publisher.publisher_id, &publisher.key_id)
+        .unwrap();
+    let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).unwrap();
+    let mutation = match expected_generation {
+        None => AppVerifiedInstallationMutation::CreateAndStage {
+            installation_id: installation_id.into(),
+            candidate,
+            now_ms: 2,
+        },
+        Some(expected_generation) => AppVerifiedInstallationMutation::Stage {
+            installation_id: installation_id.into(),
+            expected_generation,
+            candidate,
+            now_ms: 10,
+        },
+    };
+    let AppRegistryOutcome::Update(staged) = store
+        .mutate_verified_app_installation(owner, mutation)
+        .unwrap()
+    else {
+        panic!("expected staged update");
+    };
+    store
+        .mutate_app_installation(
+            owner,
+            AppRegistryMutation::Decide {
+                token: staged.token.clone(),
+                decision: CapabilityDecision::Approved {
+                    approval: CapabilityApproval {
+                        decision_id: format!("approve-{installation_id}-{version}"),
+                        authority_ref: "kernel-test".into(),
+                    },
+                },
+                now_ms: 11,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_app_installation(
+            owner,
+            AppRegistryMutation::Quiesce {
+                token: staged.token.clone(),
+                now_ms: 12,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_app_installation(
+            owner,
+            AppRegistryMutation::MarkPrepared {
+                token: staged.token.clone(),
+                now_ms: 13,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_verified_app_installation(
+            owner,
+            AppVerifiedInstallationMutation::Commit {
+                token: staged.token,
+                now_ms: 14,
+            },
+        )
+        .unwrap();
+    (bytes, publisher)
+}
+
 fn seed_active_app_installation(
     store: &crate::durable_state::DurableKernelStateStore,
     owner: &str,
     installation_id: &str,
 ) {
-    use chariox_app_runtime::installation::{
-        ActiveGeneration, CapabilityApproval, ReleaseMetadata,
-    };
-    let active = ActiveGeneration {
-        generation: 3,
-        release: ReleaseMetadata {
-            app_id: "com.example.docs".into(),
-            version: "1.0.0".into(),
-            publisher_id: "publisher".into(),
-            package_digest: format!("sha256:{:064x}", 1),
-            schema_version: 1,
-            capabilities_digest: format!("sha256:{:064x}", 2),
-            catalog_digest: format!("sha256:{:064x}", 3),
-            view_digest: format!("sha256:{:064x}", 4),
-            display_name: Some("Docs".into()),
-            icon: None,
-        },
-        approval: CapabilityApproval {
-            decision_id: "decision-1".into(),
-            authority_ref: "authority-1".into(),
-        },
-    };
-    let active_json = serde_json::to_string(&active).unwrap();
-    rusqlite::Connection::open(store.path())
-        .unwrap()
-        .execute(
-            "INSERT INTO app_installations(installation_id,app_id,owner_id,generation,allocated_generation,active_json) VALUES(?1,'com.example.docs',?2,3,3,?3)",
-            rusqlite::params![installation_id, owner, active_json],
-        )
-        .unwrap();
+    use chariox_app_package::ExternalFileAccess;
+    install_or_upgrade_signed_docs_app(
+        store,
+        owner,
+        installation_id,
+        "1.0.0",
+        None,
+        vec![
+            ExternalFileAccess::UserSelected,
+            ExternalFileAccess::UserFolder,
+        ],
+    );
 }
 
 #[tokio::test]
@@ -331,8 +527,9 @@ async fn open_app_external_files_admits_usable_grants_and_enforces_owner_and_lim
 async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_path() {
     use crate::local::{
         AppFolderAccessMode, AppFolderGrantStatus, AppFolderRequestPresentation,
-        AppRequestErrorCode, DeclineAppFolderRequest, ListAppFolderGrantsRequest,
-        LocalDaemonRequest, LocalDaemonResponse, RevokeAppFolderGrantRequest,
+        AppRequestErrorCode, DeclineAppFolderRequest, GrantAppFolderRequest,
+        ListAppFolderGrantsRequest, LocalDaemonRequest, LocalDaemonResponse,
+        RevokeAppFolderGrantRequest,
     };
     use crate::runtime::app_file_grant_broker::AppFolderGrantBroker;
     use crate::runtime::command::{KernelCommand, KernelCommandSource};
@@ -360,7 +557,7 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
         runtime.app_control().folder_grants().clone(),
         owner.clone(),
         "docs-inst-id".into(),
-        3,
+        1,
         Arc::new(tokio::sync::Semaphore::new(4)),
         true,
     );
@@ -571,6 +768,69 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
         .expect("pinned folder grant must be readable");
     assert_eq!(content, b"hello folder");
 
+    // 4b. Direct GrantAppFolderRequest with `operation_id` grants a second folder, returns
+    //     redacted `AppFolderGranted` fields (no host `/` path), and closes its open card.
+    let archive_dir = worktree.path().join("Archive");
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    std::fs::write(archive_dir.join("log.txt"), b"archived").unwrap();
+    let pick_direct = folder_broker
+        .dispatch(make_req(
+            "req-direct",
+            "host.pick_folder",
+            serde_json::json!({ "reason": "Read archive", "mode": "read_only" }),
+        ))
+        .await
+        .expect("direct host.pick_folder");
+    let op_direct = pick_direct["operationId"]
+        .as_str()
+        .expect("op_direct")
+        .to_string();
+    runtime.app_folder_request_pass().await;
+
+    let grant_req = LocalDaemonRequest::GrantAppFolder(GrantAppFolderRequest {
+        installation_id: "docs-inst-id".into(),
+        operation_id: Some(op_direct.clone()),
+        path: archive_dir.to_string_lossy().into_owned(),
+        mode: AppFolderAccessMode::ReadOnly,
+    });
+    let grant_cmd = KernelCommand::from_local_request("cmd-grant-direct", None, None, &grant_req);
+    let granted_direct = runtime
+        .execute_app_control_request(&grant_cmd, &grant_req)
+        .await
+        .expect("direct grant handled");
+    let LocalDaemonResponse::AppFolderGranted {
+        installation_id: granted_inst,
+        operation_id: granted_op,
+        grant: direct_grant,
+    } = granted_direct
+    else {
+        panic!("expected AppFolderGranted, got {granted_direct:?}");
+    };
+    assert_eq!(granted_inst, "docs-inst-id");
+    assert_eq!(granted_op.as_deref(), Some(op_direct.as_str()));
+    assert_eq!(direct_grant.label, "Archive");
+    assert_eq!(direct_grant.display_path, "Archive");
+    assert!(!direct_grant.display_path.contains('/'));
+    assert_eq!(direct_grant.access_mode, AppFolderAccessMode::ReadOnly);
+    assert_eq!(direct_grant.status, AppFolderGrantStatus::Active);
+    assert!(direct_grant.pinned_identity_valid);
+    assert!(
+        !runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .any(|i| i.id() == format!("app_folder_request_{op_direct}")),
+        "direct GrantAppFolder must close the open folder-request card"
+    );
+    assert_eq!(
+        fg_store
+            .read_file(&owner, "docs-inst-id", &direct_grant.grant_id, "log.txt")
+            .expect("direct granted folder must be readable"),
+        b"archived"
+    );
+
     // 5. DeclineAppFolderRequest declines a second broker-created request and closes its card.
     let pick_reply_2 = folder_broker
         .dispatch(make_req(
@@ -653,9 +913,19 @@ async fn app_folder_grants_lifecycle_and_registered_card_through_kernel_control_
         panic!("expected AppFolderGrantsListed, got {listed_after:?}");
     };
     assert!(pending_after.is_empty());
-    assert_eq!(grants_after.len(), 1);
-    assert_eq!(grants_after[0].status, AppFolderGrantStatus::Revoked);
-    assert!(!grants_after[0].pinned_identity_valid);
+    assert_eq!(grants_after.len(), 2);
+    let revoked_summary = grants_after
+        .iter()
+        .find(|g| g.grant_id == grant_id)
+        .expect("revoked grant listed");
+    assert_eq!(revoked_summary.status, AppFolderGrantStatus::Revoked);
+    assert!(!revoked_summary.pinned_identity_valid);
+    let direct_summary = grants_after
+        .iter()
+        .find(|g| g.grant_id == direct_grant.grant_id)
+        .expect("direct grant still listed");
+    assert_eq!(direct_summary.status, AppFolderGrantStatus::Active);
+    assert!(direct_summary.pinned_identity_valid);
 
     // 7. Non-owner caller cannot list or mutate owner's folder grants.
     let mut non_owner_cmd = KernelCommand::from_local_request_with_source(
@@ -705,7 +975,7 @@ async fn uninstall_app_propagates_folder_revocation_failure_and_closes_open_fold
             runtime.app_control().folder_grants().clone(),
             owner.clone(),
             inst.into(),
-            3,
+            1,
             Arc::new(tokio::sync::Semaphore::new(4)),
             true,
         )
@@ -744,7 +1014,7 @@ async fn uninstall_app_propagates_folder_revocation_failure_and_closes_open_fold
         .set_fail_revoke_for_tests(true);
     let uninstall_a = LocalDaemonRequest::UninstallApp(UninstallAppRequest {
         installation_id: "docs-a".into(),
-        expected_generation: "3".into(),
+        expected_generation: "1".into(),
         delete_data: false,
     });
     let cmd_a = KernelCommand::from_local_request("cmd-uninstall-a", None, None, &uninstall_a);
@@ -822,7 +1092,7 @@ async fn uninstall_app_propagates_folder_revocation_failure_and_closes_open_fold
 
     let uninstall_b = LocalDaemonRequest::UninstallApp(UninstallAppRequest {
         installation_id: "docs-b".into(),
-        expected_generation: "3".into(),
+        expected_generation: "1".into(),
         delete_data: false,
     });
     let cmd_b = KernelCommand::from_local_request("cmd-uninstall-b", None, None, &uninstall_b);
@@ -842,5 +1112,338 @@ async fn uninstall_app_propagates_folder_revocation_failure_and_closes_open_fold
             .iter()
             .any(|i| i.id() == card_id_b),
         "UninstallApp must dismiss open folder-request cards immediately"
+    );
+}
+
+#[tokio::test]
+async fn user_folder_capability_enforced_in_broker_grant_and_upgrade_revocation() {
+    use crate::local::{
+        AppFolderAccessMode, AppFolderGrantStatus, AppRequestErrorCode, GrantAppFolderRequest,
+        ListAppFolderGrantsRequest, LocalDaemonRequest, LocalDaemonResponse,
+    };
+    use crate::runtime::app_backend_broker;
+    use crate::runtime::app_http::{FixtureVault, HttpContext, HttpLimits};
+    use crate::runtime::command::KernelCommand;
+    use chariox_app_package::{verify_app, Capabilities, ExternalFileAccess, VerificationPolicy};
+    use chariox_app_runtime::installation::activation::{
+        approval_requirement, ApprovalRequirement, AuthoritySet,
+    };
+    use chariox_app_runtime::worker_peer::{BrokerCancellation, BrokerRequest};
+    use chariox_app_runtime::worker_process::test_fixture::{Fixture as NativeFixture, Mode};
+    use tokio::sync::Semaphore;
+
+    let worktree = crate::test_support::TestWorktree::new("user-folder-capability");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let owner = session.owner_user_id().to_owned();
+    let session_id = session.id().to_owned();
+    let store = app.durable_state_store();
+
+    let (bytes_files_only, pub_key) = install_or_upgrade_signed_docs_app(
+        &store,
+        &owner,
+        "only-files",
+        "1.0.0",
+        None,
+        vec![ExternalFileAccess::UserSelected],
+    );
+    let (bytes_folder_only, _) = install_or_upgrade_signed_docs_app(
+        &store,
+        &owner,
+        "folder-app",
+        "1.0.0",
+        None,
+        vec![ExternalFileAccess::UserFolder],
+    );
+
+    let notes_dir = worktree.path().join("Notes");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    std::fs::write(notes_dir.join("doc.txt"), b"folder content").unwrap();
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let native = Arc::new(
+        tokio::task::spawn_blocking(NativeFixture::compile)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let handle = tokio::runtime::Handle::current();
+
+    let mut _signals = Vec::new();
+    let mut make_req = |id: &str, method: &str, params: serde_json::Value| {
+        let (signal, cancellation) = BrokerCancellation::fixture();
+        _signals.push(signal);
+        BrokerRequest {
+            id: id.into(),
+            method: method.into(),
+            params,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            cancellation,
+            callers: Vec::new(),
+            open_calls: Vec::new(),
+        }
+    };
+
+    let build_broker = |inst_id: &str, bytes: &[u8]| {
+        let package = verify_app(
+            bytes,
+            &VerificationPolicy::new(
+                crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+                vec![pub_key.clone()],
+            ),
+        )
+        .unwrap();
+        let catalog = store.active_app_event_catalog(&owner, inst_id).unwrap();
+        let (process, observed) = native
+            .spawn_for_generation_blocking(
+                Mode::Ready,
+                &package,
+                catalog.installation_id(),
+                catalog.generation(),
+            )
+            .unwrap();
+        let delegate = app_backend_broker::broker(
+            store.clone(),
+            owner.clone(),
+            catalog,
+            Arc::new(Semaphore::new(8)),
+            &process,
+            &package,
+            HttpContext {
+                limits: Arc::new(HttpLimits::default()),
+                runtime: handle.clone(),
+                vault: Arc::new(FixtureVault(None)),
+            },
+            Default::default(),
+            Default::default(),
+            runtime.app_control().folder_grants().clone(),
+        )
+        .unwrap();
+        (delegate, process, observed)
+    };
+
+    // (a) App declaring ONLY `externalFiles: ["user_selected"]` is refused `host.pick_folder*`
+    //     in the production broker AND refused `GrantAppFolder` on the control plane.
+    {
+        let (broker_files_only, process, observed) = build_broker("only-files", &bytes_files_only);
+        for (method, params) in [
+            (
+                "host.pick_folder",
+                serde_json::json!({ "reason": "No folder cap", "mode": "read_only" }),
+            ),
+            (
+                "host.pick_folder_status",
+                serde_json::json!({ "operationId": "folder-pick-missing" }),
+            ),
+            (
+                "host.pick_folder_cancel",
+                serde_json::json!({ "operationId": "folder-pick-missing" }),
+            ),
+        ] {
+            let err = broker_files_only
+                .handle(make_req("req-deny", method, params))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "CAPABILITY_REQUIRED", "method {method}");
+        }
+        drop(process);
+        assert!(observed.was_reaped());
+    }
+    let denied_grant_req = LocalDaemonRequest::GrantAppFolder(GrantAppFolderRequest {
+        installation_id: "only-files".into(),
+        operation_id: None,
+        path: notes_dir.to_string_lossy().into_owned(),
+        mode: AppFolderAccessMode::ReadOnly,
+    });
+    let denied_grant_cmd =
+        KernelCommand::from_local_request("cmd-deny-grant", None, None, &denied_grant_req);
+    assert_eq!(
+        runtime
+            .execute_app_control_request(&denied_grant_cmd, &denied_grant_req)
+            .await,
+        Some(LocalDaemonResponse::AppRequestFailed {
+            code: AppRequestErrorCode::Conflict,
+        })
+    );
+
+    // (b) App declaring `externalFiles: ["user_folder"]` succeeds on `host.pick_folder` +
+    //     `GrantAppFolder`, while `host.pick_file` is refused (`CAPABILITY_REQUIRED`).
+    let (grant_id, op_pending) = {
+        let (broker_folder, process, observed) = build_broker("folder-app", &bytes_folder_only);
+
+        let err_pick_file = broker_folder
+            .handle(make_req(
+                "req-no-file",
+                "host.pick_file",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err_pick_file.code, "CAPABILITY_REQUIRED");
+
+        let pick_1 = broker_folder
+            .handle(make_req(
+                "req-folder-1",
+                "host.pick_folder",
+                serde_json::json!({ "reason": "Read notes", "mode": "read_only" }),
+            ))
+            .await
+            .expect("user_folder App can call host.pick_folder");
+        let op_1 = pick_1["operationId"].as_str().unwrap().to_string();
+        assert_eq!(pick_1["state"], "pending");
+
+        let grant_req = LocalDaemonRequest::GrantAppFolder(GrantAppFolderRequest {
+            installation_id: "folder-app".into(),
+            operation_id: Some(op_1),
+            path: notes_dir.to_string_lossy().into_owned(),
+            mode: AppFolderAccessMode::ReadOnly,
+        });
+        let grant_cmd =
+            KernelCommand::from_local_request("cmd-grant-folder", None, None, &grant_req);
+        let LocalDaemonResponse::AppFolderGranted { grant, .. } = runtime
+            .execute_app_control_request(&grant_cmd, &grant_req)
+            .await
+            .expect("grant handled")
+        else {
+            panic!("expected AppFolderGranted");
+        };
+
+        // Create a second pending folder request and surface its card BEFORE upgrade.
+        let pick_2 = broker_folder
+            .handle(make_req(
+                "req-folder-2",
+                "host.pick_folder",
+                serde_json::json!({ "reason": "Second folder", "mode": "read_write" }),
+            ))
+            .await
+            .expect("second host.pick_folder");
+        let op_2 = pick_2["operationId"].as_str().unwrap().to_string();
+        runtime.app_folder_request_pass().await;
+        assert!(
+            runtime
+                .owned
+                .session_snapshot(&session_id)
+                .unwrap()
+                .active_interactions()
+                .iter()
+                .any(|i| i.id() == format!("app_folder_request_{op_2}")),
+            "pending folder card must be open before upgrade"
+        );
+
+        drop(process);
+        assert!(observed.was_reaped());
+        (grant.grant_id, op_2)
+    };
+
+    let fg_store = runtime
+        .app_control()
+        .folder_grants()
+        .store_for_test()
+        .unwrap();
+    assert_eq!(
+        fg_store
+            .read_file(&owner, "folder-app", &grant_id, "doc.txt")
+            .expect("folder grant works while user_folder is declared"),
+        b"folder content"
+    );
+
+    // (c) Adding `user_folder` on upgrade requires owner approval (`files:user_folder`).
+    let auth_files_only = AuthoritySet::of(
+        &Capabilities {
+            external_files: vec![ExternalFileAccess::UserSelected],
+            ..Capabilities::default()
+        },
+        &[],
+    );
+    let auth_with_folder = AuthoritySet::of(
+        &Capabilities {
+            external_files: vec![
+                ExternalFileAccess::UserSelected,
+                ExternalFileAccess::UserFolder,
+            ],
+            ..Capabilities::default()
+        },
+        &[],
+    );
+    assert_eq!(
+        approval_requirement(Some(&auth_files_only), &auth_with_folder),
+        ApprovalRequirement::Prompt {
+            added: vec!["files:user_folder".into()],
+        }
+    );
+
+    // (d) Upgrading `folder-app` to v2 removing `user_folder` revokes active folder grants,
+    //     declines pending folder requests, closes open cards, and refuses new grants!
+    install_or_upgrade_signed_docs_app(
+        &store,
+        &owner,
+        "folder-app",
+        "2.0.0",
+        Some(1),
+        vec![ExternalFileAccess::UserSelected],
+    );
+    runtime.app_folder_request_pass().await;
+
+    assert!(
+        fg_store
+            .read_file(&owner, "folder-app", &grant_id, "doc.txt")
+            .is_err(),
+        "active folder grant must be revoked after upgrade drops user_folder"
+    );
+    let pending_status = runtime
+        .app_control()
+        .folder_grants()
+        .request_status(&owner, "folder-app", &op_pending)
+        .unwrap()
+        .expect("request record exists");
+    assert_eq!(pending_status.state, "declined");
+    assert!(
+        !runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .any(|i| i.id() == format!("app_folder_request_{op_pending}")),
+        "open folder request card must close after upgrade drops user_folder"
+    );
+
+    let list_req = LocalDaemonRequest::ListAppFolderGrants(ListAppFolderGrantsRequest {
+        installation_id: "folder-app".into(),
+    });
+    let list_cmd = KernelCommand::from_local_request("cmd-list-post-upg", None, None, &list_req);
+    let LocalDaemonResponse::AppFolderGrantsListed {
+        grants,
+        pending_requests,
+        ..
+    } = runtime
+        .execute_app_control_request(&list_cmd, &list_req)
+        .await
+        .expect("list handled")
+    else {
+        panic!("expected AppFolderGrantsListed");
+    };
+    assert!(pending_requests.is_empty());
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].status, AppFolderGrantStatus::Revoked);
+
+    let grant_after_req = LocalDaemonRequest::GrantAppFolder(GrantAppFolderRequest {
+        installation_id: "folder-app".into(),
+        operation_id: None,
+        path: notes_dir.to_string_lossy().into_owned(),
+        mode: AppFolderAccessMode::ReadOnly,
+    });
+    let grant_after_cmd =
+        KernelCommand::from_local_request("cmd-grant-post-upg", None, None, &grant_after_req);
+    assert_eq!(
+        runtime
+            .execute_app_control_request(&grant_after_cmd, &grant_after_req)
+            .await,
+        Some(LocalDaemonResponse::AppRequestFailed {
+            code: AppRequestErrorCode::Conflict,
+        })
     );
 }

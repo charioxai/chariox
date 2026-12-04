@@ -128,6 +128,25 @@ impl AppFolderGrantsControl {
         Ok(())
     }
 
+    /// Lists distinct `(owner_id, installation_id)` pairs holding active folder grants.
+    pub(crate) fn active_grant_installations(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, AppRequestErrorCode> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        Self::ensure_initialized(&mut inner)?;
+        let store = inner
+            .store
+            .as_ref()
+            .ok_or(AppRequestErrorCode::StorageUnavailable)?;
+        store
+            .active_grant_installations(limit)
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)
+    }
+
     /// Lists pending folder-access requests across installations for the validation pump.
     pub(crate) fn pending_requests(
         &self,

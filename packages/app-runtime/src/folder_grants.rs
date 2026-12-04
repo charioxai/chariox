@@ -328,6 +328,13 @@ impl FolderGrantStore {
         store::list_for_owner(&conn, owner_id)
     }
 
+    /// Lists distinct `(owner_id, installation_id)` pairs that currently hold at least one
+    /// active folder grant (for capability-revocation reconciliation).
+    pub fn active_grant_installations(&self, limit: usize) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().expect("folder grant mutex poisoned");
+        store::active_grant_installations(&conn, limit)
+    }
+
     /// Fetches a single kernel grant record by ID (regardless of status).
     pub fn get_record(&self, grant_id: &str) -> Result<FolderGrantRecord> {
         let conn = self.conn.lock().expect("folder grant mutex poisoned");
