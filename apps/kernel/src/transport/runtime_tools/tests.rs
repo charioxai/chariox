@@ -964,3 +964,99 @@ fn popup_tool_tells_agents_a_reply_line_wakes_nobody() {
         .contains("A `FOR <name>:` reply wakes nobody."));
     assert!(spec.input_schema["properties"]["idempotency_key"].is_object());
 }
+
+fn assert_nested_array_schemas_have_items(schema: &serde_json::Value, path: &str, tool: &str) {
+    let Some(map) = schema.as_object() else {
+        return;
+    };
+    if map.get("type").and_then(serde_json::Value::as_str) == Some("array") {
+        assert!(
+            map.get("items").is_some_and(serde_json::Value::is_object),
+            "tool `{tool}` at `{path}` has type=array without an object `items` schema"
+        );
+    }
+    if let Some(properties) = map.get("properties").and_then(serde_json::Value::as_object) {
+        for (key, value) in properties {
+            assert_nested_array_schemas_have_items(
+                value,
+                &format!("{path}.properties.{key}"),
+                tool,
+            );
+        }
+    }
+    if let Some(items) = map.get("items") {
+        assert_nested_array_schemas_have_items(items, &format!("{path}.items"), tool);
+    }
+    for combinator in ["oneOf", "anyOf", "allOf"] {
+        if let Some(variants) = map.get(combinator).and_then(serde_json::Value::as_array) {
+            for (index, variant) in variants.iter().enumerate() {
+                assert_nested_array_schemas_have_items(
+                    variant,
+                    &format!("{path}.{combinator}[{index}]"),
+                    tool,
+                );
+            }
+        }
+    }
+}
+
+// MP-08 / MP-09 / MP-10 / MP-11 (Row 762): Anthropic's Messages API (and
+// OpenCode Go Claude models) reject tool input_schemas that place `oneOf`,
+// `anyOf`, `allOf`, or `not` at the top level or omit root `type: "object"` /
+// `properties`.
+#[test]
+fn all_runtime_tool_input_schemas_are_provider_compliant() {
+    let mut specs = Vec::new();
+    specs.extend(workflow_runtime_tool_specs());
+    specs.extend(extension_runtime_tool_specs());
+    specs.extend(recall_runtime_tool_specs());
+    specs.extend(credential_runtime_tool_specs());
+    specs.extend(agent_messaging_runtime_tool_specs());
+    specs.extend(agent_peek_runtime_tool_specs());
+    specs.extend(agent_run_tool_specs());
+    specs.extend(agent_event_tool_specs());
+    specs.extend(skill_runtime_tool_specs());
+    specs.extend(slice_runtime_tool_specs());
+    specs.extend(terminal_runtime_tool_specs());
+    specs.extend(meta_runtime_tool_specs());
+    specs.extend(workspace_live_sync_runtime_tool_specs());
+    specs.extend(room_runtime_tool_specs());
+    specs.extend(notification_tool_specs());
+    specs.extend(crate::runtime::state::machine_acquisition::machine_tool_specs());
+    specs.extend(crate::runtime::state::machine_acquisition::limits_tool_specs());
+
+    assert!(!specs.is_empty());
+    let mut violations = Vec::new();
+    for spec in &specs {
+        let Some(root) = spec.input_schema.as_object() else {
+            violations.push(format!("{}: input_schema is not a JSON object", spec.name));
+            continue;
+        };
+        if root.get("type").and_then(serde_json::Value::as_str) != Some("object") {
+            violations.push(format!("{}: root type is not \"object\"", spec.name));
+        }
+        if !root
+            .get("properties")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            violations.push(format!(
+                "{}: root schema missing `properties` object",
+                spec.name
+            ));
+        }
+        for forbidden in ["oneOf", "anyOf", "allOf", "not"] {
+            if root.contains_key(forbidden) {
+                violations.push(format!(
+                    "{}: forbidden top-level `{forbidden}` combinator at tool input_schema root",
+                    spec.name
+                ));
+            }
+        }
+        assert_nested_array_schemas_have_items(&spec.input_schema, "$", &spec.name);
+    }
+    assert!(
+        violations.is_empty(),
+        "non-compliant runtime tool schemas:\n{}",
+        violations.join("\n")
+    );
+}

@@ -252,26 +252,29 @@ pub fn slice_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: SLICE_BROWSER_ARTIFACT_TOOL.to_string(),
-            description: "Capture the actual focused Browser tab as a bounded image, passive redacted network HAR, or completed download artifact. Use the observed browser_generation; download also requires its observed guid. Images with return_image_base64=true arrive as native MCP image bytes. Read/inspect an opaque artifact from this Room/tab; reads are bounded to 128 KiB and text/PDF inspection to 256 KiB. Protected image frames are fully masked. Paths stay private.".into(),
-            input_schema: serde_json::json!({"type":"object", "oneOf": [
-                {"type":"object", "required":["action","kind","browser_generation"], "properties": {
-                    "action":{"const":"capture"}, "kind":{"enum":["image","network","download"]},
-                    "browser_generation":{"type":"integer","minimum":1}, "guid":{"type":"string","maxLength":128},
-                    "return_image_base64":{"type":"boolean","default":false}}, "additionalProperties":false},
-                {"type":"object", "required":["action","artifact_id","max_bytes"], "properties": {
-                    "action":{"const":"read"}, "artifact_id":{"type":"string","minLength":1}, "offset":{"type":"integer","minimum":0},
-                    "max_bytes":{"type":"integer","minimum":1,"maximum":131072}}, "additionalProperties":false},
-                {"type":"object", "required":["action","artifact_id"], "properties": {
-                    "action":{"const":"inspect"}, "artifact_id":{"type":"string","minLength":1}}, "additionalProperties":false}
-            ]}),
+            description: "Capture the actual focused Browser tab as a bounded image, passive redacted network HAR, or completed download artifact (action=capture requires kind and observed browser_generation; download also requires guid; images with return_image_base64=true arrive as native MCP image bytes). Read (action=read requires artifact_id and max_bytes, bounded to 128 KiB) or inspect (action=inspect requires artifact_id, bounded to 256 KiB) an opaque artifact from this Room/tab. Protected image frames are fully masked. Paths stay private.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["capture", "read", "inspect"]},
+                    "kind": {"type": "string", "enum": ["image", "network", "download"]},
+                    "browser_generation": {"type": "integer", "minimum": 1},
+                    "guid": {"type": "string", "maxLength": 128},
+                    "return_image_base64": {"type": "boolean", "default": false},
+                    "artifact_id": {"type": "string", "minLength": 1},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "max_bytes": {"type": "integer", "minimum": 1, "maximum": 131072}
+                },
+                "additionalProperties": false
+            }),
         },
         RuntimeToolSpec {
             name: SLICE_BROWSER_UPLOAD_TOOL.to_string(),
-            description: "Upload permitted opaque artifact_ids (or legacy configured-root files) through an observed field_id. A visible chooser must open a matching tab/document-bound file input. Artifacts retain exact filenames and byte hashes; do not supply raw provider-profile paths.".to_string(),
+            description: "Upload permitted opaque artifact_ids (or legacy configured-root files) through an observed field_id. Provide either artifact_ids or files. A visible chooser must open a matching tab/document-bound file input. Artifacts retain exact filenames and byte hashes; do not supply raw provider-profile paths.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["field_id"],
-                "oneOf": [{"required":["files"]},{"required":["artifact_ids"]}],
                 "properties": {
                     "field_id": {"type": "string", "minLength": 1},
                     "artifact_ids": {"type":"array","minItems":1,"maxItems":20,"items":{"type":"string","minLength":1}},
