@@ -3,7 +3,7 @@
   "limits": {
     "file_max_bytes": 67108864,
     "total_max_bytes": 2147483648,
-    "chunk_bytes": 1048576
+    "chunk_bytes": 524288
   },
   "errors": [
     "not_owner",
@@ -123,7 +123,7 @@
       "WritePersonAsset": {
         "sha256": "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
         "size": 23456789,
-        "offset": 1048576,
+        "offset": 524288,
         "data_base64": "AAECAw=="
       }
     }
@@ -159,7 +159,7 @@
     {
       "PersonAssetWritten": {
         "sha256": "79da8f3dfb2c6787d6d707fcad8bc4c62322d522600d3e1a41d57444d6de9585",
-        "received": 2097152,
+        "received": 1048576,
         "complete": false
       }
     }

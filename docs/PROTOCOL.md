@@ -9194,17 +9194,17 @@ checked where a file enters, never in a merge: a file is at most 64 MiB (`person
 size) and all of them together at most 2 GiB (`person_assets_full`, naming the total held and the total the file
 would make).
 
-`ReadPersonAsset{sha256, offset}` answers `PersonAssetChunk{sha256, offset, data_base64, size, eof}`: up to 1 MiB
+`ReadPersonAsset{sha256, offset}` answers `PersonAssetChunk{sha256, offset, data_base64, size, eof}`: up to 512 KiB
 from `offset` (`person_asset_not_found` when the kernel does not hold the file). `WritePersonAsset{sha256, size,
-offset, data_base64}` sends one chunk of at most 1 MiB (`person_asset_chunk_too_large`) and answers
+offset, data_base64}` sends one chunk of at most 512 KiB (`person_asset_chunk_too_large`) and answers
 `PersonAssetWritten{sha256, received, complete}`. Chunks continue at the bytes the kernel has of the upload
 (`person-assets/partial/<sha256>`); several may be in flight, and one ahead waits up to 10 s for those before it,
 then fails `person_asset_offset_mismatch`, naming the offset to continue at. A chunk the kernel already has changes
 nothing and answers `received`, so a client resumes an interrupted upload by sending its first chunk again. When the
 last chunk lands the kernel hashes the bytes; a file that does not hash to `sha256` is refused,
 `person_asset_hash_mismatch`, and nothing of it is kept. A file already held answers `complete` at once. Both are
-owner only, as `SyncPersonDoc` (`not_owner`, also at the Room collaborator gate); a write chunk may exceed the
-relay's 768 KiB small-request bound. `PersonDocSynced` carries `missing`: the sorted hashes of the files the
+owner only, as `SyncPersonDoc` (`not_owner`, also at the Room collaborator gate); one encoded 512 KiB chunk (~699 KB
+base64 plus envelope) fits under both the relay's 768 KiB small-request bound and its 1 MiB reply ceiling. `PersonDocSynced` carries `missing`: the sorted hashes of the files the
 kernel's live entries refer to that it does not hold, which a client uploads from its own cache or first reads from
 another kernel it is linked to.
 

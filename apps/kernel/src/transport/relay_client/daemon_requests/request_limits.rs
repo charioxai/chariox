@@ -56,14 +56,12 @@ pub(super) fn validate_kind(
                 .iter()
                 .any(|prompt| !prompt.attachments.is_empty()),
             LocalDaemonRequest::SteerActivePrompt(request) => !request.attachments.is_empty(),
-            // One chunk is 1 MiB, about 1.4 MB once base64-encoded.
-            LocalDaemonRequest::WritePersonAsset(_) => true,
             _ => false,
         },
         _ => false,
     };
     if !attachments && plaintext_bytes.saturating_add(16) > SMALL_REQUEST_BYTES {
-        return Err(too_large("This relay request exceeds the 768 KiB limit. Only prompt requests with attachments and person asset chunks may be larger."));
+        return Err(too_large("This relay request exceeds the 768 KiB limit. Only prompt requests with attachments may be larger."));
     }
     Ok(())
 }
@@ -102,18 +100,33 @@ mod tests {
         );
     }
     #[test]
-    fn a_person_asset_chunk_of_1_mib_fits_a_relay_request() {
+    fn a_full_person_asset_write_fits_the_small_request_bound_without_an_exemption() {
         use base64::Engine as _;
         let chunk = vec![7u8; crate::local::PERSON_ASSET_CHUNK_BYTES as usize];
-        let request = serde_json::json!({"WritePersonAsset": {
-            "sha256": "ab".repeat(32),
-            "size": chunk.len(),
-            "offset": 0,
-            "data_base64": base64::engine::general_purpose::STANDARD.encode(&chunk),
-        }});
+        let request = serde_json::json!({
+            "command_id": "write-person-asset-1",
+            "request": {
+                "WritePersonAsset": {
+                    "sha256": "ab".repeat(32),
+                    "size": u64::MAX,
+                    "offset": u64::MAX,
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(&chunk),
+                }
+            }
+        });
         let json = serde_json::to_vec(&request).unwrap();
         let message = super::super::parse_relay_client_request(&json).unwrap();
-        assert!(json.len() > SMALL_REQUEST_BYTES);
+        assert!(
+            json.len().saturating_add(16) <= SMALL_REQUEST_BYTES,
+            "full WritePersonAsset request is {} bytes, over SMALL_REQUEST_BYTES ({SMALL_REQUEST_BYTES})",
+            json.len()
+        );
         assert!(validate_kind(&message, json.len()).is_ok());
+        assert_eq!(
+            validate_kind(&message, SMALL_REQUEST_BYTES - 15)
+                .unwrap_err()
+                .code,
+            "request_too_large"
+        );
     }
 }

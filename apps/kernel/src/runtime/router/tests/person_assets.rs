@@ -244,7 +244,7 @@ async fn a_file_over_64_mib_is_refused_naming_its_size() {
     assert!(message.contains("67108864 bytes (64 MiB)"), "{message}");
     assert_eq!(stored_files(&config), Vec::<std::path::PathBuf>::new());
 
-    // A chunk larger than 1 MiB is refused as such.
+    // A chunk larger than 512 KiB is refused as such.
     let request = write_request(&sha256(b"x"), CHUNK + 1, 0, &vec![0; CHUNK + 1]);
     let refused = send(&router, None, request).await.unwrap_err();
     assert_eq!(code(&refused), "person_asset_chunk_too_large");

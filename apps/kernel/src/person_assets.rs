@@ -110,6 +110,20 @@ impl PersonAssetStore {
         offset: u64,
         bytes: &[u8],
     ) -> Result<AssetWritten, DaemonError> {
+        self.write_with(sha256, size, offset, bytes, |file, chunk| {
+            file.write_all(chunk)?;
+            file.sync_data()
+        })
+    }
+
+    fn write_with(
+        &self,
+        sha256: &str,
+        size: u64,
+        offset: u64,
+        bytes: &[u8],
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> Result<AssetWritten, DaemonError> {
         checked_address(sha256)?;
         checked_chunk(size, offset, bytes.len() as u64)?;
         let blob = blob_store::blob_path(&self.root, sha256);
@@ -152,7 +166,7 @@ impl PersonAssetStore {
         if held == 0 {
             self.check_room(size)?;
         }
-        append(&partial, bytes).map_err(|error| store_failed("write", &error))?;
+        append_with(&partial, held, bytes, write).map_err(|error| store_failed("write", &error))?;
         self.landed.notify_all();
         if end < size {
             return Ok(AssetWritten {
@@ -319,7 +333,12 @@ fn partial_size(partial: &Path) -> Result<u64, DaemonError> {
     }
 }
 
-fn append(partial: &Path, bytes: &[u8]) -> io::Result<()> {
+fn append_with(
+    partial: &Path,
+    held: u64,
+    bytes: &[u8],
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     fs::create_dir_all(partial.parent().expect("an upload has a folder"))?;
     let mut options = OpenOptions::new();
     options.append(true).create(true);
@@ -329,8 +348,16 @@ fn append(partial: &Path, bytes: &[u8]) -> io::Result<()> {
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file: File = options.open(partial)?;
-    file.write_all(bytes)?;
-    file.sync_data()
+    if let Err(error) = write(&mut file, bytes) {
+        // Drop any torn bytes from a failed write or sync so retrying the same chunk succeeds.
+        let _ = file.set_len(held);
+        drop(file);
+        if held == 0 {
+            let _ = fs::remove_file(partial);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// The paths in `folder`; none when it does not exist yet.
@@ -360,4 +387,111 @@ fn store_failed(operation: &str, error: &io::Error) -> DaemonError {
         STORE_FAILED,
         format!("The person's file store could not {operation} a file ({error}); check the kernel's state directory and its free space, then retry."),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn a_failed_append_rolls_back_the_torn_chunk_so_a_retry_succeeds() {
+        let dir = crate::test_temp_dir::TestTempDir::new("person-asset-torn-append");
+        let store = PersonAssetStore::new(dir.path().to_path_buf());
+        let first_len = 512usize;
+        let second_len = 256usize;
+        let bytes: Vec<u8> = (0..(first_len + second_len))
+            .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let address = format!("{:x}", Sha256::digest(&bytes));
+        let partial = dir.path().join("partial").join(&address);
+
+        // First chunk fails partway (held == 0): nothing torn remains and retrying succeeds.
+        let failed = store
+            .write_with(
+                &address,
+                bytes.len() as u64,
+                0,
+                &bytes[..first_len],
+                |file, chunk| {
+                    file.write_all(&chunk[..100])?;
+                    Err(io::Error::other("simulated short write"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            crate::transport::kernel_protocol::map_kernel_error(&failed).code,
+            STORE_FAILED
+        );
+        assert!(
+            !partial.exists(),
+            "a failed first chunk leaves no partial file"
+        );
+        assert_eq!(
+            store
+                .write(&address, bytes.len() as u64, 0, &bytes[..first_len])
+                .unwrap(),
+            AssetWritten {
+                received: first_len as u64,
+                complete: false,
+            }
+        );
+
+        // Second chunk writes part of its bytes then fails (write_all error): truncated back to held.
+        let failed = store
+            .write_with(
+                &address,
+                bytes.len() as u64,
+                first_len as u64,
+                &bytes[first_len..],
+                |file, chunk| {
+                    file.write_all(&chunk[..64])?;
+                    Err(io::Error::other("simulated disk full"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            crate::transport::kernel_protocol::map_kernel_error(&failed).code,
+            STORE_FAILED
+        );
+        assert_eq!(fs::metadata(&partial).unwrap().len(), first_len as u64);
+
+        // Second chunk writes all its bytes then sync_data fails: still truncated back to held.
+        let failed = store
+            .write_with(
+                &address,
+                bytes.len() as u64,
+                first_len as u64,
+                &bytes[first_len..],
+                |file, chunk| {
+                    file.write_all(chunk)?;
+                    Err(io::Error::other("simulated sync_data error"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            crate::transport::kernel_protocol::map_kernel_error(&failed).code,
+            STORE_FAILED
+        );
+        assert_eq!(fs::metadata(&partial).unwrap().len(), first_len as u64);
+
+        // Retrying the same second chunk succeeds and stores the exact bytes.
+        assert_eq!(
+            store
+                .write(
+                    &address,
+                    bytes.len() as u64,
+                    first_len as u64,
+                    &bytes[first_len..],
+                )
+                .unwrap(),
+            AssetWritten {
+                received: bytes.len() as u64,
+                complete: true,
+            }
+        );
+        let read = store.read(&address, 0).unwrap();
+        assert_eq!(read.data, bytes);
+        assert!(read.eof);
+    }
 }

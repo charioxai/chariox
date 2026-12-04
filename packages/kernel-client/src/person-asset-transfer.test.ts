@@ -32,6 +32,7 @@ const fixture = JSON.parse(
 }
 
 test("the limits and error codes are the kernel's", () => {
+  assert.equal(PERSON_ASSET_CHUNK_BYTES, 512 * 1024)
   assert.deepEqual(fixture.limits, {
     file_max_bytes: PERSON_ASSET_MAX_BYTES,
     total_max_bytes: PERSON_ASSETS_MAX_TOTAL_BYTES,

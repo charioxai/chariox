@@ -18,8 +18,10 @@ pub struct SyncPersonDocRequest {
 pub const PERSON_ASSET_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Local 1031: all of the person's files on this kernel together are at most this large.
 pub const PERSON_ASSETS_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Local 1031: one `ReadPersonAsset` answer or `WritePersonAsset` chunk carries at most this many bytes.
-pub const PERSON_ASSET_CHUNK_BYTES: u64 = 1024 * 1024;
+/// Local 1031: one `ReadPersonAsset` answer or `WritePersonAsset` chunk carries at most this many
+/// bytes (512 KiB; ~699 KB in base64, fitting under both the relay's 768 KiB small-request bound
+/// and its 1 MiB reply ceiling).
+pub const PERSON_ASSET_CHUNK_BYTES: u64 = 512 * 1024;
 
 /// Local 1031: up to `PERSON_ASSET_CHUNK_BYTES` of a person asset this kernel holds, from `offset`.
 /// Owner only, as `SyncPersonDoc`.

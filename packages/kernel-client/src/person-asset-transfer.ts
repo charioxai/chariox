@@ -7,7 +7,7 @@ import { isPersonAssetSha256 } from "./person-doc-assets.js"
 export const PERSON_ASSET_MAX_BYTES = 64 * 1024 * 1024
 // All of the person's files on one kernel together are at most this large.
 export const PERSON_ASSETS_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
-export const PERSON_ASSET_CHUNK_BYTES = 1024 * 1024
+export const PERSON_ASSET_CHUNK_BYTES = 512 * 1024
 
 // Error codes of ReadPersonAsset and WritePersonAsset, besides `not_owner`. Each message names what to do next;
 // `too_large` names the file's size and `full` the total.
