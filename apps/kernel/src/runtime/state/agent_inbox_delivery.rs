@@ -162,6 +162,9 @@ impl KernelRuntimeState {
         room: &str,
         agent: &str,
     ) -> Result<(), DaemonError> {
+        if self.is_shutting_down() {
+            return Ok(());
+        }
         if self.owned.agent_store.get_agent(agent)?.archived() {
             return Ok(());
         }
@@ -307,6 +310,29 @@ impl KernelRuntimeState {
         }
         let target = self.owned.agent_store.get_agent(agent)?;
         let leased = target.remote_execution().is_some();
+        // If this inbox event's deterministic transport prompt already settled into a non-working
+        // task (e.g. interrupted_by_restart -> Blocked, Cancelled, or Done), retrying it under the
+        // same prompt_id would fail task admission on every sweep and append spurious cancelled
+        // settlements. Reconcile the inbox row directly instead.
+        if active.is_none() && !leased {
+            let prompt_id = event.transport_prompt_id(false);
+            if let Some(settled) = tasks.iter().find(|task| {
+                task.prompt_id == prompt_id
+                    && matches!(
+                        task.state,
+                        ExecutionState::Done | ExecutionState::Blocked | ExecutionState::Cancelled
+                    )
+            }) {
+                let receipt = if settled.state == ExecutionState::Done {
+                    "accepted"
+                } else {
+                    "failed"
+                };
+                self.reconcile_settled_inbox_event(room, agent, &event, &prompt_id, receipt, work)
+                    .await?;
+                return Ok(());
+            }
+        }
         // Take the provider lane before choosing the batch. Other arrivals while
         // the turn holds the lane remain pending until the same delivery opportunity.
         let steer_lane = if let Some(active) = active.as_ref().filter(|_| !leased) {
@@ -472,6 +498,9 @@ impl KernelRuntimeState {
                 .prompt_dispatch_matches_active_prompt(&dispatch)
                 .unwrap_or(false)
             {
+                if self.is_shutting_down() {
+                    return Ok(());
+                }
                 self.record_agent_delivery_receipt(room, agent, event.sequence, "rejected")?;
                 self.deliver_skipped_steer_again(room, agent, event.sequence, &dispatch, None);
                 return Ok(());
@@ -509,6 +538,9 @@ impl KernelRuntimeState {
             let result = self
                 .enqueue_prompt_dispatch_with_acceptance(&dispatch)
                 .await;
+            if self.is_shutting_down() && !matches!(result, Ok(true)) {
+                return Ok(());
+            }
             self.record_agent_event_dispatch_result(&dispatch, &result)?;
             // The shared dispatch checks the target turn again at the native write: a turn that
             // ended in between took nothing, and the row is pending again.
@@ -672,19 +704,89 @@ impl KernelRuntimeState {
     }
 
     /// The caller holds the dispatch's run lane.
-    async fn dispatch_agent_event_prompt(
+    pub(super) async fn dispatch_agent_event_prompt(
         &self,
         dispatch: crate::app::KernelPromptDispatch,
     ) -> Result<(), DaemonError> {
         let result = self
             .enqueue_prompt_dispatch_with_acceptance(&dispatch)
             .await;
+        // During kernel shutdown, leave unsettled deliveries in `submitting` with their
+        // `prompt_id` intact so restart recovery settles them accurately on the next boot.
+        if self.is_shutting_down() && !matches!(result, Ok(true)) {
+            return Ok(());
+        }
         self.record_agent_event_dispatch_result(&dispatch, &result)?;
         // The receipt above is exact; the shared failure path then
         // frees the active prompt the way a spawned dispatch does.
         if let Err(error) = result {
             self.fail_prompt_dispatch(dispatch, error).await?;
         }
+        Ok(())
+    }
+
+    async fn reconcile_settled_inbox_event(
+        &self,
+        room: &str,
+        agent: &str,
+        event: &ledger::InboxEvent,
+        prompt_id: &str,
+        receipt: &str,
+        work: Option<String>,
+    ) -> Result<(), DaemonError> {
+        let now = crate::session::unix_epoch_ms();
+        let attempted = self
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Attempt {
+                room: room.into(),
+                agent: agent.into(),
+                sequence: event.sequence,
+                prompt: prompt_id.into(),
+                target: None,
+                run: None,
+                now,
+                work,
+                through: event.sequence,
+            });
+        if let Err(error) = attempted {
+            if crate::error::is_agent_deadline_refusal(&error) {
+                self.tell_parent_limit_ended(room, agent).await;
+                self.show_deadline_status(room, agent).await;
+            }
+            return Err(error);
+        }
+        self.owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Receipt {
+                room: room.into(),
+                agent: agent.into(),
+                sequence: event.sequence,
+                state: receipt.into(),
+                now,
+            })?;
+        if receipt == "failed" && event.kind == "message" {
+            let sender_room = event.payload["sender_room_id"].as_str().unwrap_or(room);
+            let local_sender = self
+                .owned
+                .agent_store
+                .get_agent(&event.source_id)
+                .is_ok_and(|sender| sender.session_id() == sender_room);
+            if local_sender {
+                if let Err(error) =
+                    Box::pin(self.deliver_agent_inbox(sender_room, &event.source_id)).await
+                {
+                    tracing::warn!(
+                        %error,
+                        sender_room,
+                        sender_agent = %event.source_id,
+                        sequence = event.sequence,
+                        "sender wake after settled-prompt inbox reconciliation retained for sweep"
+                    );
+                }
+            }
+        }
+        self.schedule_agent_lifecycle_sweep();
         Ok(())
     }
 
@@ -1101,6 +1203,11 @@ impl KernelRuntimeState {
         dispatch: &crate::app::KernelPromptDispatch,
         result: &Result<bool, DaemonError>,
     ) -> Result<(), DaemonError> {
+        // An unwinding dispatch during kernel shutdown must not reject the inbox row or clear its
+        // prompt_id: restart recovery needs the `submitting` binding on the next boot.
+        if self.is_shutting_down() && !matches!(result, Ok(true)) {
+            return Ok(());
+        }
         let Some(event) = self.owned.durable_state_store.agent_event_for_prompt(
             &dispatch.session_id,
             &dispatch.agent_id,

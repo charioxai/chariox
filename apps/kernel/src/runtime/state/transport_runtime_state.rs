@@ -499,11 +499,21 @@ impl KernelRuntimeState {
         self.owned.structured_output_records.next_poll_due_at_ms()
     }
 
-    pub(crate) async fn shutdown_cleanup(&self) -> Result<(), DaemonError> {
-        // First, before any waiter's card is withdrawn: what ends under them is the stop.
+    pub(crate) fn mark_shutting_down(&self) {
         self.owned
             .kernel_stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(in crate::runtime::state) fn is_shutting_down(&self) -> bool {
+        self.owned
+            .kernel_stopping
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) async fn shutdown_cleanup(&self) -> Result<(), DaemonError> {
+        // First, before any waiter's card is withdrawn: what ends under them is the stop.
+        self.mark_shutting_down();
         // Before the browser host stops, which clears it.
         #[cfg(unix)]
         {

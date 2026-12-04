@@ -829,6 +829,9 @@ impl KernelRuntimeState {
             let mut deadline =
                 tokio::time::Instant::now() + prompt_timer(crate::provider::CLAUDE_START_BUDGET);
             loop {
+                if self.is_shutting_down() {
+                    return Ok(PromptDispatchAcceptance::Dropped);
+                }
                 let room_guard = owned
                     .room_secret_observations
                     .barrier(&dispatch.session_id)?
@@ -1078,6 +1081,9 @@ impl KernelRuntimeState {
         error: DaemonError,
         unprepared: Option<crate::provider::TurnOutcome>,
     ) -> Result<(), DaemonError> {
+        if self.is_shutting_down() {
+            return Ok(());
+        }
         let dispatch_owns_active_prompt = self
             .owned
             .prompt_dispatch_matches_active_prompt(&dispatch)?;

@@ -344,6 +344,7 @@ impl DaemonApp {
             #[cfg(not(unix))]
             wait_for_shutdown_signal().await;
             crate::shutdown::begin();
+            runtime_state.mark_shutting_down();
             runtime_state.finish_outside_waits_on_shutdown().await;
             let _ = shutdown_tx.send(true);
         };
