@@ -36,3 +36,12 @@ def codec_roots(worker, environment=None):
  for root,name in roots:
   if not root.is_file():raise RuntimeError('MP-10: missing codec library '+name)
  return roots
+
+def codec_notices(codec_dir):
+ directory=Path(codec_dir)
+ notices=[]
+ for name in ('COPYING.LGPLv2.1','FFMPEG-NOTICE.txt'):
+  path=directory/name
+  if not path.is_file():raise RuntimeError('MP-10: missing FFmpeg notice file '+name)
+  notices.append((path,name))
+ return notices

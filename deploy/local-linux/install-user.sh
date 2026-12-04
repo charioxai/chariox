@@ -20,7 +20,7 @@ CLI=$HOME/.local/bin/chariox
 # The kernel opens its worker only beside itself and trusts it only when it is not writable by its owner.
 WORKER=$HOME/.local/bin/chariox-app-wasm-worker
 CODEC_DIR=$HOME/.local/lib/chariox/display-codecs
-CODEC_LIBS=(libavcodec.so.61 libavutil.so.59)
+CODEC_FILES=(libavcodec.so.61 libavutil.so.59 COPYING.LGPLv2.1 FFMPEG-NOTICE.txt)
 START=$HOME/.local/lib/chariox/start-kernel.sh
 UNIT=$HOME/.config/systemd/user/chariox-kernel.service
 SERVICE=chariox-kernel.service
@@ -61,15 +61,15 @@ case "$command" in
     bundle_bin=$(dirname -- "$kernel")
     bundle_codecs=$(dirname -- "$bundle_bin")/lib/chariox/display-codecs
     if [[ ! -d "$bundle_codecs" ]]; then bundle_codecs=$bundle_bin; fi
-    for lib in "${CODEC_LIBS[@]}"; do
-      [[ -f "$bundle_codecs/$lib" ]] || die "$bundle_codecs/$lib is missing; reinstall the complete Chariox release with its bundled display codec libraries"
+    for file in "${CODEC_FILES[@]}"; do
+      [[ -f "$bundle_codecs/$file" ]] || die "$bundle_codecs/$file is missing; reinstall the complete Chariox release with its bundled display codec libraries and LGPL notices"
     done
     restart=0
     install -d -m 0700 "$HOME/.chariox" "$HOME/.chariox/logs" "$HOME/.config/chariox"
     put "$cli" "$CLI" 0755 || :
     put "$worker" "$WORKER" 0555 && restart=1
-    for lib in "${CODEC_LIBS[@]}"; do
-      put "$bundle_codecs/$lib" "$CODEC_DIR/$lib" 0644 && restart=1
+    for file in "${CODEC_FILES[@]}"; do
+      put "$bundle_codecs/$file" "$CODEC_DIR/$file" 0644 && restart=1
     done
     put "$kernel" "$KERNEL" 0755 && restart=1
     put "$here/start-kernel.sh" "$START" 0755 && restart=1
@@ -97,7 +97,7 @@ case "$command" in
       say "stop and disable $SERVICE"
       systemctl --user disable --now --quiet "$SERVICE"
     fi
-    for path in "$UNIT" "$START" "$KERNEL" "$CLI" "$WORKER" "$CODEC_DIR/libavcodec.so.61" "$CODEC_DIR/libavutil.so.59"; do
+    for path in "$UNIT" "$START" "$KERNEL" "$CLI" "$WORKER" "$CODEC_DIR/libavcodec.so.61" "$CODEC_DIR/libavutil.so.59" "$CODEC_DIR/COPYING.LGPLv2.1" "$CODEC_DIR/FFMPEG-NOTICE.txt"; do
       if [[ -e "$path" ]]; then say "remove $path"; rm -f -- "$path"; fi
     done
     systemctl --user daemon-reload

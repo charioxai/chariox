@@ -23,6 +23,8 @@ const ARTIFACT_STAGE = "managed-release-artifacts"
 const BUILDER_DOCKERFILE = "apps/kernel/slice-linux-docker/docker/Dockerfile"
 // Sorted: compared index by index with the sorted export listing.
 const ARTIFACTS = [
+  "COPYING.LGPLv2.1",
+  "FFMPEG-NOTICE.txt",
   "chariox",
   "chariox-app-package",
   "chariox-app-wasm-worker",
@@ -33,6 +35,8 @@ const ARTIFACTS = [
   "libavutil.so.59",
 ]
 const LIBRARY_ARTIFACTS = new Set([
+  "COPYING.LGPLv2.1",
+  "FFMPEG-NOTICE.txt",
   "libavcodec.so.61",
   "libavutil.so.59",
 ])
@@ -811,6 +815,8 @@ export async function runManagedKernelReleaseBuild(options, {
         { name: "chariox", sha256: await sha256File(join(pending, "chariox")) },
         { name: "libavcodec.so.61", sha256: await sha256File(join(pending, "libavcodec.so.61")) },
         { name: "libavutil.so.59", sha256: await sha256File(join(pending, "libavutil.so.59")) },
+        { name: "COPYING.LGPLv2.1", sha256: await sha256File(join(pending, "COPYING.LGPLv2.1")) },
+        { name: "FFMPEG-NOTICE.txt", sha256: await sha256File(join(pending, "FFMPEG-NOTICE.txt")) },
       ],
     }))
     await writeFile(join(pending, "build-attestation.json"), attestation, { flag: "wx", mode: 0o644 })

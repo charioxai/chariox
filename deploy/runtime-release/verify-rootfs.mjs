@@ -175,10 +175,15 @@ async function verifyBuilderAttestation(
     "builder attestation",
   )
   // A release with the App artifact set attests its two App binaries after the runtime binaries,
-  // and a release with bundled display codecs attests its two pinned FFmpeg libraries.
+  // and a release with bundled display codecs attests its pinned FFmpeg libraries and LGPL notices.
   const attestsAppBinaries = verifiedArtifactDigests.has("chariox-app-package")
-  const attestsDisplayCodecs = verifiedArtifactDigests.has("libavcodec.so.61")
-  const expectedCount = 3 + (attestsAppBinaries ? 2 : 0) + (attestsDisplayCodecs ? 2 : 0)
+  const codecNames = ["libavcodec.so.61", "libavutil.so.59", "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt"]
+  const codecCount = codecNames.filter((name) => verifiedArtifactDigests.has(name)).length
+  if (codecCount !== 0 && codecCount !== codecNames.length) {
+    fail("release manifest contains an incomplete display codec artifact set")
+  }
+  const attestsDisplayCodecs = codecCount === codecNames.length
+  const expectedCount = 3 + (attestsAppBinaries ? 2 : 0) + (attestsDisplayCodecs ? codecNames.length : 0)
   if (
     attestation.schemaVersion !== 1 ||
     attestation.sourceCommit !== manifest.sourceCommit ||
@@ -200,10 +205,7 @@ async function verifyBuilderAttestation(
       ["chariox-app-package", verifiedArtifactDigests.get("chariox-app-package")],
       ["chariox-app-wasm-worker", verifiedArtifactDigests.get("chariox-app-wasm-worker")],
     ] : []),
-    ...(attestsDisplayCodecs ? [
-      ["libavcodec.so.61", verifiedArtifactDigests.get("libavcodec.so.61")],
-      ["libavutil.so.59", verifiedArtifactDigests.get("libavutil.so.59")],
-    ] : []),
+    ...(attestsDisplayCodecs ? codecNames.map((name) => [name, verifiedArtifactDigests.get(name)]) : []),
   ]
   for (const [index, artifact] of attestation.artifacts.entries()) {
     validateObjectKeys(artifact, ["name", "sha256"], "builder attestation artifact")

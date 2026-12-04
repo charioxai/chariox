@@ -81,11 +81,17 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
       fi \
       && if [ -f /opt/chariox-prebuilt/libavcodec.so.61 ] && [ -f /opt/chariox-prebuilt/libavutil.so.59 ]; then \
         bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh /opt/chariox-prebuilt/libavcodec.so.61 /opt/chariox-prebuilt/libavutil.so.59 \
+        && test -f /opt/chariox-prebuilt/COPYING.LGPLv2.1 \
+        && test -f /opt/chariox-prebuilt/FFMPEG-NOTICE.txt \
         && install -m 0644 /opt/chariox-prebuilt/libavcodec.so.61 /opt/chariox-runtime-lib/chariox/display-codecs/libavcodec.so.61 \
-        && install -m 0644 /opt/chariox-prebuilt/libavutil.so.59 /opt/chariox-runtime-lib/chariox/display-codecs/libavutil.so.59; \
+        && install -m 0644 /opt/chariox-prebuilt/libavutil.so.59 /opt/chariox-runtime-lib/chariox/display-codecs/libavutil.so.59 \
+        && install -m 0644 /opt/chariox-prebuilt/COPYING.LGPLv2.1 /opt/chariox-runtime-lib/chariox/display-codecs/COPYING.LGPLv2.1 \
+        && install -m 0644 /opt/chariox-prebuilt/FFMPEG-NOTICE.txt /opt/chariox-runtime-lib/chariox/display-codecs/FFMPEG-NOTICE.txt; \
       else \
         install -m 0644 /opt/chariox-display-codecs/lib/libavcodec.so.61 /opt/chariox-runtime-lib/chariox/display-codecs/libavcodec.so.61 \
-        && install -m 0644 /opt/chariox-display-codecs/lib/libavutil.so.59 /opt/chariox-runtime-lib/chariox/display-codecs/libavutil.so.59; \
+        && install -m 0644 /opt/chariox-display-codecs/lib/libavutil.so.59 /opt/chariox-runtime-lib/chariox/display-codecs/libavutil.so.59 \
+        && install -m 0644 /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /opt/chariox-runtime-lib/chariox/display-codecs/COPYING.LGPLv2.1 \
+        && install -m 0644 /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /opt/chariox-runtime-lib/chariox/display-codecs/FFMPEG-NOTICE.txt; \
       fi; \
     else \
       case "$CHARIOX_RUNTIME_BUILD_PROFILE" in \
@@ -106,7 +112,9 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
       && install -m 0755 "target/$profile_dir/chariox-kernel" /opt/chariox-runtime-bin/chariox-kernel \
       && install -m 0755 "target/$profile_dir/chariox-relay" /opt/chariox-runtime-bin/chariox-relay \
       && install -m 0644 /opt/chariox-display-codecs/lib/libavcodec.so.61 /opt/chariox-runtime-lib/chariox/display-codecs/libavcodec.so.61 \
-      && install -m 0644 /opt/chariox-display-codecs/lib/libavutil.so.59 /opt/chariox-runtime-lib/chariox/display-codecs/libavutil.so.59; \
+      && install -m 0644 /opt/chariox-display-codecs/lib/libavutil.so.59 /opt/chariox-runtime-lib/chariox/display-codecs/libavutil.so.59 \
+      && install -m 0644 /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /opt/chariox-runtime-lib/chariox/display-codecs/COPYING.LGPLv2.1 \
+      && install -m 0644 /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /opt/chariox-runtime-lib/chariox/display-codecs/FFMPEG-NOTICE.txt; \
     fi
 
 FROM node:22.17.1-bookworm@sha256:37ff334612f77d8f999c10af8797727b731629c26f2e83caa6af390998bdc49c AS cli-builder
@@ -131,6 +139,8 @@ COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-package 
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-wasm-worker /chariox-app-wasm-worker
 COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavcodec.so.61 /libavcodec.so.61
 COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libavutil.so.59 /libavutil.so.59
+COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /COPYING.LGPLv2.1
+COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /FFMPEG-NOTICE.txt
 
 FROM node:26-bookworm-slim@sha256:367679cf9792759492a486e4aa4b421764d71a9546a6dae8aab81a99eb797b3e AS selkies-build
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \

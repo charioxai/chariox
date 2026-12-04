@@ -115,7 +115,7 @@ jobs:
           cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker} unsigned/bin/
           if [[ "${{ matrix.platform }}" == "linux-x64" ]]; then
             mkdir -p unsigned/lib/chariox/display-codecs
-            cp "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" unsigned/lib/chariox/display-codecs/
+            cp "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" "$RUNNER_TEMP/display-codecs/lib/COPYING.LGPLv2.1" "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" unsigned/lib/chariox/display-codecs/
           fi
       - name: Check the WASM App worker starts
         run: unsigned/bin/chariox-app-wasm-worker identity | grep -q "\"workerBuild\""

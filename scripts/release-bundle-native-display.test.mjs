@@ -19,6 +19,17 @@ test('the Linux release kernel is built with native-display and pinned LGPL FFmp
   assert.match(workflow, /build-ffmpeg\.sh --output/);
   assert.match(ci, /build-ffmpeg\.sh --output/);
   assert.match(workflow, /unsigned\/lib\/chariox\/display-codecs/);
+  assert.match(workflow, /COPYING\.LGPLv2\.1/);
+  assert.match(workflow, /FFMPEG-NOTICE\.txt/);
+  const buildFfmpeg = readFileSync(new URL('../apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh', import.meta.url), 'utf8');
+  assert.match(buildFfmpeg, /COPYING\.LGPLv2\.1/);
+  assert.match(buildFfmpeg, /FFMPEG-NOTICE\.txt/);
+  const dockerfile = readFileSync(new URL('../apps/kernel/slice-linux-docker/docker/Dockerfile', import.meta.url), 'utf8');
+  assert.match(dockerfile, /\/opt\/chariox-runtime-lib\/chariox\/display-codecs\/COPYING\.LGPLv2\.1/);
+  assert.match(dockerfile, /\/opt\/chariox-runtime-lib\/chariox\/display-codecs\/FFMPEG-NOTICE\.txt/);
+  const checkRuntime = readFileSync(new URL('../apps/kernel/slice-linux-docker/docker/check-runtime.sh', import.meta.url), 'utf8');
+  assert.match(checkRuntime, /display-codecs\/COPYING\.LGPLv2\.1/);
+  assert.match(checkRuntime, /display-codecs\/FFMPEG-NOTICE\.txt/);
 });
 
 test('macOS release kernels stay featureless', () => {

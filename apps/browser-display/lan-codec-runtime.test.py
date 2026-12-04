@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from subprocess import CompletedProcess
-from lan_codec_runtime import codec_roots
+from lan_codec_runtime import codec_notices,codec_roots
 
 class CodecRoots(unittest.TestCase):
  def test_bundled_ffmpeg_and_openh264_from_probe_without_ldconfig(self):
@@ -41,5 +41,19 @@ class CodecRoots(unittest.TestCase):
   build_script=(Path(__file__).with_name('build-lan-kit.py')).read_text()
   self.assertIn('export CHARIOX_BROWSER_DISPLAY_CODEC_DIR="$base/lib"',build_script)
   self.assertIn('export CHARIOX_BROWSER_DISPLAY_OPENH264="$base/lib/libopenh264.so.8"',build_script)
+  self.assertIn('codec_notices',build_script)
+
+ def test_codec_notices_requires_lgpl_license_and_notice(self):
+  import tempfile
+  with tempfile.TemporaryDirectory() as root:
+   codec_dir=Path(root)
+   for name in ['COPYING.LGPLv2.1','FFMPEG-NOTICE.txt']:
+    (codec_dir/name).write_text(name)
+   self.assertEqual(
+    codec_notices(codec_dir),
+    [(codec_dir/'COPYING.LGPLv2.1','COPYING.LGPLv2.1'),(codec_dir/'FFMPEG-NOTICE.txt','FFMPEG-NOTICE.txt')],
+   )
+   (codec_dir/'COPYING.LGPLv2.1').unlink()
+   with self.assertRaisesRegex(RuntimeError,'COPYING.LGPLv2.1'):codec_notices(codec_dir)
 
 if __name__=='__main__':unittest.main()

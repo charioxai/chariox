@@ -23,7 +23,7 @@ test('boot install harness packages and installs the worker with bundled display
   assert.equal(await readFile(installedWorker, 'utf8'), '#!/bin/sh\nexit 0\n');
   assert.equal((await stat(installedWorker)).mode & 0o777, 0o555);
   const codecsDir = join(dirname(dirname(installedWorker)), 'lib/chariox/display-codecs');
-  for (const name of ['libavcodec.so.61', 'libavutil.so.59']) {
+  for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'COPYING.LGPLv2.1', 'FFMPEG-NOTICE.txt']) {
     assert.equal((await stat(join(codecsDir, name))).mode & 0o777, 0o644);
   }
 });

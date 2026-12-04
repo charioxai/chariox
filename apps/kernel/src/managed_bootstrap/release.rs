@@ -286,7 +286,12 @@ pub(super) fn verify_release_evidence(
             "release manifest contains an incomplete App artifact set",
         ));
     }
-    let codec_names = ["libavcodec.so.61", "libavutil.so.59"];
+    let codec_names = [
+        "libavcodec.so.61",
+        "libavutil.so.59",
+        "COPYING.LGPLv2.1",
+        "FFMPEG-NOTICE.txt",
+    ];
     let codec_count = manifest
         .artifacts
         .iter()
