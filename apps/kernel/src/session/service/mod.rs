@@ -301,6 +301,10 @@ pub struct SessionService {
     /// sets the active run: a later launch takes the session only from such a run, never from
     /// one chosen since (a person's focus).
     launch_claims: BTreeMap<String, String>,
+    /// Per session, a monotonic generation incremented on explicit focus or active-run selection
+    /// (even when reselecting the currently active run). Pending launches check that this
+    /// generation has not advanced since they captured their predecessor before publishing.
+    active_focus_generations: BTreeMap<String, u64>,
 }
 
 mod core;
