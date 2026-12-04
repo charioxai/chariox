@@ -67,7 +67,7 @@ fn app_view_inspection_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "573bc2406f55fb78eae0723de4785b840cfcd61dd367ed3e3f840434315b2d3b"
+        "e3aa797cf5ebd8d48ed6588d78698bb59f82ff43506441b5df2f1e716aa946a1"
     );
     let command = crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Inspect {
         target_id: "controller-target".into(),
