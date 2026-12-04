@@ -14,7 +14,10 @@ pub(crate) use control::{end_owner, outside_ended_for_key, start_now_for_key, st
 #[cfg(test)]
 pub(crate) use control::{hold_registry_for_test, pause_sampling_for_key, stop_released};
 pub use control::{ProcessControlOutcome, ProcessControlResult, ProcessControlTarget};
-pub(crate) use handover::{adopt_released, hand_over_released, ReleasedJobs};
+pub(crate) use handover::{
+    adopt_released, discard_handed_over_cgroup, hand_over_released, ReleasedJobs,
+    UnreadableReleased,
+};
 
 /// The commands whose admission has stopped them, for a kernel that replaces
 /// its program in place.

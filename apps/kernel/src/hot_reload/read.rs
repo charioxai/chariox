@@ -2,19 +2,54 @@
 //! agent turn and job in it is read on its own: one that cannot be read ends
 //! as after a restart, with its reason in the log, and the rest is handed on.
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+
+use crate::runtime::owned_process_signals::ProcessWitness;
+use crate::runtime::process_resources::UnreadableReleased;
 
 use super::{Handover, HANDOVER_FORMAT, PREVIOUS_HANDOVER_FORMAT};
 
 /// What the document held that this program could not read, and what it
-/// left running: the processes and descriptors the part names.
+/// left running: the processes, witnesses, cgroups and descriptors the part names.
 pub(super) struct Unreadable {
     part: &'static str,
     name: String,
     reason: String,
     pids: Vec<u32>,
     fds: Vec<i32>,
+    witnesses: Vec<ProcessWitness>,
+    cgroups: Vec<PathBuf>,
+    released: Vec<UnreadableReleased>,
+}
+
+impl Unreadable {
+    fn from_salvaged(part: &'static str, reason: String, salvaged: Salvaged) -> Self {
+        Self {
+            part,
+            name: salvaged.name,
+            reason,
+            pids: salvaged.pids,
+            fds: salvaged.fds,
+            witnesses: salvaged.witnesses,
+            cgroups: salvaged.cgroups,
+            released: salvaged.released,
+        }
+    }
+
+    fn note(part: &'static str, name: String, reason: String) -> Self {
+        Self::from_salvaged(
+            part,
+            reason,
+            Salvaged {
+                name,
+                ..Salvaged::default()
+            },
+        )
+    }
 }
 
 pub(super) struct ReadHandover {
@@ -43,13 +78,11 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
             Ok(access) => access,
             Err(error) => {
                 // Without its grants the owner's agents list fewer tools: the safe side.
-                unreadable.push(Unreadable {
-                    part: "user_domain",
-                    name: String::new(),
-                    reason: error.to_string(),
-                    pids: Vec::new(),
-                    fds: Vec::new(),
-                });
+                unreadable.push(Unreadable::note(
+                    "user_domain",
+                    String::new(),
+                    error.to_string(),
+                ));
                 Default::default()
             }
         },
@@ -63,7 +96,12 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
         &mut unreadable,
         attachment_part,
     );
-    let released_jobs = parts(&mut document, "released_jobs", &mut unreadable, no_part);
+    let released_jobs = parts(
+        &mut document,
+        "released_jobs",
+        &mut unreadable,
+        released_job_part,
+    );
     let watched = parts(&mut document, "watched", &mut unreadable, watched_part);
     let local_jobs = parts(&mut document, "local_jobs", &mut unreadable, local_job_part);
     let admission = parts(&mut document, "admission", &mut unreadable, no_part);
@@ -85,8 +123,19 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
     })
 }
 
-/// Names what an unreadable part left running: its name, pids and fds.
-type Salvage = fn(&Value) -> (String, Vec<u32>, Vec<i32>);
+/// What an unreadable part left running, salvaged from its raw JSON.
+#[derive(Default)]
+struct Salvaged {
+    name: String,
+    pids: Vec<u32>,
+    fds: Vec<i32>,
+    witnesses: Vec<ProcessWitness>,
+    cgroups: Vec<PathBuf>,
+    released: Vec<UnreadableReleased>,
+}
+
+/// Names what an unreadable part left running.
+type Salvage = fn(&Value) -> Salvaged;
 
 /// The parts of one list, each read on its own.
 fn parts<T: DeserializeOwned>(
@@ -105,14 +154,11 @@ fn parts<T: DeserializeOwned>(
         .filter_map(|part| match serde_json::from_value::<T>(part.clone()) {
             Ok(read) => Some(read),
             Err(error) => {
-                let (name, pids, fds) = salvage(&part);
-                unreadable.push(Unreadable {
-                    part: list,
-                    name,
-                    reason: error.to_string(),
-                    pids,
-                    fds,
-                });
+                unreadable.push(Unreadable::from_salvaged(
+                    list,
+                    error.to_string(),
+                    salvage(&part),
+                ));
                 None
             }
         })
@@ -124,13 +170,7 @@ fn parts<T: DeserializeOwned>(
 /// of the handover. A covered command is no child of the kernel's, so it names nothing to end.
 fn covers(document: &mut Value, unreadable: &mut Vec<Unreadable>) -> super::AgentCovered {
     let mut unread = |name: &str, reason: String| {
-        unreadable.push(Unreadable {
-            part: "agent_covered",
-            name: name.to_string(),
-            reason,
-            pids: Vec::new(),
-            fds: Vec::new(),
-        })
+        unreadable.push(Unreadable::note("agent_covered", name.to_string(), reason))
     };
     let runs = match document
         .as_object_mut()
@@ -174,38 +214,40 @@ fn number(value: &Value, path: &[&str]) -> Option<i64> {
         .as_i64()
 }
 
-fn no_part(_: &Value) -> (String, Vec<u32>, Vec<i32>) {
-    (String::new(), Vec::new(), Vec::new())
+fn no_part(_: &Value) -> Salvaged {
+    Salvaged::default()
 }
 
-fn terminal_part(part: &Value) -> (String, Vec<u32>, Vec<i32>) {
-    (
-        text(part, &["terminal_id"]).unwrap_or_default().to_string(),
-        number(part, &["pty", "pid"])
+fn terminal_part(part: &Value) -> Salvaged {
+    Salvaged {
+        name: text(part, &["terminal_id"]).unwrap_or_default().to_string(),
+        pids: number(part, &["pty", "pid"])
             .into_iter()
             .map(|n| n as u32)
             .collect(),
-        number(part, &["pty", "master_fd"])
+        fds: number(part, &["pty", "master_fd"])
             .into_iter()
             .map(|n| n as i32)
             .collect(),
-    )
+        ..Salvaged::default()
+    }
 }
 
-fn provider_part(part: &Value) -> (String, Vec<u32>, Vec<i32>) {
+fn provider_part(part: &Value) -> Salvaged {
     let name = format!(
         "run {} of agent {} in session {}",
         text(part, &["run_id"]).unwrap_or("?"),
         text(part, &["agent_id"]).unwrap_or("?"),
         text(part, &["session_id"]).unwrap_or("?"),
     );
-    let (pid, fds) = if let Some(claude) = part.pointer("/process/claude") {
+    let (pid, fds, cgroup) = if let Some(claude) = part.pointer("/process/claude") {
         (
             number(claude, &["pid"]),
             ["stdin", "stdout", "stderr"]
                 .iter()
                 .filter_map(|key| number(claude, &[key]))
                 .collect::<Vec<_>>(),
+            text(claude, &["cgroup"]).map(PathBuf::from),
         )
     } else if let Some(codex) = part.pointer("/process/codex") {
         (
@@ -217,26 +259,28 @@ fn provider_part(part: &Value) -> (String, Vec<u32>, Vec<i32>) {
             .into_iter()
             .flatten()
             .collect(),
+            None,
         )
     } else {
-        (None, Vec::new())
+        (None, Vec::new(), None)
     };
-    (
+    Salvaged {
         name,
-        pid.into_iter().map(|n| n as u32).collect(),
-        fds.into_iter().map(|n| n as i32).collect(),
-    )
+        pids: pid.into_iter().map(|n| n as u32).collect(),
+        fds: fds.into_iter().map(|n| n as i32).collect(),
+        cgroups: cgroup.into_iter().collect(),
+        ..Salvaged::default()
+    }
 }
 
-fn attachment_part(part: &Value) -> (String, Vec<u32>, Vec<i32>) {
-    (
-        text(part, &["id"]).unwrap_or_default().to_string(),
-        Vec::new(),
-        Vec::new(),
-    )
+fn attachment_part(part: &Value) -> Salvaged {
+    Salvaged {
+        name: text(part, &["id"]).unwrap_or_default().to_string(),
+        ..Salvaged::default()
+    }
 }
 
-fn watched_part(part: &Value) -> (String, Vec<u32>, Vec<i32>) {
+fn watched_part(part: &Value) -> Salvaged {
     let fds = part
         .get("fds")
         .and_then(Value::as_array)
@@ -245,28 +289,52 @@ fn watched_part(part: &Value) -> (String, Vec<u32>, Vec<i32>) {
         .filter_map(Value::as_i64)
         .map(|n| n as i32)
         .collect();
-    (
-        text(part, &["wake"]).unwrap_or_default().to_string(),
-        number(part, &["pid"])
+    Salvaged {
+        name: text(part, &["wake"]).unwrap_or_default().to_string(),
+        pids: number(part, &["pid"])
             .into_iter()
             .map(|n| n as u32)
             .collect(),
         fds,
-    )
+        cgroups: text(part, &["cgroup"])
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
+        ..Salvaged::default()
+    }
 }
 
-fn local_job_part(part: &Value) -> (String, Vec<u32>, Vec<i32>) {
-    // A running command is the child of the previous program, kept apart from its output
-    // pipes, which the job owns and a reader on the other side may block on.
+fn released_job_part(part: &Value) -> Salvaged {
+    let entry = UnreadableReleased::from_value(part);
+    Salvaged {
+        name: entry.name().to_string(),
+        pids: entry.pids(),
+        released: vec![entry],
+        ..Salvaged::default()
+    }
+}
+
+fn local_job_part(part: &Value) -> Salvaged {
+    // A running command owns a ProcessWitness (birth identities + launch claim),
+    // optional cgroup, and its state/log/output descriptors. Salvaging the full
+    // witness ensures detached descendants and background children whose root
+    // already exited still end when the job entry is rejected.
     let streams = part.pointer("/exec/streams");
-    let command = streams
-        .and_then(|streams| streams.pointer("/child/Running/witness/root"))
-        .and_then(Value::as_u64)
-        .map(|pid| pid as u32);
-    (
-        text(part, &["job"]).unwrap_or_default().to_string(),
-        command.into_iter().collect(),
-        [
+    let running = streams.and_then(|streams| streams.pointer("/child/Running"));
+    let witness = running
+        .and_then(|running| running.get("witness"))
+        .cloned()
+        .and_then(|value| serde_json::from_value::<ProcessWitness>(value).ok());
+    let command = witness.as_ref().map(ProcessWitness::pid).or_else(|| {
+        running
+            .and_then(|running| running.pointer("/witness/root"))
+            .and_then(Value::as_u64)
+            .map(|pid| pid as u32)
+    });
+    Salvaged {
+        name: text(part, &["job"]).unwrap_or_default().to_string(),
+        pids: command.into_iter().collect(),
+        fds: [
             number(part, &["state_fd"]),
             number(part, &["log_fd"]),
             streams.and_then(|streams| number(streams, &["stdout"])),
@@ -276,18 +344,28 @@ fn local_job_part(part: &Value) -> (String, Vec<u32>, Vec<i32>) {
         .flatten()
         .map(|n| n as i32)
         .collect(),
-    )
+        witnesses: witness.into_iter().collect(),
+        cgroups: running
+            .and_then(|running| text(running, &["cgroup"]))
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
+        released: Vec::new(),
+    }
 }
 
 /// What a document that was refused as a whole still names, as far as it can be parsed at
-/// all: every terminal, agent turn, watched process and job it holds ends as after a restart.
+/// all: every terminal, agent turn, released workload, watched process, job and secret
+/// descriptor it holds ends as after a restart.
 pub(super) fn salvage_document(body: &[u8]) -> Vec<Unreadable> {
     let Ok(document) = serde_json::from_slice::<Value>(body) else {
         return Vec::new();
     };
-    let lists: [(&'static str, Salvage); 4] = [
+    const REASON: &str = "the handover document was refused as a whole";
+    let lists: [(&'static str, Salvage); 5] = [
         ("terminals", terminal_part),
         ("providers", provider_part),
+        ("released_jobs", released_job_part),
         ("watched", watched_part),
         ("local_jobs", local_job_part),
     ];
@@ -299,24 +377,36 @@ pub(super) fn salvage_document(body: &[u8]) -> Vec<Unreadable> {
             .into_iter()
             .flatten()
         {
-            let (name, pids, fds) = salvage(part);
-            unreadable.push(Unreadable {
-                part: list,
-                name,
-                reason: "the handover document was refused as a whole".to_string(),
-                pids,
-                fds,
-            });
+            unreadable.push(Unreadable::from_salvaged(
+                list,
+                REASON.to_string(),
+                salvage(part),
+            ));
+        }
+    }
+    // Credentials and Vault unlock descriptors were inherited without FD_CLOEXEC;
+    // closing them keeps a refused document from leaking secrets to future children.
+    for key in ["credentials_fd", "vault_fd"] {
+        if let Some(fd) = number(&document, &[key]) {
+            unreadable.push(Unreadable::from_salvaged(
+                key,
+                REASON.to_string(),
+                Salvaged {
+                    fds: vec![fd as i32],
+                    ..Salvaged::default()
+                },
+            ));
         }
     }
     unreadable
 }
 
 /// Logs each part that could not be read and ends what it left running, so
-/// that terminal or agent starts again as after a restart. Only children of
-/// this program are ended, and only descriptors no readable part names are
-/// closed.
+/// that terminal, agent or job starts again as after a restart. Only children
+/// or identity-verified workloads of this program are ended, and only
+/// descriptors no readable part names are closed.
 pub(super) fn end_unreadable(unreadable: Vec<Unreadable>, named: &[i32]) {
+    let mut closed = BTreeSet::new();
     for part in unreadable {
         super::note_for_log(
             true,
@@ -328,11 +418,20 @@ pub(super) fn end_unreadable(unreadable: Vec<Unreadable>, named: &[i32]) {
                 "processes": part.pids,
             }),
         );
+        for cgroup in part.cgroups {
+            crate::runtime::process_resources::discard_handed_over_cgroup(&cgroup);
+        }
+        for witness in part.witnesses {
+            super::end_witness(witness);
+        }
+        for released in part.released {
+            released.discard();
+        }
         for pid in part.pids {
             super::end_own_child(pid);
         }
         for fd in part.fds {
-            if fd > 2 && !named.contains(&fd) {
+            if fd > 2 && !named.contains(&fd) && closed.insert(fd) {
                 // SAFETY: the previous program left this descriptor open for this part alone.
                 unsafe { libc::close(fd) };
             }
@@ -389,10 +488,10 @@ mod tests {
                 "stdout": 31, "stderr": 32 } },
             "state_fd": 29, "log_fd": 30,
         });
-        let (name, pids, fds) = local_job_part(&part);
-        assert_eq!(name, "job-1");
-        assert_eq!(pids, vec![4242]);
-        assert_eq!(fds, vec![29, 30, 31, 32]);
+        let salvaged = local_job_part(&part);
+        assert_eq!(salvaged.name, "job-1");
+        assert_eq!(salvaged.pids, vec![4242]);
+        assert_eq!(salvaged.fds, vec![29, 30, 31, 32]);
     }
 
     #[test]
@@ -446,6 +545,290 @@ mod tests {
         );
         assert!(dead(job.id()), "a job of a refused document kept running");
         let _ = (terminal.try_wait(), job.try_wait());
+    }
+
+    fn fd_open(fd: i32) -> bool {
+        // SAFETY: F_GETFD only queries descriptor validity and flags.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+    }
+
+    fn open_pipe_read_end() -> i32 {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe { libc::close(fds[1]) };
+        fds[0]
+    }
+
+    fn wait_dead(pid: u32) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if dead(pid) {
+                return true;
+            }
+            #[cfg(target_os = "linux")]
+            if std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| stat.contains(") Z "))
+            {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        dead(pid)
+    }
+
+    struct CleanupPid(u32);
+    impl Drop for CleanupPid {
+        fn drop(&mut self) {
+            if self.0 > 1 && !dead(self.0) {
+                unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGKILL) };
+            }
+        }
+    }
+
+    struct CleanupFd(i32);
+    impl Drop for CleanupFd {
+        fn drop(&mut self) {
+            if fd_open(self.0) {
+                unsafe { libc::close(self.0) };
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_corrupt_local_job_ends_its_detached_descendant_and_closes_its_pipes() {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::process::CommandExt as _;
+        let claim = format!("hr-reject-{}", std::process::id());
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "(setsid sleep 60 </dev/null >/dev/null 2>&1 & echo $!); exec sleep 60",
+        ])
+        .env(
+            crate::runtime::owned_process_signals::CLAIM_VARIABLE,
+            &claim,
+        )
+        .stdout(std::process::Stdio::piped());
+        // SAFETY: setsid is async-signal-safe between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let detached: u32 = line.trim().parse().unwrap();
+        let _guard_detached = CleanupPid(detached);
+        let _guard_root = CleanupPid(child.id());
+        let witness =
+            crate::runtime::owned_process_signals::OwnedProcessSignals::for_claimed_session_child(
+                &child, &claim,
+            )
+            .unwrap()
+            .witness();
+
+        let state_fd = open_pipe_read_end();
+        let log_fd = open_pipe_read_end();
+        let stdout_fd = open_pipe_read_end();
+        let stderr_fd = open_pipe_read_end();
+        let _fds = [
+            CleanupFd(state_fd),
+            CleanupFd(log_fd),
+            CleanupFd(stdout_fd),
+            CleanupFd(stderr_fd),
+        ];
+
+        let (_, body) = previous_release_documents().remove(0);
+        let mut document = json(&body);
+        document["local_jobs"] = serde_json::json!([{
+            "job": "job-corrupt-detached",
+            "exec": {
+                "streams": {
+                    "child": { "Running": { "witness": serde_json::to_value(&witness).unwrap(), "domain": "u" } },
+                    "stdout": stdout_fd,
+                    "stderr": stderr_fd,
+                }
+            },
+            "state_fd": state_fd,
+            "log_fd": log_fd,
+        }]);
+
+        let read = read_handover(&serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(read.unreadable.len(), 1);
+        end_unreadable(read.unreadable, &[]);
+
+        assert!(
+            wait_dead(detached),
+            "detached descendant of a rejected local job kept running"
+        );
+        assert!(
+            wait_dead(child.id()),
+            "root command of a rejected local job kept running"
+        );
+        for fd in [state_fd, log_fd, stdout_fd, stderr_fd] {
+            assert!(!fd_open(fd), "descriptor {fd} stayed open after rejection");
+        }
+        let _ = child.try_wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_corrupt_local_job_whose_root_already_exited_still_ends_its_background_child() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::process::CommandExt as _;
+        let claim = format!("hr-zombie-{}", std::process::id());
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "sleep 60 </dev/null >/dev/null 2>&1 & echo $!; read go",
+        ])
+        .env(
+            crate::runtime::owned_process_signals::CLAIM_VARIABLE,
+            &claim,
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+        // SAFETY: setsid is async-signal-safe between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let bg: u32 = line.trim().parse().unwrap();
+        let _guard_bg = CleanupPid(bg);
+        let _guard_root = CleanupPid(child.id());
+        let witness =
+            crate::runtime::owned_process_signals::OwnedProcessSignals::for_claimed_session_child(
+                &child, &claim,
+            )
+            .unwrap()
+            .witness();
+
+        // Let the root shell exit into a zombie while its background child keeps running.
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        assert!(wait_dead(child.id()), "root shell did not exit");
+
+        let (_, body) = previous_release_documents().remove(0);
+        let mut document = json(&body);
+        document["local_jobs"] = serde_json::json!([{
+            "job": "job-corrupt-zombie",
+            "exec": {
+                "streams": {
+                    "child": { "Running": { "witness": serde_json::to_value(&witness).unwrap(), "domain": "u" } }
+                }
+            },
+            "state_fd": -1,
+            "log_fd": -1,
+        }]);
+
+        let read = read_handover(&serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(read.unreadable.len(), 1);
+        end_unreadable(read.unreadable, &[]);
+
+        assert!(
+            wait_dead(bg),
+            "background child of a rejected local job whose root exited kept running"
+        );
+        let _ = child.try_wait();
+    }
+
+    #[test]
+    fn a_document_refused_as_a_whole_closes_credentials_and_vault_fds_and_ends_released_jobs() {
+        let credentials_fd = open_pipe_read_end();
+        let vault_fd = open_pipe_read_end();
+        let listener_fd = open_pipe_read_end();
+        let _fds = [
+            CleanupFd(credentials_fd),
+            CleanupFd(vault_fd),
+            CleanupFd(listener_fd),
+        ];
+        let mut released = command_that_waits();
+        let _guard = CleanupPid(released.id());
+        let identity = crate::runtime::kernel_access::process::inspect(released.id())
+            .unwrap()
+            .0;
+
+        let document = serde_json::json!({
+            "format": 999_999,
+            "credentials_fd": credentials_fd,
+            "vault_fd": vault_fd,
+            "listeners": { "local": listener_fd },
+            "released_jobs": [{
+                "unit": "released-unit",
+                "tree": {
+                    "root": released.id(),
+                    "processes": [{ "process_id": "p1", "identity": identity }],
+                },
+            }],
+        });
+        let body = serde_json::to_vec(&document).unwrap();
+        assert!(read_handover(&body).is_err());
+
+        end_unreadable(salvage_document(&body), &[listener_fd]);
+
+        assert!(
+            !fd_open(credentials_fd),
+            "credentials_fd stayed open after whole-document fallback"
+        );
+        assert!(
+            !fd_open(vault_fd),
+            "vault_fd stayed open after whole-document fallback"
+        );
+        assert!(
+            fd_open(listener_fd),
+            "inherited listener fd must remain open"
+        );
+        assert!(
+            wait_dead(released.id()),
+            "released_jobs workload stayed running after whole-document fallback"
+        );
+        let _ = released.try_wait();
+    }
+
+    #[test]
+    fn an_unreadable_released_job_entry_ends_its_processes() {
+        let mut released = command_that_waits();
+        let _guard = CleanupPid(released.id());
+        let identity = crate::runtime::kernel_access::process::inspect(released.id())
+            .unwrap()
+            .0;
+        let (_, body) = previous_release_documents().remove(0);
+        let mut document = json(&body);
+        let providers = document["providers"].as_array().unwrap().len();
+        // Missing `listing` and `submissions`: ReleasedJobs deserialization fails, tree is intact.
+        document["released_jobs"] = serde_json::json!([{
+            "unit": "corrupt-released",
+            "tree": {
+                "root": released.id(),
+                "processes": [{ "process_id": "p1", "identity": identity }],
+            },
+        }]);
+
+        let read = read_handover(&serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(read.handover.providers.len(), providers);
+        assert_eq!(read.unreadable.len(), 1);
+        end_unreadable(read.unreadable, &[]);
+
+        assert!(
+            wait_dead(released.id()),
+            "an unreadable released_jobs entry kept its process running"
+        );
+        let _ = released.try_wait();
     }
 
     fn json(body: &[u8]) -> Value {

@@ -45,6 +45,76 @@ impl ReleasedJobs {
     }
 }
 
+/// What an unreadable `released_jobs` entry still names: its verified process
+/// tree and its memory domain cgroup, so a refused handover ends them instead
+/// of leaving detached workloads orphaned.
+pub(crate) struct UnreadableReleased {
+    name: String,
+    cgroup: Option<std::path::PathBuf>,
+    tree: Option<sampling::Owned>,
+}
+
+impl UnreadableReleased {
+    pub(crate) fn from_value(part: &serde_json::Value) -> Self {
+        let name = part
+            .get("unit")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let cgroup = part
+            .get("cgroup")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<std::path::PathBuf>(value).ok());
+        let tree = part
+            .get("tree")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<sampling::Owned>(value).ok());
+        Self { name, cgroup, tree }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn pids(&self) -> Vec<u32> {
+        let mut pids: Vec<u32> = self
+            .tree
+            .as_ref()
+            .into_iter()
+            .flat_map(sampling::Owned::alive)
+            .collect();
+        #[cfg(target_os = "linux")]
+        if let Some(cgroup) = self.cgroup.as_deref() {
+            for pid in super::cgroup::handed_over_members(cgroup) {
+                if !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids
+    }
+
+    pub(crate) fn discard(self) {
+        #[cfg(target_os = "linux")]
+        if let Some(cgroup) = self.cgroup.as_deref() {
+            super::cgroup::discard_handed_over(cgroup);
+        }
+        if let Some(mut tree) = self.tree {
+            tree.without_pid(std::process::id());
+            sampling::ProcessTree::restored(tree).terminate();
+        }
+    }
+}
+
+/// Ends a cgroup directory left by the previous program of this kernel PID when
+/// its handover entry could not be read.
+pub(crate) fn discard_handed_over_cgroup(path: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    super::cgroup::discard_handed_over(path);
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
 /// Every released workload that still has a process, for a kernel that
 /// replaces its program in place.
 pub(crate) fn hand_over_released() -> Vec<ReleasedJobs> {

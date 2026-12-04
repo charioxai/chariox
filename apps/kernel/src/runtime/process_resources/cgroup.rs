@@ -139,23 +139,9 @@ impl Domain {
     /// directories that program left. The program keeps its PID across a hot
     /// reload, so only a domain of this PID's own budget is taken.
     pub fn take_over(&self, previous: &Path) -> bool {
-        let Some(unit) = previous.parent() else {
+        let Some((unit, budget)) = own_handed_over_ancestors(previous) else {
             return false;
         };
-        let Some(budget) = unit.parent() else {
-            return false;
-        };
-        let named = |path: &Path, prefix: &str| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
-        };
-        if !(previous.starts_with("/sys/fs/cgroup")
-            && named(previous, "process-")
-            && named(unit, "unit-")
-            && named(budget, &format!("chariox-{}-", std::process::id())))
-        {
-            return false;
-        }
         // A member can fork while it moves: its child starts in `previous`.
         #[cfg(test)]
         let passes = DRAIN_PASSES_OVERRIDE.load(Ordering::Relaxed);
@@ -294,6 +280,59 @@ pub(super) fn members(path: &Path) -> Vec<u32> {
     std::fs::read_to_string(path.join("cgroup.procs"))
         .map(|procs| parse_members(&procs))
         .unwrap_or_default()
+}
+
+/// Returns `(unit, budget)` only when `previous` is a process cgroup created by
+/// this kernel PID's previous program before a hot reload.
+fn own_handed_over_ancestors(previous: &Path) -> Option<(&Path, &Path)> {
+    if !previous
+        .components()
+        .all(|component| !matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let unit = previous.parent()?;
+    let budget = unit.parent()?;
+    let named = |path: &Path, prefix: &str| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
+    };
+    (previous.starts_with("/sys/fs/cgroup")
+        && named(previous, "process-")
+        && named(unit, "unit-")
+        && named(budget, &format!("chariox-{}-", std::process::id())))
+    .then_some((unit, budget))
+}
+
+/// Live members of a previous program's cgroup, ignoring any path outside this
+/// kernel PID's own handed-over budget.
+pub(super) fn handed_over_members(previous: &Path) -> Vec<u32> {
+    if own_handed_over_ancestors(previous).is_none() {
+        return Vec::new();
+    }
+    members(previous)
+        .into_iter()
+        .filter(|pid| *pid > 1 && *pid != std::process::id())
+        .collect()
+}
+
+/// Ends every process in a previous program's cgroup and removes its empty
+/// directories, after confirming the path belongs to this kernel PID.
+pub(super) fn discard_handed_over(previous: &Path) {
+    let Some((unit, budget)) = own_handed_over_ancestors(previous) else {
+        return;
+    };
+    let _ = std::fs::write(previous.join("cgroup.kill"), "1");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while std::fs::read_to_string(previous.join("cgroup.events"))
+        .is_ok_and(|text| text.lines().any(|line| line == "populated 1"))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    for directory in [previous, unit, budget] {
+        let _ = std::fs::remove_dir(directory);
+    }
 }
 
 /// The weight applies only where the parent delegates the CPU controller.
