@@ -33,6 +33,11 @@ pub(crate) trait InventorySource: Send + Sync {
     fn update_needed_kernels(&self) -> Vec<UpdateNeededKernel> {
         Vec::new()
     }
+    /// The kernels the active Cloud directory freshly reported as still linked on the latest
+    /// refresh, or `None` when Cloud did not answer freshly or no Cloud directory is active.
+    fn linked_kernels(&self) -> Option<std::collections::BTreeSet<String>> {
+        None
+    }
     fn is_fresh(&self) -> bool;
     /// Listed within the last `max_age_ms`. A question asked by a person or an agent
     /// (`chariox kernels`) wants a list this young, not one that is merely good enough to route by.
@@ -92,6 +97,14 @@ impl InventorySource for RelayInventory {
     fn update_needed_kernels(&self) -> Vec<UpdateNeededKernel> {
         let (machines, live) = self.projection.snapshot();
         update_needed_in(&machines, &live)
+    }
+
+    fn linked_kernels(&self) -> Option<std::collections::BTreeSet<String>> {
+        let config = self.config.snapshot();
+        let active_directory =
+            crate::runtime::cloud_relay_control::active_cloud_profile(&config)
+                .map(crate::transport::relay_discovery::authorization::cloud_directory_key)?;
+        self.projection.fresh_linked_kernels_for(&active_directory)
     }
 
     fn is_fresh(&self) -> bool {
@@ -200,5 +213,79 @@ mod tests {
         assert_eq!(refused[0].machine_alias.as_deref(), Some("pc"));
         assert_eq!(refused[0].protocol, Some(1011));
         assert_eq!(refused[1].protocol, None);
+    }
+
+    #[test]
+    fn relay_inventory_exposes_fresh_linked_kernels_only_for_the_active_cloud_directory() {
+        let profile = crate::config::PersistedCloudRelayProfile {
+            api_url: "https://api.chariox.test".into(),
+            relay_url: "wss://relay.chariox.test".into(),
+            account_id: "acct-1".into(),
+            realm_id: "realm-1".into(),
+            ..Default::default()
+        };
+        let directory_key =
+            crate::transport::relay_discovery::authorization::cloud_directory_key(&profile);
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.relay_url = Some(profile.relay_url.clone());
+        config.cloud_relay = Some(profile.clone());
+        let config_store = DaemonConfigProjectionStore::new(config.clone());
+        let projection = RemoteRelayInventoryProjectionStore::default();
+        let source = RelayInventory {
+            config: config_store.clone(),
+            projection: projection.clone(),
+            relay_state: Arc::new(tokio::sync::RwLock::new(RelayClientState::default())),
+        };
+
+        assert_eq!(source.linked_kernels(), None);
+
+        let pass = projection.begin_live_pass();
+        projection.publish_live(
+            pass,
+            crate::local::RemoteMachineInventory {
+                directory: Some(directory_key.clone()),
+                ..Default::default()
+            },
+            Vec::new(),
+            Some(["k-1".to_string(), "k-2".to_string()].into()),
+        );
+        assert_eq!(
+            source.linked_kernels(),
+            Some(["k-1".to_string(), "k-2".to_string()].into())
+        );
+
+        // Switching to a private/self-hosted relay while keeping a retained Cloud profile
+        // must not expose hosted Cloud membership.
+        let mut private_config = config.clone();
+        private_config.relay_url = Some("ws://operator-relay:49100".into());
+        config_store.update(private_config);
+        assert_eq!(source.linked_kernels(), None);
+
+        // Switching back to a different Cloud account/realm must not reuse the old directory's set.
+        let mut other_account = config.clone();
+        other_account.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            account_id: "acct-2".into(),
+            ..profile
+        });
+        config_store.update(other_account);
+        assert_eq!(source.linked_kernels(), None);
+
+        // Back on the original Cloud profile, a cached/fallback live pass (None) clears it.
+        config_store.update(config);
+        assert_eq!(
+            source.linked_kernels(),
+            Some(["k-1".to_string(), "k-2".to_string()].into())
+        );
+        let fallback_pass = projection.begin_live_pass();
+        projection.publish_live(
+            fallback_pass,
+            crate::local::RemoteMachineInventory {
+                directory: Some(directory_key),
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+        );
+        assert_eq!(source.linked_kernels(), None);
     }
 }

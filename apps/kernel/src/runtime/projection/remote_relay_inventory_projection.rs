@@ -57,6 +57,9 @@ struct RemoteRelayInventoryProjectionState {
     appeared_kernels: std::collections::BTreeSet<String>,
     /// The kernels the owner's Cloud directory still linked on its last two fresh reads, oldest first.
     directory_reads: std::collections::VecDeque<std::collections::BTreeSet<String>>,
+    /// The kernels the owner's Cloud directory freshly linked on the latest published live pass,
+    /// or `None` when that pass had no fresh Cloud directory answer.
+    fresh_linked_kernels: Option<std::collections::BTreeSet<String>>,
     /// The machines those reads linked, with the directory read, same order; None for a read
     /// that could not tell.
     machine_directory_reads:
@@ -89,6 +92,22 @@ impl RemoteRelayInventoryProjectionStore {
             machines: state.remote_machines.clone(),
             offline_machines: state.offline_machines.clone(),
         }
+    }
+
+    /// The kernels the owner's Cloud directory `directory` freshly linked on the latest published
+    /// live pass, or `None` when that pass had no fresh Cloud answer or read another directory.
+    pub(crate) fn fresh_linked_kernels_for(
+        &self,
+        directory: &str,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.directory.as_deref() != Some(directory) {
+            return None;
+        }
+        state.fresh_linked_kernels.clone()
     }
 
     /// One read of the owner's Cloud directory: the kernels it still links, offline ones too.
@@ -295,6 +314,7 @@ impl RemoteRelayInventoryProjectionStore {
         pass: LivePass,
         inventory: RemoteMachineInventory,
         remote_kernels: Vec<RelayKernelPresence>,
+        fresh_linked_kernels: Option<std::collections::BTreeSet<String>>,
     ) -> LivePassVerdict {
         let mut state = self
             .state
@@ -307,6 +327,7 @@ impl RemoteRelayInventoryProjectionStore {
         state.published_pass = pass.number;
         state.offline_machines = inventory.offline_machines;
         state.directory = inventory.directory;
+        state.fresh_linked_kernels = fresh_linked_kernels;
         state.remote_machines = inventory
             .machines
             .into_iter()
@@ -342,7 +363,7 @@ impl RemoteRelayInventoryProjectionStore {
     ) {
         let pass = self.begin_live_pass();
         assert_eq!(
-            self.publish_live(pass, inventory, remote_kernels),
+            self.publish_live(pass, inventory, remote_kernels, None),
             LivePassVerdict::Publish
         );
     }
@@ -414,6 +435,7 @@ impl RemoteRelayInventoryProjectionStore {
         state.refresh_requested_at_ms = 0;
         state.directory_reads.clear();
         state.machine_directory_reads.clear();
+        state.fresh_linked_kernels = None;
     }
 }
 
@@ -590,7 +612,7 @@ mod tests {
         let older = projection.begin_live_pass();
         let newer = projection.begin_live_pass();
         assert_eq!(
-            projection.publish_live(newer, machines(&["now"]), Vec::new()),
+            projection.publish_live(newer, machines(&["now"]), Vec::new(), None),
             LivePassVerdict::Publish
         );
         assert_eq!(
@@ -599,7 +621,7 @@ mod tests {
             "asked before it touches the registry"
         );
         assert_eq!(
-            projection.publish_live(older, machines(&["before"]), Vec::new()),
+            projection.publish_live(older, machines(&["before"]), Vec::new(), None),
             LivePassVerdict::Superseded
         );
         assert_eq!(listed(&projection), vec!["now"]);
@@ -607,7 +629,7 @@ mod tests {
         let before_the_drop = projection.begin_live_pass();
         projection.retain_remembered(machines(&["remembered"]));
         assert_eq!(
-            projection.publish_live(before_the_drop, machines(&["before"]), Vec::new()),
+            projection.publish_live(before_the_drop, machines(&["before"]), Vec::new(), None),
             LivePassVerdict::Superseded
         );
         assert_eq!(listed(&projection), vec!["remembered"]);
@@ -625,7 +647,7 @@ mod tests {
                 let start = std::sync::Arc::clone(&start);
                 std::thread::spawn(move || {
                     start.wait();
-                    projection.publish_live(pass, machines(&[id]), Vec::new());
+                    projection.publish_live(pass, machines(&[id]), Vec::new(), None);
                 })
             };
             let threads = [race(older, "before"), race(newer, "now")];
@@ -644,12 +666,12 @@ mod tests {
         let pass = projection.begin_live_pass();
         projection.remove_machine("gone");
         assert_eq!(
-            projection.publish_live(pass, machines(&["gone"]), Vec::new()),
+            projection.publish_live(pass, machines(&["gone"]), Vec::new(), None),
             LivePassVerdict::RegistryChanged
         );
         let again = projection.begin_live_pass();
         assert_eq!(
-            projection.publish_live(again, machines(&["kept"]), Vec::new()),
+            projection.publish_live(again, machines(&["kept"]), Vec::new(), None),
             LivePassVerdict::Publish
         );
     }
@@ -801,5 +823,91 @@ mod tests {
         let (machines, kernels) = projection.snapshot();
         assert!(machines.is_empty());
         assert!(kernels.is_empty());
+    }
+
+    // Row 436: one fresh Cloud directory pass records the linked kernel set for that directory,
+    // a superseded pass cannot overwrite it, and a cached/fallback or remembered pass clears it.
+    #[test]
+    fn fresh_linked_kernels_tracks_latest_published_pass_and_clears_on_cached_or_remembered() {
+        use super::LivePassVerdict;
+        let projection = RemoteRelayInventoryProjectionStore::default();
+        let dir = "https://cloud.test/account-1/realm-1";
+        let other_dir = "https://cloud.test/account-2/realm-1";
+        assert_eq!(projection.fresh_linked_kernels_for(dir), None);
+
+        let older = projection.begin_live_pass();
+        let newer = projection.begin_live_pass();
+        assert_eq!(
+            projection.publish_live(
+                newer,
+                crate::local::RemoteMachineInventory {
+                    directory: Some(dir.into()),
+                    ..Default::default()
+                },
+                Vec::new(),
+                Some(kernels(&["k-kept", "k-offline"])),
+            ),
+            LivePassVerdict::Publish
+        );
+        assert_eq!(
+            projection.fresh_linked_kernels_for(dir),
+            Some(kernels(&["k-kept", "k-offline"]))
+        );
+        assert_eq!(projection.fresh_linked_kernels_for(other_dir), None);
+
+        // An older superseded pass must not replace the fresher linked set.
+        assert_eq!(
+            projection.publish_live(
+                older,
+                crate::local::RemoteMachineInventory {
+                    directory: Some(dir.into()),
+                    ..Default::default()
+                },
+                Vec::new(),
+                Some(kernels(&["k-stale"])),
+            ),
+            LivePassVerdict::Superseded
+        );
+        assert_eq!(
+            projection.fresh_linked_kernels_for(dir),
+            Some(kernels(&["k-kept", "k-offline"]))
+        );
+
+        // A live pass without a fresh Cloud read (cached fallback) clears fresh_linked_kernels.
+        let cached = projection.begin_live_pass();
+        assert_eq!(
+            projection.publish_live(
+                cached,
+                crate::local::RemoteMachineInventory {
+                    directory: Some(dir.into()),
+                    ..Default::default()
+                },
+                Vec::new(),
+                None,
+            ),
+            LivePassVerdict::Publish
+        );
+        assert_eq!(projection.fresh_linked_kernels_for(dir), None);
+
+        // Restore fresh linked kernels and confirm retain_remembered clears them.
+        let fresh_again = projection.begin_live_pass();
+        assert_eq!(
+            projection.publish_live(
+                fresh_again,
+                crate::local::RemoteMachineInventory {
+                    directory: Some(dir.into()),
+                    ..Default::default()
+                },
+                Vec::new(),
+                Some(kernels(&["k-kept"])),
+            ),
+            LivePassVerdict::Publish
+        );
+        assert_eq!(
+            projection.fresh_linked_kernels_for(dir),
+            Some(kernels(&["k-kept"]))
+        );
+        projection.retain_remembered(Default::default());
+        assert_eq!(projection.fresh_linked_kernels_for(dir), None);
     }
 }
