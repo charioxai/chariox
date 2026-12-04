@@ -127,6 +127,16 @@ function extractSenderParts(fromField, explicitDomain = '') {
   return { raw: raw.toLowerCase(), address, domain };
 }
 
+const ALLOWED_MATCH_KEYS = new Set([
+  'folder',
+  'fromDomain',
+  'fromContains',
+  'toContains',
+  'subjectContains',
+  'hasAttachments',
+  'matchAll',
+]);
+
 /**
  * Validates and normalizes a standing rule payload prior to persistence.
  */
@@ -140,6 +150,13 @@ export function normalizeStandingRuleInput(input) {
   }
 
   const rawMatch = input.match && typeof input.match === 'object' ? input.match : {};
+  for (const key of Object.keys(rawMatch)) {
+    if (!ALLOWED_MATCH_KEYS.has(key)) {
+      const err = new Error(`Unsupported standing rule match key: ${key}`);
+      err.code = 'INVALID_RULE_MATCH';
+      throw err;
+    }
+  }
   const match = {};
   if (normalizeText(rawMatch.folder)) match.folder = normalizeText(rawMatch.folder);
   if (normalizeText(rawMatch.fromDomain)) {
@@ -148,11 +165,24 @@ export function normalizeStandingRuleInput(input) {
   if (normalizeText(rawMatch.fromContains)) {
     match.fromContains = normalizeText(rawMatch.fromContains).toLowerCase();
   }
+  if (normalizeText(rawMatch.toContains)) {
+    match.toContains = normalizeText(rawMatch.toContains).toLowerCase();
+  }
   if (normalizeText(rawMatch.subjectContains)) {
     match.subjectContains = normalizeText(rawMatch.subjectContains);
   }
-  if (typeof rawMatch.hasAttachment === 'boolean') {
-    match.hasAttachment = rawMatch.hasAttachment;
+  if (typeof rawMatch.hasAttachments === 'boolean') {
+    match.hasAttachments = rawMatch.hasAttachments;
+  }
+  if (rawMatch.matchAll === true) {
+    match.matchAll = true;
+  }
+  if (Object.keys(match).length === 0) {
+    const err = new Error(
+      'Standing rule match must specify at least one condition (or set matchAll: true explicitly)',
+    );
+    err.code = 'INVALID_RULE_MATCH';
+    throw err;
   }
 
   if (!Array.isArray(input.actions) || input.actions.length === 0) {
@@ -246,6 +276,23 @@ export function matchesStandingRule(rule, messageEvent) {
     }
   }
 
+  if (m.toContains) {
+    const needle = m.toContains.toLowerCase();
+    const rawTo = messageEvent.to;
+    let toHaystack = '';
+    if (Array.isArray(rawTo)) {
+      toHaystack = rawTo
+        .map((r) => (typeof r === 'string' ? r : `${r?.name || ''} ${r?.address || ''}`))
+        .join(' ')
+        .toLowerCase();
+    } else if (typeof rawTo === 'string') {
+      toHaystack = rawTo.toLowerCase();
+    }
+    if (!toHaystack.includes(needle)) {
+      return false;
+    }
+  }
+
   if (m.subjectContains) {
     const subj = String(messageEvent.subject || '').toLowerCase();
     if (!subj.includes(m.subjectContains.toLowerCase())) {
@@ -253,9 +300,10 @@ export function matchesStandingRule(rule, messageEvent) {
     }
   }
 
-  if (typeof m.hasAttachment === 'boolean') {
-    const hasAtt = Boolean(messageEvent.hasAttachment ?? messageEvent.hasAttachments);
-    if (hasAtt !== m.hasAttachment) return false;
+  const wantAttachments = typeof m.hasAttachments === 'boolean' ? m.hasAttachments : m.hasAttachment;
+  if (typeof wantAttachments === 'boolean') {
+    const hasAtt = Boolean(messageEvent.hasAttachments ?? messageEvent.hasAttachment);
+    if (hasAtt !== wantAttachments) return false;
   }
 
   return true;
@@ -327,7 +375,7 @@ export function evaluateAccountSendPermission({
     (g) =>
       g &&
       g.class === STANDING_CLASS_SEND_MESSAGE &&
-      (g.account === accountId || g.accountId === accountId),
+      (g.account === '*' || g.account === accountId || g.accountId === accountId),
   );
 
   let activeGrant = null;
@@ -416,6 +464,8 @@ export function mail_send_permission_status({
     evaluateAccountSendPermission({ account, grants: effectiveGrants, sudoActive: effectiveSudo, nowMs }),
   );
   return {
+    authority: 'advisory_summary',
+    enforcedBy: 'kernel',
     standingClass: STANDING_CLASS_SEND_MESSAGE,
     sudoActive: effectiveSudo,
     accounts: statuses,
@@ -502,11 +552,11 @@ export function createStandingRulesEngine({
     return { rule: hydrateRuleRow(inserted), created: true };
   }
 
-  function mail_rule_delete({ id }) {
-    const ruleId = normalizeText(id);
-    if (!ruleId) throw new Error('mail_rule_delete requires id');
+  function mail_rule_delete(input = {}) {
+    const ruleId = normalizeText(input.ruleId ?? input.id);
+    if (!ruleId) throw new Error('mail_rule_delete requires ruleId');
     const info = conn.prepare('DELETE FROM mail_rules WHERE id = ?').run(ruleId);
-    return { deleted: Number(info.changes) > 0, id: ruleId };
+    return { deleted: Number(info.changes) > 0, ruleId };
   }
 
   function recordActivity({
@@ -771,7 +821,7 @@ export function createStandingRulesEngine({
             to: sender.address ? [sender.address] : [],
             subject: replySubject,
           },
-          undoToken: res?.undoToken ?? (res?.draftId ? `undo_draft:${res.draftId}` : null),
+          undoToken: res?.undoToken ?? (res?.draftId ? `draft:${res.draftId}` : null),
         });
         return { action, result: res, activity };
       }

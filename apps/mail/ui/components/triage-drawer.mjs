@@ -329,6 +329,10 @@ export function createTriageDrawerView({
   async function handleUndo(undoToken) {
     if (!undoToken) return { undone: false };
     const res = await callBackend('mail_undo', { undoToken });
+    if (!res?.undone) {
+      onToast?.('Could not undo action (already reverted or unavailable)');
+      return { undone: false, undoToken, result: res };
+    }
     const ts = Date.now();
     state.activity = state.activity.map((entry) =>
       entry.undoToken === undoToken ? { ...entry, undoneAtMs: ts } : entry,
@@ -341,10 +345,16 @@ export function createTriageDrawerView({
   async function handleToggleRule(ruleId, nextEnabled) {
     const existing = state.rules.find((r) => r.id === ruleId);
     if (!existing) throw new Error(`Standing rule not found: ${ruleId}`);
-    const res = await callBackend('mail_rule_save', {
-      ...existing,
+    // Send strictly the schema-allowed `mail_rule_save` fields (never runCount/createdAtMs/etc.).
+    const payload = {
+      id: existing.id,
+      ...(existing.accountId ? { accountId: existing.accountId } : {}),
+      name: existing.name,
       enabled: Boolean(nextEnabled),
-    });
+      match: existing.match,
+      actions: existing.actions,
+    };
+    const res = await callBackend('mail_rule_save', payload);
     const updated = res?.rule || { ...existing, enabled: Boolean(nextEnabled) };
     state.rules = state.rules.map((r) => (r.id === ruleId ? updated : r));
     onToast?.(`Rule "${updated.name}" ${updated.enabled ? 'enabled' : 'paused'}`);
@@ -354,7 +364,7 @@ export function createTriageDrawerView({
 
   async function handleDeleteRule(ruleId) {
     const existing = state.rules.find((r) => r.id === ruleId);
-    const res = await callBackend('mail_rule_delete', { id: ruleId });
+    const res = await callBackend('mail_rule_delete', { ruleId });
     state.rules = state.rules.filter((r) => r.id !== ruleId);
     onToast?.(existing ? `Deleted rule "${existing.name}"` : 'Deleted rule');
     render();
@@ -400,6 +410,7 @@ export function createTriageDrawerView({
 
   return {
     getModel,
+    isOpen: () => state.open,
     render,
     setData,
     setOpen,

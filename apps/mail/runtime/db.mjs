@@ -668,7 +668,7 @@ export class MailDatabase {
           ON CONFLICT(folder_id, uid) DO UPDATE SET
             modseq = excluded.modseq,
             flags_json = excluded.flags_json,
-            labels_json = excluded.labels_json,
+            labels_json = CASE WHEN excluded.labels_json != '[]' THEN excluded.labels_json ELSE messages.labels_json END,
             snippet = CASE WHEN excluded.snippet != '' THEN excluded.snippet ELSE messages.snippet END,
             body_fetched = MAX(messages.body_fetched, excluded.body_fetched)`,
         )

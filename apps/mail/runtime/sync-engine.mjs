@@ -282,7 +282,10 @@ export class MailSyncEngine {
           const threadId = resolveThreadId(this.db, account.id, parsed);
           const flags = [...(item.flags ?? [])];
 
-          this.db.upsertMessage(
+          const alreadyPresent = Boolean(
+            this.db.db.prepare('SELECT 1 FROM messages WHERE folder_id = ? AND uid = ?').get(folder.id, item.uid),
+          );
+          const savedMsgId = this.db.upsertMessage(
             {
               id: msgId,
               occurrenceId,
@@ -317,10 +320,11 @@ export class MailSyncEngine {
           );
           newMessages += 1;
 
-          // Emit `mail_received` for newly arrived messages (suppressed during initial backfill).
-          if (!isInitialBackfill && !resetDone && folder.notifyEnabled) {
+          // Evaluate standing rules and emit `mail_received` only for genuinely new messages
+          // (suppressed during initial backfill and when reconciling already-moved rows in destination folders).
+          if (!isInitialBackfill && !resetDone && !alreadyPresent) {
             await this.emitMailReceived(account, folder, {
-              id: msgId,
+              id: savedMsgId,
               occurrenceId,
               occurredAtMs,
               threadId,
@@ -428,7 +432,6 @@ export class MailSyncEngine {
   }
 
   async emitMailReceived(account, folder, { id, occurrenceId, occurredAtMs, threadId, parsed }) {
-    if (!this.events?.emit) return;
     const fromAddr = parsed.from?.address || '';
     const fromDisplay = parsed.from?.name ? `${parsed.from.name} <${fromAddr}>` : fromAddr;
     const fromDomain = fromAddr.includes('@') ? fromAddr.split('@')[1].toLowerCase() : '';
@@ -436,22 +439,32 @@ export class MailSyncEngine {
     const text = `${fromDisplay || 'Unknown'}: ${parsed.subject || '(no subject)'}\nmessage_id=${id} account=${account.id} folder=${folder.path}`;
     const payload = {
       account: account.id,
+      accountId: account.id,
       folder: folder.path,
       messageId: id,
+      occurrenceId,
       threadId,
       from: fromDisplay,
       fromDomain,
       from_domain: fromDomain,
+      to: Array.isArray(parsed.to) ? parsed.to : [],
       is_important: false,
       subject: parsed.subject || '',
       snippet: parsed.snippet || '',
       dateMs: parsed.dateMs,
       hasAttachment,
+      hasAttachments: hasAttachment,
       text,
     };
     const payloadJson = JSON.stringify(payload);
     try {
-      // 1. Publish to Notification Center for person-only subscribers (option-filtered, deduped by occurrenceId).
+      // 1. Always run durable standing rules on new live mail (deduped by (rule_id, occurrenceId))
+      // regardless of whether Notification Center alerts are muted for this folder.
+      if (typeof this.onMailReceived === 'function') {
+        await this.onMailReceived(payload);
+      }
+      if (!folder.notifyEnabled || !this.events) return;
+      // 2. Publish to Notification Center for person-only subscribers (option-filtered, deduped by occurrenceId).
       if (typeof this.events.publish === 'function') {
         await this.events.publish({
           eventName: 'mail_received',
@@ -461,27 +474,26 @@ export class MailSyncEngine {
           payload: payloadJson,
         });
       }
-      // 2. Fan out to subscribed Agent/Workflow automations with the exact same occurrenceId.
-      const automations = typeof this.events.automations === 'function'
-        ? await this.events.automations()
-        : [];
-      const matching = (Array.isArray(automations) ? automations : []).filter(
-        (a) => (a.eventName === 'mail_received' || a.event === 'mail_received') && a.status !== 'paused',
-      );
-      for (const target of matching) {
-        const automationId = target.automationId || target.id;
-        if (!automationId) continue;
-        await this.events.emit({
-          automationId,
-          occurrenceId,
-          eventVersion: 1,
-          occurredAtMs,
-          payload: payloadJson,
-          invocation: { prompt: text, artifacts: [] },
-        });
-      }
-      if (typeof this.onMailReceived === 'function') {
-        await this.onMailReceived(payload);
+      // 3. Fan out to subscribed Agent/Workflow automations with the exact same occurrenceId.
+      if (typeof this.events.emit === 'function') {
+        const automations = typeof this.events.automations === 'function'
+          ? await this.events.automations()
+          : [];
+        const matching = (Array.isArray(automations) ? automations : []).filter(
+          (a) => (a.eventName === 'mail_received' || a.event === 'mail_received') && a.status !== 'paused',
+        );
+        for (const target of matching) {
+          const automationId = target.automationId || target.id;
+          if (!automationId) continue;
+          await this.events.emit({
+            automationId,
+            occurrenceId,
+            eventVersion: 1,
+            occurredAtMs,
+            payload: payloadJson,
+            invocation: { prompt: text, artifacts: [] },
+          });
+        }
       }
     } catch (err) {
       this.log?.write?.(

@@ -111,3 +111,11 @@ Once Parts 2–4 are ready, the Mail agent runs all blocked cells sequentially o
 | 8 | `mail/M5-RULES` | None (re-run with real `ma.gutierrez` Codex agent) | Upgrades `PASS (stand-in)` -> `PASS` |
 | 9 | `mail/M5-SEND-PERM` | One `app_view_confirmation` send preview card (full envelope incl. Bcc + body; Cancel/Confirm), then owner grants `GrantAppStanding(send_message, account)`, plus live `/sudo` check | Upgrades `PASS (stand-in)` -> `PASS` |
 | 10 | `mail/M1-SECRETS` | None (final recursive grep of drill kernel home after all real accounts) | Zero tokens/passwords found outside encrypted `vault.db` |
+
+## Additional Release & Design Decisions Ready for Miguel
+
+1. **GitHub `release` environment secrets for built-in Mail packaging (M1):**
+   - Configure `CHARIOX_BUILTIN_APP_KEY` (secret: Ed25519 private signing key) and `CHARIOX_BUILTIN_APP_TRUST` (variable: trusted publisher root JSON) in the GitHub `release` environment before dispatching the first tagged release shipping `com.chariox.mail`.
+2. **`mail_send_permission_status` authority posture (M5):**
+   - Currently implemented as an **advisory summary** of caller-supplied grants & `/sudo` state while the kernel remains the sole enforcement authority for `GrantAppStanding(send_message)` and live `/sudo`.
+   - Open decision for Miguel: keep `mail_send_permission_status` advisory, or add a generic read-only kernel broker RPC so any App can query its own active standing grants & `/sudo` posture directly.

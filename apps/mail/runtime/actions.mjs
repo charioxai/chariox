@@ -952,17 +952,31 @@ export class MailActions {
   mailLabel({ messageIds, add = [], remove = [] }) {
     let updated = 0;
     const undoToken = `undo-${randomUUID().slice(0, 12)}`;
+    const inverseItems = [];
+    let primaryAccountId = '';
     for (const id of messageIds) {
       const msg = this.db.getMessageById(id);
       if (!msg) continue;
+      if (!primaryAccountId) primaryAccountId = msg.accountId;
+      inverseItems.push({ messageId: msg.id, labels: [...msg.labels] });
       const set = new Set(msg.labels);
       for (const l of add) set.add(l);
       for (const l of remove) set.delete(l);
       this.db.updateMessageLabels(msg.id, [...set]);
       updated += 1;
     }
+    if (inverseItems.length > 0) {
+      this.db.recordPendingOp({
+        id: `op-${randomUUID().slice(0, 12)}`,
+        accountId: primaryAccountId,
+        opType: 'label',
+        payload: { messageIds, add, remove },
+        inverse: { opType: 'restore_labels', items: inverseItems },
+        undoToken,
+      });
+    }
     this.recordChange('mail_labeled', { updated });
-    return { updated, undoToken };
+    return { updated, undoToken: inverseItems.length > 0 ? undoToken : null };
   }
 
   mailArchive({ messageIds }) {
@@ -1063,11 +1077,23 @@ export class MailActions {
     return plan;
   }
 
+  #markActivityUndoneByToken(undoToken) {
+    if (!undoToken) return;
+    try {
+      this.db.db
+        .prepare('UPDATE mail_agent_activity SET undone_at_ms = ? WHERE undo_token = ? AND undone_at_ms IS NULL')
+        .run(Date.now(), undoToken);
+    } catch {
+      // `mail_agent_activity` table may not be initialized when standing rules are inactive.
+    }
+  }
+
   mailUndo({ undoToken }) {
     if (typeof undoToken === 'string' && undoToken.startsWith('draft:')) {
       const draftId = undoToken.slice('draft:'.length).trim();
       const deleted = this.db.deleteDraft(draftId);
       if (deleted) {
+        this.#markActivityUndoneByToken(undoToken);
         this.recordChange('draft_deleted', { draftId });
         return { undone: true, kind: 'draft', draftId };
       }
@@ -1186,9 +1212,22 @@ export class MailActions {
           continue;
         }
       }
+
+      if (op.inverse?.opType === 'restore_labels') {
+        for (const item of op.inverse.items ?? []) {
+          this.db.updateMessageLabels(item.messageId, item.labels ?? []);
+        }
+        this.db.cancelPendingOp(op.id);
+        undoneCount += 1;
+        continue;
+      }
     }
 
-    return undoneCount > 0 ? { undone: true, ...(deferred ? { deferred: true } : {}) } : { undone: false };
+    if (undoneCount > 0) {
+      this.#markActivityUndoneByToken(undoToken);
+      return { undone: true, ...(deferred ? { deferred: true } : {}) };
+    }
+    return { undone: false };
   }
 
   async mailOutboxReconcile({ resolveOutboxId = null, resolution = null } = {}) {

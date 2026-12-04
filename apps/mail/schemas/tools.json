@@ -699,11 +699,13 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
+              "fromDomain": { "type": "string", "maxLength": 256 },
               "fromContains": { "type": "string", "maxLength": 256 },
               "toContains": { "type": "string", "maxLength": 256 },
               "subjectContains": { "type": "string", "maxLength": 256 },
               "folder": { "type": "string", "maxLength": 256 },
-              "hasAttachments": { "type": "boolean" }
+              "hasAttachments": { "type": "boolean" },
+              "matchAll": { "type": "boolean" }
             }
           },
           "actions": {
@@ -756,14 +758,28 @@
     },
     {
       "name": "mail_send_permission_status",
-      "description": "Inspect per-account standing send_message permission status and live /sudo posture",
+      "description": "Advisory summary of per-account standing send_message permission posture from caller-provided grants and /sudo state (enforced solely by the kernel)",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["accountId"],
         "properties": {
           "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
-          "standingGrants": { "type": "array", "maxItems": 64, "items": { "type": "object", "additionalProperties": false, "properties": { "id": { "type": "string" }, "class": { "type": "string" }, "account": { "type": "string" }, "expiresAtMs": { "type": "integer" }, "revoked": { "type": "boolean" } } } },
+          "standingGrants": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": { "type": "string" },
+                "class": { "type": "string" },
+                "account": { "type": "string" },
+                "vaultBindingId": { "type": "string" },
+                "expiresAtMs": { "type": "integer" },
+                "revoked": { "type": "boolean" }
+              }
+            }
+          },
           "inLiveSudo": { "type": "boolean" }
         }
       }
