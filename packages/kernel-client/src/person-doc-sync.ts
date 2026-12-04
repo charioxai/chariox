@@ -1,6 +1,6 @@
 import { validatePersonDocEntry, type PersonDocEntry } from "./person-doc-entry.js"
 
-// Local 1024 (docs/PROTOCOL.md, "The person document"): one exchange with a kernel's copy, both
+// Local 1026 (docs/PROTOCOL.md, "The person document"): one exchange with a kernel's copy, both
 // directions. Send the entries that kernel has not had from this client and the newest kernel
 // sequence this client saw; keep the answer's `sequence` as the next `after` for that kernel.
 export function syncPersonDocRequest(after: number, entries: readonly PersonDocEntry[]) {

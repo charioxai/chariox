@@ -1,4 +1,4 @@
-//! Local 1024: the person document's sync (docs/PROTOCOL.md, "The person document"): one
+//! Local 1026: the person document's sync (docs/PROTOCOL.md, "The person document"): one
 //! request carries entries both ways; the `person_doc` kernel resource carries the kernel's
 //! sequence and the appearance preview an agent shows; the agents' appearance tools.
 use crate::local::*;
@@ -6,11 +6,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 #[test]
-fn person_doc_1024_snapshot_and_hash() {
-    let bytes = include_bytes!("person-doc-1024.json");
+fn person_doc_1026_snapshot_and_hash() {
+    let bytes = include_bytes!("person-doc-1026.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "ff14b81dee0b7b81e2bd40090c1ff2dfd0388e8c7e89030243685da7f80d15a1"
+        "9a4b3bba050909d4a26e89d8ac4a0f9cdaef6e893943e5b487cb0dd25189b47c"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

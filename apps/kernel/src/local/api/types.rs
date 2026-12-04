@@ -714,7 +714,7 @@ pub use workspace::*;
 /// per Room Browser pane) and `snapshot` (one JPEG answering `snapshot_wanted`, a new count on `OwnerViewStatus`).
 /// Local 1023 (relay peer 460, Landing 17): one number for the union's members; the "1017" notes above
 /// (Antigravity, service tiers, row 582 managed logins, typed machine `reason`) describe its changes.
-/// Local 1024 (relay peer unchanged): the person document. `SyncPersonDoc` → `PersonDocSynced` exchanges entries with
+/// Local 1026 (relay peer unchanged): the person document. `SyncPersonDoc` → `PersonDocSynced` exchanges entries with
 /// the kernel's own copy in both directions, owner only (`not_owner`); the `person_doc` kernel resource carries the
 /// kernel's sequence; the unwired user config key `ui.theme` is gone (docs/PROTOCOL.md, "The person document").
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1026;

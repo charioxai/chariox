@@ -14,7 +14,7 @@ import {
 // The kernel's pinned wire shape (its test checks the same bytes by SHA-256).
 const fixture = JSON.parse(
   await readFile(
-    new URL("../../../apps/kernel/src/local/api/tests/protocol_shapes/person-doc-1024.json", import.meta.url),
+    new URL("../../../apps/kernel/src/local/api/tests/protocol_shapes/person-doc-1026.json", import.meta.url),
     "utf8",
   ),
 ) as {

@@ -1,5 +1,5 @@
 {
-  "local": 1024,
+  "local": 1026,
   "relayPeer": 460,
   "tools": [
     "chariox.mandate.record_resource",

@@ -9136,7 +9136,7 @@ with the same fields. Refusals name the next step (`wrong_password`, `not_in_sud
 `needs_terminal`, `kernel_cannot_elevate`, `sudo_missing`, `timeout_missing`, `machine_unknown`, `entry_wrong_machine`).
 `fixtures/owner-vault-protocol.json` and its SHA-256 test pin the shapes.
 
-### The person document — local 1024
+### The person document — local 1026
 
 The person document (themes, appearance, layout) has one copy on every client and on every kernel the person
 owns; every write is one entry, merged by the engine in `apps/kernel/src/person_doc` and
@@ -9160,8 +9160,8 @@ open clients: `{tokens, seconds, ends_at_ms, by}`, token values by the name an o
 the active theme and never written to the document. The kernel sends the resource again when `ends_at_ms` passes
 (the same lease wake an unlocked Vault's status uses), and a client also drops a preview `seconds` after it came.
 Only one preview is shown per kernel; a new one replaces it. The revision is the data's hash, as for every other
-resource. `person-doc-1024.json` and its SHA-256 test pin the shapes, the agent tools' input schemas included.
-Local 1024 also removes the unwired user config key `ui.theme`.
+resource. `person-doc-1026.json` and its SHA-256 test pin the shapes, the agent tools' input schemas included.
+Local 1026 also removes the unwired user config key `ui.theme`.
 
 The kernel owner's agents change this kernel's copy with the runtime tools `chariox.appearance_schema`,
 `chariox.appearance_read`, `chariox.appearance_set`, `chariox.appearance_preview`, `chariox.appearance_undo` and
