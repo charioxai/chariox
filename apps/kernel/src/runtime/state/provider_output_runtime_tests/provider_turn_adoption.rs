@@ -251,7 +251,7 @@ async fn a_wait_claudes_own_turn_declares_lasts_until_the_agents_next_turn() {
             &token,
             "chariox.events.timer",
             serde_json::json!({
-                "task_id": task.task_id,
+                "work_id": task.task_id,
                 "origin_prompt_id": adopted.id(),
                 "label": "review from Bob",
                 "delay_ms": 3_600_000,
