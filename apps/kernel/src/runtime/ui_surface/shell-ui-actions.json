@@ -1615,5 +1615,462 @@
       "additionalProperties": false
     },
     "effect": "write"
+  },
+  {
+    "name": "room.panel",
+    "description": "Expand or collapse the Room's inner panel (or toggle it when collapsed is omitted), as its panel toggle button does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "collapsed": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.view_select",
+    "description": "Focus a view inside a Room window (agents, workflows, collaborators, sub-agents, or an open view such as browser, terminal, files, vault, history, extensions, notifications, slices).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "view": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "view"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.view_open",
+    "description": "Open a view in a Room window, as the Room panel's Open menu does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "view": {
+          "type": "string",
+          "enum": [
+            "browser",
+            "terminal",
+            "files",
+            "vault",
+            "history",
+            "extensions",
+            "notifications",
+            "slices"
+          ]
+        }
+      },
+      "required": [
+        "view"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.view_remove",
+    "description": "Remove an opened view from a Room window, as its close button in the Room panel does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "view": {
+          "type": "string",
+          "enum": [
+            "browser",
+            "terminal",
+            "files",
+            "vault",
+            "history",
+            "extensions",
+            "notifications",
+            "slices"
+          ]
+        }
+      },
+      "required": [
+        "view"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.app_open",
+    "description": "Open an installed App's view window for a Room, as the Room panel's Open menu does. app is its installation id or display name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "app": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "room",
+        "app"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.agent_select",
+    "description": "Focus an agent's pane inside a Room window, as clicking its row in the Room panel does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "agent"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.agent_hide",
+    "description": "Hide or unhide an agent in a Room without interrupting its work, as the Room panel's Hide and Hidden menus do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "hidden": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "room",
+        "agent",
+        "hidden"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.agent_delete",
+    "description": "Delete an agent in a Room with its Undo window, as the Room panel's Delete option does (undo with agent.undo_delete).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "room",
+        "agent"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "agent.carry",
+    "description": "Carry the focused Room's selected agent across Desks or control the carried agent (start, toggle, collapse, maximize, return, stop).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "start",
+            "toggle",
+            "collapse",
+            "maximize",
+            "return",
+            "stop"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.invite",
+    "description": "Create a collaborator invite link for a Room, as Collaborators > Invite does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "private",
+            "transparent",
+            "full"
+          ]
+        },
+        "expires_in_hours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 168
+        }
+      },
+      "required": [
+        "room"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.remote_jobs",
+    "description": "Set the remote job offload policy for a Room, one of its agents, or its project, as the Remote jobs choice does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "project": {
+          "type": "boolean"
+        },
+        "policy": {
+          "type": "string",
+          "enum": [
+            "inherit",
+            "off",
+            "when_busy",
+            "always_heavy"
+          ]
+        }
+      },
+      "required": [
+        "room",
+        "policy"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.extensions",
+    "description": "Grant or revoke an extension (mcp, script, connector or app) for an agent in a Room, as the Room's Extensions view does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "mcp",
+            "script",
+            "connector",
+            "app"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "granted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "room",
+        "agent",
+        "kind",
+        "name",
+        "granted"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.setup_step",
+    "description": "Retry or dismiss a failed Room setup step in the focused Room window, as its setup row button does.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "retry",
+            "dismiss"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.terminal",
+    "description": "Open, select, close or retry a terminal tab inside a Room's Terminal view.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "new",
+            "select",
+            "close",
+            "retry"
+          ]
+        },
+        "terminal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "force": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
   }
 ]
