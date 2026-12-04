@@ -291,9 +291,9 @@ impl KernelRuntimeState {
                     &wake.agent_id,
                     &wake.id,
                     "owner-cancelled",
-                    "task_cancelled",
+                    "work_cancelled",
                     serde_json::json!({
-                        "wait_task_id": wake.task_id,
+                        "wait_work_id": wake.task_id,
                         "wait": wake.label,
                         "message": notice,
                     }),

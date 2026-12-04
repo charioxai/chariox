@@ -4090,10 +4090,10 @@ async fn a_persons_cancel_after_the_turn_ended_reaches_the_agents_next_turn_once
         .agent_inbox(&f.room, &f.agent, 0)
         .unwrap()
         .into_iter()
-        .find(|event| event.source_id == wake_id && event.kind == "task_cancelled")
+        .find(|event| event.source_id == wake_id && event.kind == "work_cancelled")
         .expect("the notice waits for the agent's next turn");
     assert_eq!(
-        row.payload["wait_task_id"], task.task_id,
+        row.payload["wait_work_id"], task.task_id,
         "the notice belongs to the cancelled wait's task"
     );
 

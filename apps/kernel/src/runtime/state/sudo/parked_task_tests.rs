@@ -1059,9 +1059,9 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once_as_a_
             .filter(|event| event["source"]["id"] == wake_id)
             .collect::<Vec<_>>();
         assert_eq!(notices.len(), 1, "{inbox}");
-        assert_eq!(notices[0]["kind"], "task_cancelled");
+        assert_eq!(notices[0]["kind"], "work_cancelled");
         assert_eq!(
-            notices[0]["payload"]["wait_task_id"], original_prompt,
+            notices[0]["payload"]["wait_work_id"], original_prompt,
             "the notice belongs to the cancelled wait's task"
         );
         let next_turn = f
@@ -1146,8 +1146,8 @@ async fn owner_wait_cancellation_ends_the_wait_without_waking_the_agent_and_the_
         .unwrap();
     // Nothing wakes the agent: the one row is the notice its next turn carries.
     assert_eq!(inbox.len(), 1, "{inbox:?}");
-    assert_eq!(inbox[0].kind, "task_cancelled");
-    assert_eq!(inbox[0].payload["wait_task_id"], original.task_id.as_str());
+    assert_eq!(inbox[0].kind, "work_cancelled");
+    assert_eq!(inbox[0].payload["wait_work_id"], original.task_id.as_str());
     assert!(store
         .agent_work_delivery_front(&original.room_id, &original.agent_id, None)
         .unwrap()
