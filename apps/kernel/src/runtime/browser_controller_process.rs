@@ -42,10 +42,8 @@ mod configuration_cancellation;
 mod controller_log;
 mod display_frames;
 mod display_packets;
+pub(crate) use chariox_kernel_display::RASTER_SLOT_NAMES;
 pub(crate) use display_frames::{DirectFrames, Next as DirectFrame};
-/// MP-08/MP-10/MP-11: native capture slot files (`<pool>/<index>`). Defined
-/// here, outside the optional native worker, because crash cleanup runs in
-/// every Unix build; the worker allocates exactly these.
 /// MD-2: the environment a browser host and its workers get from the kernel: OS display settings, never provider or
 /// control secrets (and no library path).
 const BROWSER_HOST_ENVIRONMENT: [&str; 26] = [
@@ -76,8 +74,6 @@ const BROWSER_HOST_ENVIRONMENT: [&str; 26] = [
     "CHARIOX_BROWSER_DISPLAY_LIBYUV",
     "CHARIOX_BROWSER_DISPLAY_STRIPE_WORKERS",
 ];
-
-pub(crate) const RASTER_SLOT_NAMES: [&str; 6] = ["0", "1", "2", "3", "4", "5"];
 mod lifecycle_cancellation;
 pub(crate) mod native_codec;
 mod owned_process_group;

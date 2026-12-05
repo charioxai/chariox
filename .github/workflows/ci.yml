@@ -325,7 +325,7 @@ jobs:
         # MP-08/MP-10/MP-11 (#933 review 8): the Linux kernel's XShm/x264
         # worker (unsafe FFI, sessions, C harnesses on a real Xvfb).
         run: |
-          scripts/ci/delegated.sh cargo test -p chariox-kernel --lib --features native-display display_native
+          scripts/ci/delegated.sh cargo test -p chariox-kernel-display --lib --features native-display display_native
           node --test apps/browser-display/native-capture-*.test.mjs scripts/native-display-runtime.test.mjs scripts/native-codec-runtime.test.mjs
         env:
           CHARIOX_BROWSER_DISPLAY_SOFTWARE: '1'

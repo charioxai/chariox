@@ -19,11 +19,11 @@ fn main() {
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=CHARIOX_BUILD_SOURCE_COMMIT={source_commit}");
     for file in [
-        "src/display_native/capture.c",
-        "src/display_native/x11-runtime.h",
-        "src/display_native/codec.c",
-        "src/display_native/openh264.c",
-        "src/display_native/lossless.c",
+        "../src/display_native/capture.c",
+        "../src/display_native/x11-runtime.h",
+        "../src/display_native/codec.c",
+        "../src/display_native/openh264.c",
+        "../src/display_native/lossless.c",
     ] {
         println!("cargo:rerun-if-changed={file}");
     }
@@ -40,10 +40,10 @@ fn main() {
     }
     let mut build = cc::Build::new();
     build.files([
-        "src/display_native/capture.c",
-        "src/display_native/codec.c",
-        "src/display_native/openh264.c",
-        "src/display_native/lossless.c",
+        "../src/display_native/capture.c",
+        "../src/display_native/codec.c",
+        "../src/display_native/openh264.c",
+        "../src/display_native/lossless.c",
     ]);
     if let Some(paths) = std::env::var_os("CHARIOX_NATIVE_DISPLAY_INCLUDE") {
         for path in std::env::split_paths(&paths) {
