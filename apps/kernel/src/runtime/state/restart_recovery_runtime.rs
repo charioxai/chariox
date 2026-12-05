@@ -1893,7 +1893,13 @@ impl KernelRuntimeState {
         {
             return Ok(());
         }
-        let mut resume_state = agent.provider_resume_state().clone();
+        let current = self.owned.agent_store.get_agent(agent.id())?;
+        if (current.provider(), current.provider_account_profile())
+            != (agent.provider(), agent.provider_account_profile())
+        {
+            return Ok(());
+        }
+        let mut resume_state = current.provider_resume_state().clone();
         if !resume_state.set_provider_session_id(adapter_key, provider_session_id.to_string()) {
             return Err(DaemonError::LocalTransport {
                 operation: "persist provider restart session",
@@ -1902,11 +1908,11 @@ impl KernelRuntimeState {
         }
         self.owned.agent_store.set_agent_runtime_profile_durably(
             &self.owned.durable_state_store,
-            agent.id(),
-            agent.provider(),
-            agent.model().map(str::to_string),
-            agent.effort().map(str::to_string),
-            Some(agent.provider_account_profile().to_string()),
+            current.id(),
+            current.provider(),
+            current.model().map(str::to_string),
+            current.effort().map(str::to_string),
+            Some(current.provider_account_profile().to_string()),
             resume_state,
             None,
             Some("provider_restart_transcript_reconciled"),

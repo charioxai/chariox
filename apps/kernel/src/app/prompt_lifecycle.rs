@@ -568,17 +568,18 @@ impl DaemonApp {
         };
         let run = self.providers.get_run(&provider_run_id)?;
         // A substitute run reruns one turn; it never becomes the agent's profile.
+        // Prompt delivery acknowledgement confirms native resume identity only; it must not
+        // overwrite the agent's selected provider, model, effort, or account.
         if run.turn_substitute().is_none() {
-            self.agents.set_agent_runtime_profile_durably(
+            self.agents.set_agent_provider_resume_state_durably(
                 &self.durable_state,
                 &agent_id,
-                run.provider(),
-                Some(run.model().to_string()),
-                run.variant().map(str::to_string),
-                Some(run.account_profile().to_string()),
                 acknowledgement.resume_state.clone(),
-                Some(run.id()),
-                Some("prompt_delivery_acknowledged"),
+                run.id(),
+                (
+                    run.provider(),
+                    crate::account_profile::provider_account_selection_for_run(&run),
+                ),
             )?;
         }
         self.providers.acknowledge_skill_prompt_delivery(

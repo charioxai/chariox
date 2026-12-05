@@ -1326,7 +1326,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
                             agent_id,
                             projected_run.provider(),
                             Some(projected_run.model().to_string()),
-                            projected_run.variant().map(str::to_string),
+                            projected_run
+                                .variant()
+                                .map(str::to_string)
+                                .or_else(|| agent.effort().map(str::to_string)),
                             projected_run.resume_state().clone(),
                         );
                     }

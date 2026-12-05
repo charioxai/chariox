@@ -446,17 +446,12 @@ impl KernelRuntimeOwnedState {
             .agent_instance_id()
             .filter(|_| run.turn_substitute().is_none())
         {
-            self.agent_store.set_agent_runtime_profile_durably(
-                &self.durable_state_store,
-                agent_id,
-                run.provider(),
-                Some(run.model().to_string()),
-                run.variant().map(str::to_string),
-                Some(crate::account_profile::provider_account_selection_for_run(&run).to_string()),
-                run.resume_state().clone(),
-                Some(run.id()),
-                None,
-            )?;
+            self.agent_store
+                .sync_agent_profile_from_launched_run_durably(
+                    &self.durable_state_store,
+                    agent_id,
+                    &run,
+                )?;
         }
         self.provider_run_projection.update(run.clone());
         Ok(run)

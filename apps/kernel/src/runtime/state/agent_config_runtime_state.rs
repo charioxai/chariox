@@ -1243,6 +1243,7 @@ impl KernelRuntimeState {
         Ok((agent, applies))
     }
 
+    #[cfg(test)]
     #[allow(
         clippy::too_many_arguments,
         reason = "Preserve the existing update_agent_profile operation signature and explicit context arguments"
@@ -1354,6 +1355,9 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .active_prompt_for_agent(&session, agent_id)
             .is_some();
+        if active_turn && matches!(context.origin, SettingsOrigin::StartupDefault) {
+            return Ok((original, SettingsApplies::Now));
+        }
         let before = self.owned.agent_settings_view(&original)?;
         let profile_transition = if active_turn {
             None

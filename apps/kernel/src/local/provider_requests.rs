@@ -311,9 +311,31 @@ pub(crate) fn launch_provider_request_from_local(
             let effective_config = session.as_ref().map(|session| {
                 crate::session::effective_agent_execution_config(session, Some(&agent))
             });
-            let launch_request = launch_request
+            let same_provider_family =
+                crate::provider::canonical_provider_family(&launch_request.provider)
+                    .unwrap_or(&launch_request.provider)
+                    == crate::provider::canonical_provider_family(agent.provider())
+                        .unwrap_or(agent.provider());
+            let mut launch_request = launch_request
                 .with_agent_id(agent_id)
                 .with_owner_user_id(agent.owner_user_id().to_string());
+            if launch_request
+                .variant
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_none()
+                && same_provider_family
+            {
+                launch_request = launch_request.with_variant(agent.effort().map(str::to_string));
+            }
+            if launch_request.service_tier.is_none()
+                && same_provider_family
+                && (agent.model().is_none() || agent.model() == Some(launch_request.model.as_str()))
+            {
+                launch_request =
+                    launch_request.with_service_tier(agent.service_tier().map(str::to_string));
+            }
             if let Some(effective_config) = effective_config {
                 launch_request
                     .with_execution_mode(effective_config.mode)
