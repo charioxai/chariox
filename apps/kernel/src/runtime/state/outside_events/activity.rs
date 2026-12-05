@@ -94,6 +94,17 @@ impl KernelRuntimeOwnedState {
             );
             self.session_projection
                 .project_external_observed_activity(id, &mut activity);
+            if let Err(error) = crate::runtime::projection::annotate_deadline_ends(
+                &mut activity,
+                &self.durable_state_store,
+                id,
+            ) {
+                tracing::warn!(
+                    %error,
+                    session_id = id,
+                    "could not project stopped agent deadlines for outside events"
+                );
+            }
             for (agent_id, value) in activity {
                 if !targets.iter().any(|target| {
                     target.kernel == kernel

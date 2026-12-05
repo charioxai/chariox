@@ -90,16 +90,21 @@ impl KernelRuntimeState {
         else {
             unreachable!()
         };
-        // An extension of an ended limit, by the card or independently, resolves the open card.
-        if let Some(previous) = previous.filter(|previous| {
+        let restored_from_ended = previous.as_ref().is_some_and(|previous| {
             (previous.state == AgentDeadlineState::Reached
                 || previous.deadline_ms <= crate::session::unix_epoch_ms())
                 && deadline.as_ref().is_none_or(|current| {
                     current.state == AgentDeadlineState::Armed
                         && current.deadline_ms > crate::session::unix_epoch_ms()
                 })
-        }) {
-            self.owned.close_deadline_status(&previous)?;
+        });
+        // An extension of an ended limit, by the card or independently, resolves the open card.
+        if restored_from_ended {
+            if let Some(previous) = previous.as_ref() {
+                self.owned.close_deadline_status(previous)?;
+                self.owned
+                    .restore_deadline_agent_focus(&previous.session_id, &previous.agent_id);
+            }
         }
         self.publish_changed_agent_trees();
         Ok(LocalDaemonResponse::AgentDeadline { deadline })
@@ -256,9 +261,12 @@ impl KernelRuntimeState {
                             })
                             .map(|_| ());
                         // The Room hears of it once: when the first cleanup finishes.
-                        if stopped.is_ok() && deadline.stopped_at_ms.is_none() {
-                            self.announce_deadline_stop(deadline, work);
-                            self.show_deadline_status(room, agent).await;
+                        if stopped.is_ok() {
+                            self.owned.clear_deadline_agent_focus(room, agent);
+                            if deadline.stopped_at_ms.is_none() {
+                                self.announce_deadline_stop(deadline, work);
+                                self.show_deadline_status(room, agent).await;
+                            }
                         }
                         stopped
                     }
@@ -369,7 +377,8 @@ impl KernelRuntimeState {
         if let Some(deadline) = owned.durable_state_store.agent_deadline(room, agent)? {
             self.mark_jobs_cancelled_by_limit(room, agent, deadline.deadline_ms);
         }
-        owned.cancel_owned_agent_wakes(room, Some(agent));
+        // Cancel unfinished tasks with the deadline reason BEFORE retiring wakes:
+        // RetireWakes would otherwise stamp them "Room ended or agent removed".
         for task in owned
             .durable_state_store
             .agent_tasks(Some(room), Some(agent))?
@@ -381,13 +390,14 @@ impl KernelRuntimeState {
             ) {
                 owned
                     .durable_state_store
-                    .agent_lifecycle(Operation::CancelTask {
+                    .agent_lifecycle(Operation::CancelTaskByDeadline {
                         task: task.task_id,
                         owner: session.owner_user_id().into(),
                         revision: task.revision,
                     })?;
             }
         }
+        owned.cancel_owned_agent_wakes(room, Some(agent));
         // The deadline ended these tasks: their parent hears of it.
         for task_id in unfinished_tasks {
             let Some(ended) = owned.durable_state_store.agent_task(&task_id)? else {
@@ -437,6 +447,51 @@ impl KernelRuntimeState {
 }
 
 impl KernelRuntimeOwnedState {
+    /// A stopped-deadline agent must not keep `AgentState::Focused` in Room/agent lists, and
+    /// live projections must refresh so `ListSessions` and subscribers see the transition.
+    pub(super) fn clear_deadline_agent_focus(&self, room: &str, agent: &str) {
+        if let Ok(current) = self.agent_store.get_agent(agent) {
+            if matches!(
+                current.state(),
+                crate::agent::AgentState::Focused | crate::agent::AgentState::Working
+            ) {
+                let _ = self
+                    .agent_store
+                    .set_agent_state(agent, crate::agent::AgentState::Idle);
+            }
+        }
+        self.refresh_deadline_room_projection(room);
+    }
+
+    /// Clearing or extending an ended deadline restores `AgentState::Focused` if the agent is
+    /// still the Room's focused agent, and refreshes cached Room projections.
+    pub(super) fn restore_deadline_agent_focus(&self, room: &str, agent: &str) {
+        let is_focused = self
+            .session_store
+            .get_session(room)
+            .ok()
+            .is_some_and(|session| session.focused_agent_id() == Some(agent));
+        if is_focused {
+            if let Ok(current) = self.agent_store.get_agent(agent) {
+                if current.state() == crate::agent::AgentState::Idle {
+                    let _ = self
+                        .agent_store
+                        .set_agent_state(agent, crate::agent::AgentState::Focused);
+                }
+            }
+        }
+        self.refresh_deadline_room_projection(room);
+    }
+
+    fn refresh_deadline_room_projection(&self, room: &str) {
+        let seq_before = self.session_projection.change_sequence();
+        let _ = self.session_snapshot(room);
+        if self.session_projection.change_sequence() == seq_before {
+            self.session_projection.record_session_change(room);
+            self.runtime_projection_changes.record_change();
+        }
+    }
+
     fn persist_deadline_prompt_state(
         &self,
         session: &crate::session::RuntimeSession,

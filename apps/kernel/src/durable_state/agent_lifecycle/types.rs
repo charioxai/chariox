@@ -116,6 +116,7 @@ impl AgentTaskExecution {
             && [
                 super::supervision::OWNER_CANCELLED_REASON,
                 super::supervision::AGENT_CANCELLED_REASON,
+                super::supervision::DEADLINE_CANCELLED_REASON,
                 super::supervision::HANDING_OVER_REASON,
                 super::supervision::HANDED_OVER_REASON,
             ]
@@ -973,6 +974,13 @@ pub(crate) enum Operation {
     /// [`Operation::CancelTask`] for a cancel an agent (a peer, or a parent) issues: it ends the
     /// task, not the agent, so later messages still run.
     CancelTaskByAgent {
+        task: String,
+        owner: String,
+        revision: u64,
+    },
+    /// [`Operation::CancelTask`] for a kernel time-limit stop: records the deadline reason
+    /// without marking the task as stopped by the owner.
+    CancelTaskByDeadline {
         task: String,
         owner: String,
         revision: u64,
