@@ -670,3 +670,22 @@ async fn hangup_failure_or_mismatched_modem_preserves_active_call_and_bridge() {
     assert!(service.active_calls().is_empty());
     assert!(!bridge.is_bridged(&answered.id));
 }
+
+#[test]
+fn is_call_already_gone_error_matches_mmcli_missing_call_stderr() {
+    assert!(super::is_call_already_gone_error(&super::refuse(
+        "calls_mmcli_failed",
+        "mmcli failed: error: couldn't find call '/org/freedesktop/ModemManager1/Call/7'",
+        true,
+    )));
+    assert!(super::is_call_already_gone_error(&super::refuse(
+        "calls_mmcli_failed",
+        "GDBus.Error:org.freedesktop.DBus.Error.UnknownObject: No such object path",
+        true,
+    )));
+    assert!(!super::is_call_already_gone_error(&super::refuse(
+        "calls_modem_unavailable",
+        "temporary modem timeout",
+        true,
+    )));
+}
