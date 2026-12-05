@@ -15,7 +15,7 @@ pub mod config;
 pub mod connector;
 pub mod credential;
 pub(crate) mod debug_trace;
-pub(crate) mod dictation;
+pub mod dictation;
 pub(crate) mod disk_scan;
 pub(crate) mod durable_prompt_state;
 pub(crate) mod durable_snapshot;
