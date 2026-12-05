@@ -73,6 +73,10 @@ pub(super) struct FinishBinding {
     pub line: Option<u64>,
     /// The output offset the owner had read when it armed the watch.
     pub after_offset: Option<u64>,
+    /// The terminal's output offset when this watch was armed: a command that
+    /// ends after arming still finishes a settled watch armed without
+    /// `after_offset`.
+    pub armed_at_offset: u64,
 }
 
 impl ArmedWatch {
@@ -229,10 +233,11 @@ impl WatchSet {
         self.fire(|armed| match armed.watch {
             RoomTerminalWatch::Finished
                 if armed.counts_command(end.command)
-                    && armed
-                        .binding
-                        .after_offset
-                        .is_some_and(|offset| end.output_offset > offset) =>
+                    && end.output_offset
+                        > armed
+                            .binding
+                            .after_offset
+                            .unwrap_or(armed.binding.armed_at_offset) =>
             {
                 Some(RoomTerminalEventKind::Finished {
                     exit_code: end.exit_code,
@@ -379,5 +384,51 @@ mod tests {
         assert_eq!(watches.on_output(&plain).len(), 1);
         assert!(watches.on_quiet_program().is_empty());
         assert!(!watches.is_waiting_for_input());
+    }
+
+    #[test]
+    fn row898_settled_unrun_lines_fire_finished_watch_armed_without_after_offset() {
+        let plain = PlainText::new();
+        let mut watches = WatchSet::default();
+        watches.arm(
+            owner("after-arm"),
+            RoomTerminalWatch::Finished,
+            OutputMatcher::new(&plain),
+            true,
+            FinishBinding {
+                line: Some(2),
+                after_offset: None,
+                armed_at_offset: 100,
+            },
+        );
+        watches.arm(
+            owner("before-arm"),
+            RoomTerminalWatch::Finished,
+            OutputMatcher::new(&plain),
+            false,
+            FinishBinding {
+                line: Some(2),
+                after_offset: None,
+                armed_at_offset: 200,
+            },
+        );
+        let end = ProgramEnd {
+            output_offset: 150,
+            command: Some(1),
+            at: std::time::Instant::now(),
+            exit_code: Some(0),
+            signal: None,
+        };
+        let fired = watches.on_lines_settled(1, Some(&end));
+        assert_eq!(
+            fired,
+            vec![(
+                owner("after-arm"),
+                RoomTerminalEventKind::Finished {
+                    exit_code: Some(0),
+                    signal: None,
+                }
+            )]
+        );
     }
 }

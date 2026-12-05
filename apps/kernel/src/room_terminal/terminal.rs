@@ -332,6 +332,7 @@ impl Terminal {
         let binding = FinishBinding {
             line: self.driver.latest_line(&owner.agent_id),
             after_offset,
+            armed_at_offset: self.log.end_offset(),
         };
         let output = match &watch {
             RoomTerminalWatch::OutputContains { text } => {
