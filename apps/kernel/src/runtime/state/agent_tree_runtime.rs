@@ -91,15 +91,50 @@ impl KernelRuntimeState {
                     &other_tasks
                 };
                 let task = tasks.iter().rev().find(|task| task.agent_id == agent.id());
+                let outcome = if agent.state() == crate::agent::AgentState::Error {
+                    self.owned
+                        .latest_recorded_turn_outcome(agent.session_id(), agent.id())
+                        .filter(crate::provider::TurnOutcome::is_error)
+                        .or_else(|| {
+                            task.filter(|task| {
+                                matches!(
+                                    task.state,
+                                    ExecutionState::Done | ExecutionState::Cancelled
+                                )
+                            })
+                            .map(|task| self.owned.finished_task_outcome(task, None))
+                        })
+                } else if let Some(task) = task {
+                    matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
+                        .then(|| self.owned.finished_task_outcome(task, None))
+                } else if !active {
+                    let agent_room = (agent.session_id() != session.id())
+                        .then(|| {
+                            self.owned
+                                .session_store
+                                .get_session(agent.session_id())
+                                .ok()
+                        })
+                        .flatten();
+                    let has_active_prompt = agent_room
+                        .as_ref()
+                        .unwrap_or(session)
+                        .active_prompt_for_agent(agent.id())
+                        .is_some();
+                    (!has_active_prompt)
+                        .then(|| {
+                            self.owned
+                                .latest_recorded_turn_outcome(agent.session_id(), agent.id())
+                        })
+                        .flatten()
+                } else {
+                    None
+                };
                 Some(NodeTurn {
                     active,
                     parked: task.is_some_and(|task| task.state == ExecutionState::Waiting),
                     blocked: task.is_some_and(|task| task.state == ExecutionState::Blocked),
-                    outcome: task
-                        .filter(|task| {
-                            matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
-                        })
-                        .map(|task| self.owned.finished_task_outcome(task, None)),
+                    outcome,
                 })
             },
             &|agent| {

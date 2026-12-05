@@ -259,4 +259,22 @@ impl KernelRuntimeOwnedState {
                     .and_then(|outcome| serde_json::from_value(outcome.clone()).ok())
             })
     }
+
+    /// The latest turn or admission-refusal outcome recorded in the agent's history, if any.
+    pub(super) fn latest_recorded_turn_outcome(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Option<TurnOutcome> {
+        self.operational_history_store
+            .load_latest_agent_settlement_event(room_id, agent_id)
+            .ok()
+            .flatten()
+            .and_then(|settlement| {
+                settlement
+                    .metadata
+                    .get(crate::history::TURN_OUTCOME_METADATA_KEY)
+                    .and_then(|outcome| serde_json::from_value(outcome.clone()).ok())
+            })
+    }
 }
