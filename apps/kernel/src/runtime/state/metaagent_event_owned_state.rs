@@ -724,18 +724,22 @@ impl KernelRuntimeOwnedState {
                 return Ok(dispatches);
             }
         }
-        // A limit that changed since the metaagent's last turn applies from this turn on. This
-        // delivery cannot launch a run, so an idle run off its limit leaves the event to the
-        // queue promotion, which moves the run as for any ordinary queued prompt.
+        // A limit or profile that changed since the metaagent's last turn applies from this turn
+        // on. This delivery cannot launch a run, so an idle run off its limit or marked stale
+        // leaves the event to queue promotion, which replaces the run as for any queued prompt.
         let session = self.session_store.get_session(session_id)?;
         let promote_at_limit = !paused
             && self
                 .prompt_state_owner
                 .active_prompt_for_agent(&session, prompt.target_agent_id())
                 .is_none()
-            && self
+            && (self
                 .local_run_off_limit(session_id, prompt.target_agent_id())?
-                .is_some();
+                .is_some()
+                || self.local_run_settings_stale_for_next_turn(
+                    session_id,
+                    prompt.target_agent_id(),
+                )?);
         let prepared = crate::app::KernelPreparedPromptSubmission {
             session_id: session_id.to_string(),
             prompt,

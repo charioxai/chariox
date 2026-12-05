@@ -136,6 +136,10 @@ impl KernelRuntimeState {
                     {
                         return Ok(None);
                     }
+                    // Retire any stale idle run cleanly (and finish process reaping) before
+                    // launching the replacement provider run for this queued prompt.
+                    self.retire_stale_local_run_for_next_turn(session_id, agent_id, false)
+                        .await?;
                     let provider_run_id = match self
                         .with_project_prompt_environment(
                             session_id,

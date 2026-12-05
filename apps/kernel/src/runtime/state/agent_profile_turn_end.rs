@@ -151,9 +151,133 @@ impl KernelRuntimeState {
         );
         Ok(Some(updated))
     }
+
+    /// Retires an idle local provider run whose settings went stale so the next turn launches a
+    /// fresh process on the updated profile. A run with an active turn or a running background
+    /// command is left alone.
+    pub(super) async fn retire_stale_local_run_for_next_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        skip_if_queued: bool,
+    ) -> Result<(), DaemonError> {
+        let session = self.owned.session_store.get_session(session_id)?;
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        let backlog_parked = session
+            .metaagent_task(agent_id)
+            .is_some_and(|task| task.status() == crate::session::MetaagentTaskStatus::Paused);
+        if agent.remote_execution().is_some()
+            || self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, agent_id)
+                .is_some()
+            || (skip_if_queued
+                && !backlog_parked
+                && self
+                    .owned
+                    .prompt_state_owner
+                    .peek_next_queued_prompt(&session, agent_id)
+                    .is_some())
+        {
+            return Ok(());
+        }
+        let Some(run) = self
+            .owned
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+            .filter(|run| {
+                run.settings_stale()
+                    && run.client_interface().is_chariox()
+                    && run.state() != crate::provider::ProviderRunState::Ended
+            })
+        else {
+            return Ok(());
+        };
+        // Flush pending history rows before inspecting background tool calls.
+        self.flush_provider_history(run.id()).await?;
+        if self
+            .owned
+            .run_has_running_background_calls(session_id, run.id())?
+        {
+            return Ok(());
+        }
+        let Some(ended_run_id) =
+            self.owned
+                .terminate_stale_idle_local_run(&session, agent_id, run.id())?
+        else {
+            return Ok(());
+        };
+        let (_, process_key) = self
+            .finish_provider_process_retirement(&ended_run_id)
+            .await
+            .unwrap_or((false, None));
+        self.owned
+            .remove_provider_process_tracking_for_run(&ended_run_id, process_key);
+        Ok(())
+    }
 }
 
 impl KernelRuntimeOwnedState {
+    pub(super) fn local_run_settings_stale_for_next_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let Ok(agent) = self.agent_store.get_agent(agent_id) else {
+            return Ok(false);
+        };
+        if agent.remote_execution().is_some() {
+            return Ok(false);
+        }
+        let Some(run) = self
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+            .filter(|run| {
+                run.settings_stale()
+                    && run.client_interface().is_chariox()
+                    && run.state() != crate::provider::ProviderRunState::Ended
+            })
+        else {
+            return Ok(false);
+        };
+        Ok(!self.run_has_running_background_calls(session_id, run.id())?)
+    }
+
+    fn terminate_stale_idle_local_run(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        stale_run_id: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        self.prompt_state_owner
+            .with_active_prompt(session, agent_id, |active| {
+                if active.is_some() {
+                    return Ok(None);
+                }
+                let Some(run) = self
+                    .provider_store
+                    .get_run_for_agent(session.id(), agent_id)
+                    .filter(|run| {
+                        run.id() == stale_run_id
+                            && run.settings_stale()
+                            && run.client_interface().is_chariox()
+                            && run.state() != crate::provider::ProviderRunState::Ended
+                    })
+                else {
+                    return Ok(None);
+                };
+                let outcome = self
+                    .provider_store
+                    .terminate_run_provider_only(session.id(), run.id())?;
+                self.clear_active_provider_run_session_pointer(session.id(), outcome.run().id())?;
+                let ended = outcome.into_run();
+                let ended_id = ended.id().to_string();
+                self.provider_run_projection.update(ended);
+                Ok(Some(ended_id))
+            })
+    }
+
     pub(super) fn persist_agent_profile_record(
         &self,
         agent: &AgentInstance,

@@ -96,7 +96,18 @@ impl KernelRuntimeOwnedState {
             .prompt_state_owner
             .active_prompt_for_agent(&session, &target_agent_id)
             .is_some();
-        let provider_run_id = match expected_provider_run_id {
+        let has_queued = self
+            .prompt_state_owner
+            .peek_next_queued_prompt(&session, &target_agent_id)
+            .is_some();
+        let backlog_parked = session
+            .metaagent_task(&target_agent_id)
+            .is_some_and(|task| task.status() == crate::session::MetaagentTaskStatus::Paused);
+        let sudo_bypasses_backlog = self
+            .prompt_state_owner
+            .sudo_work_held(&session, &target_agent_id)
+            && self.admit_sudo_work_prompt(&session, &target_agent_id, prepared.prompt.id());
+        let mut provider_run_id = match expected_provider_run_id {
             Some(provider_run_id) => {
                 let run = self.ensure_provider_run_in_session(&session_id, provider_run_id)?;
                 if run.agent_instance_id() != Some(target_agent_id.as_str())
@@ -115,10 +126,31 @@ impl KernelRuntimeOwnedState {
                 .get_run_for_agent(&session_id, &target_agent_id)
                 .map(|run| run.id().to_string()),
         };
-        let selected_run = provider_run_id
+        let mut selected_run = provider_run_id
             .as_deref()
             .map(|id| self.ensure_provider_run_in_session(&session_id, id))
             .transpose()?;
+        // Never bind a fresh turn to an idle run whose settings went stale (e.g. a deferred
+        // --at-turn-end change applied just as the previous turn ended): let the caller retire it
+        // and launch a run on the agent's new profile instead.
+        if !queued_while_active
+            && (!has_queued || backlog_parked || sudo_bypasses_backlog)
+            && expected_provider_run_id.is_none()
+            && !prepared.force_queue
+            && selected_run.as_ref().is_some_and(|run| {
+                run.settings_stale()
+                    && run.client_interface().is_chariox()
+                    && run.state() != crate::provider::ProviderRunState::Ended
+            })
+            && !selected_run
+                .as_ref()
+                .map(|run| self.run_has_running_background_calls(&session_id, run.id()))
+                .transpose()?
+                .unwrap_or(false)
+        {
+            provider_run_id = None;
+            selected_run = None;
+        }
         self.require_agent_account_authenticated(
             &target_agent,
             selected_run.as_ref(),
