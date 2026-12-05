@@ -223,3 +223,123 @@ fn a_cancelling_process_stays_with_its_holder() {
         ["completion-new"]
     );
 }
+
+/// Row 861: naming an earlier waiting task's live timer (alone or alongside a new timer)
+/// folds it in just like leaving it unnamed.
+#[test]
+fn naming_an_earlier_waiting_tasks_timer_folds_it_in() {
+    for include_new in [false, true] {
+        let f = Fixture::new();
+        f.create("old", "timer", Some(1_000), None);
+        f.wait_on(&["old"]);
+        begin(&f, "q");
+        if include_new {
+            f.create_in("q", "new", "timer", Some(1_000), None);
+            yield_in(&f, "q", &["old", "new"], 10_000_000);
+        } else {
+            yield_in(&f, "q", &["old"], 10_000_000);
+        }
+        settle_in(&f, "q");
+        assert_eq!(waiting(&f), ["q"], "include_new={include_new}");
+        let held = task(&f, "q").wait.unwrap().registration_ids;
+        assert!(held.contains(&"completion-old".to_owned()), "{held:?}");
+        if include_new {
+            assert!(held.contains(&"completion-new".to_owned()), "{held:?}");
+        }
+        assert_eq!(task(&f, "p").state, ExecutionState::Done);
+        assert_eq!(f.wake("old").state, "scheduled");
+        f.apply(Operation::FireWakes { now: 2_000 });
+        let woken = woken_tasks(&f);
+        assert_eq!(woken.len(), 1, "one wake for folded timer: {woken:?}");
+    }
+}
+
+/// Row 861: naming an earlier waiting task's live process watch folds it in too.
+#[test]
+fn naming_an_earlier_waiting_tasks_process_watch_folds_it_in() {
+    let f = Fixture::new();
+    f.create("proc", "process", None, None);
+    f.apply(Operation::ProcessStarted {
+        id: "proc".into(),
+        pid: 42,
+        now: 20,
+    });
+    f.wait_on(&["proc"]);
+    begin(&f, "q");
+    yield_in(&f, "q", &["proc"], 10_000_000);
+    settle_in(&f, "q");
+    assert_eq!(waiting(&f), ["q"]);
+    assert_eq!(
+        task(&f, "q").wait.unwrap().registration_ids,
+        ["completion-proc"]
+    );
+    assert_eq!(task(&f, "p").state, ExecutionState::Done);
+    assert_eq!(f.wake("proc").state, "running");
+}
+
+/// Row 861: a refused mixed yield naming a foldable earlier timer and an unknown id
+/// rolls back the fold so the earlier task stays Waiting and keeps its registration,
+/// while naming the foldable timer in its retry hint.
+#[test]
+fn refused_mixed_yield_with_foldable_timer_rolls_back_and_hints_retry() {
+    let f = Fixture::new();
+    f.create("old", "timer", Some(1_000), None);
+    f.wait_on(&["old"]);
+    begin(&f, "q");
+    let err = f
+        .store
+        .agent_lifecycle(Operation::Yield {
+            task: "q".into(),
+            prompt: "q".into(),
+            registrations: vec!["completion-old".into(), "completion-missing".into()],
+            cursor: 0,
+            deadline: Some(10_000_000),
+            reason: "wake".into(),
+            now: 50,
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("completion-missing"), "{err}");
+    assert!(
+        err.contains("Retry with registration_ids [\"completion-old\"]"),
+        "{err}"
+    );
+    assert_eq!(task(&f, "p").state, ExecutionState::Waiting);
+    assert_eq!(f.wake("old").task_id, "p");
+    assert!(task(&f, "q").wait.is_none());
+}
+
+/// Row 861: a non-foldable earlier waiting task (e.g. a cancelling process watch) is still refused.
+#[test]
+fn naming_a_cancelling_earlier_process_watch_is_still_refused() {
+    let f = Fixture::new();
+    f.create("proc", "process", None, None);
+    f.apply(Operation::ProcessStarted {
+        id: "proc".into(),
+        pid: 42,
+        now: 20,
+    });
+    f.wait_on(&["proc"]);
+    begin(&f, "q");
+    f.apply(Operation::CancelWake {
+        id: "proc".into(),
+        task: "q".into(),
+        prompt: Some("q".into()),
+        pending: true,
+    });
+    let err = f
+        .store
+        .agent_lifecycle(Operation::Yield {
+            task: "q".into(),
+            prompt: "q".into(),
+            registrations: vec!["completion-proc".into()],
+            cursor: 0,
+            deadline: Some(10_000_000),
+            reason: "wake".into(),
+            now: 50,
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("earlier turn is still waiting"), "{err}");
+    assert_eq!(task(&f, "p").state, ExecutionState::Waiting);
+}

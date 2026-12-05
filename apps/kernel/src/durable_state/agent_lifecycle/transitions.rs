@@ -576,12 +576,13 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 return Err(error("reason required: say in a few words what this wait is for; it is shown under the waiting agent"));
             }
             let mut regs = registrations(tx, &task)?;
+            // Row 470 / Row 861: take over foldable timer and process watches of earlier waiting
+            // tasks before adoption checks named ids, so naming an earlier foldable watch agrees
+            // with leaving it unnamed. A refusal below rolls back the transaction cleanly.
+            let taken = super::folded_waits::fold_older(tx, &mut t, &mut regs)?;
             if ids.iter().any(|id| !regs.iter().any(|r| &r.id == id)) {
                 super::watch_adoption::adopt(tx, &mut t, &ids, &mut regs)?;
             }
-            // Row 470: this wait takes over the timers and watches earlier prompts still wait on,
-            // so one source firing is one wake. A refusal below undoes it with the rest.
-            let taken = super::folded_waits::fold_older(tx, &mut t, &mut regs)?;
             // A source that already ended is not something to wait on: its outcome is in the
             // inbox and the kernel delivers it. Naming it is harmless, so it is dropped.
             let mut selected = vec![];
