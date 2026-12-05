@@ -63,7 +63,7 @@ impl OutboundBoundary {
                     .lock()
                     .await
                     .outside_wait_requests
-                    .contains(request)
+                    .contains_key(request)
             } else {
                 false
             };

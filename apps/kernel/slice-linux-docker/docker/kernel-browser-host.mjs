@@ -148,6 +148,7 @@ export class KernelBrowserHost {
     this.arbiter = new InputArbiter(this, this.chromeWindows);
     this.browserFactory = browserFactory;
     this.browser = null;
+    this.stopped = false;
     this.lifecycle = Promise.resolve();
     this.restoredOpeners = new Map();
     this.launchFailures = 0;
@@ -294,6 +295,7 @@ export class KernelBrowserHost {
     finally { this.starting = null; this.restoring = false; }
   }
   async startNow({ signal } = {}) {
+    this.stopped = false;
     // MP-08/MP-10: settle the last durable tab snapshot before replacing CDP.
     await this.saving?.catch(() => {});
     await this.desktopDisplay.close();
@@ -636,6 +638,7 @@ export class KernelBrowserHost {
     lifecycleLog('chromium_rebuild after repeated launch failures');
     return this.serial(async () => {
       await this.stopNow({ recovering: true }).catch(() => {});
+      this.stopped = false;
       this.chromium = this.chromiumFactory();
       if (this.chromium.desktop) this.chromium.desktop.browser = () => this.browser;
     }).catch(() => {});
@@ -667,6 +670,13 @@ export class KernelBrowserHost {
     return this.serial(async () => { if (!this.isBrowserLive(browser)) return; lifecycleLog(label); await this.stopNow({ recovering: true }); });
   }
   async stopNow({ recovering = false, preserveDesktop = false } = {}) {
+    if (this.stopped && !this.browser && !this.chromium?.child && !this.chromium?.desktop?.isLive?.()
+        && !this.displays.size && !this.displayTeardowns.size && !this.compositors.size
+        && !this.displayTeardownErrors.length
+        && !this.desktopDisplay?.streams?.()?.length && !this.nativeComputer?.keyboard && !this.nativeComputer?.clipboard) {
+      if (!recovering) this.recovery?.stop();
+      return { state: "stopped", generation: this.generation, tabs: [] };
+    }
     lifecycleLog(recovering ? 'browser_stop recovering' : 'browser_stop');
     if (!recovering) this.recovery?.stop();
     this.busyInputs.retireAll(); // a stopped browser is not relaunched by an input that waited for its renderer
@@ -694,6 +704,7 @@ export class KernelBrowserHost {
     this.timing.flush?.();
     const errors=this.displayTeardownErrors.splice(0);
     if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: owned display teardown failed');
+    if (!preserveDesktop) this.stopped = true;
     return { state: "stopped", generation: this.generation, tabs: [] };
   }
   // MP-08/MP-10/MP-11: reconciles can overlap (a state poll beside input). They

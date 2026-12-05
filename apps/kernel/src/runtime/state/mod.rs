@@ -116,7 +116,7 @@ pub(crate) use kernel_access::reach;
 pub(crate) use kernel_access::AccessSubmission;
 mod outside_events;
 use outside_events::InteractionPhase;
-pub(crate) use outside_events::{is_outside_event_request, source_not_available};
+pub(crate) use outside_events::{is_outside_event_request, source_not_available, OutsideWaitGuard};
 mod environment_tools;
 mod file_copy_tool;
 mod file_watch_runtime;
@@ -359,6 +359,7 @@ struct KernelRuntimeOwnedState {
     critical_approval_passkeys: critical_approval_passkey::CriticalApprovalPasskeys,
     passkey_prompts: Arc<passkey_prompts::PasskeyPromptBoard>,
     kernel_access: crate::runtime::kernel_access::AccessStore,
+    outside_waits: outside_events::OutsideWaitTracker,
     sudo_turns: sudo::SudoStore,
     agent_auth_registrations: agent_auth::RegistrationClaims,
     /// Window timer proof of life: entry -> (armed revision, alerted revision).
@@ -1371,6 +1372,7 @@ impl KernelRuntimeState {
                         ..Default::default()
                     },
                 )),
+                outside_waits: Default::default(),
                 sudo_turns: sudo_windows.store(),
                 agent_auth_registrations: Default::default(),
                 sudo_timers: Default::default(),
