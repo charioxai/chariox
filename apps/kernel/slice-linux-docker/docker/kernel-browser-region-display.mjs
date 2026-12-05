@@ -5,6 +5,11 @@ import {assertNotCancelled} from './browser-controller-actions.mjs';
 import {DisplayStream,PortableEncoder} from './kernel-browser-display.mjs';
 const refuse=()=>{throw new UserDomainRefusal('stale_reference');};
 const chromeUi=t=>['browser_chrome','browser_auxiliary'].includes(t?.kind);
+async function bindingCurrent(window,lease){
+ // A failing liveness probe must not mask the startup/rebind error; fall back to synchronous liveness.
+ try{return window.isCurrent()&&await lease.isCurrent();}
+ catch{return window.isCurrent()&&lease.isAlive?.()!==false;}
+}
 // Row 341 (A), allocated 1015: the whole-page video (the visible page, not a navigation's Tab display preview) of a viewer
 // that accepts stills at its own density comes to rest at that density; element crops and previews keep the page density.
 export const regionViewerScale=(target,command)=>target?.kind==='visible_page'&&command.tab_display!==true&&command.viewer_density_stills===true?{viewer_scale:command.device_scale_factor}:{};
@@ -102,7 +107,7 @@ export async function createRegionDisplay({host,command,scope,signal,target,leas
  }catch(error){
   // Startup may fail after its admitted display retires; check before cleanup closes the lease.
   let current;
-  try{current=window.isCurrent()&&await lease.isCurrent();}
+  try{current=await bindingCurrent(window,lease);}
   finally{if(stream)await stream.close();else if(opened){try{await opened.source.close();}finally{try{await opened.releaseRender?.();}finally{await lease.close();}}}else await lease.close();}
   if(!current)refuse();
   throw error;
@@ -123,7 +128,7 @@ function rebindHold(host,stream){
 export async function rebindRegion(host,stream,{lease,args,window,tab,policy,generation,Capture}){
  let opened;
  try{opened=await openRegionSource({host,target:stream.regionTarget,lease,args,window,tab,policy,generation,Capture});}
- catch(error){let current;try{current=window.isCurrent()&&await lease.isCurrent();}finally{await lease.close();}if(!current)refuse();throw error;}
+ catch(error){let current;try{current=await bindingCurrent(window,lease);}finally{await lease.close();}if(!current)refuse();throw error;}
  const hold=stream.rebinding;
  try{
   if(!await lease.isCurrent()||args.validateCurrent&&!await args.validateCurrent())refuse();

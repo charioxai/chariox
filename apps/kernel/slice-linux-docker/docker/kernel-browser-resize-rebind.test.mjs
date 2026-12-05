@@ -135,3 +135,22 @@ test('Row 533: a window retiring while resize_rebind opens its source refuses as
  await rebindResizedDisplays(r.host);
  assert(marks.includes('region_rebind_refused user_domain_stale_reference'),`expected stale_reference mark, got: ${marks.join(', ')}`);
 });
+
+test('Row 533: rebindRegion preserves openRegionSource error when lease.isCurrent() rejects on a still-live binding',async()=>{
+ const {rebindRegion}=await import('./kernel-browser-region-display.mjs');
+ const r=rig();
+ const openError=Object.assign(Error('capture start failed'),{code:'capture_start_failed'});
+ let leaseClosed=0,alive=true;
+ const lease={binding_id:'b',document_id:'d',sequence:2,isAlive:()=>alive,
+  isCurrent:async()=>{throw Error('probe failed');},close:async()=>{leaseClosed++;}};
+ const stream={subscription_id:'sub',binding_id:'b',regionTarget:{kind:'visible_page'},rebinding:{settled:false}};
+ class FailingCapture{async start(){throw openError;}async close(){}}
+ const err=await rebindRegion(r.host,stream,{lease,args:{},window:r.window,tab:r.tab,policy:r.host.protection,generation:r.host.generation,Capture:FailingCapture}).then(()=>null,e=>e);
+ assert.equal(err,openError,'original openRegionSource error must not be masked by lease.isCurrent() rejection');
+ assert.equal(leaseClosed,1,'lease must still be closed');
+ // When the binding has retired synchronously while lease.isCurrent() rejects, refuse as stale_reference.
+ alive=false;
+ const retiredErr=await rebindRegion(r.host,stream,{lease,args:{},window:r.window,tab:r.tab,policy:r.host.protection,generation:r.host.generation,Capture:FailingCapture}).then(()=>null,e=>e);
+ assert.equal(retiredErr?.code,'user_domain_stale_reference');
+ assert.equal(leaseClosed,2,'lease must still be closed on retirement');
+});
