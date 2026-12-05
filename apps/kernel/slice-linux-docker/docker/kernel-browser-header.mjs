@@ -1,8 +1,18 @@
 // MP-08/MP-10: presentation hints only; these reads never admit input or pixels.
 const empty = () => ({ can_go_back: null, can_go_forward: null, favicon_png_base64: null });
 export class BrowserHeaderState {
-  constructor(changed) { this.changed = changed; this.tabs = new Map(); }
+  constructor(changed, { tabHistory = null, isDeferred = null, onHistoryChanged = null } = {}) {
+    this.changed = changed;
+    this.tabHistory = tabHistory;
+    this.isDeferred = isDeferred;
+    this.onHistoryChanged = onHistoryChanged;
+    this.tabs = new Map();
+  }
   clear() { this.tabs.clear(); }
+  invalidate(tabId) {
+    const entry = this.tabs.get(tabId);
+    if (entry) entry.checked = -Infinity;
+  }
   read(tab) { return this.tabs.get(tab.tab_id)?.value ?? empty(); }
   history(tabId) { return this.tabs.get(tabId)?.history; }
   commit(id, entry, patch) {
@@ -22,10 +32,20 @@ export class BrowserHeaderState {
       entry.pending = true; entry.checked = performance.now();
       // History is independent of a slow icon. Retired documents discard late
       // metadata; the page and its input never wait for an icon download.
-      entry.history = Promise.resolve().then(() => browser.resolvePageTarget(tab.target_id)).then(({ connection, sessionId }) => connection.send('Page.getNavigationHistory', {}, sessionId)).then(h => {
+      entry.history = Promise.resolve().then(() => browser.resolvePageTarget(tab.target_id)).then(async ({ connection, sessionId }) => {
+        const h = await connection.send('Page.getNavigationHistory', {}, sessionId);
+        if (this.tabs.get(tab.tab_id) !== entry) return;
+        if (this.tabHistory) {
+          const observed = this.tabHistory.observe(tab.tab_id, h, {
+            connection, sessionId, deferred: this.isDeferred?.(tab.tab_id) === true,
+          });
+          this.commit(tab.tab_id, entry, { can_go_back: observed.can_go_back, can_go_forward: observed.can_go_forward });
+          if (observed.changed) this.onHistoryChanged?.();
+          return;
+        }
         const known = Array.isArray(h?.entries) && Number.isInteger(h.currentIndex) && h.currentIndex >= 0 && h.currentIndex < h.entries.length;
         this.commit(tab.tab_id, entry, { can_go_back: known ? h.currentIndex > 0 : null, can_go_forward: known ? h.currentIndex + 1 < h.entries.length : null });
-      }, () => this.commit(tab.tab_id, entry, { can_go_back: null, can_go_forward: null }));
+      }).catch(() => this.commit(tab.tab_id, entry, { can_go_back: null, can_go_forward: null }));
       const icon = Promise.resolve().then(() => groups?.favicon?.(tab.target_id) ?? null).then(value => this.commit(tab.tab_id, entry, { favicon_png_base64: value }), () => {});
       void Promise.allSettled([entry.history, icon]).finally(() => { entry.pending = false; });
     }

@@ -44,7 +44,7 @@ async function nativeOnce(dispatch) {
   catch (error) { if (error?.code === "native_input_uncertain") return true; throw error; }
 }
 
-export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots } = {}) {
+export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
     assertNotCancelled(signal);
     if (input.kind === 'upload') return uploadHostFiles(browser, tab, input, { uploadRoots, signal, inputGuard, onDispatch });
     // MP-08/MP-11 protocol498: CDP bits Alt=1, Control=2, Meta=4, Shift=8.
@@ -176,8 +176,13 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         // BrowserBack/BrowserForward keys keep history in the kernel so every client navigates the same history;
         // Alt-arrow stays ordinary page input (macOS Option-arrow moves the caret by word).
         if (input.key === "BrowserBack" || input.key === "BrowserForward") {
+          const direction = input.key === "BrowserBack" ? "back" : "forward";
+          if (navigateHistory) {
+            await navigateHistory(direction, { connection, sessionId, sendInput });
+            return;
+          }
           const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
-          const entry = history.entries?.[history.currentIndex + (input.key === "BrowserBack" ? -1 : 1)];
+          const entry = history.entries?.[history.currentIndex + (direction === "back" ? -1 : 1)];
           if (entry) await sendInput("Page.navigateToHistoryEntry", { entryId: entry.id });
           return;
         }
