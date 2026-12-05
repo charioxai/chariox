@@ -10,8 +10,7 @@ pub(crate) fn register(
     resource: Option<&str>,
 ) -> Result<String, DaemonError> {
     let id = format!("obligation-{:032x}", rand::random::<u128>());
-    let prompt = prompt
-        .ok_or_else(|| crate::durable_state::agent_lifecycle::error("no live creating turn"))?;
+    let prompt = prompt.ok_or_else(no_kernel_turn)?;
     store.agent_lifecycle(
         crate::durable_state::agent_lifecycle::Operation::RegisterObligation {
             owner: actor.owner_user_id().into(),
@@ -26,6 +25,17 @@ pub(crate) fn register(
         },
     )?;
     Ok(id)
+}
+
+/// Work a command starts belongs to the kernel turn that ran it. A turn the provider started
+/// itself has none, so the refusal names the turn that has one.
+pub(crate) fn no_kernel_turn() -> DaemonError {
+    crate::durable_state::agent_lifecycle::error(
+        "No Chariox turn of this agent is running, so the kernel cannot follow what this command \
+         starts. A turn the provider started itself (after a background command ended or a \
+         context handoff) is not a Chariox turn. Run the command again in your next Chariox \
+         turn: a message, a wake or an event starts one.",
+    )
 }
 
 pub(crate) fn receipt(
