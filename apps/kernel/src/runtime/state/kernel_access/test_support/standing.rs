@@ -352,3 +352,58 @@ async fn an_uncovered_program_can_follow_the_refusal_and_request_its_own_access(
         .iter()
         .any(|g| g.summary.grant_id == grant.grant_id));
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ssh_session_non_dumpable_ancestor_does_not_fail_as_unconfirmed() {
+    crate::test_support::isolated_env_test!();
+    let root = crate::test_support::TestWorktree::new("access-ssh-nondumpable");
+    let tree = process::NonDumpableTree::start("standing-ssh-nondumpable");
+    let _exe_guard = tree.ensure_unreadable_exe();
+    let shell = process::inspect(tree.shell).unwrap().0;
+    let requester = process::inspect(tree.child).unwrap().0;
+    std::env::set_var("CHARIOX_CLAUDE_BIN", &shell.executable);
+    list_standing(&root, "claude", &shell.executable);
+    let router = reopen_kernel(&root);
+    let state = router.runtime_state();
+
+    // With a root-owned process (`sshd-session [priv]`) above the non-dumpable session
+    // ancestor (`sshd-session: user@pts/N`), access checks must resolve cleanly instead
+    // of looping forever on `kernel_access_unconfirmed`.
+    {
+        let _root_parent = process::fault::inject(tree.priv_parent, libc::EPERM);
+        assert!(state
+            .access_grants_for(&requester)
+            .expect("must not fail with kernel_access_unconfirmed")
+            .is_empty());
+        let status = state
+            .kernel_access_status(&requester, Some(shell.pid))
+            .expect("status must succeed under SSH session ancestor");
+        assert_eq!(status.state, KernelAccessHolderState::NotRequested);
+        let grant = state
+            .request_kernel_access(
+                requester.clone(),
+                RequestKernelAccessRequest {
+                    reason: None,
+                    holder_pid: Some(shell.pid),
+                    no_wait: false,
+                    term: Some(KernelAccessTerm::UntilHolderExits),
+                },
+            )
+            .await
+            .expect("standing grant must be admitted under SSH session ancestor");
+        assert_eq!(grant.holder_pid, shell.pid);
+        assert!(state
+            .access_grants_for(&requester)
+            .unwrap()
+            .iter()
+            .any(|g| g.summary.grant_id == grant.grant_id));
+    }
+
+    // Without the root boundary above `tree.session`, `tree.priv_parent` (under the
+    // kernel) sits above it: a child must not escape kernel ancestry via `PR_SET_DUMPABLE(0)`.
+    assert_eq!(
+        state.access_grants_for(&requester).err(),
+        Some(Refusal::Unconfirmed)
+    );
+}
