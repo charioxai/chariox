@@ -1,5 +1,7 @@
 # MP-08 / MP-09 / MP-10 / MP-11 — client App view feasibility
 
+> **Scope (owner decision 2026-12-05):** this containment is kept, unchanged, for **untrusted** Apps (installed directly, not signed by Chariox). Trusted Apps (Chariox-signed: our own and store-curated) open in every client under a manifest-host CSP instead. See `docs/APPS_V2_STAGE1_COMPLETION_PLAN.md` §4.3 item 0 (queue row 927).
+
 AV1 result, 2026-11-05 (round 6): **PASS, accepted WITH the named
 `chromium-network-service-ipv6-route-probe` exemption** on both pinned built-Cloud
 matrices at DPR1 and DPR2. This is a renderer/security proof, not an admitted App-open path.
