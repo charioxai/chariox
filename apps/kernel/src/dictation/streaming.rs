@@ -147,7 +147,9 @@ impl StreamingPartialTracker {
                     processed_bytes: entry.last_processed_bytes,
                 };
             }
-            self.entries.remove(&key);
+            if entry.generation < generation {
+                self.entries.remove(&key);
+            }
         }
         PartialHypothesis {
             text: String::new(),
@@ -315,39 +317,16 @@ fn stitch_window_transcript(prev_text: &str, stable_prefix: &str, window_text: &
         .iter()
         .map(|word| normalize_match_token(word))
         .collect();
-    let stable_norm: Vec<String> = stable_prefix
+    let stable_len = stable_prefix
         .split_whitespace()
-        .map(normalize_match_token)
-        .collect();
-
-    let preserves_stable = |anchor: usize, win_start: usize, overlap: usize| -> bool {
-        if stable_norm.is_empty() {
-            return true;
-        }
-        let kept_prev = anchor + overlap;
-        let appended_tail = window_norm.len().saturating_sub(win_start + overlap);
-        if kept_prev + appended_tail < stable_norm.len() {
-            return false;
-        }
-        for (idx, expected) in stable_norm.iter().enumerate() {
-            let actual = if idx < kept_prev {
-                &prev_norm[idx]
-            } else {
-                &window_norm[win_start + overlap + (idx - kept_prev)]
-            };
-            if actual != expected {
-                return false;
-            }
-        }
-        true
-    };
-
+        .count()
+        .min(prev_words.len());
     let max_overlap = prev_norm.len().min(window_norm.len());
     let mut best_match: Option<(usize, usize, usize)> = None;
 
     // 1. Align the longest contiguous >= 2-word overlap ending within 0..=2 words of
     //    prev_words' tail against any interior position in window_words (handles truncated
-    //    left-edge words at the 30 s cut and mid-window word/punctuation revisions).
+    //    left-edge words at the 30 s cut and mid-window/tail word or punctuation revisions).
     if max_overlap >= 2 {
         'search: for overlap in (2..=max_overlap).rev() {
             let max_discard = (prev_norm.len() - overlap).min(2);
@@ -356,7 +335,6 @@ fn stitch_window_transcript(prev_text: &str, stable_prefix: &str, window_text: &
                 for win_start in (0..=(window_norm.len() - overlap)).rev() {
                     if prev_norm[anchor..anchor + overlap]
                         == window_norm[win_start..win_start + overlap]
-                        && preserves_stable(anchor, win_start, overlap)
                     {
                         best_match = Some((anchor, win_start, overlap));
                         break 'search;
@@ -366,25 +344,29 @@ fn stitch_window_transcript(prev_text: &str, stable_prefix: &str, window_text: &
         }
     }
 
-    // 2. Fall back to a 1-word normalized suffix match against the rightmost matching token in window_words.
+    // 2. Fall back to a 1-word normalized suffix match strictly at the leading edge of
+    //    window_words (win_start == 0) so common words appearing later in newly spoken
+    //    speech never truncate the rolling window.
     if best_match.is_none() {
         let last_anchor = prev_norm.len() - 1;
-        let last_token = &prev_norm[last_anchor];
-        for win_start in (0..window_norm.len()).rev() {
-            if &window_norm[win_start] == last_token && preserves_stable(last_anchor, win_start, 1)
-            {
-                best_match = Some((last_anchor, win_start, 1));
-                break;
-            }
+        if window_norm[0] == prev_norm[last_anchor] {
+            best_match = Some((last_anchor, 0, 1));
         }
     }
 
     let (anchor, win_start, overlap) = best_match.unwrap_or((prev_words.len(), 0, 0));
-    let mut combined = Vec::with_capacity(
-        anchor + overlap + window_words.len().saturating_sub(win_start + overlap),
-    );
-    combined.extend_from_slice(&prev_words[..anchor + overlap]);
-    combined.extend_from_slice(&window_words[win_start + overlap..]);
+    let matched_prev_end = anchor + overlap;
+    // Preserve any already-committed stable_prefix words if Whisper lexically revised the
+    // final 1..=2 committed words (e.g. "partials" -> "partial" or "ten" -> "10"), skipping
+    // the corresponding revised slots in window_words instead of duplicating the 30 s window.
+    let prev_keep = matched_prev_end.max(stable_len);
+    let skipped_revised = prev_keep.saturating_sub(matched_prev_end);
+    let win_resume = (win_start + overlap + skipped_revised).min(window_words.len());
+
+    let mut combined =
+        Vec::with_capacity(prev_keep + window_words.len().saturating_sub(win_resume));
+    combined.extend_from_slice(&prev_words[..prev_keep]);
+    combined.extend_from_slice(&window_words[win_resume..]);
     ensure_starts_with_stable(&combined.join(" "), stable_prefix)
 }
 
