@@ -1726,7 +1726,7 @@ mod tests {
         let prompts = prompts_of(&fixture, responder.id());
         assert_eq!(prompts.len(), 1, "{prompts:?}");
         assert!(
-            prompts[0].starts_with("workflow-responsible-prompt · Run #1 failed — a step needs help: resend the diff. You are responsible for this workflow."),
+            prompts[0].starts_with(&format!("workflow-responsible-prompt · Run #1 ({}) failed — a step needs help: resend the diff. You are responsible for this workflow.", fixture.workflow_run_id)),
             "{}",
             prompts[0]
         );
@@ -1795,9 +1795,10 @@ mod tests {
         let prompts = prompts_of(&fixture, responder.id());
         assert_eq!(prompts.len(), 1, "{prompts:?}");
         assert!(
-            prompts[0].starts_with(
-                "workflow-responsible-wait · Run #2 is waiting on a provider usage limit."
-            ),
+            prompts[0].starts_with(&format!(
+                "workflow-responsible-wait · Run #2 ({}) is waiting on a provider usage limit.",
+                run.id()
+            )),
             "{}",
             prompts[0]
         );

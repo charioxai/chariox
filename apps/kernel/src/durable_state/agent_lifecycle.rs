@@ -1986,8 +1986,10 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
     if e.kind == "message" && count >= 1024 {
         return Err(error("inbox full; unacknowledged events retained"));
     }
-    // A child's end is told once, by its `child_finished`: a receipt of the same end arrives already handled.
-    if receipt_folded(tx, &e)? {
+    // A child's end is told once, by its `child_finished`, and a run's end once to an agent that
+    // follows the run, by its notification's prompt (row 599): a receipt of the same end arrives
+    // handled.
+    if receipt_folded(tx, &e)? || run_end_told(tx, &e)? {
         e.state = "handled".into();
     }
     tx.execute("INSERT INTO agent_inbox(room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,?2,?3,?4,'{}')",params![e.room_id,e.agent_id,e.source_id,e.occurrence_id]).map_err(sql)?;
@@ -2008,6 +2010,29 @@ fn folded_into_handled_child_end(
         return Ok(false);
     };
     tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished' AND json_extract(payload,'$.state')='handled')", params![e.room_id, e.agent_id, format!("child-finished-{task}")], |r| r.get(0)).map_err(sql)
+}
+/// Prefix of the occurrence id of a workflow run's end: `<prefix><run id>-<completed at ms>`.
+pub(crate) const RUN_END_OCCURRENCE: &str = "source-terminal-";
+/// The receipt `e` of a workflow run's end, for a recipient whose notification of that run was
+/// admitted as its prompt or steered into its turn: that admission is what wakes it.
+fn run_end_told(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
+    if !matches!(e.kind.as_str(), "source_completed" | "source_lost") {
+        return Ok(false);
+    }
+    let Some((run, _)) = e
+        .occurrence_id
+        .strip_prefix(RUN_END_OCCURRENCE)
+        .and_then(|rest| rest.rsplit_once('-'))
+    else {
+        return Ok(false);
+    };
+    crate::durable_state::workflow_notifications::run_end_wake::notification_admitted(
+        tx,
+        &e.room_id,
+        &e.agent_id,
+        run,
+    )
+    .map_err(sql)
 }
 /// The receipt `e` of a task's end, for a recipient that already has that task's `child_finished`.
 fn receipt_folded(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {

@@ -978,7 +978,16 @@ impl KernelRuntimeOwnedState {
                             publication_invocation.clone(),
                         )?
                         .with_creator(creator.map(str::to_string));
-                    let (binding, data, schema) = if let Some(inv) = &publication_invocation {
+                    // Only a publication call binds the gate to its publication. An agent's
+                    // start carries its notification lineage in an envelope of its own: that
+                    // start is manual, and the queued template keeps the lineage.
+                    let call = publication_invocation
+                        .as_ref()
+                        .filter(|inv| {
+                            inv.transport
+                                != crate::durable_state::workflow_notifications::AGENT_NOTIFICATION_TRANSPORT
+                        });
+                    let (binding, data, schema) = if let Some(inv) = call {
                         let (binding, data, schema) = super::workflow_gate_inputs::http(
                             &sessions,
                             session_id,
@@ -990,8 +999,7 @@ impl KernelRuntimeOwnedState {
                     } else {
                         (format!("manual:{}", endpoint.id()), None, None)
                     };
-                    let occurrence = publication_invocation
-                        .as_ref()
+                    let occurrence = call
                         .map(|i| i.invocation_id.clone())
                         .unwrap_or_else(|| format!("manual:{:032x}", rand::random::<u128>()));
                     let mut admission =
@@ -1000,7 +1008,7 @@ impl KernelRuntimeOwnedState {
                             &workflow,
                             queued,
                             binding,
-                            if publication_invocation.is_some() {
+                            if call.is_some() {
                                 chariox_app_runtime::workflow_gate::TriggerKind::Http
                             } else {
                                 chariox_app_runtime::workflow_gate::TriggerKind::Manual

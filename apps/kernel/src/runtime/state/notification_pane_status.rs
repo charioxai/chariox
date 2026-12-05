@@ -1,9 +1,6 @@
 //! The pane reads the subscription's canonical health; reachability alone is not a stopped subscription.
 use super::*;
-use crate::local::{
-    NotificationSubscriptionHealth, WorkflowNotificationSubscription,
-    WorkflowNotificationTargetKind,
-};
+use crate::local::{NotificationSubscriptionHealth, WorkflowNotificationTargetKind};
 use crate::session::AgentSubscriptionError;
 use std::collections::BTreeMap;
 
@@ -50,31 +47,6 @@ impl KernelRuntimeState {
 }
 
 impl KernelRuntimeOwnedState {
-    pub(super) fn project_notification_loop_stop(
-        &self,
-        subscription: &WorkflowNotificationSubscription,
-    ) -> Result<(), DaemonError> {
-        let mut sessions = self.session_store.write();
-        let mut room = sessions.get_session(&subscription.session_id)?;
-        if !self.agent_notification_target_live(&room, subscription) {
-            return Ok(());
-        }
-        let mut errors = room.notification_errors().to_vec();
-        errors.retain(|error| error.subscription_id != subscription.subscription_id);
-        errors.push(AgentSubscriptionError {
-            agent_id: subscription.endpoint_id.clone(),
-            subscription_id: subscription.subscription_id.clone(),
-            health: NotificationSubscriptionHealth::LoopStopped,
-        });
-        errors.sort_by(|left, right| left.subscription_id.cmp(&right.subscription_id));
-        if room.set_notification_errors(errors) {
-            sessions.restore_session(room);
-            drop(sessions);
-            self.publish_notification_health(&subscription.session_id)?;
-        }
-        Ok(())
-    }
-
     fn publish_notification_health(&self, room: &str) -> Result<(), DaemonError> {
         self.persist_agent_trigger_session(room, "notification_health")?;
         self.terminal_stream.notify_terminal_projection_change(room);
