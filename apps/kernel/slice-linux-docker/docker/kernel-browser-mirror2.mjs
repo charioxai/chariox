@@ -1481,7 +1481,13 @@ export class Mirror2 {
     const masks = await captureRegionMasks(world.connection, world.sessionId);
     const captured = await this.host.screenshot(tab, clip);
     const protectedRegions = await masks.afterCapture({ width: viewport.width * scale, height: viewport.height * scale });
-    const frame = maskPixels(decodePng(captured.data_base64, scale), protectedRegions.map(r => [r.x - clip.x * scale, r.y - clip.y * scale, r.width, r.height]));
+    const decoded = decodePng(captured.data_base64, scale);
+    // Row 532: refuse to slice opaque regions from a screenshot whose physical dimensions disagree with the clip*scale
+    // coordinate space (e.g. a DPR1 surface during a DPR2 tab scale), which would crop another region's pixels into a tile.
+    if (Math.abs(decoded.width - clip.width * scale) > scale || Math.abs(decoded.height - clip.height * scale) > scale) {
+      stream.tilesAt = 0; stream.tilesPending = true; return out;
+    }
+    const frame = maskPixels(decoded, protectedRegions.map(r => [r.x - clip.x * scale, r.y - clip.y * scale, r.width, r.height]));
     for (const b of boxes) {
       const { id, box } = b, [ax, ay, aw, ah] = area(b);
       const left = Math.max(ax, x0), top = Math.max(ay, y0), right = Math.min(ax + aw, x1), bottom = Math.min(ay + ah, y1);

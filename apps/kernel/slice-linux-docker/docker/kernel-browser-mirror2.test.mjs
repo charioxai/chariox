@@ -1568,6 +1568,20 @@ for (const distorted of [false, 'canvas']) test(`MP-08/MP-10: opaque area and st
   assert.equal(tiles.length,1); assert.equal(tiles[0].width,80); assert.equal(tiles[0].height,40);
 });
 
+test('Row 532: tiles() skips cropping a DPR-mismatched screenshot instead of assigning wrong pixels to a region', async () => {
+  const size={width:1280,height:800}, boxes=[{id:'n3',box:[40,20,100,60]},{id:'n4',box:[900,20,100,60]}];
+  const {encodePng}=await import('./kernel-browser-pixels.mjs');
+  const host={pageSize:()=>size,scales:new Map([['tab',2]]),async screenshot(_tab,clip){
+    // Simulate a DPR1 PNG returned while the tab scale is 2 (half the expected physical pixels).
+    return {data_base64:encodePng(clip.width,clip.height,Buffer.alloc(clip.width*clip.height*4,255))};
+  }};
+  const mirror=new Mirror2({host}); mirror.opaqueBoxes=async()=>boxes; mirror.evaluate=async()=>null;
+  const stream={frames:new Map()};
+  const tiles=await mirror.tiles({ref:'world'}, {tab_id:'tab'}, stream, false, true);
+  assert.equal(tiles.length, 0, 'mismatched screenshot scale must not crop wrong region pixels');
+  assert.equal(stream.tilesPending, true, 'mismatched screenshot schedules a clean retry on the next credit');
+});
+
 // browserfidelity r2: Excalidraw's full-viewport canvas was black in the viewer of a headless browser (always on macOS).
 // Its region video lease needs the browser's native window, so without one the still is all that carries the canvas.
 for (const display of [undefined, {}]) test(`MP-08/MP-10: an over-budget canvas has a still exactly when no native window can carry its video (${display ? 'headed' : 'headless'})`, async () => {
