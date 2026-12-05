@@ -94,7 +94,6 @@ impl CharioxUserConfig {
             "providers.effort" => {
                 self.providers.effort = Some(non_empty_config_string("providers.effort", value)?)
             }
-            "ui.theme" => self.ui.theme = Some(non_empty_config_string("ui.theme", value)?),
             "ui.multi_agent_response_layout" => {
                 self.ui.multi_agent_response_layout = Some(non_empty_config_string(
                     "ui.multi_agent_response_layout",
@@ -581,7 +580,6 @@ impl CharioxUserConfig {
             "web_bot_auth.signature_agent" => self.web_bot_auth.signature_agent = None,
             "providers.model" => self.providers.model = None,
             "providers.effort" => self.providers.effort = None,
-            "ui.theme" => self.ui.theme = None,
             "ui.multi_agent_response_layout" => self.ui.multi_agent_response_layout = None,
             "ui.max_agents_per_screen" => self.ui.max_agents_per_screen = None,
             path if path.starts_with("ui.worktree_aliases.") => {

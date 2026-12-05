@@ -68,6 +68,7 @@ mod app_event_delivery_owned_state;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_event_routing_runtime;
 mod app_standing_runtime;
+pub(crate) mod appearance_tools;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) use app_event_routing_runtime::{
     Acting, ConnectionView, RouteSpec, RouteView, RoutingError, RoutingScope, TargetView,
@@ -165,6 +166,7 @@ mod metadata_utility_scratch;
 mod native_catalog_refresh;
 mod owner_context_review;
 mod owner_view;
+mod person_doc;
 mod project_environment;
 mod project_environment_check;
 mod project_environment_draft;
@@ -491,6 +493,7 @@ struct KernelRuntimeOwnedState {
     settled_worker_runs: Arc<skills_settled_worker_runs::SettledWorkerRuns>,
     owner_view: Arc<owner_view::OwnerView>,
     person_inbox_changes: Arc<RuntimeChangeSignal>,
+    person_doc: Arc<person_doc::PersonDocLive>,
     workflow_design_events: WorkflowDesignEventStore,
     workspace_coordinator: crate::runtime::workspace_coordinator::WorkspaceCoordinator,
     workspace_live_sync_coordinator: Arc<Mutex<crate::io::ArtifactEditCoordinator>>,
@@ -1490,6 +1493,9 @@ impl KernelRuntimeState {
                 settled_worker_runs: Arc::default(),
                 owner_view: Arc::new(owner_view::OwnerView::default()),
                 person_inbox_changes: Arc::new(RuntimeChangeSignal::default()),
+                person_doc: Arc::new(person_doc::PersonDocLive::new(
+                    crate::person_assets::PersonAssetStore::new(config.person_asset_root()),
+                )),
                 workflow_design_events,
                 workspace_coordinator,
                 workspace_live_sync_coordinator: Arc::new(Mutex::new(

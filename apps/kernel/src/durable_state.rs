@@ -63,6 +63,7 @@ pub(crate) mod browser_import;
 mod created_resources;
 mod decision_holders;
 mod owner_view;
+pub(crate) mod person_doc;
 mod person_inbox;
 pub(crate) mod remote_prompt_settlements;
 pub(crate) use decision_holders::StoredDecisionHolder;
@@ -259,6 +260,7 @@ enum DurableWriterRequest {
     AppInbox(Box<app_inbox::AppInboxRequest>),
     AppLog(Box<app_logs::AppLogRequest>),
     AppOwnerEnrollment(Box<app_owner_enrollment::AppOwnerEnrollmentRequest>),
+    PersonDoc(Box<person_doc::PersonDocRequest>),
     AppValidation(Box<app_validations::ValidationRequest>),
     AppFileGrant(Box<app_file_grants::FileGrantRequest>),
     AppFileExport(Box<app_file_exports::FileExportRequest>),
@@ -594,6 +596,10 @@ impl DurableKernelStateStore {
         })?;
         person_inbox::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.person_inbox",
+            message: error.to_string(),
+        })?;
+        person_doc::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.person_doc",
             message: error.to_string(),
         })?;
         event_connection_imports::initialize(&connection).map_err(|error| {
@@ -1920,6 +1926,10 @@ fn run_durable_writer_with(
             }
             DurableWriterRequest::AppOwnerEnrollment(request) => {
                 app_owner_enrollment::execute(&mut connection, *request);
+                continue;
+            }
+            DurableWriterRequest::PersonDoc(request) => {
+                person_doc::execute(&mut connection, *request);
                 continue;
             }
             DurableWriterRequest::AppValidation(request) => {

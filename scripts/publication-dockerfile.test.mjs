@@ -44,6 +44,14 @@ test("publication image copies compile-time workflow examples before building th
   assert.ok(examplesCopy < kernelBuild, "compile-time workflow examples must be copied before the kernel build")
 })
 
+test("publication image copies the appearance registry the kernel compiles in before building it", () => {
+  const rustStageStart = dockerfile.indexOf("FROM rust:1.99.1-bookworm@sha256:")
+  const rustStage = dockerfile.slice(rustStageStart, dockerfile.indexOf("\nFROM ", rustStageStart + 1))
+  const registryCopy = rustStage.indexOf("COPY fixtures/appearance fixtures/appearance")
+  assert.ok(registryCopy >= 0, "the Rust build stage must copy fixtures/appearance (include_str! in apps/kernel/src/appearance/registry.rs)")
+  assert.ok(registryCopy < rustStage.indexOf("cargo build --locked --manifest-path apps/kernel/Cargo.toml"))
+})
+
 test("publication Rust build consumes the workspace lock and every kernel path dependency", () => {
   const rustStageStart = dockerfile.indexOf("FROM rust:1.99.1-bookworm@sha256:")
   const nextStageStart = dockerfile.indexOf("\nFROM ", rustStageStart + 1)

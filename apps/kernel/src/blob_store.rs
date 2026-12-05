@@ -1,26 +1,57 @@
-//! MP-08/MP-10/MP-11: publish the exact descriptor-pinned bytes that were hashed.
+//! A content-addressed sha256 blob store: `<root>/blobs/<aa>/<bb>/<sha256>`,
+//! each blob published once and never changed. The operational artifact store
+//! (MP-08/MP-10/MP-11: publish the exact descriptor-pinned bytes that were
+//! hashed) and the person asset store (`crate::person_assets`) keep their files here.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::{artifact_error, hex_lower};
-use crate::error::DaemonError;
-
-pub(super) fn store(root: &Path, source: &Path) -> Result<(String, u64, PathBuf), DaemonError> {
-    let source = fs::canonicalize(source)
-        .map_err(|error| artifact_error("canonicalize source artifact", error))?;
-    let mut input =
-        open_regular(&source).map_err(|error| artifact_error("open artifact source", error))?;
-    store_open(root, &mut input, u64::MAX)
+/// A blob as published.
+#[derive(Debug)]
+pub(crate) struct StoredBlob {
+    pub(crate) sha256: String,
+    pub(crate) size: u64,
+    pub(crate) path: PathBuf,
 }
 
-pub(super) fn store_open(
+#[derive(Debug)]
+pub(crate) enum BlobError {
+    Io {
+        operation: &'static str,
+        error: io::Error,
+    },
+    /// The bytes hash to `actual`, not to the address the caller expected; nothing was published.
+    DigestMismatch { actual: String, size: u64 },
+}
+
+fn failed(operation: &'static str) -> impl FnOnce(io::Error) -> BlobError {
+    move |error| BlobError::Io { operation, error }
+}
+
+/// `<root>/blobs/<aa>/<bb>/<sha256>`.
+pub(crate) fn blob_path(root: &Path, sha256: &str) -> PathBuf {
+    root.join("blobs")
+        .join(&sha256[..2])
+        .join(&sha256[2..4])
+        .join(sha256)
+}
+
+pub(crate) fn store(root: &Path, source: &Path) -> Result<StoredBlob, BlobError> {
+    let source = fs::canonicalize(source).map_err(failed("canonicalize source artifact"))?;
+    let mut input = open_regular(&source).map_err(failed("open artifact source"))?;
+    store_open(root, &mut input, u64::MAX, None)
+}
+
+/// Copies `input` (at most `max_bytes`) into the store. With `expected_sha256`
+/// the bytes are published only when they hash to it.
+pub(crate) fn store_open(
     root: &Path,
     input: &mut File,
     max_bytes: u64,
-) -> Result<(String, u64, PathBuf), DaemonError> {
+    expected_sha256: Option<&str>,
+) -> Result<StoredBlob, BlobError> {
     let temporary = root
         .join("blobs")
         .join(format!(".pending-{:032x}", rand::random::<u128>()));
@@ -33,56 +64,54 @@ pub(super) fn store_open(
     }
     let mut output = options
         .open(&temporary)
-        .map_err(|error| artifact_error("create private artifact blob", error))?;
+        .map_err(failed("create private artifact blob"))?;
     let _cleanup = TemporaryBlob(temporary.clone());
-    let (sha256, size) = copy_and_hash(input, &mut output, max_bytes)
-        .map_err(|error| artifact_error("copy artifact blob", error))?;
-    output
-        .sync_all()
-        .map_err(|error| artifact_error("sync artifact blob", error))?;
-    let blob = root
-        .join("blobs")
-        .join(&sha256[..2])
-        .join(&sha256[2..4])
-        .join(&sha256);
+    let (sha256, size) =
+        copy_and_hash(input, &mut output, max_bytes).map_err(failed("copy artifact blob"))?;
+    if expected_sha256.is_some_and(|expected| expected != sha256) {
+        return Err(BlobError::DigestMismatch {
+            actual: sha256,
+            size,
+        });
+    }
+    output.sync_all().map_err(failed("sync artifact blob"))?;
+    let blob = blob_path(root, &sha256);
     let parent = blob.parent().expect("blob shard has a parent");
-    fs::create_dir_all(parent)
-        .map_err(|error| artifact_error("create artifact blob shard", error))?;
+    fs::create_dir_all(parent).map_err(failed("create artifact blob shard"))?;
     // Publish without replacing a blob another concurrent admission may use.
     match fs::hard_link(&temporary, &blob) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let mut existing = open_regular(&blob)
-                .map_err(|error| artifact_error("open existing artifact blob", error))?;
+            let verify = failed("verify existing artifact blob");
+            let mut existing =
+                open_regular(&blob).map_err(failed("open existing artifact blob"))?;
             if existing
                 .metadata()
-                .map_err(|error| artifact_error("inspect existing artifact blob", error))?
+                .map_err(failed("inspect existing artifact blob"))?
                 .len()
                 != size
             {
-                return Err(artifact_error(
-                    "verify existing artifact blob",
-                    invalid("artifact blob size mismatch"),
-                ));
+                return Err(verify(invalid("artifact blob size mismatch")));
             }
             // Concurrent publication/cleanup changes the blob's link count and
             // ctime, not its bytes. Its content address supplies the integrity
             // check; mutable source capture still requires stable timestamps.
             let actual = copy_bounded_and_hash(&mut existing, &mut io::sink(), size)
-                .map_err(|error| artifact_error("verify existing artifact blob", error))?;
+                .map_err(failed("verify existing artifact blob"))?;
             if actual != (sha256.clone(), size) {
-                return Err(artifact_error(
-                    "verify existing artifact blob",
-                    invalid("artifact blob digest mismatch"),
-                ));
+                return Err(verify(invalid("artifact blob digest mismatch")));
             }
         }
-        Err(error) => return Err(artifact_error("publish artifact blob", error)),
+        Err(error) => return Err(failed("publish artifact blob")(error)),
     }
-    Ok((sha256, size, blob))
+    Ok(StoredBlob {
+        sha256,
+        size,
+        path: blob,
+    })
 }
 
-pub(super) fn open_regular(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -145,7 +174,7 @@ fn copy_bounded_and_hash(
         hasher.update(&buffer[..read]);
         copied += read as u64;
     }
-    Ok((hex_lower(&hasher.finalize()), copied))
+    Ok((format!("{:x}", hasher.finalize()), copied))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -193,7 +222,7 @@ mod tests {
         assert_eq!(fs::read(published).unwrap(), bytes);
         assert_eq!(
             actual,
-            (hex_lower(&Sha256::digest(bytes)), bytes.len() as u64)
+            (format!("{:x}", Sha256::digest(bytes)), bytes.len() as u64)
         );
     }
 
@@ -245,7 +274,7 @@ mod tests {
         let (digest, size) = copy_and_hash(&mut opened, &mut copied, u64::MAX).unwrap();
         assert_eq!(copied, b"approved original");
         assert_eq!(size, copied.len() as u64);
-        assert_eq!(digest, hex_lower(&Sha256::digest(&copied)));
+        assert_eq!(digest, format!("{:x}", Sha256::digest(&copied)));
     }
 
     #[test]

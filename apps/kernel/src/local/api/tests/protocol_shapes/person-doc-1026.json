@@ -1,0 +1,178 @@
+{
+  "local": 1031,
+  "requests": [
+    {
+      "SyncPersonDoc": {
+        "after": 0,
+        "entries": []
+      }
+    },
+    {
+      "SyncPersonDoc": {
+        "after": 7,
+        "entries": [
+          {
+            "by": "you",
+            "op": "add",
+            "path": "themes.dusk",
+            "stamp": { "ms": 1764806400000, "n": 0, "r": "0123456789abcdef" }
+          },
+          {
+            "by": "you",
+            "op": "set",
+            "path": "themes.dusk.name",
+            "stamp": { "ms": 1764806400000, "n": 1, "r": "0123456789abcdef" },
+            "value": "Dusk"
+          },
+          {
+            "by": "designer",
+            "op": "remove",
+            "path": "layout.desktop.dock.apps.files",
+            "seen": [{ "ms": 1764806300000, "n": 0, "r": "fedcba9876543210" }],
+            "stamp": { "ms": 1764806400001, "n": 0, "r": "0123456789abcdef" }
+          }
+        ]
+      }
+    }
+  ],
+  "responses": [
+    {
+      "PersonDocSynced": {
+        "entries": [
+          {
+            "by": "you",
+            "op": "set",
+            "path": "appearance.active",
+            "stamp": { "ms": 1764806500000, "n": 0, "r": "fedcba9876543210" },
+            "value": "dusk"
+          }
+        ],
+        "sequence": 9,
+        "missing": []
+      }
+    },
+    {
+      "PersonDocSynced": {
+        "entries": [],
+        "sequence": 0,
+        "missing": []
+      }
+    }
+  ],
+  "resources": [
+    { "resource": "person_doc", "params": {}, "data": { "sequence": 9, "preview": null } },
+    {
+      "resource": "person_doc",
+      "params": {},
+      "data": {
+        "sequence": 9,
+        "preview": {
+          "tokens": { "accent": "#ff0000", "pane-keyword": "#123456" },
+          "seconds": 20,
+          "ends_at_ms": 1764806520000,
+          "by": "designer"
+        }
+      }
+    }
+  ],
+  "agent_tools": [
+    {
+      "name": "chariox.appearance_schema",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chariox.appearance_read",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chariox.appearance_set",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "tokens": {
+            "type": "object",
+            "description": "Token name (as chariox.appearance_schema lists it, e.g. accent, pane-keyword) to a value of its type",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "theme": {
+            "type": "string"
+          },
+          "layout": {
+            "type": "object",
+            "properties": {
+              "desktop": {
+                "type": "object"
+              },
+              "phone": {
+                "type": "object"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chariox.appearance_preview",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "tokens",
+          "seconds"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chariox.appearance_undo",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chariox.appearance_reset",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "base": {
+            "type": "string",
+            "enum": [
+              "light",
+              "dark"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  ]
+}

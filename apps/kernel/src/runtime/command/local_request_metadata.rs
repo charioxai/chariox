@@ -1004,6 +1004,9 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GetPersonInbox(_) => "person_inbox.get",
         LocalDaemonRequest::SetInboxCardState(_) => "person_inbox.set_card_state",
         LocalDaemonRequest::SetInboxMute(_) => "person_inbox.set_mute",
+        LocalDaemonRequest::SyncPersonDoc(_) => "person_doc.sync",
+        LocalDaemonRequest::ReadPersonAsset(_) => "person_doc.asset_read",
+        LocalDaemonRequest::WritePersonAsset(_) => "person_doc.asset_write",
         LocalDaemonRequest::ListNotificationSubscriptions(_) => "notification_subscriptions.list",
         LocalDaemonRequest::UpdateNotificationSubscription(_) => {
             "notification_subscriptions.update"

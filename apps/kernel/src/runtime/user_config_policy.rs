@@ -144,8 +144,7 @@ pub(crate) fn user_config_path_requires_daemon_restart(path: &str) -> bool {
 pub(crate) fn user_config_path_is_unwired(path: &str) -> bool {
     matches!(
         path,
-        "ui.theme"
-            | "ui.multi_agent_response_layout"
+        "ui.multi_agent_response_layout"
             | "ui.max_agents_per_screen"
             | "relay.url"
             | "history.operational.retention_days"
@@ -188,7 +187,9 @@ mod tests {
         assert!(!user_config_path_requires_daemon_restart(
             "providers.default"
         ));
-        assert!(!user_config_path_requires_daemon_restart("ui.theme"));
+        assert!(!user_config_path_requires_daemon_restart(
+            "ui.multi_agent_response_layout"
+        ));
     }
 
     #[test]

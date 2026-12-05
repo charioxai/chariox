@@ -362,6 +362,30 @@ pub enum LocalDaemonResponse {
         cards: Vec<PersonInboxCard>,
         mutes: Vec<PersonInboxOrigin>,
     },
+    /// The kernel's person document entries after the request's `after`, less the ones it brought, and
+    /// the kernel's newest sequence: the caller's next `after`. Local 1031: `missing` lists, sorted, the
+    /// sha256 of each file the kernel's document refers to that it does not hold; a client uploads those
+    /// it has (`WritePersonAsset`).
+    PersonDocSynced {
+        entries: Vec<serde_json::Value>,
+        sequence: u64,
+        missing: Vec<String>,
+    },
+    /// Local 1031: `ReadPersonAsset`'s chunk; `size` is the whole file's and `eof` is set on its last chunk.
+    PersonAssetChunk {
+        sha256: String,
+        offset: u64,
+        data_base64: String,
+        size: u64,
+        eof: bool,
+    },
+    /// Local 1031: the bytes this kernel has of the upload; the next chunk starts at `received`.
+    /// `complete` once the file is kept (its hash checked), also when it already was.
+    PersonAssetWritten {
+        sha256: String,
+        received: u64,
+        complete: bool,
+    },
     NotificationSubscriptions {
         subscriptions: Vec<NotificationSubscriptionRow>,
         responsibilities: Vec<PersonResponsibilityRow>,

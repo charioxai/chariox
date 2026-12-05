@@ -232,6 +232,9 @@ impl KernelRuntimeState {
             specs.push(super::vault_generate::vault_generate_spec());
             specs.extend(ui_agent::specs());
             specs.extend(super::visual::visual_tool_specs());
+            if matches!(provider_runs.as_slice(), [run] if self.appearance_tools_listed(run)) {
+                specs.extend(super::appearance_tools::appearance_tool_specs());
+            }
             specs.extend(self.environment_tool_specs_for(auth_token));
             specs.push(super::vault_command::capture_command_spec());
             specs.push(super::vault_command::copy_for_use_spec());
@@ -529,6 +532,9 @@ impl KernelRuntimeState {
         }
         if super::visual::is_visual_tool(tool_name) {
             return Box::pin(self.visual_tool(auth_token, tool_name, arguments)).await;
+        }
+        if super::appearance_tools::is_appearance_tool(tool_name) {
+            return Box::pin(self.appearance_tool(auth_token, tool_name, arguments)).await;
         }
         if tool_name == super::vault_generate::VAULT_GENERATE {
             return Box::pin(self.vault_generate(auth_token, arguments)).await;

@@ -336,6 +336,67 @@ async fn a_collaborators_app_list_is_answered_empty_and_the_owners_is_not_change
     );
 }
 
+impl Kernel {
+    /// The owner's web client brings one person document entry.
+    async fn sync_person_doc(&self, ms: u64) {
+        let request = LocalDaemonRequest::SyncPersonDoc(crate::local::SyncPersonDocRequest {
+            after: 0,
+            entries: vec![json!({
+                "by": "you", "op": "set", "path": "appearance.active",
+                "stamp": {"ms": ms, "n": 0, "r": "00000000000000aa"}, "value": "dusk"
+            })],
+        });
+        let command = KernelCommand::from_local_request_with_caller(
+            format!("person-doc-{ms}"),
+            KernelCommandSource::RelayClient,
+            owner(),
+            None,
+            None,
+            &request,
+        );
+        self.router.dispatch(command, request).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_person_doc_resource_is_the_kernel_sequence_and_moves_only_with_a_new_entry() {
+    let kernel = Kernel::new();
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("person_doc", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (first, body) = next_change(&mut events).await;
+    assert_eq!(
+        body["snapshot"]["data"],
+        json!({ "sequence": 0, "preview": null })
+    );
+
+    kernel.sync_person_doc(1).await;
+    let (second, body) = next_change(&mut events).await;
+    assert_ne!(second, first);
+    assert_eq!(
+        body["snapshot"]["data"],
+        json!({ "sequence": 1, "preview": null })
+    );
+
+    // The same entry again changes nothing: no event.
+    kernel.sync_person_doc(1).await;
+    let moved = tokio::time::timeout(Duration::from_millis(300), next_change(&mut events)).await;
+    assert!(moved.is_err(), "a duplicate moved the revision: {moved:?}");
+
+    kernel.sync_person_doc(2).await;
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(body["snapshot"]["data"]["sequence"], 2);
+
+    let (inbox, _events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("person_doc", None)], collaborator())
+        .await
+        .unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].code, "not_owner");
+}
+
 #[test]
 fn an_unlocked_vault_is_read_again_when_its_lease_ends() {
     let ends_at_ms = crate::session::unix_epoch_ms() + 2_000;

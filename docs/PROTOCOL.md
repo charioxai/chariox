@@ -3082,8 +3082,8 @@ Resources (v1): `vault_status`, `vault_entries`, `provider_accounts`,
 `provider_catalog`, `provider_commands`, `terminal_commands`, `app_installations`,
 `user_app_views`, `extensions`, `notification_sources`, `session_processes`,
 `room_terminals`, `slices`, `user_config`, `dictation_status`,
-`project_environment`, `person_inbox` and `pane_feed` (`{ session_id, agent_id }`, section
-3.3.2.1). `provider_catalog` and `provider_commands` take the
+`project_environment`, `person_inbox`, `person_doc` (section "The person document") and `pane_feed`
+(`{ session_id, agent_id }`, section 3.3.2.1). `provider_catalog` and `provider_commands` take the
 scope params `{ provider?, account_profiles?, execution_location? }` of
 `GetProviderCatalog`; the params are part of the watch key and of the revision; later `room_list`, which replaces the
 `room_list` scope and its `room_list_changed` /
@@ -9187,3 +9187,80 @@ outside the agent sandbox, typing the sudo password from the Vault entry `id` on
 with the same fields. Refusals name the next step (`wrong_password`, `not_in_sudoers`, `command_not_allowed`,
 `needs_terminal`, `kernel_cannot_elevate`, `sudo_missing`, `timeout_missing`, `machine_unknown`, `entry_wrong_machine`).
 `fixtures/owner-vault-protocol.json` and its SHA-256 test pin the shapes.
+
+### The person document — local 1026
+
+The person document (themes, appearance, layout) has one copy on every client and on every kernel the person
+owns; every write is one entry, merged by the engine in `apps/kernel/src/person_doc` and
+`packages/kernel-client` (`person-doc*.ts`), which share `fixtures/person-doc/merge-vectors.json`.
+
+`SyncPersonDoc{after, entries}` is one exchange in both directions. The client sends the entries this kernel has
+not had from it and the newest kernel sequence it saw (`after`, 0 the first time); the kernel checks every entry
+with the engine, merges them into its copy (a table of its durable store) and answers
+`PersonDocSynced{entries, sequence}`: its entries with a sequence after `after`, less the ones the request
+brought, and its newest sequence, the client's next `after`. The kernel numbers an entry with its own sequence
+when the entry first changes its copy; an entry it already holds changes nothing and takes no sequence. The
+client keeps one cursor per kernel; the kernel keeps nothing about clients. One refused entry refuses the
+request, `person_doc_entry_refused`, naming each refused entry by its index, path and refusal code (`shape`,
+`stamp`, `by`, `path`, `seen`, `value`), and nothing is stored. Only the kernel's owner may sync; anyone else,
+including a Room collaborator over the relay, is answered `not_owner`, and the client stops syncing with that
+kernel for the session.
+
+The `person_doc` kernel resource (no params) is `{sequence, preview}`. `sequence` moves when the kernel stores a
+new entry, and the client then syncs. `preview` is null, or the appearance an owner's agent shows on this kernel's
+open clients: `{tokens, seconds, ends_at_ms, by}`, token values by the name an override gives them, painted over
+the active theme and never written to the document. The kernel sends the resource again when `ends_at_ms` passes
+(the same lease wake an unlocked Vault's status uses), and a client also drops a preview `seconds` after it came.
+Only one preview is shown per kernel; a new one replaces it. The revision is the data's hash, as for every other
+resource. `person-doc-1026.json` and its SHA-256 test pin the shapes, the agent tools' input schemas included.
+Local 1026 also removes the unwired user config key `ui.theme`.
+
+The kernel owner's agents change this kernel's copy with the runtime tools `chariox.appearance_schema`,
+`chariox.appearance_read`, `chariox.appearance_set`, `chariox.appearance_preview`, `chariox.appearance_undo` and
+`chariox.appearance_reset` (listed and answered only for an agent whose owner is the kernel's; anyone else's is
+refused `not_owner`). Their entries are written `by` the agent's name and stamped by this copy's own replica id,
+made once when its store is created. Token names, types and values are checked against
+`fixtures/appearance/registry.json`, the copy of Cloud's token registry that Cloud's
+`scripts/generate-appearance-registry.mjs` writes; its `value_checks` hold Cloud's verdicts, which the kernel's check
+must give too. `set` takes `{tokens?, theme?, layout?}`: `theme` becomes `appearance.active`, `tokens` are
+`appearance.overrides.<active>.<token>` (null clears one), `layout` sets fields of `layout.desktop` or
+`layout.phone`; nothing is written when one value is refused. `undo` writes back, as new entries, the values the
+agent's last change replaced (the kernel keeps each agent's last change in its durable store), skipping a path
+someone changed since. `reset` is Reset look: the built-in default for `base` (light or dark; the active theme's
+when omitted) becomes active and its overrides are cleared; the person's own themes stay.
+
+### Person assets — local 1031
+
+A theme's files are named in the person document by their content: an asset reference is
+`{sha256, size, type}`, the lowercase hex sha256 of the bytes, the size in bytes (at least one) and the media type
+(`image/…` or `font/…`). They sit at `themes.<id>.assets.tiles.<app>` (a reference),
+`themes.<id>.assets.cursors.<role>` (`{file, hotspot: [x, y]}`) and `themes.<id>.assets.fonts.<name>`
+(`{family, file, weight?}`), newest wins per path like every theme field, and in image tokens: a token value that is
+a JSON object (`background-image`, `<prefix>background-image`, as a theme token or an override) is a reference.
+The engine refuses a malformed one (`value`); it never checks sizes, so a merge never fails. The shared vectors
+list, per merge case, the files its document refers to (`assets`).
+
+A kernel keeps the person's files in a content-addressed store beside its durable state,
+`person-assets/blobs/<aa>/<bb>/<sha256>` (the blob store the operational artifacts use), immutable. The limits are
+checked where a file enters, never in a merge: a file is at most 64 MiB (`person_asset_too_large`, naming its
+size) and all of them together at most 2 GiB (`person_assets_full`, naming the total held and the total the file
+would make).
+
+`ReadPersonAsset{sha256, offset}` answers `PersonAssetChunk{sha256, offset, data_base64, size, eof}`: up to 512 KiB
+from `offset` (`person_asset_not_found` when the kernel does not hold the file). `WritePersonAsset{sha256, size,
+offset, data_base64}` sends one chunk of at most 512 KiB (`person_asset_chunk_too_large`) and answers
+`PersonAssetWritten{sha256, received, complete}`. Chunks continue at the bytes the kernel has of the upload
+(`person-assets/partial/<sha256>`); several may be in flight, and one ahead waits up to 10 s for those before it,
+then fails `person_asset_offset_mismatch`, naming the offset to continue at. A chunk the kernel already has changes
+nothing and answers `received`, so a client resumes an interrupted upload by sending its first chunk again. When the
+last chunk lands the kernel hashes the bytes; a file that does not hash to `sha256` is refused,
+`person_asset_hash_mismatch`, and nothing of it is kept. A file already held answers `complete` at once. Both are
+owner only, as `SyncPersonDoc` (`not_owner`, also at the Room collaborator gate); one encoded 512 KiB chunk (~699 KB
+base64 plus envelope) fits under both the relay's 768 KiB small-request bound and its 1 MiB reply ceiling. `PersonDocSynced` carries `missing`: the sorted hashes of the files the
+kernel's live entries refer to that it does not hold, which a client uploads from its own cache or first reads from
+another kernel it is linked to.
+
+The kernel sweeps its files at start and every 6 hours: a file no live entry has referred to for 30 days is
+deleted, and so is an upload nobody continued for 30 days. A kept file's modification time is the last sweep that
+saw it referred to (at first, its arrival). `person-assets-1031.json` and its SHA-256 test pin the shapes, limits
+and error codes.

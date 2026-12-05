@@ -345,6 +345,11 @@ impl DaemonApp {
         let provider_usage_refresh_task = tokio::spawn(
             Arc::clone(runtime_state.provider_usage_refresher()).run(shutdown_rx.clone()),
         );
+        let person_asset_sweeper_task = tokio::spawn(
+            runtime_state
+                .clone()
+                .run_person_asset_sweeper(shutdown_rx.clone()),
+        );
         let provider_discovery_router = Arc::clone(&router);
         let provider_discovery_shutdown = shutdown_rx.clone();
         let provider_discovery_task = tokio::spawn(async move {
@@ -423,6 +428,8 @@ impl DaemonApp {
         let _ = external_provider_session_discovery_task.await;
         crate::shutdown::stage("provider usage refresh");
         let _ = provider_usage_refresh_task.await;
+        crate::shutdown::stage("person asset sweep");
+        let _ = person_asset_sweeper_task.await;
         crate::shutdown::stage("provider account discovery");
         let _ = provider_discovery_task.await;
         crate::shutdown::stage("event connection reconciliation");

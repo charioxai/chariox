@@ -47,6 +47,7 @@ mod outside_events;
 mod own_machine_enrollment;
 mod owner_view;
 mod pane_feed;
+mod person_doc;
 mod person_inbox;
 mod project_environment;
 mod prompt_control;
@@ -113,6 +114,7 @@ pub use outside_events::*;
 pub use own_machine_enrollment::*;
 pub use owner_view::*;
 pub use pane_feed::*;
+pub use person_doc::*;
 pub use person_inbox::*;
 pub use project_environment::*;
 pub use prompt_control::*;
@@ -728,4 +730,6 @@ pub use workspace::*;
 /// Local 1024 (C0 UI actions): agents act on the person's UI. A shell tab opens a `ui_surface` relay subscription and registers on it
 /// (`RegisterUiSurface` -> `UiSurfaceRegistered`, `UpdateUiState`, `AnswerUiAction`, `UnregisterUiSurface`); the kernel
 /// pushes `ui_action_requested` / `ui_action_cancelled` on that subscription only. Runtime tools `chariox.ui_*`.
+/// Local 1024 (person doc & assets): `SyncPersonDoc` -> `PersonDocSynced`, `person_doc` resource,
+/// `ReadPersonAsset` / `WritePersonAsset` chunked transfer, `PersonDocSynced.missing`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;

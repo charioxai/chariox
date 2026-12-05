@@ -1709,13 +1709,17 @@ mod reply_ceiling_tests {
     use super::*;
 
     fn seal(plaintext: Vec<u8>) -> RelayRequestOutcome {
+        seal_for("machine_file.read", plaintext)
+    }
+
+    fn seal_for(request_kind: &'static str, plaintext: Vec<u8>) -> RelayRequestOutcome {
         let daemon = crate::config::DaemonConfig::for_tests();
         let client = crate::config::DaemonConfig::for_tests();
         seal_reply(
             plaintext,
             None,
             SealContext {
-                request_kind: "machine_file.read",
+                request_kind,
                 command_id: Some("read-1"),
                 received_at_ms: crate::session::unix_epoch_ms(),
                 daemon_private_key: &daemon.relay_private_key,
@@ -1723,6 +1727,37 @@ mod reply_ceiling_tests {
                 framed: false,
             },
         )
+    }
+
+    #[test]
+    fn a_full_person_asset_chunk_reply_seals_under_the_relay_ceiling() {
+        use base64::Engine;
+        let data = vec![0u8; crate::local::PERSON_ASSET_CHUNK_BYTES as usize];
+        let reply = serde_json::to_vec(&serde_json::json!({
+            "response": {
+                "PersonAssetChunk": {
+                    "sha256": "ab".repeat(32),
+                    "offset": u64::MAX,
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(data),
+                    "size": u64::MAX,
+                    "eof": false
+                }
+            }
+        }))
+        .unwrap();
+        let sealed = seal_for("person_doc.asset_read", reply);
+        assert!(
+            sealed.error.is_none(),
+            "full PersonAssetChunk reply was refused: {:?}",
+            sealed.error
+        );
+        assert!(sealed.encrypted_response.is_some());
+        let envelope = chariox_relay::protocol::RelayEnvelope::DaemonResponse {
+            relay_request_id: "person-asset-chunk".into(),
+            encrypted_response: sealed.encrypted_response,
+            error: None,
+        };
+        assert!(crate::transport::relay_client::relay_envelope_uses_event_lane(&envelope));
     }
 
     // The per-client bound on bulk replies only covers a reply the relay client queues as bulk:
