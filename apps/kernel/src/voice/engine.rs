@@ -131,7 +131,7 @@ impl TtsEngine for PiperEngine {
             ));
         }
         let mut pcm = output.stdout;
-        if pcm.len() % 2 != 0 {
+        if !pcm.len().is_multiple_of(2) {
             pcm.pop();
         }
         if pcm.is_empty() {

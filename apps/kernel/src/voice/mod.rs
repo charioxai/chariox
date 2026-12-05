@@ -12,7 +12,7 @@ pub mod pipewire;
 pub mod remote;
 pub mod spoken;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -36,9 +36,13 @@ pub const VOICE_UTTERANCE_TTL: Duration = Duration::from_secs(120);
 pub const VOICE_MAX_CONCURRENT_UTTERANCES: usize = 4;
 /// Idle duration after which local engine resources are released.
 pub const RELEASE_MODEL_AFTER: Duration = Duration::from_secs(300);
+/// Maximum character count accepted when `raw` bypasses spoken-text summarization.
+pub const MAX_RAW_SPEAK_CHARS: usize = 4_096;
 
 /// Speech synthesis backend selected for the kernel.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceProvider {
     #[default]
@@ -111,8 +115,36 @@ pub struct AudioChunk {
 struct Settings {
     configured: Option<bool>,
     service: VoiceProvider,
-    voices: HashMap<String, String>,
+    voices: HashMap<String, BTreeMap<VoiceProvider, String>>,
     languages: HashMap<String, String>,
+}
+
+impl Settings {
+    fn voice_for(&self, owner: &str, provider: VoiceProvider) -> Option<String> {
+        self.voices
+            .get(owner)
+            .and_then(|by_provider| by_provider.get(&provider))
+            .cloned()
+    }
+
+    fn set_voice_for(&mut self, owner: &str, provider: VoiceProvider, voice: Option<String>) {
+        match voice {
+            Some(id) => {
+                self.voices
+                    .entry(owner.to_string())
+                    .or_default()
+                    .insert(provider, id);
+            }
+            None => {
+                if let Some(by_provider) = self.voices.get_mut(owner) {
+                    by_provider.remove(&provider);
+                    if by_provider.is_empty() {
+                        self.voices.remove(owner);
+                    }
+                }
+            }
+        }
+    }
 }
 
 enum Download {
@@ -292,6 +324,10 @@ impl VoiceService {
         self.lock().settings.service
     }
 
+    pub fn voice_for(&self, owner: &str, provider: VoiceProvider) -> Option<String> {
+        self.lock().settings.voice_for(owner, provider)
+    }
+
     pub fn status(&self, owner: &str, vault: Option<&UserCredentialVaultConfig>) -> VoiceStatus {
         let mut status = self.status_without_vault(owner);
         if let Some(key) = status.vault_key.as_deref() {
@@ -308,11 +344,13 @@ impl VoiceService {
 
     fn status_without_vault(&self, owner: &str) -> VoiceStatus {
         let inner = self.lock();
-        let voice_override = inner.settings.voices.get(owner).cloned();
+        let service = inner.settings.service;
+        let voice_override = inner.settings.voice_for(owner, service);
+        let local_voice_override = inner.settings.voice_for(owner, VoiceProvider::Local);
         let language = inner.settings.languages.get(owner).cloned();
         let active_voice = self
             .catalog
-            .resolve_voice(voice_override.as_deref(), language.as_deref());
+            .resolve_voice(local_voice_override.as_deref(), language.as_deref());
         let runtime_size = self
             .catalog
             .runtime
@@ -383,8 +421,9 @@ impl VoiceService {
 
         let active_voice = {
             let inner = self.lock();
+            let local_voice = inner.settings.voice_for(owner, VoiceProvider::Local);
             self.catalog.resolve_voice(
-                inner.settings.voices.get(owner).map(String::as_str),
+                local_voice.as_deref(),
                 inner.settings.languages.get(owner).map(String::as_str),
             )
         };
@@ -491,15 +530,16 @@ impl VoiceService {
         };
         {
             let mut inner = self.lock();
-            let mut next = inner.settings.clone();
-            match normalized {
-                Some(id) => {
-                    next.voices.insert(owner.to_string(), id);
-                }
-                None => {
-                    next.voices.remove(owner);
-                }
+            if inner.settings.configured == Some(false) {
+                return Err(refuse(
+                    "voice_not_configured",
+                    "Choose a voice service before selecting a voice.",
+                    false,
+                ));
             }
+            let mut next = inner.settings.clone();
+            let provider = next.service;
+            next.set_voice_for(owner, provider, normalized);
             self.save_settings(&next)?;
             inner.settings = next;
         }
@@ -563,17 +603,35 @@ impl VoiceService {
         vault: Option<UserCredentialVaultConfig>,
         provider: VoiceProvider,
     ) -> Result<UtteranceReady, DaemonError> {
-        if self.selected_service() != provider {
-            return Err(refuse(
-                "voice_service_changed",
-                "The voice service changed while waiting for the Vault. Try speaking again.",
-                true,
-            ));
+        {
+            let inner = self.lock();
+            if inner.settings.configured == Some(false) {
+                return Err(refuse(
+                    "voice_not_configured",
+                    "No voice service is configured. Choose a voice service in Settings -> Voice, then try again.",
+                    false,
+                ));
+            }
+            if inner.settings.service != provider {
+                return Err(refuse(
+                    "voice_service_changed",
+                    "The voice service changed while waiting for the Vault. Try speaking again.",
+                    true,
+                ));
+            }
         }
 
         let summary = if raw {
+            let trimmed = text.trim();
+            if trimmed.chars().count() > MAX_RAW_SPEAK_CHARS {
+                return Err(refuse(
+                    "voice_text_too_long",
+                    "The spoken text exceeds the maximum length. Shorten the text and try again.",
+                    false,
+                ));
+            }
             spoken::SpokenSummary {
-                text: text.trim().to_string(),
+                text: trimmed.to_string(),
                 truncated: false,
             }
         } else {
@@ -589,7 +647,7 @@ impl VoiceService {
 
         let (active_voice, voice_override, start_generation) = {
             let inner = self.lock();
-            let voice_override = inner.settings.voices.get(owner).cloned();
+            let voice_override = inner.settings.voice_for(owner, provider);
             let language = inner.settings.languages.get(owner).cloned();
             let active_voice = self
                 .catalog
@@ -613,6 +671,25 @@ impl VoiceService {
                 true,
             )
         })?;
+
+        {
+            let inner = self.lock();
+            let current_generation = inner.cancel_generations.get(owner).copied().unwrap_or(0);
+            if current_generation != start_generation {
+                return Err(refuse(
+                    "voice_cancelled",
+                    "Speech synthesis was cancelled.",
+                    false,
+                ));
+            }
+            if inner.settings.service != provider || inner.settings.configured == Some(false) {
+                return Err(refuse(
+                    "voice_service_changed",
+                    "The voice service changed while speech synthesis was queued. Try speaking again.",
+                    true,
+                ));
+            }
+        }
 
         if provider == VoiceProvider::Local {
             self.model_use.fetch_add(1, Ordering::SeqCst);

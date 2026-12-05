@@ -1017,6 +1017,454 @@ async fn cloud_voice_never_follows_redirects_and_scrubs_provider_errors() {
     assert_eq!(error_code(&err), "voice_bad_key");
 }
 
+fn fake_cloud_server_multi(
+    requests: usize,
+    body: Vec<u8>,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let handle = std::thread::spawn(move || {
+        let mut seen = Vec::with_capacity(requests);
+        for _ in 0..requests {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let content_len = String::from_utf8_lossy(&head)
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|val| val.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut req_body = vec![0_u8; content_len];
+            stream.read_exact(&mut req_body).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+            head.extend(req_body);
+            seen.push(String::from_utf8_lossy(&head).into_owned());
+        }
+        seen
+    });
+    (base, handle)
+}
+
+fn install_mock_local_voice(dir: &Path, catalog: &VoiceCatalog) {
+    let runtime = catalog.runtime.as_ref().expect("runtime spec");
+    let exe = runtime.executable_path(dir);
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, b"fake-piper-binary").unwrap();
+    std::fs::write(
+        RuntimeSpec::installed_marker_path(dir),
+        format!("{}\n", runtime.archive.sha256),
+    )
+    .unwrap();
+    for voice in &catalog.voices {
+        std::fs::write(
+            voice.model_path(dir),
+            vec![b'm'; voice.model.size_bytes as usize],
+        )
+        .unwrap();
+        std::fs::write(
+            voice.config_path(dir),
+            vec![b'c'; voice.config.size_bytes as usize],
+        )
+        .unwrap();
+    }
+}
+
+fn small_local_catalog() -> VoiceCatalog {
+    test_catalog(
+        "http://127.0.0.1:1/runtime.tar.gz".into(),
+        b"synthetic-runtime",
+        "http://127.0.0.1:1/model.onnx".into(),
+        b"synthetic-model",
+        "http://127.0.0.1:1/model.onnx.json".into(),
+        b"{\"audio\":{\"sample_rate\":22050}}",
+    )
+}
+
+struct BlockingEngine {
+    calls: AtomicUsize,
+    second_calls: AtomicUsize,
+    started_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl TtsEngine for BlockingEngine {
+    fn synthesize(
+        &self,
+        _dir: &Path,
+        voice: &VoiceSpec,
+        text: &str,
+    ) -> Result<SynthesizedAudio, DaemonError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if text == "second" {
+            self.second_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(tx) = self.started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.release_rx.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        Ok(SynthesizedAudio {
+            pcm: vec![0x01, 0x02, 0x03, 0x04],
+            sample_rate_hz: voice.sample_rate_hz,
+        })
+    }
+
+    fn release(&self) {}
+}
+
+#[tokio::test]
+async fn voice_setting_is_scoped_per_provider_and_never_bleeds_across_switches() {
+    let tmp = TestTempDir::new("voice-per-provider");
+    let pcm_body = vec![0x10_u8, 0x20, 0x30, 0x40];
+    let (base, req_handle) = fake_cloud_server_multi(4, pcm_body);
+    let openai_url = format!("{base}/v1/audio/speech");
+    let elevenlabs_url =
+        format!("{base}/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=pcm_24000");
+
+    let vault = setup_vault(tmp.path(), "per-provider");
+    store_key(&vault, OWNER, VoiceProvider::Openai, "synthetic-openai-key");
+    store_key(
+        &vault,
+        OWNER,
+        VoiceProvider::Elevenlabs,
+        "synthetic-elevenlabs-key",
+    );
+
+    let service = VoiceService::with_parts(
+        tmp.path().to_path_buf(),
+        VoiceCatalog::pinned(),
+        Arc::new(ScriptedEngine {
+            seen: Mutex::default(),
+            pcm: Vec::new(),
+            fail: true,
+            released: AtomicUsize::new(0),
+        }),
+        CloudVoiceServices::for_test_urls(openai_url, elevenlabs_url),
+    );
+
+    // 1. Set a Piper voice while Local is selected.
+    let st = service
+        .set_voice(OWNER, Some("es_ES-carlfm-x_low".into()), Some(&vault))
+        .unwrap();
+    assert_eq!(st.service, VoiceProvider::Local);
+    assert_eq!(st.voice.as_deref(), Some("es_ES-carlfm-x_low"));
+
+    // 2. Switch to OpenAI: Piper voice must NOT bleed into OpenAI status or request.
+    let st = service
+        .set_service(OWNER, VoiceProvider::Openai, Some(&vault))
+        .unwrap();
+    assert_eq!(st.voice, None);
+    service
+        .speak_text(OWNER, "Hello OpenAI default.", true, Some(vault.clone()))
+        .await
+        .unwrap();
+
+    // 3. Set OpenAI voice and speak again.
+    let st = service
+        .set_voice(OWNER, Some("nova".into()), Some(&vault))
+        .unwrap();
+    assert_eq!(st.voice.as_deref(), Some("nova"));
+    service
+        .speak_text(OWNER, "Hello OpenAI nova.", true, Some(vault.clone()))
+        .await
+        .unwrap();
+
+    // 4. Switch to ElevenLabs: OpenAI voice must NOT bleed into ElevenLabs URL.
+    let st = service
+        .set_service(OWNER, VoiceProvider::Elevenlabs, Some(&vault))
+        .unwrap();
+    assert_eq!(st.voice, None);
+    service
+        .speak_text(
+            OWNER,
+            "Hello ElevenLabs default.",
+            true,
+            Some(vault.clone()),
+        )
+        .await
+        .unwrap();
+
+    // 5. Set ElevenLabs voice and speak again.
+    let st = service
+        .set_voice(OWNER, Some("CustomVoice123".into()), Some(&vault))
+        .unwrap();
+    assert_eq!(st.voice.as_deref(), Some("CustomVoice123"));
+    service
+        .speak_text(OWNER, "Hello ElevenLabs custom.", true, Some(vault.clone()))
+        .await
+        .unwrap();
+
+    let requests = req_handle.join().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(
+        requests[0].contains("\"voice\":\"alloy\""),
+        "OpenAI should use default voice, got: {}",
+        requests[0]
+    );
+    assert!(!requests[0].contains("es_ES-carlfm-x_low"));
+    assert!(
+        requests[1].contains("\"voice\":\"nova\""),
+        "OpenAI should use its own override, got: {}",
+        requests[1]
+    );
+    assert!(
+        requests[2]
+            .starts_with("POST /v1/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=pcm_24000 "),
+        "ElevenLabs should use default voice ID, got: {}",
+        requests[2]
+    );
+    assert!(!requests[2].contains("/nova"));
+    assert!(
+        requests[3].starts_with("POST /v1/text-to-speech/CustomVoice123?output_format=pcm_24000 "),
+        "ElevenLabs should use its own override, got: {}",
+        requests[3]
+    );
+
+    // 6. Switching back preserves each provider's override independently.
+    let st = service
+        .set_service(OWNER, VoiceProvider::Openai, Some(&vault))
+        .unwrap();
+    assert_eq!(st.voice.as_deref(), Some("nova"));
+    let st = service
+        .set_service(OWNER, VoiceProvider::Local, Some(&vault))
+        .unwrap();
+    assert_eq!(st.voice.as_deref(), Some("es_ES-carlfm-x_low"));
+
+    // Clearing Local voice leaves OpenAI and ElevenLabs intact.
+    let st = service.set_voice(OWNER, None, Some(&vault)).unwrap();
+    assert_eq!(st.voice, None);
+    assert_eq!(service.voice_for(OWNER, VoiceProvider::Local), None);
+    assert_eq!(
+        service.voice_for(OWNER, VoiceProvider::Openai).as_deref(),
+        Some("nova")
+    );
+    assert_eq!(
+        service
+            .voice_for(OWNER, VoiceProvider::Elevenlabs)
+            .as_deref(),
+        Some("CustomVoice123")
+    );
+    let st = service
+        .set_service(OWNER, VoiceProvider::Openai, Some(&vault))
+        .unwrap();
+    assert_eq!(st.voice.as_deref(), Some("nova"));
+    let st = service
+        .set_service(OWNER, VoiceProvider::Elevenlabs, Some(&vault))
+        .unwrap();
+    assert_eq!(st.voice.as_deref(), Some("CustomVoice123"));
+
+    // Persisted per-provider overrides survive service reload.
+    let reloaded = VoiceService::new(tmp.path().to_path_buf());
+    assert_eq!(reloaded.voice_for(OWNER, VoiceProvider::Local), None);
+    assert_eq!(
+        reloaded.voice_for(OWNER, VoiceProvider::Openai).as_deref(),
+        Some("nova")
+    );
+    assert_eq!(
+        reloaded
+            .voice_for(OWNER, VoiceProvider::Elevenlabs)
+            .as_deref(),
+        Some("CustomVoice123")
+    );
+
+    // Clearing the configured service refuses `set_voice` cleanly.
+    service.clear_service(OWNER, Some(&vault)).unwrap();
+    let err = service
+        .set_voice(OWNER, Some("nova".into()), Some(&vault))
+        .unwrap_err();
+    assert_eq!(error_code(&err), "voice_not_configured");
+}
+
+#[tokio::test]
+async fn queued_speak_cancelled_before_permit_never_invokes_engine() {
+    let tmp = TestTempDir::new("voice-queued-cancel");
+    let catalog = small_local_catalog();
+    install_mock_local_voice(tmp.path(), &catalog);
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let engine = Arc::new(BlockingEngine {
+        calls: AtomicUsize::new(0),
+        second_calls: AtomicUsize::new(0),
+        started_tx: Mutex::new(Some(started_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+
+    let service = VoiceService::with_parts(
+        tmp.path().to_path_buf(),
+        catalog,
+        engine.clone(),
+        CloudVoiceServices::default(),
+    );
+
+    let svc1 = service.clone();
+    let task1 =
+        tokio::spawn(async move { svc1.speak_text(OTHER_OWNER, "first", true, None).await });
+    started_rx.await.unwrap();
+
+    let svc2 = service.clone();
+    let task2 = tokio::spawn(async move { svc2.speak_text(OWNER, "second", true, None).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Cancel OWNER while task2 is queued behind task1 on `self.synthesizing`.
+    service.cancel_speak(OWNER, None);
+    release_tx.send(()).unwrap();
+
+    task1
+        .await
+        .unwrap()
+        .expect("first synthesis should succeed");
+    let err = task2.await.unwrap().unwrap_err();
+    assert_eq!(error_code(&err), "voice_cancelled");
+    assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.second_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn queued_speak_aborts_when_service_changes_while_waiting() {
+    for clear_instead_of_switch in [false, true] {
+        let tmp = TestTempDir::new(if clear_instead_of_switch {
+            "voice-queued-service-clear"
+        } else {
+            "voice-queued-service-change"
+        });
+        let catalog = small_local_catalog();
+        install_mock_local_voice(tmp.path(), &catalog);
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let engine = Arc::new(BlockingEngine {
+            calls: AtomicUsize::new(0),
+            second_calls: AtomicUsize::new(0),
+            started_tx: Mutex::new(Some(started_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+
+        let service = VoiceService::with_parts(
+            tmp.path().to_path_buf(),
+            catalog,
+            engine.clone(),
+            CloudVoiceServices::default(),
+        );
+
+        let svc1 = service.clone();
+        let task1 =
+            tokio::spawn(async move { svc1.speak_text(OTHER_OWNER, "first", true, None).await });
+        started_rx.await.unwrap();
+
+        let svc2 = service.clone();
+        let task2 = tokio::spawn(async move { svc2.speak_text(OWNER, "second", true, None).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Change or clear service while task2 is queued on `self.synthesizing`.
+        if clear_instead_of_switch {
+            service.clear_service(OWNER, None).unwrap();
+        } else {
+            service
+                .set_service(OWNER, VoiceProvider::Openai, None)
+                .unwrap();
+        }
+        release_tx.send(()).unwrap();
+
+        task1
+            .await
+            .unwrap()
+            .expect("first synthesis should succeed");
+        let err = task2.await.unwrap().unwrap_err();
+        assert_eq!(error_code(&err), "voice_service_changed");
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.second_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn raw_speak_text_rejects_oversized_input_without_invoking_engine() {
+    let tmp = TestTempDir::new("voice-raw-cap");
+    let catalog = small_local_catalog();
+    install_mock_local_voice(tmp.path(), &catalog);
+
+    let engine = Arc::new(ScriptedEngine {
+        seen: Mutex::new(Vec::new()),
+        pcm: vec![0x01, 0x02, 0x03, 0x04],
+        fail: false,
+        released: AtomicUsize::new(0),
+    });
+    let service = VoiceService::with_parts(
+        tmp.path().to_path_buf(),
+        catalog,
+        engine.clone(),
+        CloudVoiceServices::default(),
+    );
+
+    let too_long = "a".repeat(MAX_RAW_SPEAK_CHARS + 1);
+    let err = service
+        .speak_text(OWNER, &too_long, true, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&err), "voice_text_too_long");
+    assert!(
+        engine.seen.lock().unwrap().is_empty(),
+        "oversized raw input must be rejected before synthesis"
+    );
+
+    let at_limit = "a".repeat(MAX_RAW_SPEAK_CHARS);
+    let ready = service
+        .speak_text(OWNER, &at_limit, true, None)
+        .await
+        .unwrap();
+    assert_eq!(ready.spoken_text.chars().count(), MAX_RAW_SPEAK_CHARS);
+    assert_eq!(engine.seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn runtime_is_installed_requires_matching_sha256_marker() {
+    let tmp = TestTempDir::new("voice-runtime-marker");
+    let catalog = small_local_catalog();
+    let runtime = catalog.runtime.as_ref().unwrap();
+
+    assert!(!runtime.is_installed(tmp.path()));
+
+    let exe = runtime.executable_path(tmp.path());
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, b"fake-piper").unwrap();
+    assert!(
+        !runtime.is_installed(tmp.path()),
+        "runtime without .installed-sha256 marker must not be treated as installed"
+    );
+
+    std::fs::write(
+        RuntimeSpec::installed_marker_path(tmp.path()),
+        "wrong-sha\n",
+    )
+    .unwrap();
+    assert!(!runtime.is_installed(tmp.path()));
+
+    std::fs::write(
+        RuntimeSpec::installed_marker_path(tmp.path()),
+        format!("{}\n", runtime.archive.sha256),
+    )
+    .unwrap();
+    assert!(runtime.is_installed(tmp.path()));
+}
+
 // ---------------------------------------------------------------------------
 // 7. Live Piper -> Whisper round-trip test (#[ignore])
 // ---------------------------------------------------------------------------
@@ -1063,11 +1511,71 @@ fn pcm16_rms(pcm: &[u8]) -> f64 {
     (sum_sq / count as f64).sqrt()
 }
 
+fn resolve_live_cache_root(
+    voice_cache_env: Option<PathBuf>,
+    chariox_home_env: Option<PathBuf>,
+    home_env: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(dir) = voice_cache_env.filter(|path| !path.as_os_str().is_empty()) {
+        return Some(dir);
+    }
+    if let Some(chariox_home) = chariox_home_env.filter(|path| !path.as_os_str().is_empty()) {
+        return Some(chariox_home.join("live-cache"));
+    }
+    home_env
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|home| home.join(".chariox/dev/voice/live-cache"))
+}
+
+fn live_cache_dirs() -> (Option<TestTempDir>, PathBuf, PathBuf) {
+    let resolved = resolve_live_cache_root(
+        std::env::var_os("CHARIOX_VOICE_LIVE_CACHE").map(PathBuf::from),
+        std::env::var_os("CHARIOX_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    );
+    match resolved {
+        Some(root) => (None, root.join("voice"), root.join("dictation")),
+        None => {
+            let tmp = TestTempDir::new("voice-live-cache");
+            let voice = tmp.join("voice");
+            let dictation = tmp.join("dictation");
+            (Some(tmp), voice, dictation)
+        }
+    }
+}
+
+#[test]
+fn live_cache_root_resolves_env_precedence_and_falls_back_to_none() {
+    assert_eq!(
+        resolve_live_cache_root(
+            Some(PathBuf::from("/custom/voice-cache")),
+            Some(PathBuf::from("/custom/chariox")),
+            Some(PathBuf::from("/home/alice")),
+        ),
+        Some(PathBuf::from("/custom/voice-cache"))
+    );
+    assert_eq!(
+        resolve_live_cache_root(
+            Some(PathBuf::new()),
+            Some(PathBuf::from("/custom/chariox")),
+            Some(PathBuf::from("/home/alice")),
+        ),
+        Some(PathBuf::from("/custom/chariox/live-cache"))
+    );
+    assert_eq!(
+        resolve_live_cache_root(None, None, Some(PathBuf::from("/home/alice"))),
+        Some(PathBuf::from("/home/alice/.chariox/dev/voice/live-cache"))
+    );
+    assert_eq!(
+        resolve_live_cache_root(None, Some(PathBuf::new()), Some(PathBuf::new())),
+        None
+    );
+}
+
 #[ignore]
 #[tokio::test]
 async fn live_piper_to_whisper_roundtrip() {
-    let voice_dir = PathBuf::from("/root/.chariox/dev/voice/live-cache/voice");
-    let dictation_dir = PathBuf::from("/root/.chariox/dev/voice/live-cache/dictation");
+    let (_temp_guard, voice_dir, dictation_dir) = live_cache_dirs();
     std::fs::create_dir_all(&voice_dir).unwrap();
     std::fs::create_dir_all(&dictation_dir).unwrap();
 
