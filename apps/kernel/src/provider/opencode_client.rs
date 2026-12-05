@@ -655,4 +655,43 @@ mod tests {
 
         let _ = server.join();
     }
+
+    #[test]
+    fn dropping_event_subscription_without_stop_closes_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
+        let port = listener
+            .local_addr()
+            .expect("test listener should expose a local address")
+            .port();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("client should connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = [0_u8; 2048];
+            let size = stream.read(&mut request).expect("request should read");
+            assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /event "));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            let mut buf = [0_u8; 64];
+            stream.read(&mut buf)
+        });
+
+        let client =
+            OpenCodeClient::new("provider-run-drop", format!("http://127.0.0.1:{port}")).unwrap();
+        let subscription = client.subscribe_events().expect("subscribe should succeed");
+        // Drop without calling .stop(); the reader thread must still exit and close the socket.
+        drop(subscription);
+
+        let peer_read = server.join().expect("server thread should finish");
+        assert!(
+            matches!(peer_read, Ok(0)),
+            "dropping OpenCodeEventSubscription without stop() leaked its TCP socket: {peer_read:?}"
+        );
+    }
 }

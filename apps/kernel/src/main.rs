@@ -126,6 +126,7 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
         }
         kernel_arguments::Command::Run => {}
     }
+    let open_files_limit = chariox_kernel::open_files::configure();
     #[cfg(unix)]
     chariox_kernel::hot_reload::remember_start();
     chariox_kernel::slice::initialize_managed_docker_broker();
@@ -176,7 +177,12 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
             operation: "daemon runtime",
             message: format!("failed to start Tokio runtime: {error}"),
         })?;
-    let result = runtime.block_on(async_main(config, process_started, config_load_ms));
+    let result = runtime.block_on(async_main(
+        config,
+        process_started,
+        config_load_ms,
+        open_files_limit,
+    ));
     chariox_kernel::shutdown::begin();
     chariox_kernel::shutdown::stage("Tokio runtime blocking jobs");
     // Runtime::drop waits forever for spawn_blocking work, even after all
@@ -195,6 +201,7 @@ async fn async_main(
     config: DaemonConfig,
     process_started: Instant,
     config_load_ms: u128,
+    open_files_limit: chariox_kernel::open_files::OpenFilesLimit,
 ) -> Result<(), chariox_kernel::DaemonError> {
     if let Ok(log_path) = chariox_kernel::logging::init_process_logger("daemon") {
         chariox_kernel::logging::info_with_fields(
@@ -202,6 +209,28 @@ async fn async_main(
             "daemon process starting",
             serde_json::json!({
                 "log_path": log_path.display().to_string(),
+            }),
+        );
+    }
+    if let Some(error) = &open_files_limit.error {
+        chariox_kernel::logging::warn_with_fields(
+            "daemon.startup",
+            "could not raise open file descriptor limit",
+            serde_json::json!({
+                "soft_before": open_files_limit.before,
+                "soft_after": open_files_limit.after,
+                "hard": open_files_limit.hard,
+                "error": error,
+            }),
+        );
+    } else {
+        chariox_kernel::logging::info_with_fields(
+            "daemon.startup",
+            "open file descriptor limit configured",
+            serde_json::json!({
+                "soft_before": open_files_limit.before,
+                "soft_after": open_files_limit.after,
+                "hard": open_files_limit.hard,
             }),
         );
     }
