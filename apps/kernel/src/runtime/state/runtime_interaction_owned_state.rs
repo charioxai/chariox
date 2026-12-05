@@ -1214,7 +1214,9 @@ impl Settlement {
             choice_id: resolution.choice_id.clone(),
         };
         match self {
-            Self::ConditionMet(reason) => InteractionPhase::Recovered(event, reason),
+            Self::ConditionMet(reason) | Self::Unavailable(reason) => {
+                InteractionPhase::Recovered(event, reason)
+            }
             _ => InteractionPhase::Resolved(event),
         }
     }
@@ -1409,5 +1411,19 @@ mod tests {
         assert_eq!(resolution.status, "answered");
         assert_eq!(resolution.choice_id.as_deref(), Some("no"));
         assert_eq!(resolution.reply.as_deref(), Some("User picked no."));
+    }
+
+    #[test]
+    fn row691_unavailable_settlement_carries_plain_reason_to_outside_event_phase() {
+        let reason = "The sign-in popup was interrupted by a restart. Start the sign-in again from the original page.";
+        let settlement = Settlement::Unavailable(reason.into());
+        let resolution = settlement.resolution(&interaction(None));
+        assert_eq!(resolution.status, "unavailable");
+        assert_eq!(resolution.choice_id, None);
+        assert_eq!(resolution.reply.as_deref(), Some(reason));
+        match settlement.phase(&resolution) {
+            InteractionPhase::Recovered(_, summary) => assert_eq!(summary, reason),
+            _ => panic!("unavailable settlement must carry its plain reason in the event phase"),
+        }
     }
 }

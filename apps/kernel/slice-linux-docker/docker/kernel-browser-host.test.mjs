@@ -4690,3 +4690,52 @@ test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open preserves tab acro
     else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
   }
 }, { realCdp: true }));
+test('row 691: cold restart marks restored OAuth popup as interrupted (opener lost), re-open clears it, hot reload keeps opener untouched', () => using(async ({ host, pages }) => {
+  // (c) Live popup opened from opener (as during a hot reload where Chrome stays untouched): no interruption.
+  const opened = await host.request({ op: 'open', url: 'https://claude.ai/login' });
+  const openerTarget = host.tabs.get(opened.tab_id).target_id;
+  pages.set('oauth-popup', { url: 'https://accounts.google.com/o/oauth2/auth', opener_target_id: openerTarget });
+  const liveState = await host.request({ op: 'state' });
+  const livePopup = liveState.tabs.find(tab => tab.url === 'https://accounts.google.com/o/oauth2/auth');
+  assert.ok(livePopup, 'live popup is listed');
+  assert.equal(livePopup.opener_tab_id, opened.tab_id);
+  assert.equal(livePopup.opener_lost_on_restart, undefined, 'live popup keeps its opener');
+  assert.equal(livePopup.popup_interrupted_reason, undefined, 'live popup is not interrupted');
+  const liveSnap = await host.request({ op: 'snapshot', tab_id: livePopup.tab_id, generation: liveState.generation, observed_by: 'agent:a' });
+  assert.equal(liveSnap.opener_lost_on_restart, undefined);
+  assert.equal(liveSnap.popup_interrupted_reason, undefined);
+
+  // (a) Cold restart of the kernel browser: saved tabs restore by URL without window.opener.
+  await host.save();
+  pages.delete('oauth-popup');
+  await host.stop({ recovering: true });
+  for (let n = 0; n < 100; n++) { try { await host.request({ op: 'state' }); break; } catch { await new Promise(r => setTimeout(r, 50)); } }
+  const afterRestart = await host.request({ op: 'state' });
+  const restoredOpener = afterRestart.tabs.find(tab => tab.tab_id === opened.tab_id);
+  const restoredPopup = afterRestart.tabs.find(tab => tab.tab_id === livePopup.tab_id);
+  assert.ok(restoredOpener, 'opener tab survives cold restart');
+  assert.equal(restoredOpener.opener_lost_on_restart, undefined, 'opener tab itself is not interrupted');
+  assert.ok(restoredPopup, 'popup tab is still listed for attribution');
+  assert.equal(restoredPopup.opener_tab_id, opened.tab_id, 'restored popup still names its opener');
+  assert.equal(restoredPopup.opener_lost_on_restart, true, 'restored popup records that window.opener was lost on cold restart');
+  assert.match(restoredPopup.popup_interrupted_reason ?? '', /interrupted by a restart/i);
+  assert.match(restoredPopup.popup_interrupted_reason ?? '', /start the sign-in again/i);
+
+  const restoredSnap = await host.request({ op: 'snapshot', tab_id: restoredPopup.tab_id, generation: afterRestart.generation, observed_by: 'agent:a' });
+  assert.equal(restoredSnap.opener_lost_on_restart, true);
+  assert.equal(restoredSnap.opener_tab_id, opened.tab_id);
+  assert.match(restoredSnap.popup_interrupted_reason ?? '', /interrupted by a restart/i);
+  assert.match(restoredSnap.popup_interrupted_reason ?? '', /start the sign-in again/i);
+
+  // (b) Closing the broken restored popup and re-opening from the opener clears the interrupted state.
+  await host.request({ op: 'close', tab_id: restoredPopup.tab_id, generation: afterRestart.generation });
+  assert.equal(host.restoredOpeners.has(restoredPopup.tab_id), false, 'closing the interrupted popup clears its restored opener entry');
+  const freshOpenerTarget = host.tabs.get(opened.tab_id).target_id;
+  pages.set('oauth-popup-retry', { url: 'https://accounts.google.com/o/oauth2/auth?retry=1', opener_target_id: freshOpenerTarget });
+  const retriedState = await host.request({ op: 'state' });
+  const freshPopup = retriedState.tabs.find(tab => tab.url === 'https://accounts.google.com/o/oauth2/auth?retry=1');
+  assert.ok(freshPopup, 're-opened popup is listed');
+  assert.equal(freshPopup.opener_tab_id, opened.tab_id);
+  assert.equal(freshPopup.opener_lost_on_restart, undefined, 'fresh popup has a live window.opener');
+  assert.equal(freshPopup.popup_interrupted_reason, undefined, 'fresh popup is not marked interrupted');
+}));
