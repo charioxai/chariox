@@ -443,7 +443,7 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
                 .agent(&request.agent_id)
         }
         LocalDaemonRequest::GetAgentSettings(request) => {
-            let mut metadata = LocalRequestMetadata::new("agent.settings.read", Normal);
+            let mut metadata = LocalRequestMetadata::new("agent.settings.read", Interactive);
             if let Some(session_id) = &request.session_id {
                 metadata = metadata.session(session_id);
             }

@@ -17,6 +17,7 @@ import { failureOf, lostInFlight, lostConnectionFailure } from "./kernel-command
 export { failureOf, lostConnectionFailure } from "./kernel-command-failure.js"
 
 const DEFAULT_TIMEOUT_SECONDS = 30
+const PROBE_TIMEOUT_SECONDS = 5
 const CONNECT_OPERATION = "connect kernel websocket"
 
 export function reportFailure(error: unknown, kernel: string | null = null): void {
@@ -25,9 +26,9 @@ export function reportFailure(error: unknown, kernel: string | null = null): voi
   process.exitCode = exitCodeFor(failure.code)
 }
 
-export async function probeKernel(socket: string | undefined): Promise<unknown> {
+export async function probeKernel(socket: string | undefined, timeoutSeconds = PROBE_TIMEOUT_SECONDS): Promise<unknown> {
   const client = kernelUnixClient(socket)
-  try { return await client.send({ ListGatewayKernels: {} }) } finally { await client.close() }
+  try { return await sendWithin(client.send({ ListGatewayKernels: {} }), timeoutSeconds) } finally { await client.close() }
 }
 
 export function parseRequestBody(text: string): Record<string, unknown> {
@@ -89,7 +90,10 @@ export async function withKernel<T>(
       // Normalize transport loss before a streaming command attaches its resume
       // cursors; an outer catch would lose those details or the IPC error type.
       if (!lostInFlight(error)) throw error
-      throw lostConnectionFailure(await probeKernel(options.socket).then(() => null, probeError => probeError))
+      throw lostConnectionFailure(
+        await probeKernel(options.socket, Math.min(options.timeoutSeconds, PROBE_TIMEOUT_SECONDS))
+          .then(() => null, probeError => probeError),
+      )
     }))
   } finally { await client.close() }
 }
