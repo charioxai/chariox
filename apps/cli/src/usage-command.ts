@@ -29,7 +29,7 @@ export async function runUsageRequest(
   const { AgentSettings: { agent } } = await send({
     GetAgentSettings: {
       session_id: flag("--session"),
-      agent: target === "self" ? undefined : target,
+      agent: target,
     },
   }) as { AgentSettings: { agent: ResolvedAgent } }
   const response = await send({

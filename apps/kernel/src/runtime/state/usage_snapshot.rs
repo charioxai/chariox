@@ -97,43 +97,52 @@ impl KernelRuntimeState {
             .agent_model_usage(session.id(), agent.id())?;
         let now_ms = crate::session::unix_epoch_ms();
         let owner_user_id = self.provider_account_authority_owner_user_id(session.owner_user_id());
-        let profile_ref = run
-            .as_ref()
-            .map(|r| r.account_profile())
-            .or_else(|| agent.account_profile());
-        let resolved_profile = profile_ref.and_then(|profile| {
-            self.owned
-                .provider_account_profiles
-                .get(&owner_user_id, agent.provider(), profile)
-                .ok()
-        });
-        let account_profile_id = resolved_profile
-            .as_ref()
-            .map(|p| p.profile_id.as_str())
-            .or(profile_ref);
-        let account_label = resolved_profile.as_ref().map(|p| p.label.as_str());
-        if let Some(profile) = resolved_profile.as_ref() {
-            let _ = self
-                .owned
-                .operational_history_store
-                .record_account_usage_snapshot(&profile.usage);
-        }
         let agent_turns = self
             .owned
             .operational_history_store
             .agent_usage_turn_records(session.id(), agent.id())?;
-        let (account_turns, samples) = match account_profile_id {
-            Some(pid) => (
-                self.owned
-                    .operational_history_store
-                    .account_usage_turn_records(agent.provider(), pid)
-                    .unwrap_or_default(),
-                self.owned
-                    .operational_history_store
-                    .account_usage_samples(pid)
-                    .unwrap_or_default(),
-            ),
-            None => (Vec::new(), Vec::new()),
+        let recorded_profile = agent_turns
+            .iter()
+            .rev()
+            .find_map(|turn| turn.account_profile.as_deref());
+        let explicit_profile_ref = run
+            .as_ref()
+            .map(|r| r.account_profile())
+            .or_else(|| agent.account_profile())
+            .or(recorded_profile);
+        let resolved_profile = self
+            .owned
+            .provider_account_profiles
+            .get(
+                &owner_user_id,
+                agent.provider(),
+                explicit_profile_ref.unwrap_or("default"),
+            )
+            .ok();
+        let account_profile_id = resolved_profile
+            .as_ref()
+            .map(|p| p.profile_id.as_str())
+            .or(explicit_profile_ref);
+        let account_label = resolved_profile.as_ref().map(|p| p.label.as_str());
+        let rolling_meter = resolved_profile.as_ref().and_then(|profile| {
+            crate::history::usage_rates::primary_rolling_meter(&profile.usage, now_ms)
+        });
+        let (account_turns, samples) = match (account_profile_id, rolling_meter) {
+            (Some(pid), Some(meter)) => {
+                let (window_start_ms, _) =
+                    crate::history::usage_rates::current_window_bounds(meter, now_ms);
+                (
+                    self.owned
+                        .operational_history_store
+                        .account_usage_turn_records(agent.provider(), pid, Some(window_start_ms))
+                        .unwrap_or_default(),
+                    self.owned
+                        .operational_history_store
+                        .account_usage_samples(&owner_user_id, agent.provider(), pid)
+                        .unwrap_or_default(),
+                )
+            }
+            _ => (Vec::new(), Vec::new()),
         };
         let consumption = crate::history::usage_rates::compute_agent_consumption(
             session.id(),

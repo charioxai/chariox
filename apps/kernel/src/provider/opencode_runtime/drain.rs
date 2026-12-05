@@ -462,7 +462,7 @@ pub(in crate::provider) fn drain_opencode_events(
                     resolved_model_source,
                     resolved_variant,
                     resolved_usage_tokens_total,
-                    model_usage: state.active_prompt_model_usage(),
+                    model_usage: state.take_changed_prompt_model_usage(prompt_completed),
                 });
             }
         };
@@ -621,7 +621,7 @@ pub(in crate::provider) fn drain_opencode_events(
         resolved_model_source,
         resolved_variant,
         resolved_usage_tokens_total,
-        model_usage: state.active_prompt_model_usage(),
+        model_usage: state.take_changed_prompt_model_usage(prompt_completed),
     })
 }
 

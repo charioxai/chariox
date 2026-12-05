@@ -37,7 +37,32 @@ test("chariox usage without agent reads provider usage accounts and summaries", 
   assert.equal("accounts" in result && result.accounts[0]?.summary?.percent_per_hour, 6)
 })
 
-test("chariox usage self and <agent> resolve agent and read AgentUsageSnapshot", async () => {
+test("chariox usage self sends string agent target and reads AgentUsageSnapshot", async () => {
+  const sentJson: string[] = []
+  const result = await runUsageRequest(parseArguments("usage", ["self"]), async body => {
+    sentJson.push(JSON.stringify(body))
+    if ("GetAgentSettings" in (body as Record<string, unknown>)) {
+      return { AgentSettings: { agent: { id: "agent-self", session_id: "room-self", agent_ref: "self-ref", alias: "Self" } } }
+    }
+    return {
+      AgentUsageSnapshot: {
+        snapshot: {
+          session_id: "room-self",
+          agent_id: "agent-self",
+          route: { target: "mac", target_kernel_id: "k1" },
+          models: [],
+        },
+      },
+    }
+  })
+  assert.deepEqual(sentJson.map(raw => JSON.parse(raw)), [
+    { GetAgentSettings: { agent: "self" } },
+    { GetAgentUsageSnapshot: { session_id: "room-self", agent_id: "agent-self" } },
+  ])
+  assert.equal("agent" in result && result.agent.id, "agent-self")
+})
+
+test("chariox usage <agent> resolves agent and reads AgentUsageSnapshot", async () => {
   const sent: unknown[] = []
   const result = await runUsageRequest(parseArguments("usage", ["worker-1", "--session", "room-9"]), async body => {
     sent.push(body)

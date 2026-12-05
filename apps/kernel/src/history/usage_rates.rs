@@ -188,7 +188,7 @@ fn turn_weights(turns: &[&UsageTurnRecord]) -> Vec<u128> {
         .collect()
 }
 
-fn current_window_bounds(meter: &ProviderAccountUsageMeter, now_ms: u64) -> (u64, u64) {
+pub(crate) fn current_window_bounds(meter: &ProviderAccountUsageMeter, now_ms: u64) -> (u64, u64) {
     let duration_ms = meter
         .window_duration_minutes
         .map(|minutes| minutes.saturating_mul(60_000))
@@ -241,7 +241,10 @@ fn attribute_subscription_percent(
 ) -> (Option<f64>, Option<f64>) {
     let (window_start_ms, window_end_ms) = current_window_bounds(meter, now_ms);
     let points = samples_in_window(meter, samples, window_start_ms, window_end_ms);
-    if points.is_empty() {
+    if points.len() < 2 {
+        if meter.used_percent.is_some_and(|pct| pct <= 0.0) {
+            return (Some(0.0), Some(0.0));
+        }
         return (None, None);
     }
     let window_turns: Vec<&UsageTurnRecord> = account_turns
@@ -282,21 +285,8 @@ fn attribute_subscription_percent(
         }
     };
 
-    // Initial segment before the first observed sample in this window.
-    let (first_ts, first_pct) = points[0];
-    let pre_first: Vec<&UsageTurnRecord> = window_turns
-        .iter()
-        .copied()
-        .filter(|turn| turn.recorded_at_ms <= first_ts)
-        .collect();
-    // Only attribute the first sample's level if turns were actually recorded before it.
-    // If an account was already at 40% before this kernel ran any turns, pre_first is empty,
-    // so only deltas observed *after* the baseline are attributed to agents.
-    if !pre_first.is_empty() && first_pct > 0.0 {
-        apportion(first_pct, &pre_first);
-    }
-
-    // Consecutive observed meter intervals.
+    // Only attribute observed positive deltas between consecutive meter samples so pre-existing
+    // usage from before our first observation is never blamed on Chariox agents.
     for pair in points.windows(2) {
         let (t0, p0) = pair[0];
         let (t1, p1) = pair[1];
@@ -335,7 +325,7 @@ fn attribute_subscription_percent(
     }
 
     let cap = meter.used_percent.unwrap_or(100.0).clamp(0.0, 100.0);
-    let capped_total = total_agent_pct.clamp(0.0, cap.max(total_agent_pct.min(100.0)));
+    let capped_total = total_agent_pct.clamp(0.0, cap);
     let capped_recent = recent_agent_pct.clamp(0.0, capped_total);
     (Some(round2(capped_total)), Some(capped_recent))
 }
@@ -364,26 +354,20 @@ pub(crate) fn compute_account_summary(
             let delta = (p1 - p0).max(0.0);
             let span_hours = (t1.saturating_sub(t0).max(MIN_RATE_SPAN_MS) as f64) / 3_600_000.0;
             Some(round2(delta / span_hours))
-        } else if let Some(used_pct) = meter.used_percent {
-            if used_pct > 0.0 && !account_turns.is_empty() {
-                let window_turns: Vec<UsageTurnRecord> = account_turns
-                    .iter()
-                    .filter(|turn| {
-                        turn.recorded_at_ms >= window_start_ms
-                            && turn.recorded_at_ms <= window_end_ms
-                    })
-                    .cloned()
-                    .collect();
-                if window_turns.is_empty() {
-                    Some(0.0)
-                } else {
-                    let span_hours = effective_span_hours(&window_turns, None, now_ms);
-                    Some(round2(used_pct / span_hours))
-                }
+        } else if points.len() >= 2 {
+            let (t0, p0) = points[points.len() - 2];
+            let (t1, p1) = points[points.len() - 1];
+            if t1 >= recent_start_ms {
+                let delta = (p1 - p0).max(0.0);
+                let span_hours = (t1.saturating_sub(t0).max(MIN_RATE_SPAN_MS) as f64) / 3_600_000.0;
+                Some(round2(delta / span_hours))
             } else {
                 Some(0.0)
             }
+        } else if meter.used_percent.is_some_and(|pct| pct <= 0.0) {
+            Some(0.0)
         } else {
+            // Fewer than two observed samples cannot separate a pre-existing baseline from burn.
             None
         };
 
@@ -680,5 +664,74 @@ mod tests {
         );
         assert_eq!(summary.total_tokens, 60_000);
         assert_eq!(summary.tokens_per_hour, 120_000);
+    }
+
+    #[test]
+    fn single_sample_baseline_omits_rate_and_does_not_blame_agent_for_preexisting_usage() {
+        let t0 = 1_700_000_000_000u64;
+        let resets = t0 + 4 * 3_600_000;
+        let now = t0 + 2 * 60_000;
+        // Account already had 40% used before Chariox observed any baseline; one turn ran 2m ago.
+        let usage = sub_usage(40.0, now, resets);
+        let turns = vec![turn(
+            "agent-a",
+            t0 + 60_000,
+            10_000,
+            1_000,
+            Some(100_000_000),
+        )];
+
+        let account = compute_account_summary(&usage, &turns, &[], now).unwrap();
+        assert_eq!(account.unit_kind, UsageUnitKind::Subscription);
+        assert_eq!(account.used_percent, Some(40.0));
+        assert_eq!(account.percent_per_hour, None);
+
+        let agent = compute_agent_consumption(
+            "room-1",
+            "agent-a",
+            Some(t0),
+            Some("sub-1"),
+            Some("Work"),
+            Some(&usage),
+            &turns,
+            &turns,
+            &[],
+            now,
+        )
+        .unwrap();
+        assert_eq!(agent.unit_kind, UsageUnitKind::Subscription);
+        assert_eq!(agent.window_percent, None);
+        assert_eq!(agent.window_percent_per_hour, None);
+        assert_eq!(agent.total_tokens, 11_000);
+    }
+
+    #[test]
+    fn multi_hour_two_sample_delta_uses_actual_elapsed_hours_not_one_hour_clamp() {
+        let t0 = 1_700_000_000_000u64;
+        let now = t0 + 4 * 3_600_000;
+        let resets = t0 + 5 * 3_600_000;
+        let usage = sub_usage(60.0, now, resets);
+        let samples = vec![
+            AccountMeterSample {
+                meter_id: "session_5h".into(),
+                observed_at_ms: t0,
+                resets_at_ms: Some(resets),
+                window_duration_minutes: Some(300),
+                used_percent: Some(20.0),
+                used_amount: None,
+                unit: Some("percent".into()),
+            },
+            AccountMeterSample {
+                meter_id: "session_5h".into(),
+                observed_at_ms: now,
+                resets_at_ms: Some(resets),
+                window_duration_minutes: Some(300),
+                used_percent: Some(60.0),
+                used_amount: None,
+                unit: Some("percent".into()),
+            },
+        ];
+        let account = compute_account_summary(&usage, &[], &samples, now).unwrap();
+        assert_eq!(account.percent_per_hour, Some(10.0));
     }
 }

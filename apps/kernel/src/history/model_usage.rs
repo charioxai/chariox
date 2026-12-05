@@ -42,6 +42,8 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), DaemonError> {
                 PRIMARY KEY (session_id, agent_id, provider_session_id, model)
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS history_account_usage_samples (
+                owner_user_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
                 profile_id TEXT NOT NULL,
                 meter_id TEXT NOT NULL,
                 observed_at_ms INTEGER NOT NULL,
@@ -50,7 +52,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), DaemonError> {
                 used_percent REAL,
                 used_amount REAL,
                 unit TEXT,
-                PRIMARY KEY (profile_id, meter_id, observed_at_ms)
+                PRIMARY KEY (owner_user_id, provider, profile_id, meter_id, observed_at_ms)
             ) WITHOUT ROWID;",
         )
         .map_err(|error| operational_history_error("create model usage table", error))?;
@@ -86,6 +88,55 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), DaemonError> {
                 [],
             )
             .map_err(|error| operational_history_error("add recorded_at_ms column", error))?;
+    }
+    connection
+        .execute(
+            "CREATE INDEX IF NOT EXISTS idx_history_model_usage_account_time
+             ON history_model_usage (provider, account_profile, recorded_at_ms)",
+            [],
+        )
+        .map_err(|error| operational_history_error("index model usage by account", error))?;
+    let mut sample_columns = Vec::new();
+    {
+        let mut stmt = connection
+            .prepare("PRAGMA table_info(history_account_usage_samples)")
+            .map_err(|error| {
+                operational_history_error("inspect account usage sample columns", error)
+            })?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|error| {
+                operational_history_error("read account usage sample columns", error)
+            })?;
+        for column in rows {
+            sample_columns.push(column.map_err(|error| {
+                operational_history_error("decode account usage sample column", error)
+            })?);
+        }
+    }
+    if !sample_columns.iter().any(|name| name == "owner_user_id")
+        || !sample_columns.iter().any(|name| name == "provider")
+    {
+        connection
+            .execute_batch(
+                "DROP TABLE history_account_usage_samples;
+                 CREATE TABLE history_account_usage_samples (
+                     owner_user_id TEXT NOT NULL,
+                     provider TEXT NOT NULL,
+                     profile_id TEXT NOT NULL,
+                     meter_id TEXT NOT NULL,
+                     observed_at_ms INTEGER NOT NULL,
+                     resets_at_ms INTEGER,
+                     window_duration_minutes INTEGER,
+                     used_percent REAL,
+                     used_amount REAL,
+                     unit TEXT,
+                     PRIMARY KEY (owner_user_id, provider, profile_id, meter_id, observed_at_ms)
+                 ) WITHOUT ROWID;",
+            )
+            .map_err(|error| {
+                operational_history_error("recreate account usage samples table", error)
+            })?;
     }
     Ok(())
 }
@@ -417,6 +468,7 @@ impl OperationalHistoryStore {
 
     pub(crate) fn record_account_usage_snapshot(
         &self,
+        owner_user_id: &str,
         snapshot: &ProviderAccountUsageSnapshot,
     ) -> Result<(), DaemonError> {
         if snapshot.meters.is_empty() {
@@ -455,16 +507,19 @@ impl OperationalHistoryStore {
             transaction
                 .execute(
                     "INSERT INTO history_account_usage_samples (
-                         profile_id, meter_id, observed_at_ms, resets_at_ms,
-                         window_duration_minutes, used_percent, used_amount, unit
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-                     ON CONFLICT (profile_id, meter_id, observed_at_ms) DO UPDATE SET
+                         owner_user_id, provider, profile_id, meter_id, observed_at_ms,
+                         resets_at_ms, window_duration_minutes, used_percent, used_amount, unit
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                     ON CONFLICT (owner_user_id, provider, profile_id, meter_id, observed_at_ms)
+                     DO UPDATE SET
                          resets_at_ms = excluded.resets_at_ms,
                          window_duration_minutes = excluded.window_duration_minutes,
                          used_percent = excluded.used_percent,
                          used_amount = excluded.used_amount,
                          unit = excluded.unit",
                     params![
+                        owner_user_id,
+                        snapshot.provider,
                         snapshot.profile_id,
                         meter.meter_id,
                         observed,
@@ -514,24 +569,46 @@ impl OperationalHistoryStore {
         &self,
         provider: &str,
         account_profile: &str,
+        since_ms: Option<u64>,
     ) -> Result<Vec<UsageTurnRecord>, DaemonError> {
         let connection = self.lock_read_connection(None)?;
+        let since_i64 = since_ms
+            .map(token_count_for_storage)
+            .transpose()
+            .map_err(|error| {
+                operational_history_error("encode account usage window start", error)
+            })?;
         let result = (|| {
-            let mut query = connection.prepare_cached(
-                "SELECT session_id, agent_id, provider, model, account_profile, recorded_at_ms,
-                        input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens
-                 FROM history_model_usage
-                 WHERE provider = ?1 AND account_profile = ?2
-                 ORDER BY recorded_at_ms, session_id, agent_id, prompt_id, run_id, model",
-            )?;
-            let rows = query.query_map(params![provider, account_profile], read_turn_record)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
+            if let Some(since) = since_i64 {
+                let mut query = connection.prepare_cached(
+                    "SELECT session_id, agent_id, provider, model, account_profile, recorded_at_ms,
+                            input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens
+                     FROM history_model_usage
+                     WHERE provider = ?1 AND account_profile = ?2 AND recorded_at_ms >= ?3
+                     ORDER BY recorded_at_ms, session_id, agent_id, prompt_id, run_id, model",
+                )?;
+                let rows =
+                    query.query_map(params![provider, account_profile, since], read_turn_record)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            } else {
+                let mut query = connection.prepare_cached(
+                    "SELECT session_id, agent_id, provider, model, account_profile, recorded_at_ms,
+                            input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens
+                     FROM history_model_usage
+                     WHERE provider = ?1 AND account_profile = ?2
+                     ORDER BY recorded_at_ms, session_id, agent_id, prompt_id, run_id, model",
+                )?;
+                let rows = query.query_map(params![provider, account_profile], read_turn_record)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            }
         })();
         result.map_err(|error| operational_history_error("read account usage turns", error))
     }
 
     pub(crate) fn account_usage_samples(
         &self,
+        owner_user_id: &str,
+        provider: &str,
         profile_id: &str,
     ) -> Result<Vec<AccountMeterSample>, DaemonError> {
         let connection = self.lock_read_connection(None)?;
@@ -540,10 +617,10 @@ impl OperationalHistoryStore {
                 "SELECT meter_id, observed_at_ms, resets_at_ms, window_duration_minutes,
                         used_percent, used_amount, unit
                  FROM history_account_usage_samples
-                 WHERE profile_id = ?1
+                 WHERE owner_user_id = ?1 AND provider = ?2 AND profile_id = ?3
                  ORDER BY observed_at_ms",
             )?;
-            let rows = query.query_map(params![profile_id], |row| {
+            let rows = query.query_map(params![owner_user_id, provider, profile_id], |row| {
                 let u64_col = |idx: usize| -> rusqlite::Result<u64> {
                     let v: i64 = row.get(idx)?;
                     u64::try_from(v).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(idx, v))

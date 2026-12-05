@@ -65,6 +65,7 @@ pub(crate) struct OpenCodeRuntimeState {
     unmatched_session_error_idle_since: Option<Instant>,
     pub(super) running_tools: super::stuck_tool::RunningTools,
     pub(super) active_prompt_message_usage: BTreeMap<String, crate::provider::ModelTurnUsage>,
+    pub(super) active_prompt_usage_dirty: bool,
 }
 
 impl OpenCodeRuntimeState {
@@ -103,6 +104,7 @@ impl OpenCodeRuntimeState {
             native_approval_origin: None,
             running_tools: super::stuck_tool::RunningTools::new(port),
             active_prompt_message_usage: BTreeMap::new(),
+            active_prompt_usage_dirty: false,
         }
     }
 
@@ -142,6 +144,7 @@ impl OpenCodeRuntimeState {
         self.unmatched_session_error = None;
         self.unmatched_session_error_idle_since = None;
         self.active_prompt_message_usage.clear();
+        self.active_prompt_usage_dirty = false;
     }
 
     pub(in crate::provider) fn note_steer_submitted(&mut self, user_message_id: String) {
@@ -232,6 +235,7 @@ impl OpenCodeRuntimeState {
         self.unmatched_session_error_idle_since = None;
         self.running_tools.clear();
         self.active_prompt_message_usage.clear();
+        self.active_prompt_usage_dirty = false;
         self.last_status = Some("idle".into());
         self.baseline_existing_messages(messages);
     }
@@ -269,29 +273,46 @@ impl OpenCodeRuntimeState {
             return;
         }
         if let Some(usage) = info.model_turn_usage() {
-            self.active_prompt_message_usage
-                .insert(info.id.clone(), usage);
+            if self.active_prompt_message_usage.get(&info.id) != Some(&usage) {
+                self.active_prompt_message_usage
+                    .insert(info.id.clone(), usage);
+                self.active_prompt_usage_dirty = true;
+            }
         }
     }
 
-    pub(super) fn active_prompt_model_usage(&self) -> Vec<crate::provider::ModelTurnUsage> {
-        let mut by_model: BTreeMap<String, crate::provider::ModelTokenCounts> = BTreeMap::new();
-        for usage in self.active_prompt_message_usage.values() {
-            let entry = by_model.entry(usage.model.clone()).or_default();
-            entry.input_tokens = entry.input_tokens.saturating_add(usage.tokens.input_tokens);
-            entry.output_tokens = entry
-                .output_tokens
-                .saturating_add(usage.tokens.output_tokens);
-            entry.cached_input_tokens = entry
-                .cached_input_tokens
-                .saturating_add(usage.tokens.cached_input_tokens);
-            entry.cache_write_input_tokens = entry
-                .cache_write_input_tokens
-                .saturating_add(usage.tokens.cache_write_input_tokens);
+    pub(super) fn take_changed_prompt_model_usage(
+        &mut self,
+        prompt_completed: bool,
+    ) -> Vec<crate::provider::ModelTurnUsage> {
+        let emit = self.active_prompt_usage_dirty
+            || (prompt_completed && !self.active_prompt_message_usage.is_empty());
+        let usage = if emit {
+            let mut by_model: BTreeMap<String, crate::provider::ModelTokenCounts> = BTreeMap::new();
+            for usage in self.active_prompt_message_usage.values() {
+                let entry = by_model.entry(usage.model.clone()).or_default();
+                entry.input_tokens = entry.input_tokens.saturating_add(usage.tokens.input_tokens);
+                entry.output_tokens = entry
+                    .output_tokens
+                    .saturating_add(usage.tokens.output_tokens);
+                entry.cached_input_tokens = entry
+                    .cached_input_tokens
+                    .saturating_add(usage.tokens.cached_input_tokens);
+                entry.cache_write_input_tokens = entry
+                    .cache_write_input_tokens
+                    .saturating_add(usage.tokens.cache_write_input_tokens);
+            }
+            by_model
+                .into_iter()
+                .map(|(model, tokens)| crate::provider::ModelTurnUsage { model, tokens })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.active_prompt_usage_dirty = false;
+        if prompt_completed {
+            self.active_prompt_message_usage.clear();
         }
-        by_model
-            .into_iter()
-            .map(|(model, tokens)| crate::provider::ModelTurnUsage { model, tokens })
-            .collect()
+        usage
     }
 }

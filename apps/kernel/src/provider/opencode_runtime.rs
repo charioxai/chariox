@@ -793,13 +793,24 @@ mod tests {
         state.record_assistant_message_usage(&step2_final);
         state.record_assistant_message_usage(&unrelated);
 
-        let usage = state.active_prompt_model_usage();
+        let usage = state.take_changed_prompt_model_usage(false);
         assert_eq!(usage.len(), 1);
         assert_eq!(usage[0].model, "opencode/big-pickle");
         assert_eq!(usage[0].tokens.input_tokens, 339);
         assert_eq!(usage[0].tokens.output_tokens, 65);
         assert_eq!(usage[0].tokens.cached_input_tokens, 35);
         assert_eq!(usage[0].tokens.cache_write_input_tokens, 4);
+
+        // Unchanged poll emits nothing (avoids redundant SQLite writes per drain tick).
+        state.record_assistant_message_usage(&step2_final);
+        assert!(state.take_changed_prompt_model_usage(false).is_empty());
+
+        // Completion emits final usage once and clears active_prompt_message_usage.
+        let completed = state.take_changed_prompt_model_usage(true);
+        assert_eq!(completed, usage);
+        assert!(state.active_prompt_message_usage.is_empty());
+        assert!(state.take_changed_prompt_model_usage(false).is_empty());
+        assert!(state.take_changed_prompt_model_usage(true).is_empty());
     }
 
     #[test]
