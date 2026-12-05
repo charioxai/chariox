@@ -65,6 +65,14 @@ impl SessionStateStore {
         self.read().get_session(session_id)
     }
 
+    pub(crate) fn get_session_with_active_run_generation(
+        &self,
+        session_id: &str,
+    ) -> Result<(RuntimeSession, u64), DaemonError> {
+        self.read()
+            .get_session_with_active_run_generation(session_id)
+    }
+
     pub(crate) fn session_owner_user_id(&self, session_id: &str) -> Option<String> {
         self.read().session_owner_user_id(session_id)
     }
@@ -722,6 +730,15 @@ impl SessionStateStore {
             .set_active_provider_run(session_id, provider_run_id)
     }
 
+    pub(crate) fn set_active_provider_run_with_generation(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<String>,
+    ) -> Result<(RuntimeSession, u64), DaemonError> {
+        self.write()
+            .set_active_provider_run_with_generation(session_id, provider_run_id)
+    }
+
     pub(crate) fn hand_back_active_provider_run(
         &self,
         session_id: &str,
@@ -737,10 +754,16 @@ impl SessionStateStore {
         session_id: &str,
         run_id: &str,
         named: Option<&str>,
+        expected_generation: u64,
         older_launches: &[String],
     ) -> Result<bool, DaemonError> {
-        self.write()
-            .publish_launched_provider_run(session_id, run_id, named, older_launches)
+        self.write().publish_launched_provider_run(
+            session_id,
+            run_id,
+            named,
+            expected_generation,
+            older_launches,
+        )
     }
 
     pub(crate) fn mirror_agent_prompt_state(

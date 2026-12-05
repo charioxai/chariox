@@ -10,6 +10,10 @@ use super::provider_liveness::clear_active_provider_run_session_pointer;
 pub(crate) struct StartedProviderLaunch {
     pub(crate) run: RuntimeProviderRun,
     pub(crate) previous_active_run_id: Option<String>,
+    /// The session's active-run generation right after this launch made its last change to it
+    /// (or observed it, for a detached launch). Any intervening write — including focusing the
+    /// same run again — advances the generation and invalidates this launch's pending claim.
+    pub(crate) active_run_generation: u64,
     /// A detached launch's Room launches still in their handshake when it started: they are
     /// older, so this launch takes the Room from one of them that went live first.
     pub(crate) older_launches: Vec<String>,
@@ -169,11 +173,14 @@ impl ProviderRunActivationState {
         }
         let provider_credential_env = std::mem::take(&mut request.provider_credential_env);
         let outcome = app.providers.start_run_provider_only(request)?;
-        app.sessions
-            .set_active_provider_run(&session_id, Some(outcome.run().id().to_string()))?;
+        let (_, active_run_generation) = app.sessions.set_active_provider_run_with_generation(
+            &session_id,
+            Some(outcome.run().id().to_string()),
+        )?;
         Ok(StartedProviderLaunch {
             run: outcome.into_run(),
             previous_active_run_id,
+            active_run_generation,
             older_launches: Vec::new(),
             provider_credential_env,
         })
