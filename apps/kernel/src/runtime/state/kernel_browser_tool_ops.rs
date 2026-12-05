@@ -56,10 +56,7 @@ enum ToolCommand {
         input: NodeScroll,
     },
     /// Open a URL with an explicit `new_tab` preference (agent-only; terminal `open` always creates a tab).
-    Open {
-        url: String,
-        new_tab: bool,
-    },
+    Open { url: String, new_tab: bool },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -390,7 +387,8 @@ mod tests {
         assert!(!handles(
             &json!({"command":{"op":"open","url":"https://a.example/login"}})
         ));
-        let explicit = json!({"command":{"op":"open","url":"https://a.example/login","new_tab":true}});
+        let explicit =
+            json!({"command":{"op":"open","url":"https://a.example/login","new_tab":true}});
         assert!(handles(&explicit));
         let sent = params(explicit).unwrap();
         assert_eq!(sent["op"], "open");
@@ -398,7 +396,8 @@ mod tests {
         assert_eq!(sent["new_tab"], true);
         assert_eq!(sent["focused_agent"], true);
 
-        let reuse = json!({"command":{"op":"open","url":"https://a.example/tokens","new_tab":false}});
+        let reuse =
+            json!({"command":{"op":"open","url":"https://a.example/tokens","new_tab":false}});
         assert!(handles(&reuse));
         assert_eq!(params(reuse).unwrap()["new_tab"], false);
 

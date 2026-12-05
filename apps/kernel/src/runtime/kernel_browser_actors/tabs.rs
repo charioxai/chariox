@@ -15,6 +15,27 @@ struct ActiveAgentTabUse {
     in_flight: usize,
 }
 
+/// MP-11 A07: tabs reserved by pending or in-flight claimed owner hand-offs.
+/// `All` is fail-closed when reservation state cannot be verified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HandoffTabReservation {
+    Tabs(BTreeSet<String>),
+    All,
+}
+impl Default for HandoffTabReservation {
+    fn default() -> Self {
+        Self::Tabs(BTreeSet::new())
+    }
+}
+impl HandoffTabReservation {
+    pub(crate) fn blocks(&self, tab: &str) -> bool {
+        match self {
+            Self::Tabs(tabs) => tabs.contains(tab),
+            Self::All => true,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct BrowserTabActivity {
     openers: BTreeMap<String, EnvironmentActor>,
@@ -31,6 +52,8 @@ pub(super) struct BrowserTabActivity {
     activity: Option<Value>,
     /// Tabs a person is asked to act in (an open hand-off card): their agent's native group says so.
     attention: BTreeSet<String>,
+    /// MP-11 A07: tabs reserved by pending or in-flight claimed owner hand-offs.
+    handoff_reserved: HandoffTabReservation,
     /// Row 548: where `openers` are kept, so a rebuilt model (hot reload, restart) still knows whose Tab is whose.
     persist: Option<std::path::PathBuf>,
 }
@@ -295,25 +318,29 @@ impl BrowserTabActivity {
             .get(tab)
             .filter(|actor| actor.kind == EnvironmentActorKind::Agent)
     }
-    /// Row 755: a live tab opened by `actor_id` that satisfies `usable`: prefers the agent's most
-    /// recently used owned tab, falling back to any other owned tab (e.g. after closing the latest).
+    /// Row 755: a live tab opened by `actor_id` that satisfies `usable` and is not reserved by an
+    /// owner hand-off: prefers the agent's most recently used owned tab, falling back to any other
+    /// owned tab (e.g. after closing the latest).
     pub(super) fn reusable_tab(
         &self,
         actor_id: &str,
         usable: impl Fn(&str) -> bool,
     ) -> Option<String> {
+        let can_reuse = |tab: &str| {
+            !self.attention.contains(tab) && !self.handoff_reserved.blocks(tab) && usable(tab)
+        };
         if let Some(tab) = self.last_tab.get(actor_id) {
             if self
                 .openers
                 .get(tab)
                 .is_some_and(|opener| opener.actor_id == actor_id)
-                && usable(tab)
+                && can_reuse(tab)
             {
                 return Some(tab.clone());
             }
         }
         self.openers.iter().find_map(|(tab, opener)| {
-            (opener.actor_id == actor_id && usable(tab)).then(|| tab.clone())
+            (opener.actor_id == actor_id && can_reuse(tab)).then(|| tab.clone())
         })
     }
     /// MP-08/MP-11: the native tab strip groups agent Tabs under the active or opening agent's name.
@@ -345,6 +372,9 @@ impl BrowserTabActivity {
     }
     pub(super) fn set_attention(&mut self, tabs: BTreeSet<String>) {
         self.attention = tabs;
+    }
+    pub(super) fn set_handoff_reserved(&mut self, reserved: HandoffTabReservation) {
+        self.handoff_reserved = reserved;
     }
     pub(super) fn activity(&self) -> Value {
         self.activity.clone().unwrap_or(Value::Null)
