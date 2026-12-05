@@ -356,16 +356,16 @@ impl BargeInDetector {
             }
         }
 
-        let mut frames = input.chunks_exact(VAD_FRAME_BYTES);
-        for frame in &mut frames {
+        let (frames, remainder) = input.as_chunks::<VAD_FRAME_BYTES>();
+        for frame in frames {
             match self.step_frame(frame) {
                 BargeInEvent::SpeechOnset => saw_onset = true,
                 BargeInEvent::SpeechEnded => saw_ended = true,
                 BargeInEvent::Silent | BargeInEvent::Speaking => {}
             }
         }
-        if !frames.remainder().is_empty() {
-            self.pending.extend_from_slice(frames.remainder());
+        if !remainder.is_empty() {
+            self.pending.extend_from_slice(remainder);
         }
 
         if saw_onset {
