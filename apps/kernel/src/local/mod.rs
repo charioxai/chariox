@@ -1,6 +1,7 @@
 pub use api::{
-    AgentContextUsage, AgentExecutionRoute, AgentModelUsage, AgentUsageSnapshot,
-    GetAgentUsageSnapshotRequest, GetProviderUsageSnapshotRequest, ProviderUsageAccount,
+    AccountUsageSummary, AgentConsumptionSummary, AgentContextUsage, AgentExecutionRoute,
+    AgentModelUsage, AgentUsageSnapshot, GetAgentUsageSnapshotRequest,
+    GetProviderUsageSnapshotRequest, ProviderUsageAccount, UsageUnitKind,
 };
 pub use api::{
     AgentTranscriptEntryKind, AgentTranscriptEntryPage, AgentTranscriptEntryStatus,

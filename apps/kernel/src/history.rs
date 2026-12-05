@@ -30,6 +30,7 @@ pub(crate) mod public_history;
 mod range_cache;
 mod remote_lease_context;
 mod session_log;
+pub(crate) mod usage_rates;
 
 pub use operational_archive::HistoryArchiveOutboxItem;
 pub use operational_session::{

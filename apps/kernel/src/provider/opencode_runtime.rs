@@ -733,6 +733,87 @@ mod tests {
     }
 
     #[test]
+    fn active_prompt_model_usage_sums_steps_and_deduplicates_updates_per_message() {
+        use crate::provider::OpenCodeMessageInfo;
+        let (_tx, rx) = mpsc::channel();
+        let mut state = OpenCodeRuntimeState::new(
+            "http://127.0.0.1:0".to_string(),
+            "session-1".to_string(),
+            crate::provider::opencode_client::OpenCodeEventSubscription::for_tests(rx),
+        );
+        state.note_prompt_submitted("msg_user".to_string());
+
+        let step1_partial = serde_json::from_value::<OpenCodeMessageInfo>(json!({
+            "id": "msg_a1",
+            "sessionID": "session-1",
+            "parentID": "msg_user",
+            "role": "assistant",
+            "providerID": "opencode",
+            "modelID": "big-pickle",
+            "tokens": { "input": 50, "output": 10, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+            "time": { "completed": null }
+        }))
+        .unwrap();
+        let step1_final = serde_json::from_value::<OpenCodeMessageInfo>(json!({
+            "id": "msg_a1",
+            "sessionID": "session-1",
+            "parentID": "msg_user",
+            "role": "assistant",
+            "providerID": "opencode",
+            "modelID": "big-pickle",
+            "tokens": { "input": 100, "output": 20, "reasoning": 5, "cache": { "read": 10, "write": 4 } },
+            "time": { "completed": 1 }
+        }))
+        .unwrap();
+        let step2_final = serde_json::from_value::<OpenCodeMessageInfo>(json!({
+            "id": "msg_a2",
+            "sessionID": "session-1",
+            "parentID": "msg_user",
+            "role": "assistant",
+            "providerID": "opencode",
+            "modelID": "big-pickle",
+            "tokens": { "input": 200, "output": 30, "reasoning": 10, "cache": { "read": 25, "write": 0 } },
+            "time": { "completed": 2 }
+        }))
+        .unwrap();
+        let unrelated = serde_json::from_value::<OpenCodeMessageInfo>(json!({
+            "id": "msg_other",
+            "sessionID": "session-1",
+            "parentID": "msg_earlier_user",
+            "role": "assistant",
+            "providerID": "opencode",
+            "modelID": "big-pickle",
+            "tokens": { "input": 999, "output": 999, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+            "time": { "completed": 3 }
+        }))
+        .unwrap();
+
+        state.record_assistant_message_usage(&step1_partial);
+        state.record_assistant_message_usage(&step1_final);
+        state.record_assistant_message_usage(&step2_final);
+        state.record_assistant_message_usage(&unrelated);
+
+        let usage = state.take_changed_prompt_model_usage(false);
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].model, "opencode/big-pickle");
+        assert_eq!(usage[0].tokens.input_tokens, 339);
+        assert_eq!(usage[0].tokens.output_tokens, 65);
+        assert_eq!(usage[0].tokens.cached_input_tokens, 35);
+        assert_eq!(usage[0].tokens.cache_write_input_tokens, 4);
+
+        // Unchanged poll emits nothing (avoids redundant SQLite writes per drain tick).
+        state.record_assistant_message_usage(&step2_final);
+        assert!(state.take_changed_prompt_model_usage(false).is_empty());
+
+        // Completion emits final usage once and clears active_prompt_message_usage.
+        let completed = state.take_changed_prompt_model_usage(true);
+        assert_eq!(completed, usage);
+        assert!(state.active_prompt_message_usage.is_empty());
+        assert!(state.take_changed_prompt_model_usage(false).is_empty());
+        assert!(state.take_changed_prompt_model_usage(true).is_empty());
+    }
+
+    #[test]
     fn terminal_assistant_for_active_prompt_waits_for_idle_before_completion() {
         let (tx, rx) = mpsc::channel();
         let mut state = OpenCodeRuntimeState::new(

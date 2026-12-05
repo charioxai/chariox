@@ -159,3 +159,62 @@ fn agent_profile_turn_end_reports_pending_to_the_cli_and_requesting_agent() {
         assert!(peer.ok, "{peer:?}");
     });
 }
+
+#[test]
+fn row534_agent_reads_own_and_peer_usage_through_room_command() {
+    run_large_stack_async_test(
+        "row534-room-usage",
+        row534_agent_reads_own_and_peer_usage_through_room_command_body,
+    );
+}
+
+async fn row534_agent_reads_own_and_peer_usage_through_room_command_body() {
+    let world = world("row534-room-usage").await;
+    let now = crate::session::unix_epoch_ms();
+    world
+        .app
+        .lock()
+        .await
+        .operational_history_store()
+        .save_model_usage_with_account(
+            &world.room,
+            &world.ids["s"],
+            "p-s",
+            "r-s",
+            "codex",
+            Some("api-key"),
+            now.saturating_sub(10 * 60_000),
+            &[crate::provider::ModelTurnUsage {
+                model: "gpt-6.2-sol".into(),
+                tokens: crate::provider::ModelTokenCounts {
+                    input_tokens: 15_000,
+                    output_tokens: 3_000,
+                    cached_input_tokens: 0,
+                    cache_write_input_tokens: 0,
+                },
+            }],
+        )
+        .unwrap();
+
+    let own = room_command(&world, "b", "agent usage self").await;
+    assert!(own.ok, "{own:?}");
+    assert_eq!(
+        own.payload["response"]["snapshot"]["agent_id"],
+        world.ids["b"]
+    );
+
+    let peer = room_command(&world, "b", "agent usage s").await;
+    assert!(peer.ok, "{peer:?}");
+    assert_eq!(
+        peer.payload["response"]["snapshot"]["agent_id"],
+        world.ids["s"]
+    );
+    assert_eq!(
+        peer.payload["response"]["snapshot"]["consumption"]["total_tokens"],
+        18_000
+    );
+    assert_eq!(
+        peer.payload["response"]["snapshot"]["consumption"]["unit_kind"],
+        "credit"
+    );
+}
