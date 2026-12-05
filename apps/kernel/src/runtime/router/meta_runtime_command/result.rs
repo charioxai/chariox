@@ -239,7 +239,12 @@ fn summarize_meta_command_response(
                 "label": account.label,
                 "auth_state": account.auth_state,
                 "usage": account.usage,
+                "summary": account.summary,
             })).collect::<Vec<_>>(),
+        }),
+        LocalDaemonResponse::AgentUsageSnapshot { snapshot } => serde_json::json!({
+            "type": "AgentUsageSnapshot",
+            "snapshot": snapshot,
         }),
         LocalDaemonResponse::ProviderAccountProfilesListed { profiles, .. } => serde_json::json!({
             "type": "ProviderAccountProfilesListed",

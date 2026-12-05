@@ -2,11 +2,15 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::Deserialize;
 use std::sync::OnceLock;
 
+use crate::account_profile::ProviderAccountUsageSnapshot;
 use crate::error::DaemonError;
 use crate::local::AgentModelUsage;
 use crate::provider::{ModelTokenCounts, ModelTurnUsage};
 
+use super::usage_rates::{AccountMeterSample, UsageTurnRecord};
 use super::{operational_history_error, OperationalHistoryStore};
+
+const ACCOUNT_USAGE_SAMPLE_RETENTION_MS: u64 = 14 * 24 * 60 * 60 * 1_000;
 
 pub(super) fn migrate(connection: &Connection) -> Result<(), DaemonError> {
     connection
@@ -22,6 +26,8 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), DaemonError> {
                 output_tokens INTEGER NOT NULL,
                 cached_input_tokens INTEGER NOT NULL,
                 cache_write_input_tokens INTEGER NOT NULL,
+                account_profile TEXT,
+                recorded_at_ms INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (session_id, agent_id, prompt_id, run_id, model)
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS history_claude_model_totals (
@@ -34,9 +40,54 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), DaemonError> {
                 cached_input_tokens INTEGER NOT NULL,
                 cache_write_input_tokens INTEGER NOT NULL,
                 PRIMARY KEY (session_id, agent_id, provider_session_id, model)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS history_account_usage_samples (
+                profile_id TEXT NOT NULL,
+                meter_id TEXT NOT NULL,
+                observed_at_ms INTEGER NOT NULL,
+                resets_at_ms INTEGER,
+                window_duration_minutes INTEGER,
+                used_percent REAL,
+                used_amount REAL,
+                unit TEXT,
+                PRIMARY KEY (profile_id, meter_id, observed_at_ms)
             ) WITHOUT ROWID;",
         )
-        .map_err(|error| operational_history_error("create model usage table", error))
+        .map_err(|error| operational_history_error("create model usage table", error))?;
+
+    let mut columns = Vec::new();
+    {
+        let mut stmt = connection
+            .prepare("PRAGMA table_info(history_model_usage)")
+            .map_err(|error| operational_history_error("inspect model usage columns", error))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|error| operational_history_error("read model usage columns", error))?;
+        for column in rows {
+            columns.push(
+                column.map_err(|error| {
+                    operational_history_error("decode model usage column", error)
+                })?,
+            );
+        }
+    }
+    if !columns.iter().any(|name| name == "account_profile") {
+        connection
+            .execute(
+                "ALTER TABLE history_model_usage ADD COLUMN account_profile TEXT",
+                [],
+            )
+            .map_err(|error| operational_history_error("add account_profile column", error))?;
+    }
+    if !columns.iter().any(|name| name == "recorded_at_ms") {
+        connection
+            .execute(
+                "ALTER TABLE history_model_usage ADD COLUMN recorded_at_ms INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|error| operational_history_error("add recorded_at_ms column", error))?;
+    }
+    Ok(())
 }
 
 fn read_tokens(row: &Row<'_>, first_column: usize) -> rusqlite::Result<ModelTokenCounts> {
@@ -118,11 +169,37 @@ impl OperationalHistoryStore {
         provider: &str,
         usage: &[ModelTurnUsage],
     ) -> Result<(), DaemonError> {
+        self.save_model_usage_with_account(
+            session_id,
+            agent_id,
+            prompt_id,
+            run_id,
+            provider,
+            None,
+            crate::session::unix_epoch_ms(),
+            usage,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_model_usage_with_account(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        run_id: &str,
+        provider: &str,
+        account_profile: Option<&str>,
+        recorded_at_ms: u64,
+        usage: &[ModelTurnUsage],
+    ) -> Result<(), DaemonError> {
         self.save_model_usage_report(
             session_id,
             agent_id,
             prompt_id,
             run_id,
+            account_profile,
+            recorded_at_ms,
             ModelUsageReport::Prompt { provider, usage },
         )
     }
@@ -136,11 +213,37 @@ impl OperationalHistoryStore {
         provider_session_id: &str,
         totals: &[ModelTurnUsage],
     ) -> Result<(), DaemonError> {
+        self.save_claude_model_usage_with_account(
+            session_id,
+            agent_id,
+            prompt_id,
+            run_id,
+            provider_session_id,
+            None,
+            crate::session::unix_epoch_ms(),
+            totals,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_claude_model_usage_with_account(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        run_id: &str,
+        provider_session_id: &str,
+        account_profile: Option<&str>,
+        recorded_at_ms: u64,
+        totals: &[ModelTurnUsage],
+    ) -> Result<(), DaemonError> {
         self.save_model_usage_report(
             session_id,
             agent_id,
             prompt_id,
             run_id,
+            account_profile,
+            recorded_at_ms,
             ModelUsageReport::ClaudeSession {
                 id: provider_session_id,
                 totals,
@@ -148,12 +251,15 @@ impl OperationalHistoryStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn save_model_usage_report(
         &self,
         session_id: &str,
         agent_id: &str,
         prompt_id: &str,
         run_id: &str,
+        account_profile: Option<&str>,
+        recorded_at_ms: u64,
         report: ModelUsageReport<'_>,
     ) -> Result<(), DaemonError> {
         let (provider, usage, native_session) = match report {
@@ -207,12 +313,18 @@ impl OperationalHistoryStore {
             // Poll retries and leased replays may resend an earlier observation.
             transaction
                 .execute(
-                    "INSERT INTO history_model_usage VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                    "INSERT INTO history_model_usage (
+                         session_id, agent_id, prompt_id, run_id, provider, model,
+                         input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens,
+                         account_profile, recorded_at_ms
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                      ON CONFLICT (session_id, agent_id, prompt_id, run_id, model) DO UPDATE SET
                          input_tokens = excluded.input_tokens,
                          output_tokens = excluded.output_tokens,
                          cached_input_tokens = excluded.cached_input_tokens,
-                         cache_write_input_tokens = excluded.cache_write_input_tokens
+                         cache_write_input_tokens = excluded.cache_write_input_tokens,
+                         account_profile = COALESCE(excluded.account_profile, account_profile),
+                         recorded_at_ms = CASE WHEN recorded_at_ms = 0 THEN excluded.recorded_at_ms ELSE recorded_at_ms END
                      WHERE excluded.input_tokens >= input_tokens
                        AND excluded.output_tokens >= output_tokens
                        AND excluded.cached_input_tokens >= cached_input_tokens
@@ -231,7 +343,9 @@ impl OperationalHistoryStore {
                         count(tokens.input_tokens)?,
                         count(tokens.output_tokens)?,
                         count(tokens.cached_input_tokens)?,
-                        count(tokens.cache_write_input_tokens)?
+                        count(tokens.cache_write_input_tokens)?,
+                        account_profile,
+                        count(recorded_at_ms)?,
                     ],
                 )
                 .map_err(|error| operational_history_error("record model usage", error))?;
@@ -300,6 +414,182 @@ impl OperationalHistoryStore {
         })();
         result.map_err(|error| operational_history_error("read agent model usage", error))
     }
+
+    pub(crate) fn record_account_usage_snapshot(
+        &self,
+        snapshot: &ProviderAccountUsageSnapshot,
+    ) -> Result<(), DaemonError> {
+        if snapshot.meters.is_empty() {
+            return Ok(());
+        }
+        let mut connection =
+            self.connection
+                .lock()
+                .map_err(|error| DaemonError::SessionHistoryFailed {
+                    session_id: None,
+                    operation: "lock account usage samples",
+                    message: error.to_string(),
+                })?;
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| {
+                operational_history_error("begin account usage sample write", error)
+            })?;
+        let cutoff =
+            crate::session::unix_epoch_ms().saturating_sub(ACCOUNT_USAGE_SAMPLE_RETENTION_MS);
+        for meter in &snapshot.meters {
+            let observed = token_count_for_storage(meter.observed_at_ms)
+                .map_err(|error| operational_history_error("encode meter timestamp", error))?;
+            let resets = meter
+                .resets_at_ms
+                .map(token_count_for_storage)
+                .transpose()
+                .map_err(|error| {
+                    operational_history_error("encode meter reset timestamp", error)
+                })?;
+            let window = meter
+                .window_duration_minutes
+                .map(token_count_for_storage)
+                .transpose()
+                .map_err(|error| operational_history_error("encode meter window", error))?;
+            transaction
+                .execute(
+                    "INSERT INTO history_account_usage_samples (
+                         profile_id, meter_id, observed_at_ms, resets_at_ms,
+                         window_duration_minutes, used_percent, used_amount, unit
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                     ON CONFLICT (profile_id, meter_id, observed_at_ms) DO UPDATE SET
+                         resets_at_ms = excluded.resets_at_ms,
+                         window_duration_minutes = excluded.window_duration_minutes,
+                         used_percent = excluded.used_percent,
+                         used_amount = excluded.used_amount,
+                         unit = excluded.unit",
+                    params![
+                        snapshot.profile_id,
+                        meter.meter_id,
+                        observed,
+                        resets,
+                        window,
+                        meter.used_percent,
+                        meter.used,
+                        meter.unit,
+                    ],
+                )
+                .map_err(|error| operational_history_error("record account usage sample", error))?;
+        }
+        let cutoff_i64 = token_count_for_storage(cutoff)
+            .map_err(|error| operational_history_error("encode sample cutoff", error))?;
+        transaction
+            .execute(
+                "DELETE FROM history_account_usage_samples WHERE observed_at_ms < ?1",
+                params![cutoff_i64],
+            )
+            .map_err(|error| operational_history_error("prune account usage samples", error))?;
+        transaction
+            .commit()
+            .map_err(|error| operational_history_error("commit account usage samples", error))
+    }
+
+    pub(crate) fn agent_usage_turn_records(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<Vec<UsageTurnRecord>, DaemonError> {
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let result = (|| {
+            let mut query = connection.prepare_cached(
+                "SELECT session_id, agent_id, provider, model, account_profile, recorded_at_ms,
+                        input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens
+                 FROM history_model_usage
+                 WHERE session_id = ?1 AND agent_id = ?2
+                 ORDER BY recorded_at_ms, prompt_id, run_id, model",
+            )?;
+            let rows = query.query_map(params![session_id, agent_id], read_turn_record)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })();
+        result.map_err(|error| operational_history_error("read agent usage turns", error))
+    }
+
+    pub(crate) fn account_usage_turn_records(
+        &self,
+        provider: &str,
+        account_profile: &str,
+    ) -> Result<Vec<UsageTurnRecord>, DaemonError> {
+        let connection = self.lock_read_connection(None)?;
+        let result = (|| {
+            let mut query = connection.prepare_cached(
+                "SELECT session_id, agent_id, provider, model, account_profile, recorded_at_ms,
+                        input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens
+                 FROM history_model_usage
+                 WHERE provider = ?1 AND account_profile = ?2
+                 ORDER BY recorded_at_ms, session_id, agent_id, prompt_id, run_id, model",
+            )?;
+            let rows = query.query_map(params![provider, account_profile], read_turn_record)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })();
+        result.map_err(|error| operational_history_error("read account usage turns", error))
+    }
+
+    pub(crate) fn account_usage_samples(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<AccountMeterSample>, DaemonError> {
+        let connection = self.lock_read_connection(None)?;
+        let result = (|| {
+            let mut query = connection.prepare_cached(
+                "SELECT meter_id, observed_at_ms, resets_at_ms, window_duration_minutes,
+                        used_percent, used_amount, unit
+                 FROM history_account_usage_samples
+                 WHERE profile_id = ?1
+                 ORDER BY observed_at_ms",
+            )?;
+            let rows = query.query_map(params![profile_id], |row| {
+                let u64_col = |idx: usize| -> rusqlite::Result<u64> {
+                    let v: i64 = row.get(idx)?;
+                    u64::try_from(v).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(idx, v))
+                };
+                let opt_u64 = |idx: usize| -> rusqlite::Result<Option<u64>> {
+                    row.get::<_, Option<i64>>(idx)?
+                        .map(|v| {
+                            u64::try_from(v)
+                                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(idx, v))
+                        })
+                        .transpose()
+                };
+                Ok(AccountMeterSample {
+                    meter_id: row.get(0)?,
+                    observed_at_ms: u64_col(1)?,
+                    resets_at_ms: opt_u64(2)?,
+                    window_duration_minutes: opt_u64(3)?,
+                    used_percent: row.get(4)?,
+                    used_amount: row.get(5)?,
+                    unit: row.get(6)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })();
+        result.map_err(|error| operational_history_error("read account usage samples", error))
+    }
+}
+
+fn read_turn_record(row: &Row<'_>) -> rusqlite::Result<UsageTurnRecord> {
+    let provider: String = row.get(2)?;
+    let model: String = row.get(3)?;
+    let recorded_raw: i64 = row.get(5)?;
+    let recorded_at_ms = u64::try_from(recorded_raw)
+        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(5, recorded_raw))?;
+    let tokens = read_tokens(row, 6)?;
+    let cost_nanodollars = model_cost(&provider, &model, tokens);
+    Ok(UsageTurnRecord {
+        session_id: row.get(0)?,
+        agent_id: row.get(1)?,
+        provider,
+        model,
+        account_profile: row.get(4)?,
+        recorded_at_ms,
+        tokens,
+        cost_nanodollars,
+    })
 }
 
 #[derive(Deserialize)]

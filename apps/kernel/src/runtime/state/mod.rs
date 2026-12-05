@@ -1655,6 +1655,10 @@ impl KernelRuntimeState {
         &self.owned.provider_account_profiles
     }
 
+    pub(crate) fn operational_history_store(&self) -> &crate::history::OperationalHistoryStore {
+        &self.owned.operational_history_store
+    }
+
     pub(crate) fn provider_account_authority_owner_user_id(
         &self,
         runtime_owner_user_id: &str,

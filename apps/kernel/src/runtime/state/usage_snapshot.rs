@@ -95,6 +95,58 @@ impl KernelRuntimeState {
             .owned
             .operational_history_store
             .agent_model_usage(session.id(), agent.id())?;
+        let now_ms = crate::session::unix_epoch_ms();
+        let owner_user_id = self.provider_account_authority_owner_user_id(session.owner_user_id());
+        let profile_ref = run
+            .as_ref()
+            .map(|r| r.account_profile())
+            .or_else(|| agent.account_profile());
+        let resolved_profile = profile_ref.and_then(|profile| {
+            self.owned
+                .provider_account_profiles
+                .get(&owner_user_id, agent.provider(), profile)
+                .ok()
+        });
+        let account_profile_id = resolved_profile
+            .as_ref()
+            .map(|p| p.profile_id.as_str())
+            .or(profile_ref);
+        let account_label = resolved_profile.as_ref().map(|p| p.label.as_str());
+        if let Some(profile) = resolved_profile.as_ref() {
+            let _ = self
+                .owned
+                .operational_history_store
+                .record_account_usage_snapshot(&profile.usage);
+        }
+        let agent_turns = self
+            .owned
+            .operational_history_store
+            .agent_usage_turn_records(session.id(), agent.id())?;
+        let (account_turns, samples) = match account_profile_id {
+            Some(pid) => (
+                self.owned
+                    .operational_history_store
+                    .account_usage_turn_records(agent.provider(), pid)
+                    .unwrap_or_default(),
+                self.owned
+                    .operational_history_store
+                    .account_usage_samples(pid)
+                    .unwrap_or_default(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        let consumption = crate::history::usage_rates::compute_agent_consumption(
+            session.id(),
+            agent.id(),
+            Some(agent.created_at_ms()),
+            account_profile_id,
+            account_label,
+            resolved_profile.as_ref().map(|p| &p.usage),
+            &agent_turns,
+            &account_turns,
+            &samples,
+            now_ms,
+        );
         Ok(LocalDaemonResponse::AgentUsageSnapshot {
             snapshot: AgentUsageSnapshot {
                 session_id: request.session_id,
@@ -102,6 +154,7 @@ impl KernelRuntimeState {
                 context,
                 route,
                 models,
+                consumption,
             },
         })
     }

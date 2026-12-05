@@ -47,7 +47,24 @@ pub(crate) async fn execute_provider_account_request(
     let runtime_for_checks = runtime_state.clone();
     let response = tokio::task::spawn_blocking(move || match request {
         LocalDaemonRequest::GetProviderUsageSnapshot(_) => {
-            let accounts = registry.usage_accounts(&owner_user_id, &config.host_machine_id)?;
+            let mut accounts = registry.usage_accounts(&owner_user_id, &config.host_machine_id)?;
+            let history = runtime_for_checks.operational_history_store();
+            let now_ms = crate::session::unix_epoch_ms();
+            for account in &mut accounts {
+                let _ = history.record_account_usage_snapshot(&account.usage);
+                let turns = history
+                    .account_usage_turn_records(&account.provider, &account.profile_id)
+                    .unwrap_or_default();
+                let samples = history
+                    .account_usage_samples(&account.profile_id)
+                    .unwrap_or_default();
+                account.summary = crate::history::usage_rates::compute_account_summary(
+                    &account.usage,
+                    &turns,
+                    &samples,
+                    now_ms,
+                );
+            }
             Ok(LocalDaemonResponse::ProviderUsageSnapshot { accounts })
         }
         LocalDaemonRequest::ListProviderAccountProfiles(request) => {

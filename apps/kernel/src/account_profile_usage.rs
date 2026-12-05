@@ -78,6 +78,7 @@ impl ProviderAccountProfileRegistry {
                     auth_state: public.auth_state,
                     services: public.services,
                     usage: public.usage,
+                    summary: None,
                 })
             })
             .collect())

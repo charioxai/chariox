@@ -1420,16 +1420,28 @@ impl<'a> RemoteLeaseRuntime<'a> {
         }
         let matching_completions = deduplicated_completions;
         if let Some((prompt, adapter)) = active_prompt.as_ref().zip(worker_adapter.as_deref()) {
+            let account_profile = self
+                .app
+                .agents()
+                .get_agent(agent_id)
+                .ok()
+                .and_then(|agent| agent.account_profile().map(str::to_string));
             for completion in &matching_completions {
                 if completion.home_prompt_id.as_deref() == Some(prompt.id()) {
-                    if let Err(error) = self.app.operational_history_store().save_model_usage(
-                        session_id,
-                        agent_id,
-                        prompt.id(),
-                        &projected_provider_run_id,
-                        adapter,
-                        &completion.model_usage,
-                    ) {
+                    if let Err(error) = self
+                        .app
+                        .operational_history_store()
+                        .save_model_usage_with_account(
+                            session_id,
+                            agent_id,
+                            prompt.id(),
+                            &projected_provider_run_id,
+                            adapter,
+                            account_profile.as_deref(),
+                            completion.completed_at_ms,
+                            &completion.model_usage,
+                        )
+                    {
                         tracing::warn!(session_id, agent_id, %error, "could not record leased model usage");
                     }
                 }

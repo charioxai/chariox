@@ -579,3 +579,214 @@ fn claude_model_usage_replays_do_not_rewind_the_session_baseline() {
         );
     });
 }
+
+#[test]
+fn row534_subscription_agent_and_account_summary_report_percent_burn_rate_and_tokens() {
+    use crate::account_profile::{
+        ProviderAccountUsageAvailability, ProviderAccountUsageMeter, ProviderAccountUsageMeterKind,
+        ProviderAccountUsageMeterScope, ProviderAccountUsageMeterState,
+        ProviderAccountUsageSnapshot,
+    };
+    use crate::provider::{ModelTokenCounts, ModelTurnUsage};
+
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("usage-row534-sub");
+    let harness = LocalRouterTestHarness::new();
+    let now = crate::session::unix_epoch_ms();
+    let t0 = now.saturating_sub(30 * 60_000);
+    let resets = now + 4 * 3_600_000;
+    let profile = harness.with_app_mut(|app| {
+        let profile = app
+            .provider_account_profile_registry()
+            .create_managed(crate::session::DEFAULT_LOCAL_USER_ID, "claude", "Pro Sub")
+            .unwrap();
+        let sample = |pct: f64, at: u64| ProviderAccountUsageSnapshot {
+            profile_id: profile.profile_id.clone(),
+            provider: "claude".into(),
+            availability: ProviderAccountUsageAvailability::Available,
+            meters: vec![ProviderAccountUsageMeter {
+                meter_id: "session_5h".into(),
+                label: "5-hour window".into(),
+                service_id: None,
+                kind: ProviderAccountUsageMeterKind::RollingLimit,
+                scope: ProviderAccountUsageMeterScope::Account,
+                used_percent: Some(pct),
+                used: None,
+                remaining: None,
+                total: None,
+                unit: Some("percent".into()),
+                window_duration_minutes: Some(300),
+                resets_at_ms: Some(resets),
+                state: ProviderAccountUsageMeterState::Healthy,
+                source: "claude.native_usage".into(),
+                observed_at_ms: at,
+            }],
+            observed_at_ms: Some(at),
+            source: "claude.native_usage".into(),
+            management_url: None,
+        };
+        app.operational_history_store()
+            .record_account_usage_snapshot(&sample(10.0, t0))
+            .unwrap();
+        app.provider_account_profile_registry()
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &profile.profile_id,
+                sample(18.0, now),
+            )
+            .unwrap();
+        profile
+    });
+
+    let (session, agent) = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        _ => panic!("expected session"),
+    };
+    harness.with_app_mut(|app| {
+        app.agents_mut()
+            .set_agent_runtime_profile_with_account_profile(
+                agent.id(),
+                "claude",
+                Some("claude-sonnet-5-5".into()),
+                None,
+                Some(profile.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+        app.operational_history_store()
+            .save_model_usage_with_account(
+                session.id(),
+                agent.id(),
+                "p1",
+                "r1",
+                "claude",
+                Some(&profile.profile_id),
+                t0 + 10 * 60_000,
+                &[ModelTurnUsage {
+                    model: "claude-sonnet-5-5".into(),
+                    tokens: ModelTokenCounts {
+                        input_tokens: 40_000,
+                        output_tokens: 4_000,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    },
+                }],
+            )
+            .unwrap();
+    });
+
+    let agent_resp = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetAgentUsageSnapshot(
+                crate::local::GetAgentUsageSnapshotRequest {
+                    session_id: session.id().into(),
+                    agent_id: agent.id().into(),
+                },
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    let consumption = &agent_resp["AgentUsageSnapshot"]["snapshot"]["consumption"];
+    assert_eq!(consumption["unit_kind"], "subscription");
+    assert_eq!(consumption["window_percent"], 8.0);
+    assert!(consumption["window_percent_per_hour"].as_f64().unwrap() > 0.0);
+    assert_eq!(consumption["total_tokens"], 44_000);
+    assert!(consumption["tokens_per_hour"].as_u64().unwrap() > 0);
+
+    let acct_resp = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetProviderUsageSnapshot(
+                crate::local::GetProviderUsageSnapshotRequest {},
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    let acct = acct_resp["ProviderUsageSnapshot"]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["profile_id"] == profile.profile_id)
+        .unwrap();
+    assert_eq!(acct["summary"]["unit_kind"], "subscription");
+    assert_eq!(acct["summary"]["used_percent"], 18.0);
+    assert!(acct["summary"]["percent_per_hour"].as_f64().unwrap() >= 15.0);
+    assert_eq!(acct["summary"]["total_tokens"], 44_000);
+}
+
+#[test]
+fn row534_credit_agent_reports_currency_cost_and_token_rate() {
+    use crate::provider::{ModelTokenCounts, ModelTurnUsage};
+
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("usage-row534-credit");
+    let harness = LocalRouterTestHarness::new();
+    let now = crate::session::unix_epoch_ms();
+    let (session, agent) = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        _ => panic!("expected session"),
+    };
+    harness.with_app_mut(|app| {
+        app.operational_history_store()
+            .save_model_usage_with_account(
+                session.id(),
+                agent.id(),
+                "p1",
+                "r1",
+                "codex",
+                Some("api-key-profile"),
+                now.saturating_sub(15 * 60_000),
+                &[ModelTurnUsage {
+                    model: "gpt-6.2-sol".into(),
+                    tokens: ModelTokenCounts {
+                        input_tokens: 10_000,
+                        output_tokens: 2_000,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    },
+                }],
+            )
+            .unwrap();
+    });
+    let resp = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetAgentUsageSnapshot(
+                crate::local::GetAgentUsageSnapshotRequest {
+                    session_id: session.id().into(),
+                    agent_id: agent.id().into(),
+                },
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    let consumption = &resp["AgentUsageSnapshot"]["snapshot"]["consumption"];
+    assert_eq!(consumption["unit_kind"], "credit");
+    assert_eq!(consumption["currency"], "USD");
+    assert!(
+        consumption["cost_nanodollars"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        consumption["cost_nanodollars_per_hour"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(consumption["total_tokens"], 12_000);
+}
