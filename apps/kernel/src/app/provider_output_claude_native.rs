@@ -230,6 +230,16 @@ pub(crate) trait NativePromptHandoffPolicy: Send + Sync {
 
     /// The run's transcript produced `chunks`: a turn is working on it.
     fn note_turn_work(&self, run_id: &str, active_prompt: Option<&str>);
+
+    /// The provider's Stop is about to complete `prompt`, the turn the run was on. What the turn
+    /// still owes must be durable before its prompt is gone.
+    fn turn_ends_at_stop(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        run_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+    );
 }
 
 pub(crate) struct ProviderOutputClaudeNativeBridge<'a> {
@@ -1336,6 +1346,9 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
             // still has to confirm physical child and tool settlement.
             if prompt.status() == crate::session::PromptStatus::Cancelling {
                 return Ok(());
+            }
+            if let Some(policy) = self.prompt_handoff {
+                policy.turn_ends_at_stop(session_id, agent_id, provider_run_id, &prompt);
             }
             self.app
                 .complete_active_prompt(session_id, agent_id, Some(provider_run_id))?;

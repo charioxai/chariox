@@ -142,15 +142,15 @@ impl KernelRuntimeState {
                 .get_session(&current.room_id)?
                 .owner_user_id()
                 .to_owned();
-            if let Outcome::Task(cancelled) =
-                self.owned
-                    .durable_state_store
-                    .agent_lifecycle(Operation::CancelTaskByAgent {
-                        task: current.task_id.clone(),
-                        owner,
-                        revision: current.revision,
-                    })?
-            {
+            if let Outcome::Task(cancelled) = self.owned.commit_task_cancellation(
+                &current.room_id,
+                &current.agent_id,
+                Operation::CancelTaskByAgent {
+                    task: current.task_id.clone(),
+                    owner,
+                    revision: current.revision,
+                },
+            )? {
                 // The run has ended; stopping what the task still holds is best effort.
                 if let Err(error) = self.cancel_agent_task_resources(&cancelled).await {
                     tracing::warn!(%error, "the resources of a step that needs help were not all stopped");

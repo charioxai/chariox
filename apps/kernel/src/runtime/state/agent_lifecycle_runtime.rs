@@ -429,6 +429,29 @@ impl KernelRuntimeOwnedState {
             )),
         }
     }
+    /// The agent ended this loader turn because the kernel promised to refresh its tools and
+    /// continue the request: the turn's task names that continuation from here on. `None` when
+    /// the turn was promised none.
+    pub(super) fn bind_owed_catalog_continuation(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+        run: &str,
+    ) -> Result<Option<AgentTaskExecution>, DaemonError> {
+        let owed = self
+            .pending_mcp_continuations
+            .write()
+            .get(agent)
+            .is_some_and(|pending| {
+                pending.session_id == room && pending.source_prompt_id.as_deref() == Some(prompt)
+            });
+        if !owed {
+            return Ok(None);
+        }
+        self.prepare_catalog_continuation(room, agent, prompt, run)
+            .map(Some)
+    }
     pub(super) fn settle_agent_task_answered_by(
         &self,
         room: &str,
@@ -455,17 +478,10 @@ impl KernelRuntimeOwnedState {
             }
         }
         if !cancelled {
-            let catalog_handoff = self
-                .pending_mcp_continuations
-                .write()
-                .get(agent)
-                .is_some_and(|pending| {
-                    pending.session_id == room
-                        && pending.source_prompt_id.as_deref() == Some(prompt.id())
-                });
-            if catalog_handoff {
+            if let Some(task) =
+                self.bind_owed_catalog_continuation(room, agent, prompt.id(), run)?
+            {
                 let next_prompt = format!("task-catalog:{}", prompt.id());
-                let task = self.prepare_catalog_continuation(room, agent, prompt.id(), run)?;
                 if task.state == ExecutionState::Blocked
                     || (task.state == ExecutionState::Working
                         && task.pending_prompt_id.as_ref() == Some(&next_prompt))
@@ -1435,6 +1451,25 @@ impl KernelRuntimeState {
             .dispatch_kernel_task_continuation(task, attachment, text, hidden_system_context)
             .await
     }
+    /// Submits again a continuation the task was admitted to (its `prompt_id`) whose prompt the
+    /// Room never recorded: the kernel stopped between the two writes.
+    pub(super) async fn dispatch_admitted_task_continuation(
+        &self,
+        task: &AgentTaskExecution,
+        attachment: &str,
+        text: String,
+        hidden_system_context: Option<String>,
+    ) -> Result<(), DaemonError> {
+        self.as_kernel()
+            .submit_kernel_task_prompt(
+                task,
+                task.prompt_id.clone(),
+                attachment,
+                text,
+                hidden_system_context,
+            )
+            .await
+    }
     /// A continuation that never starts leaves no other trace: this records what
     /// it queues behind (the agent's prompt queue, a turn still running, a
     /// deferred provider reload or MCP continuation) for diagnosing a stall.
@@ -1479,13 +1514,24 @@ impl KernelRuntimeState {
         text: String,
         hidden_system_context: Option<String>,
     ) -> Result<(), DaemonError> {
-        if self.owned.agent_store.get_agent(&task.agent_id)?.archived() {
-            return Ok(());
-        }
         let id = task
             .pending_prompt_id
             .clone()
             .ok_or_else(|| ledger::error("missing durable continuation intent"))?;
+        self.submit_kernel_task_prompt(task, id, attachment, text, hidden_system_context)
+            .await
+    }
+    async fn submit_kernel_task_prompt(
+        &self,
+        task: &AgentTaskExecution,
+        id: String,
+        attachment: &str,
+        text: String,
+        hidden_system_context: Option<String>,
+    ) -> Result<(), DaemonError> {
+        if self.owned.agent_store.get_agent(&task.agent_id)?.archived() {
+            return Ok(());
+        }
         let workflow = self.owned.agent_workflow_task_context(task)?;
         let workflow_attachment = workflow
             .as_ref()

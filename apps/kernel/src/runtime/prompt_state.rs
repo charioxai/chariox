@@ -19,6 +19,17 @@ pub(crate) enum RemotePromptDelivery<'a> {
     Rejected,
 }
 
+/// Row 664: a tool-refresh continuation is the next turn of a task the agent already took on. It
+/// takes the place its loader turn left, so a full queue never refuses it; refused, it would have
+/// nowhere to wait.
+fn continues_catalog_task(prompt: &PromptQueueItem) -> bool {
+    prompt.id().starts_with("task-catalog:")
+        && prompt.durable_operation_id() == Some(prompt.id())
+        && prompt
+            .durable_operation_fingerprint()
+            .is_some_and(|fingerprint| fingerprint.starts_with("task:"))
+}
+
 pub(crate) fn prompt_claims_provider_run(
     prompt: &PromptQueueItem,
     provider_run_id: &str,
@@ -874,7 +885,8 @@ impl PromptStateOwner {
                 owner.next_pending_prompt_id()
             };
             let state = owner.ensure_agent_state(session, &agent_id);
-            if state.queued_prompts.len() >= PROMPT_QUEUE_LIMIT {
+            if state.queued_prompts.len() >= PROMPT_QUEUE_LIMIT && !continues_catalog_task(&prompt)
+            {
                 crate::logging::warn_with_fields(
                     "daemon.prompt_queue",
                     "agent prompt queue overloaded",
@@ -977,6 +989,29 @@ impl PromptStateOwner {
                 .active_prompt
                 .as_ref(),
         )
+    }
+
+    /// Run a synchronous ownership transition while `prompt_id` is in the agent's queue and
+    /// cannot leave it, neither activated nor removed; `None` when it already left the queue.
+    pub(crate) fn with_queued_prompt<R>(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt_id: &str,
+        operation: impl FnOnce() -> Result<R, DaemonError>,
+    ) -> Result<Option<R>, DaemonError> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !owner
+            .ensure_agent_state(session, agent_id)
+            .queued_prompts
+            .iter()
+            .any(|prompt| prompt.id() == prompt_id)
+        {
+            return Ok(None);
+        }
+        operation().map(Some)
     }
 
     pub(crate) fn complete_active_prompt_if_matches(
@@ -1598,6 +1633,7 @@ impl PromptStateOwner {
     /// Opportunistic queue dispatch claims only the head it observed, while idle.
     /// Preparation runs only for the eligible head, under this lock; it must
     /// not reenter the prompt owner. This keeps workspace claims with the winner.
+    /// Preparation answers `false` to leave the head queued for whoever ends it.
     /// Another admission or completion may win between the caller's peek and
     /// this lock; that is deferred work, not a provider initialization failure.
     pub(crate) fn try_activate_next_queued_prompt_for_dispatch(
@@ -1605,7 +1641,7 @@ impl PromptStateOwner {
         session: &RuntimeSession,
         agent_id: &str,
         expected_prompt_id: &str,
-        prepare: impl FnOnce(&PromptQueueItem) -> Result<(), DaemonError>,
+        prepare: impl FnOnce(&PromptQueueItem) -> Result<bool, DaemonError>,
     ) -> Result<Option<PromptQueueItem>, DaemonError> {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
@@ -1630,7 +1666,9 @@ impl PromptStateOwner {
             .front()
             .expect("eligible head checked above");
         validate_prompt_target_agent("activate queued prompt", agent_id, front)?;
-        prepare(front)?;
+        if !prepare(front)? {
+            return Ok(None);
+        }
         Self::activate_owned_queued_prompt(state, agent_id, Some(expected_prompt_id))
     }
 
@@ -2673,6 +2711,63 @@ mod tests {
         );
     }
 
+    /// Row 664: a tool-refresh continuation is the next turn of a task the agent already took
+    /// on. A full queue still takes it; a new request is still refused.
+    #[test]
+    fn row664_a_full_queue_still_takes_a_catalog_continuation() {
+        let owner = PromptStateOwner::default();
+        let session = RuntimeSession::new(
+            "session-1",
+            crate::session::ProjectId::test(),
+            None,
+            "workspace-1",
+            "worktree-1",
+            "machine-1",
+            "daemon-1",
+        );
+        for index in 0..PROMPT_QUEUE_LIMIT {
+            owner
+                .submit_prepared_prompt(
+                    &session,
+                    PromptQueueItem::new(
+                        format!("prompt-{index}"),
+                        "attachment-1",
+                        "agent-1",
+                        "queued",
+                        PromptStatus::Queued,
+                    ),
+                    true,
+                )
+                .expect("prompt should fit while under queue limit");
+        }
+        let continuation = PromptQueueItem::new(
+            "task-catalog:prompt-loader",
+            "attachment-1",
+            "agent-1",
+            "open example.com in my browser",
+            PromptStatus::Queued,
+        )
+        .with_durable_operation("task-catalog:prompt-loader", "task:prompt-loader:2");
+        let outcome = owner
+            .submit_prepared_prompt(&session, continuation, true)
+            .expect("the continuation takes its place");
+        assert!(matches!(outcome, PromptSubmissionOutcome::Queued { .. }));
+        let error = owner
+            .submit_prepared_prompt(
+                &session,
+                PromptQueueItem::new(
+                    "prompt-overflow",
+                    "attachment-1",
+                    "agent-1",
+                    "overflow",
+                    PromptStatus::Queued,
+                ),
+                true,
+            )
+            .expect_err("a new request is still refused");
+        assert!(error.to_string().contains("agent prompt queue overloaded"));
+    }
+
     #[test]
     fn durable_submission_replay_does_not_duplicate_active_or_queued_prompts() {
         let owner = PromptStateOwner::default();
@@ -2851,7 +2946,7 @@ mod tests {
                 &session,
                 "agent-1",
                 &queued_ids[0],
-                |_| Ok(()),
+                |_| Ok(true),
             )
             .expect("busy is ordinary contention")
             .is_none());
@@ -2876,7 +2971,7 @@ mod tests {
                 &session,
                 "agent-1",
                 &queued_ids[0],
-                |_| Ok(()),
+                |_| Ok(true),
             )
             .expect("consumed head is ordinary contention")
             .is_none());
@@ -2892,7 +2987,7 @@ mod tests {
                 &session,
                 "agent-1",
                 &queued_ids[1],
-                |_| Ok(()),
+                |_| Ok(true),
             )
             .expect("current idle head can progress")
             .expect("second queued turn");

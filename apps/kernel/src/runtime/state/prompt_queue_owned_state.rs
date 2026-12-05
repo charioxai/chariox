@@ -5,6 +5,19 @@
 
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once on a queued activation's thread after it read whether the head's task was
+    /// cancelled, before it activates the head.
+    pub(super) static AFTER_QUEUED_TURN_TASK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+    /// Runs once on a Stop's thread after it stopped the workflow node of the task's queued turn,
+    /// before it removes the turn.
+    pub(super) static AFTER_TASK_QUEUED_WORKFLOW_STOP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+    /// Runs once on the owner's manual queue cancellation after it found the entry cancellable,
+    /// before it withdraws the entry's task.
+    pub(super) static AFTER_MANUAL_QUEUE_CANCEL_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
 #[derive(Clone)]
 pub(super) struct RemoteQueuedPromptSteerPreparation {
     pub(super) remote_execution: crate::agent::RemoteAgentBinding,
@@ -229,27 +242,45 @@ impl KernelRuntimeOwnedState {
         operation: &'static str,
         action: &str,
     ) -> Result<(), DaemonError> {
-        let (_, queued_prompts) = self.prompt_state_owner.state_parts(session, agent_id);
-        let prompt = queued_prompts
-            .iter()
-            .find(|prompt| prompt.id() == prompt_id)
-            .ok_or_else(|| DaemonError::LocalTransport {
-                operation,
-                message: format!(
-                    "queued prompt `{prompt_id}` was not found for agent `{agent_id}`"
-                ),
-            })?;
+        let prompt = self.queued_prompt(session, agent_id, prompt_id, operation)?;
         if prompt.workflow_run_id().is_some() {
             return Err(DaemonError::LocalTransport {
                 operation,
                 message: format!("workflow queued prompts cannot be {action} manually"),
             });
         }
+        Self::ensure_no_remote_steer_in_flight(&prompt, operation)
+    }
+
+    fn queued_prompt(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        prompt_id: &str,
+        operation: &'static str,
+    ) -> Result<crate::session::PromptQueueItem, DaemonError> {
+        let (_, queued_prompts) = self.prompt_state_owner.state_parts(session, agent_id);
+        queued_prompts
+            .into_iter()
+            .find(|prompt| prompt.id() == prompt_id)
+            .ok_or_else(|| DaemonError::LocalTransport {
+                operation,
+                message: format!(
+                    "queued prompt `{prompt_id}` was not found for agent `{agent_id}`"
+                ),
+            })
+    }
+
+    fn ensure_no_remote_steer_in_flight(
+        prompt: &crate::session::PromptQueueItem,
+        operation: &'static str,
+    ) -> Result<(), DaemonError> {
         if prompt.remote_steer_reserved() {
             return Err(DaemonError::LocalTransport {
                 operation,
                 message: format!(
-                    "queued prompt `{prompt_id}` already has an in-flight remote steer"
+                    "queued prompt `{}` already has an in-flight remote steer",
+                    prompt.id()
                 ),
             });
         }
@@ -839,9 +870,22 @@ impl KernelRuntimeOwnedState {
                 agent_id,
                 next_prompt.id(),
                 |prompt| {
+                    // A cancellation ends the task, under this lock, before it removes the
+                    // task's queued turn; a promotion in between leaves the turn to it.
+                    let cancelled =
+                        self.queued_turn_task_is_cancelled(session_id, agent_id, prompt.id())?;
+                    #[cfg(test)]
+                    AFTER_QUEUED_TURN_TASK_READ.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().take() {
+                            hook();
+                        }
+                    });
+                    if cancelled {
+                        return Ok(false);
+                    }
                     acquired_workflow_claim =
                         self.ensure_workflow_prompt_workspace_claim(session_id, prompt)?;
-                    Ok(())
+                    Ok(true)
                 },
             );
         let started_next = match started_next {
@@ -2060,18 +2104,101 @@ impl KernelRuntimeOwnedState {
             "cancel queued prompt",
             "cancelled",
         )?;
-        let mut prompt = self
-            .prompt_state_owner
-            .remove_queued_prompt(&session, agent_id, prompt_id)
+        #[cfg(test)]
+        AFTER_MANUAL_QUEUE_CANCEL_CHECK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        // Queued activation decides under the prompt owner whether the entry's task lets it
+        // start; withdrawing the task there while the entry is still queued, either readiness
+        // already started the entry, which is then no queued entry to cancel and keeps its task,
+        // or it reads the task Cancelled and leaves the entry for its removal below.
+        self.prompt_state_owner
+            .with_queued_prompt(&session, agent_id, prompt_id, || {
+                self.withdraw_queued_catalog_continuation(session_id, agent_id, prompt_id)
+            })?;
+        self.end_cancelled_queued_prompt(&session, agent_id, attachment_id, prompt_id)
+    }
+
+    /// The owner cancelled the task that `prompt_id` continues: its exact queue entry leaves with
+    /// it, a workflow node's included, since the task's owner is the one cancelling. Other workflow
+    /// prompts stay out of reach of a manual cancellation. The entry's source attachment may be a
+    /// workflow run's or a client that left; the task's cancellation already checked the caller.
+    pub(super) fn cancel_task_queued_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        attachment_id: &str,
+        prompt_id: &str,
+    ) -> Result<(), DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        // Readiness drops the queued turns of a workflow that no longer runs, this one's as soon
+        // as its node stops below: a turn already gone has ended with its task.
+        let (_, queued_prompts) = self.prompt_state_owner.state_parts(&session, agent_id);
+        let Some(prompt) = queued_prompts
+            .into_iter()
+            .find(|prompt| prompt.id() == prompt_id)
+        else {
+            return Ok(());
+        };
+        Self::ensure_no_remote_steer_in_flight(&prompt, "cancel queued prompt")?;
+        // As an active turn's cancellation does, the workflow node it runs for stops and
+        // releases its workspace claim while the prompt is still there to match.
+        self.workflow_cancel_prompt(session_id, &prompt)?;
+        #[cfg(test)]
+        AFTER_TASK_QUEUED_WORKFLOW_STOP.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        if self
+            .remove_cancelled_queued_prompt(&session, agent_id, attachment_id, prompt_id)?
+            .is_some()
+        {
+            self.session_snapshot(session_id)?;
+        }
+        Ok(())
+    }
+
+    fn end_cancelled_queued_prompt(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        attachment_id: &str,
+        prompt_id: &str,
+    ) -> Result<crate::app::KernelQueuedPromptCancellation, DaemonError> {
+        let prompt = self
+            .remove_cancelled_queued_prompt(session, agent_id, attachment_id, prompt_id)?
             .ok_or_else(|| DaemonError::LocalTransport {
                 operation: "cancel queued prompt",
                 message: format!(
                     "queued prompt `{prompt_id}` was not found for agent `{agent_id}`"
                 ),
             })?;
+        let session = self.session_snapshot(session.id())?;
+        Ok(crate::app::KernelQueuedPromptCancellation { prompt, session })
+    }
+
+    /// Removes `prompt_id` from the agent's queue as cancelled and tells the Room's other
+    /// attachments; `None` when it already left the queue.
+    fn remove_cancelled_queued_prompt(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        attachment_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<crate::session::PromptQueueItem>, DaemonError> {
+        let session_id = session.id();
+        let Some(mut prompt) = self
+            .prompt_state_owner
+            .remove_queued_prompt(session, agent_id, prompt_id)
+        else {
+            return Ok(None);
+        };
         prompt.set_status(crate::session::PromptStatus::Cancelled);
         let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
+            self.prompt_state_owner.state_parts(session, agent_id);
         self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
         self.record_notice(
             session_id,
@@ -2084,8 +2211,7 @@ impl KernelRuntimeOwnedState {
                 agent_id
             ),
         );
-        let session = self.session_snapshot(session_id)?;
-        Ok(crate::app::KernelQueuedPromptCancellation { prompt, session })
+        Ok(Some(prompt))
     }
 
     /// A queued prompt whose Vault unlock timed out, was declined or was cancelled cannot start

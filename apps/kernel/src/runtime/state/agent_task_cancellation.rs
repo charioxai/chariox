@@ -3,7 +3,29 @@ use super::*;
 use crate::durable_state::agent_lifecycle::{
     AgentTaskExecution, ExecutionState, Operation, Outcome,
 };
+#[cfg(test)]
+thread_local! {
+    /// Runs once on a Stop's thread after it found the agent's work parked, before it cancels it.
+    pub(super) static AFTER_PARKED_STOP_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
 impl KernelRuntimeOwnedState {
+    /// Commits `cancellation`, which ends a task of `room`'s `agent`, under the prompt-owner
+    /// lock queued activation decides in: the task's queued turn either started first, and is
+    /// then the task's active turn for the canceller to end, or readiness reads the task
+    /// Cancelled and leaves the turn queued for the canceller to remove.
+    pub(super) fn commit_task_cancellation(
+        &self,
+        room: &str,
+        agent: &str,
+        cancellation: Operation,
+    ) -> Result<Outcome, DaemonError> {
+        let session = self.session_store.get_session(room)?;
+        self.prompt_state_owner
+            .with_active_prompt(&session, agent, |_| {
+                self.durable_state_store.agent_lifecycle(cancellation)
+            })
+    }
+
     /// A01-S01: removed queued prompts never reached a provider. A wake or
     /// message one carried goes back to the inbox as a refused attempt: a
     /// terminal task then expires it and a live receiver gets it later, so it
@@ -204,6 +226,12 @@ impl KernelRuntimeState {
         if parked.is_empty() {
             return Ok(None);
         }
+        #[cfg(test)]
+        AFTER_PARKED_STOP_CHECK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         // An agent that wakes on events leaves one parked task per wait; Stop ends them all.
         let owner: String = session.owner_user_id().into();
         let mut last = None;
@@ -225,7 +253,8 @@ impl KernelRuntimeState {
                 .cancel_initiator(&request.attachment_id)
                 .cancel_task(task.task_id, owner.clone(), task.revision);
             let Outcome::Task(cancelled) =
-                self.owned.durable_state_store.agent_lifecycle(cancel)?
+                self.owned
+                    .commit_task_cancellation(session.id(), agent, cancel)?
             else {
                 unreachable!()
             };
@@ -311,7 +340,7 @@ impl KernelRuntimeState {
                 for prompt in queued.iter().filter(|p| {
                     p.id() == task.prompt_id || task.pending_prompt_id.as_deref() == Some(p.id())
                 }) {
-                    if let Err(error) = self.owned.cancel_queued_prompt(
+                    if let Err(error) = self.owned.cancel_task_queued_prompt(
                         &task.room_id,
                         &task.agent_id,
                         prompt.source_attachment_id(),
