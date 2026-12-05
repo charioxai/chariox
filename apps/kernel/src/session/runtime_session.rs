@@ -888,6 +888,13 @@ impl RuntimeSession {
         self.prompt_runtime.queued_prompts_for_agent(agent_id)
     }
 
+    pub fn has_prompt_work_for_agent(&self, agent_id: &str) -> bool {
+        self.active_prompt_for_agent(agent_id).is_some()
+            || self
+                .queued_prompts_for_agent(agent_id)
+                .is_some_and(|queued| !queued.is_empty())
+    }
+
     pub(crate) fn mirror_agent_prompt_state(
         &mut self,
         agent_id: &str,

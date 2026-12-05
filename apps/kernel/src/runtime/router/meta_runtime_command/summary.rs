@@ -10,6 +10,15 @@ pub(super) fn summarize_meta_agent(agent: &crate::agent::AgentInstance) -> serde
     })
 }
 
+/// An agent in a list: hidden agents say so.
+pub(super) fn summarize_listed_agent(agent: &crate::agent::AgentInstance) -> serde_json::Value {
+    let mut summary = summarize_meta_agent(agent);
+    if agent.hidden() {
+        summary["hidden"] = serde_json::Value::Bool(true);
+    }
+    summary
+}
+
 /// What `agent spawn` answers: the agent, and the options the kernel applied to it, so the
 /// spawner verifies them without a second call. Options nobody gave stay null.
 pub(super) fn summarize_spawned_agent(
