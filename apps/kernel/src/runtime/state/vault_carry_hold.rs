@@ -240,7 +240,9 @@ impl KernelRuntimeState {
                 //   Room ends with the locked refusal instead of waiting indefinitely or taking
                 //   an unrelated hold.
                 let (Some(_), Some(room_id)) = (launch_id, session_id) else {
-                    return Err(super::vault_unlock_request::vault_locked_error());
+                    return Err(super::vault_unlock_request::vault_locked_error_for_path(
+                        &path,
+                    ));
                 };
                 let agent_id = self
                     .vault_prompt_agent(room_id, None, "provider_account_portability")
