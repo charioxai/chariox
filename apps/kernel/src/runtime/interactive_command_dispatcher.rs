@@ -17,6 +17,7 @@ pub(crate) fn is_interactive_command(request: &LocalDaemonRequest) -> bool {
         || matches!(
             request,
             LocalDaemonRequest::RespondToHandoff(_)
+                | LocalDaemonRequest::GetAgentSettings(_)
                 | LocalDaemonRequest::CopyProviderAccountFromKernel(_)
                 | LocalDaemonRequest::GrantAgentExtension(_)
                 | LocalDaemonRequest::MoveAgentToRemote(_)
@@ -80,6 +81,11 @@ pub(crate) fn dispatch_interactive_command<'a>(
         });
     }
     match request {
+        LocalDaemonRequest::GetAgentSettings(request) => {
+            boxed_interactive_handler(move || async move {
+                runtime_state.read_agent_settings(&command_caller_user_id(&command), request)
+            })
+        }
         LocalDaemonRequest::CopyProviderAccountFromKernel(request) => {
             boxed_interactive_handler(move || async move {
                 runtime_state

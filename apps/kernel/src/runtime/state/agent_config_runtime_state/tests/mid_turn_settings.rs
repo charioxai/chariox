@@ -1262,3 +1262,142 @@ async fn clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(
     assert_eq!(agent.effort(), Some("high"));
     drop(discovering);
 }
+
+/// An idle agent that has finished a turn and still holds a live provider run.
+async fn idle_turn_on(provider: &str) -> FailingTurn {
+    let turn = running(failing_turn_on(provider).await).await;
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the initial turn settles");
+    let session = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    assert!(
+        turn.runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &turn.agent_id)
+            .is_none(),
+        "the agent is idle"
+    );
+    assert!(
+        turn.live_run().is_some(),
+        "the idle agent still has a live provider run to retire"
+    );
+    turn
+}
+
+/// Row 814: on a busy kernel provider launches and output hold the app lock. An idle agent with a
+/// live/parked provider run must still apply and persist profile changes (both immediate and
+/// `--at-turn-end`) without blocking on the app lock for PTY retirement.
+#[tokio::test]
+async fn an_idle_agent_profile_change_applies_while_the_app_lock_is_held() {
+    for at_turn_end in [false, true] {
+        let turn = idle_turn_on("claude").await;
+        seed_claude_models(&turn, &["primary-model", NEXT_MODEL]);
+        let mut context = super::super::SettingsContext::person();
+        context.at_turn_end = at_turn_end;
+
+        let held = turn.runtime.app.lock().await;
+        let (agent, applies) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            turn.runtime.update_agent_profile_as(
+                &turn.session_id,
+                &turn.agent_id,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+                Some(NEXT_MODEL.into()),
+                None,
+                None,
+                context,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("idle profile change (at_turn_end={at_turn_end}) stalled behind the app lock")
+        })
+        .expect("idle profile change succeeds while app lock is held");
+        drop(held);
+
+        assert_eq!(applies, crate::local::SettingsApplies::Now);
+        assert_eq!(agent.model(), Some(NEXT_MODEL));
+        assert!(agent.pending_profile().is_none());
+        let stored = turn
+            .runtime
+            .owned
+            .agent_store
+            .get_agent(&turn.agent_id)
+            .unwrap();
+        assert_eq!(stored.model(), Some(NEXT_MODEL));
+    }
+}
+
+/// Row 814: `--at-turn-end` must remain cheap even when the target agent happens to be idle,
+/// refusing immediately while model discovery is still running instead of blocking on it.
+#[tokio::test]
+async fn an_idle_agent_at_turn_end_change_never_waits_for_model_discovery() {
+    crate::test_support::isolated_env_test!();
+    let _claude = crate::test_support::TestClaudeExecutable::new();
+    let turn = idle_turn_on("claude").await;
+    let key = default_account_catalog_key(&turn, "claude");
+    let projection = turn.runtime.owned.provider_catalog_projection.clone();
+    let discovering = projection.lock_load(&key).await;
+
+    let refusal = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL),
+    )
+    .await
+    .expect("idle --at-turn-end must not block on model discovery")
+    .expect_err("no model list is held yet");
+    assert!(
+        refusal.to_string().contains("is still loading"),
+        "{refusal}"
+    );
+    drop(discovering);
+
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let seen = projection.change_sequence();
+            if projection.cached_scoped(&key).is_some() {
+                break;
+            }
+            projection.wait_for_change_after(seen).await;
+        }
+    })
+    .await
+    .expect("background discovery publishes the held model list");
+
+    let (agent, applies) = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL)
+        .await
+        .expect("with the list held, idle --at-turn-end applies immediately");
+    assert_eq!(applies, crate::local::SettingsApplies::Now);
+    assert_eq!(agent.model(), Some(OFFLINE_CLAUDE_MODEL));
+}
+
+/// Row 814: `chariox agent settings set` reads `GetAgentSettings` before sending
+/// `UpdateAgentProfile`. Reading settings must have the same `Interactive` priority so
+/// non-interactive load never starves the CLI path while direct `UpdateAgentProfile` succeeds.
+#[test]
+fn get_agent_settings_uses_interactive_priority() {
+    let request =
+        crate::local::LocalDaemonRequest::GetAgentSettings(crate::local::GetAgentSettingsRequest {
+            session_id: None,
+            agent: "provreg".into(),
+        });
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "settings-priority",
+        None,
+        None,
+        &request,
+    );
+    assert_eq!(
+        command.priority,
+        crate::runtime::command::KernelCommandPriority::Interactive
+    );
+}

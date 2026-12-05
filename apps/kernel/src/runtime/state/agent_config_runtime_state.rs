@@ -1373,12 +1373,17 @@ impl KernelRuntimeState {
                 selections.clone(),
             )?;
             let selections = if original.remote_execution().is_none() {
+                let catalog_wait = if context.at_turn_end {
+                    super::agent_model_resolution::CatalogWait::HeldOnly
+                } else {
+                    super::agent_model_resolution::CatalogWait::Discover
+                };
                 self.resolve_updated_agent_selection(
                     caller_user_id,
                     &original,
                     &target,
                     selections,
-                    super::agent_model_resolution::CatalogWait::Discover,
+                    catalog_wait,
                 )
                 .await?
             } else {
@@ -1401,14 +1406,7 @@ impl KernelRuntimeState {
                 caller_user_id,
                 selections,
             )?;
-            for provider_run_id in update.terminated_run_ids {
-                let (_, process_key) = self
-                    .finish_provider_process_retirement(&provider_run_id)
-                    .await
-                    .unwrap_or((false, None));
-                self.owned
-                    .remove_provider_process_tracking_for_run(&provider_run_id, process_key);
-            }
+            let terminated_run_ids = update.terminated_run_ids;
             let mut agent = update.agent;
             if let Some(remote_update) = update.remote_update {
                 self.confirm_remote_agent_profile(agent_id, &remote_update)
@@ -1431,6 +1429,17 @@ impl KernelRuntimeState {
                 }
             }
             self.invalidate_workflow_copies_after_source_agent_change(session_id, agent_id)?;
+            if !terminated_run_ids.is_empty() {
+                // The run is already ended in provider_store and detached from the session;
+                // retire its PTY off the request path so app-lock contention from other
+                // providers cannot stall an idle agent's profile update.
+                let state = self.clone();
+                tokio::spawn(async move {
+                    state
+                        .remove_terminated_provider_processes(terminated_run_ids)
+                        .await;
+                });
+            }
             Ok(agent)
         }
         .await;
