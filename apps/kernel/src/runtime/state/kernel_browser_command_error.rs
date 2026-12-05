@@ -33,6 +33,7 @@ pub(super) fn public_reason(error: &serde_json::Error) -> String {
         "target",
         "url_contains",
         "timeout_ms",
+        "new_tab",
     ];
     let message = error.to_string();
     for field in FIELDS {

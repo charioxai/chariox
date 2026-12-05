@@ -22,6 +22,8 @@ pub(super) struct BrowserTabActivity {
     active_users: BTreeMap<String, ActiveAgentTabUse>,
     /// Row 952: tabs held by an open browser-region or hand-off card for a specific agent.
     card_holders: BTreeMap<String, EnvironmentActor>,
+    /// Row 755: each agent's most recently opened or acted-on owned tab, for tab reuse.
+    last_tab: BTreeMap<String, String>,
     // MP-08: only controller evidence naming an admitted action can attribute
     // a creation. A persistent opener/document alone says nothing about actor.
     actions: BTreeMap<String, (String, String, EnvironmentActor)>,
@@ -80,6 +82,7 @@ impl BrowserTabActivity {
                 self.openers.retain(|id, _| live(id));
                 self.active_users.retain(|id, _| live(id));
                 self.card_holders.retain(|id, _| live(id));
+                self.last_tab.retain(|_, id| live(id));
                 if self.openers.len() != known {
                     self.save();
                 }
@@ -126,10 +129,20 @@ impl BrowserTabActivity {
             self.save();
         }
         self.touch_agent_use(&actor, tab, Instant::now());
+        if actor.kind == EnvironmentActorKind::Agent {
+            self.last_tab.insert(actor.actor_id.clone(), tab.into());
+        }
         self.acted(&actor, tab);
     }
     pub(super) fn acted(&mut self, actor: &EnvironmentActor, tab: &str) {
         if actor.kind == EnvironmentActorKind::Agent {
+            if self
+                .openers
+                .get(tab)
+                .is_some_and(|opener| opener.actor_id == actor.actor_id)
+            {
+                self.last_tab.insert(actor.actor_id.clone(), tab.into());
+            }
             self.sequence = self.sequence.saturating_add(1);
             self.activity =
                 Some(json!({"sequence":self.sequence,"tab_id":tab,"actor":actor_view(actor)}));
@@ -281,6 +294,27 @@ impl BrowserTabActivity {
         self.card_holders
             .get(tab)
             .filter(|actor| actor.kind == EnvironmentActorKind::Agent)
+    }
+    /// Row 755: a live tab opened by `actor_id` that satisfies `usable`: prefers the agent's most
+    /// recently used owned tab, falling back to any other owned tab (e.g. after closing the latest).
+    pub(super) fn reusable_tab(
+        &self,
+        actor_id: &str,
+        usable: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        if let Some(tab) = self.last_tab.get(actor_id) {
+            if self
+                .openers
+                .get(tab)
+                .is_some_and(|opener| opener.actor_id == actor_id)
+                && usable(tab)
+            {
+                return Some(tab.clone());
+            }
+        }
+        self.openers.iter().find_map(|(tab, opener)| {
+            (opener.actor_id == actor_id && usable(tab)).then(|| tab.clone())
+        })
     }
     /// MP-08/MP-11: the native tab strip groups agent Tabs under the active or opening agent's name.
     pub(super) fn agent_groups(&self, now: Instant) -> Value {

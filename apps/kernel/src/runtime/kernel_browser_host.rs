@@ -745,6 +745,7 @@ impl KernelBrowserHost {
                 )?;
             }
         }
+        let mut reused_tab = None;
         let action = if mutation {
             // Reconcile the SAME supervised browser before ledger admission. Takeover
             // uses only the model lock, so it can cancel while CDP holds the backend.
@@ -772,12 +773,36 @@ impl KernelBrowserHost {
                     .reconcile(&state)?;
             }
             let actor = browser_actor(admission, &params);
+            let new_tab = if method == "host.browser" && params["op"] == "open" {
+                params
+                    .as_object_mut()
+                    .and_then(|object| object.remove("new_tab"))
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             let (id, cancellation) = {
                 // Disconnect/focus retirement takes the same model lock. Either
                 // it removes a registered actor or this check prevents late registration.
                 let mut ledger = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
                 if admission.is_some_and(|admission| admission.revoked_in_actor_lock()) {
                     return Err("MP-11: browser authority revoked".into());
+                }
+                // Row 755: stay in one tab for a task. When an agent calls `open` without
+                // `new_tab: true` and already owns a live non-taken-over tab, navigate that tab
+                // instead of spawning another.
+                if method == "host.browser"
+                    && params["op"] == "open"
+                    && admission.is_some_and(|admission| admission.is_agent())
+                    && !new_tab
+                {
+                    if let Some((tab_id, generation)) = ledger.reusable_agent_tab(&actor.actor_id) {
+                        params["op"] = "navigate".into();
+                        params["tab_id"] = tab_id.clone().into();
+                        params["generation"] = generation.into();
+                        reused_tab = Some(tab_id);
+                    }
                 }
                 if native_chrome_input {
                     ledger.refresh_chrome_input_document(&mut params)?;
@@ -966,6 +991,11 @@ impl KernelBrowserHost {
             if request_params["op"] == "open" {
                 if let Some(tab) = payload["tab_id"].as_str() {
                     ledger.opened_tab(browser_actor(admission, &request_params), tab);
+                }
+            }
+            if let Some(tab_id) = &reused_tab {
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert("tab_id".into(), tab_id.clone().into());
                 }
             }
             ledger.project_tabs(payload);
