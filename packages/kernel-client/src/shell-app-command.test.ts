@@ -298,3 +298,70 @@ test("App inbox CLI carries the consumer's coarse source filter", () => {
   assert.deepEqual(request.CreateAppInboxRoute.connection.filter,{packages:["npm:signalk-server"]})
   assert.equal(inboxRequest(["add","installed","route","upstream_fact","advisory.published","--filter-json","{}"]),null)
 })
+
+test("App account grant CLI supports --auth-kind and repeatable --tcp-endpoint for Mail Vault TCP bindings", async () => {
+  let captured: Record<string, unknown> | undefined
+  const res = await executeAppCommand(
+    [
+      "account", "grant", "app_mail", "acct-alice", "mail-secret", "vault-cred-1",
+      "--allow", "write",
+      "--auth-kind", "secret",
+      "--tcp-endpoint", "imap.fastmail.com:993",
+      "--tcp-endpoint", "smtp.fastmail.com:465",
+    ],
+    {
+      send: async (request) => {
+        captured = request
+        return {
+          AppAccounts: {
+            installation_id: "app_mail",
+            credentials: [],
+            accounts: [
+              {
+                account: "acct-alice",
+                credential: "mail-secret",
+                vault_credential_id: "vault-cred-1",
+                allow: "write",
+                auth_kind: "secret",
+                tcp_endpoints: [
+                  { host: "imap.fastmail.com", port: 993 },
+                  { host: "smtp.fastmail.com", port: 465 },
+                ],
+                vault_binding_id: "vb-1234",
+              },
+            ],
+          },
+        }
+      },
+    },
+  )
+  assert.equal(res.ok, true)
+  assert.deepEqual(captured, {
+    GrantAppAccount: {
+      installation_id: "app_mail",
+      account: "acct-alice",
+      credential: "mail-secret",
+      vault_credential_id: "vault-cred-1",
+      allow: "write",
+      auth_kind: "secret",
+      tcp_endpoints: [
+        { host: "imap.fastmail.com", port: 993 },
+        { host: "smtp.fastmail.com", port: 465 },
+      ],
+    },
+  })
+  assert.match(res.message ?? "", /vb-1234/)
+
+  // Invalid auth-kind or malformed tcp-endpoint must fail cleanly without sending.
+  for (const bad of [
+    ["account", "grant", "app_mail", "acct-alice", "mail-secret", "vault-cred-1", "--auth-kind", "bogus"],
+    ["account", "grant", "app_mail", "acct-alice", "mail-secret", "vault-cred-1", "--tcp-endpoint", "imap.fastmail.com"],
+    ["account", "grant", "app_mail", "acct-alice", "mail-secret", "vault-cred-1", "--tcp-endpoint", "imap.fastmail.com:99999"],
+    ["account", "grant", "app_mail", "acct-alice", "mail-secret", "vault-cred-1", "--tcp-endpoint", ":993"],
+  ]) {
+    let sent = 0
+    const failed = await executeAppCommand(bad, { send: async () => { sent++; return {} } })
+    assert.equal(failed.ok, false)
+    assert.equal(sent, 0)
+  }
+})

@@ -195,9 +195,8 @@ impl AppPackagePreparation {
         .await
     }
 
-    // Retained Node installations and their lifecycle fixtures still use the
-    // existing verifier/store. User installation requests use prepare_portable.
-    #[cfg(test)]
+    // Retained Node installations, built-in Node Apps, and their lifecycle
+    // fixtures use the existing verifier/store. User installation requests use prepare_portable.
     pub(crate) async fn prepare(
         &self,
         trusted_owner: String,

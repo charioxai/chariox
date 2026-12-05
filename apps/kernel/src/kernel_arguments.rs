@@ -6,6 +6,7 @@ pub enum Command {
     Run,
     Help,
     Version,
+    SourceCommit,
     ProtocolVersion,
     HandoverFormat,
     CheckState(Option<PathBuf>),
@@ -39,6 +40,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
     match (first, args.len()) {
         ("--help" | "-h", 1) => Ok(Command::Help),
         ("--version", 1) => Ok(Command::Version),
+        ("--source-commit", 1) => Ok(Command::SourceCommit),
         ("--print-local-daemon-protocol-version", 1) => Ok(Command::ProtocolVersion),
         ("--handover-format", 1) => Ok(Command::HandoverFormat),
         ("--check-state", 1) => Ok(Command::CheckState(None)),
@@ -65,6 +67,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
             "--help"
             | "-h"
             | "--version"
+            | "--source-commit"
             | "--print-local-daemon-protocol-version"
             | "--handover-format",
             _,

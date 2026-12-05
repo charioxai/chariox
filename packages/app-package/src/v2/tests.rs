@@ -1066,7 +1066,7 @@ fn a_standing_declaration_cannot_be_added_in_the_runtime_registration() {
     let mut registered = signed.clone();
     registered.standing = Some(StandingDeclaration {
         class: StandingClass::Merge,
-        repo: "repo".into(),
+        repo: Some("repo".into()),
         account: "account".into(),
     });
     assert!(matches!(

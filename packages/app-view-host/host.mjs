@@ -4,7 +4,7 @@ import { PERMISSIONS, SANDBOX, renderAppDocument } from './document.mjs';
 
 // The host has no conversation data or network connection. Only its embedding
 // client may establish the single private port. App window messages are ignored.
-// The port outlives mounting: it carries the page's backend calls to the client.
+// The port outlives mounting: it carries the page's backend calls and host push events.
 let attached = false;
 addEventListener('message', async event => {
   if (attached || event.source !== parent || event.source === window || event.origin !== location.origin
@@ -17,7 +17,12 @@ addEventListener('message', async event => {
     frame.title = 'App'; frame.sandbox = SANDBOX; frame.allow = PERMISSIONS; frame.referrerPolicy = 'no-referrer';
     frame.srcdoc = await renderAppDocument(source);
     const page = new MessageChannel();
-    relayCalls(page.port1, port);
+    const stopRelay = relayCalls(page.port1, port);
+    addEventListener('pagehide', () => {
+      stopRelay();
+      page.port1.close();
+      port.close();
+    }, { once: true });
     // The page's bootstrap listens before any App script runs, so the load event cannot outrun it.
     frame.addEventListener('load', () => frame.contentWindow.postMessage({ type: 'chariox.app-view.port' }, '*', [page.port2]), { once: true });
     document.body.append(frame);

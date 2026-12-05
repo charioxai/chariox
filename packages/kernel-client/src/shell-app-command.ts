@@ -6,6 +6,7 @@ import {
   removeAppInboxRouteRequest, setAppInboxRoutePausedRequest, pauseAppAutomationRequest, testAppInboxRouteRequest,
   grantAppConnectionRequest, revokeAppConnectionRequest, listAppConnectionsRequest, getAppSetRequest,
   grantAppAccountRequest, revokeAppAccountRequest, listAppAccountsRequest, type AppAccountAllow,
+  type AppAccountAuthKind, type AppAccountEndpoint,
   grantAppStandingRequest, revokeAppStandingRequest, listAppStandingRequest, type AppStandingClass,
   revokeAppFileGrantsRequest, inspectAppViewRequest,
 } from "./ipc-app-requests.js"
@@ -27,8 +28,8 @@ const usage = [
   "       app inbox add <installation-id> <route-id> <event> <source-event-type> [--version <n>] [--connection <generator>/<connection-id>/<scope>] [--filter-json <object>]",
   "       app inbox test <installation-id> <route-id> <occurrence-id> '<json-payload>'",
   "       app connection list <installation-id> | grant <installation-id> <generator>/<connection-id> | revoke <installation-id> <connection-id>",
-  "       app account list <installation-id> | grant <installation-id> <account> <credential> <vault-entry-id> [--allow read|write|destructive] | revoke <installation-id> <account>",
-  "       app standing list <installation-id> | grant <installation-id> <account> <owner/repo> <merge|close|delete_branch|review> [--days <n>|--never] | revoke <installation-id> <standing-id>",
+  "       app account list <installation-id> | grant <installation-id> <account> <credential> <vault-entry-id> [--allow read|write|destructive] [--auth-kind http_bearer|secret|oauth2] [--tcp-endpoint <host:port>...] | revoke <installation-id> <account>",
+  "       app standing list <installation-id> | grant <installation-id> <account> <owner/repo> <merge|close|delete_branch|review|send_message> [--days <n>|--never] | revoke <installation-id> <standing-id>",
   "       app file revoke <installation-id> [<operation-id>]",
 ].join("\n")
 
@@ -117,11 +118,15 @@ export async function executeAppCommand(
     } else return { ok: false, message: usage }
   } else if (action === "account") {
     const [verb, installation, account, credential, entry, ...flags] = rest
-    const allow = flags.length === 0 ? "read" : flags.length === 2 && flags[0] === "--allow" ? flags[1] : undefined
     if (verb === "list" && installation && rest.length === 2) request = listAppAccountsRequest(installation)
     else if (verb === "revoke" && installation && account && rest.length === 3) request = revokeAppAccountRequest(installation, account)
-    else if (verb === "grant" && installation && account && credential && entry && (allow === "read" || allow === "write" || allow === "destructive")) {
-      request = grantAppAccountRequest(installation, account, credential, entry, allow as AppAccountAllow)
+    else if (verb === "grant" && installation && account && credential && entry) {
+      const parsed = parseAccountGrantFlags(flags)
+      if (!parsed) return { ok: false, message: usage }
+      request = grantAppAccountRequest(installation, account, credential, entry, parsed.allow, {
+        ...(parsed.authKind ? { authKind: parsed.authKind } : {}),
+        ...(parsed.tcpEndpoints.length ? { tcpEndpoints: parsed.tcpEndpoints } : {}),
+      })
     } else return { ok: false, message: usage }
   } else if (action === "standing") {
     const [verb, installation, account, repo, standingClass, ...flags] = rest
@@ -130,7 +135,7 @@ export async function executeAppCommand(
     const days = flags.length === 0 ? 30 : flags.length === 2 && flags[0] === "--days" && /^[1-9][0-9]{0,3}$/.test(flags[1]!) ? Number(flags[1]) : flags.length === 1 && flags[0] === "--never" ? null : undefined
     if (verb === "list" && installation && rest.length === 2) request = listAppStandingRequest(installation)
     else if (verb === "revoke" && installation && account && rest.length === 3) request = revokeAppStandingRequest(installation, account)
-    else if (verb === "grant" && installation && account && repo && days !== undefined && (standingClass === "merge" || standingClass === "close" || standingClass === "delete_branch" || standingClass === "review")) {
+    else if (verb === "grant" && installation && account && repo && days !== undefined && (standingClass === "merge" || standingClass === "close" || standingClass === "delete_branch" || standingClass === "review" || standingClass === "send_message")) {
       request = grantAppStandingRequest(installation, account, repo, standingClass as AppStandingClass, days === null ? undefined : Date.now() + days * day)
     } else return { ok: false, message: usage }
   } else if (action === "file" && rest[0] === "revoke" && rest[1] && rest.length <= 3) {
@@ -194,7 +199,13 @@ export async function executeAppCommand(
   if (response.AppAccounts) {
     const data = expect<{ installation_id: string; credentials: AppCredentialSummary[]; accounts: AppAccountSummary[] }>(response, "AppAccounts")
     const wants = data.credentials.map((c) => `${c.credential} · ${c.origin} · ${c.routes} routes up to ${c.safety}`)
-    const bound = data.accounts.map((a) => `${a.account} · ${a.credential} · entry ${a.vault_credential_id} · allows ${a.allow}`)
+    const bound = data.accounts.map((a) => {
+      const extras: string[] = []
+      if (a.auth_kind && a.auth_kind !== "http_bearer") extras.push(a.auth_kind)
+      if (a.tcp_endpoints?.length) extras.push(`tcp ${a.tcp_endpoints.map((ep) => `${ep.host}:${ep.port}`).join(",")}`)
+      if (a.vault_binding_id) extras.push(`binding ${a.vault_binding_id}`)
+      return `${a.account} · ${a.credential} · entry ${a.vault_credential_id} · allows ${a.allow}${extras.length ? ` · ${extras.join(" · ")}` : ""}`
+    })
     return { ok: true, message: [...wants.map((line) => `needs ${line}`), ...bound].join("\n") || "This App declares no credentialed destination.", data }
   }
   if (response.AppStanding) {
@@ -437,4 +448,55 @@ export function formatAppViewInspection(view: AppViewInspection): string {
   lines.push(`State: ${text(JSON.stringify(catalog.state))}`, "Coverage warnings:", ...catalog.warnings.map(warning => `${text(warning.code)}: ${text(warning.message)}`))
   if (!catalog.warnings.length) lines.push("None.")
   return lines.join("\n")
+}
+
+function parseTcpEndpoint(raw: string): AppAccountEndpoint | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  let host = ""
+  let portStr = ""
+  if (trimmed.startsWith("[")) {
+    const close = trimmed.indexOf("]:")
+    if (close <= 1) return null
+    host = trimmed.slice(1, close).trim()
+    portStr = trimmed.slice(close + 2).trim()
+  } else {
+    const colon = trimmed.lastIndexOf(":")
+    if (colon <= 0 || trimmed.indexOf(":") !== colon) return null
+    host = trimmed.slice(0, colon).trim()
+    portStr = trimmed.slice(colon + 1).trim()
+  }
+  if (!host || /\s/.test(host) || !/^[1-9][0-9]{0,4}$/.test(portStr)) return null
+  const port = Number(portStr)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+  return { host, port }
+}
+
+function parseAccountGrantFlags(flags: string[]): {
+  allow: AppAccountAllow
+  authKind?: AppAccountAuthKind
+  tcpEndpoints: AppAccountEndpoint[]
+} | null {
+  let allow: AppAccountAllow = "read"
+  let authKind: AppAccountAuthKind | undefined
+  const tcpEndpoints: AppAccountEndpoint[] = []
+  for (let i = 0; i < flags.length; i += 2) {
+    const flag = flags[i]
+    const value = flags[i + 1]
+    if (!value) return null
+    if (flag === "--allow") {
+      if (value !== "read" && value !== "write" && value !== "destructive") return null
+      allow = value
+    } else if (flag === "--auth-kind") {
+      if (value !== "http_bearer" && value !== "secret" && value !== "oauth2") return null
+      authKind = value
+    } else if (flag === "--tcp-endpoint") {
+      const ep = parseTcpEndpoint(value)
+      if (!ep) return null
+      tcpEndpoints.push(ep)
+    } else {
+      return null
+    }
+  }
+  return { allow, ...(authKind ? { authKind } : {}), tcpEndpoints }
 }

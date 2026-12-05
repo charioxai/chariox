@@ -1,0 +1,117 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dns from 'chariox:app/dns@1.2.0';
+import events from 'chariox:app/events@1.0.0';
+import log from 'chariox:app/log@1.0.0';
+import tcp from 'chariox:app/tcp@1.2.0';
+import { loadUiActionsFromDisk, MailActions } from './actions.mjs';
+import { brokerHttpsFetch } from './broker-transport.mjs';
+import { MailDatabase } from './db.mjs';
+import { MailOutboxService } from './outbox.mjs';
+import { MailSyncEngine } from './sync-engine.mjs';
+
+const BROKER = globalThis[Symbol.for('chariox.app.broker.v1')];
+const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const DATA_DIR = BROKER?.paths?.dataDir || path.join(process.cwd(), 'data');
+
+const db = new MailDatabase(DATA_DIR);
+const uiActions = loadUiActionsFromDisk(APP_ROOT);
+let actions;
+
+const sync = new MailSyncEngine({
+  db,
+  tcp,
+  events,
+  log,
+  onChange: (kind, detail) => actions?.recordChange(kind, detail),
+  onReconnect: () => {
+    outbox.reconcileOutbox({ retryQueued: true, ignoreBackoff: true }).catch((err) => {
+      log.write('debug', 'reconnect outbox reconciliation failed', JSON.stringify({ error: err?.message ?? String(err) }));
+    });
+  },
+});
+
+const outbox = new MailOutboxService({
+  db,
+  tcp,
+  log,
+  onChange: (kind, detail) => actions?.recordChange(kind, detail),
+});
+
+actions = new MailActions({
+  db,
+  sync,
+  outbox,
+  dns,
+  fetchFn: (url, opts) => brokerHttpsFetch(tcp, url, opts),
+  log,
+  uiActions,
+});
+
+export default {
+  tools: {
+    view_actions: () => actions.viewActions(),
+    view_state: () => actions.viewState(),
+    view_changes: (input) => actions.viewChanges(input),
+    view_account: () => actions.viewAccount(),
+    mail_send_preview: (input) => actions.mailSendPreview(input),
+    mail_delete_permanent_preview: (input) => actions.mailDeletePermanentPreview(input),
+    mail_account_register_preview: (input) => actions.mailAccountRegisterPreview(input),
+    mail_account_remove_preview: (input) => actions.mailAccountRemovePreview(input),
+    mail_outbox_reconcile_preview: (input) => actions.mailOutboxReconcilePreview(input),
+    mail_preferences_preview: (input) => actions.mailPreferencesPreview(input),
+    mail_accounts: () => actions.mailAccounts(),
+    mail_account_register: (input) => actions.mailAccountRegister(input),
+    mail_account_remove: (input) => actions.mailAccountRemove(input),
+    mail_folders: (input) => actions.mailFolders(input),
+    mail_sync: (input) => actions.mailSync(input),
+    mail_search: (input) => actions.mailSearch(input),
+    mail_read: (input) => actions.mailRead(input),
+    mail_attachment_stage: (input) => actions.mailAttachmentStage(input),
+    mail_draft: (input) => actions.mailDraft(input),
+    mail_send: (input) => actions.mailSend(input),
+    mail_move: (input) => actions.mailMove(input),
+    mail_flag: (input) => actions.mailFlag(input),
+    mail_label: (input) => actions.mailLabel(input),
+    mail_archive: (input) => actions.mailArchive(input),
+    mail_delete: (input) => actions.mailDelete(input),
+    mail_delete_permanent: (input) => actions.mailDeletePermanent(input),
+    mail_unsubscribe: (input) => actions.mailUnsubscribe(input),
+    mail_setup_discover: (input) => actions.mailSetupDiscover(input),
+    mail_undo: (input) => actions.mailUndo(input),
+    mail_outbox_reconcile: (input) => actions.mailOutboxReconcile(input),
+    mail_preferences: (input) => actions.mailPreferences(input),
+  },
+  events: {},
+  lifecycle: {
+    async startup() {
+      try {
+        db.recoverInterruptedPendingOps();
+      } catch (err) {
+        log.write('warn', 'startup pending_ops recovery failed', JSON.stringify({ error: err?.message ?? String(err) }));
+      }
+      try {
+        await outbox.reconcileOutbox({ retryQueued: true });
+      } catch (err) {
+        log.write('warn', 'startup outbox reconciliation failed', JSON.stringify({ error: err?.message ?? String(err) }));
+      }
+      const accounts = db.listAccounts();
+      for (const acc of accounts) {
+        sync.startIdle(acc.id);
+      }
+      outbox.startAutoReconcile();
+      sync.startPeriodicPoll();
+      return { started: true, accounts: accounts.length };
+    },
+    async health_check() {
+      return { status: 'ok', accounts: db.listAccounts().length };
+    },
+    async shutdown() {
+      outbox.stopAutoReconcile();
+      sync.stopPeriodicPoll();
+      sync.stopAllIdle();
+      db.close();
+      return { stopped: true };
+    },
+  },
+};

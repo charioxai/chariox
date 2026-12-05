@@ -119,7 +119,40 @@ pub struct Capabilities {
     /// Only the App world 1.1.0 has the import that uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceAccess>,
+    /// Kernel-brokered outbound TCP/TLS streams and DNS SRV/MX lookups.
+    /// Requires Node broker contract 1.2.0 (`RequiredFeature::TcpTls`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<TcpAccess>,
 }
+
+/// Outbound TCP/TLS stream and DNS SRV/MX authority declared by a v2 App.
+/// The kernel enforces port allowlists, private/loopback blocking, TLS, and
+/// exact `(protocol, host, port)` Vault credential binding checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TcpAccess {
+    /// Allowed destination TCP ports (sorted, unique, 1..=65535, at most 16).
+    pub allowed_ports: Vec<u16>,
+    /// Whether the App may connect to user-configured/discovered hostnames.
+    #[serde(default)]
+    pub allow_dynamic_hosts: bool,
+    /// Optional DNS SRV prefixes allowed for `dns.resolve_srv` (e.g. `_imaps._tcp`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_srv_prefixes: Vec<String>,
+    /// Require TLS on every stream (either direct TLS or via `tcp.upgrade_tls`).
+    #[serde(default = "default_true")]
+    pub require_tls: bool,
+    /// Allow plaintext greeting followed by `tcp.upgrade_tls` (STARTTLS).
+    #[serde(default)]
+    pub allow_start_tls: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+const MAX_TCP_PORTS: usize = 16;
+const MAX_DNS_SRV_PREFIXES: usize = 16;
 
 /// The git actions an App may take in a worktree. They run as the owner's
 /// account bound to `credential`, whose destination must be GitHub's API: the
@@ -339,6 +372,9 @@ impl Capabilities {
                 ));
             }
         }
+        if let Some(tcp) = &self.tcp {
+            tcp.validate()?;
+        }
         if self.network.len() > 64 {
             return Err(invalid_manifest("too many network destinations"));
         }
@@ -387,6 +423,57 @@ impl Migrations {
         }
         Ok(())
     }
+}
+
+impl TcpAccess {
+    fn validate(&self) -> Result<()> {
+        if self.allowed_ports.is_empty()
+            || self.allowed_ports.len() > MAX_TCP_PORTS
+            || self.allowed_ports.contains(&0)
+            || self.allowed_ports.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(invalid_manifest(
+                "tcp.allowedPorts must be 1 to 16 sorted, unique non-zero ports",
+            ));
+        }
+        if self.dns_srv_prefixes.len() > MAX_DNS_SRV_PREFIXES
+            || !self
+                .dns_srv_prefixes
+                .iter()
+                .all(|prefix| valid_srv_prefix(prefix))
+        {
+            return Err(invalid_manifest(
+                "tcp.dnsSrvPrefixes must contain up to 16 valid _service._proto prefixes",
+            ));
+        }
+        unique(&self.dns_srv_prefixes)?;
+        if !self.require_tls {
+            return Err(invalid_manifest("tcp.requireTls must be true"));
+        }
+        Ok(())
+    }
+}
+
+fn valid_srv_prefix(prefix: &str) -> bool {
+    let mut parts = prefix.split('.');
+    let Some(service) = parts.next() else {
+        return false;
+    };
+    let Some(proto) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let label_ok = |label: &str| {
+        label.starts_with('_')
+            && label.len() >= 2
+            && label.len() <= 32
+            && label[1..]
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    label_ok(service) && matches!(proto, "_tcp" | "_udp")
 }
 
 impl EventRouting {
@@ -565,6 +652,9 @@ impl Manifest {
         }
         if self.capabilities.workspace.is_some() {
             return Err(invalid("workspace needs a v2 App"));
+        }
+        if self.capabilities.tcp.is_some() {
+            return Err(invalid("tcp needs a v2 App"));
         }
         if let Some(migrations) = &self.migrations {
             migrations.validate(limits, javascript_path)?;

@@ -50,6 +50,7 @@ impl KernelRuntimeState {
             | LocalDaemonRequest::GrantAppStanding(_)
             | LocalDaemonRequest::RevokeAppStanding(_)
             | LocalDaemonRequest::ListAppStanding(_)
+            | LocalDaemonRequest::InspectAppConfirmationInput(_)
             | LocalDaemonRequest::RevokeAppFileGrants(_) => {
                 Box::pin(self.execute_app_control_request_selected(command, request))
             }
@@ -151,6 +152,48 @@ impl KernelRuntimeState {
             return Some(match crate::runtime::app_control::owner(command) {
                 Ok(owner) => Box::pin(self.save_app_file_export(owner, request.clone())).await,
                 Err(code) => failed(code),
+            });
+        }
+        if let LocalDaemonRequest::InspectAppConfirmationInput(request) = request {
+            let caller = match crate::runtime::app_control::owner(command) {
+                Ok(owner) => owner,
+                Err(code) => return Some(failed(code)),
+            };
+            let Some(stored) = self
+                .app_control()
+                .confirmation_inputs()
+                .get(&request.interaction_id)
+            else {
+                return Some(failed(AppRequestErrorCode::NotFound));
+            };
+            let authorized = self
+                .owned
+                .session_store
+                .get_session(&stored.session_id)
+                .map_or_else(
+                    |_| caller == stored.owner,
+                    |session| {
+                        self.owned.acts_for_owner_in(
+                            session.owner_user_id(),
+                            &caller,
+                            &stored.owner,
+                        )
+                    },
+                );
+            if !authorized {
+                return Some(failed(AppRequestErrorCode::Unauthorized));
+            }
+            let page = crate::runtime::app_tcp::fence::AppConfirmationInputStore::read_page(
+                stored.bytes.as_str(),
+                request.offset,
+                request.limit,
+            );
+            return Some(LocalDaemonResponse::AppConfirmationInputChunk {
+                interaction_id: request.interaction_id.clone(),
+                offset: page.offset,
+                total_bytes: page.total_bytes,
+                chunk: page.chunk,
+                next_offset: page.next_offset,
             });
         }
         let installation = match request {

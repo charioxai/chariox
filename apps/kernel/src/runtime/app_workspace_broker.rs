@@ -360,13 +360,13 @@ mod tests {
             .app_account_command(AccountCommand::Bind {
                 owner: "alice".into(),
                 installation: "github".into(),
-                binding: AccountBinding {
-                    account: "work".into(),
-                    credential: credential.into(),
-                    vault_credential_id: "vault-1".into(),
+                binding: AccountBinding::http(
+                    "work".into(),
+                    credential.into(),
+                    "vault-1".into(),
                     allow,
-                    bound_at_ms: 1,
-                },
+                    1,
+                ),
             })
             .unwrap();
     }

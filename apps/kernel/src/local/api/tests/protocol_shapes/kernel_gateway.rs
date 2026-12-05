@@ -265,7 +265,7 @@ fn outside_events_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "5a3a7fd0bf1e2124b874f75a03bb9d3d0becd51711f70db9590304c58962fef6"
+        "cec9bef5082d863f20d0436c8ef50b1ab6491e8db1700ec9d78f68ef571eed4c"
     );
 }
 

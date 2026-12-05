@@ -217,6 +217,15 @@ impl KernelRuntimeState {
             Some(view)
         };
         let action_name = frame.action_name.clone();
+        // Store the exact kernel-held confirmed input JSON for paginated read-only
+        // inspection via `InspectAppConfirmationInput` while this card is live.
+        let full_input = serde_json::to_string_pretty(input).unwrap_or_default();
+        let _input_guard = self.app_control().confirmation_inputs().insert(
+            id.clone(),
+            context.binding.owner.clone(),
+            session_id.to_owned(),
+            full_input,
+        );
         // The exact input is formatted here once: the card's frame carries it to every client,
         // and the message below repeats it for one that reads no frame.
         let frame = AppConfirmationFrame {

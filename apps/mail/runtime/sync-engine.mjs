@@ -1,0 +1,972 @@
+import { randomUUID } from 'node:crypto';
+import { createBrokerImapClient } from './broker-transport.mjs';
+import { computeOccurrenceId } from './canonical.mjs';
+import { parseMimeWithMailparser, resolveThreadId } from './html-sanitize.mjs';
+
+const SPECIAL_USE_MAP = {
+  '\\Inbox': 'inbox',
+  '\\Archive': 'archive',
+  '\\All': 'all',
+  '\\Drafts': 'drafts',
+  '\\Sent': 'sent',
+  '\\Junk': 'spam',
+  '\\Trash': 'trash',
+};
+
+export class MailSyncEngine {
+  constructor({ db, tcp, events, log, onChange, onReconnect = null, createImapClient = null }) {
+    this.db = db;
+    this.tcp = tcp;
+    this.events = events;
+    this.log = log;
+    this.onChange = onChange ?? (() => {});
+    this.onReconnect = onReconnect ?? (() => {});
+    this.createImapClient = createImapClient ?? ((account, opts) => createBrokerImapClient(this.tcp, account, opts));
+    this.syncLocks = new Map();
+    this.idleWatchers = new Map(); // accountId -> { stopped, client, timer }
+    this.pollTimer = null;
+  }
+
+  async syncAllAccounts() {
+    const accounts = this.db.listAccounts();
+    const results = [];
+    for (const acc of accounts) {
+      try {
+        results.push(await this.syncAccount(acc.id));
+      } catch (err) {
+        results.push({ accountId: acc.id, ok: false, error: err?.message ?? String(err) });
+      }
+    }
+    return results;
+  }
+
+  #isBindingCurrent(accountId, startBindingId) {
+    if (!startBindingId) return true;
+    const latest = this.db.getAccount(accountId);
+    return Boolean(latest && latest.vaultBindingId === startBindingId);
+  }
+
+  async syncAccount(accountId, onlyFolder = null) {
+    const previous = this.syncLocks.get(accountId);
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    this.syncLocks.set(accountId, gate);
+    if (previous) {
+      await previous;
+    }
+    const account = this.db.getAccount(accountId);
+    if (!account) {
+      if (this.syncLocks.get(accountId) === gate) this.syncLocks.delete(accountId);
+      release();
+      throw new Error(`Unknown account ${accountId}`);
+    }
+    const startBindingId = account.vaultBindingId || '';
+    this.db.setAccountStatus(accountId, 'syncing', null);
+
+    const client = this.createImapClient(account, { expectedBindingId: startBindingId || null });
+    try {
+      await client.connect();
+
+      // 1. Replay offline pending ops first so local state converges cleanly.
+      await this.flushPendingOps(accountId, client);
+
+      // 2. Discover folders & SPECIAL-USE attributes via ImapFlow.list().
+      const remoteFolders = await client.list();
+      if (!this.#isBindingCurrent(accountId, startBindingId)) {
+        return { accountId, skipped: true, reason: 'rebound_during_sync' };
+      }
+      for (const rf of remoteFolders) {
+        if (rf.flags?.has?.('\\Noselect')) continue;
+        const specialUse = rf.specialUse
+          ? SPECIAL_USE_MAP[rf.specialUse] ?? null
+          : rf.path.toUpperCase() === 'INBOX'
+            ? 'inbox'
+            : null;
+        this.db.upsertFolder({
+          accountId,
+          path: rf.path,
+          delimiter: rf.delimiter || '/',
+          specialUse,
+        });
+      }
+
+      const foldersToSync = this.db
+        .listFolders(accountId)
+        .filter((f) => f.syncEnabled && (!onlyFolder || f.path === onlyFolder || f.specialUse === onlyFolder));
+
+      let totalNew = 0;
+      let totalPurged = 0;
+      for (const folder of foldersToSync) {
+        try {
+          const res = await this.syncFolder(account, folder, client);
+          totalNew += res.newMessages;
+          totalPurged += res.purged;
+        } catch (folderErr) {
+          const msg = String(folderErr?.responseText || folderErr?.message || '');
+          const isMissingMailbox = /NONEXISTENT|TRYCREATE|doesn't exist|no such mailbox/i.test(msg);
+          if (isMissingMailbox && folder.specialUse !== 'inbox' && folder.path.toUpperCase() !== 'INBOX') {
+            this.log?.write?.(
+              'warn',
+              'skipping missing non-inbox folder during sync',
+              JSON.stringify({ accountId, folder: folder.path, error: msg }),
+            );
+            continue;
+          }
+          throw folderErr;
+        }
+      }
+
+      this.db.setAccountStatus(accountId, 'connected', null);
+      this.onChange('sync_completed', { accountId, newMessages: totalNew, purged: totalPurged });
+      return { accountId, ok: true, newMessages: totalNew, purged: totalPurged };
+    } catch (err) {
+      this.db.setAccountStatus(accountId, 'error', err?.code || 'SYNC_FAILED');
+      this.log?.write?.('warn', 'mail sync failed', JSON.stringify({ accountId, error: err?.message ?? String(err) }));
+      throw err;
+    } finally {
+      try {
+        await client.logout();
+      } catch {
+        client.close?.();
+      }
+      if (this.syncLocks.get(accountId) === gate) {
+        this.syncLocks.delete(accountId);
+      }
+      release();
+    }
+  }
+
+  async syncFolder(account, folder, client) {
+    const isInitialBackfill = folder.uidValidity === 0;
+    const prevUidValidity = folder.uidValidity;
+    const prevUidNext = folder.uidNext;
+    const prevHighestModseq = folder.highestModseq;
+
+    const lock = await client.getMailboxLock(folder.path);
+    try {
+      const mb = client.mailbox;
+      const uidValidity = Number(mb?.uidValidity ?? 0);
+      const uidNext = Number(mb?.uidNext ?? 1);
+      const highestModseq = mb?.highestModseq ? String(mb.highestModseq) : '0';
+
+      // UIDVALIDITY changed -> purge cached folder rows and resync cleanly.
+      let resetDone = false;
+      if (!isInitialBackfill && uidValidity > 0 && uidValidity !== prevUidValidity) {
+        this.db.purgeFolderMessages(folder.id);
+        resetDone = true;
+      }
+
+      let purged = 0;
+      // Offline expunge reconciliation using explicit RFC 3501 UID search-key.
+      // Never purge cached messages when `client.search` returns a non-array (e.g. `false` on NO/BAD).
+      if (!isInitialBackfill && !resetDone) {
+        const cachedUids = this.db.listFolderCachedUids(folder.id);
+        if (cachedUids.length > 0) {
+          const minUid = cachedUids[0];
+          const maxUid = cachedUids[cachedUids.length - 1];
+          const found = await client.search({ uid: `${minUid}:${maxUid}` }, { uid: true });
+          if (Array.isArray(found)) {
+            const serverUids = new Set(found);
+            const expunged = cachedUids.filter((u) => !serverUids.has(u));
+            if (expunged.length > 0) {
+              purged += this.db.purgeExpungedUids(folder.id, expunged);
+            }
+          } else {
+            this.log?.write?.(
+              'warn',
+              'skipping expunge reconciliation after non-array IMAP SEARCH response',
+              JSON.stringify({ accountId: account.id, folder: folder.path }),
+            );
+          }
+        }
+      }
+
+      // Incremental flag deltas on surviving cached messages.
+      if (!isInitialBackfill && !resetDone) {
+        const remainingUids = this.db.listFolderCachedUids(folder.id);
+        if (remainingUids.length > 0) {
+          const range = `${remainingUids[0]}:${remainingUids[remainingUids.length - 1]}`;
+          const fetchOpts = { uid: true };
+          if (
+            client.capabilities?.has?.('CONDSTORE') &&
+            !mb?.noModseq &&
+            highestModseq !== '0' &&
+            prevHighestModseq &&
+            prevHighestModseq !== '0'
+          ) {
+            fetchOpts.changedSince = BigInt(prevHighestModseq);
+          }
+          for await (const upd of client.fetch(range, { uid: true, flags: true, modseq: true }, fetchOpts)) {
+            const row = this.db.db
+              .prepare('SELECT id FROM messages WHERE folder_id = ? AND uid = ?')
+              .get(folder.id, upd.uid);
+            if (row) {
+              this.db.updateMessageFlags(row.id, [...(upd.flags ?? [])]);
+            }
+          }
+        }
+      }
+
+      // Fetch new UIDs (initial backfill capped at localFolderSize, incremental from prevUidNext:*).
+      const maxCount = account.syncSettings?.localFolderSize ?? 250;
+      let uidsToFetch = [];
+      if (isInitialBackfill || resetDone) {
+        const all = await client.search({ all: true }, { uid: true });
+        const sorted = (Array.isArray(all) ? all : []).sort((a, b) => a - b);
+        uidsToFetch = sorted.slice(-maxCount);
+      } else if (uidNext > prevUidNext) {
+        const found = await client.search({ uid: `${prevUidNext}:*` }, { uid: true });
+        uidsToFetch = (Array.isArray(found) ? found : [])
+          .filter((u) => u >= prevUidNext)
+          .sort((a, b) => a - b);
+      }
+
+      let newMessages = 0;
+      const batchSize = 25;
+      for (let i = 0; i < uidsToFetch.length; i += batchSize) {
+        const slice = uidsToFetch.slice(i, i + batchSize);
+        if (slice.length === 0) continue;
+        for await (const item of client.fetch(
+          slice.join(','),
+          { uid: true, flags: true, size: true, modseq: true, source: true },
+          { uid: true },
+        )) {
+          if (!item.source) continue;
+          const startBindingId = account.vaultBindingId || '';
+          if (!this.#isBindingCurrent(account.id, startBindingId)) {
+            return { newMessages, purged };
+          }
+          const parsed = await parseMimeWithMailparser(item.source);
+          if (!this.#isBindingCurrent(account.id, startBindingId)) {
+            return { newMessages, purged };
+          }
+          const occurredAtMs = Date.now();
+          const occurrenceId = computeOccurrenceId(
+            account.id,
+            folder.id,
+            uidValidity,
+            item.uid,
+            account.vaultBindingId || '',
+            occurredAtMs,
+          );
+          const digestTail = occurrenceId.split('.')[2] || occurrenceId;
+          const msgId = `msg-${digestTail.slice(0, 24)}`;
+          const threadId = resolveThreadId(this.db, account.id, parsed);
+          const flags = [...(item.flags ?? [])];
+          const labels = [
+            ...new Set([
+              ...[...(item.labels ?? [])].map((l) => String(l)),
+              ...flags.filter((f) => typeof f === 'string' && f && !f.startsWith('\\')),
+            ]),
+          ];
+
+          const upserted = this.db.upsertMessage(
+            {
+              id: msgId,
+              occurrenceId,
+              accountId: account.id,
+              folderId: folder.id,
+              uid: item.uid,
+              modseq: item.modseq ? String(item.modseq) : '0',
+              messageId: parsed.messageId,
+              inReplyTo: parsed.inReplyTo,
+              references: parsed.references,
+              threadId,
+              subject: parsed.subject,
+              from: parsed.from,
+              to: parsed.to,
+              cc: parsed.cc,
+              bcc: parsed.bcc,
+              dateMs: parsed.dateMs,
+              arrivalMs: occurredAtMs,
+              snippet: parsed.snippet,
+              flags,
+              labels,
+              hasAttachments: parsed.attachments.some((a) => !a.isInline),
+              sizeBytes: item.size || item.source.length,
+              listUnsubscribe: parsed.listUnsubscribe,
+            },
+            {
+              textBody: parsed.textBody,
+              htmlBody: parsed.htmlBody,
+              rawHeaders: parsed.rawHeaders,
+            },
+            parsed.attachments,
+          );
+          if (upserted.inserted) {
+            newMessages += 1;
+
+            // Emit `mail_received` ONLY for newly inserted rows using the persisted id/occurrenceId
+            // (suppressed during initial backfill and on ON CONFLICT updates).
+            if (!isInitialBackfill && !resetDone && folder.notifyEnabled) {
+              await this.emitMailReceived(account, folder, {
+                id: upserted.id,
+                occurrenceId: upserted.occurrenceId,
+                occurredAtMs,
+                threadId,
+                parsed,
+              });
+            }
+          }
+        }
+      }
+
+      this.db.updateFolderSyncCursor(folder.id, {
+        uidValidity,
+        uidNext,
+        highestModseq,
+      });
+      return { newMessages, purged };
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * Maintains a background `ImapFlow` IDLE session on the account's INBOX so
+   * incoming messages trigger an immediate incremental sync (`mail/M1-SYNC-PUSH`).
+   */
+  startIdle(accountId, folderPath = 'INBOX') {
+    if (this.idleWatchers.has(accountId)) return;
+    const state = { stopped: false, client: null, timer: null, backoffMs: 2_000 };
+    this.idleWatchers.set(accountId, state);
+
+    const runLoop = async () => {
+      while (!state.stopped) {
+        const account = this.db.getAccount(accountId);
+        if (!account) break;
+        const client = this.createImapClient(account);
+        state.client = client;
+        try {
+          client.on('error', () => {
+            // Reconnect handled by loop catch/finally.
+          });
+          await client.connect();
+          state.backoffMs = 2_000;
+          try {
+            this.onReconnect(accountId);
+          } catch {
+            // Reconnect hook errors must not break IDLE loop.
+          }
+          const lock = await client.getMailboxLock(folderPath);
+          try {
+            const onChange = () => {
+              if (!state.stopped) {
+                this.syncAccount(accountId, folderPath).catch(() => {});
+              }
+            };
+            client.on('exists', onChange);
+            client.on('expunge', onChange);
+            client.on('flags', onChange);
+            while (!state.stopped && client.usable) {
+              await client.idle();
+            }
+          } finally {
+            lock.release();
+          }
+        } catch (err) {
+          if (!state.stopped) {
+            this.log?.write?.(
+              'debug',
+              'IMAP IDLE reconnect',
+              JSON.stringify({ accountId, error: err?.message ?? String(err) }),
+            );
+          }
+        } finally {
+          state.client = null;
+          try {
+            client.close();
+          } catch {
+            // ignore
+          }
+        }
+        if (state.stopped) break;
+        const delay = state.backoffMs;
+        state.backoffMs = Math.min(state.backoffMs * 2, 60_000);
+        await new Promise((resolve) => {
+          state.timer = setTimeout(resolve, delay);
+          state.timer.unref?.();
+        });
+        state.timer = null;
+      }
+    };
+
+    runLoop().catch(() => {});
+  }
+
+  stopIdle(accountId) {
+    const state = this.idleWatchers.get(accountId);
+    if (!state) return;
+    state.stopped = true;
+    this.idleWatchers.delete(accountId);
+    if (state.timer) clearTimeout(state.timer);
+    try {
+      state.client?.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  stopAllIdle() {
+    for (const id of [...this.idleWatchers.keys()]) {
+      this.stopIdle(id);
+    }
+  }
+
+  startPeriodicPoll() {
+    if (this.pollTimer) return;
+    const prefs = this.db.getPreferences?.() ?? {};
+    const minutes = Math.max(1, Number(prefs.pollIntervalMinutes ?? 5) || 5);
+    this.pollTimer = setInterval(() => {
+      this.syncAllAccounts().catch(() => {});
+    }, minutes * 60_000);
+    this.pollTimer.unref?.();
+  }
+
+  stopPeriodicPoll() {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  async emitMailReceived(account, folder, { id, occurrenceId, occurredAtMs, threadId, parsed }) {
+    if (!this.events?.emit) return;
+    const fromAddr = parsed.from?.address || '';
+    const fromDisplay = parsed.from?.name ? `${parsed.from.name} <${fromAddr}>` : fromAddr;
+    const fromDomain = fromAddr.includes('@') ? fromAddr.split('@')[1].toLowerCase() : '';
+    const hasAttachment = parsed.attachments.some((a) => !a.isInline);
+    const text = `${fromDisplay || 'Unknown'}: ${parsed.subject || '(no subject)'}\nmessage_id=${id} account=${account.id} folder=${folder.path}`;
+    const payload = {
+      account: account.id,
+      folder: folder.path,
+      messageId: id,
+      threadId,
+      from: fromDisplay,
+      fromDomain,
+      from_domain: fromDomain,
+      is_important: false,
+      subject: parsed.subject || '',
+      snippet: parsed.snippet || '',
+      dateMs: parsed.dateMs,
+      hasAttachment,
+      text,
+    };
+    const payloadJson = JSON.stringify(payload);
+    try {
+      // 1. Publish to Notification Center for person-only subscribers (option-filtered, deduped by occurrenceId).
+      if (typeof this.events.publish === 'function') {
+        await this.events.publish({
+          eventName: 'mail_received',
+          eventVersion: 1,
+          occurrenceId,
+          occurredAtMs,
+          payload: payloadJson,
+        });
+      }
+      // 2. Fan out to subscribed Agent/Workflow automations with the exact same occurrenceId.
+      const automations = typeof this.events.automations === 'function'
+        ? await this.events.automations()
+        : [];
+      const matching = (Array.isArray(automations) ? automations : []).filter(
+        (a) => (a.eventName === 'mail_received' || a.event === 'mail_received') && a.status !== 'paused',
+      );
+      for (const target of matching) {
+        const automationId = target.automationId || target.id;
+        if (!automationId) continue;
+        await this.events.emit({
+          automationId,
+          occurrenceId,
+          eventVersion: 1,
+          occurredAtMs,
+          payload: payloadJson,
+          invocation: { prompt: text, artifacts: [] },
+        });
+      }
+    } catch (err) {
+      this.log?.write?.(
+        'warn',
+        'failed to emit mail_received',
+        JSON.stringify({ occurrenceId, error: err?.message ?? String(err) }),
+      );
+    }
+  }
+
+  async flushPendingOps(accountId, _sharedClient = null) {
+    const account = this.db.getAccount(accountId);
+    if (!account) return;
+    const ops = this.db.listPendingOps(accountId);
+    for (const op of ops) {
+      const sourceBindingId = op.payload?.sourceBindingId || '';
+      if (sourceBindingId && account.vaultBindingId && sourceBindingId !== account.vaultBindingId) {
+        this.#dropStalePendingOp(op, 'stale_binding');
+        this.onChange('pending_op_dropped_binding', { opId: op.id, opType: op.opType });
+        continue;
+      }
+      // Atomically claim pending -> running before any async network call so a concurrent
+      // mailUndo cannot cancel-and-restore locally while the server mutation still runs.
+      if (!this.db.claimPendingOpForRun(op.id)) {
+        continue;
+      }
+      // Dedicated binding-pinned IMAP connection per queued mutation batch so even
+      // a same-endpoint rebind during TLS handshake fails cleanly with `BINDING_MISMATCH`.
+      const opClient = this.createImapClient(account, {
+        expectedBindingId: sourceBindingId || account.vaultBindingId || null,
+      });
+      try {
+        await opClient.connect();
+        if (op.opType === 'flag') {
+          const { addFlags, removeFlags } = op.payload;
+          const { groups, stillPendingIds } = this.#resolvePerFolderTargets(op);
+          if (!groups.length || (!addFlags?.length && !removeFlags?.length)) {
+            if (stillPendingIds.length > 0 && (addFlags?.length || removeFlags?.length)) {
+              this.db.requeuePendingOpWithPayload(op.id, {
+                ...op.payload,
+                uids: [],
+                pendingMessageIds: stillPendingIds,
+              });
+              continue;
+            }
+            this.db.markPendingOpDone(op.id);
+            continue;
+          }
+          let appliedGroups = 0;
+          let staleGroups = 0;
+          for (const group of groups) {
+            const lock = await opClient.getMailboxLock(group.folderPath);
+            try {
+              const currentUidValidity = Number(opClient.mailbox?.uidValidity ?? 0);
+              if (group.uidValidity && currentUidValidity && currentUidValidity !== group.uidValidity) {
+                staleGroups += 1;
+                this.onChange('pending_op_dropped_uid_validity', { opId: op.id, folderPath: group.folderPath });
+                continue;
+              }
+              const seq = group.uids.join(',');
+              if (addFlags?.length) {
+                const res = await opClient.messageFlagsAdd(seq, addFlags, { uid: true });
+                if (res === false) {
+                  const err = new Error(`IMAP STORE +FLAGS returned false in ${group.folderPath}`);
+                  err.code = 'IMAP_FLAG_FAILED';
+                  throw err;
+                }
+              }
+              if (removeFlags?.length) {
+                const res = await opClient.messageFlagsRemove(seq, removeFlags, { uid: true });
+                if (res === false) {
+                  const err = new Error(`IMAP STORE -FLAGS returned false in ${group.folderPath}`);
+                  err.code = 'IMAP_FLAG_FAILED';
+                  throw err;
+                }
+              }
+              appliedGroups += 1;
+            } finally {
+              lock.release();
+            }
+          }
+          if (appliedGroups === 0 && staleGroups > 0 && stillPendingIds.length === 0) {
+            this.db.markPendingOpStale(op.id, 'stale_uid_validity');
+            continue;
+          }
+          const freshAfterFlag = this.db.getPendingOp(op.id);
+          if (freshAfterFlag?.status === 'undo_requested' && op.inverse?.opType === 'restore_flags') {
+            this.#enqueueDeferredInverseFlag(accountId, op);
+            this.db.markPendingOpUndoCompleted(op.id);
+            continue;
+          }
+          if (stillPendingIds.length > 0) {
+            this.db.requeuePendingOpWithPayload(op.id, {
+              ...op.payload,
+              uids: [],
+              pendingMessageIds: stillPendingIds,
+            });
+            continue;
+          }
+        } else if (op.opType === 'label') {
+          const { addLabels = [], removeLabels = [] } = op.payload;
+          const { groups, stillPendingIds } = this.#resolvePerFolderTargets(op);
+          if (!groups.length || (!addLabels.length && !removeLabels.length)) {
+            if (stillPendingIds.length > 0 && (addLabels.length || removeLabels.length)) {
+              this.db.requeuePendingOpWithPayload(op.id, {
+                ...op.payload,
+                uids: [],
+                pendingMessageIds: stillPendingIds,
+              });
+              continue;
+            }
+            this.db.markPendingOpDone(op.id);
+            continue;
+          }
+          let appliedGroups = 0;
+          let staleGroups = 0;
+          const useLabels = Boolean(opClient.capabilities?.has?.('X-GM-EXT-1'));
+          const flagOpts = useLabels ? { uid: true, useLabels: true } : { uid: true };
+          for (const group of groups) {
+            const lock = await opClient.getMailboxLock(group.folderPath);
+            try {
+              const currentUidValidity = Number(opClient.mailbox?.uidValidity ?? 0);
+              if (group.uidValidity && currentUidValidity && currentUidValidity !== group.uidValidity) {
+                staleGroups += 1;
+                this.onChange('pending_op_dropped_uid_validity', { opId: op.id, folderPath: group.folderPath });
+                continue;
+              }
+              const seq = group.uids.join(',');
+              if (addLabels.length) {
+                const res = await opClient.messageFlagsAdd(seq, addLabels, flagOpts);
+                if (res === false) {
+                  const err = new Error(`IMAP label add returned false in ${group.folderPath}`);
+                  err.code = 'IMAP_LABEL_FAILED';
+                  throw err;
+                }
+              }
+              if (removeLabels.length) {
+                const res = await opClient.messageFlagsRemove(seq, removeLabels, flagOpts);
+                if (res === false) {
+                  const err = new Error(`IMAP label remove returned false in ${group.folderPath}`);
+                  err.code = 'IMAP_LABEL_FAILED';
+                  throw err;
+                }
+              }
+              appliedGroups += 1;
+            } finally {
+              lock.release();
+            }
+          }
+          if (appliedGroups === 0 && staleGroups > 0 && stillPendingIds.length === 0) {
+            this.db.markPendingOpStale(op.id, 'stale_uid_validity');
+            continue;
+          }
+          const freshAfterLabel = this.db.getPendingOp(op.id);
+          if (freshAfterLabel?.status === 'undo_requested' && op.inverse?.opType === 'restore_labels') {
+            this.#enqueueDeferredInverseLabel(accountId, op);
+            this.db.markPendingOpUndoCompleted(op.id);
+            continue;
+          }
+          if (stillPendingIds.length > 0) {
+            this.db.requeuePendingOpWithPayload(op.id, {
+              ...op.payload,
+              uids: [],
+              pendingMessageIds: stillPendingIds,
+            });
+            continue;
+          }
+        } else if (op.opType === 'move') {
+          const { sourceFolder, sourceUidValidity, targetFolder, targetFolderId, uids, items = [] } = op.payload;
+          if (!uids?.length) {
+            this.db.markPendingOpDone(op.id);
+            continue;
+          }
+          const lock = await opClient.getMailboxLock(sourceFolder);
+          let moveRes = null;
+          try {
+            const currentUidValidity = Number(opClient.mailbox?.uidValidity ?? 0);
+            if (sourceUidValidity && currentUidValidity && currentUidValidity !== sourceUidValidity) {
+              this.#dropStalePendingOp(op, 'stale_uid_validity');
+              this.onChange('pending_op_dropped_uid_validity', { opId: op.id, folderPath: sourceFolder });
+              continue;
+            }
+            moveRes = await opClient.messageMove(uids.join(','), targetFolder, { uid: true });
+            if (!moveRes) {
+              const err = new Error(`IMAP MOVE from ${sourceFolder} to ${targetFolder} returned false`);
+              err.code = 'IMAP_MOVE_FAILED';
+              throw err;
+            }
+          } finally {
+            lock.release();
+          }
+          // Reconcile destination UIDs from IMAP COPYUID/MOVE uidMap ONLY when the local row
+          // still holds `(targetFolderId, tempUid)` — never overwrite a row moved elsewhere.
+          const uidMap = moveRes?.uidMap;
+          const lookupNewUid = (oldUid) => {
+            if (!uidMap) return null;
+            if (uidMap instanceof Map) {
+              const v = uidMap.get(oldUid) ?? uidMap.get(String(oldUid));
+              return Number(v) > 0 ? Number(v) : null;
+            }
+            const v = uidMap[oldUid] ?? uidMap[String(oldUid)];
+            return Number(v) > 0 ? Number(v) : null;
+          };
+          const movedUids = {};
+          const touched = new Set();
+          for (const item of items) {
+            const newUid = lookupNewUid(item.sourceUid);
+            if (newUid) {
+              if (targetFolderId && typeof item.tempUid === 'number') {
+                this.db.db
+                  .prepare('UPDATE messages SET uid = ? WHERE id = ? AND folder_id = ? AND uid = ?')
+                  .run(newUid, item.messageId, targetFolderId, item.tempUid);
+              } else {
+                this.db.db
+                  .prepare('UPDATE messages SET uid = ? WHERE id = ? AND uid <= 0')
+                  .run(newUid, item.messageId);
+              }
+              movedUids[item.messageId] = newUid;
+            } else {
+              // Server succeeded without COPYUID: delete temporary negative-UID row + FTS entry
+              // so next sync populates the real destination row without creating a duplicate.
+              const row = this.db.getMessageById(item.messageId);
+              if (row && Number(row.uid) <= 0 && (!targetFolderId || row.folderId === targetFolderId)) {
+                this.db.db
+                  .prepare('DELETE FROM messages WHERE id = ? AND folder_id = ? AND uid <= 0')
+                  .run(item.messageId, row.folderId);
+                this.db.db.prepare('DELETE FROM messages_fts WHERE message_pk = ?').run(item.messageId);
+                touched.add(row.folderId);
+              }
+            }
+          }
+          for (const fid of touched) this.db.recomputeFolderCounts(fid);
+          if (op.inverse && Object.keys(movedUids).length > 0) {
+            this.db.updatePendingOpInverse(op.id, { ...op.inverse, movedUids });
+          }
+          // If mailUndo arrived while this move was running, enqueue the inverse server move now.
+          const freshAfterMove = this.db.getPendingOp(op.id);
+          if (freshAfterMove?.status === 'undo_requested') {
+            this.#enqueueDeferredInverseMove(accountId, op, movedUids);
+          }
+        } else if (op.opType === 'delete_permanent') {
+          const { folderPath, sourceUidValidity, uids } = op.payload;
+          if (!uids?.length) {
+            this.db.markPendingOpDone(op.id);
+            continue;
+          }
+          const lock = await opClient.getMailboxLock(folderPath);
+          try {
+            const currentUidValidity = Number(opClient.mailbox?.uidValidity ?? 0);
+            if (sourceUidValidity && currentUidValidity && currentUidValidity !== sourceUidValidity) {
+              this.db.markPendingOpStale(op.id, 'stale_uid_validity');
+              this.onChange('pending_op_dropped_uid_validity', { opId: op.id, folderPath });
+              continue;
+            }
+            const delRes = await opClient.messageDelete(uids.join(','), { uid: true });
+            if (delRes === false) {
+              const err = new Error(`IMAP DELETE returned false in ${folderPath}`);
+              err.code = 'IMAP_DELETE_FAILED';
+              throw err;
+            }
+          } finally {
+            lock.release();
+          }
+        }
+        this.db.markPendingOpDone(op.id);
+      } catch (err) {
+        if (String(err?.code ?? '').toUpperCase() === 'BINDING_MISMATCH') {
+          this.#dropStalePendingOp(op, 'stale_binding');
+          this.onChange('pending_op_dropped_binding', { opId: op.id, opType: op.opType });
+        } else {
+          const fresh = this.db.getPendingOp(op.id);
+          if (fresh?.status === 'undo_requested') {
+            // Undo was requested while this op was running, and the server call failed:
+            // cancel the op and restore the local row back to its original folder/UID or flags.
+            this.db.restoreLocalOpInverse(fresh);
+            this.db.cancelPendingOpAny(op.id);
+          } else {
+            // Return running op to pending so next sync retries cleanly.
+            this.db.requeueRunningPendingOp(op.id);
+          }
+          this.log?.write?.(
+            'warn',
+            'pending op replay failed',
+            JSON.stringify({ opId: op.id, opType: op.opType, error: err?.message ?? String(err) }),
+          );
+        }
+      } finally {
+        try {
+          await opClient.logout();
+        } catch {
+          opClient.close?.();
+        }
+      }
+    }
+  }
+
+  #resolvePerFolderTargets(op) {
+    const {
+      folderPath,
+      sourceUidValidity = 0,
+      uids = [],
+      pendingMessageIds = [],
+    } = op.payload;
+    const byFolder = new Map();
+    const addTarget = (path, uidValidity, uid) => {
+      if (!path || !(Number(uid) > 0)) return;
+      if (!byFolder.has(path)) {
+        byFolder.set(path, {
+          folderPath: path,
+          uidValidity: Number(uidValidity || 0),
+          uids: new Set(),
+        });
+      }
+      const entry = byFolder.get(path);
+      entry.uids.add(Number(uid));
+      if (!entry.uidValidity && uidValidity) {
+        entry.uidValidity = Number(uidValidity);
+      }
+    };
+
+    for (const u of uids) {
+      if (Number(u) > 0) addTarget(folderPath, sourceUidValidity, u);
+    }
+
+    const stillPendingIds = [];
+    for (const mid of pendingMessageIds) {
+      const cur = this.db.getMessageById(mid);
+      if (!cur) continue;
+      if (Number(cur.uid) > 0 && cur.folder) {
+        const folderRow = this.db.getFolderByPath(cur.accountId, cur.folder);
+        const curUidValidity = folderRow?.uid_validity ? Number(folderRow.uid_validity) : 0;
+        addTarget(cur.folder, curUidValidity, Number(cur.uid));
+      } else if (Number(cur.uid) <= 0) {
+        stillPendingIds.push(mid);
+      }
+    }
+
+    return {
+      groups: [...byFolder.values()].map((g) => ({
+        folderPath: g.folderPath,
+        uidValidity: g.uidValidity,
+        uids: [...g.uids],
+      })),
+      stillPendingIds,
+    };
+  }
+
+  #dropStalePendingOp(op, reason) {
+    if (op.opType === 'move') {
+      const touched = new Set();
+      for (const item of op.payload?.items ?? []) {
+        const row = this.db.getMessageById(item.messageId);
+        if (row && Number(row.uid) <= 0) {
+          this.db.db.prepare('DELETE FROM messages WHERE id = ? AND uid <= 0').run(item.messageId);
+          touched.add(row.folderId);
+        }
+      }
+      for (const fid of touched) this.db.recomputeFolderCounts(fid);
+    }
+    this.db.markPendingOpStale(op.id, reason);
+  }
+
+  #enqueueDeferredInverseMove(accountId, op, movedUids) {
+    const account = this.db.getAccount(accountId);
+    const sourceFolderPath = op.inverse?.sourceFolder;
+    const sourceFolderId = op.inverse?.sourceFolderId;
+    const targetFolderPath = op.inverse?.targetFolder;
+    const targetFolderId = op.inverse?.targetFolderId;
+    if (!sourceFolderPath || !sourceFolderId || !targetFolderPath) return;
+    const targetFolderRow = this.db.getFolderByPath(accountId, targetFolderPath);
+    const uids = [];
+    const messageIds = [];
+    const items = [];
+    const touched = new Set([sourceFolderId]);
+    if (targetFolderId) touched.add(targetFolderId);
+    this.db.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const mid of op.inverse?.messageIds ?? []) {
+        const destUid = Number(movedUids?.[mid]);
+        if (!(destUid > 0)) continue;
+        const tempUid = this.db.nextLocalTempUid(sourceFolderId);
+        this.db.db
+          .prepare('UPDATE messages SET folder_id = ?, uid = ? WHERE id = ?')
+          .run(sourceFolderId, tempUid, mid);
+        uids.push(destUid);
+        messageIds.push(mid);
+        items.push({
+          messageId: mid,
+          sourceFolderId: targetFolderId,
+          sourceUid: destUid,
+          tempUid,
+        });
+      }
+      if (uids.length > 0) {
+        this.db.recordPendingOp({
+          id: `op-${randomUUID().slice(0, 12)}`,
+          accountId,
+          opType: 'move',
+          payload: {
+            accountId,
+            sourceBindingId: account?.vaultBindingId ?? '',
+            sourceFolderId: targetFolderId,
+            sourceFolder: targetFolderPath,
+            sourceUidValidity: targetFolderRow?.uid_validity ? Number(targetFolderRow.uid_validity) : 0,
+            targetFolderId: sourceFolderId,
+            targetFolder: sourceFolderPath,
+            uids,
+            messageIds,
+            items,
+          },
+          inverse: {},
+          undoToken: null,
+        });
+      }
+      for (const fid of touched) this.db.recomputeFolderCounts(fid);
+      this.db.db.exec('COMMIT');
+    } catch (err) {
+      this.db.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  #enqueueDeferredInverseFlag(accountId, op) {
+    const account = this.db.getAccount(accountId);
+    for (const item of op.inverse?.items ?? []) {
+      const cur = this.db.getMessageById(item.messageId);
+      if (!cur) continue;
+      const prevSet = new Set(item.flags ?? []);
+      const curSet = new Set(cur.flags ?? []);
+      const addFlags = [...prevSet].filter((f) => !curSet.has(f));
+      const removeFlags = [...curSet].filter((f) => !prevSet.has(f));
+      this.db.updateMessageFlags(item.messageId, item.flags ?? []);
+      if ((addFlags.length || removeFlags.length) && Number(cur.uid) > 0) {
+        const folderRow = this.db.getFolderByPath(cur.accountId, cur.folder);
+        this.db.recordPendingOp({
+          id: `op-${randomUUID().slice(0, 12)}`,
+          accountId: cur.accountId,
+          opType: 'flag',
+          payload: {
+            accountId: cur.accountId,
+            sourceBindingId: account?.vaultBindingId ?? '',
+            folderPath: cur.folder,
+            sourceUidValidity: folderRow?.uid_validity ? Number(folderRow.uid_validity) : 0,
+            uids: [cur.uid],
+            addFlags,
+            removeFlags,
+          },
+          inverse: {},
+          undoToken: null,
+        });
+      }
+    }
+  }
+
+  #enqueueDeferredInverseLabel(accountId, op) {
+    const account = this.db.getAccount(accountId);
+    for (const item of op.inverse?.items ?? []) {
+      const cur = this.db.getMessageById(item.messageId);
+      if (!cur) continue;
+      const prevSet = new Set(item.labels ?? []);
+      const curSet = new Set(cur.labels ?? []);
+      const addLabels = [...prevSet].filter((l) => !curSet.has(l));
+      const removeLabels = [...curSet].filter((l) => !prevSet.has(l));
+      this.db.updateMessageLabels(item.messageId, item.labels ?? []);
+      if ((addLabels.length || removeLabels.length) && Number(cur.uid) > 0) {
+        const folderRow = this.db.getFolderByPath(cur.accountId, cur.folder);
+        this.db.recordPendingOp({
+          id: `op-${randomUUID().slice(0, 12)}`,
+          accountId: cur.accountId,
+          opType: 'label',
+          payload: {
+            accountId: cur.accountId,
+            sourceBindingId: account?.vaultBindingId ?? '',
+            folderPath: cur.folder,
+            sourceUidValidity: folderRow?.uid_validity ? Number(folderRow.uid_validity) : 0,
+            uids: [cur.uid],
+            addLabels,
+            removeLabels,
+          },
+          inverse: {},
+          undoToken: null,
+        });
+      }
+    }
+  }
+}

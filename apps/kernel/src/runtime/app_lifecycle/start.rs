@@ -177,7 +177,7 @@ pub(super) fn register(
     if context.control.stopped() {
         return Err(LifecycleError::Stopped);
     }
-    let delegate = crate::runtime::app_backend_broker::broker(
+    let delegate = crate::runtime::app_backend_broker::broker_with_tcp(
         context.store.clone(),
         binding.owner_id().into(),
         events.clone(),
@@ -188,6 +188,12 @@ pub(super) fn register(
             limits: context.http_limits.clone(),
             runtime: context.runtime.clone(),
             vault: std::sync::Arc::new(crate::runtime::app_http::KernelAccountVault(
+                context.event_config.clone(),
+            )),
+        },
+        crate::runtime::app_tcp::TcpContext {
+            runtime: context.runtime.clone(),
+            vault: std::sync::Arc::new(crate::runtime::app_tcp::KernelTcpAccountVault(
                 context.event_config.clone(),
             )),
         },

@@ -183,11 +183,32 @@ export function listAppConnectionsRequest(installationId: string) {
 
 export type AppAccountAllow = "read" | "write" | "destructive"
 
-/** The owner binds one of their Vault entries to a credentialed destination of the App's manifest. */
+export type AppAccountAuthKind = "http_bearer" | "secret" | "oauth2"
+export type AppAccountEndpoint = { host: string; port: number; starttls?: boolean }
+
+/** The owner binds one of their Vault entries to a credentialed destination or TCP/TLS endpoints of the App's manifest. */
 export function grantAppAccountRequest(
-  installationId: string, account: string, credential: string, vaultCredentialId: string, allow: AppAccountAllow,
+  installationId: string,
+  account: string,
+  credential: string,
+  vaultCredentialId: string,
+  allow: AppAccountAllow,
+  options?: {
+    authKind?: AppAccountAuthKind
+    tcpEndpoints?: AppAccountEndpoint[]
+  },
 ) {
-  return { GrantAppAccount: { installation_id: installationId, account, credential, vault_credential_id: vaultCredentialId, allow } }
+  return {
+    GrantAppAccount: {
+      installation_id: installationId,
+      account,
+      credential,
+      vault_credential_id: vaultCredentialId,
+      allow,
+      ...(options?.authKind ? { auth_kind: options.authKind } : {}),
+      ...(options?.tcpEndpoints?.length ? { tcp_endpoints: options.tcpEndpoints } : {}),
+    },
+  }
 }
 
 export function revokeAppAccountRequest(installationId: string, account: string) {
@@ -198,7 +219,7 @@ export function listAppAccountsRequest(installationId: string) {
   return { ListAppAccounts: { installation_id: installationId } }
 }
 
-export type AppStandingClass = "merge" | "close" | "delete_branch" | "review"
+export type AppStandingClass = "merge" | "close" | "delete_branch" | "review" | "send_message"
 
 /** The owner lets an action class run without its card in one repository (`owner/name`), for a bound account. */
 export function grantAppStandingRequest(
@@ -303,6 +324,20 @@ export function answerUserDomainInteractionRequest(options: {
 
 export function inspectAppViewRequest(sessionId: string, targetId?: string) {
   return { InspectAppView: { session_id: sessionId, ...(targetId ? { target_id: targetId } : {}) } }
+}
+
+export function inspectAppConfirmationInputRequest(
+  interactionId: string,
+  offset = 0,
+  limit?: number,
+) {
+  return {
+    InspectAppConfirmationInput: {
+      interaction_id: interactionId,
+      offset,
+      ...(limit === undefined ? {} : { limit }),
+    },
+  }
 }
 
 export const clientAppViewMinimumProtocolVersion = 999

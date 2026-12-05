@@ -31,7 +31,6 @@ impl DurableKernelStateStore {
         crate::durable_state::await_writer_response(receiver)
             .map_err(|_| InstallOperationError::CommitUnknown)?
     }
-    #[cfg(test)]
     pub(crate) fn begin_first_app_install(
         &self,
         owner: &str,

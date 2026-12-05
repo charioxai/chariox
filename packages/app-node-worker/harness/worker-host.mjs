@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import * as moduleApi from 'node:module';
 import net from 'node:net';
 import path from 'node:path';
+import { Duplex } from 'node:stream';
+import tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
 
 const WIRE_VERSION = 1;
@@ -47,7 +49,8 @@ if (!CONFIG.generation || !CONFIG.entryPath || !CONFIG.brokerContract) {
 
 const generation = String(CONFIG.generation);
 const brokerContract = String(CONFIG.brokerContract);
-const supports11 = brokerContract === '1.1.0';
+const supports11 = brokerContract === '1.1.0' || brokerContract === '1.2.0';
+const supports12 = brokerContract === '1.2.0';
 const callScopeStorage = new AsyncLocalStorage();
 
 // ---- FD3 Wire Channel ----
@@ -221,7 +224,17 @@ function requireContract11(featureName) {
   if (!supports11) {
     throw makeError(
       'INCOMPATIBLE_CONTRACT',
-      `${featureName} requires brokerContract 1.1.0 (current: ${brokerContract})`,
+      `${featureName} requires brokerContract 1.1.0 or newer (current: ${brokerContract})`,
+      false,
+    );
+  }
+}
+
+function requireContract12(featureName) {
+  if (!supports12) {
+    throw makeError(
+      'INCOMPATIBLE_CONTRACT',
+      `${featureName} requires brokerContract 1.2.0 (current: ${brokerContract})`,
       false,
     );
   }
@@ -393,6 +406,17 @@ const events = Object.freeze({
   async emit(occurrence) {
     const res = await brokerCall('events.emit', serializeOccurrence(occurrence));
     return { receiptId: String(res.receiptId), state: String(res.state) };
+  },
+  async publish(event) {
+    requireContract12('events.publish');
+    const res = await brokerCall('events.publish', {
+      eventName: String(event.eventName),
+      eventVersion: toSafeInt(event.eventVersion ?? 1, 'event.eventVersion'),
+      occurrenceId: String(event.occurrenceId),
+      occurredAtMs: toSafeInt(event.occurredAtMs, 'event.occurredAtMs'),
+      payload: parseJsonParam(event.payload, 'event.payload'),
+    });
+    return { published: Boolean(res.published) };
   },
   async status(receiptId) {
     const res = await brokerCall('events.status', { receiptId: String(receiptId) });
@@ -975,6 +999,504 @@ const workspace = Object.freeze({
   },
 });
 
+// ---- Broker Contract 1.2.0: Generic Outbound TCP/TLS & DNS (MX/SRV/TXT) ----
+
+const BROKER_SOCKET_SYMBOL = Symbol.for('chariox.app.brokerSocket.v1');
+
+function brokerCallDetached(method, params, timeoutMs = 30_000) {
+  if (channelClosed) {
+    return {
+      id: null,
+      promise: Promise.reject(makeError('APP_IPC_CLOSED', 'broker channel closed', false)),
+    };
+  }
+  const id = `node-${++nextRequestSeq}`;
+  const deadlineMs = Math.min(Date.now() + timeoutMs, MAX_SAFE_INTEGER);
+  const promise = new Promise((resolve, reject) => {
+    pendingBrokerCalls.set(id, { resolve, reject, callId: null });
+    try {
+      sendFrame({
+        kind: 'request',
+        version: WIRE_VERSION,
+        generation,
+        id,
+        method,
+        params: params ?? {},
+        deadline_ms: deadlineMs,
+      });
+    } catch (err) {
+      pendingBrokerCalls.delete(id);
+      reject(err);
+    }
+  });
+  return { id, promise };
+}
+
+/**
+ * `node:net.Socket` / `node:tls.TLSSocket`-compatible Duplex stream backed by
+ * the kernel `AppTcpBroker` (`tcp.*` RPCs). Enables unmodified Node libraries
+ * such as `imapflow` and `nodemailer` to operate inside the network-isolated
+ * worker sandbox while keeping TLS termination and Vault secrets in the kernel.
+ */
+class BrokerSocket extends Duplex {
+  constructor(options = {}) {
+    super({ allowHalfOpen: false });
+    this[BROKER_SOCKET_SYMBOL] = true;
+    this.streamId = null;
+    this.connecting = true;
+    this.encrypted = Boolean(options.tls ?? options.secure ?? false);
+    this.authorized = this.encrypted;
+    this.authorizationError = null;
+    this.remoteAddress = String(options.host ?? '');
+    this.remotePort = Number(options.port ?? 0);
+    this.remoteFamily = 'IPv4';
+    this.localAddress = '127.0.0.1';
+    this.localPort = 0;
+    this.servername = String(options.servername ?? options.sni ?? options.host ?? '');
+    this.bytesRead = 0;
+    this.bytesWritten = 0;
+    this._connected = false;
+    this._closing = false;
+    this._upgrading = false;
+    this._readingLoop = false;
+    this._wantRead = false;
+    this._activeReadId = null;
+    this._idleTimeoutMs = 0;
+    this._idleTimer = null;
+    this._writeChain = Promise.resolve();
+    this._readyPromise = null;
+    this._onTlsEstablished = typeof options.onTlsEstablished === 'function' ? options.onTlsEstablished : null;
+  }
+
+  get readyState() {
+    if (this._closing || this.destroyed) return 'closed';
+    if (this.connecting) return 'opening';
+    return 'open';
+  }
+
+  address() {
+    return { address: this.localAddress, family: this.remoteFamily, port: this.localPort };
+  }
+
+  getCipher() {
+    if (!this.encrypted) return null;
+    return { name: 'TLS_AES_256_GCM_SHA384', standardName: 'TLS_AES_256_GCM_SHA384', version: 'TLSv1.3' };
+  }
+
+  setKeepAlive() {
+    return this;
+  }
+
+  setNoDelay() {
+    return this;
+  }
+
+  ref() {
+    return this;
+  }
+
+  unref() {
+    return this;
+  }
+
+  setTimeout(ms, callback) {
+    if (typeof callback === 'function') {
+      this.once('timeout', callback);
+    }
+    this._idleTimeoutMs = Math.max(0, Number(ms) || 0);
+    this._armIdleTimer();
+    return this;
+  }
+
+  _armIdleTimer() {
+    if (this._idleTimer) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+    if (this._idleTimeoutMs > 0 && !this._closing && !this.destroyed) {
+      this._idleTimer = setTimeout(() => {
+        this._idleTimer = null;
+        this.emit('timeout');
+      }, this._idleTimeoutMs);
+      this._idleTimer.unref?.();
+    }
+  }
+
+  _startConnect(options, onConnect) {
+    if (typeof onConnect === 'function') {
+      this.once(this.encrypted ? 'secureConnect' : 'connect', onConnect);
+    }
+    const timeoutMs = options.timeoutMs ?? options.timeout ?? 15_000;
+    this._readyPromise = brokerCallDetached(
+      'tcp.connect',
+      {
+        host: String(options.host ?? ''),
+        port: toSafeInt(options.port ?? 0, 'port'),
+        tls: this.encrypted,
+        sni: options.servername ?? options.sni ?? null,
+        timeoutMs: toSafeInt(timeoutMs, 'timeoutMs'),
+      },
+      Math.max(timeoutMs + 5_000, 20_000),
+    )
+      .promise.then(async (res) => {
+        if (this._closing || this.destroyed) {
+          if (res?.streamId) cleanupCall('tcp.close', { streamId: String(res.streamId) });
+          return;
+        }
+        this.streamId = String(res.streamId);
+        this.encrypted = Boolean(res.tls);
+        this.authorized = this.encrypted;
+        if (res.remoteAddress) this.remoteAddress = String(res.remoteAddress);
+        if (res.remotePort) this.remotePort = Number(res.remotePort);
+        if (res.servername) this.servername = String(res.servername);
+        if (this.encrypted && this._onTlsEstablished) {
+          await this._onTlsEstablished(this);
+        }
+        this.connecting = false;
+        this._connected = true;
+        this._armIdleTimer();
+        this.emit('connect');
+        if (this.encrypted) {
+          this.emit('secureConnect');
+        }
+        if (this._wantRead) {
+          this._pumpReads();
+        }
+      })
+      .catch((err) => {
+        this.connecting = false;
+        this.destroy(err);
+      });
+    return this;
+  }
+
+  async bindAccount(accountLabel, username = null, expectedBindingId = null) {
+    if (!this.streamId && this._readyPromise) await this._readyPromise;
+    if (!this.streamId) {
+      throw makeError('STREAM_CLOSED', 'BrokerSocket is not connected', false);
+    }
+    const params = {
+      streamId: this.streamId,
+      accountLabel: String(accountLabel),
+      username: username == null ? null : String(username),
+    };
+    if (expectedBindingId != null && String(expectedBindingId).length > 0) {
+      params.expectedBindingId = String(expectedBindingId);
+    }
+    const { promise } = brokerCallDetached('tcp.bind_account', params, 15_000);
+    return promise;
+  }
+
+  async upgradeTls(serverName = null) {
+    if (this._readyPromise) await this._readyPromise;
+    if (!this.streamId) {
+      throw makeError('STREAM_CLOSED', 'BrokerSocket is not connected', false);
+    }
+    this._upgrading = true;
+    // Wait for any queued writes to flush before initiating kernel STARTTLS.
+    await this._writeChain.catch(() => {});
+    if (this._activeReadId) {
+      cancelBrokerCall(this._activeReadId, 'STARTTLS_UPGRADE');
+      this._activeReadId = null;
+    }
+    const targetName = serverName || this.servername || this.remoteAddress;
+    const { promise } = brokerCallDetached(
+      'tcp.upgrade_tls',
+      {
+        streamId: this.streamId,
+        serverName: targetName ? String(targetName) : null,
+      },
+      20_000,
+    );
+    try {
+      await promise;
+      this.encrypted = true;
+      this.authorized = true;
+      if (targetName) this.servername = String(targetName);
+      if (this._onTlsEstablished) {
+        await this._onTlsEstablished(this);
+      }
+      this._upgrading = false;
+      this._armIdleTimer();
+      this.emit('secureConnect');
+      if (this._wantRead) {
+        this._pumpReads();
+      }
+      return this;
+    } catch (err) {
+      this._upgrading = false;
+      this.destroy(err);
+      throw err;
+    }
+  }
+
+  _read() {
+    this._wantRead = true;
+    if (this._connected && !this._upgrading && !this._closing && !this.destroyed) {
+      this._pumpReads();
+    }
+  }
+
+  _pumpReads() {
+    if (this._readingLoop || !this._connected || this._upgrading || this._closing || this.destroyed) {
+      return;
+    }
+    this._readingLoop = true;
+    (async () => {
+      try {
+        while (this._wantRead && !this._upgrading && !this._closing && !this.destroyed && this.streamId) {
+          const { id, promise } = brokerCallDetached(
+            'tcp.read',
+            { streamId: this.streamId, maxBytes: 16_384, timeoutMs: 20_000 },
+            25_000,
+          );
+          this._activeReadId = id;
+          let res;
+          try {
+            res = await promise;
+          } catch (err) {
+            this._activeReadId = null;
+            if (this._upgrading || this._closing || this.destroyed) {
+              break;
+            }
+            if (err?.code === 'CANCELLED') {
+              continue;
+            }
+            this.destroy(err);
+            return;
+          }
+          this._activeReadId = null;
+          if (this._upgrading || this._closing || this.destroyed) {
+            break;
+          }
+          if (res?.timedOut) {
+            continue;
+          }
+          const chunk = res?.dataBase64 ? Buffer.from(String(res.dataBase64), 'base64') : Buffer.alloc(0);
+          if (chunk.length > 0) {
+            this.bytesRead += chunk.length;
+            this._armIdleTimer();
+            const keepGoing = this.push(chunk);
+            if (!keepGoing) {
+              this._wantRead = false;
+              break;
+            }
+          }
+          if (res?.eof) {
+            this._wantRead = false;
+            this.push(null);
+            break;
+          }
+        }
+      } finally {
+        this._readingLoop = false;
+      }
+    })();
+  }
+
+  _write(chunk, encoding, callback) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
+    this._writeChain = this._writeChain
+      .then(async () => {
+        if (this._readyPromise) await this._readyPromise;
+        if (!this.streamId || this._closing || this.destroyed) {
+          throw makeError('STREAM_CLOSED', 'BrokerSocket is closed', false);
+        }
+        const MAX_WRITE_CHUNK = 256 * 1024;
+        for (let offset = 0; offset < buf.length; offset += MAX_WRITE_CHUNK) {
+          const slice = buf.subarray(offset, offset + MAX_WRITE_CHUNK);
+          const { promise } = brokerCallDetached(
+            'tcp.write',
+            { streamId: this.streamId, dataBase64: slice.toString('base64') },
+            30_000,
+          );
+          await promise;
+        }
+        this.bytesWritten += buf.length;
+        this._armIdleTimer();
+      })
+      .then(() => callback(), (err) => callback(err));
+  }
+
+  _final(callback) {
+    this._writeChain.then(() => callback(), () => callback());
+  }
+
+  _destroy(err, callback) {
+    this._closing = true;
+    this._wantRead = false;
+    if (this._idleTimer) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+    if (this._activeReadId) {
+      cancelBrokerCall(this._activeReadId, 'SOCKET_CLOSED');
+      this._activeReadId = null;
+    }
+    const sid = this.streamId;
+    this.streamId = null;
+    if (sid) {
+      cleanupCall('tcp.close', { streamId: sid });
+    }
+    callback(err);
+  }
+}
+
+function isBrokerSocket(candidate) {
+  return Boolean(candidate && typeof candidate === 'object' && candidate[BROKER_SOCKET_SYMBOL] === true);
+}
+
+const tcp = Object.freeze({
+  BrokerSocket,
+  async connect(params) {
+    requireContract12('tcp');
+    return brokerCall('tcp.connect', {
+      host: String(params?.host ?? ''),
+      port: toSafeInt(params?.port ?? 0, 'port'),
+      tls: Boolean(params?.tls ?? true),
+      sni: params?.sni == null ? null : String(params.sni),
+      timeoutMs: params?.timeoutMs == null ? null : toSafeInt(params.timeoutMs, 'timeoutMs'),
+    });
+  },
+  async upgradeTls(streamId, serverName = null) {
+    requireContract12('tcp');
+    return brokerCall('tcp.upgrade_tls', {
+      streamId: String(streamId),
+      serverName: serverName == null ? null : String(serverName),
+    });
+  },
+  async bindAccount(params) {
+    requireContract12('tcp');
+    const req = {
+      streamId: String(params?.streamId ?? ''),
+      accountLabel: String(params?.accountLabel ?? ''),
+      username: params?.username == null ? null : String(params.username),
+    };
+    if (params?.expectedBindingId != null && String(params.expectedBindingId).length > 0) {
+      req.expectedBindingId = String(params.expectedBindingId);
+    }
+    return brokerCall('tcp.bind_account', req);
+  },
+  async write(streamId, data) {
+    requireContract12('tcp');
+    const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
+    return brokerCall('tcp.write', {
+      streamId: String(streamId),
+      dataBase64: buf.toString('base64'),
+    });
+  },
+  async read(streamId, opts = {}) {
+    requireContract12('tcp');
+    const res = await brokerCall('tcp.read', {
+      streamId: String(streamId),
+      maxBytes: opts.maxBytes == null ? null : toSafeInt(opts.maxBytes, 'maxBytes'),
+      timeoutMs: opts.timeoutMs == null ? null : toSafeInt(opts.timeoutMs, 'timeoutMs'),
+    });
+    return {
+      data: res?.dataBase64 ? new Uint8Array(Buffer.from(res.dataBase64, 'base64')) : new Uint8Array(0),
+      eof: Boolean(res?.eof),
+      timedOut: Boolean(res?.timedOut),
+    };
+  },
+  async close(streamId) {
+    requireContract12('tcp');
+    await brokerCall('tcp.close', { streamId: String(streamId) });
+  },
+  createConnection(options, connectListener) {
+    requireContract12('tcp');
+    const opts = typeof options === 'object' && options !== null ? options : {};
+    const sock = new BrokerSocket({
+      ...opts,
+      tls: Boolean(opts.tls ?? opts.secure ?? false),
+    });
+    return sock._startConnect(opts, connectListener);
+  },
+  connectTls(options, secureConnectListener) {
+    requireContract12('tcp');
+    const opts = typeof options === 'object' && options !== null ? options : {};
+    if (isBrokerSocket(opts.socket)) {
+      const sock = opts.socket;
+      if (typeof opts.onTlsEstablished === 'function') {
+        sock._onTlsEstablished = opts.onTlsEstablished;
+      }
+      if (typeof secureConnectListener === 'function') {
+        sock.once('secureConnect', secureConnectListener);
+      }
+      sock.upgradeTls(opts.servername ?? opts.sni ?? opts.host ?? null).catch(() => {
+        // Error is emitted on `sock` via `destroy(err)`.
+      });
+      return sock;
+    }
+    const sock = new BrokerSocket({ ...opts, tls: true });
+    return sock._startConnect(opts, secureConnectListener);
+  },
+});
+
+function normalizeConnectCallArgs(args) {
+  let opts = {};
+  let cb;
+  if (typeof args[0] === 'number' || (typeof args[0] === 'string' && /^\d+$/.test(args[0]))) {
+    opts.port = Number(args[0]);
+    if (typeof args[1] === 'string') {
+      opts.host = args[1];
+      if (typeof args[2] === 'object' && args[2] !== null) {
+        opts = { ...args[2], ...opts };
+        if (typeof args[3] === 'function') cb = args[3];
+      } else if (typeof args[2] === 'function') {
+        cb = args[2];
+      }
+    } else if (typeof args[1] === 'object' && args[1] !== null) {
+      opts = { ...args[1], ...opts };
+      if (typeof args[2] === 'function') cb = args[2];
+    } else if (typeof args[1] === 'function') {
+      cb = args[1];
+    }
+  } else if (args[0] && typeof args[0] === 'object') {
+    opts = args[0];
+    if (typeof args[1] === 'function') cb = args[1];
+  }
+  return { opts, cb };
+}
+
+// Intercept `node:net` and `node:tls` connection factories when broker contract 1.2.0
+// is active so unmodified libraries (`imapflow`, `nodemailer`, etc.) run transparently
+// over kernel-brokered `BrokerSocket` streams inside the network-isolated sandbox.
+if (supports12) {
+  const originalTlsConnect = tls.connect.bind(tls);
+  tls.connect = function patchedTlsConnect(...args) {
+    const { opts, cb } = normalizeConnectCallArgs(args);
+    if (isBrokerSocket(opts.socket) || (opts.host && opts.port)) {
+      return tcp.connectTls(opts, cb);
+    }
+    return originalTlsConnect(...args);
+  };
+  const originalNetConnect = net.connect.bind(net);
+  const patchedNetConnect = function patchedNetConnect(...args) {
+    const { opts, cb } = normalizeConnectCallArgs(args);
+    if (!opts.path && opts.host && opts.port) {
+      return tcp.createConnection({ ...opts, tls: false }, cb);
+    }
+    return originalNetConnect(...args);
+  };
+  net.connect = patchedNetConnect;
+  net.createConnection = patchedNetConnect;
+}
+
+const dns = Object.freeze({
+  async resolveSrv(name) {
+    requireContract12('dns');
+    return brokerCall('dns.resolve_srv', { name: String(name) });
+  },
+  async resolveMx(domain) {
+    requireContract12('dns');
+    return brokerCall('dns.resolve_mx', { domain: String(domain) });
+  },
+  async resolveTxt(name) {
+    requireContract12('dns');
+    return brokerCall('dns.resolve_txt', { name: String(name) });
+  },
+});
+
 // Virtualized fetch() routed exclusively through the kernel HTTP broker.
 async function brokeredFetch(url, init = {}) {
   const headers = [];
@@ -1048,6 +1570,8 @@ const broker = Object.freeze({
   validation,
   eventRouting,
   workspace,
+  tcp,
+  dns,
   fetch: brokeredFetch,
 });
 
@@ -1101,15 +1625,37 @@ const VIRTUAL_MODULES_1_1 = {
   'chariox:app/workspace@1.1.0': { prop: 'workspace', exports: ['changes', 'commit', 'push'] },
 };
 
+const VIRTUAL_MODULES_1_2 = {
+  'chariox:app/tcp@1.2.0': {
+    prop: 'tcp',
+    exports: [
+      'BrokerSocket', 'connect', 'upgradeTls', 'bindAccount',
+      'write', 'read', 'close', 'createConnection', 'connectTls',
+    ],
+  },
+  'chariox:app/dns@1.2.0': {
+    prop: 'dns',
+    exports: ['resolveSrv', 'resolveMx', 'resolveTxt'],
+  },
+};
+
 function virtualModuleSource(specifier) {
   const base = VIRTUAL_MODULES_1_0[specifier];
-  const ext = VIRTUAL_MODULES_1_1[specifier];
-  const entry = base ?? (supports11 ? ext : null);
+  const ext11 = VIRTUAL_MODULES_1_1[specifier];
+  const ext12 = VIRTUAL_MODULES_1_2[specifier];
+  const entry = base ?? (supports11 ? ext11 : null) ?? (supports12 ? ext12 : null);
   if (!entry) {
-    if (ext) {
+    if (ext12) {
       throw makeError(
         'INCOMPATIBLE_CONTRACT',
-        `module ${specifier} requires brokerContract 1.1.0 (current: ${brokerContract})`,
+        `module ${specifier} requires brokerContract 1.2.0 (current: ${brokerContract})`,
+        false,
+      );
+    }
+    if (ext11) {
+      throw makeError(
+        'INCOMPATIBLE_CONTRACT',
+        `module ${specifier} requires brokerContract 1.1.0 or newer (current: ${brokerContract})`,
         false,
       );
     }
@@ -1128,14 +1674,25 @@ function installVirtualBrokerLoader() {
     moduleApi.registerHooks({
       resolve(specifier, context, nextResolve) {
         if (specifier.startsWith('chariox:app/')) {
-          if (Object.hasOwn(VIRTUAL_MODULES_1_1, specifier) && !supports11) {
+          if (Object.hasOwn(VIRTUAL_MODULES_1_2, specifier) && !supports12) {
             throw makeError(
               'INCOMPATIBLE_CONTRACT',
-              `module ${specifier} requires brokerContract 1.1.0 (current: ${brokerContract})`,
+              `module ${specifier} requires brokerContract 1.2.0 (current: ${brokerContract})`,
               false,
             );
           }
-          if (Object.hasOwn(VIRTUAL_MODULES_1_0, specifier) || Object.hasOwn(VIRTUAL_MODULES_1_1, specifier)) {
+          if (Object.hasOwn(VIRTUAL_MODULES_1_1, specifier) && !supports11) {
+            throw makeError(
+              'INCOMPATIBLE_CONTRACT',
+              `module ${specifier} requires brokerContract 1.1.0 or newer (current: ${brokerContract})`,
+              false,
+            );
+          }
+          if (
+            Object.hasOwn(VIRTUAL_MODULES_1_0, specifier)
+            || Object.hasOwn(VIRTUAL_MODULES_1_1, specifier)
+            || Object.hasOwn(VIRTUAL_MODULES_1_2, specifier)
+          ) {
             return {
               url: `${virtualPrefix}${encodeURIComponent(specifier)}`,
               shortCircuit: true,
@@ -1161,16 +1718,21 @@ function installVirtualBrokerLoader() {
     const allowed = {
       ...VIRTUAL_MODULES_1_0,
       ...(supports11 ? VIRTUAL_MODULES_1_1 : {}),
+      ...(supports12 ? VIRTUAL_MODULES_1_2 : {}),
     };
     const hookSource = `
       const ALLOWED = ${JSON.stringify(allowed)};
       const PREFIX = ${JSON.stringify(virtualPrefix)};
       const CONTRACT = ${JSON.stringify(brokerContract)};
       const ONLY_1_1 = ${JSON.stringify(Object.keys(VIRTUAL_MODULES_1_1))};
+      const ONLY_1_2 = ${JSON.stringify(Object.keys(VIRTUAL_MODULES_1_2))};
       export async function resolve(specifier, context, nextResolve) {
         if (specifier.startsWith('chariox:app/')) {
-          if (ONLY_1_1.includes(specifier) && CONTRACT !== '1.1.0') {
-            throw new Error('INCOMPATIBLE_CONTRACT: ' + specifier + ' requires brokerContract 1.1.0');
+          if (ONLY_1_2.includes(specifier) && CONTRACT !== '1.2.0') {
+            throw new Error('INCOMPATIBLE_CONTRACT: ' + specifier + ' requires brokerContract 1.2.0');
+          }
+          if (ONLY_1_1.includes(specifier) && CONTRACT !== '1.1.0' && CONTRACT !== '1.2.0') {
+            throw new Error('INCOMPATIBLE_CONTRACT: ' + specifier + ' requires brokerContract 1.1.0 or newer');
           }
           if (Object.hasOwn(ALLOWED, specifier)) {
             return { url: PREFIX + encodeURIComponent(specifier), shortCircuit: true };

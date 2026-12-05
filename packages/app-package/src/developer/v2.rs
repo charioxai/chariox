@@ -17,13 +17,16 @@ pub(super) fn generate_manifest(
 ) -> Result<ManifestV2> {
     let needs_1_1 =
         options.capabilities.event_routing.is_some() || options.capabilities.workspace.is_some();
+    let needs_1_2 = options.capabilities.tcp.is_some();
     let is_node_entry = options.runtime_entry != "runtime/main.js"
         && (options.runtime_entry.ends_with(".mjs") || options.runtime_entry.ends_with(".js"));
     let (world, broker_contract, runtime, build) = if is_node_entry {
         (
             None,
             Some(
-                if needs_1_1 {
+                if needs_1_2 {
+                    v2::BROKER_CONTRACT_1_2
+                } else if needs_1_1 {
                     v2::BROKER_CONTRACT_1_1
                 } else {
                     v2::BROKER_CONTRACT_1_0
@@ -109,6 +112,7 @@ fn policy(publisher: TrustedPublisher, limits: &Limits) -> PolicyV2 {
             RequiredFeature::CredentialedHttp,
             RequiredFeature::EventRouting,
             RequiredFeature::Workspace,
+            RequiredFeature::TcpTls,
         ]),
         vec![
             SupportedWorld {

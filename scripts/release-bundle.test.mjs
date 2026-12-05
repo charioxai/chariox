@@ -296,3 +296,30 @@ test('MP-07 generic Setup is included in the signed distribution inventory when 
   await put(join(options.output, 'bin/chariox-setup'), '#!/bin/sh\necho modified\n', 0o755);
   await assert.rejects(verifyBundle(options.output, releasePublic), /does not match/);
 });
+
+test('built-in App archives and publisher pins are included in share/chariox/apps and signed', async context => {
+  const { options, releaseKeyPath, releasePublic } = await fixture(context);
+  const appsDir = join(options.output, '..', 'builtin-apps');
+  await put(join(appsDir, 'com.chariox.mail.chariox-app'), 'signed-archive-bytes');
+  await assert.rejects(assemble({ ...options, builtinAppsDir: appsDir }), /missing com\.chariox\.mail\.publisher\.json/);
+  await put(join(appsDir, 'com.chariox.mail.publisher.json'), '{"publisher_id":"com.chariox"}\n');
+  await assemble({ ...options, builtinAppsDir: appsDir });
+  await signBundle(options.output, releaseKeyPath);
+  await verifyBundle(options.output, releasePublic);
+  const manifest = JSON.parse(await readFile(join(options.output, 'manifest.json')));
+  assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.mail.chariox-app'));
+  assert.ok(manifest.files.some(entry => entry.path === 'share/chariox/apps/com.chariox.mail.publisher.json'));
+});
+
+test('release-bundle workflow isolates package installs and esbuild from release signing keys', async () => {
+  const workflow = await readFile(join(repository, '.github/workflows/release-bundle.yml'), 'utf8');
+  const steps = workflow.split(/\n\s+- name: /);
+  for (const step of steps) {
+    const hasSecret = /secrets\.CHARIOX_RELEASE_KEY|secrets\.CHARIOX_BUILTIN_APP_KEY/.test(step);
+    const runsThirdPartyInstall = /pnpm install|npm --prefix apps\/mail ci|--bundle-only/.test(step);
+    assert.equal(hasSecret && runsThirdPartyInstall, false, 'signing secrets must never share a step with package installs or esbuild');
+  }
+  assert.match(workflow, /--ignore-scripts/);
+  assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/mail-bundle"/);
+  assert.doesNotMatch(workflow, /--ephemeral-dev-key/);
+});

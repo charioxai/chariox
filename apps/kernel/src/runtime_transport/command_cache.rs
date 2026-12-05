@@ -251,6 +251,7 @@ pub(crate) fn request_is_cacheable(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::SubscribeUserAppViews(_)
             | LocalDaemonRequest::AnswerUserDomainInteraction(_)
             | LocalDaemonRequest::InspectAppView(_)
+            | LocalDaemonRequest::InspectAppConfirmationInput(_)
             | LocalDaemonRequest::OpenAppView(_)
             | LocalDaemonRequest::SetAppViewPanel(_)
             | LocalDaemonRequest::UninstallApp(_)

@@ -217,7 +217,56 @@ The call travels page -> host -> embedding client over two private MessagePorts:
 The client holds the connection and the view lease; the page never does. Declared
 methods, input schemas and admission stay the kernel's: Web sends `CallUserAppView`
 over its existing link and the kernel refuses an unknown method or a wrong input.
-There is still no generation fence, state subscription or `action`/`view` surface.
+
+## Stage 1 Chrome, Deep-Link & Handoff Bridge (`window.chariox`)
+
+Over the same single private `MessagePort` (preserving `sandbox="allow-scripts"`,
+opaque `origin === "null"`, strict AV1 CSP, zero `allow-same-origin`, zero external
+network, and zero App HTML in trusted chrome), `bootstrap.mjs` exposes frozen,
+non-configurable guest APIs validated at both the guest boundary and the trusted host
+(`call-bridge.mjs` / `host.mjs` / `client.mjs`):
+
+- **Declarative window footer (`window.chariox.ui`):**
+  - `setFooter(items)` accepts up to 12 validated declarative items (`status`, `button`,
+    `toggle`, `separator`) with closed icon names, bounded plain text (ASCII control
+    characters stripped), and unique safe action IDs, sending `chariox.ui.setFooter`
+    over the private port (rejecting invalid payloads with `INVALID_FOOTER`).
+  - `onFooterAction(fn)` delivers frozen `{id, pressed?}` events from host
+    `chariox.app-view.footer-action` messages and returns an idempotent unsubscribe function.
+- **Agent Pane layout hints (`window.chariox.ui`):**
+  - `setAgentPane(hint)` / `setAgentPanel(hint)` validates placement/preset (`right`,
+    `left`, `bottom`, `floating`, `inline-prompt`, `hidden`), optional `open`, and
+    CSS pixel size (`120..1200`), sending `chariox.ui.setAgentPane` over the private
+    port (rejecting invalid hints with `INVALID_AGENT_PANE`). Trusted chrome enforces
+    user override precedence outside the iframe.
+- **Deep-link navigation (`window.chariox.onNavigate`):**
+  - `onNavigate(fn)` delivers frozen `{route, params}` payloads from host
+    `chariox.app-view.navigate` messages, buffering initial route(s) emitted before the
+    first listener registers and flushing them in order on attachment.
+- **Pre-quiescence capture, chunked draft handoff & host-paced replay (`window.chariox.view`):**
+  - `beforeUpdate(fn)` registers up to 8 handlers (`TOO_MANY_HANDLERS` beyond 8) run
+    under the bounded deadline (`<= 5000 ms`) when the host sends
+    `chariox.app-view.before-update`, scrubbing Vault-filled fields and reporting
+    `chariox.view.prepareReady`.
+  - Drafts `<= 192 KiB` UTF-8 travel inline; drafts `> 192 KiB` and `<= 2 MiB` (such as
+    ~400 KiB Univer/Excalidraw drafts) are split into `<= 192 KiB` base64 chunks
+    (`chariox.app-view.handoff-draft-chunk`, `<= 144 KiB` raw UTF-8 per chunk) with
+    `{draft_id, total_bytes, sha256, chunk_count}` and reassembled + SHA-256 verified
+    in both directions (`DRAFT_INTEGRITY_ERROR` on tamper, truncation, or missing chunks).
+  - `initialDraft` (read-only getter) and `onHandoff(fn)` / `onHandoffRestore(fn)`
+    expose verified frozen restore payloads from `chariox.app-view.handoff-restore`.
+  - `onHandoffInput(fn)` and `onHandoffAbort(fn)` deliver host-paced queued inputs
+    (`chariox.app-view.handoff-input`) and aborts (`chariox.app-view.handoff-abort`,
+    clearing partial buffers).
+  - `handoffApplied(ack)` and `draftConflict(detail)` send validated acknowledgements
+    (`chariox.view.handoffApplied` / `chariox.view.draftConflict`), automatically
+    chunking updated `draftSnapshot` payloads `> 192 KiB`.
+- **Embedding client handle (`client.mjs`):**
+  - `mountAppView` preserves `{ready, close}` and adds serialized, pre-mount-buffered
+    host push helpers (`send`, `sendFooterAction`, `navigate`, `requestBeforeUpdate`,
+    `restoreHandoff`, `sendHandoffInput`, `abortHandoff`) with automatic chunking and
+    cleanup on `close()`.
+
 AV3 must bind the single App service port to the admitted descriptor's view,
 owner/Room, generation and declared operations; App messages cannot choose them.
 AV4 must accept only that port in real conversation chrome. An App can emit raw

@@ -218,6 +218,7 @@ pub fn verify_app<'a>(
                 v2::RequiredFeature::CredentialedHttp,
                 v2::RequiredFeature::EventRouting,
                 v2::RequiredFeature::Workspace,
+                v2::RequiredFeature::TcpTls,
             ]
             .into(),
             [("chariox:app/app", 1), ("chariox:app/migration", 0)]
