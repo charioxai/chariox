@@ -85,14 +85,17 @@ impl Placed {
         if tokio::time::Instant::now() >= deadline {
             return;
         }
-        let _asking = match self.asking.try_lock() {
-            Ok(guard) => guard,
+        let (_asking, rpc_deadline) = match self.asking.try_lock() {
+            Ok(guard) => (guard, deadline),
             Err(_) => {
                 let wait_until = deadline.min(occupied_deadline);
-                if tokio::time::Instant::now() < wait_until {
-                    let _ = tokio::time::timeout_at(wait_until, self.asking.lock()).await;
+                if tokio::time::Instant::now() >= wait_until {
+                    return;
                 }
-                return;
+                match tokio::time::timeout_at(wait_until, self.asking.lock()).await {
+                    Ok(guard) => (guard, wait_until),
+                    Err(_) => return,
+                }
             }
         };
         let answered_at = self.answered_at();
@@ -103,11 +106,15 @@ impl Placed {
         {
             return;
         }
+        if tokio::time::Instant::now() >= rpc_deadline {
+            return;
+        }
         *self.asked_at.lock().expect("placed launch poisoned") = Some(std::time::Instant::now());
         let Some(remote_id) = self.remote_id.get() else {
             return;
         };
-        if let Ok(Ok(there)) = tokio::time::timeout_at(deadline, self.target.state(remote_id)).await
+        if let Ok(Ok(there)) =
+            tokio::time::timeout_at(rpc_deadline, self.target.state(remote_id)).await
         {
             self.seen_there(there);
         }
