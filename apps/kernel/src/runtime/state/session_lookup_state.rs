@@ -157,12 +157,7 @@ impl KernelRuntimeState {
         let agent_activity_revision = self.owned.session_projection.change_sequence();
         let mut session = self.session_for_state_read(&request.session_id)?;
         let agent_activity = self.agent_activity_for_session(&session);
-        let mut projected_agents = session.agents().to_vec();
-        crate::runtime::projection::apply_runtime_activity_to_agents(
-            &mut projected_agents,
-            &agent_activity,
-        );
-        session.set_agents(projected_agents);
+        session.apply_projected_agent_activity(&agent_activity);
         Ok(LocalDaemonResponse::SessionState {
             room_workflows: crate::runtime::projection::RoomWorkflowInventory::project(
                 &session,

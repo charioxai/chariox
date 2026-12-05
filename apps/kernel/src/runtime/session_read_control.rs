@@ -62,19 +62,12 @@ pub(crate) fn projected_session_state_response(
         caller_user_id,
         runtime_state.durable_state_store(),
     )?;
-    let mut projected_agents = redacted_session.agents().to_vec();
-    crate::runtime::projection::apply_runtime_activity_to_agents(
-        &mut projected_agents,
-        &agent_activity,
-    );
-    redacted_session.set_agents(projected_agents);
+    let agent_activity =
+        redact_agent_activity_for_session(agent_activity, &redacted_session, caller_user_id);
+    redacted_session.apply_projected_agent_activity(&agent_activity);
     Ok(LocalDaemonResponse::SessionState {
         room_workflows,
-        agent_activity: redact_agent_activity_for_session(
-            agent_activity,
-            &redacted_session,
-            caller_user_id,
-        ),
+        agent_activity,
         agent_activity_revision,
         processes: runtime_state.room_agent_processes(&redacted_session),
         jobs: runtime_state
@@ -357,6 +350,7 @@ pub(crate) fn projected_session_inspection_response(
                 };
             let activity = runtime_state.agent_activity_status_for_session(&session);
             let session = session.redacted_for_user(caller_user_id);
+            let activity = redact_agent_activity_for_session(activity, &session, caller_user_id);
             let mut agents: Vec<_> = session
                 .agents()
                 .iter()
