@@ -11,6 +11,8 @@ use crate::provider::startup_diagnostic::ProviderStartupDiagnostic;
 use crate::provider::OpenCodeClient;
 
 pub(crate) const OPENCODE_CATALOG_START: &str = "start OpenCode catalog";
+const OPENCODE_CATALOG_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const OPENCODE_CATALOG_MAX_RSS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub(in crate::provider) struct OpenCodeCatalogStartup {
     executable: String,
@@ -110,7 +112,13 @@ pub(crate) fn ensure_opencode_account_endpoint(
     let owner_user_id = owner_user_id.to_string();
     let account_profile = account_profile.to_string();
     OPENCODE_ACCOUNT_ENDPOINTS
-        .get_or_init(|| AccountEndpoints::new("opencode.catalog"))
+        .get_or_init(|| {
+            AccountEndpoints::with_limits(
+                "opencode.catalog",
+                Some(OPENCODE_CATALOG_IDLE_TIMEOUT),
+                Some(OPENCODE_CATALOG_MAX_RSS_BYTES),
+            )
+        })
         .ensure(
             key,
             endpoint_is_healthy,
@@ -142,7 +150,10 @@ pub(crate) fn ensure_opencode_account_endpoint(
                         .and_then(|(_, port)| port.parse().ok())
                         .expect("managed OpenCode port"),
                 };
-                let launch = crate::provider::apply_managed_provider_isolation(launch, &request)?;
+                let mut launch =
+                    crate::provider::apply_managed_provider_isolation(launch, &request)?;
+                #[cfg(target_os = "linux")]
+                bind_launch_to_parent_death(&mut launch);
                 let mut command = crate::provider::command_from_provider_launch(launch)?;
                 command
                     .stdin(Stdio::null())
@@ -152,16 +163,7 @@ pub(crate) fn ensure_opencode_account_endpoint(
                     command.env_remove(name);
                 }
                 #[cfg(unix)]
-                unsafe {
-                    use std::os::unix::process::CommandExt;
-                    command.pre_exec(|| {
-                        if libc::setsid() < 0 {
-                            Err(std::io::Error::last_os_error())
-                        } else {
-                            Ok(())
-                        }
-                    });
-                }
+                apply_catalog_child_pre_exec(&mut command);
                 let child = crate::process_spawn::spawn_command(command).map_err(|error| {
                     DaemonError::LocalTransport {
                         operation: "ensure_opencode_account_endpoint",
@@ -186,6 +188,79 @@ pub(crate) fn invalidate_opencode_account_endpoint(owner_user_id: &str, account_
 pub(crate) fn shutdown_opencode_account_endpoints() {
     if let Some(endpoints) = OPENCODE_ACCOUNT_ENDPOINTS.get() {
         endpoints.shutdown();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bind_launch_to_parent_death(launch: &mut crate::provider::ProviderLaunchResult) {
+    // The kernel runs with PR_SET_DUMPABLE(0), so Linux clears any pre-exec
+    // PR_SET_PDEATHSIG across execve. Binding after exec via bwrap's
+    // --die-with-parent (or setpriv --pdeathsig KILL when unconfined) ensures
+    // the catalog helper dies immediately if the kernel exits abruptly.
+    if launch.pty_args.iter().any(|arg| arg == "--die-with-parent") {
+        return;
+    }
+    let is_bwrap_path = |value: &str| {
+        std::path::Path::new(value)
+            .file_name()
+            .and_then(|name| name.to_str())
+            == Some("bwrap")
+    };
+    if launch.pty_program.as_deref().is_some_and(is_bwrap_path) {
+        launch.pty_args.insert(0, "--die-with-parent".to_string());
+        return;
+    }
+    if let Some(index) = launch.pty_args.iter().position(|arg| is_bwrap_path(arg)) {
+        launch
+            .pty_args
+            .insert(index + 1, "--die-with-parent".to_string());
+        return;
+    }
+    if let Some(program) = launch.pty_program.take() {
+        let setpriv = ["/usr/bin/setpriv", "/bin/setpriv"]
+            .into_iter()
+            .find(|candidate| std::path::Path::new(candidate).is_file());
+        if let Some(setpriv) = setpriv {
+            let mut wrapped = vec![
+                "--pdeathsig".to_string(),
+                "KILL".to_string(),
+                "--".to_string(),
+                program,
+            ];
+            wrapped.append(&mut launch.pty_args);
+            launch.pty_program = Some(setpriv.to_string());
+            launch.pty_args = wrapped;
+        } else {
+            launch.pty_program = Some(program);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn apply_catalog_child_pre_exec(command: &mut std::process::Command) {
+    #[cfg(target_os = "linux")]
+    let parent_pid = unsafe { libc::getpid() };
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // `spawn_command` launches on the permanent kernel spawn-owner
+                // thread, so PR_SET_PDEATHSIG ends the catalog helper
+                // immediately if the kernel exits abruptly (SIGKILL / OOM)
+                // instead of leaving an orphaned `opencode serve` behind.
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+            }
+            Ok(())
+        });
     }
 }
 
@@ -255,5 +330,120 @@ mod tests {
             message,
             "OpenCode could not start its model catalog. Retry starting OpenCode."
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn catalog_child_dies_immediately_when_parent_is_killed_abruptly() {
+        use std::io::BufRead;
+        let helper = format!(
+            "{}::catalog_pdeathsig_parent_helper",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut parent = crate::process_spawn::command(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                &helper,
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = std::io::BufReader::new(parent.stdout.take().unwrap());
+        let mut child_pid = None;
+        let mut line = String::new();
+        let mut seen_output = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            seen_output.push_str(&line);
+            if let Some((_, rest)) = line.trim().split_once("CATALOG_CHILD_PID=") {
+                child_pid = rest.trim().parse::<u32>().ok();
+                break;
+            }
+            line.clear();
+        }
+        let child_pid = child_pid.unwrap_or_else(|| {
+            panic!("helper must report spawned catalog child pid; stdout={seen_output:?}")
+        });
+        let mut cleanup =
+            crate::runtime::owned_process_signals::OwnedProcessSignals::for_pid(child_pid).unwrap();
+        assert!(
+            !cleanup.all_exited().unwrap(),
+            "catalog child should be alive while parent is alive"
+        );
+        // Abruptly terminate the parent (simulating SIGKILL / OOM) without running shutdown hooks.
+        let _ = parent.kill();
+        let _ = parent.wait();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !cleanup.all_exited().unwrap() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = !cleanup.all_exited().unwrap();
+        let _ = cleanup.kill_owned_processes();
+        assert!(
+            !survived,
+            "catalog child {child_pid} survived abrupt parent exit instead of dying via PR_SET_PDEATHSIG"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "subprocess-only: spawns a pdeathsig child and blocks until killed"]
+    fn catalog_pdeathsig_parent_helper() {
+        // Match the production kernel's non-dumpable state, where Linux clears
+        // pre-exec PR_SET_PDEATHSIG across execve.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
+        let mut launch = crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "opencode:catalog-test".to_string(),
+            pty_target: None,
+            pty_program: Some("/bin/sleep".to_string()),
+            pty_args: vec!["30".to_string()],
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        };
+        bind_launch_to_parent_death(&mut launch);
+        let mut command = crate::provider::command_from_provider_launch(launch).unwrap();
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        apply_catalog_child_pre_exec(&mut command);
+        let child = crate::process_spawn::spawn_command(command).unwrap();
+        use std::io::Write as _;
+        println!("\nCATALOG_CHILD_PID={}", child.id());
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bind_launch_to_parent_death_inserts_die_with_parent_for_bwrap() {
+        let mut launch = crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "opencode:catalog".to_string(),
+            pty_target: None,
+            pty_program: Some("/usr/bin/env".to_string()),
+            pty_args: vec![
+                "--ignore-signal=HUP,INT,QUIT,TERM".to_string(),
+                "--".to_string(),
+                "/usr/bin/bwrap".to_string(),
+                "--dev-bind".to_string(),
+                "/".to_string(),
+                "/".to_string(),
+            ],
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        };
+        bind_launch_to_parent_death(&mut launch);
+        assert_eq!(launch.pty_args[2], "/usr/bin/bwrap");
+        assert_eq!(launch.pty_args[3], "--die-with-parent");
+        assert_eq!(launch.pty_args[4], "--dev-bind");
     }
 }

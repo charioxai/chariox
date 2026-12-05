@@ -13,6 +13,7 @@ pub(super) struct ManagedAccountEndpoint {
     pub child: Child,
     credential_revision: Option<String>,
     pending_login: std::sync::Weak<()>,
+    last_used: Instant,
     pub opencode_startup: Option<super::opencode::OpenCodeCatalogStartup>,
     #[cfg(target_os = "linux")]
     processes: crate::runtime::owned_process_signals::OwnedProcessHandles,
@@ -42,6 +43,7 @@ impl ManagedAccountEndpoint {
             child,
             credential_revision: None,
             pending_login: Default::default(),
+            last_used: Instant::now(),
             opencode_startup: None,
             #[cfg(target_os = "linux")]
             processes: Default::default(),
@@ -97,6 +99,27 @@ impl ManagedAccountEndpoint {
         #[cfg(not(target_os = "linux"))]
         reaped
     }
+
+    fn tree_rss_bytes(&mut self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.pin_processes();
+            if let Some(witnesses) = self.witnesses.as_ref() {
+                let mut total = 0_u64;
+                for pid in witnesses.owned_pids() {
+                    if let Some(rss) =
+                        crate::runtime::process_health::resident_set_bytes_for_pid(pid)
+                    {
+                        total = total.saturating_add(rss);
+                    }
+                }
+                if total > 0 {
+                    return total;
+                }
+            }
+        }
+        crate::runtime::process_health::resident_set_bytes_for_pid(self.child.id()).unwrap_or(0)
+    }
 }
 
 type Reply<T> = SyncSender<Result<T, DaemonError>>;
@@ -137,16 +160,28 @@ pub(super) struct AccountEndpoints {
 }
 
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
+#[cfg(not(test))]
+const RSS_POLL_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const RSS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 impl AccountEndpoints {
     pub fn retain_login(&self, key: String) -> Result<std::sync::Arc<()>, DaemonError> {
         self.request(|reply| Command::RetainLogin { key, reply })
     }
     pub fn new(name: &'static str) -> Self {
+        Self::with_limits(name, None, None)
+    }
+
+    pub fn with_limits(
+        name: &'static str,
+        idle_timeout: Option<Duration>,
+        max_rss_bytes: Option<u64>,
+    ) -> Self {
         let (sender, receiver) = mpsc::sync_channel(64);
         std::thread::Builder::new()
             .name(name.into())
-            .spawn(move || supervise(name, receiver))
+            .spawn(move || supervise(name, receiver, idle_timeout, max_rss_bytes))
             .expect("account endpoint supervisor must start");
         Self { sender, name }
     }
@@ -221,10 +256,16 @@ impl AccountEndpoints {
     }
 }
 
-fn supervise(name: &'static str, receiver: Receiver<Command>) {
+fn supervise(
+    name: &'static str,
+    receiver: Receiver<Command>,
+    idle_timeout: Option<Duration>,
+    max_rss_bytes: Option<u64>,
+) {
     let mut endpoints = BTreeMap::<String, ManagedAccountEndpoint>::new();
     let mut aliases = BTreeMap::<String, String>::new();
     let mut unreaped = VecDeque::<ManagedAccountEndpoint>::new();
+    let mut last_rss_check = Instant::now();
     loop {
         // Retry one retained tree per iteration, so transient inspection or FD
         // failures recover without an unbounded sweep ahead of new commands.
@@ -236,6 +277,15 @@ fn supervise(name: &'static str, receiver: Receiver<Command>) {
                 let _ = stop(name, endpoint, &mut unreaped);
             }
         }
+        retire_idle_or_oversized(
+            name,
+            &mut endpoints,
+            &mut aliases,
+            &mut unreaped,
+            idle_timeout,
+            max_rss_bytes,
+            &mut last_rss_check,
+        );
         match receiver.recv_timeout(Duration::from_millis(250)) {
             Ok(Command::RetainLogin { key, reply }) => {
                 let scope = aliases.get(&key).cloned().unwrap_or(key);
@@ -337,13 +387,14 @@ fn ensure(
 ) -> Result<String, DaemonError> {
     let (key, credential_revision) = identity;
     let _watch = stall_watchdog::watch(name, "ensure");
-    if let Some(endpoint) = endpoints.remove(&key) {
+    if let Some(mut endpoint) = endpoints.remove(&key) {
         // A device challenge belongs to this helper. Let it finish before a
         // file revision retires the helper; its completion is the login proof.
         if (endpoint.credential_revision == credential_revision
             || endpoint.pending_login.strong_count() > 0)
             && healthy(&endpoint.endpoint)
         {
+            endpoint.last_used = Instant::now();
             let address = endpoint.endpoint.clone();
             endpoints.insert(key, endpoint);
             return Ok(address);
@@ -364,6 +415,7 @@ fn ensure(
             return Err(error);
         }
         if healthy(&endpoint.endpoint) {
+            endpoint.last_used = Instant::now();
             let address = endpoint.endpoint.clone();
             endpoints.insert(key, endpoint);
             return Ok(address);
@@ -480,6 +532,66 @@ fn stop(
                 operation: "stop_account_endpoint",
                 message: format!("{name}: {error}"),
             })
+        }
+    }
+}
+
+fn retire_idle_or_oversized(
+    name: &'static str,
+    endpoints: &mut BTreeMap<String, ManagedAccountEndpoint>,
+    aliases: &mut BTreeMap<String, String>,
+    unreaped: &mut VecDeque<ManagedAccountEndpoint>,
+    idle_timeout: Option<Duration>,
+    max_rss_bytes: Option<u64>,
+    last_rss_check: &mut Instant,
+) {
+    if let Some(limit) = idle_timeout {
+        let idle_keys: Vec<String> = endpoints
+            .iter()
+            .filter(|(_, endpoint)| {
+                endpoint.pending_login.strong_count() == 0 && endpoint.last_used.elapsed() >= limit
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in idle_keys {
+            aliases.retain(|_, scope| scope != &key);
+            if let Some(endpoint) = endpoints.remove(&key) {
+                crate::logging::info_with_fields(
+                    name,
+                    "retired idle account endpoint",
+                    serde_json::json!({ "idle_timeout_ms": limit.as_millis() as u64 }),
+                );
+                let _ = stop(name, endpoint, unreaped);
+            }
+        }
+    }
+    if let Some(limit_bytes) = max_rss_bytes {
+        if last_rss_check.elapsed() >= RSS_POLL_INTERVAL {
+            *last_rss_check = Instant::now();
+            let oversized: Vec<(String, u64)> = endpoints
+                .iter_mut()
+                .filter_map(|(key, endpoint)| {
+                    if endpoint.pending_login.strong_count() > 0 {
+                        return None;
+                    }
+                    let rss = endpoint.tree_rss_bytes();
+                    (rss > limit_bytes).then(|| (key.clone(), rss))
+                })
+                .collect();
+            for (key, rss_bytes) in oversized {
+                aliases.retain(|_, scope| scope != &key);
+                if let Some(endpoint) = endpoints.remove(&key) {
+                    crate::logging::warn_with_fields(
+                        name,
+                        "retired account endpoint exceeding memory ceiling",
+                        serde_json::json!({
+                            "rss_bytes": rss_bytes,
+                            "limit_bytes": limit_bytes,
+                        }),
+                    );
+                    let _ = stop(name, endpoint, unreaped);
+                }
+            }
         }
     }
 }
@@ -681,6 +793,108 @@ mod tests {
         assert!(
             !descendant_survived,
             "failed pin lost its startup descendant"
+        );
+    }
+
+    #[test]
+    fn idle_timeout_retires_unused_endpoint_and_its_descendant() {
+        let (_root, child, _pid, mut cleanup) = startup_fixture();
+        let owner = AccountEndpoints::with_limits(
+            "idle-timeout-fixture",
+            Some(Duration::from_millis(200)),
+            None,
+        );
+        owner
+            .ensure(
+                "idle".into(),
+                |_| true,
+                Duration::from_secs(2),
+                move || Ok(ManagedAccountEndpoint::new("unused".into(), child)),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cleanup.all_exited().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let survived = !cleanup.all_exited().unwrap();
+        cleanup.kill_owned_processes().unwrap();
+        assert!(
+            !survived,
+            "idle endpoint and its descendant must be retired after idle_timeout"
+        );
+    }
+
+    #[test]
+    fn idle_timeout_respects_pending_login_lease() {
+        let (_root, child, _pid, mut cleanup) = startup_fixture();
+        let owner = AccountEndpoints::with_limits(
+            "idle-lease-fixture",
+            Some(Duration::from_millis(150)),
+            None,
+        );
+        owner
+            .ensure(
+                "leased".into(),
+                |_| true,
+                Duration::from_secs(2),
+                move || Ok(ManagedAccountEndpoint::new("unused".into(), child)),
+            )
+            .unwrap();
+        let lease = owner.retain_login("leased".into()).unwrap();
+        std::thread::sleep(Duration::from_millis(450));
+        assert!(
+            !cleanup.all_exited().unwrap(),
+            "endpoint with active login lease must not retire while leased"
+        );
+        drop(lease);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cleanup.all_exited().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let survived = !cleanup.all_exited().unwrap();
+        cleanup.kill_owned_processes().unwrap();
+        assert!(
+            !survived,
+            "endpoint must retire once its pending login lease is released"
+        );
+    }
+
+    #[test]
+    fn rss_limit_retires_endpoint_exceeding_memory_ceiling() {
+        let mut command = crate::process_spawn::command("python3");
+        command
+            .args([
+                "-c",
+                "buf = bytearray(24 * 1024 * 1024)\nfor i in range(0, len(buf), 4096): buf[i] = 1\nprint('ready', flush=True)\nimport time; time.sleep(30)",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+        let mut cleanup =
+            crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(&child).unwrap();
+        let owner = AccountEndpoints::with_limits("rss-limit-fixture", None, Some(8 * 1024 * 1024));
+        owner
+            .ensure(
+                "heavy".into(),
+                |_| true,
+                Duration::from_secs(2),
+                move || Ok(ManagedAccountEndpoint::new("unused".into(), child)),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cleanup.all_exited().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let survived = !cleanup.all_exited().unwrap();
+        cleanup.kill_owned_processes().unwrap();
+        assert!(
+            !survived,
+            "endpoint exceeding max_rss_bytes must be retired by supervisor"
         );
     }
 }
