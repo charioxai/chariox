@@ -125,7 +125,11 @@ impl KernelRuntimeState {
         {
             return;
         }
-        let outcome = crate::provider::TurnOutcome::from_admission_error(agent.provider(), error);
+        let mut outcome =
+            crate::provider::TurnOutcome::from_admission_error(agent.provider(), error);
+        outcome.reason = self
+            .owned
+            .scrub_room_provider_diagnostic(room, outcome.reason);
         let archive_enabled = self
             .owned
             .config_projection
@@ -166,6 +170,14 @@ impl KernelRuntimeState {
         let _ = self.owned.session_snapshot(room);
         self.publish_changed_agent_trees();
     }
+
+    #[cfg(test)]
+    pub(crate) fn register_room_secret_for_tests(&self, room: &str, secret: &str) {
+        self.owned
+            .room_secret_observations
+            .register(room, secret)
+            .expect("test room secret observation should register");
+    }
 }
 
 fn should_record_prompt_admission_failure(error: &DaemonError) -> bool {
@@ -180,7 +192,25 @@ fn should_record_prompt_admission_failure(error: &DaemonError) -> bool {
             if message == crate::runtime::prompt_state::TARGET_BUSY_MESSAGE
     ) && !matches!(
         error,
-        DaemonError::AgentNotFound { .. }
+        DaemonError::MachineRequest { code, .. }
+            if crate::runtime::room_tool_admission::is_public_code(code)
+    ) && !matches!(
+        error,
+        DaemonError::RelayTransport {
+            operation: "revalidate forwarded peer" | "revalidate forwarded resource use",
+            code,
+            ..
+        } if code == "unauthorized"
+    ) && !matches!(
+        error,
+        DaemonError::LocalTransport {
+            operation: "kernel access"
+                | "agent.lifecycle"
+                | "agent_lifecycle"
+                | "agent trigger claim"
+                | "publication runtime activation",
+            ..
+        } | DaemonError::AgentNotFound { .. }
             | DaemonError::AgentNotInSession { .. }
             | DaemonError::SessionNotFound { .. }
             | DaemonError::SessionAccessDenied { .. }
@@ -195,5 +225,49 @@ fn should_record_prompt_admission_failure(error: &DaemonError) -> bool {
             | DaemonError::InvalidSessionTransition { .. }
             | DaemonError::WorkspaceClaimConflict { .. }
             | DaemonError::LeasedBackingSessionRefused { .. }
+            | DaemonError::KernelRuntimeRoleDenied { .. }
+            | DaemonError::LeaseCallerUnauthorized { .. }
+            | DaemonError::GatewayKeyRevoked
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_record_prompt_admission_failure;
+    use crate::error::{DaemonError, ProviderProfileRefusal};
+
+    #[test]
+    fn caller_auth_and_pre_admission_validation_errors_are_not_recorded_as_agent_errors() {
+        for error in [
+            crate::runtime::kernel_access::error("grant revoked or expired"),
+            crate::durable_state::agent_lifecycle::error(
+                "usage: /goal [--interval 1–60] <objective>",
+            ),
+            DaemonError::LocalTransport {
+                operation: "agent_lifecycle",
+                message: "invalid request".into(),
+            },
+            DaemonError::KernelRuntimeRoleDenied {
+                role: "worker",
+                operation: "submit prompt",
+            },
+            DaemonError::LeaseCallerUnauthorized {
+                resource_id: "agent-1".into(),
+            },
+            crate::runtime::room_tool_admission::denied("agent is unavailable in this room"),
+        ] {
+            assert!(
+                !should_record_prompt_admission_failure(&error),
+                "caller-auth/validation error must not mark healthy idle sub-agent as Error: {error:?}"
+            );
+        }
+
+        assert!(should_record_prompt_admission_failure(
+            &DaemonError::ProviderProfileRefused {
+                reason: ProviderProfileRefusal::UsageExhausted,
+                provider: "codex".into(),
+                account_name: "default".into(),
+            }
+        ));
+    }
 }

@@ -476,6 +476,18 @@ fn redact_local_paths(text: &str) -> String {
 }
 
 fn redact_local_path_token(token: &str) -> String {
+    if let Some(redacted) = redact_wrapped_local_path(token) {
+        return redacted;
+    }
+    for (eq_idx, _) in token.match_indices('=') {
+        if let Some(redacted) = redact_wrapped_local_path(&token[eq_idx + 1..]) {
+            return format!("{}={redacted}", &token[..eq_idx]);
+        }
+    }
+    token.to_owned()
+}
+
+fn redact_wrapped_local_path(token: &str) -> Option<String> {
     const WRAP: &[char] = &[
         '"', '\'', '`', '(', ')', '[', ']', '{', '}', ',', ';', ':', '.',
     ];
@@ -486,9 +498,9 @@ fn redact_local_path_token(token: &str) -> String {
     if is_local_filesystem_path(core) {
         let prefix = &token[..prefix_len];
         let suffix = &token[token.len() - suffix_len..];
-        format!("{prefix}[redacted]{suffix}")
+        Some(format!("{prefix}[redacted]{suffix}"))
     } else {
-        token.to_owned()
+        None
     }
 }
 
@@ -865,5 +877,66 @@ mod tests {
             },
         );
         assert_eq!(long.reason.chars().count(), 512);
+    }
+
+    #[test]
+    fn admission_errors_redact_local_paths_attached_after_equals() {
+        use crate::error::DaemonError;
+
+        let outcome = TurnOutcome::from_admission_error(
+            "codex",
+            &DaemonError::LocalTransport {
+                operation: "submit prompt",
+                message: "failed to read path=/root/.chariox/codex/auth.json --config=\"/Users/alice/.codex/config.toml\", setting=\"HOME=/home/bob/.local\" home=~/secret/file win=C:\\Users\\alice\\auth.json url=https://example.com/a action=/login".into(),
+            },
+        );
+        for leaked in [
+            "/root/.chariox",
+            "/Users/alice",
+            "/home/bob",
+            "~/secret/file",
+            "C:\\Users\\alice",
+        ] {
+            assert!(
+                !outcome.reason.contains(leaked),
+                "expected `{leaked}` to be redacted in `{}`",
+                outcome.reason
+            );
+        }
+        assert!(
+            outcome.reason.contains("path=[redacted]"),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains("--config=\"[redacted]\","),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains("setting=\"HOME=[redacted]\""),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains("home=[redacted]"),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains("win=[redacted]"),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains("url=https://example.com/a"),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains("action=/login"),
+            "{}",
+            outcome.reason
+        );
     }
 }
