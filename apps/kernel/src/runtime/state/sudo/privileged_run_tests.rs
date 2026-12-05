@@ -226,6 +226,11 @@ async fn an_entry_for_another_machine_or_another_machine_is_refused_before_any_r
     .unwrap_err()
     .to_string();
     assert!(refused.contains("machine_unknown"), "{refused}");
+    assert!(refused.contains("kernel-not-mine's Vault"), "{refused}");
+    assert!(
+        refused.contains("Room homed on kernel-not-mine"),
+        "{refused}"
+    );
     for bad in [
         json!({"credential_id": "missing", "argv": ["/bin/true"]}),
         json!({"credential_id": here, "argv": []}),
@@ -599,4 +604,116 @@ async fn privileged_cli_uses_its_bound_agent_run_and_keeps_other_vault_actions_o
             assert!(result.is_err(), "other Vault actions stay owner-only");
         }
     }
+}
+
+#[tokio::test]
+async fn cross_machine_privileged_run_names_target_vault_and_room_homed_there_across_all_surfaces()
+{
+    use crate::local::{KernelConnectionClass, LocalDaemonRequest, OwnerVaultRequest};
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    unlock(&f);
+    let dir = with_fake_sudo(&f, SECRET);
+    let own = machine(&f);
+    let target = "machine-remote-nelpx";
+
+    let assert_guidance = |surface: &str, refused: &str| {
+        assert!(
+            refused.contains("machine_unknown"),
+            "{surface}: missing machine_unknown: {refused}"
+        );
+        assert!(
+            refused.contains(&own),
+            "{surface}: missing own kernel id {own}: {refused}"
+        );
+        assert!(
+            refused.contains(&format!("{target}'s Vault")),
+            "{surface}: must name {target}'s Vault: {refused}"
+        );
+        assert!(
+            refused.contains(&format!("Room homed on {target}")),
+            "{surface}: must direct caller to a Room homed on {target}: {refused}"
+        );
+    };
+
+    // 1. Agent MCP tool `chariox.privileged.run`
+    let tool_refused = call(
+        &f,
+        RUN,
+        json!({
+            "credential_id": "sweepd-no-such-entry",
+            "argv": ["/bin/true"],
+            "machine": target,
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert_guidance("chariox.privileged.run", &tool_refused);
+
+    // 2. Agent CLI `chariox privileged run --entry ... --machine <other> -- true`
+    let cli_request = LocalDaemonRequest::OwnerVault(OwnerVaultRequest::RunPrivileged {
+        id: "sweepd-no-such-entry".into(),
+        argv: vec!["/bin/true".into()],
+        machine: Some(target.into()),
+        timeout_seconds: None,
+    });
+    let mut cli_command = crate::runtime::command::KernelCommand::from_local_request(
+        "cli-cross-machine",
+        None,
+        None,
+        &cli_request,
+    );
+    cli_command.caller.connection_class = Some(KernelConnectionClass::KernelAgent);
+    cli_command.caller.metaagent_id = f.run.agent_instance_id().map(str::to_owned);
+    cli_command.provider_run_id = Some(f.run.id().to_owned());
+    let agent_cli_refused = f
+        .router
+        .dispatch(cli_command.clone(), cli_request)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_guidance("agent CLI privileged run", &agent_cli_refused);
+
+    // 3. Owner local client `OwnerVaultRequest::RunPrivileged`
+    let owner_refused = owner(
+        &f,
+        KernelConnectionClass::Terminal,
+        OwnerVaultRequest::RunPrivileged {
+            id: "sweepd-no-such-entry".into(),
+            argv: vec!["/bin/true".into()],
+            machine: Some(target.into()),
+            timeout_seconds: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_guidance("owner privileged run", &owner_refused);
+
+    // Control: same machine (None, "this", or own daemon id) reaches credential lookup cleanly.
+    for same_machine in [None, Some("this".to_string()), Some(own.clone())] {
+        let control_request = LocalDaemonRequest::OwnerVault(OwnerVaultRequest::RunPrivileged {
+            id: "sweepd-no-such-entry".into(),
+            argv: vec!["/bin/true".into()],
+            machine: same_machine.clone(),
+            timeout_seconds: None,
+        });
+        let control_err = f
+            .router
+            .dispatch(cli_command.clone(), control_request)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            control_err.contains("unknown credential `sweepd-no-such-entry`"),
+            "machine={same_machine:?}: expected unknown credential, got {control_err}"
+        );
+        assert!(
+            !control_err.contains("machine_unknown"),
+            "machine={same_machine:?}: unexpected machine_unknown: {control_err}"
+        );
+    }
+
+    assert!(!dir.join("argv").exists());
+    f.state.shutdown_cleanup().await.unwrap();
 }
