@@ -282,9 +282,21 @@ impl StreamingPartialTracker {
     }
 }
 
+/// Normalizes a whitespace-delimited token for overlap alignment: lowercased with
+/// leading/trailing non-alphanumeric punctuation stripped (falling back to the lowercased
+/// token when it contains only punctuation).
+fn normalize_match_token(word: &str) -> String {
+    let trimmed = word.trim_matches(|ch: char| !ch.is_alphanumeric());
+    if trimmed.is_empty() {
+        word.to_lowercase()
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
 /// Aligns a trailing 30 s window transcript against the previously stitched full
-/// transcript using case-insensitive word overlap so committed leading words are
-/// never dropped past [`PARTIAL_WINDOW_BYTES`].
+/// transcript using case-insensitive, edge-punctuation-normalized interior word overlap
+/// so committed leading words are never dropped or duplicated past [`PARTIAL_WINDOW_BYTES`].
 fn stitch_window_transcript(prev_text: &str, stable_prefix: &str, window_text: &str) -> String {
     let prev_words: Vec<&str> = prev_text.split_whitespace().collect();
     let window_words: Vec<&str> = window_text.split_whitespace().collect();
@@ -295,25 +307,33 @@ fn stitch_window_transcript(prev_text: &str, stable_prefix: &str, window_text: &
         return ensure_starts_with_stable(window_text, stable_prefix);
     }
 
-    let prev_lower: Vec<String> = prev_words.iter().map(|w| w.to_lowercase()).collect();
-    let window_lower: Vec<String> = window_words.iter().map(|w| w.to_lowercase()).collect();
-    let stable_lower: Vec<String> = stable_prefix
+    let prev_norm: Vec<String> = prev_words
+        .iter()
+        .map(|word| normalize_match_token(word))
+        .collect();
+    let window_norm: Vec<String> = window_words
+        .iter()
+        .map(|word| normalize_match_token(word))
+        .collect();
+    let stable_norm: Vec<String> = stable_prefix
         .split_whitespace()
-        .map(str::to_lowercase)
+        .map(normalize_match_token)
         .collect();
 
-    let preserves_stable = |anchor: usize, overlap: usize| -> bool {
-        if stable_lower.is_empty() {
+    let preserves_stable = |anchor: usize, win_start: usize, overlap: usize| -> bool {
+        if stable_norm.is_empty() {
             return true;
         }
-        if anchor + window_lower.len() < stable_lower.len() {
+        let kept_prev = anchor + overlap;
+        let appended_tail = window_norm.len().saturating_sub(win_start + overlap);
+        if kept_prev + appended_tail < stable_norm.len() {
             return false;
         }
-        for (idx, expected) in stable_lower.iter().enumerate() {
-            let actual = if idx < anchor + overlap {
-                &prev_lower[idx]
+        for (idx, expected) in stable_norm.iter().enumerate() {
+            let actual = if idx < kept_prev {
+                &prev_norm[idx]
             } else {
-                &window_lower[idx - anchor]
+                &window_norm[win_start + overlap + (idx - kept_prev)]
             };
             if actual != expected {
                 return false;
@@ -322,49 +342,49 @@ fn stitch_window_transcript(prev_text: &str, stable_prefix: &str, window_text: &
         true
     };
 
-    let max_overlap = prev_lower.len().min(window_lower.len());
-    let mut best_match: Option<(usize, usize)> = None;
+    let max_overlap = prev_norm.len().min(window_norm.len());
+    let mut best_match: Option<(usize, usize, usize)> = None;
 
-    // 1. Prefer the longest exact suffix of prev_words matching a prefix of window_words (>= 2 words).
-    for overlap in (2..=max_overlap).rev() {
-        let anchor = prev_lower.len() - overlap;
-        if prev_lower[anchor..] == window_lower[..overlap] && preserves_stable(anchor, overlap) {
-            best_match = Some((anchor, overlap));
-            break;
-        }
-    }
-
-    // 2. If Whisper revised 1-2 unstable trailing words at the right edge of prev_words,
-    //    align on the longest >= 2-word overlap ending within 2 words of prev_words' tail.
-    if best_match.is_none() && max_overlap >= 2 {
-        'outer: for overlap in (2..=max_overlap).rev() {
-            for anchor in (0..=(prev_lower.len() - overlap)).rev() {
-                let discarded_tail = prev_lower.len() - (anchor + overlap);
-                if discarded_tail > 2 {
-                    break;
-                }
-                if prev_lower[anchor..anchor + overlap] == window_lower[..overlap]
-                    && preserves_stable(anchor, overlap)
-                {
-                    best_match = Some((anchor, overlap));
-                    break 'outer;
+    // 1. Align the longest contiguous >= 2-word overlap ending within 0..=2 words of
+    //    prev_words' tail against any interior position in window_words (handles truncated
+    //    left-edge words at the 30 s cut and mid-window word/punctuation revisions).
+    if max_overlap >= 2 {
+        'search: for overlap in (2..=max_overlap).rev() {
+            let max_discard = (prev_norm.len() - overlap).min(2);
+            for discarded_tail in 0..=max_discard {
+                let anchor = prev_norm.len() - overlap - discarded_tail;
+                for win_start in (0..=(window_norm.len() - overlap)).rev() {
+                    if prev_norm[anchor..anchor + overlap]
+                        == window_norm[win_start..win_start + overlap]
+                        && preserves_stable(anchor, win_start, overlap)
+                    {
+                        best_match = Some((anchor, win_start, overlap));
+                        break 'search;
+                    }
                 }
             }
         }
     }
 
-    // 3. Fall back to a 1-word exact suffix match if only 1 word overlaps.
-    if best_match.is_none()
-        && prev_lower.last() == window_lower.first()
-        && preserves_stable(prev_lower.len() - 1, 1)
-    {
-        best_match = Some((prev_lower.len() - 1, 1));
+    // 2. Fall back to a 1-word normalized suffix match against the rightmost matching token in window_words.
+    if best_match.is_none() {
+        let last_anchor = prev_norm.len() - 1;
+        let last_token = &prev_norm[last_anchor];
+        for win_start in (0..window_norm.len()).rev() {
+            if &window_norm[win_start] == last_token && preserves_stable(last_anchor, win_start, 1)
+            {
+                best_match = Some((last_anchor, win_start, 1));
+                break;
+            }
+        }
     }
 
-    let (anchor, overlap) = best_match.unwrap_or((prev_words.len(), 0));
-    let mut combined = Vec::with_capacity(anchor + window_words.len());
+    let (anchor, win_start, overlap) = best_match.unwrap_or((prev_words.len(), 0, 0));
+    let mut combined = Vec::with_capacity(
+        anchor + overlap + window_words.len().saturating_sub(win_start + overlap),
+    );
     combined.extend_from_slice(&prev_words[..anchor + overlap]);
-    combined.extend_from_slice(&window_words[overlap..]);
+    combined.extend_from_slice(&window_words[win_start + overlap..]);
     ensure_starts_with_stable(&combined.join(" "), stable_prefix)
 }
 
