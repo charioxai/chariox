@@ -176,11 +176,15 @@ impl KernelRuntimeOwnedState {
         let outcome = self.provider_store.start_run_provider_only(request)?;
         #[cfg(test)]
         run_after_launch_planned_hook();
-        self.session_store
-            .set_active_provider_run(&session_id, Some(outcome.run().id().to_string()))?;
+        let (_, active_run_generation) =
+            self.session_store.set_active_provider_run_with_generation(
+                &session_id,
+                Some(outcome.run().id().to_string()),
+            )?;
         Ok(crate::app::StartedProviderLaunch {
             run: outcome.into_run(),
             previous_active_run_id,
+            active_run_generation,
             older_launches: Vec::new(),
             provider_credential_env,
         })

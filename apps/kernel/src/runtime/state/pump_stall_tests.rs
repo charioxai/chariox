@@ -68,6 +68,7 @@ pub(in crate::runtime::state) fn schedule_launch_failure_retry(
     let started = crate::app::StartedProviderLaunch {
         run,
         previous_active_run_id: None,
+        active_run_generation: 0,
         older_launches: Vec::new(),
         provider_credential_env: Default::default(),
     };

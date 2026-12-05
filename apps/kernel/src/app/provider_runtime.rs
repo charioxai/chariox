@@ -246,7 +246,7 @@ impl DaemonApp {
             &self.provider_process_tracking,
             &started.run,
         );
-        self.finish_provider_launch_success(&started.run)
+        self.finish_provider_launch_success(&started.run, started.active_run_generation)
     }
 
     pub(crate) fn fail_provider_launch(
@@ -413,10 +413,11 @@ impl DaemonApp {
     fn finish_provider_launch_success(
         &mut self,
         run: &RuntimeProviderRun,
+        active_run_generation: u64,
     ) -> Result<RuntimeProviderRun, DaemonError> {
         let run = self.providers.mark_run_running(run.id())?;
         // The launch made its run the Room's active run when it started.
-        self.publish_launched_run(&run, Some(run.id()), &[])?;
+        self.publish_launched_run(&run, Some(run.id()), active_run_generation, &[])?;
         crate::app::KernelSessionReadService::new(self).session_snapshot(run.session_id())?;
         crate::logging::info_with_fields(
             "daemon.app",
@@ -547,7 +548,9 @@ impl DaemonApp {
         workflow_tools_enabled: bool,
     ) -> Result<StartedProviderLaunch, DaemonError> {
         request = self.prepare_app_provider_launch_request(request, "launch provider run")?;
-        let session = self.sessions.get_session(&request.session_id)?;
+        let (session, active_run_generation) = self
+            .sessions
+            .get_session_with_active_run_generation(&request.session_id)?;
         let agent = request
             .agent_id
             .as_deref()
@@ -601,8 +604,9 @@ impl DaemonApp {
             Ok(run) => Ok(StartedProviderLaunch {
                 run,
                 // The run becomes the Room's active run once its handshake succeeds, unless a
-                // later launch took the Room over from this one meanwhile.
+                // later launch or focus took the Room over from this one meanwhile.
                 previous_active_run_id: session.active_provider_run_id().map(str::to_owned),
+                active_run_generation,
                 older_launches,
                 provider_credential_env,
             }),
@@ -664,6 +668,7 @@ impl DaemonApp {
             self.publish_launched_run(
                 &run,
                 started.previous_active_run_id.as_deref(),
+                started.active_run_generation,
                 &started.older_launches,
             )?;
             let _ = self.providers.record_run_activity(run.id());
@@ -704,12 +709,14 @@ impl DaemonApp {
         &mut self,
         run: &RuntimeProviderRun,
         named: Option<&str>,
+        expected_generation: u64,
         older_launches: &[String],
     ) -> Result<(), DaemonError> {
         self.sessions.publish_launched_provider_run(
             run.session_id(),
             run.id(),
             named,
+            expected_generation,
             older_launches,
         )?;
         Ok(())
@@ -719,6 +726,7 @@ impl DaemonApp {
         let started = StartedProviderLaunch {
             run: self.providers.get_run(run.id()).unwrap_or(run),
             previous_active_run_id: None,
+            active_run_generation: 0,
             older_launches: Vec::new(),
             provider_credential_env: Default::default(),
         };

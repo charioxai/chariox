@@ -7624,6 +7624,14 @@ mod tests {
         count: usize,
         workflow: bool,
     ) -> (KernelRuntimeState, String, Vec<String>) {
+        let (runtime, session_id, agent_ids, _, _) =
+            runtime_with_accepted_prompts_by_kind(&vec![workflow; count]);
+        (runtime, session_id, agent_ids)
+    }
+
+    fn runtime_with_accepted_prompts_by_kind(
+        workflows: &[bool],
+    ) -> (KernelRuntimeState, String, Vec<String>, String, Vec<String>) {
         let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
         let workspace = std::env::current_dir().expect("test workspace should resolve");
         let (session, first) = KernelSessionService::new(&mut app)
@@ -7636,7 +7644,7 @@ mod tests {
             )
             .expect("session should create");
         let mut agents = vec![first];
-        for _ in 1..count {
+        for _ in 1..workflows.len() {
             agents.push(
                 KernelSessionService::new(&mut app)
                     .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub"))
@@ -7653,7 +7661,8 @@ mod tests {
                 ClientCapabilityLevel::FullTerminal,
             ))
             .expect("attachment should attach");
-        for (index, agent) in agents.iter().enumerate() {
+        let mut prompt_ids = Vec::with_capacity(agents.len());
+        for (index, (agent, &workflow)) in agents.iter().zip(workflows.iter()).enumerate() {
             let prompt = if workflow {
                 let (workflow_run_id, node_run_id) =
                     start_restart_workflow_node(&mut app, session.id(), agent, false);
@@ -7695,14 +7704,22 @@ mod tests {
                 None,
             )
             .expect("accepted delivery should persist");
+            prompt_ids.push(prompt.id().to_string());
         }
         let session_id = session.id().to_string();
         let agent_ids = agents.iter().map(|agent| agent.id().to_string()).collect();
+        let attachment_id = attachment.id().to_string();
         let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
             Arc::new(Mutex::new(app)),
             crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
         );
-        (router.runtime_state(), session_id, agent_ids)
+        (
+            router.runtime_state(),
+            session_id,
+            agent_ids,
+            attachment_id,
+            prompt_ids,
+        )
     }
 
     /// Review P1 on #1854: two workflow agents of one Room need new workflow-capable processes
@@ -7940,6 +7957,228 @@ mod tests {
                 active,
                 Some(older),
                 "newer first {newer_first}: a request naming no run reaches the focused agent"
+            );
+        }
+    }
+
+    /// A workflow recovery sets the Room's active run first and holds its handshake; an ordinary
+    /// recovery for another agent in the same Room starts next while both handshakes are held.
+    /// With `focus_workflow`, the person then focuses the workflow agent (reselecting the already
+    /// active run). The handshakes answer in the requested order, both turns reach their
+    /// providers, and terminal input without a run id is sent to observe which run receives it.
+    async fn relaunch_held_workflow_then_ordinary_turns(
+        ordinary_first: bool,
+        focus_workflow: bool,
+    ) -> (Option<String>, String, String, String) {
+        use base64::Engine as _;
+
+        let (runtime, session_id, agents, attachment_id, prompt_ids) =
+            runtime_with_accepted_prompts_by_kind(&[true, false]);
+        let workflow_agent = agents[0].clone();
+        let ordinary_agent = agents[1].clone();
+        let workflow_hold = crate::provider::ProviderInitializationHold::install(
+            &workflow_agent,
+            std::time::Duration::from_secs(10),
+        );
+        let ordinary_hold = crate::provider::ProviderInitializationHold::install(
+            &ordinary_agent,
+            std::time::Duration::from_secs(10),
+        );
+        let empty = BTreeSet::new();
+        let workflow_targets = BTreeSet::from([(
+            session_id.clone(),
+            workflow_agent.clone(),
+            prompt_ids[0].clone(),
+        )]);
+        let workflow_recovery = {
+            let runtime = runtime.clone();
+            let empty = empty.clone();
+            tokio::spawn(async move {
+                runtime
+                    .recover_durable_runtime_after_restart_targets(&workflow_targets, &empty)
+                    .await
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !workflow_hold.holding() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            workflow_hold.holding(),
+            "workflow launch should wait in its handshake"
+        );
+        let workflow_run = runtime
+            .owned
+            .provider_store
+            .get_latest_run_for_agent(&session_id, &workflow_agent)
+            .expect("workflow agent has a launched run");
+        let active_run = || {
+            runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap()
+                .active_provider_run_id()
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            active_run().as_deref(),
+            Some(workflow_run.id()),
+            "workflow launch sets the Room's active run before the ordinary launch starts"
+        );
+
+        let ordinary_targets = BTreeSet::from([(
+            session_id.clone(),
+            ordinary_agent.clone(),
+            prompt_ids[1].clone(),
+        )]);
+        let ordinary_recovery = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                runtime
+                    .recover_durable_runtime_after_restart_targets(&ordinary_targets, &empty)
+                    .await
+            })
+        };
+        while !ordinary_hold.holding() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            ordinary_hold.holding(),
+            "ordinary launch should wait in its handshake"
+        );
+        let ordinary_run = runtime
+            .owned
+            .provider_store
+            .get_latest_run_for_agent(&session_id, &ordinary_agent)
+            .expect("ordinary agent has a launched run");
+
+        if focus_workflow {
+            runtime
+                .focus_agent(
+                    &session_id,
+                    &workflow_agent,
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                )
+                .await
+                .expect("the person focuses the workflow agent");
+            assert_eq!(
+                active_run().as_deref(),
+                Some(workflow_run.id()),
+                "the focus keeps the workflow run active"
+            );
+        }
+
+        let state_of = |run: &str| runtime.owned.provider_store.get_run(run).unwrap().state();
+        if ordinary_first {
+            ordinary_hold.release();
+            while state_of(ordinary_run.id()) != crate::provider::ProviderRunState::Running
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                state_of(ordinary_run.id()),
+                crate::provider::ProviderRunState::Running,
+                "ordinary launch should go live first"
+            );
+            workflow_hold.release();
+        } else {
+            workflow_hold.release();
+            while state_of(workflow_run.id()) != crate::provider::ProviderRunState::Running
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                state_of(workflow_run.id()),
+                crate::provider::ProviderRunState::Running,
+                "workflow launch should go live first"
+            );
+            ordinary_hold.release();
+        }
+
+        let workflow_summary = workflow_recovery
+            .await
+            .expect("workflow recovery should finish");
+        let ordinary_summary = ordinary_recovery
+            .await
+            .expect("ordinary recovery should finish");
+        assert_eq!(
+            workflow_summary.accepted_local_redispatched, 1,
+            "ordinary_first {ordinary_first}: {workflow_summary:?}"
+        );
+        assert_eq!(
+            ordinary_summary.accepted_local_redispatched, 1,
+            "ordinary_first {ordinary_first}: {ordinary_summary:?}"
+        );
+
+        let payload = "row-860-terminal-input\n";
+        runtime
+            .send_terminal_input(
+                &session_id,
+                &attachment_id,
+                None,
+                &base64::engine::general_purpose::STANDARD.encode(payload),
+            )
+            .await
+            .expect("terminal input without a run id should route to the active run");
+        let routed_run_id = runtime
+            .owned
+            .terminal_stream
+            .input_records()
+            .into_iter()
+            .rev()
+            .find(|record| record.bytes == payload.as_bytes())
+            .expect("terminal input should be recorded")
+            .provider_run_id;
+
+        (
+            active_run(),
+            routed_run_id,
+            workflow_run.id().to_owned(),
+            ordinary_run.id().to_owned(),
+        )
+    }
+
+    /// Row 860 (review 6148593707 on #1854): when a workflow recovery sets the Room's active run
+    /// and a concurrent ordinary recovery starts in the same Room, focusing the workflow agent
+    /// invalidates the pending ordinary takeover — whichever handshake finishes first, terminal
+    /// input without a run id stays routed to the focused workflow run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_focus_on_workflow_run_survives_a_pending_ordinary_recovery_whichever_answers_first()
+    {
+        for ordinary_first in [true, false] {
+            let (active, routed_input_run, workflow_run, _) =
+                relaunch_held_workflow_then_ordinary_turns(ordinary_first, true).await;
+            assert_eq!(
+                active.as_deref(),
+                Some(workflow_run.as_str()),
+                "ordinary_first {ordinary_first}: the focused workflow run must stay active"
+            );
+            assert_eq!(
+                routed_input_run, workflow_run,
+                "ordinary_first {ordinary_first}: terminal input without a run id must reach the focused workflow run"
+            );
+        }
+    }
+
+    /// Row 860 regression guard for #1854: without a focus change, an ordinary recovery that
+    /// starts after a workflow recovery in the same Room still becomes the active run whichever
+    /// handshake answers first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ordinary_recovery_after_a_workflow_recovery_takes_the_room_without_focus() {
+        for ordinary_first in [true, false] {
+            let (active, routed_input_run, _, ordinary_run) =
+                relaunch_held_workflow_then_ordinary_turns(ordinary_first, false).await;
+            assert_eq!(
+                active.as_deref(),
+                Some(ordinary_run.as_str()),
+                "ordinary_first {ordinary_first}: the newer ordinary launch should take the Room"
+            );
+            assert_eq!(
+                routed_input_run, ordinary_run,
+                "ordinary_first {ordinary_first}: terminal input without a run id should reach the newer ordinary launch"
             );
         }
     }

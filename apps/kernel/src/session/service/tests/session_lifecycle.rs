@@ -2165,3 +2165,156 @@ fn a_stored_session_needs_a_non_empty_project_id() {
     assert!(serde_json::from_value::<RuntimeSession>(missing).is_err());
     assert!(serde_json::from_value::<RuntimeSession>(empty).is_err());
 }
+
+#[test]
+fn publish_launched_provider_run_respects_active_run_generation_across_reselection() {
+    for older_first in [false, true] {
+        let mut service = SessionService::new(&test_config());
+        let session = service
+            .create_session(CreateSessionRequest::new("workspace-1", "worktree-1"))
+            .expect("session should be created");
+
+        // Workflow launch A sets active run to run-a at generation g1.
+        let (_, workflow_gen) = service
+            .set_active_provider_run_with_generation(session.id(), Some("run-a".into()))
+            .expect("workflow launch should set active run");
+        // Detached ordinary launch B observes run-a at workflow_gen with run-a as an older launch.
+        let (observed, ordinary_gen) = service
+            .get_session_with_active_run_generation(session.id())
+            .expect("detached launch should observe active run and generation");
+        assert_eq!(observed.active_provider_run_id(), Some("run-a"));
+        assert_eq!(ordinary_gen, workflow_gen);
+
+        // Person focuses run-a's agent, re-writing run-a and advancing the generation.
+        let (_, focus_gen) = service
+            .set_active_provider_run_with_generation(session.id(), Some("run-a".into()))
+            .expect("focus should reselect active run");
+        assert_ne!(focus_gen, workflow_gen);
+
+        if older_first {
+            // Older completion A must not re-create a launch claim after focus.
+            assert!(
+                !service
+                    .publish_launched_provider_run(
+                        session.id(),
+                        "run-a",
+                        Some("run-a"),
+                        workflow_gen,
+                        &[],
+                    )
+                    .expect("workflow completion should resolve"),
+                "older launch must not re-create a launch claim after focus"
+            );
+            assert!(
+                !service
+                    .publish_launched_provider_run(
+                        session.id(),
+                        "run-b",
+                        Some("run-a"),
+                        ordinary_gen,
+                        &["run-a".to_string()],
+                    )
+                    .expect("ordinary completion should resolve"),
+                "ordinary launch must not override focus after older launch completed"
+            );
+        } else {
+            assert!(
+                !service
+                    .publish_launched_provider_run(
+                        session.id(),
+                        "run-b",
+                        Some("run-a"),
+                        ordinary_gen,
+                        &["run-a".to_string()],
+                    )
+                    .expect("ordinary completion should resolve"),
+                "ordinary launch must not override focus when reselecting the same run"
+            );
+            assert!(!service
+                .publish_launched_provider_run(
+                    session.id(),
+                    "run-a",
+                    Some("run-a"),
+                    workflow_gen,
+                    &[],
+                )
+                .expect("workflow completion should resolve"));
+        }
+        assert_eq!(
+            service
+                .get_session(session.id())
+                .unwrap()
+                .active_provider_run_id(),
+            Some("run-a"),
+            "older_first {older_first}: focused run-a must remain active"
+        );
+    }
+
+    // Without focus, newer launch B takes over from workflow launch A in both completion orders.
+    for older_first in [false, true] {
+        let mut service = SessionService::new(&test_config());
+        let session = service
+            .create_session(CreateSessionRequest::new("workspace-1", "worktree-1"))
+            .expect("session should be created");
+        let (_, workflow_gen) = service
+            .set_active_provider_run_with_generation(session.id(), Some("run-a".into()))
+            .expect("workflow launch should set active run");
+        let (_, ordinary_gen) = service
+            .get_session_with_active_run_generation(session.id())
+            .expect("detached launch should observe active run and generation");
+
+        if older_first {
+            assert!(service
+                .publish_launched_provider_run(
+                    session.id(),
+                    "run-a",
+                    Some("run-a"),
+                    workflow_gen,
+                    &[],
+                )
+                .unwrap());
+            assert!(service
+                .publish_launched_provider_run(
+                    session.id(),
+                    "run-b",
+                    Some("run-a"),
+                    ordinary_gen,
+                    &["run-a".to_string()],
+                )
+                .unwrap());
+        } else {
+            assert!(service
+                .publish_launched_provider_run(
+                    session.id(),
+                    "run-b",
+                    Some("run-a"),
+                    ordinary_gen,
+                    &["run-a".to_string()],
+                )
+                .unwrap());
+            assert!(!service
+                .publish_launched_provider_run(
+                    session.id(),
+                    "run-a",
+                    Some("run-a"),
+                    workflow_gen,
+                    &[],
+                )
+                .unwrap());
+        }
+        assert_eq!(
+            service
+                .get_session(session.id())
+                .unwrap()
+                .active_provider_run_id(),
+            Some("run-b"),
+            "older_first {older_first}: newer ordinary launch should take the Room without focus"
+        );
+
+        let session_id = session.id().to_string();
+        service
+            .delete_session(&session_id)
+            .expect("session delete should succeed");
+        assert!(!service.active_run_ownership.contains_key(&session_id));
+    }
+}

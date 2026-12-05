@@ -297,10 +297,17 @@ pub struct SessionService {
     max_workflow_queues_per_workflow: usize,
     workflow_default_max_concurrent: u32,
     next_workspace_link_number: u64,
-    /// Per session, the run a launch made its active run on going live, until anything else
-    /// sets the active run: a later launch takes the session only from such a run, never from
-    /// one chosen since (a person's focus).
-    launch_claims: BTreeMap<String, String>,
+    /// Per-session active provider run ownership, tracked under the session lock.
+    /// Every write to `active_provider_run_id` advances `generation` and clears `launch_claim`,
+    /// so a pending launch cannot take over after an intervening focus (even one reselecting the
+    /// same run) and an older completion cannot re-create a launch claim after focus.
+    active_run_ownership: BTreeMap<String, SessionActiveRunOwnership>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SessionActiveRunOwnership {
+    generation: u64,
+    launch_claim: Option<String>,
 }
 
 mod core;
