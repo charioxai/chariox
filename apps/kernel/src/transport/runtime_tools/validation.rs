@@ -33,3 +33,59 @@ pub fn validate_workflow_handoff_schema(
         .map_err(|error| format!("schema ref `{schema_ref}` is not valid JSON: {error}"))?;
     validate_json_output_schema(schema_ref, &schema_value, handoff_json)
 }
+
+/// Validates that an MCP tool `input_schema` is accepted by strict upstream
+/// providers (notably Anthropic's Messages API, which requires a JSON Schema
+/// Draft 2020-12 root object with `properties` and rejects top-level `oneOf`,
+/// `anyOf`, `allOf`, and `not`).
+#[cfg(test)]
+pub(crate) fn validate_provider_tool_input_schema(
+    tool_name: &str,
+    schema: &Value,
+) -> Result<(), String> {
+    let Some(object) = schema.as_object() else {
+        return Err(format!(
+            "tool `{tool_name}` input_schema must be a JSON object"
+        ));
+    };
+    if object.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(format!(
+            "tool `{tool_name}` input_schema must declare top-level `\"type\": \"object\"`"
+        ));
+    }
+    if !object.get("properties").is_some_and(Value::is_object) {
+        return Err(format!(
+            "tool `{tool_name}` input_schema must declare a top-level `properties` object"
+        ));
+    }
+    for forbidden in ["oneOf", "anyOf", "allOf", "not"] {
+        if object.contains_key(forbidden) {
+            return Err(format!(
+                "tool `{tool_name}` input_schema must not use top-level `{forbidden}`"
+            ));
+        }
+    }
+    JSONSchema::options()
+        .with_draft(jsonschema::Draft::Draft7)
+        .compile(schema)
+        .map_err(|error| {
+            format!("tool `{tool_name}` input_schema is not valid JSON Schema: {error}")
+        })?;
+    Ok(())
+}
+
+/// Normalizes a minimal object schema (`{}` or `{"type": "object"}`) into the
+/// explicit `{"type": "object", "properties": {}}` shape strict providers require.
+pub(crate) fn normalize_provider_tool_input_schema(mut schema: Value) -> Value {
+    if let Some(object) = schema.as_object_mut() {
+        if object.is_empty() {
+            object.insert("type".into(), Value::String("object".into()));
+            object.insert("properties".into(), Value::Object(serde_json::Map::new()));
+        } else if object.get("type").and_then(Value::as_str) == Some("object")
+            && !object.contains_key("properties")
+        {
+            object.insert("properties".into(), Value::Object(serde_json::Map::new()));
+        }
+    }
+    schema
+}

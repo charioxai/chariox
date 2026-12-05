@@ -471,7 +471,7 @@ async fn handle_json_rpc_value(
                                 let mut entry = serde_json::json!({
                                     "name": tool.name,
                                     "description": tool.description,
-                                    "inputSchema": tool.input_schema,
+                                    "inputSchema": crate::transport::runtime_tools::normalize_provider_tool_input_schema(tool.input_schema),
                                 });
                                 if claude_loading.is_some_and(|loading| loading.loads_upfront(&tool.name)) {
                                     entry["_meta"] = serde_json::json!({
