@@ -256,6 +256,26 @@ async fn a_task_identity_conflict_in_inbox_delivery_does_not_mark_live_agent_err
     let now = crate::session::unix_epoch_ms();
     let store = &f.runtime.owned.durable_state_store;
     store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner: f.owner.clone(),
+            room: f.room.clone(),
+            agent: f.parent.clone(),
+            prompt: "parent-turn".into(),
+            run: None,
+            id: "live-delegate".into(),
+            kind: "delegate".into(),
+            resource: None,
+            now,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::DispatchReceipt {
+            id: "live-delegate".into(),
+            accepted: true,
+            resource: Some(f.child.clone()),
+        })
+        .unwrap();
+    store
         .agent_lifecycle(Operation::Begin {
             owner: f.owner.clone(),
             room: f.room.clone(),
@@ -325,9 +345,21 @@ async fn a_task_identity_conflict_in_inbox_delivery_does_not_mark_live_agent_err
     assert!(
         f.replies()
             .iter()
-            .all(|reply| reply.payload["public_answer"]["reason"] != "failed_start"),
+            .all(|reply| reply.source_id != f.child && reply.occurrence_id != "failed-start"),
         "delegate alive on its task must not be reported gone: {:?}",
         f.replies()
+    );
+    let parent_task = store
+        .agent_tasks(Some(&f.room), Some(&f.parent))
+        .unwrap()
+        .remove(0);
+    assert!(
+        parent_task
+            .obligations
+            .iter()
+            .any(|o| o.id == "live-delegate" && o.status == "open"),
+        "live delegate obligation must stay open after conflicting task identity: {:?}",
+        parent_task.obligations
     );
     let tasks = store.agent_tasks(Some(&f.room), Some(&f.child)).unwrap();
     assert_eq!(tasks.len(), 1);
