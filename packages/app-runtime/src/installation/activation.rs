@@ -118,6 +118,9 @@ impl AuthoritySet {
         if let Some(workspace) = &capabilities.workspace {
             atoms.insert(format!("workspace:{}", workspace.credential));
         }
+        for capability in &capabilities.voice {
+            atoms.insert(format!("voice:{}", word(capability)));
+        }
         for action in actions {
             for route in &action.effect_routes {
                 let key = format!(

@@ -75,6 +75,7 @@ pub(crate) mod substitute_admission;
 pub mod terminal;
 pub mod transport;
 pub mod usage_accounting;
+pub mod voice_capabilities;
 pub(crate) mod watcher;
 pub mod web_bot_auth;
 pub mod workflow_code;

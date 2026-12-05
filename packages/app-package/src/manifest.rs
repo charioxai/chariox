@@ -119,6 +119,19 @@ pub struct Capabilities {
     /// Only the App world 1.1.0 has the import that uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceAccess>,
+    /// Voice capabilities the App requires (for example `duplex`). Omitted when
+    /// empty so manifests without voice requirements stay byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voice: Vec<VoiceCapability>,
+}
+
+/// Orthogonal voice capabilities a provider can advertise and an App can require.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceCapability {
+    Listen,
+    Speak,
+    Duplex,
 }
 
 /// The git actions an App may take in a worktree. They run as the owner's
@@ -297,6 +310,7 @@ impl Capabilities {
         unique(&self.external_files)?;
         unique(&self.workflows)?;
         unique(&self.agents)?;
+        unique(&self.voice)?;
         if self.connections.len() > 8 {
             return Err(invalid_manifest("too many connection declarations"));
         }
@@ -565,6 +579,9 @@ impl Manifest {
         }
         if self.capabilities.workspace.is_some() {
             return Err(invalid("workspace needs a v2 App"));
+        }
+        if !self.capabilities.voice.is_empty() {
+            return Err(invalid("voice needs a v2 App"));
         }
         if let Some(migrations) = &self.migrations {
             migrations.validate(limits, javascript_path)?;
@@ -905,5 +922,64 @@ mod workspace_tests {
     fn an_app_without_workspace_keeps_its_manifest_bytes() {
         let json = serde_json::to_string(&Capabilities::default()).unwrap();
         assert!(!json.contains("workspace"), "{json}");
+    }
+}
+
+#[cfg(test)]
+mod voice_capability_tests {
+    use super::*;
+
+    fn v1_manifest(voice: Vec<VoiceCapability>) -> Manifest {
+        Manifest {
+            schema: APP_SCHEMA.into(),
+            app_id: "com.example.voice-app".into(),
+            version: "0.1.0".into(),
+            publisher: Publisher {
+                id: "example".into(),
+                key_id: "key-1".into(),
+                name: "Example".into(),
+            },
+            sdk_version: "0.1.0".into(),
+            app_contract_version: 1,
+            min_kernel_protocol: 1,
+            resource_policy: "default".into(),
+            runtime: Runtime {
+                engine: RuntimeEngine::Node,
+                entry: "runtime/index.mjs".into(),
+            },
+            ui: Ui {
+                entry: "ui/index.html".into(),
+                agent_panel: None,
+            },
+            tools: None,
+            events: None,
+            actions: None,
+            capabilities: Capabilities {
+                voice,
+                ..Capabilities::default()
+            },
+            migrations: None,
+        }
+    }
+
+    #[test]
+    fn v1_manifest_rejects_voice_capabilities() {
+        v1_manifest(Vec::new())
+            .validate(&Limits::default())
+            .unwrap();
+        let error = v1_manifest(vec![VoiceCapability::Duplex])
+            .validate(&Limits::default())
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidManifest);
+        assert!(
+            error.message.contains("voice needs a v2 App"),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn an_app_without_voice_keeps_its_manifest_bytes() {
+        let json = serde_json::to_string(&Capabilities::default()).unwrap();
+        assert!(!json.contains("voice"), "{json}");
     }
 }
