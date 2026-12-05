@@ -601,3 +601,151 @@ async fn an_adopted_own_turn_whose_process_exits_leaves_no_turn_behind() {
         .adopted_provider_turn(&session, &team.child, &team.child_run)
         .is_some());
 }
+
+#[tokio::test]
+async fn a_leased_worker_run_reports_notification_end_without_adopting_a_local_prompt() {
+    let team = idle_child("own-turn-leased-worker", true).await;
+    team.runtime
+        .owned
+        .provider_run_projection
+        .mark_leased_provider_run(&team.child_run);
+    let recipients = team
+        .runtime
+        .owned
+        .attachment_store
+        .list_session_attachment_ids(&team.room);
+    for attachment in &recipients {
+        let _ = team
+            .runtime
+            .owned
+            .terminal_stream
+            .drain_completion_records(&team.room, attachment);
+    }
+
+    apply(
+        &team,
+        ProviderPromptSignalBatch {
+            provider_own_turn: ProviderOwnTurnSignal::Running,
+            chunks: vec![
+                tool_chunk(&lifecycle("claude_background_finished")),
+                ProviderPromptChunk {
+                    kind: TerminalOutputKind::ProviderOutput,
+                    merge_key: None,
+                    bytes: b"WRELOAD".to_vec(),
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        active_prompt(&team).is_none(),
+        "a leased worker run must not adopt a worker-local prompt: {:?}",
+        active_prompt(&team)
+    );
+    team.runtime
+        .flush_provider_history(&team.child_run)
+        .await
+        .unwrap();
+    let history = team
+        .runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(&team.room, Some(&team.child))
+        .unwrap();
+    assert!(
+        !history.iter().any(|entry| {
+            entry.kind == crate::history::SessionHistoryEntryKind::UserPrompt
+                && entry.text.contains("Background command finished")
+        }),
+        "a leased worker run must not append a worker-local own-turn prompt to history: {history:?}"
+    );
+
+    apply(&team, own_turn_end()).await;
+    assert!(
+        active_prompt(&team).is_none(),
+        "leased notification end leaves no local prompt active: {:?}",
+        active_prompt(&team)
+    );
+    let reported = recipients
+        .iter()
+        .flat_map(|attachment| {
+            team.runtime
+                .owned
+                .terminal_stream
+                .drain_completion_records(&team.room, attachment)
+        })
+        .filter(|record| record.provider_run_id == team.child_run)
+        .any(|record| {
+            record
+                .message_id
+                .starts_with(crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX)
+        });
+    assert!(
+        reported,
+        "a leased worker run must emit LEASED_NOTIFICATION_COMPLETION_PREFIX when its own turn ends"
+    );
+}
+
+#[tokio::test]
+async fn a_leased_worker_run_reports_notification_end_while_a_new_prompt_is_active() {
+    let team = team_with("own-turn-leased-active-prompt", None, false).await;
+    team.runtime
+        .owned
+        .provider_run_projection
+        .mark_leased_provider_run(&team.child_run);
+    let recipients = team
+        .runtime
+        .owned
+        .attachment_store
+        .list_session_attachment_ids(&team.room);
+    for attachment in &recipients {
+        let _ = team
+            .runtime
+            .owned
+            .terminal_stream
+            .drain_completion_records(&team.room, attachment);
+    }
+
+    // Claude finishes a background notification turn after a new home prompt was already written:
+    // Claude signals provider_own_turn = Ended with prompt_completed = false so the new prompt stays active.
+    apply(
+        &team,
+        ProviderPromptSignalBatch {
+            provider_own_turn: ProviderOwnTurnSignal::Ended,
+            prompt_completed: false,
+            chunks: vec![ProviderPromptChunk {
+                kind: TerminalOutputKind::ProviderOutput,
+                merge_key: None,
+                bytes: b"WRELOAD".to_vec(),
+            }],
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert!(
+        active_prompt(&team)
+            .as_ref()
+            .is_some_and(|prompt| prompt.id() == team.child_prompt.id()),
+        "the active home prompt must remain active when an earlier notification turn ends"
+    );
+    let reported = recipients
+        .iter()
+        .flat_map(|attachment| {
+            team.runtime
+                .owned
+                .terminal_stream
+                .drain_completion_records(&team.room, attachment)
+        })
+        .filter(|record| record.provider_run_id == team.child_run)
+        .any(|record| {
+            record
+                .message_id
+                .starts_with(crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX)
+        });
+    assert!(
+        reported,
+        "a leased worker run must still emit LEASED_NOTIFICATION_COMPLETION_PREFIX when prompt_completed is false"
+    );
+}
