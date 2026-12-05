@@ -526,6 +526,31 @@ impl ProviderProcessServiceStore {
             .collect()
     }
 
+    /// Non-blocking run-owner lookup for wake-scheduler projections: returns `None`
+    /// while a slow provider operation holds the authority mutex.
+    pub(crate) fn try_observed_run_owners_for_session(
+        &self,
+        session_id: &str,
+        observed_keys: &[String],
+    ) -> Option<Vec<(String, String)>> {
+        match self.inner.try_lock() {
+            Ok(service) => Some(
+                observed_keys
+                    .iter()
+                    .filter_map(|key| {
+                        let run = service.runs.get(key)?;
+                        if run.session_id() != session_id {
+                            return None;
+                        }
+                        Some((run.agent_instance_id()?.to_owned(), key.clone()))
+                    })
+                    .collect(),
+            ),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("provider service mutex poisoned"),
+        }
+    }
+
     pub fn list_runs(&self) -> Vec<RuntimeProviderRun> {
         self.read().list_runs()
     }

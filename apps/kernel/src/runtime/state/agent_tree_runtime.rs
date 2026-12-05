@@ -9,6 +9,13 @@ use crate::local::{
 use crate::runtime::agent_tree_projection::{project_agent_tree, tree_for_viewer, NodeTurn};
 use std::hash::{Hash, Hasher};
 
+enum TreeProcessMode<'a> {
+    Blocking,
+    Nonblocking {
+        room_processes: &'a [crate::runtime::process_resources::SessionProcess],
+    },
+}
+
 impl KernelRuntimeState {
     pub(crate) fn list_descendants(
         &self,
@@ -29,7 +36,14 @@ impl KernelRuntimeState {
         let agents = self.owned.agent_store.list_agents();
         let active_turns = self.active_turn_snapshot();
         let (tree, _) = self
-            .read_agent_tree(&session, &request.agent_id, &tasks, &agents, &active_turns)
+            .read_agent_tree(
+                &session,
+                &request.agent_id,
+                &tasks,
+                &agents,
+                &active_turns,
+                TreeProcessMode::Blocking,
+            )
             .ok_or_else(|| DaemonError::AgentNotInSession {
                 session_id: request.session_id.clone(),
                 agent_id: request.agent_id.clone(),
@@ -50,12 +64,19 @@ impl KernelRuntimeState {
         tasks: &[crate::durable_state::agent_lifecycle::AgentTaskExecution],
         agents: &[crate::agent::AgentInstance],
         active_turns: &std::collections::BTreeMap<String, crate::app::ActiveTurnState>,
+        process_mode: TreeProcessMode<'_>,
     ) -> Option<(AgentTree, u64)> {
         let store = &self.owned.durable_state_store;
         let held_by_agent = self.owned.decisions_held_by_agents(session.id());
+        let contended = std::cell::Cell::new(false);
         let room_activity = std::cell::RefCell::new(std::collections::HashMap::<
             String,
-            std::collections::BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity>,
+            Option<
+                std::collections::BTreeMap<
+                    String,
+                    crate::runtime::projection::AgentRuntimeActivity,
+                >,
+            >,
         >::new());
         let mut tree = project_agent_tree(
             session,
@@ -103,23 +124,49 @@ impl KernelRuntimeState {
                 })
             },
             &|agent| {
+                if contended.get() {
+                    return None;
+                }
                 // One read of a Room's agent activity serves every node in it.
                 let mut rooms = room_activity.borrow_mut();
                 let activity = rooms
                     .entry(agent.session_id().to_owned())
                     .or_insert_with(|| {
                         // The stored Room has no agents of its own: sub-agents live in the agent store.
-                        self.session_with_agents(agent.session_id())
-                            .ok()
-                            .map(|room| self.agent_activity_for_tree(&room))
-                            .unwrap_or_default()
+                        let Ok(room) = self.session_with_agents(agent.session_id()) else {
+                            return Some(Default::default());
+                        };
+                        match process_mode {
+                            TreeProcessMode::Blocking => self.agent_activity_for_tree(&room, false),
+                            TreeProcessMode::Nonblocking { room_processes }
+                                if agent.session_id() == session.id() =>
+                            {
+                                Some(
+                                    self.agent_activity_for_tree_with_processes(
+                                        &room,
+                                        room_processes,
+                                    ),
+                                )
+                            }
+                            TreeProcessMode::Nonblocking { .. } => {
+                                let activity = self.agent_activity_for_tree(&room, true);
+                                if activity.is_none() {
+                                    contended.set(true);
+                                }
+                                activity
+                            }
+                        }
                     });
                 activity
+                    .as_ref()?
                     .get(agent.id())
                     .map(|activity| activity.liveness.clone())
             },
             &|room| self.owned.session_store.get_session(room).ok(),
         )?;
+        if contended.get() {
+            return None;
+        }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         serde_json::to_string(&(&tree.totals, &tree.nodes))
             .unwrap_or_default()
@@ -160,6 +207,10 @@ impl KernelRuntimeState {
             if roots.is_empty() {
                 continue;
             }
+            // Skip this room on a contended tick rather than publishing an incomplete snapshot.
+            let Some(room_processes) = self.session_processes_nonblocking(&session_id) else {
+                continue;
+            };
             let Ok(tasks) = self
                 .owned
                 .durable_state_store
@@ -168,9 +219,16 @@ impl KernelRuntimeState {
                 continue;
             };
             for root in roots {
-                let Some((tree, fingerprint)) =
-                    self.read_agent_tree(&session, &root, &tasks, &agents, &active_turns)
-                else {
+                let Some((tree, fingerprint)) = self.read_agent_tree(
+                    &session,
+                    &root,
+                    &tasks,
+                    &agents,
+                    &active_turns,
+                    TreeProcessMode::Nonblocking {
+                        room_processes: &room_processes,
+                    },
+                ) else {
                     continue;
                 };
                 if !tree_rev::claim_publication(&session_id, &root, fingerprint, tree.rev) {

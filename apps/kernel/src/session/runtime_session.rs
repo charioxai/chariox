@@ -627,6 +627,16 @@ impl RuntimeSession {
                 .is_some_and(|level| level.can_view_agent_trace())
     }
 
+    /// Whether `viewer` may see processes and jobs owned by `agent_id` in this Room: any
+    /// unarchived freeform Room agent or sub-agent in this Room that `viewer` may see in the tree.
+    pub fn can_view_agent_work(&self, viewer: &str, agent_id: &str) -> bool {
+        self.agents().iter().any(|agent| {
+            agent.id() == agent_id
+                && agent.visible_in_freeform()
+                && self.can_view_tree_agent_owned_by(viewer, agent.owner_user_id())
+        })
+    }
+
     pub fn can_prompt_agent_owned_by(
         &self,
         caller_user_id: &str,

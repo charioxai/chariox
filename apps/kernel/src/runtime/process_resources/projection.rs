@@ -26,10 +26,26 @@ pub struct SessionProcess {
 }
 
 impl SessionProcess {
-    pub(crate) fn belongs_to_room_agent(&self, session: &crate::session::RuntimeSession) -> bool {
+    /// Whether this process belongs to a freeform (non-archived) Room agent or sub-agent in
+    /// `session` that `viewer` may see in the tree.
+    pub(crate) fn visible_to_user(
+        &self,
+        session: &crate::session::RuntimeSession,
+        viewer: &str,
+    ) -> bool {
+        matches!(&self.owner, SessionProcessOwner::Agent(agent_id)
+            if session.can_view_agent_work(viewer, agent_id))
+    }
+
+    /// Whether this process belongs to an unarchived freeform Room agent or sub-agent in
+    /// `session` (before per-viewer redaction).
+    pub(crate) fn belongs_to_session_agent(
+        &self,
+        session: &crate::session::RuntimeSession,
+    ) -> bool {
         matches!(&self.owner, SessionProcessOwner::Agent(agent_id)
         if session.agents().iter().any(|agent| {
-            agent.id() == agent_id && agent.is_room_agent() && agent.visible_in_freeform()
+            agent.id() == agent_id && agent.visible_in_freeform()
         }))
     }
 }
@@ -136,6 +152,79 @@ pub(crate) fn for_session(
     rows
 }
 
+/// Non-blocking snapshot of observed agent processes for a session, used by callers
+/// (such as the wake scheduler's agent tree publisher) that must never wait on the
+/// process registry, provider store, or terminal mutexes. Returns `None` on any
+/// lock contention so callers skip publication instead of publishing partial state.
+pub(crate) fn try_for_session(
+    session_id: &str,
+    providers: &crate::provider::ProviderProcessServiceStore,
+) -> Option<Vec<SessionProcess>> {
+    let snapshot = {
+        let mut registry = match super::registry().try_lock() {
+            Ok(registry) => registry,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        registry.retain(|_, state| state.strong_count() > 0);
+        registry
+            .iter()
+            .filter_map(|(key, state)| Some((key.clone(), state.upgrade()?)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let observed_keys = snapshot.keys().cloned().collect::<Vec<_>>();
+    let mut owners_by_key = std::collections::HashMap::<String, SessionProcessOwner>::new();
+    for (agent, run) in providers.try_observed_run_owners_for_session(session_id, &observed_keys)? {
+        owners_by_key.insert(run, SessionProcessOwner::Agent(agent));
+    }
+    let now_ms = crate::session::unix_epoch_ms();
+    let mut rows = Vec::new();
+    for (key, state) in &snapshot {
+        let observation = match state.try_lock() {
+            Ok(observation) => observation,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let mut owners = Vec::new();
+        if let Some(owner) = owners_by_key.get(key) {
+            owners.push(owner.clone());
+        }
+        if let Some(listing) = observation.listed.as_ref().filter(|listing| {
+            listing.session_id == session_id
+                && matches!(listing.owner, SessionProcessOwner::Agent(_))
+        }) {
+            if !owners.contains(&listing.owner) {
+                owners.push(listing.owner.clone());
+            }
+        }
+        if owners.is_empty() {
+            continue;
+        }
+        let states = states_of_observation(&observation);
+        for owner in owners {
+            rows.extend(
+                observation
+                    .samples
+                    .iter()
+                    .filter(|sample| now_ms.saturating_sub(sample.sampled_at_ms) <= 5000)
+                    .cloned()
+                    .map(|process| SessionProcess {
+                        remote_available: false,
+                        remote_refusal: None,
+                        estimate: None,
+                        placement: None,
+                        owner: owner.clone(),
+                        state: states.get(&process.pid).cloned().unwrap_or_default(),
+                        process,
+                    }),
+            );
+        }
+    }
+    rows.sort_by_key(|row| row.process.pid);
+    rows.dedup_by_key(|row| row.process.pid);
+    Some(rows)
+}
+
 /// The row for a command: running, or waiting with everything clients show.
 pub(super) fn state_of(entry: &admission::Entry) -> SessionProcessState {
     let Some(wait) = entry.wait else {
@@ -164,17 +253,9 @@ pub(super) fn state_of(entry: &admission::Entry) -> SessionProcessState {
     }
 }
 
-/// The waiting commands of one workload, by their own process.
-pub(super) fn states_for_key(key: &str) -> std::collections::BTreeMap<u32, SessionProcessState> {
-    let Some(state) = super::registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-        .and_then(std::sync::Weak::upgrade)
-    else {
-        return Default::default();
-    };
-    let observation = state.lock().unwrap_or_else(|e| e.into_inner());
+fn states_of_observation(
+    observation: &super::Observation,
+) -> std::collections::BTreeMap<u32, SessionProcessState> {
     observation
         .admission
         .iter()
@@ -189,6 +270,20 @@ pub(super) fn states_for_key(key: &str) -> std::collections::BTreeMap<u32, Sessi
                 .map(|(pid, (since_ms, command))| (*pid, frozen_state(command, *since_ms))),
         )
         .collect()
+}
+
+/// The waiting commands of one workload, by their own process.
+pub(super) fn states_for_key(key: &str) -> std::collections::BTreeMap<u32, SessionProcessState> {
+    let Some(state) = super::registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .and_then(std::sync::Weak::upgrade)
+    else {
+        return Default::default();
+    };
+    let observation = state.lock().unwrap_or_else(|e| e.into_inner());
+    states_of_observation(&observation)
 }
 
 /// A workload memory exhaustion froze reads as paused for memory.
@@ -277,4 +372,65 @@ fn listed_keys(
                 .then(|| (listing.owner.clone(), key.clone()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{ProviderProcessService, ProviderProcessServiceStore};
+
+    #[test]
+    fn try_for_session_returns_none_on_any_lock_contention_and_skips_terminals() {
+        let providers = ProviderProcessServiceStore::new(ProviderProcessService::new());
+        let agent_obs = super::super::register_paused_process_for_test(
+            "try-for-session-agent",
+            Some(("session-try", SessionProcessOwner::Agent("agent-1".into()))),
+            410_001,
+            "cargo build",
+        );
+        let _terminal_obs = super::super::register_paused_process_for_test(
+            "try-for-session-term",
+            Some((
+                "session-try",
+                SessionProcessOwner::Terminal("term-1".into()),
+            )),
+            410_002,
+            "sleep 60",
+        );
+
+        let rows = try_for_session("session-try", &providers).expect("uncontended snapshot");
+        assert_eq!(
+            rows.len(),
+            1,
+            "only Agent rows belong in tree snapshot: {rows:?}"
+        );
+        assert_eq!(rows[0].owner, SessionProcessOwner::Agent("agent-1".into()));
+        assert!(matches!(rows[0].state, SessionProcessState::Paused(_)));
+
+        {
+            let _registry = super::super::hold_registry_for_test();
+            assert_eq!(try_for_session("session-try", &providers), None);
+        }
+        {
+            let _obs = agent_obs.hold_state_for_test();
+            assert_eq!(try_for_session("session-try", &providers), None);
+        }
+        {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let holder_providers = providers.clone();
+            let holder = std::thread::spawn(move || {
+                let _provider_lock = holder_providers.write();
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+            locked_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("holder acquires provider_store lock");
+            let contended = try_for_session("session-try", &providers);
+            let _ = release_tx.send(());
+            holder.join().expect("holder thread exits cleanly");
+            assert_eq!(contended, None);
+        }
+    }
 }

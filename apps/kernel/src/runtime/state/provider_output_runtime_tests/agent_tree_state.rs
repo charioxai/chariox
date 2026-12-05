@@ -762,3 +762,185 @@ async fn a_live_wake_of_a_settled_child_is_its_node_wait_reason() {
         "a node waiting on its wake is live: its pane stays open"
     );
 }
+
+// Row 561 P2: contention on the process registry or an observation lock must skip tree publication
+// rather than publishing a partial snapshot that drops a held/paused wait and churns tree.rev.
+#[tokio::test]
+async fn contended_process_registry_or_observation_skips_tree_publication_without_churning_rev() {
+    let team = team("tree-contended-registry", false, true).await;
+    follow(&team);
+    let observation = crate::runtime::process_resources::register_paused_process_for_test(
+        &team.child_run,
+        None,
+        424_242,
+        "cargo build",
+    );
+
+    team.runtime.publish_changed_agent_trees();
+    let initial = read(&team);
+    assert_eq!(initial.nodes[0].state, AgentTreeState::Waiting);
+    assert_eq!(
+        initial.nodes[0]
+            .liveness
+            .as_ref()
+            .and_then(|liveness| liveness.waiting_on.as_ref())
+            .map(|wait| (wait.kind, wait.detail.as_str())),
+        Some((
+            crate::runtime::projection::AgentWaitKind::CommandPaused,
+            "cargo build",
+        ))
+    );
+    let initial_events = tree_events(&team);
+    assert_eq!(initial_events.len(), 1, "{initial_events:?}");
+    let initial_seq = team
+        .runtime
+        .session_projection_session_change_sequence(&team.room);
+
+    // 1. Contended process registry lock skips publication cleanly.
+    {
+        let _registry = crate::runtime::process_resources::hold_registry_for_test();
+        team.runtime.publish_changed_agent_trees();
+    }
+    assert_eq!(
+        tree_events(&team),
+        initial_events,
+        "contended process registry must not emit a spurious AgentTreeChanged"
+    );
+    assert_eq!(
+        team.runtime
+            .session_projection_session_change_sequence(&team.room),
+        initial_seq,
+        "contended process registry must not wake session projection"
+    );
+    let after_registry_contention = read(&team);
+    assert_eq!(
+        after_registry_contention.rev, initial.rev,
+        "contended process registry must not bump tree.rev"
+    );
+    assert_eq!(
+        after_registry_contention.nodes[0].state,
+        AgentTreeState::Waiting
+    );
+
+    // 2. Contended per-observation state lock also skips publication cleanly.
+    {
+        let _obs_lock = observation.hold_state_for_test();
+        team.runtime.publish_changed_agent_trees();
+    }
+    assert_eq!(
+        tree_events(&team),
+        initial_events,
+        "contended observation lock must not emit a spurious AgentTreeChanged"
+    );
+    assert_eq!(
+        team.runtime
+            .session_projection_session_change_sequence(&team.room),
+        initial_seq,
+        "contended observation lock must not wake session projection"
+    );
+    let after_obs_contention = read(&team);
+    assert_eq!(
+        after_obs_contention.rev, initial.rev,
+        "contended observation lock must not bump tree.rev"
+    );
+    assert_eq!(after_obs_contention.nodes[0].state, AgentTreeState::Waiting);
+
+    // 3. Once contention clears and the wait actually ends, publication resumes cleanly.
+    observation.clear_wait_for_test();
+    team.runtime.publish_changed_agent_trees();
+    let cleared = read(&team);
+    assert_eq!(cleared.nodes[0].state, AgentTreeState::Idle);
+    assert!(
+        cleared.rev > initial.rev,
+        "{} !> {}",
+        cleared.rev,
+        initial.rev
+    );
+    let final_events = tree_events(&team);
+    assert_eq!(final_events.len(), 2, "{final_events:?}");
+    assert_eq!(final_events[1].1, cleared.rev);
+}
+
+// Row 561 P2: publish_changed_agent_trees must never block on ProviderProcessService (held during
+// slow credential-bearing provider launches) and must skip publication without churning tree.rev.
+#[tokio::test]
+async fn contended_provider_store_does_not_block_or_churn_tree_publication() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let team = team("tree-contended-provider", false, true).await;
+    follow(&team);
+    let observation = crate::runtime::process_resources::register_paused_process_for_test(
+        &team.child_run,
+        None,
+        424_243,
+        "cargo test",
+    );
+
+    team.runtime.publish_changed_agent_trees();
+    let initial = read(&team);
+    assert_eq!(initial.nodes[0].state, AgentTreeState::Waiting);
+    let initial_events = tree_events(&team);
+    assert_eq!(initial_events.len(), 1, "{initial_events:?}");
+    let initial_seq = team
+        .runtime
+        .session_projection_session_change_sequence(&team.room);
+
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let provider_store = team.runtime.owned.provider_store.clone();
+    let holder = std::thread::spawn(move || {
+        let _guard = provider_store.write();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("holder acquires provider_store lock");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let runtime = team.runtime.clone();
+    let publisher = std::thread::spawn(move || {
+        runtime.publish_changed_agent_trees();
+        let _ = done_tx.send(());
+    });
+
+    let finished = done_rx.recv_timeout(Duration::from_millis(300));
+    let _ = release_tx.send(());
+    holder.join().expect("holder thread exits cleanly");
+    publisher.join().expect("publisher thread exits cleanly");
+
+    assert!(
+        finished.is_ok(),
+        "publish_changed_agent_trees blocked while ProviderProcessService lock was held"
+    );
+    assert_eq!(
+        tree_events(&team),
+        initial_events,
+        "contended ProviderProcessService must not emit a spurious AgentTreeChanged"
+    );
+    assert_eq!(
+        team.runtime
+            .session_projection_session_change_sequence(&team.room),
+        initial_seq,
+        "contended ProviderProcessService must not wake session projection"
+    );
+    let after_contention = read(&team);
+    assert_eq!(
+        after_contention.rev, initial.rev,
+        "contended ProviderProcessService must not bump tree.rev"
+    );
+    assert_eq!(after_contention.nodes[0].state, AgentTreeState::Waiting);
+
+    observation.clear_wait_for_test();
+    team.runtime.publish_changed_agent_trees();
+    let cleared = read(&team);
+    assert_eq!(cleared.nodes[0].state, AgentTreeState::Idle);
+    assert!(
+        cleared.rev > initial.rev,
+        "{} !> {}",
+        cleared.rev,
+        initial.rev
+    );
+    assert_eq!(tree_events(&team).len(), 2);
+}
