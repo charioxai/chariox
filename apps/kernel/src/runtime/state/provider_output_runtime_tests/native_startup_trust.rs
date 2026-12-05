@@ -464,6 +464,8 @@ struct AgentMessageStartupTrustFixture {
     run_id: String,
     prompt_id: String,
     attachment_id: String,
+    context_file: String,
+    interaction_id: String,
     bridge: StartupTrustBridge,
     _bridge_ref: std::sync::Arc<dyn ProviderNativeInteractionBridge>,
     _cleanup: InertPtyCleanup,
@@ -550,7 +552,7 @@ fn agent_message_startup_trust_fixture(label: &str) -> AgentMessageStartupTrustF
     };
     let executor = tokio::runtime::Runtime::new().unwrap();
     let runtime = executor.block_on(owned_runtime_state(&app));
-    let _interaction = bridge.wait_for_interaction_with_pump(|| {
+    let interaction = bridge.wait_for_interaction_with_pump(|| {
         executor
             .block_on(runtime.pump_owned_provider_output(
                 session.id(),
@@ -572,6 +574,8 @@ fn agent_message_startup_trust_fixture(label: &str) -> AgentMessageStartupTrustF
         run_id: run.id().to_string(),
         prompt_id: prompt.id().to_string(),
         attachment_id: attachment.id().to_string(),
+        context_file: context_file.to_string_lossy().into_owned(),
+        interaction_id: interaction.id().to_string(),
         bridge,
         _bridge_ref: bridge_ref,
         _cleanup: cleanup,
@@ -677,6 +681,136 @@ fn declining_workspace_trust_on_an_agent_message_turn_is_never_stopped_by_an_age
         task.stopped_by_owner(),
         "declining workspace trust is the person's stop: {task:?}"
     );
+    let _ = f
+        .executor
+        .block_on(f.app.lock())
+        .pty_mut()
+        .remove_process_retrying(&f.run_id);
+    let _ = fs::remove_dir_all(f.root);
+}
+
+/// Review P2 on #1942: a genuine post-deadline `timed_out` resolution with `choice_id: None` and
+/// `reply: None` (when not shutting down and not withdrawn before its deadline) must still write
+/// Ctrl+C, clear the workspace-trust marker, and settle the prompt instead of hanging dispatch
+/// forever; a post-deadline withdrawal during kernel shutdown must leave the turn untouched.
+#[test]
+fn a_post_deadline_workspace_trust_timeout_denies_unless_shutdown_is_in_progress() {
+    let f = agent_message_startup_trust_fixture("claude-trust-post-deadline-timeout");
+    let output_ready = f.runtime.owned.provider_store.output_ready_signal();
+    let timed_out_none = crate::provider::ProviderNativeInteractionResolution {
+        status: "timed_out".to_string(),
+        choice_id: None,
+        reply: None,
+    };
+
+    // Case 1: Post-deadline `timed_out` while shutdown is in progress is a withdrawal:
+    // it must NOT write Ctrl+C or settle the active prompt.
+    {
+        let session_id = f.session_id.clone();
+        let run_id = f.run_id.clone();
+        let context_file = f.context_file.clone();
+        let interaction_id = f.interaction_id.clone();
+        let output_ready = output_ready.clone();
+        let resolution = timed_out_none.clone();
+        std::thread::spawn(move || {
+            crate::shutdown::stop_begins_on_this_thread();
+            crate::app::finish_claude_workspace_trust_resolution(
+                &session_id,
+                &run_id,
+                &context_file,
+                &interaction_id,
+                &output_ready,
+                Ok(resolution),
+                std::time::Instant::now(),
+            );
+        })
+        .join()
+        .expect("shutdown resolution thread should finish");
+    }
+    for _ in 0..20 {
+        f.executor
+            .block_on(f.runtime.pump_owned_provider_output(
+                &f.session_id,
+                &f.run_id,
+                vec![f.attachment_id.clone()],
+                false,
+            ))
+            .expect("post-deadline shutdown withdrawal must not fail the pump");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let run_during_shutdown = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&f.run_id)
+        .expect("run exists");
+    assert!(
+        crate::app::claude_headless_owner_decision_pending(&run_during_shutdown),
+        "post-deadline shutdown withdrawal should keep the trust marker for restart recovery"
+    );
+    assert_eq!(
+        f.runtime
+            .owned
+            .session_snapshot(&f.session_id)
+            .unwrap()
+            .active_prompt_for_agent(&f.agent_id)
+            .map(|p| p.id()),
+        Some(f.prompt_id.as_str()),
+        "post-deadline shutdown withdrawal must leave the active prompt intact"
+    );
+
+    // Case 2: Genuine post-deadline `timed_out` when NOT shutting down must write Ctrl+C,
+    // clear the workspace-trust marker, and settle the prompt instead of hanging dispatch.
+    crate::app::finish_claude_workspace_trust_resolution(
+        &f.session_id,
+        &f.run_id,
+        &f.context_file,
+        &f.interaction_id,
+        &output_ready,
+        Ok(timed_out_none),
+        std::time::Instant::now(),
+    );
+    let mut settled = false;
+    for _ in 0..200 {
+        f.executor
+            .block_on(f.runtime.pump_owned_provider_output(
+                &f.session_id,
+                &f.run_id,
+                vec![f.attachment_id.clone()],
+                false,
+            ))
+            .expect("genuine post-deadline timeout should settle cleanly");
+        let active = f
+            .runtime
+            .owned
+            .session_snapshot(&f.session_id)
+            .unwrap()
+            .active_prompt_for_agent(&f.agent_id)
+            .cloned();
+        if active.is_none_or(|p| p.id() != f.prompt_id) {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        settled,
+        "a genuine post-deadline timed_out resolution must settle the prompt, not hang dispatch"
+    );
+    let run_after_timeout = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&f.run_id)
+        .expect("run exists");
+    assert!(
+        !crate::app::claude_headless_owner_decision_pending(
+            &run_after_timeout
+        ),
+        "a genuine post-deadline timed_out resolution must clear the workspace-trust pending marker"
+    );
+
+    f.bridge.resolve_withdrawn();
     let _ = f
         .executor
         .block_on(f.app.lock())

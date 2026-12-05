@@ -671,8 +671,8 @@ impl KernelRuntimeState {
     }
 
     /// When restart recovery ends an interrupted prompt whose inbox delivery was never confirmed
-    /// accepted by its provider, fail that delivery so the sweep cannot later mark it accepted,
-    /// and wake any local message sender that was notified.
+    /// accepted by its provider, fail `"message"` deliveries (waking local senders) and recover
+    /// non-message wakes to `"pending"` so resumed tasks' obligations stay settleable after Resume.
     async fn settle_interrupted_inbox_delivery_after_restart(
         &self,
         session_id: &str,
@@ -680,18 +680,17 @@ impl KernelRuntimeState {
         prompt_id: &str,
     ) -> Result<(), DaemonError> {
         let store = &self.owned.durable_state_store;
-        let Some(lead) = store.agent_event_for_prompt(session_id, agent_id, prompt_id)? else {
+        let rows = store.agent_events_for_prompt(session_id, agent_id, prompt_id)?;
+        let Some(lead) = rows
+            .iter()
+            .find(|row| matches!(row.state.as_str(), "submitting" | "uncertain" | "blocked"))
+        else {
             return Ok(());
         };
-        if !matches!(lead.state.as_str(), "submitting" | "uncertain" | "blocked") {
-            return Ok(());
-        }
-        let senders: BTreeSet<(String, String)> = store
-            .agent_work_inbox(session_id, agent_id, lead.sequence.saturating_sub(1), None)?
-            .into_iter()
+        let senders: BTreeSet<(String, String)> = rows
+            .iter()
             .filter(|row| {
                 row.kind == "message"
-                    && row.prompt_id.as_deref() == Some(prompt_id)
                     && matches!(row.state.as_str(), "submitting" | "uncertain" | "blocked")
             })
             .map(|row| {
@@ -699,16 +698,17 @@ impl KernelRuntimeState {
                     .as_str()
                     .unwrap_or(session_id)
                     .to_string();
-                (sender_room, row.source_id)
+                (sender_room, row.source_id.clone())
             })
             .collect();
-        store.agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Receipt {
-            room: session_id.to_string(),
-            agent: agent_id.to_string(),
-            sequence: lead.sequence,
-            state: "failed".into(),
-            now: crate::session::unix_epoch_ms(),
-        })?;
+        store.agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::SettleInterruptedDelivery {
+                room: session_id.to_string(),
+                agent: agent_id.to_string(),
+                sequence: lead.sequence,
+                now: crate::session::unix_epoch_ms(),
+            },
+        )?;
         for (sender_room, sender_agent) in senders {
             let local_sender = self
                 .owned
@@ -4681,6 +4681,885 @@ mod tests {
         assert_eq!(
             reconciled_done.state, "accepted",
             "pending inbox row for already-done prompt must reconcile to accepted: {reconciled_done:?}"
+        );
+    }
+
+    /// Review P1 #2 on #1942: a non-message wake (such as `source_completed` for an open
+    /// obligation on a `Waiting` task) on a startup prompt interrupted by restart recovery must be
+    /// settled back via `"recovered"` (NOT `"failed"`), so `task_settle_steps`, `is_open`, and
+    /// `Operation::Ack` continue to settle the obligation after owner Resume.
+    #[tokio::test]
+    async fn a_cold_restart_interrupting_a_non_message_wake_keeps_the_obligation_settleable_after_resume(
+    ) {
+        use crate::durable_state::agent_lifecycle::{
+            is_open, CancelInitiator, ExecutionState, Operation, Registration,
+        };
+        use crate::session::{
+            DurablePromptDeliveryPhase, NativeInteractionOrigin, RuntimeInteractionKind,
+        };
+
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let workspace = std::env::current_dir()
+            .expect("test workspace should resolve")
+            .to_string_lossy()
+            .into_owned();
+        let (runtime, session_id, recipient_id, _initial_prompt_id) =
+            runtime_with_active_prompt_config(
+                DurablePromptDeliveryPhase::Dispatching,
+                &workspace,
+                config,
+            );
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session");
+        let _ = runtime
+            .owned
+            .prompt_state_owner
+            .complete_active_prompt_only(&session, &recipient_id);
+        let store = &runtime.owned.durable_state_store;
+        let now = crate::session::unix_epoch_ms();
+        let run_id = runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&session_id, &recipient_id)
+            .expect("recipient has a provider run")
+            .id()
+            .to_owned();
+
+        // Create a Waiting task with an open obligation subscribed to a child source.
+        let parent_task_id = "waiting-obligation-task";
+        let source_id = "child-source-746";
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                prompt: parent_task_id.into(),
+                run: Some(run_id.clone()),
+                now,
+            })
+            .expect("parent task admits");
+        store
+            .agent_lifecycle(Operation::RegisterObligation {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                prompt: parent_task_id.into(),
+                run: Some(run_id.clone()),
+                id: "obl-child-746".into(),
+                kind: "delegate".into(),
+                resource: Some(source_id.into()),
+                now,
+            })
+            .expect("obligation registers");
+        store
+            .agent_lifecycle(Operation::Subscribe {
+                task: parent_task_id.into(),
+                prompt: parent_task_id.into(),
+                registration: Registration {
+                    id: "reg-child-746".into(),
+                    task_id: parent_task_id.into(),
+                    source_id: source_id.into(),
+                    obligation_id: Some("obl-child-746".into()),
+                    source_cursor: 0,
+                    live: true,
+                    peer: false,
+                },
+            })
+            .expect("subscription registers");
+        store
+            .agent_lifecycle(Operation::Yield {
+                task: parent_task_id.into(),
+                prompt: parent_task_id.into(),
+                registrations: vec!["reg-child-746".into()],
+                cursor: 0,
+                deadline: None,
+                reason: "wait for child completion".into(),
+                now,
+            })
+            .expect("parent task yields");
+        store
+            .agent_lifecycle(Operation::Settle {
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                prompt: parent_task_id.into(),
+                run: run_id.clone(),
+                has_answer: false,
+                cancelled: false,
+                now: now + 5,
+            })
+            .expect("parent task enters Waiting");
+
+        // Child source completes -> non-message wake enters inbox, obligation moves to `settling`.
+        store
+            .agent_lifecycle(Operation::SourceOutcome {
+                room: session_id.clone(),
+                source: source_id.into(),
+                occurrence: "child-done-746".into(),
+                success: true,
+                public_answer: Some(serde_json::json!("child finished cleanly")),
+                now: now + 10,
+            })
+            .expect("source outcome recorded");
+        let wake = store
+            .agent_inbox(&session_id, &recipient_id, 0)
+            .expect("inbox loads")
+            .into_iter()
+            .find(|event| event.source_id == source_id)
+            .expect("non-message wake exists in inbox");
+        assert_ne!(wake.kind, "message");
+        let wake_prompt_id = wake.transport_prompt_id(false);
+
+        // Admit the wake into a startup prompt that gets blocked on Claude workspace trust.
+        store
+            .agent_lifecycle(Operation::Attempt {
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                sequence: wake.sequence,
+                prompt: wake_prompt_id.clone(),
+                target: None,
+                run: Some(run_id.clone()),
+                now: now + 20,
+                work: None,
+                through: wake.sequence,
+            })
+            .expect("wake delivery attempt recorded");
+        let recipient = runtime
+            .owned
+            .agent_store
+            .get_agent(&recipient_id)
+            .expect("recipient");
+        let msg_attachment = runtime
+            .ensure_agent_message_attachment(&session_id, &recipient)
+            .expect("message attachment");
+        let prompt = crate::session::PromptQueueItem::new(
+            &wake_prompt_id,
+            &msg_attachment,
+            &recipient_id,
+            "Child completed",
+            crate::session::PromptStatus::Queued,
+        );
+        let crate::session::PromptSubmissionOutcome::Started { .. } = runtime
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, prompt, false)
+            .expect("wake prompt starts")
+        else {
+            panic!("wake prompt should become active");
+        };
+        let (active_prompt, queued_prompts) = runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &recipient_id);
+        runtime
+            .owned
+            .mirror_prompt_owner_agent_state(
+                &session_id,
+                &recipient_id,
+                active_prompt,
+                queued_prompts,
+            )
+            .expect("prompt state mirrors");
+        runtime
+            .owned
+            .mark_active_prompt_delivery(
+                &session_id,
+                &recipient_id,
+                &wake_prompt_id,
+                DurablePromptDeliveryPhase::Dispatching,
+                Some(run_id.clone()),
+                None,
+            )
+            .expect("delivery marks Dispatching");
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                prompt: wake_prompt_id.clone(),
+                run: Some(run_id.clone()),
+                now: now + 20,
+            })
+            .expect("wake continues waiting task");
+        let trust_card = crate::session::RuntimeInteraction::new(
+            "trust-before-restart-wake",
+            recipient_id.clone(),
+            RuntimeInteractionKind::Permission,
+            crate::session::RuntimeInteractionLevel::Warning,
+            Some("Trust this Claude Code workspace?".into()),
+            "Trust folder?",
+            vec![crate::session::RuntimeInteractionChoice::new(
+                "allow_once",
+                "Trust workspace",
+                "allow",
+                None,
+            )],
+            None,
+            Some(300),
+            Some("deny".into()),
+        )
+        .with_native_origin(Some(NativeInteractionOrigin::ProviderStartup {
+            provider_run_id: run_id.clone(),
+        }));
+        let _pending = runtime
+            .create_runtime_interaction(
+                crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+                &session_id,
+                trust_card,
+            )
+            .await
+            .expect("startup trust card registers");
+
+        runtime
+            .close_provider_decisions_for_shutdown()
+            .expect("shutdown withdraws startup permission");
+        let targets = runtime.durable_restart_recovery_targets();
+        runtime
+            .drive_durable_restart_recovery(
+                &targets,
+                &BTreeSet::new(),
+                std::time::Duration::from_millis(20),
+                std::time::Duration::from_millis(1),
+            )
+            .await;
+
+        let blocked_task = store
+            .agent_tasks(Some(&session_id), Some(&recipient_id))
+            .expect("tasks load")
+            .into_iter()
+            .find(|task| task.task_id == parent_task_id)
+            .expect("parent task exists");
+        assert_eq!(
+            blocked_task.state,
+            ExecutionState::Blocked,
+            "interrupted wake task should move to Blocked: {blocked_task:?}"
+        );
+
+        let recovered_wake = store
+            .agent_inbox_event(wake.sequence)
+            .expect("load wake")
+            .expect("wake exists")
+            .0;
+        assert_eq!(
+            recovered_wake.state, "pending",
+            "non-message wake on interrupted prompt must be settled back via recovered (pending), not failed: {recovered_wake:?}"
+        );
+        assert!(
+            is_open(&recovered_wake),
+            "recovered non-message wake must remain open for events.inbox: {recovered_wake:?}"
+        );
+        let steps = runtime
+            .owned
+            .task_settle_steps(&blocked_task)
+            .expect("task_settle_steps computes");
+        let expected_ack_hint = format!(
+            "chariox.events.ack with sequence {} and handled:true",
+            wake.sequence
+        );
+        assert!(
+            steps.iter().any(|step| step.contains(&expected_ack_hint)),
+            "task_settle_steps must name the recovered wake sequence: {steps:?}"
+        );
+
+        // Delivery pass while Blocked must hold (or expire) the wake — never fail it.
+        runtime
+            .deliver_agent_inbox(&session_id, &recipient_id)
+            .await
+            .expect("deliver_agent_inbox succeeds");
+        let after_delivery = store
+            .agent_inbox_event(wake.sequence)
+            .expect("load wake")
+            .expect("wake exists")
+            .0;
+        assert_ne!(
+            after_delivery.state, "failed",
+            "deliver_agent_inbox must never mark a non-message wake failed: {after_delivery:?}"
+        );
+
+        // Owner Resume + Operation::Ack must satisfy the obligation cleanly.
+        store
+            .agent_lifecycle(Operation::OwnerResponse {
+                task: blocked_task.task_id.clone(),
+                revision: blocked_task.blocked_revision,
+                resume: true,
+                initiator: CancelInitiator::Owner,
+                now: now + 100,
+            })
+            .expect("owner resume succeeds");
+        store
+            .agent_lifecycle(Operation::Ack {
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                sequence: wake.sequence,
+                handled: true,
+                now: now + 110,
+                reader: None,
+            })
+            .expect("ack succeeds after resume");
+        let resumed_task = store
+            .agent_tasks(Some(&session_id), Some(&recipient_id))
+            .expect("tasks load")
+            .into_iter()
+            .find(|task| task.task_id == parent_task_id)
+            .expect("parent task exists");
+        assert_eq!(
+            resumed_task.obligations[0].status, "satisfied",
+            "obligation must settle to satisfied after owner Resume + Ack: {resumed_task:?}"
+        );
+    }
+
+    /// Review P1 #2 on #1942: in a mixed batch sharing one startup `prompt_id` (a `"message"` + a
+    /// non-message wake), restart recovery must fail ONLY the `"message"` and wake its sender,
+    /// while recovering the non-message sibling so its task's obligation remains settleable after
+    /// owner Resume.
+    #[tokio::test]
+    async fn a_cold_restart_interrupting_a_mixed_batch_fails_the_message_and_recovers_the_wake() {
+        use crate::durable_state::agent_lifecycle::{
+            is_open, occurrence, CancelInitiator, DelegateGoneReason, ExecutionState, Operation,
+            Outcome, Registration,
+        };
+        use crate::session::{
+            DurablePromptDeliveryPhase, NativeInteractionOrigin, RuntimeInteractionKind,
+        };
+
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let workspace = std::env::current_dir()
+            .expect("test workspace should resolve")
+            .to_string_lossy()
+            .into_owned();
+        let (runtime, session_id, recipient_id, _initial_prompt_id) =
+            runtime_with_active_prompt_config(
+                DurablePromptDeliveryPhase::Dispatching,
+                &workspace,
+                config,
+            );
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session");
+        let _ = runtime
+            .owned
+            .prompt_state_owner
+            .complete_active_prompt_only(&session, &recipient_id);
+        let sender = runtime
+            .owned
+            .agent_store
+            .create_agent(
+                crate::agent::CreateAgentRequest::new(&session_id, "dev-stub")
+                    .with_alias("sender-mixed-746"),
+                &mut runtime.owned.session_store.write(),
+            )
+            .expect("sender agent created");
+        let sender_id = sender.id().to_string();
+        let store = &runtime.owned.durable_state_store;
+        let now = crate::session::unix_epoch_ms();
+        let run_id = runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&session_id, &recipient_id)
+            .expect("recipient has a provider run")
+            .id()
+            .to_owned();
+
+        // Give sender a finished task so delivery_failure::tell_sender notifies it.
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: sender_id.clone(),
+                prompt: "sender-mixed-turn".into(),
+                run: Some("sender-mixed-run".into()),
+                now,
+            })
+            .expect("sender task admits");
+        store
+            .agent_lifecycle(Operation::Settle {
+                room: session_id.clone(),
+                agent: sender_id.clone(),
+                prompt: "sender-mixed-turn".into(),
+                run: "sender-mixed-run".into(),
+                has_answer: true,
+                cancelled: false,
+                now,
+            })
+            .expect("sender task settles");
+
+        // Recipient has a Waiting task with an open obligation.
+        let parent_task_id = "mixed-waiting-task";
+        let source_id = "child-source-mixed-746";
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                prompt: parent_task_id.into(),
+                run: Some(run_id.clone()),
+                now,
+            })
+            .expect("parent task admits");
+        store
+            .agent_lifecycle(Operation::RegisterObligation {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                prompt: parent_task_id.into(),
+                run: Some(run_id.clone()),
+                id: "obl-mixed-746".into(),
+                kind: "delegate".into(),
+                resource: Some(source_id.into()),
+                now,
+            })
+            .expect("obligation registers");
+        store
+            .agent_lifecycle(Operation::Subscribe {
+                task: parent_task_id.into(),
+                prompt: parent_task_id.into(),
+                registration: Registration {
+                    id: "reg-mixed-746".into(),
+                    task_id: parent_task_id.into(),
+                    source_id: source_id.into(),
+                    obligation_id: Some("obl-mixed-746".into()),
+                    source_cursor: 0,
+                    live: true,
+                    peer: false,
+                },
+            })
+            .expect("subscription registers");
+        store
+            .agent_lifecycle(Operation::Yield {
+                task: parent_task_id.into(),
+                prompt: parent_task_id.into(),
+                registrations: vec!["reg-mixed-746".into()],
+                cursor: 0,
+                deadline: None,
+                reason: "wait for mixed child".into(),
+                now,
+            })
+            .expect("parent task yields");
+        store
+            .agent_lifecycle(Operation::Settle {
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                prompt: parent_task_id.into(),
+                run: run_id.clone(),
+                has_answer: false,
+                cancelled: false,
+                now: now + 5,
+            })
+            .expect("parent task enters Waiting");
+
+        // Enqueue a message FIRST and a non-message wake SECOND so the lead is a `"message"` and
+        // the sibling in the same batch is a non-message `source_completed` wake.
+        let mut msg_event = occurrence(
+            &session_id,
+            &recipient_id,
+            &sender_id,
+            "mixed-msg-746",
+            "message",
+            serde_json::json!({
+                "sender_agent_id": sender_id,
+                "sender_room_id": session_id,
+                "message": "ping in mixed batch",
+            }),
+        );
+        msg_event.urgent = true;
+        let Outcome::Event(message) = store
+            .agent_lifecycle(Operation::Occur(msg_event))
+            .expect("message enters inbox")
+        else {
+            panic!("message expected");
+        };
+        store
+            .agent_lifecycle(Operation::SourceOutcome {
+                room: session_id.clone(),
+                source: source_id.into(),
+                occurrence: "child-mixed-done-746".into(),
+                success: true,
+                public_answer: Some(serde_json::json!("mixed child finished")),
+                now: now + 10,
+            })
+            .expect("source outcome recorded");
+        let wake = store
+            .agent_inbox(&session_id, &recipient_id, 0)
+            .expect("inbox loads")
+            .into_iter()
+            .find(|event| event.source_id == source_id)
+            .expect("wake exists in inbox");
+        assert!(wake.sequence > message.sequence);
+
+        let batch_prompt_id = message.transport_prompt_id(false);
+        store
+            .agent_lifecycle(Operation::Attempt {
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                sequence: message.sequence,
+                prompt: batch_prompt_id.clone(),
+                target: None,
+                run: Some(run_id.clone()),
+                now: now + 20,
+                work: None,
+                through: wake.sequence,
+            })
+            .expect("mixed batch attempt recorded");
+        // Verify both rows share the same prompt_id before the restart.
+        assert_eq!(
+            store
+                .agent_inbox_event(wake.sequence)
+                .unwrap()
+                .unwrap()
+                .0
+                .prompt_id
+                .as_deref(),
+            Some(batch_prompt_id.as_str())
+        );
+
+        let recipient = runtime
+            .owned
+            .agent_store
+            .get_agent(&recipient_id)
+            .expect("recipient");
+        let msg_attachment = runtime
+            .ensure_agent_message_attachment(&session_id, &recipient)
+            .expect("message attachment");
+        let prompt = crate::session::PromptQueueItem::new(
+            &batch_prompt_id,
+            &msg_attachment,
+            &recipient_id,
+            "Mixed batch prompt",
+            crate::session::PromptStatus::Queued,
+        );
+        let crate::session::PromptSubmissionOutcome::Started { .. } = runtime
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, prompt, false)
+            .expect("mixed prompt starts")
+        else {
+            panic!("mixed prompt should become active");
+        };
+        let (active_prompt, queued_prompts) = runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &recipient_id);
+        runtime
+            .owned
+            .mirror_prompt_owner_agent_state(
+                &session_id,
+                &recipient_id,
+                active_prompt,
+                queued_prompts,
+            )
+            .expect("prompt state mirrors");
+        runtime
+            .owned
+            .mark_active_prompt_delivery(
+                &session_id,
+                &recipient_id,
+                &batch_prompt_id,
+                DurablePromptDeliveryPhase::Dispatching,
+                Some(run_id.clone()),
+                None,
+            )
+            .expect("delivery marks Dispatching");
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                prompt: batch_prompt_id.clone(),
+                run: Some(run_id.clone()),
+                now: now + 20,
+            })
+            .expect("mixed batch continues waiting task");
+        let trust_card = crate::session::RuntimeInteraction::new(
+            "trust-before-restart-mixed",
+            recipient_id.clone(),
+            RuntimeInteractionKind::Permission,
+            crate::session::RuntimeInteractionLevel::Warning,
+            Some("Trust this Claude Code workspace?".into()),
+            "Trust folder?",
+            vec![crate::session::RuntimeInteractionChoice::new(
+                "allow_once",
+                "Trust workspace",
+                "allow",
+                None,
+            )],
+            None,
+            Some(300),
+            Some("deny".into()),
+        )
+        .with_native_origin(Some(NativeInteractionOrigin::ProviderStartup {
+            provider_run_id: run_id.clone(),
+        }));
+        let _pending = runtime
+            .create_runtime_interaction(
+                crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+                &session_id,
+                trust_card,
+            )
+            .await
+            .expect("startup trust card registers");
+
+        runtime
+            .close_provider_decisions_for_shutdown()
+            .expect("shutdown withdraws startup permission");
+        let targets = runtime.durable_restart_recovery_targets();
+        runtime
+            .drive_durable_restart_recovery(
+                &targets,
+                &BTreeSet::new(),
+                std::time::Duration::from_millis(20),
+                std::time::Duration::from_millis(1),
+            )
+            .await;
+
+        // The message row MUST be failed and its sender notified with source_lost.
+        let final_message = store
+            .agent_inbox_event(message.sequence)
+            .expect("load message")
+            .expect("message exists")
+            .0;
+        assert_eq!(
+            final_message.state, "failed",
+            "message row in mixed batch must settle failed: {final_message:?}"
+        );
+        let sender_inbox = store
+            .agent_inbox(&session_id, &sender_id, 0)
+            .expect("sender inbox loads");
+        assert!(
+            sender_inbox.iter().any(|event| {
+                event.kind == "source_lost"
+                    && event.occurrence_id == format!("undelivered-{}", message.sequence)
+                    && event.payload["public_answer"]
+                        == DelegateGoneReason::FailedStart.answer(&recipient_id)
+            }),
+            "sender of failed message in mixed batch must receive source_lost: {sender_inbox:?}"
+        );
+
+        // The non-message wake sibling MUST be recovered (`pending`), NOT `failed`.
+        let final_wake = store
+            .agent_inbox_event(wake.sequence)
+            .expect("load wake")
+            .expect("wake exists")
+            .0;
+        assert_eq!(
+            final_wake.state, "pending",
+            "non-message sibling in mixed batch must be recovered (pending), not failed: {final_wake:?}"
+        );
+        assert!(is_open(&final_wake));
+
+        let blocked_task = store
+            .agent_tasks(Some(&session_id), Some(&recipient_id))
+            .expect("tasks load")
+            .into_iter()
+            .find(|task| task.task_id == parent_task_id)
+            .expect("parent task exists");
+        assert_eq!(blocked_task.state, ExecutionState::Blocked);
+        let steps = runtime
+            .owned
+            .task_settle_steps(&blocked_task)
+            .expect("task_settle_steps computes");
+        let expected_ack_hint = format!(
+            "chariox.events.ack with sequence {} and handled:true",
+            wake.sequence
+        );
+        assert!(
+            steps.iter().any(|step| step.contains(&expected_ack_hint)),
+            "task_settle_steps must still include the mixed-batch wake sequence: {steps:?}"
+        );
+
+        store
+            .agent_lifecycle(Operation::OwnerResponse {
+                task: blocked_task.task_id.clone(),
+                revision: blocked_task.blocked_revision,
+                resume: true,
+                initiator: CancelInitiator::Owner,
+                now: now + 100,
+            })
+            .expect("owner resume succeeds");
+        store
+            .agent_lifecycle(Operation::Ack {
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                sequence: wake.sequence,
+                handled: true,
+                now: now + 110,
+                reader: None,
+            })
+            .expect("ack succeeds after resume");
+        let resumed_task = store
+            .agent_tasks(Some(&session_id), Some(&recipient_id))
+            .expect("tasks load")
+            .into_iter()
+            .find(|task| task.task_id == parent_task_id)
+            .expect("parent task exists");
+        assert_eq!(
+            resumed_task.obligations[0].status, "satisfied",
+            "mixed-batch wake obligation must settle to satisfied after owner Resume + Ack: {resumed_task:?}"
+        );
+    }
+
+    /// Review P1 #2 on #1942: a pending non-message event that bypasses `wake_disposition`'s
+    /// `Hold`/`Retire` (such as `after_turn: true`) and whose deterministic transport prompt already
+    /// settled as `Blocked` must reconcile to `"expired"` rather than `"failed"`, preserving
+    /// `task_settle_steps` and `Operation::Ack` after owner Resume.
+    #[tokio::test]
+    async fn a_settled_non_message_wake_reconciles_to_expired_instead_of_failed() {
+        use crate::durable_state::agent_lifecycle::{
+            occurrence, CancelInitiator, ExecutionState, Operation, Outcome,
+        };
+        use crate::session::DurablePromptDeliveryPhase;
+
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let workspace = std::env::current_dir()
+            .expect("test workspace should resolve")
+            .to_string_lossy()
+            .into_owned();
+        let (runtime, session_id, recipient_id, _initial_prompt_id) =
+            runtime_with_active_prompt_config(
+                DurablePromptDeliveryPhase::Dispatching,
+                &workspace,
+                config,
+            );
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session");
+        let _ = runtime
+            .owned
+            .prompt_state_owner
+            .complete_active_prompt_only(&session, &recipient_id);
+        let store = &runtime.owned.durable_state_store;
+        let now = crate::session::unix_epoch_ms();
+
+        let source_id = "after-turn-source-746";
+        let Outcome::Event(wake) = store
+            .agent_lifecycle(Operation::Occur(occurrence(
+                &session_id,
+                &recipient_id,
+                source_id,
+                "after-turn-occ-746",
+                "source_completed",
+                serde_json::json!({
+                    "source_id": source_id,
+                    "after_turn": true,
+                    "success": true,
+                }),
+            )))
+            .expect("non-message wake enters inbox")
+        else {
+            panic!("wake expected");
+        };
+        let wake_prompt_id = wake.transport_prompt_id(false);
+
+        // Admit a task under the wake's deterministic transport prompt with a settling obligation
+        // on that same source, then block it (as if interrupted by restart).
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                prompt: wake_prompt_id.clone(),
+                run: Some("old-run-746".into()),
+                now,
+            })
+            .expect("task admits");
+        store
+            .agent_lifecycle(Operation::RegisterObligation {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                prompt: wake_prompt_id.clone(),
+                run: Some("old-run-746".into()),
+                id: "obl-after-turn-746".into(),
+                kind: "delegate".into(),
+                resource: Some(source_id.into()),
+                now,
+            })
+            .expect("obligation registers");
+        store
+            .agent_lifecycle(Operation::SourceOutcome {
+                room: session_id.clone(),
+                source: source_id.into(),
+                occurrence: "after-turn-outcome-746".into(),
+                success: true,
+                public_answer: Some(serde_json::json!("done")),
+                now: now + 5,
+            })
+            .expect("obligation moves to settling");
+        store
+            .agent_lifecycle(Operation::BlockInterrupted {
+                task: wake_prompt_id.clone(),
+                prompt: wake_prompt_id.clone(),
+                reason: "interrupted by restart".into(),
+            })
+            .expect("task blocks");
+
+        runtime
+            .deliver_agent_inbox(&session_id, &recipient_id)
+            .await
+            .expect("deliver_agent_inbox reconciles settled non-message wake");
+
+        let reconciled = store
+            .agent_inbox_event(wake.sequence)
+            .expect("load wake")
+            .expect("wake exists")
+            .0;
+        assert_eq!(
+            reconciled.state, "expired",
+            "settled non-message wake must expire rather than fail: {reconciled:?}"
+        );
+
+        let blocked_task = store
+            .agent_turn_task(&session_id, &recipient_id, &wake_prompt_id)
+            .expect("task loads")
+            .expect("task exists");
+        assert_eq!(blocked_task.state, ExecutionState::Blocked);
+        let steps = runtime
+            .owned
+            .task_settle_steps(&blocked_task)
+            .expect("task_settle_steps computes");
+        let expected_ack_hint = format!(
+            "chariox.events.ack with sequence {} and handled:true",
+            wake.sequence
+        );
+        assert!(
+            steps.iter().any(|step| step.contains(&expected_ack_hint)),
+            "task_settle_steps must still name expired wake sequence: {steps:?}"
+        );
+
+        store
+            .agent_lifecycle(Operation::OwnerResponse {
+                task: blocked_task.task_id.clone(),
+                revision: blocked_task.blocked_revision,
+                resume: true,
+                initiator: CancelInitiator::Owner,
+                now: now + 100,
+            })
+            .expect("owner resume succeeds");
+        store
+            .agent_lifecycle(Operation::Ack {
+                room: session_id.clone(),
+                agent: recipient_id.clone(),
+                sequence: wake.sequence,
+                handled: true,
+                now: now + 110,
+                reader: None,
+            })
+            .expect("ack succeeds on expired wake after resume");
+        let resumed_task = store
+            .agent_turn_task(&session_id, &recipient_id, &wake_prompt_id)
+            .expect("task loads")
+            .expect("task exists");
+        assert_eq!(
+            resumed_task.obligations[0].status, "satisfied",
+            "expired wake must settle obligation to satisfied after Resume + Ack: {resumed_task:?}"
         );
     }
 

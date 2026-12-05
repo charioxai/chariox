@@ -323,13 +323,29 @@ impl KernelRuntimeState {
                         ExecutionState::Done | ExecutionState::Blocked | ExecutionState::Cancelled
                     )
             }) {
-                let receipt = if settled.state == ExecutionState::Done {
-                    "accepted"
-                } else {
-                    "failed"
-                };
-                self.reconcile_settled_inbox_event(room, agent, &event, &prompt_id, receipt, work)
+                if settled.state == ExecutionState::Done {
+                    self.reconcile_settled_inbox_event(
+                        room, agent, &event, &prompt_id, "accepted", work,
+                    )
                     .await?;
+                } else if event.kind == "message" {
+                    self.reconcile_settled_inbox_event(
+                        room, agent, &event, &prompt_id, "failed", work,
+                    )
+                    .await?;
+                } else {
+                    // Non-message wakes must not be marked `"failed"` when their prompt settled as
+                    // Blocked/Cancelled: `"expired"` retires the automatic wake while preserving
+                    // `task_settle_steps` and `Operation::Ack` obligation settlement on Resume.
+                    self.owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Expire {
+                            room: room.into(),
+                            agent: agent.into(),
+                            sequence: event.sequence,
+                        })?;
+                    self.schedule_agent_lifecycle_sweep();
+                }
                 return Ok(());
             }
         }

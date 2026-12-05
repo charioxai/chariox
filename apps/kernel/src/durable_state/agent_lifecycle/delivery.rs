@@ -4,6 +4,49 @@ use super::*;
 /// A receipt or submission binding for one row settles every row of its
 /// batch: they share one prompt, so they share its exact outcome.
 pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
+    if let Operation::SettleInterruptedDelivery {
+        room,
+        agent,
+        sequence,
+        now,
+    } = op
+    {
+        let lead = get_event(tx, &room, &agent, sequence)?;
+        if !matches!(lead.state.as_str(), "submitting" | "uncertain" | "blocked") {
+            return Ok(Outcome::Event(lead));
+        }
+        // Snapshot siblings before mutating any row, since recovering a non-message lead clears
+        // its prompt_id.
+        let members = siblings(tx, &room, &agent, sequence)?;
+        let settle_one = |row_sequence: u64, kind: &str| -> Result<Outcome, DaemonError> {
+            let state = if kind == "message" {
+                "failed"
+            } else {
+                "recovered"
+            };
+            apply_row(
+                tx,
+                Operation::Receipt {
+                    room: room.clone(),
+                    agent: agent.clone(),
+                    sequence: row_sequence,
+                    state: state.into(),
+                    now,
+                },
+            )
+        };
+        let lead_outcome = settle_one(lead.sequence, &lead.kind)?;
+        for member in members {
+            let Some(row) = find_event(tx, &room, &agent, member)? else {
+                continue;
+            };
+            if !matches!(row.state.as_str(), "submitting" | "uncertain" | "blocked") {
+                continue;
+            }
+            settle_one(row.sequence, &row.kind)?;
+        }
+        return Ok(lead_outcome);
+    }
     let (room, agent, sequence) = match &op {
         Operation::Receipt {
             room,
