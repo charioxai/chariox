@@ -131,11 +131,27 @@ impl DaemonApp {
             return Ok(PromptProviderRun::Ready(run.id().to_string()));
         }
         let account_owner = self.provider_account_authority_owner_for_agent(&agent)?;
-        self.provider_account_profiles.require_agent_authenticated(
-            &account_owner,
-            &agent,
-            "ensure prompt provider run for agent",
-        )?;
+        if let Some(provider_family) = crate::provider::canonical_provider_family(agent.provider())
+        {
+            self.provider_account_profiles
+                .require_account_for_model(
+                    &account_owner,
+                    provider_family,
+                    agent.provider_account_profile(),
+                    agent.model(),
+                    "ensure prompt provider run for agent",
+                )
+                .map_err(|error| {
+                    error.for_provider_profile_requester(
+                        crate::error::provider_profile_refusal::launch_requester(
+                            &agent,
+                            agent.provider(),
+                            Some(agent.provider_account_profile()),
+                            turn_substitute.is_some(),
+                        ),
+                    )
+                })?;
+        }
 
         if agent.remote_execution().is_some() {
             return Err(DaemonError::LocalTransport {

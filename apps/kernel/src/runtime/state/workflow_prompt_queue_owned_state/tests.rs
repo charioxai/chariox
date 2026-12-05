@@ -2486,6 +2486,7 @@ fn unverified_refusal() -> DaemonError {
         reason: crate::error::ProviderProfileRefusal::Unverified,
         provider: "codex".into(),
         account_name: "work".into(),
+        requester: None,
     }
 }
 
