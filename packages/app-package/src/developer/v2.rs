@@ -76,6 +76,7 @@ fn policy(publisher: TrustedPublisher, limits: &Limits) -> PolicyV2 {
             RequiredFeature::CredentialedHttp,
             RequiredFeature::EventRouting,
             RequiredFeature::Workspace,
+            RequiredFeature::Voice,
         ]),
         vec![
             SupportedWorld {
