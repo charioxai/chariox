@@ -47,6 +47,7 @@ pub(crate) use place_command::{
 pub(crate) const TEST_READER_LEASE: Duration = lease::READER_LEASE;
 
 pub const CHUNK_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_COMMAND_ARGS: usize = 64;
 pub(crate) const KERNEL_SCOPE: &str = "kernel";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,11 +277,13 @@ impl RoomExecService {
             owner_user_id,
             cwd,
             command,
+            command,
             authority,
             acting_agent,
             None,
             false,
             0,
+            None,
             None,
             None,
             None,
@@ -307,6 +310,7 @@ impl RoomExecService {
             owner_user_id,
             cwd,
             command,
+            command,
             Some(authority),
             acting_agent,
             None,
@@ -315,6 +319,7 @@ impl RoomExecService {
             timeout_ms,
             deadline_unix_ms,
             stdin_file,
+            None,
         )
     }
 
@@ -330,11 +335,25 @@ impl RoomExecService {
         acting_agent: Option<String>,
         agent_run_id: Option<String>,
     ) -> Result<String, DaemonError> {
+        if let Some(display_command) = crate::jobs::unwrap_wire_command(command) {
+            return self.open_enveloped_job_as(
+                session_id,
+                owner_user_id,
+                cwd,
+                display_command,
+                needs,
+                authority,
+                acting_agent,
+                agent_run_id,
+                None,
+            );
+        }
         self.open_launch(
             session_id,
             session_id,
             owner_user_id,
             cwd,
+            command,
             command,
             authority,
             acting_agent,
@@ -344,6 +363,40 @@ impl RoomExecService {
             None,
             None,
             None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_enveloped_job_as(
+        &self,
+        session_id: &str,
+        owner_user_id: &str,
+        cwd: &Path,
+        command: &[String],
+        needs: &crate::local::JobNeeds,
+        authority: Option<crate::runtime::state::KernelRuntimeState>,
+        acting_agent: Option<String>,
+        agent_run_id: Option<String>,
+        envelope: Option<Vec<u8>>,
+    ) -> Result<String, DaemonError> {
+        let launch_command = crate::jobs::wrapper_command();
+        self.open_launch(
+            session_id,
+            session_id,
+            owner_user_id,
+            cwd,
+            command,
+            &launch_command,
+            authority,
+            acting_agent,
+            agent_run_id,
+            true,
+            u64::from(needs.memory_gib.unwrap_or(0)) * 1024 * 1024 * 1024,
+            None,
+            None,
+            None,
+            envelope,
         )
     }
 
@@ -355,6 +408,7 @@ impl RoomExecService {
         owner_user_id: &str,
         cwd: &Path,
         command: &[String],
+        launch_command: &[String],
         authority: Option<crate::runtime::state::KernelRuntimeState>,
         acting_agent: Option<String>,
         agent_run_id: Option<String>,
@@ -363,6 +417,7 @@ impl RoomExecService {
         timeout_ms: Option<u64>,
         deadline_unix_ms: Option<u64>,
         stdin_file: Option<&str>,
+        initial_input: Option<Vec<u8>>,
     ) -> Result<String, DaemonError> {
         let created_at = tokio::time::Instant::now();
         let created_unix_ms = crate::session::unix_epoch_ms();
@@ -379,17 +434,27 @@ impl RoomExecService {
         let deadline_at = deadline_unix_ms.map(|expiry| {
             created_at + Duration::from_millis(expiry.saturating_sub(created_unix_ms))
         });
-        if command.is_empty()
-            || command.len() > 64
-            || command[0].is_empty()
-            || command
-                .iter()
-                .any(|arg| arg.len() > 4096 || arg.contains('\0'))
-        {
-            return Err(error(
-                "exec_invalid",
-                "command must contain 1-64 arguments, each at most 4096 bytes; write a longer script to the command's stdin (for example `bash -s`) instead",
-            ));
+        for argv in [command, launch_command] {
+            if argv.is_empty()
+                || argv.len() > MAX_COMMAND_ARGS
+                || argv[0].is_empty()
+                || argv
+                    .iter()
+                    .any(|arg| arg.len() > 4096 || arg.contains('\0'))
+            {
+                return Err(error(
+                    "exec_invalid",
+                    "command must contain 1-64 arguments, each at most 4096 bytes; write a longer script to the command's stdin (for example `bash -s`) instead",
+                ));
+            }
+        }
+        if let Some(bytes) = &initial_input {
+            if bytes.is_empty() || bytes.len() > CHUNK_BYTES {
+                return Err(error(
+                    "exec_chunk_too_large",
+                    "stdin chunks must contain 1-262144 bytes; close stdin to send EOF",
+                ));
+            }
         }
         let cwd = cwd.canonicalize().map_err(|failure| {
             error(
@@ -406,15 +471,42 @@ impl RoomExecService {
         let stdin_file = stdin_file
             .map(|path| crate::room_terminal::resolve_stdin_file(path, &cwd))
             .transpose()?;
+        let path = std::env::var_os("PATH");
         crate::runtime::process_resources::validate_executable(
             &command[0],
             Some(&cwd),
-            std::env::var_os("PATH").as_deref(),
+            path.as_deref(),
         )
         .map_err(|failure| error("exec_spawn_failed", failure.to_string()))?;
+        if launch_command[0] != command[0] {
+            crate::runtime::process_resources::validate_executable(
+                &launch_command[0],
+                Some(&cwd),
+                path.as_deref(),
+            )
+            .map_err(|failure| error("exec_spawn_failed", failure.to_string()))?;
+        }
         let admission = self.inner.managed.admission()?;
         let mut records = self.inner.records.lock().expect("exec records poisoned");
         let (sender, receiver) = mpsc::channel(8);
+        let input = if let Some(bytes) = initial_input {
+            let offset = bytes.len() as u64;
+            sender
+                .try_send(Some(bytes))
+                .and_then(|()| sender.try_send(None))
+                .map_err(input_error)?;
+            Input {
+                sender: None,
+                offset,
+                last: None,
+            }
+        } else {
+            Input {
+                sender: Some(sender),
+                offset: 0,
+                last: None,
+            }
+        };
         let (cancel, cancelled) = watch::channel(None);
         let reader_lease = if job {
             lease::JOB_READER_LEASE
@@ -437,15 +529,7 @@ impl RoomExecService {
             stdin_file,
             job,
             minimum_memory,
-            launch_command: if job {
-                vec![
-                    "python3".into(),
-                    "-c".into(),
-                    crate::jobs::COMMAND_WRAPPER.into(),
-                ]
-            } else {
-                command.to_vec()
-            },
+            launch_command: launch_command.to_vec(),
             intent: LaunchIntent {
                 exec_id: exec_id.clone(),
                 session_id: session_id.to_owned(),
@@ -465,11 +549,7 @@ impl RoomExecService {
             deadline_unix_ms,
             reader_deadline,
             reader_lease,
-            input: Mutex::new(Input {
-                sender: Some(sender),
-                offset: 0,
-                last: None,
-            }),
+            input: Mutex::new(input),
             output: Mutex::new(buffer::Output::new(self.inner.output_pool.clone())),
             changed: Notify::new(),
             cancel,
