@@ -721,3 +721,245 @@ fn create_session_with_blank_or_default_agent_selection_placeholders_stays_provi
     assert_eq!(agent.model(), None);
     assert_eq!(agent.effort(), None);
 }
+
+#[test]
+fn workflow_invoke_on_default_agent_lazily_resolves_catalog_model_and_effort() {
+    crate::test_support::isolated_env_test!();
+    let _claude_bin = crate::test_support::TestClaudeExecutable::new();
+    let worktree = crate::test_support::TestWorktree::new("workflow-lazy-default-model");
+    let vault_path = worktree.path().join("test-vault.json");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault_path.display().to_string();
+    let harness = LocalRouterTestHarness::with_config(config.clone());
+    let claude_profile = ensure_unauthenticated_profile(&harness, "claude", "claude-auth", true);
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        "fixture passphrase",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .expect("unlocking test vault should succeed");
+    crate::provider::store_provider_account_credential(
+        &config,
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        "claude",
+        &claude_profile.profile_id,
+        "sk-ant-oat01-TESTONLY-workflow-lazy-default-model-aaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        false,
+    )
+    .expect("storing test claude credential should succeed");
+    harness.with_app(|app| {
+        app.provider_account_profile_registry()
+            .update_observation(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &claude_profile.profile_id,
+                crate::account_profile::ProviderAccountAuthState::Authenticated,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("marking claude profile authenticated should succeed");
+    });
+    set_config(&harness, "providers.default", "claude");
+
+    let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .expect("session creation without agent_defaults should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    assert_eq!(agent.model(), None);
+    assert_eq!(agent.effort(), None);
+
+    let LocalDaemonResponse::WorkflowCreated { workflow, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateWorkflow(CreateWorkflowRequest {
+            session_id: session.id().to_string(),
+            alias: Some("wf-lazy".to_string()),
+        }))
+        .expect("creating workflow should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let LocalDaemonResponse::WorkflowNodeAdded { node, .. } = harness
+        .dispatch(LocalDaemonRequest::AddWorkflowNode(
+            AddWorkflowNodeRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                agent_id: agent.id().to_string(),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("adding default agent node should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let LocalDaemonResponse::WorkflowEndpointCreated { endpoint, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateWorkflowEndpoint(
+            CreateWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                entry_node_id: node.id().to_string(),
+                alias: Some("entry".to_string()),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("creating workflow endpoint should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+
+    let invoke_result = harness.dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+        InvokeWorkflowEndpointRequest {
+            session_id: session.id().to_string(),
+            workflow_ref: workflow.id().to_string(),
+            endpoint_ref: endpoint.id().to_string(),
+            queue_ref: None,
+            prompt: Some("run workflow".to_string()),
+            publication_invocation: None,
+        },
+    ));
+    let launched = match invoke_result {
+        Ok(LocalDaemonResponse::WorkflowRunInvoked { .. })
+        | Ok(LocalDaemonResponse::WorkflowPromptEnqueued { .. })
+        | Ok(LocalDaemonResponse::WorkflowEntryAccepted { .. }) => true,
+        Err(DaemonError::LocalTransport {
+            operation: "kernel_state_confinement",
+            ..
+        }) => false,
+        other => panic!("unexpected workflow invoke result: {other:?}"),
+    };
+
+    let LocalDaemonResponse::SessionState { session, .. } = harness
+        .dispatch(LocalDaemonRequest::GetSessionState(
+            GetSessionStateRequest {
+                session_id: session.id().to_string(),
+            },
+        ))
+        .expect("reading session state should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let updated = session
+        .agents()
+        .iter()
+        .find(|candidate| candidate.id() == agent.id())
+        .expect("default agent should remain in session");
+    let resolved_model = updated
+        .model()
+        .expect("workflow invoke must resolve a concrete catalog model");
+    assert_ne!(
+        resolved_model, "default",
+        "workflow invoke must never persist literal \"default\" as the agent model"
+    );
+    let resolved_effort = updated
+        .effort()
+        .expect("workflow invoke must resolve a concrete catalog effort");
+    assert!(!resolved_effort.trim().is_empty());
+    if launched {
+        harness.with_app(|app| {
+            if let Some(run) = app.providers().get_run_for_agent(session.id(), agent.id()) {
+                assert_eq!(run.model(), resolved_model);
+                assert_eq!(run.variant(), Some(resolved_effort));
+            }
+        });
+    }
+    let _ = harness.dispatch(LocalDaemonRequest::EndSession(EndSessionRequest {
+        session_id: session.id().to_string(),
+    }));
+}
+
+#[test]
+fn workflow_invoke_on_default_opencode_agent_without_configured_model_lazily_resolves_go_default_and_refuses_unauthenticated(
+) {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("workflow-lazy-opencode-go-refusal");
+    let harness = LocalRouterTestHarness::new();
+    let profile = ensure_unauthenticated_profile(&harness, "opencode", "opencode-1", true);
+    set_config(&harness, "providers.default", "opencode");
+    seed_catalog(
+        &harness,
+        "opencode",
+        "opencode",
+        &profile.profile_id,
+        opencode_go_catalog(),
+    );
+
+    let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .expect("plain session creation with unset providers.model must succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    assert_eq!(agent.provider(), "opencode");
+    assert_eq!(agent.model(), None);
+
+    let LocalDaemonResponse::WorkflowCreated { workflow, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateWorkflow(CreateWorkflowRequest {
+            session_id: session.id().to_string(),
+            alias: Some("wf-go".to_string()),
+        }))
+        .expect("creating workflow should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let LocalDaemonResponse::WorkflowNodeAdded { node, .. } = harness
+        .dispatch(LocalDaemonRequest::AddWorkflowNode(
+            AddWorkflowNodeRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                agent_id: agent.id().to_string(),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("adding default agent node should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let LocalDaemonResponse::WorkflowEndpointCreated { endpoint, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateWorkflowEndpoint(
+            CreateWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                entry_node_id: node.id().to_string(),
+                alias: Some("entry".to_string()),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("creating workflow endpoint should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+
+    let error = harness
+        .dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+            InvokeWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                endpoint_ref: endpoint.id().to_string(),
+                queue_ref: None,
+                prompt: Some("run go workflow".to_string()),
+                publication_invocation: None,
+            },
+        ))
+        .expect_err("workflow invoke must lazily resolve opencode-go default and refuse unauthenticated account");
+    assert!(
+        matches!(
+            error,
+            DaemonError::ProviderProfileRefused {
+                reason: crate::error::ProviderProfileRefusal::Unauthenticated,
+                ..
+            }
+        ),
+        "expected ProviderProfileRefused::Unauthenticated, got: {error:?}"
+    );
+    let mapped = crate::transport::kernel_protocol::map_kernel_error(&error);
+    assert_eq!(mapped.code, "provider_profile_unauthenticated");
+    assert!(mapped.message.contains("opencode account `opencode-1`"));
+}

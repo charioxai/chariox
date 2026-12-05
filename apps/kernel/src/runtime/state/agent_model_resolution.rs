@@ -167,6 +167,33 @@ impl KernelRuntimeState {
         Ok(())
     }
 
+    /// Lazily resolves any unresolved default-agent model/variant (and OpenCode Go verification)
+    /// across a workflow's node agents before starting or resuming a workflow run.
+    pub(super) async fn resolve_workflow_agent_selections(
+        &self,
+        session_id: &str,
+        workflow_ref: &str,
+    ) -> Result<(), DaemonError> {
+        let agent_ids = {
+            let sessions = self.owned.session_store.read();
+            let workflow = sessions.resolve_workflow_ref(session_id, workflow_ref)?;
+            let mut seen = std::collections::HashSet::new();
+            workflow
+                .nodes()
+                .iter()
+                .filter_map(|node| {
+                    let id = node.agent_id().to_string();
+                    seen.insert(id.clone()).then_some(id)
+                })
+                .collect::<Vec<_>>()
+        };
+        for agent_id in agent_ids {
+            self.resolve_prompt_agent_selection(session_id, &agent_id)
+                .await?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     async fn resolve_catalog_agent_selection(
         &self,
