@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { createReadStream, constants } from "node:fs"
-import { access, lstat, mkdtemp, rename, rm, stat } from "node:fs/promises"
-import { isAbsolute, join } from "node:path"
+import { access, lstat, mkdtemp, realpath, rename, rm, stat } from "node:fs/promises"
+import { dirname, isAbsolute, join } from "node:path"
 import { download } from "./download.mjs"
 import { command, tree } from "./machine/remote.mjs"
 
@@ -31,7 +31,7 @@ async function executable(path) {
     await access(path, constants.X_OK)
     return true
   } catch (error) {
-    if (["ENOENT", "ENOTDIR", "EACCES"].includes(error.code)) return false
+    if (["ENOENT", "ENOTDIR", "EACCES", "ELOOP"].includes(error.code)) return false
     throw error
   }
 }
@@ -59,13 +59,40 @@ async function findExisting(home, cli, provider, env, variable, systemBins) {
   }
 }
 
-async function readVersion(path, env) {
+function parseVersion(text) {
+  return text.match(/^(?:(?:codex-cli|opencode)\s+)?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\s|$)/m)?.[1]
+}
+
+function envWithDirs(env, dirs) {
+  const entries = (env?.PATH ?? "").split(":").filter(Boolean)
+  const extra = [...new Set(dirs)].filter(dir => dir && !entries.includes(dir))
+  return extra.length === 0 ? env : { ...env, PATH: [...entries, ...extra].join(":") }
+}
+
+async function probeVersion(path, env) {
   try {
-    const text = await command(path, ["--version"], true, undefined, env)
-    return text.match(/^(?:codex-cli )?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\s|$)/m)?.[1]
+    return parseVersion(await command(path, ["--version"], true, undefined, env))
   } catch {
     return undefined
   }
+}
+
+async function readVersion(path, env) {
+  const direct = await probeVersion(path, env)
+  if (direct) return direct
+  const localEnv = envWithDirs(env, [dirname(path)])
+  if (localEnv !== env) {
+    const local = await probeVersion(path, localEnv)
+    if (local) return local
+  }
+  let resolved
+  try {
+    resolved = await realpath(path)
+  } catch {
+    return undefined
+  }
+  if (resolved === path) return undefined
+  return probeVersion(resolved, envWithDirs(env, [dirname(resolved), dirname(path)]))
 }
 
 function isOlder(version, minimum) {
