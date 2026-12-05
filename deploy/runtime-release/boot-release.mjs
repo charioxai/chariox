@@ -17,8 +17,11 @@ export const bootArtifacts = new Map([
   ['chariox-managed-bootstrap', '/usr/local/bin/chariox-managed-bootstrap'],
   ['chariox-enrollment-observer', '/usr/lib/chariox/enrollment-evidence.mjs'],
   ['chariox-managed-bootstrap.service', '/etc/systemd/system/chariox-managed-bootstrap.service'],
-  // The kernel opens its WASM App worker beside its own executable (WasmRuntime::beside_kernel).
+  // The kernel opens its App workers beside its own executable (WasmRuntime::beside_kernel, NodeRuntime::beside_kernel)
+  // and managed bootstrap verifies the complete three-binary App artifact set.
+  ['chariox-app-package', '/usr/local/bin/chariox-app-package'],
   ['chariox-app-wasm-worker', '/usr/local/bin/chariox-app-wasm-worker'],
+  ['chariox-app-node-worker', '/usr/local/bin/chariox-app-node-worker'],
   ['chariox-build-attestation', '/usr/lib/chariox/build-attestation.json'],
   ['chariox-build-attestation-signature', '/usr/lib/chariox/build-attestation.sig'],
   ['chariox-builder-public-key', '/usr/lib/chariox/builder-public-key'],
@@ -118,8 +121,8 @@ export async function installBootRelease({ url, digest, root = '/', fetcher = fe
     for (const artifact of manifest.artifacts) {
       const path = join(staging, artifact.path)
       await downloadArtifact(fetcher, new URL(`artifacts/${artifact.name}`, base), path, artifact.sha256)
-      // The worker is read-only so WasmRuntime::open trusts it for a root or a service-user kernel.
-      await chmod(path, artifact.name === 'chariox-app-wasm-worker' ? 0o555 : artifact.path.startsWith('/usr/local/bin/') ? 0o755 : 0o644)
+      // App workers are read-only so WasmRuntime::open / NodeRuntime::open trust them for a root or a service-user kernel.
+      await chmod(path, artifact.name === 'chariox-app-wasm-worker' || artifact.name === 'chariox-app-node-worker' ? 0o555 : artifact.path.startsWith('/usr/local/bin/') ? 0o755 : 0o644)
     }
     const metadata = join(staging, 'usr/lib/chariox')
     await realDirectories(metadata)

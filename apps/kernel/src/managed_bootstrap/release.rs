@@ -85,6 +85,24 @@ pub(super) fn verify_release(
     expected_digest: &str,
     expected_kernel_binary: &Path,
 ) -> Result<VerifiedRelease, DaemonError> {
+    verify_release_with_kernel_manifest_path(
+        manifest_path,
+        signature_path,
+        public_key_path,
+        expected_digest,
+        expected_kernel_binary,
+        expected_kernel_binary,
+    )
+}
+
+fn verify_release_with_kernel_manifest_path(
+    manifest_path: &Path,
+    signature_path: &Path,
+    public_key_path: &Path,
+    expected_digest: &str,
+    expected_kernel_binary: &Path,
+    expected_kernel_manifest_path: &Path,
+) -> Result<VerifiedRelease, DaemonError> {
     let resolved = resolve_release_paths(
         manifest_path,
         signature_path,
@@ -140,7 +158,7 @@ pub(super) fn verify_release(
     let kernel = kernels
         .next()
         .ok_or_else(|| release_error("release manifest does not contain the kernel artifact"))?;
-    if kernels.next().is_some() || kernel.path != expected_kernel_binary {
+    if kernels.next().is_some() || kernel.path != expected_kernel_manifest_path {
         return Err(release_error(
             "release manifest kernel artifact is ambiguous",
         ));
@@ -166,12 +184,33 @@ pub(super) fn verify_release_evidence(
     expected_kernel_binary: &Path,
     trusted_builder_public_key_path: Option<&Path>,
 ) -> Result<VerifiedReleaseEvidence, DaemonError> {
-    let verified = verify_release(
+    verify_release_evidence_with_kernel_manifest_path(
         manifest_path,
         signature_path,
         public_key_path,
         expected_digest,
         expected_kernel_binary,
+        expected_kernel_binary,
+        trusted_builder_public_key_path,
+    )
+}
+
+pub(super) fn verify_release_evidence_with_kernel_manifest_path(
+    manifest_path: &Path,
+    signature_path: &Path,
+    public_key_path: &Path,
+    expected_digest: &str,
+    expected_kernel_binary: &Path,
+    expected_kernel_manifest_path: &Path,
+    trusted_builder_public_key_path: Option<&Path>,
+) -> Result<VerifiedReleaseEvidence, DaemonError> {
+    let verified = verify_release_with_kernel_manifest_path(
+        manifest_path,
+        signature_path,
+        public_key_path,
+        expected_digest,
+        expected_kernel_binary,
+        expected_kernel_manifest_path,
     )?;
     let resolved = resolve_release_paths(
         manifest_path,
@@ -275,7 +314,11 @@ pub(super) fn verify_release_evidence(
         .map_err(|_| release_error("build attestation signature is invalid"))?;
     let attestation: BuildAttestation = serde_json::from_slice(&attestation_bytes)
         .map_err(|_| release_error("build attestation is invalid"))?;
-    let app_names = ["chariox-app-package", "chariox-app-wasm-worker"];
+    let app_names = [
+        "chariox-app-package",
+        "chariox-app-wasm-worker",
+        "chariox-app-node-worker",
+    ];
     let app_count = manifest
         .artifacts
         .iter()

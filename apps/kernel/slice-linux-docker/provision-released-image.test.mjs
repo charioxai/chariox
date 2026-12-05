@@ -202,7 +202,7 @@ test("a normal assembled Linux bundle can build its first Room image on an empty
   await cp(join(sliceDirectory, "provision-linux-docker-slice.sh"), join(context, "apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh"))
   const executables = join(root, "executables")
   await mkdir(join(executables, "bin"), { recursive: true })
-  for (const name of ["chariox", "chariox-kernel", "chariox-relay", "chariox-app-package", "chariox-app-wasm-worker"])
+  for (const name of ["chariox", "chariox-kernel", "chariox-relay", "chariox-app-package", "chariox-app-wasm-worker", "chariox-app-node-worker"])
     await writeFile(join(executables, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
   const output = join(root, "normal-bundle")
   await assemble({ platform: "linux-x64", version: "0.1.0", sourceCommit: commit, executables, sliceBuildContext: context, output })

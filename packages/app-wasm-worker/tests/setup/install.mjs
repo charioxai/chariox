@@ -17,7 +17,7 @@ async function put(path, bytes, mode = 0o644) {
   await chmod(path, mode);
 }
 const executables = join(root, 'executables');
-for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-setup'])
+for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-setup', 'chariox-app-node-worker'])
   await put(join(executables, 'bin', name), '#!/bin/sh\necho 967\n', 0o755);
 await copyFile(worker, join(executables, 'bin/chariox-app-wasm-worker'));
 await chmod(join(executables, 'bin/chariox-app-wasm-worker'), 0o755);
@@ -32,7 +32,7 @@ const options = { platform, version, sourceCommit: 'a'.repeat(40), executables, 
 if (platform === 'darwin-arm64') {
   const { createHash } = await import('node:crypto');
   const files = [];
-  for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-setup', 'chariox-app-wasm-worker']) {
+  for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-setup', 'chariox-app-wasm-worker', 'chariox-app-node-worker']) {
     const path = `bin/${name}`;
     files.push({ path, role: 'executable', sha256: createHash('sha256').update(await readFile(join(executables, path))).digest('hex') });
   }

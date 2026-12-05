@@ -514,3 +514,46 @@ fn a_dev_build_whose_bound_key_is_gone_from_the_vault_fails_with_its_reason() {
     std::env::remove_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT");
     assert_eq!(format!("{error:?}"), "DevIdentityChanged");
 }
+
+#[test]
+fn node_v2_upload_is_refused_when_node_runtime_is_unavailable() {
+    assert!(chariox_app_runtime::worker_process::node::NodeRuntime::beside_kernel().is_err());
+    let root = Scratch::new();
+    let store = root.store();
+    enroll(&store, "alice");
+    let (uploads, service) = service(&store);
+
+    let key = SigningKey::from_bytes(&[27; 32]);
+    let manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(json!({
+        "schema": "chariox.app.v2",
+        "appId": "com.example.node.unavailable",
+        "version": "1.0.0",
+        "publisher": { "id": "com.example", "keyId": "developer-1", "name": "Developer" },
+        "appContractVersion": 2,
+        "resourcePolicy": "chariox.app.resources.v1",
+        "brokerContract": "1.0.0",
+        "requiredFeatures": ["node-v8"],
+        "runtime": { "engine": "node", "entry": "runtime/index.mjs" },
+        "build": { "language": "javascript", "toolchain": "node-lts@24", "sdkVersion": "0.1.0" },
+        "ui": { "entry": "ui/index.html" },
+        "capabilities": {}
+    }))
+    .unwrap();
+    let files = BTreeMap::from([
+        (
+            "runtime/index.mjs".into(),
+            b"export const handlers = { register() {} };\nexport default handlers;\n".to_vec(),
+        ),
+        ("ui/index.html".into(), b"<!doctype html>".to_vec()),
+    ]);
+    let bytes =
+        chariox_app_package::v2::pack(&manifest, &files, &key, &[], &Limits::default()).unwrap();
+    let handle = upload(&uploads, "alice", &bytes, true);
+    let result = runtime().block_on(service.prepare_portable(
+        "alice".into(),
+        handle,
+        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        PreparationSource::Publisher,
+    ));
+    assert_eq!(result.err(), Some(PreparationError::NodeRuntimeUnavailable));
+}

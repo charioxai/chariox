@@ -20,6 +20,10 @@ pub struct ManifestRef<'a> {
 }
 
 #[derive(Clone)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Both variants are bounded release manifests; keep them inline alongside VerifiedAppPackage"
+)]
 pub enum ReleaseManifest {
     Node(Manifest),
     Wasm(v2::ManifestV2),
@@ -206,6 +210,7 @@ pub fn verify_app<'a>(
         let mut v2_policy = v2::PolicyV2::new(
             [
                 v2::RequiredFeature::WasmComponent,
+                v2::RequiredFeature::NodeV8,
                 v2::RequiredFeature::UiActions,
                 v2::RequiredFeature::AgentPanel,
                 v2::RequiredFeature::Connections,

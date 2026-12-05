@@ -47,6 +47,7 @@ pub(crate) enum PreparationError {
     PublisherRevoked,
     PackageRejected(ErrorCode),
     LegacyNodePackage,
+    NodeRuntimeUnavailable,
     InsufficientStorage,
     UnsafeRelease,
     ArchiveMismatch,
@@ -106,9 +107,40 @@ pub(crate) struct AppPackagePreparation {
     preparation: Arc<Semaphore>,
     vault_config: crate::config::UserCredentialVaultConfig,
     kernel_id: String,
+    #[cfg(test)]
+    node_runtime: Arc<std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>>,
 }
 
 impl AppPackagePreparation {
+    #[cfg(test)]
+    pub(crate) fn fixture_node_runtime(
+        &self,
+        worker: std::path::PathBuf,
+        node: std::path::PathBuf,
+    ) {
+        *self
+            .node_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((worker, node));
+    }
+
+    fn node_runtime_available(&self) -> bool {
+        #[cfg(test)]
+        {
+            if let Some((worker, node)) = self
+                .node_runtime
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
+                return chariox_app_runtime::worker_process::node::NodeRuntime::open(
+                    &worker, &node,
+                )
+                .is_ok();
+            }
+        }
+        chariox_app_runtime::worker_process::node::NodeRuntime::beside_kernel().is_ok()
+    }
     /// Frees the upload a durably staged operation came from. Best effort:
     /// expiry removes an upload this misses.
     pub(crate) fn release_upload(&self, owner: &str, handle: &str) {
@@ -130,6 +162,8 @@ impl AppPackagePreparation {
             preparation: Arc::new(Semaphore::new(1)),
             vault_config,
             kernel_id,
+            #[cfg(test)]
+            node_runtime: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -144,10 +178,11 @@ impl AppPackagePreparation {
     ) -> Result<PreparedAppPackage> {
         let service = self.clone();
         admitted_blocking(Arc::clone(&self.preparation), admission, move || {
-            // With the native WASM runtime installed, accept portable packages
-            // only; without it the enrolled Node path stays usable.
+            // With a native v2 runtime installed, accept portable packages
+            // only; without one the enrolled legacy path stays usable.
             let portable_only =
-                chariox_app_runtime::worker_process::wasm::WasmRuntime::beside_kernel().is_ok();
+                chariox_app_runtime::worker_process::wasm::WasmRuntime::beside_kernel().is_ok()
+                    || service.node_runtime_available();
             service.prepare_at(
                 &trusted_owner,
                 &upload_handle,
@@ -312,6 +347,14 @@ impl AppPackagePreparation {
         }
         if portable_only && matches!(verified, chariox_app_package::VerifiedAppPackage::Node(_)) {
             return Err(PreparationError::LegacyNodePackage);
+        }
+        if matches!(
+            &verified,
+            chariox_app_package::VerifiedAppPackage::Wasm(package)
+                if package.manifest().runtime.node_entry().is_some()
+        ) && !self.node_runtime_available()
+        {
+            return Err(PreparationError::NodeRuntimeUnavailable);
         }
         let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).map_err(
             |error| match error {

@@ -77,10 +77,10 @@ impl AppLifecycleService {
                 &request.snapshot_id,
             );
         }
-        if matches!(verified, chariox_app_package::VerifiedAppPackage::Wasm(_)) {
+        if let chariox_app_package::VerifiedAppPackage::Wasm(package) = &verified {
             use chariox_app_runtime::{
                 release_store::ReleaseStore,
-                worker_process::{wasm::WasmRuntime, PreparedWorker},
+                worker_process::{node::NodeRuntime, wasm::WasmRuntime, PreparedWorker},
             };
             snapshot_restore::require_recovery_generation(
                 &self.0.store,
@@ -91,13 +91,44 @@ impl AppLifecycleService {
             let release = ReleaseStore::open_or_create(self.0.store.path())
                 .and_then(|store| store.lease_verified(&verified, active.bytes()))
                 .map_err(|_| Error::StorageUnavailable)?;
-            let prepared = PreparedWorker::prepare_wasm(
-                WasmRuntime::beside_kernel().map_err(|_| Error::StorageUnavailable)?,
-                release,
-                active.binding(),
-                self.0.store.path(),
-            )
-            .map_err(|_| Error::StorageUnavailable)?;
+            let prepared = match &package.manifest().runtime {
+                chariox_app_package::v2::RuntimeV2::Wasm { .. } => PreparedWorker::prepare_wasm(
+                    WasmRuntime::beside_kernel().map_err(|_| Error::StorageUnavailable)?,
+                    release,
+                    active.binding(),
+                    self.0.store.path(),
+                )
+                .map_err(|_| Error::StorageUnavailable)?,
+                chariox_app_package::v2::RuntimeV2::Node { .. } => {
+                    let runtime = {
+                        #[cfg(test)]
+                        {
+                            let configured = self
+                                .0
+                                .node_runtime
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            match configured {
+                                Some((worker, node)) => NodeRuntime::open(&worker, &node),
+                                None => NodeRuntime::beside_kernel(),
+                            }
+                        }
+                        #[cfg(not(test))]
+                        {
+                            NodeRuntime::beside_kernel()
+                        }
+                    }
+                    .map_err(|_| Error::StorageUnavailable)?;
+                    PreparedWorker::prepare_node(
+                        runtime,
+                        release,
+                        active.binding(),
+                        self.0.store.path(),
+                    )
+                    .map_err(|_| Error::StorageUnavailable)?
+                }
+            };
             let (_, outcome) = prepared
                 .visit_private_data(|data| {
                     snapshot_restore::restore(
