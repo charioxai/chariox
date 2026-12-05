@@ -335,11 +335,7 @@ impl KernelRuntimeState {
                     }
                 }
             }
-            let (_, process_key) = self
-                .finish_provider_process_retirement(started.run.id())
-                .await
-                .unwrap_or((false, None));
-            owned.remove_provider_process_tracking_for_run(started.run.id(), process_key);
+            let _ = self.retire_provider_run_process(started.run.id()).await;
             owned.provider_store.clear_runtime(started.run.id());
             if let Ok(outcome) = owned
                 .provider_store

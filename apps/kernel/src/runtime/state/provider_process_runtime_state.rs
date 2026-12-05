@@ -88,13 +88,7 @@ impl KernelRuntimeState {
                         .provider_run_projection
                         .update(outcome.into_run());
                 }
-                let process_key = self
-                    .finish_provider_process_retirement(run.id())
-                    .await
-                    .ok()
-                    .and_then(|(_, process_key)| process_key);
-                self.owned
-                    .remove_provider_process_tracking_for_run(run.id(), process_key);
+                let _ = self.retire_provider_run_process(run.id()).await;
             }
         }
 
