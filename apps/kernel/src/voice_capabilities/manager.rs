@@ -18,8 +18,8 @@ use zeroize::Zeroizing;
 
 use super::duplex::{
     duplex_error, parse_agent_tool_prompt, truncate_tool_output, AgentToolInvoker, BoxFuture,
-    DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexToolCall, OpenAiRealtimeTransport,
-    DUPLEX_AGENT_TOOL_NAME, MAX_TOOL_OUTPUT_CHARS, OPENAI_REALTIME_URL,
+    DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexToolCall, DuplexUplink,
+    OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME, MAX_TOOL_OUTPUT_CHARS, OPENAI_REALTIME_URL,
 };
 use super::{providers_matching_capabilities, voice_provider_descriptor, VoiceCapability};
 use crate::config::UserCredentialVaultConfig;
@@ -230,10 +230,6 @@ pub struct StartedDuplexSession {
 }
 
 enum SessionCommand {
-    SendAudio {
-        pcm: Vec<u8>,
-        reply: oneshot::Sender<Result<(), DaemonError>>,
-    },
     BargeIn {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
@@ -250,6 +246,7 @@ struct ToolCompletion {
 
 struct ManagedSession {
     summary: DuplexSessionSummary,
+    uplink: DuplexUplink,
     cmd_tx: mpsc::Sender<SessionCommand>,
     actions_tx: broadcast::Sender<DuplexAction>,
     cancel_tx: Option<oneshot::Sender<()>>,
@@ -409,6 +406,7 @@ impl DuplexSessionManager {
         let transport = self
             .connect_transport(provider_id, &api_key, voice, instructions)
             .await?;
+        let uplink = transport.uplink();
         drop(api_key);
 
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -430,6 +428,7 @@ impl DuplexSessionManager {
             room_session_id.to_owned(),
             agent_id.to_owned(),
             transport,
+            uplink.clone(),
             request.invoker,
             cmd_rx,
             actions_tx.clone(),
@@ -441,6 +440,7 @@ impl DuplexSessionManager {
             session_id,
             ManagedSession {
                 summary: summary.clone(),
+                uplink,
                 cmd_tx,
                 actions_tx,
                 cancel_tx: Some(cancel_tx),
@@ -503,18 +503,19 @@ impl DuplexSessionManager {
         Ok(entry.actions_tx.subscribe())
     }
 
-    /// Streams one PCM16 audio chunk from `owner_id` to their active duplex session.
+    /// Streams one PCM16 audio chunk from `owner_id` to their active duplex session
+    /// over the split write-only uplink without blocking downlink reads or tool turns.
     pub async fn send_audio_pcm16(
         &self,
         owner_id: &str,
         session_id: &str,
         pcm16: &[u8],
     ) -> Result<(), DaemonError> {
-        let cmd_tx = self.owner_command_tx(owner_id, session_id)?;
+        let uplink = self.owner_uplink(owner_id, session_id)?;
         if pcm16.is_empty() {
             return Ok(());
         }
-        if pcm16.len() % 2 != 0 {
+        if !pcm16.len().is_multiple_of(2) {
             return Err(duplex_error(
                 "voice_duplex_invalid_audio",
                 "PCM16 audio chunks must contain an even number of bytes.",
@@ -528,15 +529,7 @@ impl DuplexSessionManager {
                 false,
             ));
         }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
-            .send(SessionCommand::SendAudio {
-                pcm: pcm16.to_vec(),
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| session_unknown())?;
-        reply_rx.await.map_err(|_| session_unknown())?
+        uplink.send_user_audio(pcm16).await
     }
 
     /// Interrupts the duplex front's in-progress spoken response (`response.cancel`).
@@ -635,6 +628,16 @@ impl DuplexSessionManager {
         })
     }
 
+    fn owner_uplink(&self, owner_id: &str, session_id: &str) -> Result<DuplexUplink, DaemonError> {
+        let guard = lock_state(&self.state);
+        let entry = guard
+            .sessions
+            .get(session_id)
+            .filter(|entry| entry.summary.owner_id == owner_id)
+            .ok_or_else(session_unknown)?;
+        Ok(entry.uplink.clone())
+    }
+
     fn owner_command_tx(
         &self,
         owner_id: &str,
@@ -663,13 +666,14 @@ impl DuplexSessionManager {
                     .as_deref()
                     .unwrap_or(OPENAI_REALTIME_URL);
                 let transport =
-                    OpenAiRealtimeTransport::connect_url(url, api_key, voice, instructions).await?;
+                    OpenAiRealtimeTransport::connect_to_url(url, api_key, voice, instructions)
+                        .await?;
                 Ok(Box::new(transport))
             }
             other => {
                 if let Some(url) = self.ws_url_override.as_deref() {
                     let transport =
-                        OpenAiRealtimeTransport::connect_url(url, api_key, voice, instructions)
+                        OpenAiRealtimeTransport::connect_to_url(url, api_key, voice, instructions)
                             .await?;
                     Ok(Box::new(transport))
                 } else {
@@ -757,6 +761,7 @@ async fn run_duplex_session(
     room_session_id: String,
     agent_id: String,
     mut transport: Box<dyn DuplexFrontTransport>,
+    uplink: DuplexUplink,
     invoker: Arc<dyn AgentToolInvoker>,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     actions_tx: broadcast::Sender<DuplexAction>,
@@ -765,6 +770,8 @@ async fn run_duplex_session(
 ) {
     let (tool_tx, mut tool_rx) = mpsc::channel::<ToolCompletion>(SESSION_TOOL_RESULT_BUFFER);
     let mut tool_tasks: JoinSet<()> = JoinSet::new();
+    let mut response_active = false;
+    let mut interrupted = false;
 
     loop {
         tokio::select! {
@@ -772,7 +779,7 @@ async fn run_duplex_session(
 
             _ = &mut cancel_rx => {
                 tool_tasks.abort_all();
-                let _ = transport.close().await;
+                let _ = uplink.close().await;
                 let _ = actions_tx.send(DuplexAction::Closed {
                     reason: Some("Duplex session stopped.".to_owned()),
                 });
@@ -781,12 +788,10 @@ async fn run_duplex_session(
 
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(SessionCommand::SendAudio { pcm, reply }) => {
-                        let result = transport.send_user_audio(&pcm).await;
-                        let _ = reply.send(result);
-                    }
                     Some(SessionCommand::BargeIn { reply }) => {
-                        let result = transport.cancel_response().await;
+                        interrupted = true;
+                        response_active = false;
+                        let result = uplink.cancel_response().await;
                         if result.is_ok() {
                             let _ = actions_tx.send(DuplexAction::StopPlayback);
                         }
@@ -794,7 +799,7 @@ async fn run_duplex_session(
                     }
                     Some(SessionCommand::Stop { reply }) => {
                         tool_tasks.abort_all();
-                        let result = transport.close().await;
+                        let result = uplink.close().await;
                         let _ = actions_tx.send(DuplexAction::Closed {
                             reason: Some("Duplex session stopped.".to_owned()),
                         });
@@ -803,7 +808,7 @@ async fn run_duplex_session(
                     }
                     None => {
                         tool_tasks.abort_all();
-                        let _ = transport.close().await;
+                        let _ = uplink.close().await;
                         break;
                     }
                 }
@@ -811,7 +816,7 @@ async fn run_duplex_session(
 
             Some(completion) = tool_rx.recv() => {
                 while tool_tasks.try_join_next().is_some() {}
-                let send_res = transport
+                let send_res = uplink
                     .send_tool_result(&completion.call_id, &completion.output)
                     .await;
                 if send_res.is_ok() {
@@ -822,7 +827,7 @@ async fn run_duplex_session(
                     });
                 } else {
                     tool_tasks.abort_all();
-                    let _ = transport.close().await;
+                    let _ = uplink.close().await;
                     let _ = actions_tx.send(DuplexAction::Closed {
                         reason: Some(
                             "Could not return the Chariox agent reply to the duplex speech service."
@@ -835,14 +840,30 @@ async fn run_duplex_session(
 
             event_res = transport.next_event() => {
                 match event_res {
+                    Ok(Some(DuplexEvent::ResponseStarted)) => {
+                        response_active = true;
+                        interrupted = false;
+                    }
+                    Ok(Some(DuplexEvent::ResponseFinished)) => {
+                        response_active = false;
+                        interrupted = false;
+                    }
+                    Ok(Some(DuplexEvent::RecoverableError { .. })) => {}
                     Ok(Some(DuplexEvent::AudioDelta { pcm, sample_rate_hz })) => {
-                        let _ = actions_tx.send(DuplexAction::PlayAudio { pcm, sample_rate_hz });
+                        if !interrupted {
+                            response_active = true;
+                            let _ = actions_tx.send(DuplexAction::PlayAudio { pcm, sample_rate_hz });
+                        }
                     }
                     Ok(Some(DuplexEvent::TranscriptDelta { role, text })) => {
                         let _ = actions_tx.send(DuplexAction::Transcript { role, text });
                     }
                     Ok(Some(DuplexEvent::BargeIn)) => {
-                        let _ = transport.cancel_response().await;
+                        if response_active {
+                            interrupted = true;
+                            let _ = uplink.cancel_response().await;
+                            response_active = false;
+                        }
                         let _ = actions_tx.send(DuplexAction::StopPlayback);
                     }
                     Ok(Some(DuplexEvent::ToolCall(call))) => {
@@ -850,14 +871,14 @@ async fn run_duplex_session(
                             call,
                             &room_session_id,
                             &agent_id,
-                            transport.as_mut(),
+                            &uplink,
                             &invoker,
                             &tool_tx,
                             &mut tool_tasks,
                             &actions_tx,
                         ).await {
                             tool_tasks.abort_all();
-                            let _ = transport.close().await;
+                            let _ = uplink.close().await;
                             let _ = actions_tx.send(DuplexAction::Closed {
                                 reason: Some("The duplex speech connection was interrupted.".to_owned()),
                             });
@@ -866,7 +887,7 @@ async fn run_duplex_session(
                     }
                     Ok(Some(DuplexEvent::SessionClosed { reason })) => {
                         tool_tasks.abort_all();
-                        let _ = transport.close().await;
+                        let _ = uplink.close().await;
                         let _ = actions_tx.send(DuplexAction::Closed { reason });
                         break;
                     }
@@ -877,7 +898,7 @@ async fn run_duplex_session(
                     }
                     Err(err) => {
                         tool_tasks.abort_all();
-                        let _ = transport.close().await;
+                        let _ = uplink.close().await;
                         let _ = actions_tx.send(DuplexAction::Closed {
                             reason: Some(user_facing_error_message(&err)),
                         });
@@ -899,7 +920,7 @@ async fn dispatch_tool_call(
     call: DuplexToolCall,
     room_session_id: &str,
     agent_id: &str,
-    transport: &mut dyn DuplexFrontTransport,
+    uplink: &DuplexUplink,
     invoker: &Arc<dyn AgentToolInvoker>,
     tool_tx: &mpsc::Sender<ToolCompletion>,
     tool_tasks: &mut JoinSet<()>,
@@ -910,7 +931,7 @@ async fn dispatch_tool_call(
             "Tool '{}' is unavailable. Use '{DUPLEX_AGENT_TOOL_NAME}' to ask the Chariox agent.",
             call.name
         );
-        transport
+        uplink
             .send_tool_result(&call.call_id, &refusal)
             .await
             .map_err(|_| ())?;
@@ -926,7 +947,7 @@ async fn dispatch_tool_call(
         Ok(prompt) => prompt,
         Err(err) => {
             let reply = user_facing_error_message(&err);
-            transport
+            uplink
                 .send_tool_result(&call.call_id, &reply)
                 .await
                 .map_err(|_| ())?;
