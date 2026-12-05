@@ -362,6 +362,7 @@ pub struct CallAgentSession {
     outbound_offset: usize,
     agent_speaking: bool,
     barge_in_count: usize,
+    pending_utterance_finish: bool,
     ended: bool,
 }
 
@@ -386,6 +387,7 @@ impl CallAgentSession {
             outbound_offset: 0,
             agent_speaking: false,
             barge_in_count: 0,
+            pending_utterance_finish: false,
             ended: false,
         }
     }
@@ -577,6 +579,7 @@ impl CallAgentSession {
         let saw_ended = events.contains(&BargeInEvent::SpeechEnded);
 
         if saw_onset {
+            self.pending_utterance_finish = false;
             let interrupted = self.agent_speaking;
             if interrupted {
                 self.abort_outbound_playback()?;
@@ -586,6 +589,9 @@ impl CallAgentSession {
             self.append_utterance(pcm_16khz_frame);
 
             if interrupted {
+                if saw_ended && !self.vad.is_speaking() {
+                    self.pending_utterance_finish = true;
+                }
                 Ok(CallLoopEvent::BargeInInterrupted)
             } else if saw_ended && !self.vad.is_speaking() {
                 // Single oversized chunk contained both speech onset and full hangover silence.
@@ -594,11 +600,15 @@ impl CallAgentSession {
                 Ok(CallLoopEvent::SpeechStarted)
             }
         } else if saw_ended {
+            self.pending_utterance_finish = false;
             self.append_utterance(pcm_16khz_frame);
             self.finish_utterance().await
         } else if self.vad.is_speaking() {
             self.append_utterance(pcm_16khz_frame);
             Ok(CallLoopEvent::Listening)
+        } else if self.pending_utterance_finish {
+            self.pending_utterance_finish = false;
+            self.finish_utterance().await
         } else {
             self.push_pre_roll(pcm_16khz_frame);
             Ok(CallLoopEvent::Silent)
@@ -607,6 +617,7 @@ impl CallAgentSession {
 
     fn end_call_for_max_duration(&mut self) -> Result<(), DaemonError> {
         self.ended = true;
+        self.pending_utterance_finish = false;
         self.abort_outbound_playback()?;
         self.utterance_pcm.clear();
         self.pre_roll.clear();
@@ -615,6 +626,7 @@ impl CallAgentSession {
     }
 
     async fn finish_utterance(&mut self) -> Result<CallLoopEvent, DaemonError> {
+        self.pending_utterance_finish = false;
         let utterance = std::mem::take(&mut self.utterance_pcm);
         self.pre_roll.clear();
 

@@ -523,6 +523,76 @@ async fn oversized_chunk_with_onset_and_hangover_finishes_utterance_once_without
 }
 
 #[tokio::test]
+async fn oversized_barge_in_chunk_with_onset_and_hangover_completes_on_followup_silence() {
+    let transcriber = Arc::new(MockTranscriber::new(&["Stop the deploy."]));
+    let responder = Arc::new(MockResponder::new(&["Deploy stopped."]));
+    let tts = Arc::new(MockTtsEngine::new(16_000, 1_600));
+    let sink = Arc::new(BufferCallAudioSink::new());
+
+    let config = CallAgentConfig::new(
+        "92",
+        "0",
+        "+14155550192",
+        CallDirection::Incoming,
+        PathBuf::from("/unused"),
+    );
+    let mut session = CallAgentSession::new(
+        config,
+        transcriber.clone(),
+        responder.clone(),
+        tts.clone(),
+        sink.clone(),
+    );
+
+    // Agent is actively speaking when an oversized onset+hangover barge-in chunk arrives.
+    session
+        .start_reply_playback("Deploying across all clusters now.")
+        .await
+        .unwrap();
+    assert!(session.is_agent_speaking());
+
+    let speech = speech_frame_20ms(10_000);
+    let silence = silence_frame_20ms();
+    let mut oversized = Vec::with_capacity(VAD_FRAME_BYTES * (4 + DEFAULT_HANGOVER_FRAMES));
+    for _ in 0..4 {
+        oversized.extend_from_slice(&speech);
+    }
+    for _ in 0..DEFAULT_HANGOVER_FRAMES {
+        oversized.extend_from_slice(&silence);
+    }
+
+    assert_eq!(
+        session.feed_caller_frame(&oversized, 5).await.unwrap(),
+        CallLoopEvent::BargeInInterrupted
+    );
+    assert_eq!(session.barge_in_count(), 1);
+    assert!(!session.is_agent_speaking());
+    assert_eq!(sink.stop_count(), 1);
+
+    // Follow-up silence drains pending_utterance_finish once instead of stranding utterance_pcm.
+    let completed = session.feed_caller_frame(&silence, 6).await.unwrap();
+    assert!(matches!(
+        completed,
+        CallLoopEvent::TurnCompleted {
+            ref caller_transcript,
+            ref spoken_reply,
+            barge_in_count: 1,
+            ..
+        } if caller_transcript == "Stop the deploy." && spoken_reply == "Deploy stopped."
+    ));
+    assert_eq!(transcriber.received_bytes().len(), 1);
+    assert_eq!(responder.seen_turns().len(), 1);
+
+    // Subsequent silence stays Silent without duplicate turns.
+    assert_eq!(
+        session.feed_caller_frame(&silence, 7).await.unwrap(),
+        CallLoopEvent::Silent
+    );
+    assert_eq!(transcriber.received_bytes().len(), 1);
+    assert_eq!(responder.seen_turns().len(), 1);
+}
+
+#[tokio::test]
 async fn outbound_playback_and_stream_reply_enforce_max_duration_and_ended_state() {
     let transcriber = Arc::new(MockTranscriber::new(&["Hello"]));
     let responder = Arc::new(MockResponder::new(&["Hi"]));
