@@ -8,7 +8,6 @@ use crate::local::{
 };
 use crate::runtime::projection::{ProviderRunProjectionStore, SessionStateProjectionStore};
 use crate::runtime::provider_launch_executor::ProviderLaunchPendingTracker;
-use crate::runtime::session_projection_refresh::redact_agent_activity_for_session;
 use crate::runtime::state::KernelRuntimeState;
 use crate::runtime::workflow_projection::{projected_resolve_workflow, projected_workflow_id};
 use crate::session::{EnvironmentError, RuntimeSession};
@@ -58,30 +57,18 @@ pub(crate) fn projected_session_state_response(
         caller_user_id,
         Some(runtime_state.durable_state_store()),
     )?;
-    let redacted_session = session.redacted_for_user_with_workflow_history(
-        caller_user_id,
-        runtime_state.durable_state_store(),
-    )?;
+    // Return unredacted session state here; `dispatch_pre_lane` applies the single
+    // authoritative `redact_response_for_user` pass so sub-agent processes and jobs
+    // are filtered against the full agent roster before sub-agents are stripped.
+    let processes = runtime_state.session_agent_processes(&session);
+    let jobs = runtime_state.session_jobs(session.id());
     Ok(LocalDaemonResponse::SessionState {
         room_workflows,
-        agent_activity: redact_agent_activity_for_session(
-            agent_activity,
-            &redacted_session,
-            caller_user_id,
-        ),
+        agent_activity,
         agent_activity_revision,
-        processes: runtime_state.room_agent_processes(&redacted_session),
-        jobs: runtime_state
-            .session_jobs(redacted_session.id())
-            .into_iter()
-            .filter(|job| {
-                redacted_session
-                    .agents()
-                    .iter()
-                    .any(|a| a.id() == job.agent_id)
-            })
-            .collect(),
-        session: redacted_session,
+        processes,
+        jobs,
+        session,
     })
 }
 

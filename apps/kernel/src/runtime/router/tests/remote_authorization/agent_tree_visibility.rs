@@ -325,3 +325,354 @@ async fn placed_child_waits() {
         assert!(!names_a_placed_child(&text), "{user}: {text}");
     }
 }
+
+#[test]
+fn a_sub_agents_command_held_for_memory_shows_in_tree_session_state_and_snapshot_by_visibility() {
+    run_remote_authorization_large_stack_test(
+        "tree-held-memory",
+        sub_agent_command_held_visibility,
+    );
+}
+
+async fn sub_agent_command_held_visibility() {
+    use crate::durable_state::agent_lifecycle::{Operation, Outcome};
+    use crate::local::{AgentTreeState, StopSessionProcessesRequest};
+    use crate::provider::{AgentExecutionMode, AgentPermissionLevel, LaunchProviderRequest};
+    use crate::runtime::process_resources::{
+        LaunchAdmission, ProcessControlTarget, SessionProcessOwner, SessionProcessState, WaitReason,
+    };
+    use crate::runtime::projection::AgentWaitKind;
+    use crate::session::CollaborationLevel::{Full, Private, Transparent};
+    use std::time::Duration;
+
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let worktree = crate::test_support::TestWorktree::new("tree-held-memory");
+    let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+    let session_id = app
+        .sessions_mut()
+        .create_session(worktree.session_request())
+        .expect("session should be created")
+        .id()
+        .to_string();
+    invite(&mut app, &session_id, "private-user", Private);
+    invite(&mut app, &session_id, "transparent-user", Transparent);
+    invite(&mut app, &session_id, "full-user", Full);
+    let root = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(CreateAgentRequest::new(&session_id, "dev-stub").with_alias("tree-root"))
+        .expect("root should spawn")
+        .id()
+        .to_owned();
+    let held_child = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            CreateAgentRequest::new(&session_id, "dev-stub")
+                .with_alias("worker-561")
+                .with_execution_mode_override(AgentExecutionMode::Build)
+                .with_permission_level_override(AgentPermissionLevel::Yolo),
+        )
+        .expect("held sub-agent should spawn")
+        .id()
+        .to_owned();
+    app.agents()
+        .set_parent_agent(&held_child, Some(crate::agent::AgentRef::local(&root)))
+        .expect("parent edge");
+    let launched = app
+        .launch_provider(
+            LaunchProviderRequest::new(
+                &session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "room-model",
+            )
+            .with_agent_id(&held_child)
+            .with_execution_mode(AgentExecutionMode::Build)
+            .with_permission_level(AgentPermissionLevel::Yolo),
+        )
+        .expect("child provider run launches");
+    app.update_provider_run_projection(launched);
+    crate::test_support::admit_room_test_turn(&mut app, &session_id, &held_child);
+    let run = app
+        .providers()
+        .get_run_for_agent(&session_id, &held_child)
+        .expect("child provider run");
+    let token = run
+        .runtime_mcp_auth_token()
+        .expect("child runtime mcp auth token")
+        .to_owned();
+    let run_id = run.id().to_owned();
+    let session = app.sessions().get_session(&session_id).unwrap();
+    let prompt_id = session
+        .active_prompt_for_agent(&held_child)
+        .expect("active child prompt")
+        .id()
+        .to_owned();
+    let work_id = match app
+        .durable_state_store()
+        .agent_tasks(Some(&session_id), Some(&held_child))
+        .unwrap()
+        .into_iter()
+        .find(|task| task.prompt_id == prompt_id)
+    {
+        Some(task) => task.task_id,
+        None => {
+            let Outcome::Task(task) = app
+                .durable_state_store()
+                .agent_lifecycle(Operation::Begin {
+                    owner: DEFAULT_LOCAL_USER_ID.into(),
+                    room: session_id.clone(),
+                    agent: held_child.clone(),
+                    prompt: prompt_id.clone(),
+                    run: Some(run_id.clone()),
+                    now: crate::session::unix_epoch_ms(),
+                })
+                .unwrap()
+            else {
+                panic!("child task required")
+            };
+            task.task_id
+        }
+    };
+    let app = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let room = Room {
+        router,
+        app,
+        session_id,
+        root,
+        child: held_child.clone(),
+        grandchild: String::new(),
+    };
+
+    // Reserve more memory than any host has so the sub-agent's job is held for memory.
+    let busy = LaunchAdmission::default()
+        .reserve_with_memory(
+            "row561-busy",
+            &["cat".into()],
+            worktree.path(),
+            true,
+            1u64 << 50,
+        )
+        .unwrap();
+    let started = room
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            &token,
+            "chariox.jobs.run",
+            serde_json::json!({
+                "work_id": work_id,
+                "origin_prompt_id": prompt_id,
+                "command": ["/bin/sleep", "120"],
+                "needs": {"memory_gib": 1}
+            }),
+        )
+        .await
+        .expect("chariox.jobs.run answers");
+    assert!(started.ok, "chariox.jobs.run failed: {}", started.payload);
+    let job_id = started.payload["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_owned();
+
+    let state = room.router.runtime_state();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if state
+                .session_jobs(&room.session_id)
+                .iter()
+                .any(|job| job.job_id == job_id && job.state == "queued")
+                && state.session_processes(&room.session_id).iter().any(|row| {
+                    row.owner == SessionProcessOwner::Agent(held_child.clone())
+                        && matches!(row.state, SessionProcessState::Held(_))
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("sub-agent job must enter queued memory-held state");
+
+    // Settle the child's turn so it sits waiting on the held job, matching the live scenario.
+    {
+        let mut app = room.app.lock().await;
+        let _ = app.complete_active_prompt(&room.session_id, &held_child, Some(&run_id));
+    }
+    state
+        .durable_state_store()
+        .agent_lifecycle(Operation::Settle {
+            room: room.session_id.clone(),
+            agent: held_child.clone(),
+            prompt: prompt_id.clone(),
+            run: run_id,
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+
+    // publish_changed_agent_trees must never block on the process registry, and stays rev-stable while held.
+    {
+        let _registry = crate::runtime::process_resources::hold_registry_for_test();
+        state.publish_changed_agent_trees();
+    }
+    let first_rev = descendants(&room, DEFAULT_LOCAL_USER_ID).await.rev;
+    state.publish_changed_agent_trees();
+    let second_rev = descendants(&room, DEFAULT_LOCAL_USER_ID).await.rev;
+    assert_eq!(first_rev, second_rev, "held tree rev must stay stable");
+
+    let read_state = |user: &'static str| {
+        let router = room.router.clone();
+        let session_id = room.session_id.clone();
+        async move {
+            let request =
+                LocalDaemonRequest::GetSessionState(crate::local::GetSessionStateRequest {
+                    session_id,
+                });
+            match router
+                .dispatch(remote_command_for_request(&request, Some(user)), request)
+                .await
+                .expect("a room member reads the session state")
+            {
+                LocalDaemonResponse::SessionState {
+                    session,
+                    processes,
+                    jobs,
+                    ..
+                } => (session, processes, jobs),
+                other => panic!("session state expected, got {other:?}"),
+            }
+        }
+    };
+
+    for user in [DEFAULT_LOCAL_USER_ID, "full-user", "transparent-user"] {
+        let tree = descendants(&room, user).await;
+        let node = tree
+            .nodes
+            .iter()
+            .find(|node| node.agent_id == held_child)
+            .unwrap_or_else(|| panic!("{user}: expected child node in {tree:?}"));
+        assert_eq!(node.state, AgentTreeState::Waiting, "{user}: {node:?}");
+        let waiting = node
+            .liveness
+            .as_ref()
+            .and_then(|liveness| liveness.waiting_on.as_ref())
+            .unwrap_or_else(|| panic!("{user}: expected waiting_on on child node: {node:?}"));
+        assert_eq!(
+            waiting.kind,
+            AgentWaitKind::CommandHeld,
+            "{user}: {waiting:?}"
+        );
+        assert_eq!(
+            waiting.resource,
+            Some(WaitReason::Memory),
+            "{user}: {waiting:?}"
+        );
+        assert_eq!(waiting.detail, "/bin/sleep 120", "{user}: {waiting:?}");
+
+        let (session, processes, jobs) = read_state(user).await;
+        assert!(
+            !session
+                .agents()
+                .iter()
+                .any(|agent| agent.id() == held_child),
+            "{user}: sub-agent must stay hidden from top-level session.agents()"
+        );
+        let held_proc = processes.iter().find(|row| {
+            row.owner == SessionProcessOwner::Agent(held_child.clone())
+                && matches!(
+                    &row.state,
+                    SessionProcessState::Held(wait)
+                        if wait.reason == WaitReason::Memory
+                            && wait.command_line == "/bin/sleep 120"
+                )
+        });
+        assert!(
+            held_proc.is_some(),
+            "{user}: GetSessionState.processes missing held sub-agent command: {processes:?}"
+        );
+        assert!(
+            jobs.iter()
+                .any(|job| job.job_id == job_id && job.agent_id == held_child),
+            "{user}: GetSessionState.jobs missing sub-agent job {job_id}: {jobs:?}"
+        );
+
+        let snapshot = state
+            .session_snapshot_projection(&room.session_id, 0)
+            .unwrap()
+            .redacted_for_user(user, state.durable_state_store())
+            .unwrap();
+        assert!(
+            snapshot.processes.iter().any(|row| {
+                row.owner == SessionProcessOwner::Agent(held_child.clone())
+                    && matches!(row.state, SessionProcessState::Held(_))
+            }),
+            "{user}: SessionSnapshotProjection.processes missing held sub-agent command: {:?}",
+            snapshot.processes
+        );
+        assert!(
+            snapshot
+                .jobs
+                .iter()
+                .any(|job| job.job_id == job_id && job.agent_id == held_child),
+            "{user}: SessionSnapshotProjection.jobs missing sub-agent job: {:?}",
+            snapshot.jobs
+        );
+    }
+
+    // A Private collaborator must not see another user's sub-agent or its held command/job anywhere.
+    let private_tree = descendants(&room, "private-user").await;
+    assert!(
+        private_tree.nodes.is_empty(),
+        "private-user must not see owner sub-agents: {:?}",
+        private_tree.nodes
+    );
+    let (_, private_processes, private_jobs) = read_state("private-user").await;
+    assert!(
+        !private_processes
+            .iter()
+            .any(|row| row.owner == SessionProcessOwner::Agent(held_child.clone())),
+        "private-user must not see owner sub-agent processes: {private_processes:?}"
+    );
+    assert!(
+        !private_jobs
+            .iter()
+            .any(|job| job.job_id == job_id || job.agent_id == held_child),
+        "private-user must not see owner sub-agent jobs: {private_jobs:?}"
+    );
+    let private_snapshot = state
+        .session_snapshot_projection(&room.session_id, 0)
+        .unwrap()
+        .redacted_for_user("private-user", state.durable_state_store())
+        .unwrap();
+    assert!(
+        !private_snapshot
+            .processes
+            .iter()
+            .any(|row| row.owner == SessionProcessOwner::Agent(held_child.clone())),
+        "private-user snapshot must not expose owner sub-agent processes: {:?}",
+        private_snapshot.processes
+    );
+    assert!(
+        !private_snapshot
+            .jobs
+            .iter()
+            .any(|job| job.job_id == job_id || job.agent_id == held_child),
+        "private-user snapshot must not expose owner sub-agent jobs: {:?}",
+        private_snapshot.jobs
+    );
+
+    let stop = LocalDaemonRequest::StopSessionProcesses(StopSessionProcessesRequest {
+        session_id: room.session_id.clone(),
+        target: ProcessControlTarget::Process { process_id: job_id },
+    });
+    let _ = room
+        .router
+        .dispatch(
+            remote_command_for_request(&stop, Some(DEFAULT_LOCAL_USER_ID)),
+            stop,
+        )
+        .await;
+    drop(busy);
+}
