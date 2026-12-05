@@ -166,13 +166,23 @@ impl KernelRuntimeState {
     }
 
     pub(super) fn forget_user_app_view(&self, owner: &str, id: &str) {
-        if let Some((binding, _)) = self.app_control().user_views().get(owner, id) {
+        let installation = self
+            .app_control()
+            .user_views()
+            .get(owner, id)
+            .map(|(binding, _)| binding.installation);
+        if let Some(installation_id) = installation.as_deref() {
             if let Some(handoff) = self.app_control().handoff_handle().get_existing() {
-                let _ = handoff.unregister_open_view(owner, &binding.installation, id);
+                let _ = handoff.unregister_open_view(owner, installation_id, id);
             }
         }
         if self.app_control().user_views().close(owner, id) {
             self.remember_user_app_tabs(owner);
+        }
+        if let Some(installation) = installation {
+            self.app_control()
+                .client_view_vault()
+                .close_view(owner, &installation, id, true);
         }
         self.app_control().views().forget_session(id);
         self.app_control().views().keep_pumping(id);

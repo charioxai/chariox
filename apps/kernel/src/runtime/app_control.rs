@@ -75,6 +75,8 @@ pub(crate) struct AppControlService {
     views: super::app_views::AppViews,
     user_views: super::user_app_views::UserAppViews,
     client_views: super::client_app_views::ClientAppViews,
+    client_view_vault: super::client_app_view_vault::ClientAppViewVaultRegistry,
+    vault_config: crate::config::UserCredentialVaultConfig,
     validation_pump: super::app_wake_pump::AppWakePump,
     /// Shown prompts: operation → (owner, the session showing it once known).
     validation_prompts:
@@ -124,7 +126,9 @@ impl AppControlService {
             store.clone(),
             admission.clone(),
         );
+        let views = super::app_views::AppViews::default();
         let user_views = super::user_app_views::UserAppViews::default();
+        let client_view_vault = super::client_app_view_vault::ClientAppViewVaultRegistry::new();
         let handoff_notifier = {
             let user_views = user_views.clone();
             Arc::new(move |owner: &str| user_views.record_change(owner))
@@ -132,7 +136,8 @@ impl AppControlService {
         let client_views = super::client_app_views::ClientAppViews::open_durable_with_notifier(
             &store.path().with_extension("client-app-view-handoff.db"),
             Some(handoff_notifier),
-        );
+        )
+        .with_vault_views(views.clone(), user_views.clone(), client_view_vault.clone());
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let workers = workers::ActiveWorkers::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -145,7 +150,7 @@ impl AppControlService {
         let preparation = super::app_package_preparation::AppPackagePreparation::new(
             store.clone(),
             uploads.clone(),
-            vault_config,
+            vault_config.clone(),
             kernel_id,
         );
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -177,9 +182,11 @@ impl AppControlService {
             event_pump,
             wake_pump: Default::default(),
             wake_scheduler: Arc::new(Semaphore::new(1)),
-            views: Default::default(),
+            views,
             user_views,
             client_views,
+            client_view_vault,
+            vault_config,
             validation_pump: Default::default(),
             validation_prompts: Default::default(),
             publishers,
@@ -249,10 +256,26 @@ impl AppControlService {
         &self.wake_pump
     }
 
+    pub(crate) fn client_view_vault(
+        &self,
+    ) -> &super::client_app_view_vault::ClientAppViewVaultRegistry {
+        &self.client_view_vault
+    }
+
     pub(crate) async fn client_view_request(
         &self,
         owner: &str,
         request: crate::local::ClientAppViewRequest,
+    ) -> Result<crate::local::ClientAppViewResponse, crate::local::AppRequestErrorCode> {
+        self.client_view_request_with_vault_config(owner, request, &self.vault_config)
+            .await
+    }
+
+    pub(crate) async fn client_view_request_with_vault_config(
+        &self,
+        owner: &str,
+        request: crate::local::ClientAppViewRequest,
+        vault_config: &crate::config::UserCredentialVaultConfig,
     ) -> Result<crate::local::ClientAppViewResponse, crate::local::AppRequestErrorCode> {
         if let crate::local::ClientAppViewRequest::Open { installation_id } = request {
             // Keep held Open alive across the actual handoff and replacement
@@ -286,14 +309,15 @@ impl AppControlService {
             }
         }
         let permit = self.try_admit()?;
-        let (views, store, owner) = (
+        let (views, store, vault_config, owner) = (
             self.client_views.clone(),
             self.store.clone(),
+            vault_config.clone(),
             owner.to_owned(),
         );
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            views.handle(&store, &owner, request)
+            views.handle(&store, &vault_config, &owner, request)
         })
         .await
         .map_err(|_| crate::local::AppRequestErrorCode::StorageUnavailable)?

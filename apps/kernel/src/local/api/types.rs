@@ -718,4 +718,6 @@ pub use workspace::*;
 /// summaries, adds `AppViewPrepareReady` / `GetAppViewOperation` and `UserAppViewsChanged.handoffs`
 /// for pre-quiescence update handoff, routes `CallUserAppView` mutation admission/settlement, and
 /// allows `InspectAppView` to resolve mounted `client_native` Desktop views.
+/// Local 1024: Desktop App Vault field registration and owner-authenticated fill delivery on
+/// `ClientAppView` (`RegisterVaultField` / `FillVaultField` -> `VaultFieldRegistered` / `VaultFieldFilled`).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;

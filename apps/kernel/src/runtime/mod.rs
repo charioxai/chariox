@@ -72,6 +72,8 @@ pub(crate) mod card_action;
 pub(crate) mod checked_lock;
 pub(crate) mod child_shutdown;
 mod claude_setup_token_login;
+pub mod client_app_view_confirm;
+pub mod client_app_view_vault;
 mod client_catalog_revisions;
 pub(crate) mod cloud_api_client;
 pub(crate) mod cloud_machine_notices;
