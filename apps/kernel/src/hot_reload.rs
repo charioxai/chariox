@@ -1562,12 +1562,18 @@ fn commit_safe_point_into(
     SafePointCommit::Committed
 }
 
+fn hold_ended(hold: Option<Hold>) -> bool {
+    hold.is_some_and(|hold| hold.while_stands(|| ()).is_none())
+}
+
 /// Waits until no running turn is held by a command, or the caller's deadline
 /// passes: then the reload is refused with the busy turns named and nothing
 /// has changed. The kernel keeps serving meanwhile. A safe point is accepted
 /// only with admission closed and a second probe empty, so work admitted
 /// between the first probe and the close is seen; an expired deadline is
-/// never accepted, even by an empty probe.
+/// never accepted, even by an empty probe. When `hold` is set, the wait stops
+/// with `HoldEnded` as soon as that hold ends, before closing admission or
+/// handing over terminals.
 ///
 /// Each completed poll is progress on `progress`: a planned reload without a deadline (systemd's
 /// `ExecReload` sends SIGUSR2) may wait as long as turns stay busy and is never taken for a wedged
@@ -1575,17 +1581,32 @@ fn commit_safe_point_into(
 async fn wait_for_safe_point(
     busy: &(dyn Fn() -> Vec<String> + Sync),
     deadline: Option<Instant>,
+    hold: Option<Hold>,
     poll: Duration,
     close_admission: &(dyn Fn() + Sync),
     open_admission: &(dyn Fn() + Sync),
     progress: &crate::runtime::stall_watchdog::Watch,
-) -> Result<(), String> {
+) -> Result<(), ReloadRefusal> {
     loop {
+        if hold_ended(hold) {
+            return Err(ReloadRefusal::HoldEnded);
+        }
         let mut expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
         let mut turns = busy();
         if turns.is_empty() && !expired {
+            if hold_ended(hold) {
+                return Err(ReloadRefusal::HoldEnded);
+            }
             close_admission();
+            if hold_ended(hold) {
+                open_admission();
+                return Err(ReloadRefusal::HoldEnded);
+            }
             turns = busy();
+            if hold_ended(hold) {
+                open_admission();
+                return Err(ReloadRefusal::HoldEnded);
+            }
             if turns.is_empty() && !deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Ok(());
             }
@@ -1595,15 +1616,19 @@ async fn wait_for_safe_point(
             expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
         }
         if expired {
+            if hold_ended(hold) {
+                return Err(ReloadRefusal::HoldEnded);
+            }
             turns.sort();
             return Err(if turns.is_empty() {
-                "the reload's deadline passed before the kernel reached a safe point; nothing was changed and every agent keeps running".to_string()
+                "the reload's deadline passed before the kernel reached a safe point; nothing was changed and every agent keeps running".into()
             } else {
                 format!(
                     "{} running agent turns are busy and cannot be handed over yet ({}); the reload's deadline passed, so nothing was changed and every agent keeps running",
                     turns.len(),
                     turns.join(", ")
                 )
+                .into()
             });
         }
         progress.stage(SAFE_POINT_STAGE, requested_reload_patience());
@@ -1654,10 +1679,7 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
                     continue;
                 }
                 // Its hold already ended: nothing to prepare (the commit checks it again).
-                if request
-                    .hold
-                    .is_some_and(|hold| hold.while_stands(|| ()).is_none())
-                {
+                if hold_ended(request.hold) {
                     let _ = request.answer.send(Err(ReloadRefusal::HoldEnded));
                     continue;
                 }
@@ -1802,19 +1824,33 @@ async fn prepare(
         (Some(file), Some(requested)) => Some(file.min(requested)),
         (file, requested) => file.or(requested),
     };
-    verify(start).await?;
+    let verified = verify(start).await;
+    if hold_ended(hold) {
+        return Err(ReloadRefusal::HoldEnded);
+    }
+    verified?;
     loop {
+        if hold_ended(hold) {
+            return Err(ReloadRefusal::HoldEnded);
+        }
         progress.stage(SAFE_POINT_STAGE, requested_reload_patience());
         if let Some(busy) = BUSY_TURNS.get() {
             wait_for_safe_point(
                 busy.as_ref(),
                 deadline,
+                hold,
                 SAFE_POINT_POLL,
                 &|| set_admission_closed(true),
                 &|| set_admission_closed(false),
                 &progress,
             )
             .await?;
+        }
+        if hold_ended(hold) {
+            if BUSY_TURNS.get().is_some() {
+                set_admission_closed(false);
+            }
+            return Err(ReloadRefusal::HoldEnded);
         }
         progress.stage("hand over running terminals", VERIFY_TIMEOUT);
         let handing = terminals.clone();
@@ -1823,12 +1859,20 @@ async fn prepare(
             Ok(Err(error)) => {
                 terminals.release_handover();
                 set_admission_closed(false);
-                return Err(error.to_string().into());
+                return Err(if hold_ended(hold) {
+                    ReloadRefusal::HoldEnded
+                } else {
+                    error.to_string().into()
+                });
             }
             Err(error) => {
                 terminals.release_handover();
                 set_admission_closed(false);
-                return Err(error.to_string().into());
+                return Err(if hold_ended(hold) {
+                    ReloadRefusal::HoldEnded
+                } else {
+                    error.to_string().into()
+                });
             }
         };
         let commit = match BUSY_TURNS.get() {
@@ -1864,6 +1908,9 @@ async fn prepare(
         terminals.release_handover();
         drop(handed);
         start_held(held);
+        if hold_ended(hold) {
+            return Err(ReloadRefusal::HoldEnded);
+        }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("the reload's deadline passed before the kernel reached a safe point; nothing was changed and every agent keeps running".into());
         }
@@ -2103,7 +2150,9 @@ mod tests {
         deadline: Option<Instant>,
         poll: Duration,
     ) -> Result<(), String> {
-        wait_for_safe_point(busy, deadline, poll, &|| {}, &|| {}, &test_progress()).await
+        wait_for_safe_point(busy, deadline, None, poll, &|| {}, &|| {}, &test_progress())
+            .await
+            .map_err(|refusal| refusal.to_string())
     }
 
     fn test_progress() -> crate::runtime::stall_watchdog::Watch {
@@ -2141,6 +2190,7 @@ mod tests {
         wait_for_safe_point(
             &busy,
             None,
+            None,
             Duration::from_millis(10),
             &|| {},
             &|| {},
@@ -2176,6 +2226,7 @@ mod tests {
         wait_for_safe_point(
             &probe,
             Some(Instant::now() + Duration::from_secs(5)),
+            None,
             Duration::from_millis(10),
             &|| closed.store(true, std::sync::atomic::Ordering::SeqCst),
             &|| {
@@ -2204,13 +2255,15 @@ mod tests {
         let reason = wait_for_safe_point(
             &nothing_busy,
             Some(Instant::now() - Duration::from_millis(1)),
+            None,
             Duration::from_millis(10),
             &|| closed.store(true, std::sync::atomic::Ordering::SeqCst),
             &|| {},
             &test_progress(),
         )
         .await
-        .expect_err("the caller has begun its own rollback: do not commit");
+        .expect_err("the caller has begun its own rollback: do not commit")
+        .to_string();
         assert!(reason.contains("deadline passed"), "{reason}");
         assert!(reason.contains("every agent keeps running"), "{reason}");
         assert!(!closed.load(std::sync::atomic::Ordering::SeqCst));
@@ -2224,6 +2277,7 @@ mod tests {
         let reason = wait_for_safe_point(
             &nothing_busy,
             Some(Instant::now() + Duration::from_millis(40)),
+            None,
             Duration::from_millis(10),
             &|| {
                 // Acquiring the admission lock took longer than the caller had left.
@@ -2234,11 +2288,93 @@ mod tests {
             &test_progress(),
         )
         .await
-        .expect_err("the deadline passed before the safe point was accepted");
+        .expect_err("the deadline passed before the safe point was accepted")
+        .to_string();
         assert!(reason.contains("deadline passed"), "{reason}");
         assert!(
             !closed.load(std::sync::atomic::Ordering::SeqCst),
             "a refused reload leaves admission open"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hold_that_ends_while_acquiring_the_safe_point_reopens_admission_and_returns_hold_ended(
+    ) {
+        let mark = Mutex::new(Some(crate::runtime::app_lock::mark_holder(
+            "safe_point_close_hold_test",
+        )));
+        let hold = Hold::AppLock(
+            crate::runtime::app_lock::current_holder()
+                .expect("hold is active")
+                .id,
+        );
+        let nothing_busy = || Vec::<String>::new();
+        let closed = std::sync::atomic::AtomicBool::new(false);
+        let reopened = std::sync::atomic::AtomicUsize::new(0);
+        let refusal = wait_for_safe_point(
+            &nothing_busy,
+            Some(Instant::now() + Duration::from_secs(5)),
+            Some(hold),
+            Duration::from_millis(10),
+            &|| {
+                closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(mark.lock().unwrap().take());
+            },
+            &|| {
+                closed.store(false, std::sync::atomic::Ordering::SeqCst);
+                reopened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+            &test_progress(),
+        )
+        .await
+        .expect_err("the hold ended while acquiring the safe point");
+        assert_eq!(refusal, ReloadRefusal::HoldEnded);
+        assert_eq!(reopened.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !closed.load(std::sync::atomic::Ordering::SeqCst),
+            "admission is open again before terminal handover"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hold_that_ends_during_the_second_safe_point_probe_reopens_admission_and_returns_hold_ended(
+    ) {
+        let mark = Mutex::new(Some(crate::runtime::app_lock::mark_holder(
+            "safe_point_second_probe_hold_test",
+        )));
+        let hold = Hold::AppLock(
+            crate::runtime::app_lock::current_holder()
+                .expect("hold is active")
+                .id,
+        );
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let probe = || {
+            if probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                drop(mark.lock().unwrap().take());
+            }
+            Vec::<String>::new()
+        };
+        let closed = std::sync::atomic::AtomicBool::new(false);
+        let reopened = std::sync::atomic::AtomicUsize::new(0);
+        let refusal = wait_for_safe_point(
+            &probe,
+            Some(Instant::now() + Duration::from_secs(5)),
+            Some(hold),
+            Duration::from_millis(10),
+            &|| closed.store(true, std::sync::atomic::Ordering::SeqCst),
+            &|| {
+                closed.store(false, std::sync::atomic::Ordering::SeqCst);
+                reopened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+            &test_progress(),
+        )
+        .await
+        .expect_err("the hold ended during the second safe-point probe");
+        assert_eq!(refusal, ReloadRefusal::HoldEnded);
+        assert_eq!(reopened.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !closed.load(std::sync::atomic::Ordering::SeqCst),
+            "admission is open again before terminal handover"
         );
     }
 
@@ -2925,5 +3061,210 @@ mod tests {
             !diagnostic.contains("the-program-was-replaced"),
             "{diagnostic}"
         );
+    }
+
+    fn write_verify_script(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn open_test_terminal(root: &std::path::Path) -> (RoomTerminalService, PathBuf) {
+        let terminals_root = root.join("terminals");
+        let service = RoomTerminalService::new(terminals_root.clone()).unwrap();
+        let opened = service
+            .open(crate::room_terminal::OpenRoomTerminal {
+                stdin: None,
+                project_environment: Default::default(),
+                scope: crate::room_terminal::TerminalScope::room("room-1"),
+                working_directory: root.to_path_buf(),
+                cols: 80,
+                rows: 24,
+                title: None,
+                opened_by: crate::room_terminal::TerminalActor::User,
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]),
+            })
+            .expect("terminal opens");
+        let record_path = terminals_root.join(format!("{}.json", opened.terminal_id));
+        assert!(record_path.exists(), "opened terminal saved its record");
+        // Removing the record file before `prepare` lets the test detect whether
+        // `RoomTerminalService::hand_over` ran and persisted it again.
+        std::fs::remove_file(&record_path).unwrap();
+        (service, record_path)
+    }
+
+    #[test]
+    fn a_reload_whose_hold_ends_during_verification_refuses_before_closing_admission_or_handing_over_terminals(
+    ) {
+        const CHILD: &str = "CHARIOX_RELOAD_HOLD_ENDED_DURING_VERIFY_TEST";
+        let name = concat!(
+            module_path!(),
+            "::a_reload_whose_hold_ends_during_verification_refuses_before_closing_admission_or_handing_over_terminals"
+        );
+        if std::env::var_os(CHILD).is_some() {
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let temp = std::env::temp_dir();
+            let started = temp.join("verify-started");
+            let release = temp.join("verify-release");
+            let fifo = std::ffi::CString::new(release.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            let script = temp.join("fake-kernel.sh");
+            write_verify_script(
+                &script,
+                &format!(
+                    "#!/bin/sh\n: > '{}'\nread _ < '{}'\necho {HANDOVER_FORMAT}\n",
+                    started.display(),
+                    release.display(),
+                ),
+            );
+            let _ = START.set(Start {
+                program: script,
+                args: Vec::new(),
+                env: Vec::new(),
+            });
+            let probes = std::sync::Arc::new(AtomicUsize::new(0));
+            let probe_count = probes.clone();
+            watch_busy_turns(move || {
+                probe_count.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            });
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _entered = runtime.enter();
+            let (terminals, record_path) = open_test_terminal(&temp);
+            let mark = crate::runtime::app_lock::mark_holder("verify_hold_test");
+            let hold = Hold::AppLock(
+                crate::runtime::app_lock::current_holder()
+                    .expect("hold is active")
+                    .id,
+            );
+            let releaser = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !started.exists() {
+                    assert!(Instant::now() < deadline, "verify script never started");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                drop(mark);
+                std::fs::write(&release, b"\n").unwrap();
+            });
+            let result = runtime
+                .block_on(tokio::time::timeout(
+                    Duration::from_secs(15),
+                    prepare(
+                        &terminals,
+                        &temp.join("handover.json"),
+                        None,
+                        Some(hold),
+                        "test",
+                    ),
+                ))
+                .expect("prepare finished within timeout");
+            releaser.join().unwrap();
+            let record_rewritten = record_path.exists();
+            terminals.shutdown();
+            assert_eq!(result.err(), Some(ReloadRefusal::HoldEnded));
+            assert_eq!(
+                probes.load(Ordering::SeqCst),
+                0,
+                "safe-point wait and admission close must not run once the hold ended during verify"
+            );
+            assert!(
+                !record_rewritten,
+                "terminals must not be handed over once the hold ended during verify"
+            );
+            assert!(admit_provider_work().is_ok());
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let (output, diagnostic) = run_child(name, CHILD, temp.path());
+        assert!(output.status.success(), "{diagnostic}");
+    }
+
+    #[test]
+    fn a_reload_whose_hold_ends_during_safe_point_wait_refuses_before_closing_admission_or_handing_over_terminals(
+    ) {
+        const CHILD: &str = "CHARIOX_RELOAD_HOLD_ENDED_DURING_SAFE_POINT_TEST";
+        let name = concat!(
+            module_path!(),
+            "::a_reload_whose_hold_ends_during_safe_point_wait_refuses_before_closing_admission_or_handing_over_terminals"
+        );
+        if std::env::var_os(CHILD).is_some() {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            let temp = std::env::temp_dir();
+            let script = temp.join("fake-kernel.sh");
+            write_verify_script(&script, &format!("#!/bin/sh\necho {HANDOVER_FORMAT}\n"));
+            let _ = START.set(Start {
+                program: script,
+                args: Vec::new(),
+                env: Vec::new(),
+            });
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _entered = runtime.enter();
+            let (terminals, record_path) = open_test_terminal(&temp);
+            let mark = std::sync::Arc::new(Mutex::new(Some(
+                crate::runtime::app_lock::mark_holder("safe_point_hold_test"),
+            )));
+            let hold = Hold::AppLock(
+                crate::runtime::app_lock::current_holder()
+                    .expect("hold is active")
+                    .id,
+            );
+            let probes = std::sync::Arc::new(AtomicUsize::new(0));
+            let closed_seen = std::sync::Arc::new(AtomicBool::new(false));
+            let probe_count = probes.clone();
+            let closed_flag = closed_seen.clone();
+            watch_busy_turns(move || {
+                let n = probe_count.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // The hold ends while a running turn keeps the reload waiting for a safe point.
+                    drop(mark.lock().unwrap().take());
+                    vec!["run-a".to_string()]
+                } else {
+                    // `commit_safe_point_into` holds the write lock while probing `busy`, so use
+                    // `try_read` to observe a closed/locked gate without self-deadlocking.
+                    let is_closed = match ADMISSION_CLOSED.try_read() {
+                        Ok(closed) => *closed,
+                        Err(_) => true,
+                    };
+                    if is_closed {
+                        closed_flag.store(true, Ordering::SeqCst);
+                    }
+                    Vec::new()
+                }
+            });
+            let result = runtime
+                .block_on(tokio::time::timeout(
+                    Duration::from_secs(15),
+                    prepare(
+                        &terminals,
+                        &temp.join("handover.json"),
+                        None,
+                        Some(hold),
+                        "test",
+                    ),
+                ))
+                .expect("prepare finished within timeout");
+            let record_rewritten = record_path.exists();
+            terminals.shutdown();
+            assert_eq!(result.err(), Some(ReloadRefusal::HoldEnded));
+            assert!(
+                !closed_seen.load(Ordering::SeqCst),
+                "provider admission must not close after the hold ended during the safe-point wait"
+            );
+            assert_eq!(
+                probes.load(Ordering::SeqCst),
+                1,
+                "safe-point wait must stop before polling again or closing admission"
+            );
+            assert!(
+                !record_rewritten,
+                "terminals must not be handed over once the hold ended during the safe-point wait"
+            );
+            assert!(admit_provider_work().is_ok());
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let (output, diagnostic) = run_child(name, CHILD, temp.path());
+        assert!(output.status.success(), "{diagnostic}");
     }
 }
