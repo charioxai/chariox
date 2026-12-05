@@ -289,6 +289,9 @@ fn resolve_catalog_profiles_for(
 
     let mut selected = BTreeMap::new();
     for provider in ["codex", "claude", "opencode", "antigravity"] {
+        if focus_provider.is_some_and(|focus| focus != provider) {
+            continue;
+        }
         let profile = if let Some(profile_id) = overrides.get(provider) {
             let owner = crate::account_profile::provider_account_authority_owner_for_profile(
                 config,
@@ -1929,6 +1932,43 @@ mod tests {
         )
         .is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Row 814: resolving a single provider's catalog (such as when validating an agent profile
+    /// switch) must not select or start unrelated provider backends.
+    #[test]
+    fn a_focused_provider_catalog_request_resolves_only_the_requested_provider() {
+        let root = crate::test_support::TestTempDir::new("catalog-focused-only");
+        let registry = crate::account_profile::ProviderAccountProfileRegistry::open(
+            root.path().join("profiles.json"),
+        )
+        .unwrap();
+        let claude = registry
+            .create_managed("local", "claude", "Claude")
+            .unwrap();
+        registry
+            .set_default("local", "claude", &claude.profile_id)
+            .unwrap();
+        let codex = registry.create_managed("local", "codex", "Codex").unwrap();
+        registry
+            .set_default("local", "codex", &codex.profile_id)
+            .unwrap();
+        let opencode = registry
+            .create_managed("local", "opencode", "OpenCode")
+            .unwrap();
+        registry
+            .set_default("local", "opencode", &opencode.profile_id)
+            .unwrap();
+
+        let request = GetProviderCatalogRequest {
+            provider: Some("claude".into()),
+            account_profiles: BTreeMap::from([("claude".into(), claude.profile_id.clone())]),
+            ..Default::default()
+        };
+        let selected =
+            resolve_catalog_profiles(&DaemonConfig::for_tests(), &registry, "local", &request)
+                .expect("focused claude request resolves");
+        assert_eq!(selected.keys().cloned().collect::<Vec<_>>(), vec!["claude"]);
     }
 
     #[test]

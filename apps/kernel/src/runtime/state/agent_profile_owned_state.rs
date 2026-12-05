@@ -208,6 +208,7 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         caller_user_id: &str,
         selections: AgentProfileSelections,
+        terminated_run_ids: &mut Vec<String>,
     ) -> Result<owned::OwnedAgentProfileUpdate, DaemonError> {
         let account_requested = selections.account_profile.is_some();
         let continue_limit = selections.continue_limit.clone();
@@ -239,7 +240,6 @@ impl KernelRuntimeOwnedState {
         {
             return Ok(owned::OwnedAgentProfileUpdate {
                 agent,
-                terminated_run_ids: Vec::new(),
                 remote_update: None,
             });
         }
@@ -258,7 +258,6 @@ impl KernelRuntimeOwnedState {
                     effort: target_effort.map(str::to_string),
                     service_tier: target_service_tier.map(str::to_string),
                 });
-        let mut terminated_run_ids = Vec::new();
         // A running turn keeps its process: the step-boundary swap or the next dispatch replaces
         // it, since the record now differs from the run.
         let active_turn = self
@@ -292,13 +291,10 @@ impl KernelRuntimeOwnedState {
                         let outcome = self
                             .provider_store
                             .terminate_run_provider_only(session_id, run.id())?;
-                        self.clear_active_provider_run_session_pointer(
-                            session_id,
-                            outcome.run().id(),
-                        )?;
-                        let ended = outcome.into_run();
-                        terminated_run_ids.push(ended.id().to_string());
-                        self.provider_run_projection.update(ended);
+                        let ended_id = outcome.run().id().to_string();
+                        terminated_run_ids.push(ended_id.clone());
+                        self.clear_active_provider_run_session_pointer(session_id, &ended_id)?;
+                        self.provider_run_projection.update(outcome.into_run());
                     }
                     crate::provider::ProviderRunState::Ended => {
                         self.provider_store.clear_runtime(run.id());
@@ -309,56 +305,50 @@ impl KernelRuntimeOwnedState {
         let agent = if remote_update.is_some() {
             agent
         } else {
-            let agent = {
-                // MP-08 / MP-10 / MP-11: source retirement fences native writes.
-                // Retain identities confirmed since validation, under the same
-                // lock as the commit. Selection-only pins leave the run live,
-                // so their read and write must also be atomic with confirmation.
-                let mut agents = self.agent_store.write();
-                let current = agents.get_agent(agent_id)?;
-                if continue_limit.is_some() && current.usage_limit_stop() != continue_limit.as_ref()
-                {
-                    return Err(DaemonError::LocalTransport {
-                        operation: "usage limit",
-                        message: "the stop changed while choosing another account; read it again"
-                            .into(),
-                    });
-                }
-                let resume_state = current.provider_resume_state().after_profile_change(
-                    current.provider(),
-                    &source_account,
-                    &target_provider,
-                    &target_account_profile,
-                );
-                let profile_changed = current.provider() != target_provider
-                    || source_account != target_account_profile;
-                let updated = agents.set_agent_runtime_profile_with_account_profile(
-                    agent_id,
-                    &target_provider,
-                    target_model,
-                    target_effort.map(str::to_string),
-                    Some(target_account_profile),
-                    resume_state,
-                )?;
-                // Continue on another account takes this exact stopped turn with the new profile.
-                let mut updated = if profile_changed && continue_limit.is_none() {
-                    agents
-                        .change_usage_limit_stop(agent_id, |held| held.map(|_| None))?
-                        .unwrap_or(updated)
-                } else {
-                    updated
-                };
-                updated.set_service_tier(target_service_tier.map(str::to_string));
-                // A committed profile answers a change that was waiting for the turn to end.
-                updated.set_pending_profile(None);
-                agents.restore_agent(updated)
+            // MP-08 / MP-10 / MP-11: source retirement fences native writes.
+            // Retain identities confirmed since validation, under the same
+            // lock as the commit. Selection-only pins leave the run live,
+            // so their read and write must also be atomic with confirmation.
+            let mut agents = self.agent_store.write();
+            let current = agents.get_agent(agent_id)?;
+            if continue_limit.is_some() && current.usage_limit_stop() != continue_limit.as_ref() {
+                return Err(DaemonError::LocalTransport {
+                    operation: "usage limit",
+                    message: "the stop changed while choosing another account; read it again"
+                        .into(),
+                });
+            }
+            let resume_state = current.provider_resume_state().after_profile_change(
+                current.provider(),
+                &source_account,
+                &target_provider,
+                &target_account_profile,
+            );
+            let profile_changed =
+                current.provider() != target_provider || source_account != target_account_profile;
+            let updated = agents.set_agent_runtime_profile_with_account_profile(
+                agent_id,
+                &target_provider,
+                target_model,
+                target_effort.map(str::to_string),
+                Some(target_account_profile),
+                resume_state,
+            )?;
+            // Continue on another account takes this exact stopped turn with the new profile.
+            let mut updated = if profile_changed && continue_limit.is_none() {
+                agents
+                    .change_usage_limit_stop(agent_id, |held| held.map(|_| None))?
+                    .unwrap_or(updated)
+            } else {
+                updated
             };
-            let _ = self.session_snapshot(session_id)?;
-            agent
+            updated.set_service_tier(target_service_tier.map(str::to_string));
+            // A committed profile answers a change that was waiting for the turn to end.
+            updated.set_pending_profile(None);
+            agents.restore_agent(updated)
         };
         Ok(owned::OwnedAgentProfileUpdate {
             agent,
-            terminated_run_ids,
             remote_update,
         })
     }
