@@ -28,7 +28,14 @@ pub struct ProviderAccountCopyBinding {
 
 impl ProviderAccountCopyBinding {
     pub(crate) fn validate(&self) -> Result<(), crate::error::DaemonError> {
-        if crate::provider::provider_descriptor(&self.provider).is_none()
+        self.validate_with_providers(&crate::provider::PROVIDERS)
+    }
+
+    pub(crate) fn validate_with_providers(
+        &self,
+        providers: &[crate::provider::ProviderDescriptor],
+    ) -> Result<(), crate::error::DaemonError> {
+        if crate::provider::provider_descriptor_in(providers, &self.provider).is_none()
             || ![
                 &self.operation_id,
                 &self.source_profile_id,
