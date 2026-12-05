@@ -203,6 +203,29 @@ impl DaemonApp {
     }
 
     async fn run_with_listener(self, listener: Option<TcpListener>) -> Result<(), DaemonError> {
+        self.run_inner(listener, None::<std::future::Pending<()>>, |_| {})
+            .await
+    }
+
+    /// The kernel's lifecycle until `stop` (a signal for the real kernel); `started` sees its router once it exists.
+    pub(crate) async fn run_until(
+        self,
+        listener: Option<TcpListener>,
+        stop: impl std::future::Future<Output = ()>,
+        started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
+    ) -> Result<(), DaemonError> {
+        self.run_inner(listener, Some(stop), started).await
+    }
+
+    async fn run_inner(
+        self,
+        listener: Option<TcpListener>,
+        stop: Option<impl std::future::Future<Output = ()>>,
+        started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
+    ) -> Result<(), DaemonError> {
+        // Row 497: once per kernel process, off every controller's start path.
+        #[cfg(all(feature = "native-display", target_os = "linux"))]
+        crate::runtime::browser_controller_process::native_codec::start_native_codec_probe();
         let startup_probe = self
             .managed_kernel_registration()
             .map(|registration| (self.config().clone(), registration));
@@ -242,6 +265,7 @@ impl DaemonApp {
                 crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
             ),
         );
+        started(&router);
         let runtime_state = router.runtime_state();
         #[cfg(unix)]
         runtime_state.start_work_held_for_reload_on_reopen();
@@ -345,9 +369,23 @@ impl DaemonApp {
             // A hot reload stops like a planned restart, except that running
             // terminals are handed over; main then replaces the program.
             #[cfg(unix)]
-            stop_or_hand_over(StopSignals::register(), hot_reload).await;
+            match stop {
+                Some(stop) => {
+                    tokio::select! {
+                        () = stop => {}
+                        () = hot_reload => {}
+                    }
+                    if crate::hot_reload::handing_over() {
+                        crate::shutdown::begin_hot_reload();
+                    }
+                }
+                None => stop_or_hand_over(StopSignals::register(), hot_reload).await,
+            }
             #[cfg(not(unix))]
-            wait_for_shutdown_signal().await;
+            match stop {
+                Some(stop) => stop.await,
+                None => wait_for_shutdown_signal().await,
+            }
             crate::shutdown::begin();
             runtime_state.finish_outside_waits_on_shutdown().await;
             let _ = shutdown_tx.send(true);

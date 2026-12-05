@@ -64,6 +64,21 @@ case "$command" in
     for file in "${CODEC_FILES[@]}"; do
       [[ -f "$bundle_codecs/$file" ]] || die "$bundle_codecs/$file is missing; reinstall the complete Chariox release with its bundled display codec libraries and LGPL notices"
     done
+    # Row 497: Room Browser video runs through the kernel's native codec, which loads only the FFmpeg major the kernel
+    # was built with. One whose codec library does not load here would show every video as stills: refuse it. (A kernel
+    # without native display does not know the probe; a missing OpenH264 is installed on first use.)
+    # The probe runs as a transient service of this user's systemd with the unit's own EnvironmentFile, so kernel.env
+    # reads exactly as the service reads it and nothing from this shell reaches it; the kernel's probe then keeps only
+    # what the browser worker gets. The probe ends by itself: one whose codec library is stuck loading answers 75.
+    # Without a user manager systemd-run cannot start it; the install then stops at systemctl --user below.
+    probe_status=0
+    probe=$(systemd-run --user --wait --pipe --collect --quiet --property "EnvironmentFile=-$HOME/.config/chariox/kernel.env" \
+      "$kernel" --display-native-codec-probe 2>&1 >/dev/null) || probe_status=$?
+    if missing=$(grep -m1 '^MD-DISPLAY: native codec unavailable: requires lib' <<<"$probe"); then
+      die "this kernel's native video codec does not load on this machine: ${missing#MD-DISPLAY: native codec unavailable: }. Without it the Room Browser shows video only as still pictures"
+    elif (( probe_status == 75 )); then
+      say "warning: the kernel's native video codec probe did not answer within its deadline; installing anyway (the kernel checks again when its browser starts)" >&2
+    fi
     restart=0
     install -d -m 0700 "$HOME/.chariox" "$HOME/.chariox/logs" "$HOME/.config/chariox"
     put "$cli" "$CLI" 0755 || :

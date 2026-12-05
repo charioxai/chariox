@@ -47,8 +47,40 @@ pub(crate) use display_frames::{DirectFrames, Next as DirectFrame};
 /// MP-08/MP-10/MP-11: native capture slot files (`<pool>/<index>`). Defined
 /// here, outside the optional native worker, because crash cleanup runs in
 /// every Unix build; the worker allocates exactly these.
+/// MD-2: the environment a browser host and its workers get from the kernel: OS display settings, never provider or
+/// control secrets (and no library path).
+const BROWSER_HOST_ENVIRONMENT: [&str; 26] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "TMPDIR",
+    "CHARIOX_KERNEL_BROWSER_EXECUTABLE",
+    "CHARIOX_KERNEL_BROWSER_HEADLESS",
+    "CHARIOX_KERNEL_BROWSER_HOME_URL",
+    "CHARIOX_BROWSER_DISPLAY_PYTHON",
+    "CHARIOX_BROWSER_DISPLAY_TIMING",
+    "CHARIOX_BROWSER_DISPLAY_GEOMETRY",
+    "CHARIOX_BROWSER_DISPLAY_SOFTWARE",
+    "LIBVA_DRIVER_NAME",
+    "CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER",
+    "CHARIOX_BROWSER_DISPLAY_OPENH264_ADAPTER",
+    "CHARIOX_BROWSER_DISPLAY_OPENH264",
+    "CHARIOX_BROWSER_DISPLAY_CODEC_DIR",
+    "CHARIOX_BROWSER_DISPLAY_LIBYUV",
+    "CHARIOX_BROWSER_DISPLAY_STRIPE_WORKERS",
+];
+
 pub(crate) const RASTER_SLOT_NAMES: [&str; 6] = ["0", "1", "2", "3", "4", "5"];
 mod lifecycle_cancellation;
+pub(crate) mod native_codec;
 mod owned_process_group;
 mod pending_action;
 mod pending_mutation;
@@ -315,34 +347,7 @@ impl BrowserControllerProcessStdioBackend {
         if self.host {
             // MD-2: browser descendants receive OS display settings, never provider/control secrets.
             command.env_clear();
-            for key in [
-                "PATH",
-                "HOME",
-                "USER",
-                "LOGNAME",
-                "LANG",
-                "LC_ALL",
-                "DISPLAY",
-                "WAYLAND_DISPLAY",
-                "XAUTHORITY",
-                "XDG_RUNTIME_DIR",
-                "DBUS_SESSION_BUS_ADDRESS",
-                "TMPDIR",
-                "CHARIOX_KERNEL_BROWSER_EXECUTABLE",
-                "CHARIOX_KERNEL_BROWSER_HEADLESS",
-                "CHARIOX_KERNEL_BROWSER_HOME_URL",
-                "CHARIOX_BROWSER_DISPLAY_PYTHON",
-                "CHARIOX_BROWSER_DISPLAY_TIMING",
-                "CHARIOX_BROWSER_DISPLAY_GEOMETRY",
-                "CHARIOX_BROWSER_DISPLAY_SOFTWARE",
-                "LIBVA_DRIVER_NAME",
-                "CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER",
-                "CHARIOX_BROWSER_DISPLAY_OPENH264_ADAPTER",
-                "CHARIOX_BROWSER_DISPLAY_OPENH264",
-                "CHARIOX_BROWSER_DISPLAY_CODEC_DIR",
-                "CHARIOX_BROWSER_DISPLAY_LIBYUV",
-                "CHARIOX_BROWSER_DISPLAY_STRIPE_WORKERS",
-            ] {
+            for key in BROWSER_HOST_ENVIRONMENT {
                 if let Some(value) = std::env::var_os(key) {
                     command.env(key, value);
                 }
@@ -777,8 +782,9 @@ impl BrowserControllerProcessStdioBackend {
             .ok_or_else(|| "browser controller is not running".to_string())?;
         let response = self.request("health", serde_json::json!({}))?;
         let health = response.into_result::<BrowserControllerCommandHealth>("health")?;
-        let health = with_frame_channel_diagnostic(
+        let health = with_native_display_diagnostic(
             health.into_health("health")?,
+            native_codec::native_codec_unavailable(),
             self.process
                 .as_ref()
                 .is_some_and(|process| process.frame_channel_unavailable.is_some()),
@@ -1309,6 +1315,14 @@ struct BrowserControllerChild {
 
 /// Health diagnostic while the controller runs without the native frame channel.
 pub(crate) const FRAME_CHANNEL_UNAVAILABLE: &str = "native_frame_channel_unavailable";
+/// Row 497: health diagnostic while the controller's native video codec cannot load on this host: every region and
+/// page video is refused, so the Room Browser shows once-a-second stills.
+pub(crate) const NATIVE_CODEC_UNAVAILABLE: &str = "native_codec_unavailable";
+
+/// The controller diagnostics a Room's BrowserController component carries while the controller is Ready.
+pub(crate) fn is_native_display_diagnostic(code: &str) -> bool {
+    code == FRAME_CHANNEL_UNAVAILABLE || code == NATIVE_CODEC_UNAVAILABLE
+}
 
 /// L3: native workers hand whole frames straight to the pump through this channel. Without it
 /// (no Linux peer credentials, no usable socket directory, bind error) Node publishes every
@@ -1371,16 +1385,38 @@ impl Drop for FrameChannelUnavailable {
     }
 }
 
-/// A ready controller that runs without the native frame channel reports why it is slower;
-/// a diagnostic the controller itself raised is never replaced.
-fn with_frame_channel_diagnostic(
+/// A ready controller without its native codec (no video at all) or without the native frame channel (slower video)
+/// reports why, the codec first; a diagnostic the controller itself raised is never replaced.
+fn with_native_display_diagnostic(
     mut health: BrowserControllerProcessHealth,
+    codec_unavailable: bool,
     channel_unavailable: bool,
 ) -> BrowserControllerProcessHealth {
-    if channel_unavailable && health.diagnostic_code.is_none() {
-        health.diagnostic_code = Some(FRAME_CHANNEL_UNAVAILABLE.to_string());
+    if health.diagnostic_code.is_none() {
+        if codec_unavailable {
+            health.diagnostic_code = Some(NATIVE_CODEC_UNAVAILABLE.to_string());
+        } else if channel_unavailable {
+            health.diagnostic_code = Some(FRAME_CHANNEL_UNAVAILABLE.to_string());
+        }
     }
     health
+}
+
+/// A Ready controller's cached state with the kernel's current codec verdict: the unchanged-viewport reconcile sends no
+/// health request, and the background probe may have found the codec missing since the last one. The codec still comes
+/// before the frame channel, and a diagnostic the controller itself raised is never replaced.
+fn with_current_native_codec_verdict(
+    mut process: BrowserControllerProcessSnapshot,
+) -> BrowserControllerProcessSnapshot {
+    if native_codec::native_codec_unavailable()
+        && matches!(
+            process.diagnostic_code.as_deref(),
+            None | Some(FRAME_CHANNEL_UNAVAILABLE)
+        )
+    {
+        process.diagnostic_code = Some(NATIVE_CODEC_UNAVAILABLE.to_string());
+    }
+    process
 }
 
 #[derive(Deserialize)]
@@ -2575,7 +2611,7 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessSupervisor<B> {
 mod tests {
     use super::{
         display_packets, frame_channels_unavailable, open_frame_channel,
-        with_frame_channel_diagnostic,
+        with_native_display_diagnostic,
     };
     use std::sync::Arc;
 
@@ -2607,20 +2643,41 @@ mod tests {
             diagnostic_code: code.map(str::to_owned),
         };
         assert_eq!(
-            with_frame_channel_diagnostic(ready(None), true)
+            with_native_display_diagnostic(ready(None), false, true)
                 .diagnostic_code
                 .as_deref(),
             Some("native_frame_channel_unavailable")
         );
         assert_eq!(
-            with_frame_channel_diagnostic(ready(None), false).diagnostic_code,
+            with_native_display_diagnostic(ready(None), false, false).diagnostic_code,
             None
         );
         assert_eq!(
-            with_frame_channel_diagnostic(ready(Some("own")), true)
+            with_native_display_diagnostic(ready(Some("own")), true, true)
                 .diagnostic_code
                 .as_deref(),
             Some("own")
+        );
+    }
+
+    #[test]
+    fn a_controller_without_its_native_codec_reports_it_before_the_frame_channel() {
+        let ready = || BrowserControllerProcessHealth {
+            state: BrowserControllerProcessState::Ready,
+            process_id: Some(7),
+            diagnostic_code: None,
+        };
+        assert_eq!(
+            with_native_display_diagnostic(ready(), true, true)
+                .diagnostic_code
+                .as_deref(),
+            Some("native_codec_unavailable")
+        );
+        assert_eq!(
+            with_native_display_diagnostic(ready(), true, false)
+                .diagnostic_code
+                .as_deref(),
+            Some("native_codec_unavailable")
         );
     }
 

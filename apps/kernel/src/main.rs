@@ -22,9 +22,13 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
     if let Some(arg) = std::env::args_os().nth(1).filter(|arg| {
         arg == "--display-native-worker"
             || arg == "--display-native-codec-probe"
+            || arg == "--display-native-codec-load"
             || arg == "--display-native-windows"
     }) {
-        let result = if arg == "--display-native-codec-probe" {
+        if arg == "--display-native-codec-probe" {
+            std::process::exit(chariox_kernel::display_native::probe_codec_bounded());
+        }
+        let result = if arg == "--display-native-codec-load" {
             chariox_kernel::display_native::probe_codec()
         } else if arg == "--display-native-windows" {
             chariox_kernel::display_native::inventory()
@@ -52,7 +56,7 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
             eprintln!("MD-DISPLAY: native stage {stage}");
             std::process::exit(1);
         }
-        if arg == "--display-native-codec-probe" {
+        if arg == "--display-native-codec-load" {
             println!(
                 "MP-08/MP-10: native codec {}",
                 chariox_kernel::display_native::codec_probe_report()

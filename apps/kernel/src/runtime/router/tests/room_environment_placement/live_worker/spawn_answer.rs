@@ -28,6 +28,7 @@ async fn start_fixture() -> LiveWorker {
         true,
         true,
         None,
+        false,
     )
     .await
 }
