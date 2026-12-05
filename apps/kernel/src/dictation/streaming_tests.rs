@@ -1361,3 +1361,117 @@ fn streaming_tracker_stitches_left_edge_word_cut_mid_window_edit_and_dropped_per
     assert_starts_with_ci(&p4.text, &p4.stable_prefix);
     assert_eq!(p4.text.matches("dictation").count(), 1);
 }
+
+#[test]
+fn streaming_tracker_does_not_drop_new_speech_on_common_word_collision_and_handles_revised_committed_tail(
+) {
+    let mut tracker = StreamingPartialTracker::default();
+    let now = Instant::now();
+    let w30 = PARTIAL_WINDOW_BYTES as u64;
+
+    // 1. Common-word collision after a >30 s pause/jump: prev_text ends with "it." and
+    //    new window contains "it" in the middle — 1-word fallback must NOT scan interior
+    //    words and drop "now deploy".
+    let _ = tracker.record_at(
+        OWNER,
+        "common-word",
+        (1, w30 - 32_000),
+        "we fixed it.",
+        "en",
+        now,
+    );
+    let seeded = tracker.record_at(OWNER, "common-word", (1, w30), "we fixed it.", "en", now);
+    assert_eq!(seeded.stable_prefix, "we fixed it.");
+
+    let jumped = tracker.record_at(
+        OWNER,
+        "common-word",
+        (1, w30 + 64_000),
+        "now deploy it to production today",
+        "en",
+        now,
+    );
+    assert_eq!(
+        jumped.text,
+        "we fixed it. now deploy it to production today"
+    );
+    assert_starts_with_ci(&jumped.text, &jumped.stable_prefix);
+
+    // 2. True leading-edge 1-word overlap (win_start == 0) still stitches cleanly.
+    let mut edge_tracker = StreamingPartialTracker::default();
+    let _ = edge_tracker.record_at(OWNER, "edge-one", (1, w30), "alpha beta gamma.", "en", now);
+    let edge = edge_tracker.record_at(
+        OWNER,
+        "edge-one",
+        (1, w30 + 32_000),
+        "gamma delta epsilon",
+        "en",
+        now,
+    );
+    assert_eq!(edge.text, "alpha beta gamma. delta epsilon");
+
+    // 3. When stable_prefix covers all of prev_text and Whisper lexically revises the final
+    //    committed word ("partials" -> "partial") past 30 s, stitch without duplicating the
+    //    30 s window and preserve stable_prefix intact.
+    let mut rev_tracker = StreamingPartialTracker::default();
+    let _ = rev_tracker.record_at(
+        OWNER,
+        "rev-tail",
+        (1, w30 - 32_000),
+        "we shipped fixes for streaming dictation partials",
+        "en",
+        now,
+    );
+    let rev_stable = rev_tracker.record_at(
+        OWNER,
+        "rev-tail",
+        (1, w30),
+        "we shipped fixes for streaming dictation partials",
+        "en",
+        now,
+    );
+    assert_eq!(
+        rev_stable.stable_prefix,
+        "we shipped fixes for streaming dictation partials"
+    );
+
+    let rev_next = rev_tracker.record_at(
+        OWNER,
+        "rev-tail",
+        (1, w30 + 32_000),
+        "fixes for streaming dictation partial results now",
+        "en",
+        now,
+    );
+    assert_eq!(
+        rev_next.text,
+        "we shipped fixes for streaming dictation partials results now"
+    );
+    assert_starts_with_ci(&rev_next.text, &rev_next.stable_prefix);
+    assert_eq!(rev_next.text.matches("dictation").count(), 1);
+}
+
+#[test]
+fn latest_at_with_stale_generation_does_not_evict_newer_generation() {
+    let mut tracker = StreamingPartialTracker::default();
+    let now = Instant::now();
+
+    let gen2 = tracker.record_at(
+        OWNER,
+        "gen-keep",
+        (2, 32_000),
+        "generation two text",
+        "en",
+        now,
+    );
+    assert_eq!(gen2.text, "generation two text");
+
+    // A stale generation-1 NoPermits check must return empty WITHOUT evicting generation 2.
+    let stale = tracker.latest_at(OWNER, "gen-keep", 1, now + Duration::from_millis(5));
+    assert_eq!(stale.text, "");
+    assert_eq!(stale.processed_bytes, 0);
+
+    // Generation 2 remains intact and cached.
+    let still_gen2 = tracker.latest_at(OWNER, "gen-keep", 2, now + Duration::from_millis(10));
+    assert_eq!(still_gen2, gen2);
+}
