@@ -832,7 +832,7 @@ impl KernelRuntimeState {
                 let session_id = prepared.session_id.clone();
                 let target_agent_id = prepared.prompt.target_agent_id().to_string();
                 let attachment_id = prepared.prompt.source_attachment_id().to_string();
-                let has_active = owned
+                let mut has_active = owned
                     .prompt_state_owner
                     .active_prompt_for_agent(
                         &owned.session_store.get_session(&session_id)?,
@@ -846,12 +846,28 @@ impl KernelRuntimeState {
                 {
                     self.retire_stale_local_run_for_next_turn(&session_id, &target_agent_id, false)
                         .await?;
+                    has_active = owned
+                        .prompt_state_owner
+                        .active_prompt_for_agent(
+                            &owned.session_store.get_session(&session_id)?,
+                            &target_agent_id,
+                        )
+                        .is_some();
                 }
                 let has_run = owned
                     .provider_store
                     .get_run_for_agent(&session_id, &target_agent_id)
                     .is_some();
-                if !has_active && !has_run {
+                if has_active || has_run {
+                    authorize()?;
+                    if let Some(mut submission) = owned
+                        .submit_local_prepared_prompt_with_queue_policy(&prepared, allow_queue)?
+                    {
+                        self.finish_owned_prompt_submission(&mut submission, prepared.force_queue)
+                            .await?;
+                        return Ok(submission);
+                    }
+                } else {
                     let is_remote_agent = owned
                         .agent_store
                         .get_agent(&target_agent_id)?
