@@ -595,3 +595,27 @@ test('V5-D DisplayStream grants direct lease for steady 15fps WebGL motion (75ms
   if(prevRoot===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;else process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT=prevRoot;
  }
 });
+
+test('push_delivery rejecting an encoded video frame on !currentBinding invalidates the producer chain and clears encoder chainSequence',async()=>{
+ const encoder=new PortableEncoder();
+ const prevRoot=process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;
+ process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT='/tmp';
+ try{
+  const raw={width:320,height:180,
+   nativeEncode:async()=>({backend:'native-openh264',whole:true,revision:1,stripes:[{row:0,y:0,height:180,key:true,sequence:328}],packet:{name:'abcdef0123456789abcdef0123456789.json',length:64}})};
+  const encoded=await encoder.nativeEncode(raw,2_000_000,true,false);
+  assert.equal(encoder.chainSequence,328);
+  let producerInvalidated=0;
+  const stream=new DisplayStream({subscription_id:'s',tab_id:'t',generation:1,codec:'avc1.420033',bitrate:2_000_000,device_scale_factor:1,css_width:320,css_height:180,dependencies:true,stripes:false},
+   {encoder,wait:async()=>{}});
+  stream.producer={invalidate(){producerInvalidated++;},async close(){}};
+  try{
+   const out=await stream.frame({generation:1,document_id:'d',width:320,height:180,motion:true,push_delivery:true,serial:1,encoded},'d',0,async()=>true,()=>false);
+   assert.equal(out,null,'!currentBinding drops the unsent frame');
+   assert.equal(producerInvalidated,1,'discarded push video frame must invalidate producer so no orphaned P-frame ships');
+   assert.equal(encoder.chainSequence,undefined,'discarded native packet must clear encoder chainSequence');
+  }finally{await stream.close();}
+ }finally{
+  if(prevRoot===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;else process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT=prevRoot;
+ }
+});
