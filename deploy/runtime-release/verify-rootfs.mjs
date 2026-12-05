@@ -174,15 +174,23 @@ async function verifyBuilderAttestation(
     ["artifacts", "schemaVersion", "sourceCommit", "sourceTree", "target"],
     "builder attestation",
   )
-  // A release with the App artifact set attests its two App binaries after the runtime binaries.
+  // A release with the App artifact set attests its two App binaries after the runtime binaries,
+  // and a release with bundled display codecs attests its pinned FFmpeg libraries and LGPL notices.
   const attestsAppBinaries = verifiedArtifactDigests.has("chariox-app-package")
+  const codecNames = ["libavcodec.so.61", "libavutil.so.59", "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt"]
+  const codecCount = codecNames.filter((name) => verifiedArtifactDigests.has(name)).length
+  if (codecCount !== 0 && codecCount !== codecNames.length) {
+    fail("release manifest contains an incomplete display codec artifact set")
+  }
+  const attestsDisplayCodecs = codecCount === codecNames.length
+  const expectedCount = 3 + (attestsAppBinaries ? 2 : 0) + (attestsDisplayCodecs ? codecNames.length : 0)
   if (
     attestation.schemaVersion !== 1 ||
     attestation.sourceCommit !== manifest.sourceCommit ||
     attestation.sourceTree !== manifest.sourceTree ||
     attestation.target !== BUILD_TARGET ||
     !Array.isArray(attestation.artifacts) ||
-    attestation.artifacts.length !== (attestsAppBinaries ? 5 : 3)
+    attestation.artifacts.length !== expectedCount
   ) {
     fail("builder attestation source identity or target does not match the signed release")
   }
@@ -197,6 +205,7 @@ async function verifyBuilderAttestation(
       ["chariox-app-package", verifiedArtifactDigests.get("chariox-app-package")],
       ["chariox-app-wasm-worker", verifiedArtifactDigests.get("chariox-app-wasm-worker")],
     ] : []),
+    ...(attestsDisplayCodecs ? codecNames.map((name) => [name, verifiedArtifactDigests.get(name)]) : []),
   ]
   for (const [index, artifact] of attestation.artifacts.entries()) {
     validateObjectKeys(artifact, ["name", "sha256"], "builder attestation artifact")

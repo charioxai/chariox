@@ -96,7 +96,12 @@ jobs:
         if: matrix.platform == 'linux-x64'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libavcodec-dev libavutil-dev libyuv-dev libwebp-dev
+          sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm xz-utils
+      - name: Build pinned LGPL FFmpeg display codec libraries
+        if: matrix.platform == 'linux-x64'
+        run: |
+          CHARIOX_GLIBC_FLOOR=2.35 bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
+          echo "CHARIOX_NATIVE_DISPLAY_INCLUDE=$RUNNER_TEMP/display-codecs/include" >> "$GITHUB_ENV"
       - name: Build the kernel, relay and helpers
         env:
           CHARIOX_RELEASE_VERSION: ${{ env.VERSION }}
@@ -108,6 +113,10 @@ jobs:
           cargo build --release --locked ${{ matrix.kernel_features }} -p chariox-kernel -p chariox-relay -p chariox-app-package -p chariox-app-wasm-worker "${bins[@]/#/--bin=}"
           mkdir -p unsigned/bin
           cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker} unsigned/bin/
+          if [[ "${{ matrix.platform }}" == "linux-x64" ]]; then
+            mkdir -p unsigned/lib/chariox/display-codecs
+            cp "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" "$RUNNER_TEMP/display-codecs/lib/COPYING.LGPLv2.1" "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" unsigned/lib/chariox/display-codecs/
+          fi
       - name: Check the WASM App worker starts
         run: unsigned/bin/chariox-app-wasm-worker identity | grep -q "\"workerBuild\""
       - name: Check Linux kernel startup without display libraries
@@ -115,7 +124,7 @@ jobs:
         run: |
           label_lines="$(node scripts/lib/drill-docker-owner.mjs labels release-bundle "$$")"
           mapfile -t labels <<< "$label_lines"
-          docker run --rm "${labels[@]}" -v "$PWD/unsigned/bin:/bundle:ro" ubuntu:22.04 /bundle/chariox-kernel --help
+          docker run --rm "${labels[@]}" -v "$PWD/unsigned:/bundle:ro" ubuntu:22.04 /bundle/bin/chariox-kernel --help
       - name: Compile the CLI/TUI into one executable
         run: |
           pnpm install --frozen-lockfile

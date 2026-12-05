@@ -1774,6 +1774,41 @@ impl AttestedReleaseFixture {
         target: &str,
         app_case: Option<&str>,
     ) -> Self {
+        Self::with_extras(
+            label,
+            attestation_source_commit,
+            attestation_source_tree,
+            target,
+            app_case,
+            None,
+        )
+    }
+
+    fn with_codecs(
+        label: &str,
+        attestation_source_commit: &str,
+        attestation_source_tree: &str,
+        target: &str,
+        codec_case: &str,
+    ) -> Self {
+        Self::with_extras(
+            label,
+            attestation_source_commit,
+            attestation_source_tree,
+            target,
+            None,
+            Some(codec_case),
+        )
+    }
+
+    fn with_extras(
+        label: &str,
+        attestation_source_commit: &str,
+        attestation_source_tree: &str,
+        target: &str,
+        app_case: Option<&str>,
+        codec_case: Option<&str>,
+    ) -> Self {
         use std::os::unix::fs::symlink;
 
         let owner = crate::test_support::TestTempDir::new(&format!("release-evidence-{label}"));
@@ -1789,6 +1824,15 @@ impl AttestedReleaseFixture {
         let source_tree = "b".repeat(40);
         let app_package = b"verified App package";
         let app_worker = b"verified App worker";
+        let codec_entries: [(&str, &[u8]); 4] = [
+            ("libavcodec.so.61", b"verified libavcodec"),
+            ("libavutil.so.59", b"verified libavutil"),
+            (
+                "COPYING.LGPLv2.1",
+                b"GNU LESSER GENERAL PUBLIC LICENSE Version 2.1",
+            ),
+            ("FFMPEG-NOTICE.txt", b"FFmpeg 7.1.6 notice"),
+        ];
         let mut attestation = serde_json::json!({
             "schemaVersion": 1,
             "sourceCommit": attestation_source_commit,
@@ -1817,6 +1861,23 @@ impl AttestedReleaseFixture {
                 "wrong-name" => artifacts[4]["name"] = serde_json::json!("unknown-worker"),
                 "wrong-digest" => {
                     artifacts[4]["sha256"] = serde_json::json!(format!("sha256:{}", "c".repeat(64)))
+                }
+                _ => {}
+            }
+        }
+        if let Some(case) = codec_case {
+            let artifacts = attestation["artifacts"]
+                .as_array_mut()
+                .expect("artifact list");
+            for (name, bytes) in codec_entries {
+                artifacts.push(serde_json::json!({"name": name, "sha256": format!("sha256:{:x}", Sha256::digest(bytes))}));
+            }
+            match case {
+                "partial-attestation" => {
+                    artifacts.pop();
+                }
+                "wrong-digest" => {
+                    artifacts[3]["sha256"] = serde_json::json!(format!("sha256:{}", "e".repeat(64)))
                 }
                 _ => {}
             }
@@ -1887,6 +1948,29 @@ impl AttestedReleaseFixture {
                 );
             }
         }
+        if let Some(case) = codec_case {
+            let artifacts = manifest["artifacts"]
+                .as_array_mut()
+                .expect("manifest artifact list");
+            for (name, bytes) in codec_entries {
+                if case == "incomplete-libs" && name != "libavcodec.so.61" {
+                    continue;
+                }
+                if case == "missing-notice" && name == "FFMPEG-NOTICE.txt" {
+                    continue;
+                }
+                let installed_path = if case == "wrong-path" && name == "libavcodec.so.61" {
+                    format!("/usr/local/bin/{name}")
+                } else {
+                    format!("/usr/local/lib/chariox/display-codecs/{name}")
+                };
+                artifacts.push(serde_json::json!({
+                    "name": name,
+                    "path": installed_path,
+                    "sha256": format!("sha256:{:x}", Sha256::digest(bytes)),
+                }));
+            }
+        }
         let manifest = serde_json::to_vec(&manifest).expect("encode release manifest");
         let release_digest = format!("sha256:{:x}", Sha256::digest(&manifest));
         let release_name = release_digest
@@ -1914,6 +1998,20 @@ impl AttestedReleaseFixture {
                 app_worker,
             )
             .expect("write App worker");
+        }
+        if codec_case.is_some() {
+            let codec_dir = release_root.join("usr/local/lib/chariox/display-codecs");
+            fs::create_dir_all(&codec_dir).expect("create release codec directory");
+            for (name, bytes) in codec_entries {
+                fs::write(codec_dir.join(name), bytes).expect("write release codec artifact");
+            }
+            if codec_case == Some("wrong-path") {
+                fs::write(
+                    release_root.join("usr/local/bin/libavcodec.so.61"),
+                    codec_entries[0].1,
+                )
+                .expect("write misplaced codec artifact");
+            }
         }
         fs::write(
             release_chariox_root.join("build-attestation.json"),
@@ -2415,6 +2513,80 @@ fn managed_release_evidence_accepts_current_app_attestation() {
             );
         } else {
             assert!(result.is_err(), "invalid App attestation must fail: {case}");
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn managed_release_evidence_verifies_display_codec_attestation() {
+    for (case, expected_error) in [
+        ("valid", None),
+        (
+            "incomplete-libs",
+            Some("incomplete display codec artifact set"),
+        ),
+        (
+            "missing-notice",
+            Some("incomplete display codec artifact set"),
+        ),
+        ("wrong-path", Some("libavcodec.so.61 artifact is ambiguous")),
+        (
+            "wrong-digest",
+            Some("libavcodec.so.61 artifact does not match"),
+        ),
+        (
+            "tampered-codec",
+            Some("libavcodec.so.61 artifact digest does not match"),
+        ),
+        (
+            "partial-attestation",
+            Some("source identity or target is invalid"),
+        ),
+    ] {
+        let fixture = AttestedReleaseFixture::with_codecs(
+            case,
+            &"a".repeat(40),
+            &"b".repeat(40),
+            "x86_64-unknown-linux-gnu",
+            case,
+        );
+        let trusted_builder = fixture.root.join("trusted-builder-public-key");
+        fs::copy(
+            fixture
+                .release_root
+                .join("usr/lib/chariox/builder-public-key"),
+            &trusted_builder,
+        )
+        .expect("install independent builder pin");
+        if case == "tampered-codec" {
+            fs::write(
+                fixture
+                    .release_root
+                    .join("usr/local/lib/chariox/display-codecs/libavcodec.so.61"),
+                "tampered",
+            )
+            .expect("tamper bundled codec library");
+        }
+        let result = super::release::verify_release_evidence(
+            &fixture.config.manifest_path,
+            &fixture.config.signature_path,
+            &fixture.config.public_key_path,
+            &fixture.release_digest,
+            &fixture.config.kernel_binary,
+            Some(&trusted_builder),
+        );
+        if let Some(fragment) = expected_error {
+            let error = result.expect_err(&format!("invalid codec attestation must fail: {case}"));
+            assert!(
+                error.to_string().contains(fragment),
+                "case {case}: expected '{fragment}' in '{error}'"
+            );
+        } else {
+            assert!(
+                result.is_ok(),
+                "complete display codec and LGPL notice release must verify: {result:?}"
+            );
         }
     }
 }

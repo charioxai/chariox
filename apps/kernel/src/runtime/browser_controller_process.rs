@@ -339,6 +339,7 @@ impl BrowserControllerProcessStdioBackend {
                 "CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER",
                 "CHARIOX_BROWSER_DISPLAY_OPENH264_ADAPTER",
                 "CHARIOX_BROWSER_DISPLAY_OPENH264",
+                "CHARIOX_BROWSER_DISPLAY_CODEC_DIR",
                 "CHARIOX_BROWSER_DISPLAY_LIBYUV",
                 "CHARIOX_BROWSER_DISPLAY_STRIPE_WORKERS",
             ] {

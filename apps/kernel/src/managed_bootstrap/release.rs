@@ -286,6 +286,22 @@ pub(super) fn verify_release_evidence(
             "release manifest contains an incomplete App artifact set",
         ));
     }
+    let codec_names = [
+        "libavcodec.so.61",
+        "libavutil.so.59",
+        "COPYING.LGPLv2.1",
+        "FFMPEG-NOTICE.txt",
+    ];
+    let codec_count = manifest
+        .artifacts
+        .iter()
+        .filter(|artifact| codec_names.contains(&artifact.name.as_str()))
+        .count();
+    if codec_count != 0 && codec_count != codec_names.len() {
+        return Err(release_error(
+            "release manifest contains an incomplete display codec artifact set",
+        ));
+    }
     let mut expected_names = vec![
         "chariox-kernel",
         "chariox-managed-bootstrap",
@@ -300,6 +316,9 @@ pub(super) fn verify_release_evidence(
         .any(|artifact| artifact.name == "chariox")
     {
         expected_names.push("chariox");
+    }
+    if codec_count == codec_names.len() {
+        expected_names.extend(codec_names);
     }
     if attestation.schema_version != 1
         || !is_git_object_id(&attestation.source_commit)
@@ -353,10 +372,15 @@ pub(super) fn verify_release_evidence(
         ));
     }
     for artifact in &attestation.artifacts[3..] {
+        let installed_path = if codec_names.contains(&artifact.name.as_str()) {
+            format!("/usr/local/lib/chariox/display-codecs/{}", artifact.name)
+        } else {
+            format!("/usr/local/bin/{}", artifact.name)
+        };
         let path = read_pinned_release_artifact(
             &manifest,
             &artifact.name,
-            &format!("/usr/local/bin/{}", artifact.name),
+            &installed_path,
             &active_release_path,
         )?;
         if digest_regular_file(&path)? != artifact.sha256 {

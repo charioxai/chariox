@@ -1,0 +1,14 @@
+{
+  "schema": "chariox.display-codecs-ffmpeg.v1",
+  "version": "7.1.6",
+  "license": "LGPL-2.1-or-later",
+  "url": "https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz",
+  "sha256": "d1406dea139dba8b99409d78222272fe25fe30cc5dad7e11c70874f45e4ed17f",
+  "libavcodec_major": 61,
+  "libavutil_major": 59,
+  "libraries": [
+    "libavcodec.so.61",
+    "libavutil.so.59"
+  ],
+  "notes": "Minimal LGPL-clean H.264 decoder only (no --enable-gpl, no --enable-nonfree, no libx264, no host libva/libdrm DT_NEEDED). Linked with DT_RPATH=$ORIGIN so libavcodec always resolves its bundled sibling libavutil."
+}
