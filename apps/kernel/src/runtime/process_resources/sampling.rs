@@ -1247,23 +1247,30 @@ pub(super) mod table_failure {
 
 #[cfg(test)]
 pub(super) mod table_failure {
-    static ERRNO: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
+    static ERRNO: std::sync::Mutex<std::collections::BTreeMap<u32, (i32, usize)>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
 
     pub(super) fn injected(root: u32) -> Option<i32> {
-        ERRNO
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&root)
-            .copied()
+        let mut faults = ERRNO.lock().unwrap_or_else(|e| e.into_inner());
+        let (errno, hits) = faults.get_mut(&root)?;
+        *hits += 1;
+        Some(*errno)
     }
 
     pub(in crate::runtime::process_resources) fn set(root: u32, errno: Option<i32>) {
         let mut faults = ERRNO.lock().unwrap_or_else(|e| e.into_inner());
         match errno {
-            Some(errno) => faults.insert(root, errno),
+            Some(errno) => faults.insert(root, (errno, 0)),
             None => faults.remove(&root),
         };
+    }
+
+    pub(in crate::runtime::process_resources) fn hits(root: u32) -> usize {
+        ERRNO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&root)
+            .map_or(0, |(_, hits)| *hits)
     }
 }
 

@@ -173,6 +173,9 @@ const MIB: u64 = 1024 * 1024;
 /// A kernel short of descriptors for long says so once per this interval.
 const SHORT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const INTERVAL: Duration = Duration::from_millis(250);
+/// Minimum span between two samples before dividing resident or write growth
+/// by elapsed time, preventing control wakeups from amplifying a single chunk.
+const RATE_MIN_MS: u64 = 100;
 
 #[cfg(unix)]
 pub(crate) fn validate_executable(
@@ -498,7 +501,7 @@ impl PreparedDomain {
         let mut windows = std::collections::BTreeMap::<u32, growth_window::Window>::new();
         let worker = std::thread::Builder::new()
             .name("chariox-process-resources".into())
-            .spawn(move || loop {
+            .spawn(move || 'watch: loop {
                 let ended = match tree.sample() {
                     Ok(samples) => {
                 // A job that left soon after its parent may not be observed yet;
@@ -553,18 +556,22 @@ impl PreparedDomain {
                         // A runaway slowed by the pressure brake is still the
                         // runaway: its rate decays by half per new sample.
                         let (growth, write_growth) = match previous.get(&pid) {
-                            Some(before) if sampled_at > before.at => (
-                                rate(resident, before.resident, before.at, before.growth),
-                                rate(writes, before.writes, before.at, before.write_growth),
-                            ),
+                            Some(before) if sampled_at.saturating_sub(before.at) >= RATE_MIN_MS => {
+                                (
+                                    rate(resident, before.resident, before.at, before.growth),
+                                    rate(writes, before.writes, before.at, before.write_growth),
+                                )
+                            }
                             Some(before) => (before.growth, before.write_growth),
                             None => (inherited_growth(&samples, &pids, &last_resident, sampled_at), 0),
                         };
                         let measured = match previous.get(&pid) {
-                            Some(before) if sampled_at > before.at => Some(
-                                resident.saturating_sub(before.resident).saturating_mul(1000)
-                                    / (sampled_at - before.at),
-                            ),
+                            Some(before) if sampled_at.saturating_sub(before.at) >= RATE_MIN_MS => {
+                                Some(
+                                    resident.saturating_sub(before.resident).saturating_mul(1000)
+                                        / (sampled_at - before.at),
+                                )
+                            }
                             Some(_) => None,
                             None => Some(growth),
                         };
@@ -609,19 +616,23 @@ impl PreparedDomain {
                 write_growth_cache.retain(|pid, _| commands.iter().any(|command| command.pid == *pid));
                 write_windows.retain(|pid, _| commands.iter().any(|command| command.pid == *pid));
                 windows.retain(|pid, _| commands.iter().any(|command| command.effective == *pid));
-                last_resident = (
-                    sampled_at,
-                    samples
-                        .iter()
-                        .map(|sample| (sample.pid, sample.resident_set_bytes))
-                        .collect(),
-                );
+                if sampled_at.saturating_sub(last_resident.0) >= RATE_MIN_MS
+                    || last_resident.0 == 0
+                {
+                    last_resident = (
+                        sampled_at,
+                        samples
+                            .iter()
+                            .map(|sample| (sample.pid, sample.resident_set_bytes))
+                            .collect(),
+                    );
+                }
                 previous = commands
                     .iter()
                     .map(|command| {
                         let rates = previous
                             .get(&command.pid)
-                            .filter(|before| before.at >= sampled_at)
+                            .filter(|before| sampled_at.saturating_sub(before.at) < RATE_MIN_MS)
                             .copied()
                             .unwrap_or(Rates {
                                 at: sampled_at,
@@ -697,13 +708,21 @@ impl PreparedDomain {
                 if ended {
                     break;
                 }
-                match stopped.recv_timeout(INTERVAL) {
-                    #[cfg(test)]
-                    Ok(WatchCommand::PauseSampling { reply, resume }) => {
-                        let _ = reply.send(Ok(Vec::new()));
-                        let _ = resume.recv();
-                    }
-                    Ok(WatchCommand::Release) => released = true,
+                // Keep the normal sampling cadence when handling control
+                // commands (e.g. Apply resuming a paused command) so a
+                // millisecond-later sample cannot spike measured_growth.
+                let next_sample = std::time::Instant::now() + INTERVAL;
+                loop {
+                    let remaining =
+                        next_sample.saturating_duration_since(std::time::Instant::now());
+                    match stopped.recv_timeout(remaining) {
+                        #[cfg(test)]
+                        Ok(WatchCommand::PauseSampling { reply, resume }) => {
+                            let _ = reply.send(Ok(Vec::new()));
+                            let _ = resume.recv();
+                            break;
+                        }
+                        Ok(WatchCommand::Release) => released = true,
                     Ok(WatchCommand::MemoryStop {
                         pid,
                         limit_bytes,
@@ -855,10 +874,11 @@ impl PreparedDomain {
                         drop(admission::release_unprotected(std::slice::from_ref(&watched), protection.memory, true, protection.disk));
                         admit(&tree, &watched);
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
                     _ => {
                         tree.terminate();
-                        break;
+                        break 'watch;
+                    }
                     }
                 }
             })?;
@@ -926,7 +946,7 @@ fn inherited_growth(
     (at, resident): &(u64, std::collections::BTreeMap<u32, u64>),
     sampled_at: u64,
 ) -> u64 {
-    if sampled_at <= *at {
+    if sampled_at.saturating_sub(*at) < RATE_MIN_MS {
         return 0;
     }
     let (now, before) = samples
