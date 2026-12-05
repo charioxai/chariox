@@ -1,6 +1,6 @@
 //! MP-08 / MP-10 / MP-11 A07: write-ahead exclusive owner claims.
 use super::*;
-pub(super) struct HandoffClaimGuard {
+pub(crate) struct HandoffClaimGuard {
     claims: Arc<std::sync::Mutex<BTreeSet<String>>>,
     id: String,
 }

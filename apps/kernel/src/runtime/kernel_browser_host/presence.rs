@@ -94,6 +94,7 @@ impl KernelBrowserHost {
             epoch: fence.clone(),
             cancellation: fence,
             terminal_lifetime: None,
+            handoff_reserved: None,
         })
     }
     /// The fence the next call of this agent runs under.

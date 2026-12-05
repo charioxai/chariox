@@ -1026,3 +1026,300 @@ done
         })
     });
 }
+
+#[test]
+fn agent_open_skips_tabs_with_pending_or_claimed_owner_handoff() {
+    run_test(|| {
+        Box::pin(async {
+            let workspace = crate::test_support::TestWorktree::new("row755-handoff-reuse");
+            let mut config = DaemonConfig::for_tests();
+            config.room_agent_tools = true;
+            let mut app = DaemonApp::bootstrap(config).unwrap();
+            let (session, agent_a) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(workspace.session_request())
+                .unwrap();
+            let token_a = launch_test_provider(
+                &mut app,
+                session.id(),
+                agent_a.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+            )
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_string();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+            let root = std::env::temp_dir().join(format!(
+                "chariox-row755-handoff-{:032x}",
+                rand::random::<u128>()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let script = root.join("stateful-controller.sh");
+            std::fs::write(
+                &script,
+                r##"set -eu
+root=$1
+mkdir -p "$root/tabs"
+if [ ! -f "$root/order" ]; then
+  printf 'host-tab-owner\n' > "$root/order"
+  printf 'https://mail.example/|doc-owner\n' > "$root/tabs/host-tab-owner"
+  printf '0\n' > "$root/seq"
+fi
+next_seq() {
+  n=$(cat "$root/seq")
+  n=$((n + 1))
+  printf '%s\n' "$n" > "$root/seq"
+  printf '%s' "$n"
+}
+tabs_json() {
+  out=""
+  while IFS= read -r tid; do
+    [ -n "$tid" ] || continue
+    [ -f "$root/tabs/$tid" ] || continue
+    line=$(cat "$root/tabs/$tid")
+    url=${line%%|*}
+    doc=${line#*|}
+    item=$(printf '{"tab_id":"%s","document_id":"%s","url":"%s"}' "$tid" "$doc" "$url")
+    if [ -n "$out" ]; then out="$out,$item"; else out="$item"; fi
+  done < "$root/order"
+  printf '[%s]' "$out"
+}
+field() {
+  rest=${1##*\"$2\":\"}
+  if [ "$rest" = "$1" ]; then printf ''; else printf '%s' "${rest%%\"*}"; fi
+}
+while IFS= read -r request; do
+  printf '%s\n' "$request" >> "$root/requests.log"
+  id=${request#*:}; id=${id%%,*}
+  case "$request" in
+    *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+    *'"method":"host.protect"'*|*'"method":"host.downloads.cleanup"'*|*'"method":"host.browser.retire_input"'*|*'"method":"host.revoke_subscriptions"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+    *'"op":"start"'*|*'"op":"state"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s}}\n' "$id" "$(tabs_json)" ;;
+    *'"op":"open"'*)
+      url=$(field "$request" url)
+      n=$(next_seq)
+      tid="host-tab-$n"
+      printf '%s\n' "$tid" >> "$root/order"
+      printf '%s|doc-%s\n' "$url" "$n" > "$root/tabs/$tid"
+      printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"%s","tabs":%s}}\n' "$id" "$tid" "$(tabs_json)" ;;
+    *'"op":"navigate"'*)
+      tid=$(field "$request" tab_id)
+      url=$(field "$request" url)
+      n=$(next_seq)
+      printf '%s|doc-nav-%s\n' "$url" "$n" > "$root/tabs/$tid"
+      printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s}}\n' "$id" "$(tabs_json)" ;;
+    *'"op":"close"'*)
+      tid=$(field "$request" tab_id)
+      rm -f "$root/tabs/$tid"
+      grep -vx "$tid" "$root/order" > "$root/order.tmp" || true
+      mv "$root/order.tmp" "$root/order"
+      printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s}}\n' "$id" "$(tabs_json)" ;;
+    *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+  esac
+done
+"##,
+            )
+            .unwrap();
+            let owner = agent_a.owner_user_id().to_string();
+            let runtime_state = router.runtime_state();
+            let host = runtime_state.kernel_browser_host_for_test();
+            host.install_fixture_backend(&owner, &script, &root);
+            host.protected_request(
+                &owner,
+                None,
+                "host.browser",
+                json!({"op":"start"}),
+                json!({"unknown":false,"values":[],"targets":[]}),
+            )
+            .unwrap();
+            tool_named(&router, &token_a, "chariox.load_kernel_browser", json!({}))
+                .await
+                .unwrap();
+
+            let make_handoff = |tab_id: &str| crate::session::RuntimeHandoff {
+                kind: crate::session::HandoffKind::Click,
+                reason: crate::session::HandoffReason::HumanVerification,
+                agent_id: agent_a.id().to_string(),
+                task_id: "task-row755".into(),
+                obligation_id: format!("obligation-{:016x}", rand::random::<u64>()),
+                explanation: "Complete human verification".into(),
+                target: crate::session::HandoffTarget {
+                    tab_id: tab_id.into(),
+                    generation: 1,
+                    document_id: "doc-1".into(),
+                    node_ref: "backend:7".into(),
+                    origin: "https://site.example".into(),
+                    path: "/verify".into(),
+                    label: "Continue".into(),
+                },
+                change: vec![],
+                expires_at_ms: crate::session::unix_epoch_ms() + 900_000,
+                save_to_vault_offered: false,
+            };
+
+            // 1. Agent opens its first tab (host-tab-1) and registers a PENDING owner hand-off on it.
+            let first = tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"open","url":"https://site.example/verify"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            let handoff_tab = first["tab_id"].as_str().unwrap().to_string();
+            assert_eq!(handoff_tab, "host-tab-1");
+
+            let handoff_id = runtime_state
+                .register_handoff_for_test(session.id(), &owner, make_handoff(&handoff_tab))
+                .await;
+
+            // Agent calls `open` without `new_tab`: must NOT reuse/navigate the pending hand-off tab;
+            // since it owns no other tab, it must open a fresh tab instead.
+            let second = tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"open","url":"https://docs.example/a"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            let free_tab = second["tab_id"].as_str().unwrap().to_string();
+            assert_ne!(
+                free_tab, handoff_tab,
+                "open without new_tab must not reuse a tab with a pending owner hand-off"
+            );
+            assert!(
+                host_requests(&root, "navigate").is_empty(),
+                "pending hand-off tab must never be navigated by open reuse"
+            );
+
+            // 2. Owner CLAIMS the hand-off (in-flight). `pending_handoff_tabs` no longer lists
+            // handoff_tab, yet MP-11 A07 still reserves it while the claim guard is held.
+            let claim_guard =
+                runtime_state.claim_handoff_for_test(session.id(), &handoff_id, &owner);
+            assert!(
+                !runtime_state
+                    .pending_handoff_tabs_for_test(&owner)
+                    .contains(&handoff_tab),
+                "claimed hand-off leaves pending_handoff_tabs"
+            );
+
+            // Make handoff_tab the agent's ONLY tab by closing free_tab, then call `open` without
+            // `new_tab`: must STILL skip the claimed hand-off tab and open a new tab.
+            tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"close","tab_id":free_tab,"generation":1}}),
+            )
+            .await
+            .unwrap();
+            let during_claim = tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"open","url":"https://docs.example/during-claim"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            let claim_fallback_tab = during_claim["tab_id"].as_str().unwrap().to_string();
+            assert_ne!(
+                claim_fallback_tab, handoff_tab,
+                "open without new_tab must not reuse a tab with a claimed owner hand-off"
+            );
+            assert!(
+                host_requests(&root, "navigate").is_empty(),
+                "claimed hand-off tab must never be navigated by open reuse"
+            );
+
+            // 3. With a pending hand-off on the agent's LATEST tab (claim_fallback_tab) and
+            // handoff_tab unreserved, open falls back to handoff_tab.
+            drop(claim_guard);
+            let _latest_handoff_id = runtime_state
+                .register_handoff_for_test(session.id(), &owner, make_handoff(&claim_fallback_tab))
+                .await;
+            let fallback = tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"open","url":"https://site.example/fallback"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            assert_eq!(
+                fallback["tab_id"], handoff_tab,
+                "when the latest tab has a pending hand-off, open falls back to another unreserved agent tab"
+            );
+
+            // 4. Now handoff_tab is the agent's LATEST tab. Open a second unreserved tab, make
+            // handoff_tab latest again, then register & CLAIM a hand-off on handoff_tab: open
+            // without new_tab must skip the claimed latest tab and fall back to the unreserved tab.
+            let unreserved_open = tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"open","url":"https://site.example/spare","new_tab":true}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            let spare_tab = unreserved_open["tab_id"].as_str().unwrap().to_string();
+            tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"navigate","tab_id":handoff_tab,"generation":1,"url":"https://site.example/before-claim"}}),
+            )
+            .await
+            .unwrap();
+            let claimed_latest_id = runtime_state
+                .register_handoff_for_test(session.id(), &owner, make_handoff(&handoff_tab))
+                .await;
+            let claimed_latest_guard =
+                runtime_state.claim_handoff_for_test(session.id(), &claimed_latest_id, &owner);
+            assert!(
+                !runtime_state
+                    .pending_handoff_tabs_for_test(&owner)
+                    .contains(&handoff_tab),
+                "claimed latest hand-off leaves pending_handoff_tabs"
+            );
+            let fallback_during_claim = tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"open","url":"https://site.example/fallback-claim"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            assert_eq!(
+                fallback_during_claim["tab_id"], spare_tab,
+                "when the latest tab has a claimed hand-off, open falls back to another unreserved agent tab"
+            );
+            drop(claimed_latest_guard);
+
+            // Verify both reserved tabs were never mutated while reserved.
+            let final_state = tool(&router, &token_a, json!({"command":{"op":"state"}}))
+                .await
+                .unwrap()
+                .payload;
+            let tabs = final_state["tabs"].as_array().unwrap();
+            let preserved_pending = tabs
+                .iter()
+                .find(|tab| tab["tab_id"] == claim_fallback_tab)
+                .unwrap();
+            assert_eq!(
+                preserved_pending["url"],
+                "https://docs.example/during-claim"
+            );
+            let preserved_claimed = tabs
+                .iter()
+                .find(|tab| tab["tab_id"] == handoff_tab)
+                .unwrap();
+            assert_eq!(
+                preserved_claimed["url"],
+                "https://site.example/before-claim"
+            );
+
+            router.runtime_state().shutdown_cleanup().await.unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+        })
+    });
+}

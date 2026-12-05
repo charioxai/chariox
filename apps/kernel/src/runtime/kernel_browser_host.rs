@@ -5,8 +5,8 @@ use super::browser_controller_process::{
     BrowserCancellation, BrowserControllerProcessBackend, BrowserControllerProcessStdioBackend,
     RetireLane,
 };
-use super::kernel_browser_actors::KernelBrowserActors;
 pub(crate) use super::kernel_browser_actors::KernelBrowserDocumentBinding;
+use super::kernel_browser_actors::{HandoffTabReservation, KernelBrowserActors};
 use crate::session::{
     EnvironmentActionTerminal, EnvironmentActor, EnvironmentActorKind, TakeoverOutcome,
 };
@@ -65,6 +65,7 @@ pub(crate) struct KernelBrowserAdmission {
     cancellation: Arc<BrowserCancellation>,
     terminal_lifetime: Option<crate::runtime::command::TerminalLifetime>,
     capability: KernelBrowserCapability,
+    handoff_reserved: Option<Arc<dyn Fn() -> HandoffTabReservation + Send + Sync>>,
 }
 
 /// The run fence an asynchronous App call retains: it is cancelled when the agent's run ends.
@@ -127,6 +128,14 @@ impl KernelBrowserAdmission {
             self.epoch.clone(),
             move || !previous.requested() && authority(),
         ));
+        self
+    }
+
+    pub(crate) fn with_handoff_reserved(
+        mut self,
+        reserved: impl Fn() -> HandoffTabReservation + Send + Sync + 'static,
+    ) -> Self {
+        self.handoff_reserved = Some(Arc::new(reserved));
         self
     }
 }
@@ -393,6 +402,7 @@ impl KernelBrowserHost {
             cancellation: Arc::new(BrowserCancellation::for_authority(epoch, move || {
                 lifetime.is_live()
             })),
+            handoff_reserved: None,
         }
     }
 
@@ -778,12 +788,26 @@ impl KernelBrowserHost {
             } else {
                 false
             };
+            let fresh_handoff_reserved = if method == "host.browser"
+                && params["op"] == "open"
+                && admission.is_some_and(|admission| admission.is_agent())
+                && !new_tab
+            {
+                admission
+                    .and_then(|admission| admission.handoff_reserved.as_ref())
+                    .map(|reserved| reserved())
+            } else {
+                None
+            };
             let (id, cancellation) = {
                 // Disconnect/focus retirement takes the same model lock. Either
                 // it removes a registered actor or this check prevents late registration.
                 let mut ledger = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
                 if admission.is_some_and(|admission| admission.revoked_in_actor_lock()) {
                     return Err("MP-11: browser authority revoked".into());
+                }
+                if let Some(reserved) = fresh_handoff_reserved {
+                    ledger.set_handoff_reserved(reserved);
                 }
                 // Row 755: stay in one tab for a task. When an agent calls `open` without
                 // `new_tab: true` and already owns a live non-taken-over tab, navigate that tab
@@ -817,9 +841,15 @@ impl KernelBrowserHost {
         let cancellation = match (&action, admission) {
             (Some(action), Some(admission)) => {
                 let authority = admission.cancellation.clone();
+                let reused_fence = reused_tab.clone().zip(admission.handoff_reserved.clone());
                 Some(Arc::new(BrowserCancellation::for_authority(
                     action.cancellation.clone(),
-                    move || !authority.requested(),
+                    move || {
+                        !authority.requested()
+                            && reused_fence
+                                .as_ref()
+                                .is_none_or(|(tab, reserved)| !reserved().blocks(tab))
+                    },
                 )))
             }
             (Some(action), None) => Some(action.cancellation.clone()),
@@ -1018,6 +1048,14 @@ impl KernelBrowserHost {
         if let Ok(model) = self.actor_model(user) {
             if let Ok(mut model) = model.lock() {
                 model.set_attention(tabs);
+            }
+        }
+    }
+    /// MP-11 A07: Tabs reserved by pending or in-flight claimed owner hand-offs.
+    pub(crate) fn set_handoff_reserved(&self, user: &str, reserved: HandoffTabReservation) {
+        if let Ok(model) = self.actor_model(user) {
+            if let Ok(mut model) = model.lock() {
+                model.set_handoff_reserved(reserved);
             }
         }
     }
