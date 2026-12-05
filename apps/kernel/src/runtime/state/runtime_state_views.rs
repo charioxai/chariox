@@ -182,26 +182,34 @@ impl KernelRuntimeState {
         unread_for_user_id: Option<&str>,
         now_ms: u64,
     ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
-        self.agent_activity_projected(session, unread_for_user_id, now_ms, &|| {
-            self.session_processes(session.id())
-        })
+        let processes = self.session_processes(session.id());
+        self.agent_activity_projected(session, unread_for_user_id, now_ms, &processes)
+    }
+
+    /// What the agent tree reads of a Room's agents using an already-read process snapshot.
+    pub(crate) fn agent_activity_for_tree_with_processes(
+        &self,
+        session: &crate::session::RuntimeSession,
+        processes: &[crate::runtime::process_resources::SessionProcess],
+    ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
+        self.agent_activity_projected(session, None, crate::session::unix_epoch_ms(), processes)
     }
 
     /// What the agent tree reads of a Room's agents, including held/paused commands from the
     /// process registry and queued jobs. The wake scheduler passes `nonblocking_processes = true`
-    /// so tree publication never waits on the process registry lock.
+    /// so tree publication never waits on the process registry, provider store, or terminal locks;
+    /// returns `None` on contention so the caller skips publication.
     pub(crate) fn agent_activity_for_tree(
         &self,
         session: &crate::session::RuntimeSession,
         nonblocking_processes: bool,
-    ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
-        self.agent_activity_projected(session, None, crate::session::unix_epoch_ms(), &|| {
-            if nonblocking_processes {
-                self.session_processes_nonblocking(session.id())
-            } else {
-                self.session_processes(session.id())
-            }
-        })
+    ) -> Option<BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity>> {
+        let processes = if nonblocking_processes {
+            self.session_processes_nonblocking(session.id())?
+        } else {
+            self.session_processes(session.id())
+        };
+        Some(self.agent_activity_for_tree_with_processes(session, &processes))
     }
 
     fn agent_activity_projected(
@@ -209,7 +217,7 @@ impl KernelRuntimeState {
         session: &crate::session::RuntimeSession,
         unread_for_user_id: Option<&str>,
         now_ms: u64,
-        processes: &dyn Fn() -> Vec<crate::runtime::process_resources::SessionProcess>,
+        processes: &[crate::runtime::process_resources::SessionProcess],
     ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
         let prompt_activity = self.owned.prompt_activity.read();
         let active_turns = self.owned.active_turns.snapshot();
@@ -245,7 +253,7 @@ impl KernelRuntimeState {
             .project_external_observed_activity(session.id(), &mut activity);
         crate::runtime::projection::annotate_waits(
             &mut activity,
-            &processes(),
+            processes,
             &crate::runtime::projection::YieldedSources::of_room(
                 &self.owned.durable_state_store,
                 session.id(),

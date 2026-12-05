@@ -668,14 +668,13 @@ impl KernelRuntimeState {
     pub(crate) fn session_processes_nonblocking(
         &self,
         session_id: &str,
-    ) -> Vec<crate::runtime::process_resources::SessionProcess> {
+    ) -> Option<Vec<crate::runtime::process_resources::SessionProcess>> {
         let mut rows = crate::runtime::process_resources::try_for_session(
             session_id,
             &self.owned.provider_store,
-            &self.owned.room_terminals,
-        );
+        )?;
         rows.extend(self.queued_job_processes(session_id));
-        rows
+        Some(rows)
     }
 
     fn session_snapshot_projection_for_user(

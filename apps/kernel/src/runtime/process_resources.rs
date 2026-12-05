@@ -12,7 +12,9 @@ mod growth_window;
 use control::WatchCommand;
 pub(crate) use control::{end_owner, outside_ended_for_key, start_now_for_key, stop_for_key};
 #[cfg(test)]
-pub(crate) use control::{hold_registry_for_test, pause_sampling_for_key, stop_released};
+pub(crate) use control::{
+    hold_registry_for_test, pause_sampling_for_key, register_paused_process_for_test, stop_released,
+};
 pub use control::{ProcessControlOutcome, ProcessControlResult, ProcessControlTarget};
 pub(crate) use handover::{adopt_released, hand_over_released, ReleasedJobs};
 
