@@ -20,6 +20,7 @@ pub enum RequiredFeature {
     CredentialedHttp,
     EventRouting,
     Workspace,
+    Voice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +123,9 @@ impl ManifestV2 {
         }
         if self.capabilities.workspace.is_some() {
             features.push(RequiredFeature::Workspace);
+        }
+        if !self.capabilities.voice.is_empty() {
+            features.push(RequiredFeature::Voice);
         }
         features.sort_unstable();
         features

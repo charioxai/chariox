@@ -2,6 +2,11 @@ import type { AppInstallPrompt } from "@chariox/kernel-client/kernel-types"
 
 const OPERATION_VERB: Record<AppInstallPrompt["operation"], string> = { install: "Install", update: "Update", reinstall: "Reinstall" }
 const ASSET_VERB: Record<string, string> = { read: "Read", write: "Change", run: "Run" }
+const VOICE_ACCESS_LABEL: Record<string, string> = {
+  listen: "Listen to your voice (speech-to-text)",
+  speak: "Speak aloud (text-to-speech)",
+  duplex: "Use live two-way voice (duplex)",
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 const isText = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0
@@ -24,6 +29,9 @@ export function appInstallSummary(install: AppInstallPrompt): { readonly action:
   }
   for (const connection of Array.isArray(capabilities["connections"]) ? capabilities["connections"] : []) {
     if (isRecord(connection) && isText(connection["generator"])) access.push(`Use ${connection["generator"]}: ${strings(connection["actions"]).join(", ")}`)
+  }
+  for (const mode of strings(capabilities["voice"])) {
+    access.push(VOICE_ACCESS_LABEL[mode] ?? `Use voice (${mode})`)
   }
   return {
     action: OPERATION_VERB[install.operation],
