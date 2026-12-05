@@ -80,12 +80,69 @@ fn install_next_program(installed: &Path, corruption: Corruption) {
     );
     let mut wrapper = String::from("#!/bin/sh\nif [ -n \"$CHARIOX_HANDOVER\" ]; then\n:\n");
     if corruption == Corruption::WholeDocument {
-        // A format no release writes: the whole document is refused.
-        wrapper.push_str(
-            "python3 - \"$CHARIOX_HANDOVER\" <<'PY'\nimport json, sys\npath = sys.argv[1]\n\
-             document = json.load(open(path))\ndocument['format'] = 99\n\
-             json.dump(document, open(path, 'w'))\nPY\n",
-        );
+        // Capture the pre-corruption handover and its inherited descriptor targets before
+        // forcing a whole-document refusal so the test can verify every workload and fd ended.
+        let captured = installed.with_file_name("whole-document-handover.json");
+        let captured_fds = installed.with_file_name("whole-document-fds.json");
+        let helper = installed.with_file_name("whole-document-corrupt.py");
+        std::fs::write(
+            &helper,
+            r#"import json, os, sys
+path, out_doc, out_fds = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path) as fh:
+    document = json.load(fh)
+with open(out_doc, "w") as fh:
+    json.dump(document, fh)
+fds = []
+for key in ("credentials_fd", "vault_fd"):
+    if isinstance(document.get(key), int):
+        fds.append(document[key])
+for part in document.get("terminals", []):
+    master = (part.get("pty") or {}).get("master_fd")
+    if isinstance(master, int):
+        fds.append(master)
+for part in document.get("providers", []):
+    claude = part.get("process", {}).get("claude")
+    if isinstance(claude, dict):
+        for k in ("stdin", "stdout", "stderr"):
+            if isinstance(claude.get(k), int):
+                fds.append(claude[k])
+    codex = part.get("process", {}).get("codex")
+    if isinstance(codex, dict):
+        for v in (
+            codex.get("pty", {}).get("master_fd"),
+            codex.get("turn", {}).get("connection"),
+        ):
+            if isinstance(v, int):
+                fds.append(v)
+def fd_target(fd):
+    target = os.readlink(f"/proc/self/fd/{fd}")
+    if target == "/dev/ptmx":
+        with open(f"/proc/self/fdinfo/{fd}") as info:
+            for line in info:
+                if line.startswith("tty-index:"):
+                    return f"{target}#tty-index={line.split(':', 1)[1].strip()}"
+    return target
+targets = {}
+for fd in fds:
+    try:
+        targets[str(fd)] = fd_target(fd)
+    except OSError:
+        pass
+with open(out_fds, "w") as fh:
+    json.dump(targets, fh)
+document["format"] = 99
+with open(path, "w") as fh:
+    json.dump(document, fh)
+"#,
+        )
+        .unwrap();
+        wrapper.push_str(&format!(
+            "python3 {} \"$CHARIOX_HANDOVER\" {} {}\n",
+            helper.display(),
+            captured.display(),
+            captured_fds.display(),
+        ));
     }
     if corruption == Corruption::CodexPart {
         wrapper.push_str(
@@ -2496,6 +2553,88 @@ fn codex_turn_across_a_hot_reload(
             }) {
                 assert!(Instant::now() < deadline, "no reason was logged for the handover");
                 tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let captured: Value = serde_json::from_str(
+                &std::fs::read_to_string(installed.with_file_name("whole-document-handover.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+            let provider_pids: Vec<i32> = captured["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|part| {
+                    part.pointer("/process/claude/pid")
+                        .or_else(|| part.pointer("/process/codex/pty/pid"))
+                        .and_then(Value::as_i64)
+                        .map(|p| p as i32)
+                })
+                .collect();
+            assert!(
+                provider_pids.len() >= 2,
+                "expected both Claude and Codex in the captured handover: {captured}"
+            );
+            for old_pid in provider_pids {
+                let dead_deadline = Instant::now() + Duration::from_secs(10);
+                while unsafe { libc::kill(old_pid, 0) } == 0 {
+                    assert!(
+                        Instant::now() < dead_deadline,
+                        "old provider process {old_pid} kept running after whole-document fallback"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let captured_fds: serde_json::Map<String, Value> = serde_json::from_str(
+                    &std::fs::read_to_string(installed.with_file_name("whole-document-fds.json"))
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    captured_fds
+                        .values()
+                        .any(|t| t.as_str().is_some_and(|s| s.contains("chariox-handover-credentials"))),
+                    "expected credentials_fd in captured handover descriptors: {captured_fds:?}"
+                );
+                assert!(
+                    captured_fds
+                        .values()
+                        .any(|t| t.as_str().is_some_and(|s| s.starts_with("/dev/ptmx#tty-index="))),
+                    "expected Codex PTY master tty-index in captured handover descriptors: {captured_fds:?}"
+                );
+                let live_targets: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        let fd = entry.file_name();
+                        let fd = fd.to_str()?;
+                        let target = std::fs::read_link(entry.path()).ok()?.display().to_string();
+                        // Pair /dev/ptmx with its tty-index so a fresh PTY opened during restart
+                        // recovery cannot collide with a closed inherited master descriptor.
+                        if target == "/dev/ptmx" {
+                            if let Ok(info) =
+                                std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}"))
+                            {
+                                if let Some(index) = info
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("tty-index:"))
+                                    .map(str::trim)
+                                {
+                                    return Some(format!("{target}#tty-index={index}"));
+                                }
+                            }
+                        }
+                        Some(target)
+                    })
+                    .collect();
+                for (fd, target) in &captured_fds {
+                    let target = target.as_str().unwrap();
+                    assert!(
+                        !live_targets.iter().any(|open| open == target),
+                        "inherited descriptor {fd} ({target}) stayed open in kernel {pid} after whole-document fallback"
+                    );
+                }
             }
             return started_before_the_swap;
         }

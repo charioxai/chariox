@@ -63,6 +63,9 @@ pub(crate) struct AgentWakeMonitor {
     /// The source probes are degraded: reported once when it starts, again when they
     /// recover, never per pass.
     probe_degraded: AtomicBool,
+    /// Set once `recover_driver_wakes` has run on this boot; before then, the
+    /// liveness sweep must not preempt restart recovery for pre-boot wakes.
+    drivers_recovered: AtomicBool,
     stall_fault: Option<PathBuf>,
     task_stall_fault: std::sync::Mutex<Option<PathBuf>>,
     /// Per task the sweep asked and waited for: when it may be asked again, and how many times in
@@ -98,6 +101,7 @@ impl AgentWakeMonitor {
             deadman_outstanding: AtomicBool::new(false),
             probe_outstanding: AtomicBool::new(false),
             probe_degraded: AtomicBool::new(false),
+            drivers_recovered: AtomicBool::new(false),
             stall_fault: std::env::var_os(STALL_FAULT_ENV).map(PathBuf::from),
             task_stall_fault: std::sync::Mutex::new(
                 std::env::var_os(TASK_STALL_FAULT_ENV).map(PathBuf::from),
@@ -751,16 +755,22 @@ impl KernelRuntimeState {
             self.report_recovered_wake(&wake, now, recovery)?;
         }
         monitor.drivers.reconcile_ended();
+        monitor.drivers_recovered.store(true, Ordering::Release);
         Ok(())
     }
 
     /// Dead-man check for driver-held sources, run by the lifecycle sweep.
     fn sweep_driver_liveness(&self, now: u64) -> Result<(), DaemonError> {
+        let monitor = &self.owned.agent_wakes;
+        let recovered = monitor.drivers_recovered.load(Ordering::Acquire);
         for wake in self.owned.durable_state_store.agent_wakes(None, None)? {
-            if wake.kind == "process" || wake.state != "running" {
+            if wake.kind == "process"
+                || wake.state != "running"
+                || (!recovered && wake.created_at_ms < monitor.started_at_ms)
+            {
                 continue;
             }
-            let liveness = match self.owned.agent_wakes.drivers.get(&wake.kind) {
+            let liveness = match monitor.drivers.get(&wake.kind) {
                 Ok(driver) => driver.liveness(&wake),
                 Err(error) => Liveness::Lost(error.to_string()),
             };
