@@ -7,7 +7,7 @@ fn write_fake_agy_cli(path: &Path) {
 IFS= read -r _ || exit 1
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"version":"1.5.24"}}}'
 IFS= read -r _ || exit 1
-if [ -s "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token" ] && [ -s "$GEMINI_HOME/antigravity-acp/jetski_state.pbtxt" ] && grep -q "refresh_token" "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token"; then
+if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ] && [ -s "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token" ] && [ -s "$GEMINI_HOME/antigravity-acp/jetski_state.pbtxt" ] && grep -q "refresh_token" "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token"; then
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-4-flash","availableModels":[{"modelId":"gemini-4-flash","name":"Gemini 4 Flash"}]}}}'
 else
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'

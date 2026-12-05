@@ -175,12 +175,23 @@ fn write_fake_antigravity_cli(path: &Path) {
     let script = r#"#!/bin/sh
 IFS= read -r _ || exit 1
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"version":"1.5.24"}}}'
-IFS= read -r _ || exit 1
-if [ -s "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token" ] && [ -s "$GEMINI_HOME/antigravity-acp/jetski_state.pbtxt" ] && grep -q "refresh_token" "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token"; then
-  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-4-flash","availableModels":[{"modelId":"gemini-4-flash","name":"Gemini 4 Flash"}]}}}'
-else
-  printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
-fi
+IFS= read -r req || exit 1
+case "$req" in
+  *'"method":"logout"'*)
+    if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ]; then
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+    else
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"keyring logout not allowed for isolated profile"}}'
+    fi
+    ;;
+  *)
+    if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ] && [ -s "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token" ] && [ -s "$GEMINI_HOME/antigravity-acp/jetski_state.pbtxt" ] && grep -q "refresh_token" "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token"; then
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-4-flash","availableModels":[{"modelId":"gemini-4-flash","name":"Gemini 4 Flash"}]}}}'
+    else
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+    fi
+    ;;
+esac
 "#;
     fs::write(path, script).unwrap();
     #[cfg(unix)]
@@ -350,6 +361,35 @@ fn agy_copy_install_writes_both_files_mode_600_and_authenticates() {
             .auth_state,
         ProviderAccountAuthState::Authenticated
     );
+
+    crate::provider::invalidate_antigravity_account_catalog("local", &receipt.account_profile);
+    let catalog = crate::provider::antigravity_provider_catalog(
+        "local",
+        &receipt.account_profile,
+        &target_env,
+    );
+    assert_eq!(catalog.connected, vec!["antigravity"]);
+
+    let launch_request = crate::provider::LaunchProviderRequest::new(
+        "session-copy",
+        "antigravity",
+        "antigravity",
+        &receipt.account_profile,
+        "gemini-4-flash",
+    )
+    .with_provider_account_env(target_env.clone());
+    let launch = crate::provider::plan_antigravity_launch(Some(&launch_request))
+        .expect("copied Antigravity profile launch must plan");
+    assert_eq!(
+        launch
+            .pty_env
+            .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    crate::provider::logout_antigravity("local", &receipt.account_profile, &target_env)
+        .expect("logout on copied Antigravity profile must force file token storage");
 
     // Replica refresh reads the same single per-provider file set cleanly.
     let first_export = source_registry
