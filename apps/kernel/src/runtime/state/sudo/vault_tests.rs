@@ -3547,3 +3547,93 @@ async fn vopen_a_card_fill_cannot_submit_a_payment() {
     );
     assert!(inserted(&login).is_none());
 }
+
+// Row 753: capture refusals from the browser host reach the agent with their specific
+// code and plain advice, with no generic MD-2 overwrite, no JS file:line leak, and no
+// Vault credential stored.
+#[tokio::test]
+async fn capture_browser_refusals_reach_agent_with_specific_advice_and_no_file_line_leak() {
+    crate::test_support::isolated_env_test!();
+    let refusal_controller = r#"set -eu
+while IFS= read -r request; do
+ id=${request#*:}; id=${id%%,*}
+ tabs='{"tab_id":"host-tab-fixture","document_id":"document"}'
+ [ -f "$1/opened" ] && tabs="$tabs"',{"tab_id":"host-tab-new","document_id":"doc-login"}'
+ case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"method":"host.secret"'*'"op":"capture"'*) printf '{"id":%s,"ok":false,"error":{"code":"%s","message":"%s"}}\n' "$id" "$(cat "$1/err_code")" "$(cat "$1/err_msg")" ;;
+  *'"method":"host.'*'"op":"open"'*) : > "$1/opened"; printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-new","tabs":[%s,{"tab_id":"host-tab-new","document_id":"doc-login"}]}}\n' "$id" "$tabs" ;;
+  *'"op":"stop"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","tabs":[]}}\n' "$id" ;;
+  *'"op":"state"'*|*'"op":"start"'*|*'"op":"navigate"'*|*'"op":"input"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":[%s]}}\n' "$id" "$tabs" ;;
+  *'"op":"snapshot"'*) printf '{"id":%s,"ok":true,"result":{"snapshot":{"browser_generation":1,"target_id":"target-login","document_id":"doc-login","snapshot_revision":1,"accessibility_nodes":[],"dom_documents":[{"document_index":0,"url":"http://127.0.0.1:8123/login","owner_node_ref":null}],"shadow_roots":[],"dom_nodes":[{"node_ref":"backend:7","parent_ref":null,"document_index":0,"node_type":1,"node_name":"CODE","text":"","attributes":{},"bounds":null}]}}}\n' "$id" ;;
+  *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+  *) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+ esac
+done
+"#;
+    let login = login_room_with_controller(fixture(), SITE, refusal_controller).await;
+    let f = &login.f;
+    unlock(f);
+
+    let cases = [
+        (
+            "empty-node",
+            "browser_capture_empty",
+            "the element showed no new value; pass the reveal button as reveal_node_ref or point at the element that holds the value",
+        ),
+        (
+            "empty-clipboard",
+            "browser_capture_empty",
+            "the copy button put no text on the clipboard; point at the button that copies the secret",
+        ),
+        (
+            "too-long",
+            "browser_capture_too_long",
+            "the captured value is longer than 16 KiB",
+        ),
+        (
+            "target-changed",
+            "browser_secret_target_changed",
+            "the page changed before capture; observe it again",
+        ),
+        (
+            "read-failed",
+            "browser_capture_failed",
+            "the element could not be read",
+        ),
+        (
+            "qr-no-box",
+            "browser_action_invalid",
+            "the element has no visible box; point node_ref at the QR image",
+        ),
+    ];
+
+    for (request_id, code, advice) in cases {
+        std::fs::write(login.root.path().join("err_code"), code).unwrap();
+        std::fs::write(login.root.path().join("err_msg"), advice).unwrap();
+        let error = call(f, CAPTURE, capture_args(request_id))
+            .await
+            .unwrap_err();
+        let tool_reply = crate::error::runtime_tool::message(&error);
+        assert!(
+            tool_reply.contains(code),
+            "reply for {request_id} lost capture code {code}: {tool_reply}"
+        );
+        assert!(
+            tool_reply.contains(advice),
+            "reply for {request_id} lost capture advice: {tool_reply}"
+        );
+        assert!(
+            !tool_reply.contains("MD-2")
+                && !tool_reply.contains("host browser readiness")
+                && !tool_reply.contains(".mjs:"),
+            "reply for {request_id} leaked generic MD-2 or file:line text: {tool_reply}"
+        );
+    }
+    assert!(
+        crate::credential::load_user_credentials()
+            .unwrap()
+            .is_empty(),
+        "refused captures must not store any Vault credential"
+    );
+}
