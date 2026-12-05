@@ -131,6 +131,7 @@ pub(super) fn record_snapshot_message_metadata(
         state
             .message_parent_ids
             .insert(message.info.id.clone(), message.info.parent_id.clone());
+        state.record_assistant_message_usage(&message.info);
         for part in &message.parts {
             state
                 .part_message_ids

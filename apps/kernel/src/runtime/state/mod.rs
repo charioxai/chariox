@@ -1655,6 +1655,36 @@ impl KernelRuntimeState {
         &self.owned.provider_account_profiles
     }
 
+    pub(crate) fn operational_history_store(&self) -> &crate::history::OperationalHistoryStore {
+        &self.owned.operational_history_store
+    }
+
+    pub(crate) fn usage_agent_and_session_labels(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> (Option<String>, Option<String>) {
+        let session_alias = self
+            .owned
+            .session_store
+            .get_session(session_id)
+            .ok()
+            .and_then(|session| session.alias().map(str::to_string));
+        let agent_label = self
+            .owned
+            .agent_store
+            .get_agent(agent_id)
+            .ok()
+            .map(|agent| {
+                agent
+                    .alias()
+                    .filter(|alias| !alias.trim().is_empty())
+                    .unwrap_or_else(|| agent.agent_ref())
+                    .to_string()
+            });
+        (session_alias, agent_label)
+    }
+
     pub(crate) fn provider_account_authority_owner_user_id(
         &self,
         runtime_owner_user_id: &str,
