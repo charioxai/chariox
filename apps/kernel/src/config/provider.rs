@@ -43,6 +43,22 @@ impl WorkspaceLiveSyncConfig {
     pub(super) fn validate(&self) -> Result<(), DaemonError> {
         Ok(())
     }
+
+    /// MP-08 OWNER-20 discontinued Workspace Live Sync in UI and commands.
+    /// Existing `config.toml` files that still say `workspace_live_sync = "managed"`
+    /// stay bootable instead of panicking, and must not force default Rooms into
+    /// managed write fencing (which refuses provider launches on Linux and cannot
+    /// be turned off through retired UI/commands).
+    pub(super) fn clamp_discontinued(&mut self) -> Option<String> {
+        if self.mode == WorkspaceLiveSyncMode::Managed {
+            self.mode = WorkspaceLiveSyncMode::Unrestricted;
+            return Some(
+                "providers.workspace_live_sync = \"managed\" is discontinued; ignoring it and using \"off\" for default Rooms"
+                    .to_string(),
+            );
+        }
+        None
+    }
 }
 
 impl From<WorkspaceLiveSyncMode> for WorkspaceLiveSyncConfig {
