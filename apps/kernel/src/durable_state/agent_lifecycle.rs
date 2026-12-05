@@ -109,7 +109,8 @@ mod wake_receipts;
 pub(crate) use types::{
     unresolved_source_outcome, work_obligation, work_one, work_payload, work_row, work_rows,
     work_state, work_state_wire, CancelInitiator, CutBatch, InboxEvent, InboxReader, Operation,
-    Outcome, Registration, UndeliveredDelegateEnd, WakeEnd,
+    Outcome, PublicationDelivery, Registration, ReturnedWorkerTask, UndeliveredDelegateEnd,
+    WakeEnd,
 };
 pub(crate) const SWEEP_MS: u64 = 30_000;
 pub(crate) const DELIVERY_TIMEOUT_MS: u64 = 120_000;
@@ -252,6 +253,12 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
         )
         .map_err(sql)?;
     }
+    // Only claims not yet delivered: the publisher reads them on every pass.
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS agent_publications_undelivered
+         ON agent_source_occurrences(room_id,source_id) WHERE occurrence_id='published' AND success=0",
+    )
+    .map_err(sql)?;
     index_task_lookups(db)?;
     outside::initialize(db)?;
     created_peers::initialize(db)?;
@@ -269,7 +276,20 @@ impl DurableKernelStateStore {
         if let Some(step) = step {
             transition_log::log_step(step, &outcome);
         }
+        // Any commit can end the last wait of a finished task: its publisher reads what is due.
+        self.agent_lifecycle_committed.notify_one();
         Ok(outcome)
+    }
+
+    /// Asks the finished-task publisher for another read, as a committed step does.
+    pub(crate) fn reread_finished_tasks(&self) {
+        self.agent_lifecycle_committed.notify_one();
+    }
+
+    /// Returns after the next committed lifecycle step, or at once if one committed since the
+    /// last return.
+    pub(crate) async fn agent_lifecycle_commit(&self) {
+        self.agent_lifecycle_committed.notified().await;
     }
 
     pub(crate) fn enqueue_agent_lifecycle(
@@ -401,22 +421,89 @@ impl DurableKernelStateStore {
             )
             .map_err(sql)
     }
-    /// A blocking waiter took the result. Its receipt is independent of whether the parent's
+    /// A blocking call returned the ends of `returned` to `parent` in one aggregate; `handled`
+    /// are the inbox events of those ends. Every receipt is independent of whether the parent's
     /// delegate source was bound before the worker finished.
-    pub(crate) fn record_agent_worker_result_returned(
+    pub(crate) fn record_agent_worker_results_returned<'a>(
         &self,
         room: &str,
         parent: &str,
-        task: &str,
+        returned: impl IntoIterator<Item = &'a AgentTaskExecution>,
+        handled: Vec<u64>,
     ) -> Result<(), DaemonError> {
-        self.agent_lifecycle(Operation::WorkerResultReturned {
+        self.agent_lifecycle(Operation::WorkerResultsReturned {
             room: room.into(),
             parent: parent.into(),
-            task: task.into(),
+            returned: returned
+                .into_iter()
+                .map(|task| ReturnedWorkerTask {
+                    task: task.task_id.clone(),
+                    task_room: task.room_id.clone(),
+                })
+                .collect(),
+            handled,
+            now: crate::session::unix_epoch_ms(),
         })?;
         Ok(())
     }
 
+    /// Claims the telling of a finished task's parent with `delivery`, and records `terminal`,
+    /// the task's own terminal outcome, in the same step. The first claim stays and keeps its
+    /// delivery until the parent was told (`TaskPublished`).
+    pub(crate) fn claim_agent_task_publication(
+        &self,
+        task: &AgentTaskExecution,
+        delivery: &PublicationDelivery,
+        terminal: Option<Operation>,
+    ) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::ClaimTaskPublication {
+            room: task.room_id.clone(),
+            task: task.task_id.clone(),
+            delivery: serde_json::to_value(delivery).map_err(|e| error(e.to_string()))?,
+            terminal: terminal.map(Box::new),
+        })?;
+        Ok(())
+    }
+
+    /// What a claimed publication still has to tell the task's parent; none once it was told,
+    /// or when the task's publication was never claimed.
+    pub(crate) fn agent_task_publication_pending(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<Option<PublicationDelivery>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.publication_pending")?;
+        let delivery: Option<Option<String>> = db
+            .query_row(
+                "SELECT public_answer FROM agent_source_occurrences \
+                 WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published' AND success=0",
+                params![task.room_id, publication_source(&task.task_id)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        delivery
+            .map(|delivery| {
+                delivery
+                    .as_deref()
+                    .map_or(Ok(PublicationDelivery::default()), decode)
+            })
+            .transpose()
+    }
+    /// Tasks whose publication was claimed and has not reached the parent yet: the claimer's
+    /// telling failed, was cut short, or the kernel stopped in it.
+    pub(crate) fn agent_undelivered_publications(
+        &self,
+    ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+        self.read_tasks(
+            "agent.lifecycle.undelivered_publications",
+            "rowid IN (SELECT t.rowid FROM agent_source_occurrences AS o \
+             INDEXED BY agent_publications_undelivered \
+             JOIN agent_tasks AS t ON t.task_id=substr(o.source_id,length('task-published:')+1) \
+             AND t.room_id=o.room_id \
+             WHERE o.occurrence_id='published' AND o.success=0)",
+            [],
+        )
+    }
     /// The child finished durably, but neither the blocking wait nor the inbox delivered it.
     /// The brief ties the result to the exact delegate task even if its delivery receipt was lost.
     pub(crate) fn agent_undelivered_delegate_ends(
@@ -504,9 +591,11 @@ impl DurableKernelStateStore {
     }
     /// The tasks a lifecycle sweep can act on: unfinished or unreadable ones, cancelled ones whose
     /// terminal outcome is not recorded yet, and finished ones that carry an obligation still
-    /// requiring resolution or still owe their terminal outcome. Recorded plain history, and
-    /// tasks whose obligations all ended, stay out of the sweep (row 690): a settled obligation
-    /// is never acted on again, and visiting its task on every pass grows with uptime.
+    /// requiring resolution. Recorded plain history, and tasks whose obligations all ended, stay
+    /// out of the sweep (row 690): a settled obligation is never acted on again, and visiting its
+    /// task on every pass grows with uptime. A finished task that only owes its terminal outcome
+    /// stays out too (row 816): the end of its agent's turn or of its last wait publishes it
+    /// (`agent_finished_tasks_due`), so an idle agent costs a pass nothing.
     pub(crate) fn agent_tasks_to_sweep(&self) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.sweep_tasks",
@@ -516,11 +605,42 @@ impl DurableKernelStateStore {
              UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_owes_resolution \
               WHERE owes_resolution=1 \
              UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_cancelled_pending \
-              WHERE state='cancelled' AND terminal_outcome_recorded=0 \
-             UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_done_pending \
-              WHERE state='done' AND terminal_outcome_recorded=0)",
+              WHERE state='cancelled' AND terminal_outcome_recorded=0)",
             [],
         )
+    }
+    /// Finished tasks that have not published their terminal outcome and wait on nothing the
+    /// ledger holds: no live wake and no open obligation. Whether their agent is between turns is
+    /// the runtime's to say. An obligation entry that is not an object cannot be read: its task
+    /// is not due (the sweep quarantines it), and the read goes on for every other task.
+    pub(crate) fn agent_finished_tasks_due(&self) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+        self.read_tasks(
+            "agent.lifecycle.finished_due",
+            "rowid IN (SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_done_pending \
+             WHERE state='done' AND terminal_outcome_recorded=0 \
+             AND NOT EXISTS (SELECT 1 FROM agent_wakes AS w WHERE w.task_id=agent_tasks.task_id \
+              AND json_extract(w.payload,'$.state') IN ('scheduled','starting','running','cancelling')) \
+             AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(agent_tasks.payload) \
+              THEN agent_tasks.payload ELSE '{}' END,'$.obligations') AS o \
+              WHERE CASE WHEN o.type='object' THEN json_extract(o.value,'$.status')='open' \
+               ELSE 1 END))",
+            [],
+        )
+    }
+    /// The turn that handled the newest outcome `task` waited on, recorded when it was handled.
+    pub(crate) fn agent_task_outcome_turn(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<Option<String>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.outcome_turn")?;
+        db.query_row(
+            "SELECT outcome_turn_prompt_id FROM agent_tasks WHERE task_id=?1",
+            [&task.task_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)
+        .map(Option::flatten)
     }
     /// The agent's task for one turn. Tasks are kept after they finish, so the reads made on
     /// every turn take it by index instead of decoding the agent's whole history.
@@ -1052,31 +1172,6 @@ impl DurableKernelStateStore {
             .into_iter()
             .next())
     }
-    /// Source outcomes handled by this turn, including urgent steering into it.
-    pub(crate) fn agent_handled_source_events_for_turn(
-        &self,
-        room: &str,
-        agent: &str,
-        prompt: &str,
-    ) -> Result<Vec<InboxEvent>, DaemonError> {
-        let db = self.lock_connection("agent.lifecycle.handled_turn_sources")?;
-        let mut query = db.prepare("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state')='handled' AND json_extract(payload,'$.kind') IN ('source_completed','source_lost','child_finished','peer_event') AND (json_extract(payload,'$.prompt_id')=?3 OR json_extract(payload,'$.target_prompt_id')=?3) ELSE 0 END ORDER BY sequence").map_err(sql)?;
-        let rows = query
-            .query_map(params![room, agent, prompt], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(sql)?;
-        rows.map(|row| {
-            let (sequence, source, occurrence, payload) = row.map_err(sql)?;
-            decode_inbox(sequence, room, agent, &source, &occurrence, &payload)
-        })
-        .collect()
-    }
     /// Pending rows after `lead` that one wake may carry with it, in order,
     /// up to the first reply request (answered by a turn of its own) or the
     /// first row that wakes a second task (a prompt resumes one task).
@@ -1398,11 +1493,16 @@ pub(super) fn execute(
             .wants_ack_dropped(&request.operation)
             .then(|| faults::delivery_kind(&request.operation))
             .flatten();
+        let receipt_fails = faults.fails_worker_receipt(&request.operation);
         let value = apply(&tx, request.operation)?;
         let applied = std::time::Instant::now();
         if faults.writer_fails() {
             drop(tx);
             return Err(error("agent lifecycle write failed (CHARIOX_AGENT_FAULT_DIR/writer-fail); nothing was committed"));
+        }
+        if receipt_fails {
+            drop(tx);
+            return Err(error("worker receipt write failed (CHARIOX_AGENT_FAULT_DIR/worker-receipt-fail); nothing was committed"));
         }
         let committed = tx.commit();
         if let Some((key, action)) = trace {
@@ -1675,6 +1775,14 @@ fn index_task_lookups(db: &Connection) -> Result<(), DaemonError> {
         owes_resolution("NEW.payload")
     ))
     .map_err(sql)?;
+    if !columns
+        .iter()
+        .any(|column| column == "outcome_turn_prompt_id")
+    {
+        // Kept beside the task, not in its payload: the payload is the task clients read.
+        db.execute_batch("ALTER TABLE agent_tasks ADD COLUMN outcome_turn_prompt_id TEXT")
+            .map_err(sql)?;
+    }
     if !columns
         .iter()
         .any(|column| column == "dismissed_card_revision")
@@ -1956,6 +2064,10 @@ fn new_task(
         correction_used: false,
         pending_prompt_id: None,
     }
+}
+/// The source of a task's publication claim (`ClaimTaskPublication`).
+fn publication_source(task: &str) -> String {
+    format!("task-published:{task}")
 }
 fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonError> {
     crate::secret_redaction::redact_json_secrets(&mut e.payload);

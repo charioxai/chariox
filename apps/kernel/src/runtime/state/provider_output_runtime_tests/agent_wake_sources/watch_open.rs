@@ -265,3 +265,280 @@ async fn a_task_whose_wait_the_agent_settled_is_not_finished_while_it_holds_anot
     expected.sort();
     assert_eq!(ended, expected, "one end for each task, none earlier");
 }
+
+/// The child's tasks a supervision pass would visit.
+fn swept_tasks_of(f: &Fixture) -> Vec<String> {
+    f.store()
+        .agent_tasks_to_sweep()
+        .unwrap()
+        .into_iter()
+        .filter(|task| task.agent_id == f.agent)
+        .map(|task| task.task_id)
+        .collect()
+}
+
+/// Row 816: the end of a turn publishes every finished task of its agent at that moment. The
+/// incident above, with no supervision sweep anywhere: the parent hears both ends when the turn
+/// ends, and the idle child has nothing left for a sweep to visit.
+#[tokio::test]
+async fn a_turn_end_publishes_every_finished_task_of_its_agent_without_a_sweep() {
+    let f = child_fixture("watch-open-turn-end").await;
+    let first = f.begin(&f.prompt_id);
+    let first_wake = f.arm(&first, "wake-first").unwrap();
+    f.wait_on(&first, &first_wake.registration_id);
+    let second = f.begin("turn-second");
+    let second_wake = f.arm(&second, "wake-second").unwrap();
+    f.wait_on(&second, &second_wake.registration_id);
+    f.runtime
+        .owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::WakeOccurred {
+            id: second_wake.id.clone(),
+            occurrence: "second-exit".into(),
+            kind: "exit".into(),
+            payload: serde_json::json!({}),
+            summary: None,
+            end: Some(WakeEnd::Succeeded),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let ended = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+    f.store()
+        .agent_lifecycle(Operation::MarkShown {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequences: vec![ended[0].sequence],
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::Ack {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: ended[0].sequence,
+            handled: true,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+
+    let next = f.wake_ends(&first_wake.id, &first).await;
+    f.handle_inbox();
+    f.end_turn(&next.prompt_id).await;
+    let mut ended: Vec<String> = f
+        .child_finished()
+        .iter()
+        .map(|event| event.payload["child_task_id"].as_str().unwrap().to_owned())
+        .collect();
+    ended.sort();
+    let mut expected = vec![first.task_id.clone(), second.task_id.clone()];
+    expected.sort();
+    assert_eq!(ended, expected, "both ends are heard when the turn ends");
+    assert_eq!(
+        swept_tasks_of(&f),
+        Vec::<String>::new(),
+        "an idle agent costs a sweep nothing"
+    );
+}
+
+/// Row 816: a finished task whose turn ended while its timer was armed publishes the moment the
+/// owner ends that timer, while its agent is idle: no sweep and no later turn carries it.
+#[tokio::test]
+async fn a_finished_task_publishes_when_its_last_wait_ends_while_its_agent_is_idle() {
+    let f = child_fixture("watch-open-idle-wait-end").await;
+    let publisher = {
+        let runtime = f.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let task = f.begin(&f.prompt_id);
+    let token = {
+        let app = f.app.lock().await;
+        app.providers
+            .get_run(&f.run)
+            .unwrap()
+            .runtime_mcp_auth_token()
+            .expect("runtime MCP auth")
+            .to_string()
+    };
+    let timer = call(
+        &f,
+        &token,
+        "chariox.events.timer",
+        &task,
+        serde_json::json!({"label":"check in","delay_ms":3_600_000}),
+    )
+    .await
+    .unwrap()
+    .payload;
+    let wake = timer["wake_id"].as_str().unwrap().to_owned();
+    let ended = f.end_turn(&f.prompt_id).await;
+    assert_eq!(ended.state, ExecutionState::Done, "{ended:?}");
+    // Work the turn end started (a sweep it asked for) runs out before the wait ends.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        f.child_finished().is_empty(),
+        "the armed timer keeps the task open: {:?}",
+        f.child_finished()
+    );
+
+    f.store()
+        .agent_lifecycle(Operation::CancelOwnerWake {
+            id: wake,
+            room: f.room.clone(),
+            owner: f.task(&task.task_id).owner_user_id,
+        })
+        .unwrap();
+    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if !f.child_finished().is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    assert!(
+        heard.is_ok(),
+        "the parent hears the task's end when its last wait ends"
+    );
+    assert_eq!(
+        f.child_finished()[0].payload["child_task_id"],
+        task.task_id.as_str()
+    );
+    assert_eq!(
+        swept_tasks_of(&f),
+        Vec::<String>::new(),
+        "an idle agent costs a sweep nothing"
+    );
+}
+
+/// Row 816 review: the owner ends a finished task's last timer while a newer turn of its agent
+/// runs, and that turn ends needing a correction that cannot start. The agent is idle then: the
+/// older task is published, though the publisher read it while the newer turn ran.
+#[tokio::test]
+async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_still_publishes() {
+    let f = child_fixture("watch-open-failed-correction").await;
+    let publisher = {
+        let runtime = f.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let task = f.begin(&f.prompt_id);
+    let token = {
+        let app = f.app.lock().await;
+        app.providers
+            .get_run(&f.run)
+            .unwrap()
+            .runtime_mcp_auth_token()
+            .expect("runtime MCP auth")
+            .to_string()
+    };
+    let timer = call(
+        &f,
+        &token,
+        "chariox.events.timer",
+        &task,
+        serde_json::json!({"label":"check in","delay_ms":3_600_000}),
+    )
+    .await
+    .unwrap()
+    .payload;
+    let wake = timer["wake_id"].as_str().unwrap().to_owned();
+    assert_eq!(f.end_turn(&f.prompt_id).await.state, ExecutionState::Done);
+
+    // A newer turn with a goal runs.
+    let newer_prompt = {
+        let mut app = f.app.lock().await;
+        crate::test_support::admit_room_test_turn(&mut app, &f.room, &f.agent);
+        app.sessions()
+            .get_session(&f.room)
+            .unwrap()
+            .active_prompt_for_agent(&f.agent)
+            .unwrap()
+            .id()
+            .to_owned()
+    };
+    let newer = f.begin(&newer_prompt);
+    f.store()
+        .agent_lifecycle(Operation::StartGoal {
+            task: newer.task_id.clone(),
+            owner: newer.owner_user_id.clone(),
+            objective: "Answer the request".into(),
+            minutes: 1,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    // The owner ends the older task's timer while the newer turn runs.
+    f.store()
+        .agent_lifecycle(Operation::CancelOwnerWake {
+            id: wake,
+            room: f.room.clone(),
+            owner: f.task(&task.task_id).owner_user_id,
+        })
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        f.child_finished().is_empty(),
+        "the agent is in a turn: {:?}",
+        f.child_finished()
+    );
+
+    // The newer turn ends needing a correction, which cannot start.
+    let Outcome::Settled {
+        task: mut settled,
+        correction,
+    } = f
+        .store()
+        .agent_lifecycle(Operation::Settle {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            prompt: newer_prompt.clone(),
+            run: f.run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("settled")
+    };
+    assert!(correction, "the goal asks for a completion check");
+    f.runtime
+        .owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    settled.pending_prompt_id = None;
+    let source = crate::session::PromptQueueItem::new(
+        newer_prompt,
+        "client-watch-open",
+        &f.agent,
+        "",
+        crate::session::PromptStatus::Completed,
+    );
+    f.runtime
+        .finish_agent_task_settlement(Some((settled, correction)), &source)
+        .await
+        .unwrap();
+    assert_eq!(f.task(&newer.task_id).state, ExecutionState::Blocked);
+
+    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if !f.child_finished().is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    assert!(
+        heard.is_ok(),
+        "the older task is published once its agent is idle"
+    );
+    let ended: Vec<_> = f
+        .child_finished()
+        .iter()
+        .map(|event| event.payload["child_task_id"].clone())
+        .collect();
+    assert_eq!(ended, vec![serde_json::json!(task.task_id)]);
+}

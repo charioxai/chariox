@@ -2,8 +2,8 @@
 //!
 //! One consumer per completion, decided by an atomic take: the call that still waits on a
 //! worker gets its end, and anyone else is told through `child_finished`. The map is in memory
-//! on purpose: a restart ends the call with its turn, and the restart already tells the parent
-//! through the event path.
+//! on purpose: a restart ends the call with its turn, and an end the call had not returned is
+//! still pending in its publication claim, which the restart tells through the event path.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -18,6 +18,9 @@ pub(crate) struct WorkerEnd {
     pub outcome: TurnOutcome,
     pub deadline_reached: bool,
     pub public_answer: Option<serde_json::Value>,
+    /// The hold on telling the parent of a claimed publication, kept by the call until its
+    /// receipt marks the claim told or the end goes back to the event path.
+    pub(super) telling: Option<Arc<super::task_work_flight::TaskWorkClaim>>,
 }
 
 /// A call's wait for one worker: what its caller waits on while the call blocks.
@@ -106,6 +109,17 @@ impl AgentRunWaiters {
     pub(crate) fn discard_paused_claim(&self) {
         self.1.discard();
     }
+
+    /// The kernel stops with its calls: an end a dropped call held goes nowhere.
+    pub(crate) fn stop_with_calls(&self) {
+        self.1
+            .stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn stopped_with_calls(&self) -> bool {
+        self.1.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 #[cfg(test)]
@@ -128,6 +142,7 @@ mod pause_test {
     pub(super) struct ClaimPause {
         held: Arc<Mutex<Option<Held>>>,
         releasing: Arc<Mutex<Option<Releasing>>>,
+        pub(super) stopped: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl ClaimPause {

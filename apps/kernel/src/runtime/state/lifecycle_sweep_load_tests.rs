@@ -289,7 +289,8 @@ async fn a_pass_over_a_restored_backlog_warns_within_its_patience_and_settled_ta
 }
 
 /// The task where the newest walk meets its reserve was never offered yet.
-/// Three slow newer tasks must not hide the only terminal reconciliation.
+/// Three slow newer tasks must not hide the only terminal reconciliation: a cancellation whose
+/// outcome is not recorded (a finished task owing only its outcome is the publisher's, row 816).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_oldest_reserve_reaches_the_task_at_the_newest_walk_cutoff() {
     let backlog = room_with_backlog(3);
@@ -300,14 +301,10 @@ async fn the_oldest_reserve_reaches_the_task_at_the_newest_walk_cutoff() {
         .find(|task| task.agent_id == backlog.healthy)
         .unwrap();
     store
-        .agent_lifecycle(Operation::Settle {
-            room: healthy.room_id.clone(),
-            agent: healthy.agent_id.clone(),
-            prompt: healthy.prompt_id.clone(),
-            run: "finished-provider".into(),
-            has_answer: true,
-            cancelled: false,
-            now: crate::session::unix_epoch_ms(),
+        .agent_lifecycle(Operation::CancelTask {
+            task: healthy.task_id.clone(),
+            owner: healthy.owner_user_id.clone(),
+            revision: healthy.revision,
         })
         .unwrap();
     // Make the three held tasks strictly newer than the terminal task.
@@ -324,10 +321,11 @@ async fn the_oldest_reserve_reaches_the_task_at_the_newest_walk_cutoff() {
     }
     assert!(!store.agent_task_terminal_recorded(healthy).unwrap());
     backlog.runtime.sweep_agent_lifecycle().await.unwrap();
-    let recorded = store.agent_task_terminal_recorded(healthy).unwrap();
-    // Always release the held workers before asserting, including on RED.
+    // The pass starts the cancellation's reconciliation as its own work. Always release the held
+    // workers before asserting, including on RED.
     std::fs::remove_file(&backlog.fault).unwrap();
     backlog.runtime.task_work_settled().await;
+    let recorded = store.agent_task_terminal_recorded(healthy).unwrap();
     assert!(
         recorded,
         "the oldest reserved wait skipped the task at the cutoff"

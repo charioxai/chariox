@@ -1826,9 +1826,15 @@ async fn restart_recovers_a_merged_notification_receipt(
     team.runtime.owned.durable_state_store =
         crate::durable_state::DurableKernelStateStore::open(state_path).unwrap();
     team.runtime.owned.background_holds = Default::default();
+    // The restarted kernel starts its finished-task publisher, as the transport does at start.
+    let publisher = {
+        let runtime = team.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
     sweep(&team).await;
-    if held_already_terminal && cancelled {
-        // The cancellation sweep publishes from its own task.
+    if held_already_terminal {
+        // The cancellation sweep, or the publisher for a completed task, publishes from its own
+        // work.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !child_finished(&team)
                 .iter()
@@ -1840,6 +1846,7 @@ async fn restart_recovers_a_merged_notification_receipt(
         .await
         .unwrap();
     }
+    publisher.abort();
 
     let events = child_finished(&team);
     let held = events

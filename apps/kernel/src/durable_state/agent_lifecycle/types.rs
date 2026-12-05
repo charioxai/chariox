@@ -425,6 +425,19 @@ pub(crate) struct Registration {
     #[serde(default)]
     pub peer: bool,
 }
+/// What a claimed publication tells the finished task's parent, kept with the claim until the
+/// parent was told: a telling cut short is told again with the same words.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct PublicationDelivery {
+    pub(crate) failure: Option<crate::provider::TurnOutcome>,
+    pub(crate) public_answer: Option<serde_json::Value>,
+}
+/// A worker task whose end a blocking call returned, and the Room of its claimed publication.
+#[derive(Debug, Clone)]
+pub(crate) struct ReturnedWorkerTask {
+    pub(crate) task: String,
+    pub(crate) task_room: String,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InboxEvent {
     pub sequence: u64,
@@ -992,10 +1005,35 @@ pub(crate) enum Operation {
         delegate: String,
         obligation: String,
     },
-    WorkerResultReturned {
+    /// A blocking call returned its aggregate to its caller: the one receipt of every worker end
+    /// in it. Each worker's receipt, its claimed publication (left pending while the call held
+    /// the end) and the inbox events of those ends (`handled`) commit in one step, so a stop or
+    /// a failure before it leaves every end to be told.
+    WorkerResultsReturned {
         room: String,
         parent: String,
+        returned: Vec<ReturnedWorkerTask>,
+        handled: Vec<u64>,
+        now: u64,
+    },
+    /// A path publishing a finished task claims the telling of its parent; the first claim stays.
+    /// The claim keeps what the parent is told until it reached the parent (`TaskPublished`),
+    /// so a claim whose telling was cut short is told again from it.
+    ClaimTaskPublication {
+        room: String,
         task: String,
+        delivery: serde_json::Value,
+        /// The `SourceOutcome` that records the task's own terminal outcome, committed in the
+        /// same step: a kernel stop between the two would leave a task recorded as finished
+        /// whose parent no path tells.
+        terminal: Option<Box<Operation>>,
+    },
+    /// The claimed publication reached the parent: its blocking call took the end (`event`
+    /// none), or `event` enters the parent's inbox in the same step.
+    TaskPublished {
+        room: String,
+        task: String,
+        event: Option<InboxEvent>,
     },
     SourceOutcome {
         public_answer: Option<serde_json::Value>,

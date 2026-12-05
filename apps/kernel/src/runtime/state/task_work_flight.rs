@@ -48,6 +48,11 @@ struct Admission {
     /// same turns for the children turned away as the sweeps have in `waiting`.
     children: BTreeSet<String>,
     children_waiting: VecDeque<(String, Instant)>,
+    /// Work its caller does on its own path (`hold`): it takes no place of the pools.
+    held: BTreeSet<String>,
+    /// Holds asked for, or found held (`is_held`), while another holder had them.
+    #[cfg(test)]
+    refused_holds: BTreeSet<String>,
 }
 
 /// Admits `key` to `running` (at most `WORK_AT_ONCE` pieces) in the turn order of `waiting`.
@@ -86,11 +91,16 @@ fn admit(
 #[derive(Clone, Default)]
 pub(super) struct TaskWorkFlight {
     admission: Arc<std::sync::Mutex<Admission>>,
+    /// Told when a place frees up while child work waits for one: work started by a reader of
+    /// the ledger (the finished-task publisher) is asked for again then, not only at the next
+    /// ledger step.
+    child_place_freed: Arc<tokio::sync::Notify>,
 }
 
 /// The right to run the work named `key`, held until the work ends, however it ends.
 pub(super) struct TaskWorkClaim {
     admission: Arc<std::sync::Mutex<Admission>>,
+    child_place_freed: Arc<tokio::sync::Notify>,
     key: String,
 }
 
@@ -101,7 +111,10 @@ impl Drop for TaskWorkClaim {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         admission.running.remove(&self.key);
-        admission.children.remove(&self.key);
+        admission.held.remove(&self.key);
+        if admission.children.remove(&self.key) && !admission.children_waiting.is_empty() {
+            self.child_place_freed.notify_one();
+        }
     }
 }
 
@@ -124,6 +137,7 @@ impl TaskWorkFlight {
         } = &mut *admission;
         admit(running, waiting, key, now).then(|| TaskWorkClaim {
             admission: Arc::clone(&self.admission),
+            child_place_freed: Arc::clone(&self.child_place_freed),
             key: key.to_owned(),
         })
     }
@@ -148,9 +162,76 @@ impl TaskWorkFlight {
         (!running.contains(key) && admit(children, children_waiting, key, Instant::now())).then(
             || TaskWorkClaim {
                 admission: Arc::clone(&self.admission),
+                child_place_freed: Arc::clone(&self.child_place_freed),
                 key: key.to_owned(),
             },
         )
+    }
+
+    /// The right to do the work named `key` on the caller's own path, at most once at a time:
+    /// `None` while another holder does it. It takes no place of the pools, as its caller runs it.
+    pub(super) fn hold(&self, key: &str) -> Option<TaskWorkClaim> {
+        let mut admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = admission.held.insert(key.to_owned());
+        #[cfg(test)]
+        if !held {
+            admission.refused_holds.insert(key.to_owned());
+        }
+        held.then(|| TaskWorkClaim {
+            admission: Arc::clone(&self.admission),
+            child_place_freed: Arc::clone(&self.child_place_freed),
+            key: key.to_owned(),
+        })
+    }
+
+    /// Whether another holder does the work named `key` on its own path right now.
+    pub(super) fn is_held(&self, key: &str) -> bool {
+        let held = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .held
+            .contains(key);
+        #[cfg(test)]
+        if held {
+            self.admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refused_holds
+                .insert(key.to_owned());
+        }
+        held
+    }
+
+    /// Forgets the turns of the children turned away whose key starts with `kind` and that are
+    /// not in `asked`: work of that kind that was done another way (a turn's end published the
+    /// task) must not hold back a place from the work still asked for.
+    pub(super) fn forget_waiting_children_except(&self, kind: &str, asked: &BTreeSet<String>) {
+        let mut admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        admission
+            .children_waiting
+            .retain(|(key, _)| !key.starts_with(kind) || asked.contains(key));
+    }
+
+    /// Returns when a place of the child work freed up while child work waited for one.
+    pub(super) async fn child_place_freed(&self) {
+        self.child_place_freed.notified().await;
+    }
+
+    /// Whether the hold on `key` was asked for, or found held, while another holder had it.
+    #[cfg(test)]
+    pub(super) fn hold_refused(&self, key: &str) -> bool {
+        self.admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refused_holds
+            .contains(key)
     }
 
     #[cfg(test)]

@@ -701,12 +701,30 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 e.state = if handled { "handled" } else { "acknowledged" }.into();
                 save_event(tx, &e)?;
                 super::wakes::record_delivery(tx, &e)?;
+                if handled && e.is_source_outcome() {
+                    record_outcome_turn(tx, &e)?;
+                }
             }
             // A loss handled while Blocked keeps its failed obligation until
             // owner Resume. A repeated ACK can then reconcile that disposition
             // without replaying delivery or advancing the same receipt's clock.
             if handled && e.is_source_outcome() {
-                for mut t in live_tasks(tx, &room, &agent)? {
+                // Only a turn still at work closes a wait by handling its outcome. A repeated ACK
+                // after the receipt turn ended names a finished turn: the wait answers for itself.
+                let tasks = live_tasks(tx, &room, &agent)?;
+                let closing_turn = e
+                    .target_prompt_id
+                    .as_deref()
+                    .or(e.prompt_id.as_deref())
+                    .filter(|turn| {
+                        tasks.iter().any(|t| {
+                            t.state == ExecutionState::Working
+                                && (t.prompt_id == *turn
+                                    || t.pending_prompt_id.as_deref() == Some(turn))
+                        })
+                    })
+                    .map(str::to_owned);
+                for mut t in tasks {
                     if t.room_id != room
                         || t.agent_id != agent
                         // MP-08/MP-10/MP-11: a loss ACK cannot override the owner's Blocked decision.
@@ -732,7 +750,8 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         });
                     // A Blocked task awaits its owner: another task's outcome that merely
                     // names it as a subscriber must not move its revision.
-                    let finished_wait = super::settled_waits::finish(tx, &mut t, now)?;
+                    let finished_wait =
+                        super::settled_waits::finish(tx, &mut t, now, closing_turn.as_deref())?;
                     if changed
                         || finished_wait
                         || (!already_handled && belongs && t.state != ExecutionState::Blocked)
@@ -794,6 +813,30 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         }
         _ => Err(error("invalid delivery operation")),
     }
+}
+
+/// Records, on every unfinished task of the agent that waits on the source `e` reports, the turn
+/// that handled `e`: the newest one is the turn whose end closes the wait, and the answer of that
+/// turn is what the wait publishes, whether the publisher or that turn's end records it first.
+/// A receipt read outside a delivered turn names no turn, and the task then answers for itself.
+fn record_outcome_turn(tx: &Transaction<'_>, e: &InboxEvent) -> Result<(), DaemonError> {
+    let child = (e.kind == "child_finished")
+        .then(|| e.payload["child_task_id"].as_str())
+        .flatten();
+    tx.execute(
+        "UPDATE agent_tasks SET outcome_turn_prompt_id=?3 WHERE room_id=?1 AND agent_id=?2 \
+         AND (state IS NULL OR state NOT IN ('done','cancelled')) \
+         AND task_id IN (SELECT task_id FROM agent_registrations WHERE source_id IN (?4,?5))",
+        params![
+            e.room_id,
+            e.agent_id,
+            e.target_prompt_id.as_ref().or(e.prompt_id.as_ref()),
+            e.source_id,
+            child
+        ],
+    )
+    .map_err(sql)?;
+    Ok(())
 }
 
 // A wake the provider never accepted did not run: the task keeps its wait.

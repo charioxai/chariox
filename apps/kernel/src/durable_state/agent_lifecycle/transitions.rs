@@ -838,7 +838,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     t.reason.clear();
                 } else if valid_wait {
                     t.state = ExecutionState::Waiting;
-                    super::settled_waits::finish(tx, &mut t, now)?;
+                    let turn = t.prompt_id.clone();
+                    super::settled_waits::finish(tx, &mut t, now, Some(&turn))?;
                 } else if !t.correction_used {
                     t.correction_used = true;
                     correction = true;
@@ -868,7 +869,13 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             t.provider_run_id = Some(run);
             t.revision += 1;
             save(tx, &t)?;
-            super::settled_waits::finish_agent_waits(tx, &t.room_id, &t.agent_id, now)?;
+            super::settled_waits::finish_agent_waits(
+                tx,
+                &t.room_id,
+                &t.agent_id,
+                now,
+                &t.prompt_id,
+            )?;
             Ok(Outcome::Settled {
                 task: t,
                 correction,
@@ -891,7 +898,9 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         | Operation::Ack { .. }
         | Operation::AckEach { .. }) => super::delivery::apply(tx, op),
         op @ (Operation::Progress { .. }
-        | Operation::WorkerResultReturned { .. }
+        | Operation::WorkerResultsReturned { .. }
+        | Operation::ClaimTaskPublication { .. }
+        | Operation::TaskPublished { .. }
         | Operation::SourceOutcome { .. }
         | Operation::DelegateUnavailable { .. }
         | Operation::ReleaseSpawn { .. }
