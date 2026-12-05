@@ -114,11 +114,8 @@ impl RuntimeSpec {
         if !self.executable_path(dir).is_file() {
             return false;
         }
-        match std::fs::read_to_string(Self::installed_marker_path(dir)) {
-            Ok(marker) => marker.trim() == self.archive.sha256,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => false,
-        }
+        std::fs::read_to_string(Self::installed_marker_path(dir))
+            .is_ok_and(|marker| marker.trim() == self.archive.sha256)
     }
 }
 
