@@ -633,3 +633,124 @@ async fn owner_identity() {
         Some("allow")
     );
 }
+
+#[test]
+fn room_cards_excludes_pane_status_and_hidden_interactions() {
+    run_large_stack_async_test("xroom-non-card-surfaces", non_card_surfaces);
+}
+
+async fn non_card_surfaces() {
+    let world = coordinator("xroom-non-card-surfaces").await;
+    let owner = world
+        .app
+        .lock()
+        .await
+        .sessions()
+        .get_session(&world.other_room)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    let state = &world.router.runtime_state;
+
+    // One real card, one PaneStatus (expired deadline), and one Hidden (usage-limit stop).
+    let _real_card = state
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &world.other_room,
+            card("xroom-real-card", &world.ids["q"], false),
+        )
+        .await
+        .unwrap();
+    let deadline_id = format!("agent-deadline-ended-{}-1700000000000", world.ids["q"]);
+    let deadline_status = RuntimeInteraction::for_kernel_operation(
+        &deadline_id,
+        &deadline_id,
+        "Agent time limit ended",
+        "q's time limit ended.",
+        vec![
+            RuntimeInteractionChoice::new(
+                "extend_limit",
+                "Extend limit by 1 hour",
+                "extend_limit",
+                None,
+            ),
+            RuntimeInteractionChoice::new("dismiss", "Dismiss", "dismiss", None),
+        ],
+    )
+    .without_timeout()
+    .with_related_agent_id(world.ids["q"].clone());
+    let _deadline_rx = state
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::PaneStatus,
+            &world.other_room,
+            &owner,
+            deadline_status,
+        )
+        .await
+        .unwrap();
+    let usage_id = format!("usage-limit-{}-1", world.ids["q"]);
+    let usage_hidden = RuntimeInteraction::for_kernel_operation(
+        &usage_id,
+        &usage_id,
+        "Usage limit reached",
+        "Paused until reset.",
+        vec![RuntimeInteractionChoice::new(
+            "not_now", "Not now", "not_now", None,
+        )],
+    )
+    .without_timeout()
+    .with_related_agent_id(world.ids["q"].clone());
+    let _usage_rx = state
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::Hidden,
+            &world.other_room,
+            &owner,
+            usage_hidden,
+        )
+        .await
+        .unwrap();
+
+    let listed_room = room_command(&world, "a", &format!("room cards {}", world.other_room)).await;
+    assert!(listed_room.ok, "{listed_room:?}");
+    let room_card_ids: Vec<&str> = listed_room.payload["response"]["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|card| card["id"].as_str())
+        .collect();
+    assert_eq!(room_card_ids, ["xroom-real-card"], "{listed_room:?}");
+
+    let listed_kernel = room_command(&world, "a", "room cards").await;
+    assert!(listed_kernel.ok, "{listed_kernel:?}");
+    let kernel_card_ids: Vec<&str> = listed_kernel.payload["response"]["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|card| card["id"].as_str())
+        .collect();
+    assert!(
+        kernel_card_ids.is_empty(),
+        "pane status and hidden interactions must not appear in kernel decisions: {listed_kernel:?}"
+    );
+
+    let inspect_pane = room_command(
+        &world,
+        "a",
+        &format!("room card {deadline_id} {}", world.other_room),
+    )
+    .await;
+    assert!(
+        !inspect_pane.ok,
+        "room card must not expose pane status as a card: {inspect_pane:?}"
+    );
+
+    assert_eq!(
+        state
+            .list_owner_interactions(&owner)
+            .into_iter()
+            .map(|card| card.interaction_id)
+            .collect::<Vec<_>>(),
+        vec!["xroom-real-card".to_string()],
+        "ListOwnerInteractions must include only real cards, never PaneStatus or Hidden"
+    );
+}
