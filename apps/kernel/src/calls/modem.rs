@@ -300,15 +300,40 @@ impl ModemBackend for MmcliModemBackend {
                 ])
                 .await?;
             let call_id = parse_created_call_id(&create_stdout)?;
-            self.run_mmcli(vec![
-                "-m".to_string(),
-                modem_id.clone(),
-                "-o".to_string(),
-                call_id.clone(),
-                "--start".to_string(),
-            ])
-            .await?;
-            self.fetch_call_detail(&modem_id, &call_id).await
+            if let Err(error) = self
+                .run_mmcli(vec![
+                    "-m".to_string(),
+                    modem_id.clone(),
+                    "-o".to_string(),
+                    call_id.clone(),
+                    "--start".to_string(),
+                ])
+                .await
+            {
+                let _ = self
+                    .run_mmcli(vec![
+                        "-m".to_string(),
+                        modem_id.clone(),
+                        format!("--voice-delete-call={call_id}"),
+                    ])
+                    .await;
+                return Err(error);
+            }
+            match self.fetch_call_detail(&modem_id, &call_id).await {
+                Ok(record) => Ok(record),
+                Err(error) => {
+                    let _ = self
+                        .run_mmcli(vec![
+                            "-m".to_string(),
+                            modem_id.clone(),
+                            "-o".to_string(),
+                            call_id.clone(),
+                            "--hangup".to_string(),
+                        ])
+                        .await;
+                    Err(error)
+                }
+            }
         })
     }
 
@@ -326,7 +351,21 @@ impl ModemBackend for MmcliModemBackend {
                 "--accept".to_string(),
             ])
             .await?;
-            self.fetch_call_detail(&modem_id, &call_id).await
+            match self.fetch_call_detail(&modem_id, &call_id).await {
+                Ok(record) => Ok(record),
+                Err(error) => {
+                    let _ = self
+                        .run_mmcli(vec![
+                            "-m".to_string(),
+                            modem_id.clone(),
+                            "-o".to_string(),
+                            call_id.clone(),
+                            "--hangup".to_string(),
+                        ])
+                        .await;
+                    Err(error)
+                }
+            }
         })
     }
 
@@ -539,13 +578,17 @@ pub fn parse_call_detail_json(modem_id: &str, json: &str) -> Result<CallRecord, 
         .get("state-reason")
         .and_then(Value::as_str)
         .and_then(non_placeholder_str);
+    // Upstream ModemManager `cli/mmcli-output.c` emits `call.properties.audio-port` and
+    // `call.audio-format`; keep fallback to nested `call.audio.{port,format}` for older dumps.
     let audio = call.get("audio");
-    let audio_port = audio
-        .and_then(|node| node.get("port"))
+    let audio_port = props
+        .get("audio-port")
+        .or_else(|| audio.and_then(|node| node.get("port")))
         .and_then(Value::as_str)
         .and_then(non_placeholder_str);
-    let audio_format = audio
-        .and_then(|node| node.get("format"))
+    let audio_format = call
+        .get("audio-format")
+        .or_else(|| audio.and_then(|node| node.get("format")))
         .and_then(parse_audio_format);
 
     Ok(CallRecord {
