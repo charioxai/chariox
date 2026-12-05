@@ -772,6 +772,14 @@ impl KernelRuntimeState {
                     prepared.prompt.target_agent_id(),
                 )
                 .await?;
+                if !prepared.force_queue {
+                    self.retire_stale_local_run_for_next_turn(
+                        &prepared.session_id,
+                        prepared.prompt.target_agent_id(),
+                        true,
+                    )
+                    .await?;
+                }
                 let refreshed = self
                     .with_external_command_authority(authority)
                     .refresh_project_prompt_provider(
@@ -831,6 +839,14 @@ impl KernelRuntimeState {
                         &target_agent_id,
                     )
                     .is_some();
+                if !has_active
+                    && !prepared.force_queue
+                    && owned
+                        .local_run_settings_stale_for_next_turn(&session_id, &target_agent_id)?
+                {
+                    self.retire_stale_local_run_for_next_turn(&session_id, &target_agent_id, false)
+                        .await?;
+                }
                 let has_run = owned
                     .provider_store
                     .get_run_for_agent(&session_id, &target_agent_id)

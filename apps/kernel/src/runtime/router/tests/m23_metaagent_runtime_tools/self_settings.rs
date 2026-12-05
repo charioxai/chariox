@@ -159,3 +159,131 @@ fn agent_profile_turn_end_reports_pending_to_the_cli_and_requesting_agent() {
         assert!(peer.ok, "{peer:?}");
     });
 }
+
+#[test]
+fn agent_profile_turn_end_applies_on_next_routed_submit_prompt() {
+    run_large_stack_async_test("settings-at-turn-end-next-prompt", || async {
+        let world = world("settings-at-turn-end-next-prompt").await;
+        let agent_id = world.ids["b"].clone();
+        let old_run_id = {
+            let app = world.app.lock().await;
+            app.providers()
+                .get_run_for_agent(&world.room, &agent_id)
+                .expect("b has an active provider run")
+                .id()
+                .to_string()
+        };
+
+        let result = room_command(
+            &world,
+            "b",
+            "agent settings set --model m-next --at-turn-end",
+        )
+        .await;
+        assert!(result.ok, "{result:?}");
+        assert_eq!(
+            result.payload["response"]["status"],
+            "pending until this turn ends"
+        );
+
+        let focus = LocalDaemonRequest::FocusAgent(crate::local::FocusAgentRequest {
+            session_id: world.room.clone(),
+            agent_id: agent_id.clone(),
+        });
+        let focus_cmd = KernelCommand::from_local_request_with_caller(
+            "focus-b-before-complete",
+            crate::runtime::command::KernelCommandSource::LocalCli,
+            world
+                .router
+                .local_terminal_caller(
+                    crate::runtime::command::KernelCommandSource::LocalCli,
+                    "row70-owner-terminal",
+                )
+                .await,
+            None,
+            None,
+            &focus,
+        );
+        world
+            .router
+            .dispatch(focus_cmd, focus)
+            .await
+            .expect("focusing b succeeds");
+
+        let complete = LocalDaemonRequest::CompletePrompt(crate::local::CompletePromptRequest {
+            session_id: world.room.clone(),
+        });
+        let complete_cmd =
+            KernelCommand::from_local_request("complete-after-turn-end", None, None, &complete);
+        let LocalDaemonResponse::PromptCompleted { .. } = world
+            .router
+            .dispatch(complete_cmd, complete)
+            .await
+            .expect("busy turn completes")
+        else {
+            panic!("expected PromptCompleted");
+        };
+
+        let read = LocalDaemonRequest::GetAgentSettings(crate::local::GetAgentSettingsRequest {
+            session_id: Some(world.room.clone()),
+            agent: "b".into(),
+        });
+        let read_cmd = KernelCommand::from_local_request("read-after-turn-end", None, None, &read);
+        let LocalDaemonResponse::AgentSettings { agent } = world
+            .router
+            .dispatch(read_cmd, read)
+            .await
+            .expect("settings read succeeds")
+        else {
+            panic!("expected AgentSettings");
+        };
+        assert_eq!(agent.model.as_deref(), Some("m-next"));
+        assert!(agent.pending_profile.is_none());
+
+        let attachment_id = {
+            let mut app = world.app.lock().await;
+            crate::app::KernelSessionService::new(&mut app)
+                .attach(crate::attachment::AttachRequest::new(
+                    &world.room,
+                    "row70-router-client",
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ))
+                .expect("client attaches")
+                .id()
+                .to_string()
+        };
+        let submit = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: world.room.clone(),
+            attachment_id,
+            target_agent_id: Some(agent_id.clone()),
+            prompt: "next turn after at-turn-end".into(),
+            attachments: Vec::new(),
+        });
+        let submit_cmd =
+            KernelCommand::from_local_request("submit-after-turn-end", None, None, &submit);
+        let LocalDaemonResponse::PromptSubmitted { .. } = world
+            .router
+            .dispatch(submit_cmd, submit)
+            .await
+            .expect("next prompt submits")
+        else {
+            panic!("expected PromptSubmitted");
+        };
+
+        let app = world.app.lock().await;
+        assert_eq!(
+            app.providers()
+                .get_run(&old_run_id)
+                .expect("old run exists")
+                .state(),
+            crate::provider::ProviderRunState::Ended,
+            "old provider run must be retired before starting the next turn"
+        );
+        let new_run = app
+            .providers()
+            .get_run_for_agent(&world.room, &agent_id)
+            .expect("next prompt launches a fresh provider run");
+        assert_ne!(new_run.id(), old_run_id);
+        assert_eq!(new_run.model(), "m-next");
+    });
+}
