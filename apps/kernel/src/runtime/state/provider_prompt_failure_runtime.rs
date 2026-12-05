@@ -599,30 +599,38 @@ impl KernelRuntimeState {
             }
             owned.provider_run_projection.update(outcome.into_run());
         }
+        let owned_for_removal = owned.clone();
+        let session_id = session_id.to_owned();
+        let run_id = provider_run_id.to_owned();
+        // Drive retirement to completion outside the app lock so an immediate
+        // substitute, usage-limit retry, or next primary turn does not collide
+        // with the dying process.
         let removal = self
-            .with_app_side_effect(|app| {
-                let run = owned.provider_store.get_run(provider_run_id)?;
-                let session = owned.session_store.get_session(session_id)?;
+            .retry_process_retirement(move |app| {
+                let run = owned_for_removal.provider_store.get_run(&run_id)?;
+                let session = owned_for_removal.session_store.get_session(&session_id)?;
                 let Some(agent_id) = run.agent_instance_id() else {
                     return crate::app::ProviderLaunchProcessRuntime::new(app)
-                        .remove_run(provider_run_id)
+                        .remove_run(&run_id)
                         .map(Some);
                 };
-                owned
-                    .prompt_state_owner
-                    .with_active_prompt(&session, agent_id, |prompt| {
+                owned_for_removal.prompt_state_owner.with_active_prompt(
+                    &session,
+                    agent_id,
+                    |prompt| {
                         if prompt.is_some_and(|prompt| {
                             prompt.status() == crate::session::PromptStatus::Cancelling
                                 && prompt
                                     .durable_delivery_provider_run_id()
-                                    .is_none_or(|id| id == provider_run_id)
+                                    .is_none_or(|id| id == run_id)
                         }) {
                             return Ok(None);
                         }
                         crate::app::ProviderLaunchProcessRuntime::new(app)
-                            .remove_run(provider_run_id)
+                            .remove_run(&run_id)
                             .map(Some)
-                    })
+                    },
+                )
             })
             .await;
         let process_key = match removal {

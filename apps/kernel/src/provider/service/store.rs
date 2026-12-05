@@ -686,6 +686,10 @@ impl ProviderProcessServiceStore {
         self.write().enable_workflow_tools(run_id)
     }
 
+    pub(crate) fn clear_pty_target(&self, run_id: &str) -> Result<RuntimeProviderRun, DaemonError> {
+        self.write().clear_pty_target(run_id)
+    }
+
     pub(crate) fn mark_workflow_fresh_context(
         &self,
         run_id: &str,

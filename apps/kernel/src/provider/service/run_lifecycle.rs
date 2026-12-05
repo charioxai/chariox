@@ -666,6 +666,15 @@ impl ProviderProcessService {
         Ok(run.clone())
     }
 
+    pub(super) fn clear_pty_target(
+        &mut self,
+        run_id: &str,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        let run = self.get_run_mut(run_id)?;
+        run.clear_pty_target();
+        Ok(run.clone())
+    }
+
     pub(super) fn mark_workflow_fresh_context(
         &mut self,
         run_id: &str,

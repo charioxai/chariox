@@ -2425,3 +2425,67 @@ async fn usage_limit_early_recovery_claims_the_armed_stop_after_a_new_meter_read
     );
     team.rt().end_resume_send(&agent);
 }
+
+#[tokio::test]
+async fn a_usage_limit_retry_succeeds_while_the_previous_process_takes_time_to_retire() {
+    let team = team(config(UsageLimitResume::Automatic), 1).await;
+    team.hit_the_limit(0).await;
+    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    let at = team.stop(0).unwrap().resumes_at_ms.unwrap();
+    let ticked = at.max(stagger);
+    tick(team.rt(), ticked).await;
+    let first_retry = team
+        .rt()
+        .owned
+        .provider_store
+        .get_run_for_agent(&team.session_id, &team.lanes[0].agent_id)
+        .expect("the first retry runs");
+    let hold = Arc::new(
+        team.rt()
+            .with_app_side_effect(|app| app.pty_mut().hold_retirement_for_test(first_retry.id()))
+            .await
+            .expect("the first retry has a managed PTY"),
+    );
+    let releaser_hold = Arc::clone(&hold);
+    let releaser = tokio::spawn(async move {
+        releaser_hold.entered().await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        releaser_hold.release();
+    });
+
+    team.rt()
+        .fail_owned_provider_prompt(&team.session_id, first_retry.id(), WEEKLY, true)
+        .await
+        .unwrap();
+
+    assert!(
+        hold.was_entered(),
+        "the previous retry retirement hold must be exercised"
+    );
+    let UsageLimitStopState::Armed { at_ms } = team.stop(0).unwrap().state else {
+        panic!("the second retry must be armed after refusal");
+    };
+    tick(team.rt(), at_ms.max(ticked + stagger)).await;
+    assert!(
+        matches!(
+            team.stop(0).unwrap().state,
+            UsageLimitStopState::Resuming { .. }
+        ),
+        "the next retry must resume without colliding on the retiring PTY target: {:?}",
+        team.stop(0)
+    );
+    let second_retry = team
+        .rt()
+        .owned
+        .provider_store
+        .get_run_for_agent(&team.session_id, &team.lanes[0].agent_id)
+        .expect("the second retry must launch a fresh provider run");
+    assert_ne!(second_retry.id(), first_retry.id());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), releaser).await;
+    hold.release();
+    let first_gone = team
+        .rt()
+        .with_app_side_effect(|app| !app.pty().has_process(first_retry.id()))
+        .await;
+    assert!(first_gone, "the first retry process must finish retiring");
+}
