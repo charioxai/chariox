@@ -55,6 +55,14 @@ test("describeCliError turns an unauthenticated provider refusal into one plain 
       "Codex is signed out. Choose Sign in in Provider Accounts, then try again.",
     ],
     [
+      new Error("claude account `work:prod`: not authenticated; choose Sign in for this account in Provider Accounts, then retry"),
+      "Claude is signed out. Choose Sign in in Provider Accounts, then try again.",
+    ],
+    [
+      new Error("kernel transport `handle kernel response` failed: claude account `work:prod`: not authenticated"),
+      "Claude is signed out. Choose Sign in in Provider Accounts, then try again.",
+    ],
+    [
       new LocalIpcError(
         "handle kernel response",
         "provider profile is not authenticated; choose Sign in for this account in Provider Accounts, then retry",

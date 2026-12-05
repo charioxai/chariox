@@ -40,7 +40,7 @@ function formatProviderDisplayName(raw: string): string {
 // An unauthenticated provider refusal carries account/transport detail for the log; the person reads one plain state and the Sign in action.
 function plainUnauthenticatedRefusal(unwrapped: string, code: string | null): string | null {
   const body = unwrapped.replace(/\s*\(code=[^)]*\)\s*$/i, "").trim()
-  const accountMatch = /^(?:selected\s+)?(\w+) account\b[^:]*:\s*(?:is\s+)?not authenticated\b/i.exec(body)
+  const accountMatch = /^(?:selected\s+)?(\w+) account\b(?:`[^`]*`|[^:`])*:\s*(?:is\s+)?not authenticated\b/i.exec(body)
     ?? /^selected\s+(\w+) account\b.*\bnot authenticated\b/i.exec(body)
   if (accountMatch) {
     return `${formatProviderDisplayName(accountMatch[1]!)} is signed out. Choose Sign in in Provider Accounts, then try again.`
