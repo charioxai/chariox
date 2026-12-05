@@ -75,7 +75,7 @@ impl KernelRuntimeOwnedState {
                 .unwrap_or(false)
     }
 
-    fn has_usable_substitute(
+    pub(super) fn has_usable_substitute(
         &self,
         agent: &crate::agent::AgentInstance,
     ) -> Result<bool, DaemonError> {

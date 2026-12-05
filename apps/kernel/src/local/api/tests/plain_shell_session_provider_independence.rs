@@ -138,6 +138,7 @@ fn plain_shell_session_succeeds_with_unauthenticated_opencode_default() {
     let worktree = crate::test_support::TestWorktree::new("plain-shell-unauth-opencode");
     let harness = LocalRouterTestHarness::new();
     let profile = ensure_unauthenticated_profile(&harness, "opencode", "opencode-1", true);
+    set_config(&harness, "providers.default", "opencode");
     seed_catalog(
         &harness,
         "opencode",
@@ -145,7 +146,6 @@ fn plain_shell_session_succeeds_with_unauthenticated_opencode_default() {
         &profile.profile_id,
         opencode_go_catalog(),
     );
-    set_config(&harness, "providers.default", "opencode");
 
     // First with only providers.default = opencode (no configured model).
     harness
@@ -470,4 +470,254 @@ fn spawning_named_agent_on_unauthenticated_account_names_agent_and_account() {
         "prompt refusal must not expose internal profile_id: {}",
         mapped_prompt.message
     );
+}
+
+#[test]
+fn default_agent_without_agent_defaults_lazily_resolves_catalog_model_and_effort_on_first_prompt() {
+    crate::test_support::isolated_env_test!();
+    let _claude_bin = crate::test_support::TestClaudeExecutable::new();
+    let worktree = crate::test_support::TestWorktree::new("lazy-default-agent-model");
+    let vault_path = worktree.path().join("test-vault.json");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault_path.display().to_string();
+    let harness = LocalRouterTestHarness::with_config(config.clone());
+    let claude_profile = ensure_unauthenticated_profile(&harness, "claude", "claude-auth", true);
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        "fixture passphrase",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .expect("unlocking test vault should succeed");
+    crate::provider::store_provider_account_credential(
+        &config,
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        "claude",
+        &claude_profile.profile_id,
+        "sk-ant-oat01-TESTONLY-lazy-default-agent-model-aaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        false,
+    )
+    .expect("storing test claude credential should succeed");
+    harness.with_app(|app| {
+        app.provider_account_profile_registry()
+            .update_observation(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &claude_profile.profile_id,
+                crate::account_profile::ProviderAccountAuthState::Authenticated,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("marking claude profile authenticated should succeed");
+    });
+    set_config(&harness, "providers.default", "claude");
+
+    let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .expect("session creation without agent_defaults should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    assert_eq!(agent.provider(), "claude");
+    assert_eq!(
+        agent.model(),
+        None,
+        "CreateSession without agent_defaults must stay independent of provider catalogs"
+    );
+    assert_eq!(agent.effort(), None);
+
+    let LocalDaemonResponse::SessionAttached { attachment, .. } = harness
+        .dispatch(LocalDaemonRequest::AttachToSession(
+            AttachToSessionRequest {
+                session_id: session.id().to_string(),
+                client_id: "lazy-model-test".to_string(),
+                capability_level: ClientCapabilityLevel::FullTerminal,
+            },
+        ))
+        .expect("attaching to session should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+
+    let submit_result = harness.dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        session_id: session.id().to_string(),
+        attachment_id: attachment.id().to_string(),
+        target_agent_id: Some(agent.id().to_string()),
+        prompt: "hello".to_string(),
+        attachments: Vec::new(),
+    }));
+    let launched_provider = match submit_result {
+        Ok(LocalDaemonResponse::PromptSubmitted { .. }) => true,
+        // Under nested Bubblewrap confinement, child provider spawn is blocked after lazy model
+        // resolution and durable persistence have already completed.
+        Err(DaemonError::LocalTransport {
+            operation: "kernel_state_confinement",
+            ..
+        }) => false,
+        other => panic!("unexpected first prompt result: {other:?}"),
+    };
+
+    let LocalDaemonResponse::SessionState { session, .. } = harness
+        .dispatch(LocalDaemonRequest::GetSessionState(
+            GetSessionStateRequest {
+                session_id: session.id().to_string(),
+            },
+        ))
+        .expect("reading session state should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let updated = session
+        .agents()
+        .iter()
+        .find(|candidate| candidate.id() == agent.id())
+        .expect("default agent should remain in session");
+    let resolved_model = updated
+        .model()
+        .expect("first prompt must resolve a concrete catalog model");
+    assert_ne!(
+        resolved_model, "default",
+        "first prompt must never persist literal \"default\" as the agent model"
+    );
+    let resolved_effort = updated
+        .effort()
+        .expect("first prompt must resolve a concrete catalog effort");
+    assert!(!resolved_effort.trim().is_empty());
+
+    if launched_provider {
+        harness.with_app(|app| {
+            let run = app
+                .providers()
+                .get_run_for_agent(session.id(), agent.id())
+                .expect("provider run should be active for agent");
+            assert_eq!(run.model(), resolved_model);
+            assert_eq!(run.variant(), Some(resolved_effort));
+        });
+    }
+    let _ = harness.dispatch(LocalDaemonRequest::EndSession(EndSessionRequest {
+        session_id: session.id().to_string(),
+    }));
+}
+
+#[test]
+fn default_opencode_agent_without_configured_model_lazily_resolves_go_default_and_refuses_unauthenticated(
+) {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("lazy-opencode-go-refusal");
+    let harness = LocalRouterTestHarness::new();
+    let profile = ensure_unauthenticated_profile(&harness, "opencode", "opencode-1", true);
+    set_config(&harness, "providers.default", "opencode");
+    seed_catalog(
+        &harness,
+        "opencode",
+        "opencode",
+        &profile.profile_id,
+        opencode_go_catalog(),
+    );
+
+    let LocalDaemonResponse::SessionCreated { session, agent, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .expect("plain session creation with unset providers.model must succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    assert_eq!(agent.provider(), "opencode");
+    assert_eq!(agent.model(), None);
+
+    let LocalDaemonResponse::SessionAttached { attachment, .. } = harness
+        .dispatch(LocalDaemonRequest::AttachToSession(
+            AttachToSessionRequest {
+                session_id: session.id().to_string(),
+                client_id: "lazy-opencode-go-test".to_string(),
+                capability_level: ClientCapabilityLevel::FullTerminal,
+            },
+        ))
+        .expect("attaching to session should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+
+    let error = harness
+        .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            session_id: session.id().to_string(),
+            attachment_id: attachment.id().to_string(),
+            target_agent_id: Some(agent.id().to_string()),
+            prompt: "hello".to_string(),
+            attachments: Vec::new(),
+        }))
+        .expect_err("first prompt must lazily resolve opencode-go default and refuse unauthenticated account");
+    assert!(
+        matches!(
+            error,
+            DaemonError::ProviderProfileRefused {
+                reason: crate::error::ProviderProfileRefusal::Unauthenticated,
+                ..
+            }
+        ),
+        "expected ProviderProfileRefused::Unauthenticated, got: {error:?}"
+    );
+    let mapped = crate::transport::kernel_protocol::map_kernel_error(&error);
+    assert_eq!(mapped.code, "provider_profile_unauthenticated");
+    let expected_name = agent.alias().unwrap_or_else(|| agent.agent_ref());
+    assert!(
+        mapped.message.contains(&format!("agent `{expected_name}`")),
+        "refusal must name the agent: {}",
+        mapped.message
+    );
+    assert!(
+        mapped.message.contains("default opencode account"),
+        "refusal must name the default account selection: {}",
+        mapped.message
+    );
+    assert!(
+        mapped.message.contains("opencode account `opencode-1`"),
+        "refusal must name the account: {}",
+        mapped.message
+    );
+}
+
+#[test]
+fn create_session_with_blank_or_default_agent_selection_placeholders_stays_provider_independent() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("placeholder-agent-defaults");
+    let harness = LocalRouterTestHarness::new();
+    let profile = ensure_unauthenticated_profile(&harness, "opencode", "opencode-1", true);
+    set_config(&harness, "providers.default", "opencode");
+    set_config(&harness, "providers.model", "opencode-go/kimi");
+    seed_catalog(
+        &harness,
+        "opencode",
+        "opencode",
+        &profile.profile_id,
+        opencode_go_catalog(),
+    );
+
+    let request =
+        worktree
+            .session_request()
+            .with_agent_defaults(crate::session::SessionAgentDefaults {
+                provider: "default".to_string(),
+                model: Some("default".to_string()),
+                effort: Some("  ".to_string()),
+                service_tier: Some("default".to_string()),
+                account_profile: Some(" default ".to_string()),
+                execution_mode: None,
+                permission_level: None,
+            });
+
+    let LocalDaemonResponse::SessionCreated { agent, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateSession(request))
+        .expect("blank and \"default\" placeholders must not trigger eager provider catalog or auth checks")
+    else {
+        panic!("unexpected local response");
+    };
+    assert_eq!(agent.model(), None);
+    assert_eq!(agent.effort(), None);
 }

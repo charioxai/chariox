@@ -112,7 +112,8 @@ pub(crate) fn resolve_placeholder_provider(
     runtime_owner_user_id: &str,
     provider: &str,
 ) -> String {
-    if !provider.trim().is_empty() && provider != "default" {
+    let provider = provider.trim();
+    if !provider.is_empty() && provider != "default" {
         return provider.to_owned();
     }
     let owner = provider_account_authority_owner_user_id(config, runtime_owner_user_id);

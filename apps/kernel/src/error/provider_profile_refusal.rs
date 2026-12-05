@@ -51,19 +51,44 @@ fn uses_default_account(account_profile: Option<&str>) -> bool {
         .is_none_or(|profile| profile.is_empty() || profile == "default")
 }
 
-pub(crate) fn agent_requester(agent: &crate::agent::AgentInstance) -> String {
-    let name = agent
+fn canonical_provider_name(provider: &str) -> &str {
+    crate::provider::canonical_provider_family(provider).unwrap_or(provider)
+}
+
+fn agent_display_name(agent: &crate::agent::AgentInstance) -> &str {
+    agent
         .alias()
         .map(str::trim)
         .filter(|alias| !alias.is_empty())
-        .unwrap_or_else(|| agent.agent_ref());
-    if uses_default_account(Some(agent.provider_account_profile())) {
-        format!(
-            "agent `{name}` (using the default {} account)",
-            agent.provider()
-        )
+        .unwrap_or_else(|| agent.agent_ref())
+}
+
+pub(crate) fn agent_requester(agent: &crate::agent::AgentInstance) -> String {
+    launch_requester(
+        agent,
+        agent.provider(),
+        Some(agent.provider_account_profile()),
+        false,
+    )
+}
+
+pub(crate) fn launch_requester(
+    agent: &crate::agent::AgentInstance,
+    provider: &str,
+    account_selection: Option<&str>,
+    is_turn_substitute: bool,
+) -> String {
+    let name = agent_display_name(agent);
+    let provider = canonical_provider_name(provider);
+    let subject = if is_turn_substitute {
+        format!("substitute for agent `{name}`")
     } else {
         format!("agent `{name}`")
+    };
+    if uses_default_account(account_selection) {
+        format!("{subject} (using the default {provider} account)")
+    } else {
+        subject
     }
 }
 
@@ -72,6 +97,7 @@ pub(crate) fn spawn_requester(
     provider: &str,
     account_profile: Option<&str>,
 ) -> String {
+    let provider = canonical_provider_name(provider);
     let subject = match alias.map(str::trim).filter(|alias| !alias.is_empty()) {
         Some(alias) => format!("agent `{alias}`"),
         None => "the new agent".to_string(),
@@ -84,9 +110,49 @@ pub(crate) fn spawn_requester(
 }
 
 pub(crate) fn room_default_requester(provider: &str, account_profile: Option<&str>) -> String {
+    let provider = canonical_provider_name(provider);
     if uses_default_account(account_profile) {
         format!("the room's default agent (using the default {provider} account)")
     } else {
         "the room's default agent".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requester_formatting_normalizes_provider_family_ids() {
+        let mut sessions =
+            crate::session::SessionService::new(&crate::config::DaemonConfig::for_tests());
+        let session = sessions
+            .create_session(crate::session::CreateSessionRequest::new(
+                "workspace",
+                "worktree",
+            ))
+            .expect("session should create");
+        let mut service = crate::agent::AgentService::new();
+        let agent = service
+            .create_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "claude-p")
+                    .with_alias("foo")
+                    .with_account_profile("default"),
+                &mut sessions,
+            )
+            .expect("agent should spawn");
+
+        assert_eq!(
+            agent_requester(&agent),
+            "agent `foo` (using the default claude account)"
+        );
+        assert_eq!(
+            spawn_requester(Some("coder"), "claude-p", Some("default")),
+            "agent `coder` (using the default claude account)"
+        );
+        assert_eq!(
+            room_default_requester("claude-headless", None),
+            "the room's default agent (using the default claude account)"
+        );
     }
 }
