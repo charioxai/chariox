@@ -188,6 +188,14 @@ impl WatchedProcesses {
     pub(super) fn stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
+    #[cfg(test)]
+    pub(super) fn live_clear_for_test(&self) {
+        self.live.lock().unwrap().clear();
+    }
+    #[cfg(test)]
+    pub(super) fn clear_stopping_for_test(&self) {
+        self.stopping.store(false, Ordering::Release);
+    }
     pub(super) fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
         let owned: Vec<_> = match self.live.lock() {
@@ -523,6 +531,138 @@ pub(super) fn workspace_cwd(
             .filter(|p| p.starts_with(&root) && p.is_dir())
             .ok_or_else(|| error("cwd must be a directory inside the agent workspace")),
     }
+}
+
+/// The run's workspace, a directory inside it, or a directory inside an authorized
+/// sibling Git worktree of the same repository.
+pub(super) fn watched_process_cwd(
+    run: &crate::provider::RuntimeProviderRun,
+    requested: Option<&str>,
+) -> Result<PathBuf, DaemonError> {
+    resolve_watched_process_cwd(run, requested, false)
+}
+
+/// Same workspace and sibling-worktree rule for a leased worker's watched process.
+pub(super) fn leased_process_cwd(
+    run: &crate::provider::RuntimeProviderRun,
+    requested: Option<&str>,
+) -> Result<PathBuf, DaemonError> {
+    resolve_watched_process_cwd(run, requested, true)
+}
+
+fn resolve_watched_process_cwd(
+    run: &crate::provider::RuntimeProviderRun,
+    requested: Option<&str>,
+    leased: bool,
+) -> Result<PathBuf, DaemonError> {
+    let unavailable = if leased {
+        "worker workspace unavailable"
+    } else {
+        "agent workspace unavailable"
+    };
+    let root = run
+        .working_directory()
+        .and_then(|p| p.canonicalize().ok())
+        .ok_or_else(|| crate::durable_state::agent_lifecycle::error(unavailable))?;
+    let Some(requested) = requested.filter(|c| !c.is_empty()) else {
+        return Ok(root);
+    };
+    let has_git_repo = crate::runtime::workspace_git_common::git_common_directory(&root).is_some();
+    let Some(candidate) = root
+        .join(requested)
+        .canonicalize()
+        .ok()
+        .filter(|p| p.is_dir())
+    else {
+        return Err(crate::durable_state::agent_lifecycle::error(
+            refuse_watched_process_cwd(requested, &root, leased, has_git_repo, false),
+        ));
+    };
+    if candidate.starts_with(&root) || is_authorized_sibling_worktree(&root, &candidate) {
+        return Ok(candidate);
+    }
+    Err(crate::durable_state::agent_lifecycle::error(
+        refuse_watched_process_cwd(requested, &root, leased, has_git_repo, true),
+    ))
+}
+
+fn refuse_watched_process_cwd(
+    requested: &str,
+    root: &Path,
+    leased: bool,
+    has_git_repo: bool,
+    exists_as_dir: bool,
+) -> String {
+    let workspace = root.display();
+    if leased {
+        if has_git_repo {
+            return format!(
+                "cwd must be inside the leased workspace `{workspace}` or a sibling Git worktree of the same repository; `{requested}` is not. Run `git worktree list` in `{workspace}` and retry with a directory inside the workspace or another listed worktree."
+            );
+        }
+        return format!(
+            "cwd must be inside the leased workspace `{workspace}`; `{requested}` is not. Retry with an existing directory inside `{workspace}`."
+        );
+    }
+    if !exists_as_dir {
+        if has_git_repo {
+            return format!(
+                "`{requested}` is not an existing directory. Pass an existing directory inside `{workspace}` or inside a sibling Git worktree of the same repository."
+            );
+        }
+        return format!(
+            "`{requested}` is not an existing directory. Pass an existing directory inside `{workspace}`."
+        );
+    }
+    if has_git_repo {
+        return format!(
+            "`{requested}` is outside the agent workspace `{workspace}` and is not a sibling Git worktree of the same repository. Run `git worktree list` in `{workspace}` and retry with a directory inside the workspace or another listed worktree."
+        );
+    }
+    format!(
+        "`{requested}` is outside the agent workspace `{workspace}`. Retry with a directory inside `{workspace}`."
+    )
+}
+
+fn is_authorized_sibling_worktree(root: &Path, candidate: &Path) -> bool {
+    let (Some(root_str), Some(candidate_str)) = (root.to_str(), candidate.to_str()) else {
+        return false;
+    };
+    let Some(root_worktree) = crate::runtime::workspace_git_common::find_repo_root(root_str)
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    let Some(candidate_worktree) =
+        crate::runtime::workspace_git_common::find_repo_root(candidate_str)
+            .ok()
+            .flatten()
+    else {
+        return false;
+    };
+    let Some(candidate_worktree_str) = candidate_worktree.to_str() else {
+        return false;
+    };
+    // A directory in the same checkout as `root` but outside `root` (such as `..` from a
+    // subfolder workspace) is not a sibling worktree.
+    if crate::runtime::workspace_git_common::same_fs_path(
+        &root_worktree.to_string_lossy(),
+        candidate_worktree_str,
+    ) {
+        return false;
+    }
+    let Some(registered) = crate::runtime::workspace_worktrees::registered_workspace_worktree(
+        root_str,
+        candidate_worktree_str,
+    )
+    .ok()
+    .flatten() else {
+        return false;
+    };
+    registered
+        .canonicalize()
+        .is_ok_and(|registered| candidate.starts_with(registered))
 }
 
 impl KernelRuntimeState {
