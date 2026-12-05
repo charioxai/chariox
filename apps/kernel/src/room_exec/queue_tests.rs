@@ -324,3 +324,136 @@ async fn a_named_stdin_file_replaced_by_fifo_during_admission_does_not_hold_the_
     );
     service.close("room", &id).unwrap();
 }
+
+#[tokio::test]
+async fn start_now_runs_memory_held_exec_open_job_and_releases_reservation() {
+    let directory = TempDir::new();
+    let service = limited(2 * 1024 * 1024 * 1024, 1 << 40);
+    let id = service
+        .open_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo started-523; echo done-523".into(),
+            ],
+            &crate::local::JobNeeds {
+                memory_gib: Some(4096),
+                cpus: None,
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    queued(&service, &id).await;
+    service.start_now("room", &id).unwrap();
+    let settled = tokio::time::timeout(Duration::from_secs(5), tests::collect(&service, &id)).await;
+    if settled.is_err() {
+        let state = service
+            .list("room")
+            .into_iter()
+            .find(|exec| exec.exec_id == id)
+            .map(|exec| exec.state);
+        let _ = service.close("room", &id);
+        panic!("start_now left exec_open_job stuck without running its command: state={state:?}");
+    }
+    let (stdout, stderr, outcome) = settled.unwrap();
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 0 },
+        "stderr={stderr:?}"
+    );
+    assert_eq!(String::from_utf8_lossy(&stdout), "started-523\ndone-523\n");
+    assert!(!service.has_running_work());
+    service.close("room", &id).unwrap();
+
+    // The 4096 GiB reservation must be released so a subsequent job fitting the 2 GiB pool runs.
+    let second = service
+        .open_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &["/bin/sh".into(), "-c".into(), "echo second-523".into()],
+            &crate::local::JobNeeds {
+                memory_gib: Some(1),
+                cpus: None,
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let (stdout, stderr, outcome) =
+        tokio::time::timeout(Duration::from_secs(5), tests::collect(&service, &second))
+            .await
+            .expect("second job must not stay blocked by the finished first job's reservation");
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 0 },
+        "stderr={stderr:?}"
+    );
+    assert_eq!(String::from_utf8_lossy(&stdout), "second-523\n");
+    service.close("room", &second).unwrap();
+}
+
+#[tokio::test]
+async fn start_now_preserves_written_job_environment_envelope() {
+    let directory = TempDir::new();
+    let service = limited(2 * 1024 * 1024 * 1024, 1 << 40);
+    let command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "printf '%s:%s' \"$SELECTED_523\" \"$CHARIOX_AGENT_WAKE_ID\"".into(),
+    ];
+    let id = service
+        .open_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &command,
+            &crate::local::JobNeeds {
+                memory_gib: Some(4096),
+                cpus: None,
+            },
+            None,
+            Some("agent".into()),
+            None,
+        )
+        .unwrap();
+    queued(&service, &id).await;
+    let envelope = serde_json::json!({
+        "argv": command,
+        "env": { "SELECTED_523": "from-envelope" },
+        "job_id": "job-523-env"
+    })
+    .to_string()
+        + "\n";
+    let next = service
+        .write(
+            "room",
+            &id,
+            0,
+            &base64::engine::general_purpose::STANDARD.encode(envelope.as_bytes()),
+        )
+        .unwrap();
+    service.close_stdin("room", &id, next).unwrap();
+    service.start_now("room", &id).unwrap();
+    let (stdout, stderr, outcome) =
+        tokio::time::timeout(Duration::from_secs(5), tests::collect(&service, &id))
+            .await
+            .expect("enveloped job must complete after start_now");
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 0 },
+        "stderr={stderr:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "from-envelope:job-523-env"
+    );
+    assert!(!service.has_running_work());
+    service.close("room", &id).unwrap();
+}

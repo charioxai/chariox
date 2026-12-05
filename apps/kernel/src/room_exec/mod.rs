@@ -206,6 +206,22 @@ impl Record {
         self.reader_deadline
             .send_replace(tokio::time::Instant::now() + self.reader_lease);
     }
+
+    /// A job opened through `ExecOpenJob` accepts an optional JSON environment
+    /// envelope on stdin before starting or reading. Direct callers that force-start
+    /// or read without writing an envelope still expect their command to run, so
+    /// close the unwritten stream at EOF so the wrapper execs the command directly.
+    fn close_unwritten_job_input(&self) {
+        if !self.job {
+            return;
+        }
+        let mut input = self.input.lock().expect("exec input poisoned");
+        if input.offset == 0 {
+            if let Some(sender) = input.sender.take() {
+                let _ = sender.try_send(None);
+            }
+        }
+    }
 }
 
 struct Input {
@@ -438,11 +454,13 @@ impl RoomExecService {
             job,
             minimum_memory,
             launch_command: if job {
-                vec![
+                let mut wrapper = vec![
                     "python3".into(),
                     "-c".into(),
                     crate::jobs::COMMAND_WRAPPER.into(),
-                ]
+                ];
+                wrapper.extend(command.iter().cloned());
+                wrapper
             } else {
                 command.to_vec()
             },
@@ -695,6 +713,7 @@ impl RoomExecService {
     ) -> Result<ExecOutput, DaemonError> {
         let record = self.record(session_id, exec_id)?;
         record.renew_reader();
+        record.close_unwritten_job_input();
         let deadline = tokio::time::Instant::now() + wait.min(crate::room_terminal::MAX_WAIT);
         loop {
             // Register before inspecting state, so output cannot race the wait.
@@ -778,13 +797,16 @@ impl RoomExecService {
 
     pub fn start_now(&self, session_id: &str, exec_id: &str) -> Result<(), DaemonError> {
         let record = self.record(session_id, exec_id)?;
-        let state = record.state.lock().expect("exec state poisoned");
-        if !matches!(*state, ExecState::Queued { .. }) {
-            return Err(error(
-                "exec_not_queued",
-                "only a launch held before start can be started now",
-            ));
+        {
+            let state = record.state.lock().expect("exec state poisoned");
+            if !matches!(*state, ExecState::Queued { .. }) {
+                return Err(error(
+                    "exec_not_queued",
+                    "only a launch held before start can be started now",
+                ));
+            }
         }
+        record.close_unwritten_job_input();
         record.force.send_replace(true);
         Ok(())
     }

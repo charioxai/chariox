@@ -984,3 +984,209 @@ fn kernel_stdin_files_keep_owner_target_and_regular_file_checks() {
         );
     });
 }
+
+#[test]
+fn start_now_runs_memory_held_exec_open_job_through_run_command() {
+    run("start-now-exec-open-job", || async {
+        use crate::local::{JobNeeds, RunCommandOperation as Op, RunCommandResult as Res};
+        use crate::room_exec::{ExecOutcome, ExecState, ExecStream};
+        use base64::Engine as _;
+
+        let worktree = crate::test_support::TestWorktree::new("start_now_exec_open_job");
+        let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon boots");
+        let room = app
+            .sessions_mut()
+            .create_session(worktree.session_request())
+            .expect("room creates")
+            .id()
+            .to_string();
+        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+
+        let Res::ExecOpened { exec_id } = command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecOpenJob {
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "echo started-523; echo done-523".into(),
+                ],
+                needs: JobNeeds {
+                    memory_gib: Some(4096),
+                    cpus: None,
+                },
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected exec_opened");
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let Res::ExecListed { execs } =
+                    command_request(&router, DEFAULT_LOCAL_USER_ID, &room, Op::ExecList)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("expected exec_listed");
+                };
+                if execs.iter().any(|exec| {
+                    exec.exec_id == exec_id && matches!(exec.state, ExecState::Queued { .. })
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("exec_open_job with 4096 GiB must queue for memory");
+
+        command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecStartNow {
+                exec_id: exec_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let collected = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut cursor = 0;
+            let mut stdout = Vec::new();
+            loop {
+                let Res::ExecOutput { output } = command_request(
+                    &router,
+                    DEFAULT_LOCAL_USER_ID,
+                    &room,
+                    Op::ExecRead {
+                        exec_id: exec_id.clone(),
+                        after_cursor: cursor,
+                        wait_ms: 250,
+                    },
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected exec_output");
+                };
+                cursor = output.next_cursor;
+                for chunk in output.chunks {
+                    if chunk.stream == ExecStream::Stdout {
+                        stdout.extend(
+                            base64::engine::general_purpose::STANDARD
+                                .decode(&chunk.data_base64)
+                                .unwrap(),
+                        );
+                    }
+                }
+                if let Some(outcome) = output.outcome {
+                    break (stdout, outcome);
+                }
+            }
+        })
+        .await;
+        if collected.is_err() {
+            let listed = command_request(&router, DEFAULT_LOCAL_USER_ID, &room, Op::ExecList)
+                .await
+                .unwrap();
+            let _ = command_request(
+                &router,
+                DEFAULT_LOCAL_USER_ID,
+                &room,
+                Op::ExecClose {
+                    exec_id: exec_id.clone(),
+                },
+            )
+            .await;
+            panic!("exec_start_now left exec_open_job stuck: {listed:?}");
+        }
+        let (stdout, outcome) = collected.unwrap();
+        assert_eq!(outcome, ExecOutcome::Exited { code: 0 });
+        assert_eq!(String::from_utf8_lossy(&stdout), "started-523\ndone-523\n");
+
+        let Res::ExecListed { execs } =
+            command_request(&router, DEFAULT_LOCAL_USER_ID, &room, Op::ExecList)
+                .await
+                .unwrap()
+        else {
+            panic!("expected exec_listed");
+        };
+        assert!(execs
+            .iter()
+            .any(|exec| exec.exec_id == exec_id && exec.state == ExecState::Finished));
+        command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecClose { exec_id },
+        )
+        .await
+        .unwrap();
+
+        // Confirm the 4096 GiB reservation was released so a normal job runs immediately.
+        let Res::ExecOpened { exec_id: second } = command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecOpenJob {
+                command: vec!["/bin/sh".into(), "-c".into(), "echo second-523".into()],
+                needs: JobNeeds {
+                    memory_gib: Some(1),
+                    cpus: None,
+                },
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected exec_opened");
+        };
+        let (stdout, outcome) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut cursor = 0;
+            let mut stdout = Vec::new();
+            loop {
+                let Res::ExecOutput { output } = command_request(
+                    &router,
+                    DEFAULT_LOCAL_USER_ID,
+                    &room,
+                    Op::ExecRead {
+                        exec_id: second.clone(),
+                        after_cursor: cursor,
+                        wait_ms: 250,
+                    },
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected exec_output");
+                };
+                cursor = output.next_cursor;
+                for chunk in output.chunks {
+                    if chunk.stream == ExecStream::Stdout {
+                        stdout.extend(
+                            base64::engine::general_purpose::STANDARD
+                                .decode(&chunk.data_base64)
+                                .unwrap(),
+                        );
+                    }
+                }
+                if let Some(outcome) = output.outcome {
+                    break (stdout, outcome);
+                }
+            }
+        })
+        .await
+        .expect("second job must not be blocked by the finished first job");
+        assert_eq!(outcome, ExecOutcome::Exited { code: 0 });
+        assert_eq!(String::from_utf8_lossy(&stdout), "second-523\n");
+        command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecClose { exec_id: second },
+        )
+        .await
+        .unwrap();
+    });
+}
