@@ -297,6 +297,7 @@ export class MailActions {
 
     if (input.markRead) {
       this.mailFlag({ messageIds: messages.map((m) => m.id), read: true });
+      messages = messages.map((m) => this.db.getMessageById(m.id) ?? { ...m, unread: false });
     }
 
     const MAX_RESPONSE_BYTES = 192 * 1024;
@@ -891,7 +892,6 @@ export class MailActions {
   mailFlag({ messageIds, read, starred }) {
     let updated = 0;
     const undoToken = `undo-${randomUUID().slice(0, 12)}`;
-    const inverseItems = [];
     const byFolder = new Map();
 
     for (const id of messageIds) {
@@ -916,7 +916,6 @@ export class MailActions {
         removeFlags.push('\\Flagged');
       }
       this.db.updateMessageFlags(msg.id, [...next]);
-      inverseItems.push({ messageId: msg.id, flags: prevFlags });
       const key = `${msg.accountId}::${msg.folder}`;
       if (!byFolder.has(key)) {
         const srcFolder = this.db.getFolderByPath(msg.accountId, msg.folder);
@@ -927,20 +926,28 @@ export class MailActions {
           folderPath: msg.folder,
           sourceUidValidity: srcFolder?.uid_validity ? Number(srcFolder.uid_validity) : 0,
           uids: [],
+          pendingMessageIds: [],
           addFlags,
           removeFlags,
+          inverseItems: [],
         });
       }
-      byFolder.get(key).uids.push(msg.uid);
+      const batch = byFolder.get(key);
+      batch.inverseItems.push({ messageId: msg.id, flags: prevFlags });
+      if (Number(msg.uid) > 0) {
+        batch.uids.push(msg.uid);
+      } else {
+        batch.pendingMessageIds.push(msg.id);
+      }
       updated += 1;
     }
 
-    for (const batch of byFolder.values()) {
+    for (const { inverseItems, ...payload } of byFolder.values()) {
       this.db.recordPendingOp({
         id: `op-${randomUUID().slice(0, 12)}`,
-        accountId: batch.accountId,
+        accountId: payload.accountId,
         opType: 'flag',
-        payload: batch,
+        payload,
         inverse: { opType: 'restore_flags', items: inverseItems },
         undoToken,
       });
@@ -952,25 +959,51 @@ export class MailActions {
   mailLabel({ messageIds, add = [], remove = [] }) {
     let updated = 0;
     const undoToken = `undo-${randomUUID().slice(0, 12)}`;
-    const inverseItems = [];
-    let primaryAccountId = '';
+    const addLabels = [...new Set((add ?? []).map((l) => String(l).trim()).filter(Boolean))];
+    const removeLabels = [...new Set((remove ?? []).map((l) => String(l).trim()).filter(Boolean))];
+    const byFolder = new Map();
+
     for (const id of messageIds) {
       const msg = this.db.getMessageById(id);
       if (!msg) continue;
-      if (!primaryAccountId) primaryAccountId = msg.accountId;
-      inverseItems.push({ messageId: msg.id, labels: [...msg.labels] });
-      const set = new Set(msg.labels);
-      for (const l of add) set.add(l);
-      for (const l of remove) set.delete(l);
+      const prevLabels = [...(msg.labels ?? [])];
+      const set = new Set(prevLabels);
+      for (const l of addLabels) set.add(l);
+      for (const l of removeLabels) set.delete(l);
       this.db.updateMessageLabels(msg.id, [...set]);
+      const key = `${msg.accountId}::${msg.folder}`;
+      if (!byFolder.has(key)) {
+        const srcFolder = this.db.getFolderByPath(msg.accountId, msg.folder);
+        const srcAccount = this.db.getAccount(msg.accountId);
+        byFolder.set(key, {
+          accountId: msg.accountId,
+          sourceBindingId: srcAccount?.vaultBindingId ?? '',
+          folderPath: msg.folder,
+          sourceUidValidity: srcFolder?.uid_validity ? Number(srcFolder.uid_validity) : 0,
+          uids: [],
+          pendingMessageIds: [],
+          addLabels,
+          removeLabels,
+          inverseItems: [],
+        });
+      }
+      const batch = byFolder.get(key);
+      batch.inverseItems.push({ messageId: msg.id, labels: prevLabels });
+      if (Number(msg.uid) > 0) {
+        batch.uids.push(msg.uid);
+      } else {
+        batch.pendingMessageIds.push(msg.id);
+      }
       updated += 1;
     }
-    if (inverseItems.length > 0) {
+
+    for (const { inverseItems, ...payload } of byFolder.values()) {
+      if (payload.addLabels.length === 0 && payload.removeLabels.length === 0) continue;
       this.db.recordPendingOp({
         id: `op-${randomUUID().slice(0, 12)}`,
-        accountId: primaryAccountId,
+        accountId: payload.accountId,
         opType: 'label',
-        payload: { messageIds, add, remove },
+        payload,
         inverse: { opType: 'restore_labels', items: inverseItems },
         undoToken,
       });
@@ -1141,16 +1174,28 @@ export class MailActions {
         }
         if (curOp.status === 'done') {
           const movedUids = curOp.inverse.movedUids || {};
-          const reversibleIds = (curOp.inverse.messageIds || []).filter((mid) => Number(movedUids[mid]) > 0);
-          if (reversibleIds.length === 0) {
+          const targetFolderId = curOp.inverse.targetFolderId;
+          const withMappedUid = (curOp.inverse.messageIds || []).filter((mid) => Number(movedUids[mid]) > 0);
+          if (withMappedUid.length === 0) {
             return { undone: false, reason: 'UNDO_UID_UNAVAILABLE' };
           }
-          // Ensure each message carries its real server UID in targetFolder before issuing inverse move.
-          for (const mid of reversibleIds) {
+          // Only reverse rows that are still in this move's target folder with the exact
+          // destination UID recorded from COPYUID — never touch relocated or newly-moved rows.
+          const reversibleIds = [];
+          for (const mid of withMappedUid) {
             const cur = this.db.getMessageById(mid);
-            if (cur && !(Number(cur.uid) > 0)) {
-              this.db.db.prepare('UPDATE messages SET uid = ? WHERE id = ?').run(Number(movedUids[mid]), mid);
-            }
+            if (!cur) continue;
+            if (targetFolderId && cur.folderId !== targetFolderId) continue;
+            const expectedUid = Number(movedUids[mid]);
+            if (Number(cur.uid) !== expectedUid) continue;
+            reversibleIds.push(mid);
+          }
+          if (reversibleIds.length === 0) {
+            return { undone: false, reason: 'UNDO_STALE' };
+          }
+          // Atomically retire this completed op so the same undo token can never fire twice.
+          if (!this.db.markPendingOpUndone(curOp.id)) {
+            continue;
           }
           this.mailMove({
             messageIds: reversibleIds,
@@ -1178,6 +1223,7 @@ export class MailActions {
           continue;
         }
         if (curOp.status === 'done') {
+          if (!this.db.markPendingOpUndone(curOp.id)) continue;
           // Already applied on server: restore SQLite flags AND queue inverse server flag op(s).
           const srcAccount = this.db.getAccount(curOp.accountId);
           for (const item of items) {
@@ -1188,7 +1234,7 @@ export class MailActions {
             const addFlags = [...prevSet].filter((f) => !curSet.has(f));
             const removeFlags = [...curSet].filter((f) => !prevSet.has(f));
             this.db.updateMessageFlags(item.messageId, item.flags);
-            if ((addFlags.length || removeFlags.length) && Number(cur.uid) > 0) {
+            if (addFlags.length || removeFlags.length) {
               const srcFolder = this.db.getFolderByPath(cur.accountId, cur.folder);
               this.db.recordPendingOp({
                 id: `op-${randomUUID().slice(0, 12)}`,
@@ -1199,7 +1245,8 @@ export class MailActions {
                   sourceBindingId: srcAccount?.vaultBindingId ?? '',
                   folderPath: cur.folder,
                   sourceUidValidity: srcFolder?.uid_validity ? Number(srcFolder.uid_validity) : 0,
-                  uids: [cur.uid],
+                  uids: Number(cur.uid) > 0 ? [cur.uid] : [],
+                  pendingMessageIds: Number(cur.uid) > 0 ? [] : [cur.id],
                   addFlags,
                   removeFlags,
                 },
@@ -1214,12 +1261,55 @@ export class MailActions {
       }
 
       if (op.inverse?.opType === 'restore_labels') {
-        for (const item of op.inverse.items ?? []) {
-          this.db.updateMessageLabels(item.messageId, item.labels ?? []);
+        const items = op.inverse.items ?? [];
+        if (op.status === 'pending' && this.db.cancelPendingOp(op.id)) {
+          for (const item of items) {
+            this.db.updateMessageLabels(item.messageId, item.labels ?? []);
+          }
+          undoneCount += 1;
+          continue;
         }
-        this.db.cancelPendingOp(op.id);
-        undoneCount += 1;
-        continue;
+        const curOp = this.db.getPendingOp(op.id) ?? op;
+        if (curOp.status === 'running' && this.db.markPendingOpUndoRequested(curOp.id)) {
+          undoneCount += 1;
+          deferred = true;
+          continue;
+        }
+        if (curOp.status === 'done') {
+          if (!this.db.markPendingOpUndone(curOp.id)) continue;
+          const srcAccount = this.db.getAccount(curOp.accountId);
+          for (const item of items) {
+            const cur = this.db.getMessageById(item.messageId);
+            if (!cur) continue;
+            const prevSet = new Set(item.labels ?? []);
+            const curSet = new Set(cur.labels ?? []);
+            const addLabels = [...prevSet].filter((l) => !curSet.has(l));
+            const removeLabels = [...curSet].filter((l) => !prevSet.has(l));
+            this.db.updateMessageLabels(item.messageId, item.labels ?? []);
+            if (addLabels.length || removeLabels.length) {
+              const srcFolder = this.db.getFolderByPath(cur.accountId, cur.folder);
+              this.db.recordPendingOp({
+                id: `op-${randomUUID().slice(0, 12)}`,
+                accountId: cur.accountId,
+                opType: 'label',
+                payload: {
+                  accountId: cur.accountId,
+                  sourceBindingId: srcAccount?.vaultBindingId ?? '',
+                  folderPath: cur.folder,
+                  sourceUidValidity: srcFolder?.uid_validity ? Number(srcFolder.uid_validity) : 0,
+                  uids: Number(cur.uid) > 0 ? [cur.uid] : [],
+                  pendingMessageIds: Number(cur.uid) > 0 ? [] : [cur.id],
+                  addLabels,
+                  removeLabels,
+                },
+                inverse: {},
+                undoToken: null,
+              });
+            }
+          }
+          undoneCount += 1;
+          continue;
+        }
       }
     }
 
@@ -1238,7 +1328,11 @@ export class MailActions {
         const res = await this.outbox.dispatchOutboxRow(resolveOutboxId, {
           retryRejectedOnly: resolution === 'retry_rejected',
           confirmRebind: row.status === 'paused_rebind',
+          allowUncertain: resolution === 'send_again' && row.status === 'uncertain',
         });
+        if (res.skippedConcurrent) {
+          return { resolved: false, reason: 'claim_failed', ...res };
+        }
         this.outbox?.armScheduledTimer?.();
         this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: res.status });
         return { resolved: true, ...res };

@@ -12,6 +12,7 @@ Type=simple
 Environment=CHARIOX_HOME=%h/.chariox
 Environment=CHARIOX_LOG_DIR=%h/.chariox/logs
 Environment=CHARIOX_KERNEL_HOST=127.0.0.1
+EnvironmentFile=-%h/.config/chariox/node-runtime.env
 EnvironmentFile=-%h/.config/chariox/kernel.env
 # The kernel and its Apps own only this unit's delegated subtree. Every
 # provider process runs in a cgroup of its run inside it (runs/), which the

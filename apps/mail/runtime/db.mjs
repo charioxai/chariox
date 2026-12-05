@@ -656,6 +656,10 @@ export class MailDatabase {
 
     this.db.exec('BEGIN');
     try {
+      const existing = this.db
+        .prepare('SELECT id, occurrence_id FROM messages WHERE folder_id = ? AND uid = ?')
+        .get(msg.folderId, msg.uid);
+      const inserted = !existing;
       this.db
         .prepare(
           `INSERT INTO messages (
@@ -701,10 +705,9 @@ export class MailDatabase {
           JSON.stringify(msg.listUnsubscribe ?? {}),
         );
 
-      const stored = this.db
-        .prepare('SELECT id FROM messages WHERE folder_id = ? AND uid = ?')
-        .get(msg.folderId, msg.uid);
+      const stored = existing ?? { id: msg.id, occurrence_id: msg.occurrenceId };
       const pk = stored.id;
+      const storedOccurrenceId = stored.occurrence_id;
 
       if (body) {
         this.db
@@ -756,7 +759,7 @@ export class MailDatabase {
 
       this.recomputeFolderCounts(msg.folderId);
       this.db.exec('COMMIT');
-      return pk;
+      return { id: pk, occurrenceId: storedOccurrenceId, inserted };
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
@@ -1281,6 +1284,13 @@ export class MailDatabase {
     return Number(res.changes ?? 0) === 1;
   }
 
+  markPendingOpUndone(id) {
+    const res = this.db
+      .prepare("UPDATE pending_ops SET status = 'undone' WHERE id = ? AND status = 'done'")
+      .run(id);
+    return Number(res.changes ?? 0) === 1;
+  }
+
   cancelPendingOpAny(id) {
     const res = this.db
       .prepare("UPDATE pending_ops SET status = 'cancelled' WHERE id = ? AND status IN ('pending', 'running', 'undo_requested')")
@@ -1315,6 +1325,10 @@ export class MailDatabase {
       for (const item of op.inverse.items ?? []) {
         this.updateMessageFlags(item.messageId, item.flags ?? []);
       }
+    } else if (op.inverse.opType === 'restore_labels') {
+      for (const item of op.inverse.items ?? []) {
+        this.updateMessageLabels(item.messageId, item.labels ?? []);
+      }
     }
   }
 
@@ -1343,6 +1357,20 @@ export class MailDatabase {
 
   updatePendingOpInverse(id, inverse) {
     this.db.prepare('UPDATE pending_ops SET inverse_json = ? WHERE id = ?').run(JSON.stringify(inverse), id);
+  }
+
+  requeuePendingOpWithPayload(id, payload) {
+    this.db
+      .prepare(
+        "UPDATE pending_ops SET payload_json = ?, status = 'pending' WHERE id = ? AND status = 'running'",
+      )
+      .run(JSON.stringify(payload), id);
+  }
+
+  markPendingOpUndoCompleted(id) {
+    this.db
+      .prepare("UPDATE pending_ops SET status = 'undone' WHERE id = ? AND status = 'undo_requested'")
+      .run(id);
   }
 
   markPendingOpDone(id) {

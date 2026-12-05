@@ -36,3 +36,12 @@ python3 packages/app-sdk-tools/build-rust.py packages/app-sdk-rust/template/Carg
 `chariox-app-component` prepares WASI 0.2 compatibility and enforces R1 import admission
 before signing. `build-rust.py` embeds Rust dependency, stdlib, and WASI SDK 33 notices
 into the component's `chariox:licenses` custom section.
+
+Standalone App repositories run their Rust component drills against this crate
+(`chariox_app_sdk_tools::catalog_path` and `packages/app-wit/wit`) via
+`node packages/app-sdk-tools/run-component-drill.mjs <path/to/drill.rs> [-- <cargo test args...>]`
+(for example, `scripts/run-component-drill.mjs` in `chariox-app-excalidraw`,
+`chariox-app-documents-wasm`, and `chariox-app-todo`). For Excalidraw's real-broker
+export cancellation drill against `chariox-kernel` (`AppFilesBroker` + durable writer),
+run `scripts/run-broker-cancellation-drill.mjs` in `chariox-app-excalidraw` with
+`CHARIOX_EXCALIDRAW_COMPONENT` and `CHARIOX_OSS_ROOT` set.

@@ -1313,3 +1313,100 @@ export default handlers;
         "supervisor should exit cleanly on FD3 close: {serve_result:?}"
     );
 }
+
+#[test]
+fn release_layout_discovers_supported_node_lts_and_rejects_old_versions() {
+    use chariox_app_runtime::release_store::aot_cache::AotError;
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = temp_base().join(format!(
+        "chariox-node-discovery-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+
+    let bin_dir = root.join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let worker_dest = bin_dir.join("chariox-app-node-worker");
+    fs::copy(env!("CARGO_BIN_EXE_chariox-app-node-worker"), &worker_dest).unwrap();
+    fs::set_permissions(&worker_dest, fs::Permissions::from_mode(0o555)).unwrap();
+
+    // Fake unsupported Node v18 binary in an owner-private directory earlier on PATH.
+    let old_dir = root.join("old-node-bin");
+    fs::create_dir(&old_dir).unwrap();
+    fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let old_node = old_dir.join("node");
+    fs::write(&old_node, "#!/bin/sh\necho v18.20.0\n").unwrap();
+    fs::set_permissions(&old_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Untrusted world-writable directory with an executable `node` probe trap: must NEVER execute!
+    let unsafe_dir = root.join("world-writable-bin");
+    fs::create_dir(&unsafe_dir).unwrap();
+    fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let sentinel = root.join("probe-executed-sentinel");
+    let trap_node = unsafe_dir.join("node");
+    fs::write(
+        &trap_node,
+        format!("#!/bin/sh\ntouch '{}'\necho v24.0.0\n", sentinel.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&trap_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Relative PATH entry and world-writable dir are skipped without executing the trap binary.
+    let unsafe_only = std::env::join_paths([PathBuf::from("."), unsafe_dir.clone()]).unwrap();
+    assert!(matches!(
+        NodeRuntime::open_beside_dir(&bin_dir, None, Some(unsafe_only.as_os_str())),
+        Err(AotError::Runtime)
+    ));
+    assert!(
+        !sentinel.exists(),
+        "discovery must never execute a Node candidate inside a world-writable directory"
+    );
+    // Explicit CHARIOX_NODE_BIN pointing inside a world-writable directory also refuses before exec.
+    assert!(matches!(
+        NodeRuntime::open_beside_dir(&bin_dir, Some(trap_node.as_os_str()), None),
+        Err(AotError::Runtime)
+    ));
+    assert!(
+        !sentinel.exists(),
+        "explicit CHARIOX_NODE_BIN must never execute inside a world-writable directory"
+    );
+
+    // When only an unsupported Node (< v22) is on PATH, discovery fails closed.
+    let only_old = std::env::join_paths([&old_dir]).unwrap();
+    assert!(matches!(
+        NodeRuntime::open_beside_dir(&bin_dir, None, Some(only_old.as_os_str())),
+        Err(AotError::Incompatible)
+    ));
+
+    // Explicit CHARIOX_NODE_BIN pointing at unsupported Node fails closed (no silent fallback).
+    let real_node = fs::canonicalize(find_node()).unwrap();
+    let real_node_dir = real_node.parent().unwrap().to_path_buf();
+    let combined =
+        std::env::join_paths([PathBuf::from("."), unsafe_dir, old_dir, real_node_dir]).unwrap();
+    assert!(matches!(
+        NodeRuntime::open_beside_dir(
+            &bin_dir,
+            Some(old_node.as_os_str()),
+            Some(combined.as_os_str())
+        ),
+        Err(AotError::Incompatible)
+    ));
+
+    // Normal discovery skips relative PATH, world-writable trap, and v18, and discovers real Node LTS.
+    let runtime = NodeRuntime::open_beside_dir(&bin_dir, None, Some(combined.as_os_str()))
+        .expect("release bin/ without sibling node must discover supported Node LTS on PATH");
+    assert!(!sentinel.exists(), "trap binary must remain unexecuted");
+    assert_eq!(runtime.node_binary(), real_node.as_path());
+    assert!(runtime.identity().worker_build.starts_with("sha256:"));
+}

@@ -1609,7 +1609,7 @@ const VIRTUAL_MODULES_1_0 = {
   'chariox:app/files@1.0.0': { prop: 'files', exports: ['atomicReplace', 'snapshot', 'import', 'export'] },
   'chariox:app/http@1.0.0': { prop: 'http', exports: ['fetch'] },
   'chariox:app/log@1.0.0': { prop: 'log', exports: ['write'] },
-  'chariox:app/host@1.0.0': { prop: 'host', exports: ['notify', 'openLink', 'writeClipboard', 'pickFile', 'requestFile', 'awaitFile'] },
+  'chariox:app/host@1.0.0': { prop: 'host', exports: ['openLink', 'writeClipboard', 'pickFile', 'requestFile', 'awaitFile'] },
   'chariox:app/validation@1.0.0': { prop: 'validation', exports: ['request', 'status'] },
 };
 

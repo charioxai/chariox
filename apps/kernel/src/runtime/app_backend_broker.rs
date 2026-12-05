@@ -324,6 +324,13 @@ async fn publish_outgoing_event(
         message: "Invalid events.publish parameters".into(),
         retryable: Some(false),
     })?;
+    if params.event_version == 0 {
+        return Err(RemoteError {
+            code: "INVALID_ARGUMENT".into(),
+            message: "Invalid events.publish eventVersion".into(),
+            retryable: Some(false),
+        });
+    }
     let valid_id = {
         let mut parts = params.occurrence_id.split('.');
         let p0 = parts.next();

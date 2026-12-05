@@ -259,7 +259,7 @@ export class MailOutboxService {
   }
 
   async #reconcileOutboxSerialized({ retryQueued = true, ignoreBackoff = false } = {}) {
-    const rows = this.db.listOutbox(['sending', 'queued']);
+    const rows = this.db.listOutbox(['sending', 'queued', 'partial_failure']);
     const report = [];
 
     for (const snap of rows) {
@@ -314,6 +314,13 @@ export class MailOutboxService {
       const scheduledFuture = row.sendAfterMs > nowMs && row.attempts === 0;
       if (retryQueued && row.status === 'queued' && !scheduledFuture && (ignoreBackoff || nowMs >= row.sendAfterMs)) {
         report.push(await this.#dispatchOutboxRowUnlocked(row.id));
+      } else if (
+        retryQueued &&
+        row.status === 'partial_failure' &&
+        (ignoreBackoff || Date.now() >= row.sendAfterMs) &&
+        summarizeOutcomes(row.recipientOutcomes).retryable.length > 0
+      ) {
+        report.push(await this.#dispatchOutboxRowUnlocked(row.id, { retryRejectedOnly: true }));
       } else {
         report.push({
           outboxId: row.id,
@@ -328,6 +335,30 @@ export class MailOutboxService {
     return report;
   }
 
+  startAutoReconcile(intervalMs = 30_000) {
+    if (this.reconcileTimer) return;
+    const stepMs = Math.max(5_000, Number(intervalMs) || 30_000);
+    this.reconcileTimer = setInterval(() => {
+      const due = this.db.listOutbox(['queued', 'partial_failure']);
+      if (due.length === 0) return;
+      this.reconcileOutbox({ retryQueued: true }).catch((err) => {
+        this.log?.write?.(
+          'debug',
+          'periodic outbox reconcile failed',
+          JSON.stringify({ error: err?.message ?? String(err) }),
+        );
+      });
+    }, stepMs);
+    this.reconcileTimer.unref?.();
+  }
+
+  stopAutoReconcile() {
+    if (this.reconcileTimer) {
+      clearInterval(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
+  }
+
   /**
    * Sends a single outbox row via `nodemailer` over `BrokerSocket`.
    * Merges per-recipient outcomes across attempts so permanent `5xx` rejects
@@ -337,7 +368,10 @@ export class MailOutboxService {
     return this.#withOutboxLock(() => this.#dispatchOutboxRowUnlocked(outboxId, opts));
   }
 
-  async #dispatchOutboxRowUnlocked(outboxId, { partBlobs = null, retryRejectedOnly = false, confirmRebind = false } = {}) {
+  async #dispatchOutboxRowUnlocked(
+    outboxId,
+    { partBlobs = null, retryRejectedOnly = false, confirmRebind = false, allowUncertain = false } = {},
+  ) {
     const row = this.db.getOutboxRow(outboxId);
     if (!row) throw new Error(`Unknown outbox row ${outboxId}`);
     const account = this.db.getAccount(row.accountId);
@@ -396,9 +430,11 @@ export class MailOutboxService {
     const rfc822MessageId = row.rfc822MessageId || generateRfc822MessageId(row.snapshot.from);
     const allowedStatuses = confirmRebind
       ? ['queued', 'paused_rebind', 'partial_failure', 'uncertain']
-      : retryRejectedOnly
-        ? ['queued', 'partial_failure']
-        : ['queued', 'partial_failure'];
+      : allowUncertain
+        ? ['queued', 'partial_failure', 'uncertain']
+        : retryRejectedOnly
+          ? ['queued', 'partial_failure']
+          : ['queued', 'partial_failure'];
     const claimed = this.db.claimOutboxRowForSend(outboxId, {
       allowedStatuses,
       rfc822MessageId,

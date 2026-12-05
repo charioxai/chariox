@@ -139,6 +139,9 @@ export interface AppAccountSummary {
   credential: string
   vault_credential_id: string
   allow: "read" | "write" | "destructive"
+  auth_kind?: "http_bearer" | "secret" | "oauth2"
+  tcp_endpoints?: Array<{ host: string; port: number; starttls?: boolean }>
+  vault_binding_id?: string
   bound_at_ms: number
 }
 
@@ -147,7 +150,7 @@ export interface AppStandingSummary {
   standing_id: string
   account: string
   repo: string
-  class: "merge" | "close" | "delete_branch" | "review"
+  class: "merge" | "close" | "delete_branch" | "review" | "send_message"
   created_at_ms: number
   expires_at_ms?: number
   uses: number

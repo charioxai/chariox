@@ -116,6 +116,18 @@ fn add_path(ruleset_fd: i32, path: &Path, allowed_access: u64, required: bool) -
     Ok(())
 }
 
+fn externalized_builtin_dirs(node_real: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(prefix) = node_real.parent().and_then(Path::parent) {
+        dirs.push(prefix.join("share/nodejs"));
+    }
+    let system_dir = PathBuf::from("/usr/share/nodejs");
+    if !dirs.contains(&system_dir) {
+        dirs.push(system_dir);
+    }
+    dirs
+}
+
 pub(super) fn prepare(paths: &ContainmentPaths) -> io::Result<PreparedLandlock> {
     let abi = unsafe {
         libc::syscall(
@@ -188,9 +200,16 @@ pub(super) fn prepare(paths: &ContainmentPaths) -> io::Result<PreparedLandlock> 
         add_path(ruleset.as_raw_fd(), Path::new(system_lib), read_exec, false)?;
     }
     // Distro-packaged Node.js (e.g. Debian/Ubuntu libnode) externalizes builtin JS
-    // modules under `/usr/share/nodejs`; grant read-only (non-executable) access.
+    // modules (`cjs-module-lexer`, `undici`, `acorn`) and timezone data; grant read-only access.
     for system_ro in ["/usr/share/nodejs", "/usr/share/zoneinfo"] {
         add_path(ruleset.as_raw_fd(), Path::new(system_ro), read_only, false)?;
+    }
+    // Distro-packaged Node (e.g. Debian/Ubuntu `libnode`) externalizes
+    // built-in JS modules (`cjs-module-lexer`, `undici`, `acorn`) here.
+    for builtin_dir in externalized_builtin_dirs(&node_real) {
+        if builtin_dir.is_dir() {
+            add_path(ruleset.as_raw_fd(), &builtin_dir, read_only, false)?;
+        }
     }
 
     // Minimal runtime device/CPU metadata reads needed by V8/libuv.
@@ -232,4 +251,25 @@ pub(super) fn prepare(paths: &ContainmentPaths) -> io::Result<PreparedLandlock> 
     }
 
     Ok(PreparedLandlock { ruleset })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::externalized_builtin_dirs;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn externalized_builtin_dirs_include_prefix_and_system_nodejs_share() {
+        assert_eq!(
+            externalized_builtin_dirs(Path::new("/usr/bin/node")),
+            vec![PathBuf::from("/usr/share/nodejs")]
+        );
+        assert_eq!(
+            externalized_builtin_dirs(Path::new("/usr/local/bin/node")),
+            vec![
+                PathBuf::from("/usr/local/share/nodejs"),
+                PathBuf::from("/usr/share/nodejs"),
+            ]
+        );
+    }
 }

@@ -1812,4 +1812,758 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it('R5 P1 #1: undo of a finished move never overwrites a relocated row or fires twice', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-p1-1',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      vaultAccountLabel: 'acc-p1-1',
+      vaultBindingId: 'vb-p1-1',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    const inbox = db.upsertFolder({ accountId: 'acc-p1-1', path: 'INBOX', specialUse: 'inbox', uidValidity: '100', uidNext: 20 });
+    const archive = db.upsertFolder({ accountId: 'acc-p1-1', path: 'Archive', specialUse: 'archive', uidValidity: '200', uidNext: 60 });
+    const trash = db.upsertFolder({ accountId: 'acc-p1-1', path: 'Trash', specialUse: 'trash', uidValidity: '300', uidNext: 10 });
+
+    const seed = (id, folderId, uid) => {
+      db.upsertMessage({
+        id,
+        occurrenceId: `occ-${id}`,
+        accountId: 'acc-p1-1',
+        folderId,
+        uid,
+        messageId: `<${id}@example.com>`,
+        threadId: `th-${id}`,
+        subject: `Subject ${id}`,
+        from: { name: 'Bob', address: 'bob@example.com' },
+        to: [{ name: 'Alice', address: 'alice@example.com' }],
+        dateMs: Date.now(),
+        flags: [],
+      });
+    };
+
+    const actions = new MailActions({ db, sync: null, outbox: null, uiActions: [] });
+    const sync = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: {},
+      createImapClient: () => ({
+        mailbox: { uidValidity: 100, uidNext: 20 },
+        async connect() {},
+        async logout() {},
+        async getMailboxLock() {
+          return { release() {} };
+        },
+        async messageMove(seq, target) {
+          const uid = Number(seq);
+          const mapped = target === 'Archive' ? (uid === 10 ? 57 : 58) : 99;
+          return { destination: target, uidMap: new Map([[uid, mapped]]) };
+        },
+      }),
+    });
+
+    // Scenario A: archive m1 (INBOX 10 -> Archive 57), then delete m1 (Archive -> Trash temp -1), then undo archive token.
+    seed('m1', inbox.id, 10);
+    const arch1 = actions.mailArchive({ messageIds: ['m1'] });
+    await sync.flushPendingOps('acc-p1-1');
+    assert.equal(db.getMessageById('m1').folderId, archive.id);
+    assert.equal(db.getMessageById('m1').uid, 57);
+
+    actions.mailDelete({ messageIds: ['m1'] });
+    assert.equal(db.getMessageById('m1').folderId, trash.id);
+    assert.ok(db.getMessageById('m1').uid < 0, 'm1 has temp negative UID in Trash');
+
+    const staleUndo = actions.mailUndo({ undoToken: arch1.undoToken });
+    assert.equal(staleUndo.undone, false, 'stale archive undo must not act on a message now in Trash');
+    assert.equal(db.getMessageById('m1').folderId, trash.id, 'm1 must remain in Trash');
+    assert.ok(db.getMessageById('m1').uid < 0, 'Trash row UID must NOT be overwritten with Archive UID 57');
+    const pendingMoves = db.listPendingOps('acc-p1-1').filter((o) => o.opType === 'move');
+    assert.equal(
+      pendingMoves.some((o) => o.payload.sourceFolder === 'Trash' && o.payload.uids.includes(57)),
+      false,
+      'must never queue a MOVE of unrelated Trash UID 57',
+    );
+
+    // Scenario B: archive m2 (INBOX 11 -> Archive 58), undo once (succeeds), undo twice (must be rejected & leave INBOX temp UID intact).
+    seed('m2', inbox.id, 11);
+    const arch2 = actions.mailArchive({ messageIds: ['m2'] });
+    await sync.flushPendingOps('acc-p1-1');
+    assert.equal(db.getMessageById('m2').uid, 58);
+
+    const firstUndo = actions.mailUndo({ undoToken: arch2.undoToken });
+    assert.equal(firstUndo.undone, true);
+    assert.equal(db.getMessageById('m2').folderId, inbox.id);
+    assert.ok(db.getMessageById('m2').uid < 0);
+
+    const secondUndo = actions.mailUndo({ undoToken: arch2.undoToken });
+    assert.equal(secondUndo.undone, false, 'second undo of the same finished move token must be rejected');
+    assert.equal(db.getMessageById('m2').folderId, inbox.id);
+    assert.ok(db.getMessageById('m2').uid < 0, 'second undo must NOT stamp Archive UID 58 onto INBOX row');
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('R5 P1 #2: imapflow false return fails move/flag instead of deleting row, and mailFlag never queues negative UIDs', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-p1-2',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      vaultAccountLabel: 'acc-p1-2',
+      vaultBindingId: 'vb-p1-2',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    const inbox = db.upsertFolder({ accountId: 'acc-p1-2', path: 'INBOX', specialUse: 'inbox', uidValidity: '100', uidNext: 50 });
+    const archive = db.upsertFolder({ accountId: 'acc-p1-2', path: 'Archive', specialUse: 'archive', uidValidity: '200', uidNext: 50 });
+    db.upsertMessage({
+      id: 'mv-fail',
+      occurrenceId: 'occ-mv-fail',
+      accountId: 'acc-p1-2',
+      folderId: inbox.id,
+      uid: 42,
+      messageId: '<mv-fail@example.com>',
+      threadId: 'th-mv-fail',
+      subject: 'Move False',
+      from: { name: 'Bob', address: 'bob@example.com' },
+      to: [{ name: 'Alice', address: 'alice@example.com' }],
+      dateMs: Date.now(),
+      flags: [],
+    });
+
+    const actions = new MailActions({ db, sync: null, outbox: null, uiActions: [] });
+    const moveRes = actions.mailMove({ messageIds: ['mv-fail'], targetFolder: 'Archive' });
+    const moveOp = db.listPendingOpsByUndoToken(moveRes.undoToken)[0];
+
+    const falseMoveSync = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: {},
+      createImapClient: () => ({
+        mailbox: { uidValidity: 100, uidNext: 50 },
+        async connect() {},
+        async logout() {},
+        async getMailboxLock() {
+          return { release() {} };
+        },
+        async messageMove() {
+          return false; // imapflow 1.7.8 NO/BAD return value
+        },
+        async messageFlagsAdd() {
+          return false;
+        },
+      }),
+    });
+
+    await falseMoveSync.flushPendingOps('acc-p1-2');
+    assert.equal(db.getPendingOp(moveOp.id).status, 'pending', 'move returning false must be requeued, never marked done');
+    assert.ok(db.getMessageById('mv-fail'), 'message row must NOT be deleted when IMAP MOVE returned false');
+
+    // Now star the message while it still has temp negative UID in Archive, then replay on a working server.
+    const flagCalls = [];
+    const flagRes = actions.mailFlag({ messageIds: ['mv-fail'], starred: true });
+    const flagOp = db.listPendingOpsByUndoToken(flagRes.undoToken)[0];
+    assert.equal(
+      (flagOp.payload.uids || []).some((u) => Number(u) <= 0),
+      false,
+      'mailFlag must never queue negative temp UIDs in payload.uids',
+    );
+
+    // First verify flag returning false also requeues cleanly when UID is positive.
+    db.upsertMessage({
+      id: 'flag-false',
+      occurrenceId: 'occ-flag-false',
+      accountId: 'acc-p1-2',
+      folderId: inbox.id,
+      uid: 43,
+      messageId: '<flag-false@example.com>',
+      threadId: 'th-flag-false',
+      subject: 'Flag False',
+      from: { name: 'Bob', address: 'bob@example.com' },
+      to: [{ name: 'Alice', address: 'alice@example.com' }],
+      dateMs: Date.now(),
+      flags: [],
+    });
+    const flagFalseRes = actions.mailFlag({ messageIds: ['flag-false'], read: true });
+    const flagFalseOp = db.listPendingOpsByUndoToken(flagFalseRes.undoToken)[0];
+    await falseMoveSync.flushPendingOps('acc-p1-2');
+    assert.equal(db.getPendingOp(flagFalseOp.id).status, 'pending', 'flag returning false must requeue, not mark done');
+
+    // Now replay with working IMAP: move resolves COPYUID 91, then deferred temp-UID flag applies to real UID 91!
+    const workingSync = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: {},
+      createImapClient: () => ({
+        mailbox: { uidValidity: 100, uidNext: 50 },
+        async connect() {},
+        async logout() {},
+        async getMailboxLock(folder) {
+          this.mailbox = { uidValidity: folder === 'Archive' ? 200 : 100, uidNext: 100 };
+          return { release() {} };
+        },
+        async messageMove(seq, target) {
+          return { destination: target, uidMap: new Map([[Number(seq), 91]]) };
+        },
+        async messageFlagsAdd(seq, flags) {
+          flagCalls.push({ seq, flags });
+          return true;
+        },
+        async messageFlagsRemove() {
+          return true;
+        },
+      }),
+    });
+    await workingSync.flushPendingOps('acc-p1-2');
+    assert.equal(db.getMessageById('mv-fail').folderId, archive.id);
+    assert.equal(db.getMessageById('mv-fail').uid, 91);
+    assert.ok(
+      flagCalls.some((c) => c.seq === '91' && c.flags.includes('\\Flagged')),
+      `expected deferred flag op to resolve real UID 91, got ${JSON.stringify(flagCalls)}`,
+    );
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('R5 P2 #6: mail_received only fires for inserted rows and uses stored occurrenceId', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-p2-6',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      vaultAccountLabel: 'acc-p2-6',
+      vaultBindingId: 'vb-p2-6',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    const inbox = db.upsertFolder({ accountId: 'acc-p2-6', path: 'INBOX', specialUse: 'inbox', uidValidity: '100', uidNext: 70 });
+    // Pre-existing row at (INBOX, 70), simulating a message already placed back via undo COPYUID.
+    db.upsertMessage({
+      id: 'existing-70',
+      occurrenceId: 'occ-existing-70',
+      accountId: 'acc-p2-6',
+      folderId: inbox.id,
+      uid: 70,
+      messageId: '<existing-70@example.com>',
+      threadId: 'th-70',
+      subject: 'Already Here',
+      from: { name: 'Bob', address: 'bob@example.com' },
+      to: [{ name: 'Alice', address: 'alice@example.com' }],
+      dateMs: Date.now(),
+      flags: [],
+    });
+
+    const emitted = [];
+    const sync = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: {
+        async publish(ev) {
+          emitted.push(ev);
+        },
+        async emit() {},
+      },
+      createImapClient: () => ({
+        mailbox: { uidValidity: 100, uidNext: 72, highestModseq: 2n },
+        async connect() {},
+        async logout() {},
+        async list() {
+          return [{ path: 'INBOX', specialUse: '\\Inbox', delimiter: '/' }];
+        },
+        async getMailboxLock() {
+          return { release() {} };
+        },
+        async search() {
+          return [70, 71];
+        },
+        async *fetch(range) {
+          for (const uid of String(range).split(',').map(Number)) {
+            yield {
+              uid,
+              flags: new Set(),
+              size: 64,
+              modseq: 2n,
+              source: Buffer.from(`From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Msg ${uid}\r\nMessage-ID: <m-${uid}@example.com>\r\n\r\nHello ${uid}`),
+            };
+          }
+        },
+      }),
+    });
+
+    await sync.syncAccount('acc-p2-6', 'INBOX');
+    assert.equal(emitted.length, 1, `mail_received must fire only for newly inserted UID 71, not conflict UID 70: ${JSON.stringify(emitted)}`);
+    const actions = new MailActions({ db, sync, outbox: null, uiActions: [] });
+    const readRes = actions.mailRead({ occurrenceId: emitted[0].occurrenceId });
+    assert.equal(readRes.messages.length, 1);
+    assert.equal(readRes.messages[0].subject, 'Msg 71');
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('R5 P2 #7 & #8: send_again works on uncertain outbox rows and reconcile retries retryable partial_failure rows', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-p2-7',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      vaultAccountLabel: 'acc-p2-7',
+      vaultBindingId: 'vb-p2-7',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    const sentPayloads = [];
+    const outbox = new MailOutboxService({
+      db,
+      tcp: null,
+      createSmtpTransport: () => ({
+        transporter: {
+          async sendMail(opts) {
+            sentPayloads.push(opts);
+            const rcpts = opts.envelope?.to ?? opts.to;
+            return { messageId: opts.messageId, accepted: rcpts, rejected: [] };
+          },
+          close() {},
+        },
+        authState: {},
+      }),
+    });
+    const actions = new MailActions({ db, sync: null, outbox, uiActions: [] });
+
+    // P2 #7: uncertain outbox row resolved with `send_again` must actually send.
+    const uncertainRow = db.enqueueOutbox({
+      id: 'ob-uncertain',
+      accountId: 'acc-p2-7',
+      vaultBindingId: 'vb-p2-7',
+      rfc822MessageId: '<ob-uncertain@example.com>',
+      messageDigest: 'sha256:uncertain',
+      snapshot: {
+        from: 'alice@example.com',
+        to: ['bob@example.com'],
+        subject: 'Uncertain retry',
+        textBody: 'Body',
+      },
+      status: 'uncertain',
+    });
+    db.updateOutboxStatus(uncertainRow.id, 'uncertain', { lastErrorCode: 'AMBIGUOUS_SEND_STATE' });
+
+    const res = await actions.mailOutboxReconcile({
+      resolveOutboxId: uncertainRow.id,
+      resolution: 'send_again',
+    });
+    assert.equal(res.resolved, true);
+    assert.equal(res.sent, true, 'send_again on uncertain row must actually send');
+    assert.equal(res.skippedConcurrent, undefined);
+    assert.equal(db.getOutboxRow(uncertainRow.id).status, 'sent');
+
+    // P2 #8: partial_failure row with a greylisted retryable recipient is retried automatically by reconcileOutbox.
+    const partialRow = db.enqueueOutbox({
+      id: 'ob-partial',
+      accountId: 'acc-p2-7',
+      vaultBindingId: 'vb-p2-7',
+      rfc822MessageId: '<ob-partial@example.com>',
+      messageDigest: 'sha256:partial',
+      snapshot: {
+        from: 'alice@example.com',
+        to: ['ok@example.com', 'greylisted@example.com'],
+        subject: 'Greylisted retry',
+        textBody: 'Body',
+      },
+      status: 'partial_failure',
+    });
+    db.updateOutboxStatus(partialRow.id, 'partial_failure', {
+      recipientOutcomes: {
+        'ok@example.com': { status: 'accepted' },
+        'greylisted@example.com': { status: 'rejected_retryable', smtpCode: 450 },
+      },
+      acceptedRecipients: ['ok@example.com'],
+      rejectedRecipients: ['greylisted@example.com'],
+      sendAfterMs: Date.now() - 1000,
+    });
+    await outbox.reconcileOutbox({ retryQueued: true });
+    assert.equal(db.getOutboxRow(partialRow.id).status, 'sent');
+    assert.deepEqual(sentPayloads.at(-1).envelope?.to, ['greylisted@example.com']);
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('R5 P2 #9 & #10: mail_label replays via IMAP with working undo, and mailRead(markRead) returns unread=false', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-p2-9',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      vaultAccountLabel: 'acc-p2-9',
+      vaultBindingId: 'vb-p2-9',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    const inbox = db.upsertFolder({ accountId: 'acc-p2-9', path: 'INBOX', specialUse: 'inbox', uidValidity: '100', uidNext: 20 });
+    db.upsertMessage({
+      id: 'lbl-msg',
+      occurrenceId: 'occ-lbl-msg',
+      accountId: 'acc-p2-9',
+      folderId: inbox.id,
+      uid: 15,
+      messageId: '<lbl-msg@example.com>',
+      threadId: 'th-lbl',
+      subject: 'Label + Read',
+      from: { name: 'Bob', address: 'bob@example.com' },
+      to: [{ name: 'Alice', address: 'alice@example.com' }],
+      dateMs: Date.now(),
+      flags: [],
+      labels: [],
+    });
+
+    const actions = new MailActions({ db, sync: null, outbox: null, uiActions: [] });
+
+    // P2 #10: mailRead with markRead: true must return unread: false immediately.
+    const readRes = actions.mailRead({ messageId: 'lbl-msg', markRead: true });
+    assert.equal(readRes.messages[0].unread, false, 'mailRead(markRead: true) must return updated unread=false');
+
+    // P2 #9: mailLabel queues pending op, replays to IMAP, and mailUndo reverts + queues inverse IMAP removal.
+    const added = [];
+    const removed = [];
+    const sync = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: {},
+      createImapClient: () => ({
+        mailbox: { uidValidity: 100, uidNext: 20 },
+        capabilities: new Set(),
+        async connect() {},
+        async logout() {},
+        async getMailboxLock() {
+          return { release() {} };
+        },
+        async messageFlagsAdd(seq, flags) {
+          added.push({ seq, flags });
+          return true;
+        },
+        async messageFlagsRemove(seq, flags) {
+          removed.push({ seq, flags });
+          return true;
+        },
+      }),
+    });
+
+    const lblRes = actions.mailLabel({ messageIds: ['lbl-msg'], add: ['Work'] });
+    const lblOps = db.listPendingOpsByUndoToken(lblRes.undoToken);
+    assert.equal(lblOps.length, 1, 'mailLabel must record a pending_op with its undoToken');
+    assert.equal(lblOps[0].opType, 'label');
+
+    await sync.flushPendingOps('acc-p2-9');
+    assert.ok(added.some((c) => c.seq === '15' && c.flags.includes('Work')), `expected IMAP label add, got ${JSON.stringify(added)}`);
+
+    const undoLbl = actions.mailUndo({ undoToken: lblRes.undoToken });
+    assert.equal(undoLbl.undone, true, 'mailUndo must succeed on mail_label undoToken');
+    assert.deepEqual(db.getMessageById('lbl-msg').labels, []);
+    await sync.flushPendingOps('acc-p2-9');
+    assert.ok(removed.some((c) => c.seq === '15' && c.flags.includes('Work')), `expected IMAP label remove on undo, got ${JSON.stringify(removed)}`);
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('R6 P1 #1: flag and label replay group pendingMessageIds per folder and requeue unresolved temp UIDs', async () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-r6-p1',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      vaultAccountLabel: 'acc-r6-p1',
+      vaultBindingId: 'vb-r6-p1',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    const inbox = db.upsertFolder({ accountId: 'acc-r6-p1', path: 'INBOX', specialUse: 'inbox', uidValidity: '100', uidNext: 30 });
+    const archive = db.upsertFolder({ accountId: 'acc-r6-p1', path: 'Archive', specialUse: 'archive', uidValidity: '200', uidNext: 60 });
+    const trash = db.upsertFolder({ accountId: 'acc-r6-p1', path: 'Trash', specialUse: 'trash', uidValidity: '300', uidNext: 100 });
+    const validities = { INBOX: 100, Archive: 200, Trash: 300 };
+
+    const insertMsg = (id, folderId, uid) =>
+      db.upsertMessage({
+        id,
+        occurrenceId: `occ-${id}`,
+        accountId: 'acc-r6-p1',
+        folderId,
+        uid,
+        messageId: `<${id}@example.com>`,
+        threadId: `th-${id}`,
+        subject: id,
+        from: { name: 'Bob', address: 'bob@example.com' },
+        to: [{ name: 'Alice', address: 'alice@example.com' }],
+        dateMs: Date.now(),
+        flags: [],
+        labels: [],
+      });
+
+    // Case A (flag): confirmed UID 10 in Archive + pendingMessageId m2 that relocated to Trash (UID 88)
+    // + pendingMessageId m3 still holding temp UID -1 in Archive.
+    insertMsg('m1', archive.id, 10);
+    insertMsg('m2', trash.id, 88);
+    insertMsg('m3', archive.id, -1);
+
+    db.recordPendingOp({
+      id: 'op-flag-mixed',
+      accountId: 'acc-r6-p1',
+      opType: 'flag',
+      payload: {
+        accountId: 'acc-r6-p1',
+        sourceBindingId: 'vb-r6-p1',
+        folderPath: 'Archive',
+        sourceUidValidity: 200,
+        uids: [10],
+        pendingMessageIds: ['m2', 'm3'],
+        addFlags: ['\\Flagged'],
+        removeFlags: [],
+      },
+      inverse: { opType: 'restore_flags', items: [] },
+      undoToken: 'undo-r6-1',
+    });
+
+    // Case B (label): empty uids + two pendingMessageIds in different folders (Archive UID 57, INBOX UID 25)
+    insertMsg('m4', archive.id, 57);
+    insertMsg('m5', inbox.id, 25);
+    db.recordPendingOp({
+      id: 'op-label-split',
+      accountId: 'acc-r6-p1',
+      opType: 'label',
+      payload: {
+        accountId: 'acc-r6-p1',
+        sourceBindingId: 'vb-r6-p1',
+        folderPath: 'Archive',
+        sourceUidValidity: 200,
+        uids: [],
+        pendingMessageIds: ['m4', 'm5'],
+        addLabels: ['Urgent'],
+        removeLabels: [],
+      },
+      inverse: { opType: 'restore_labels', items: [] },
+      undoToken: 'undo-r6-2',
+    });
+
+    const storeCalls = [];
+    const sync = new MailSyncEngine({
+      db,
+      tcp: null,
+      events: {},
+      createImapClient: () => {
+        let currentBox = null;
+        return {
+          mailbox: null,
+          capabilities: new Set(),
+          async connect() {},
+          async logout() {},
+          async getMailboxLock(path) {
+            currentBox = path;
+            this.mailbox = { uidValidity: validities[path] ?? 0, uidNext: 200 };
+            return { release() { currentBox = null; } };
+          },
+          async messageFlagsAdd(seq, flags) {
+            storeCalls.push({ folder: currentBox, seq, flags: [...flags] });
+            return true;
+          },
+          async messageFlagsRemove() {
+            return true;
+          },
+        };
+      },
+    });
+
+    await sync.flushPendingOps('acc-r6-p1');
+
+    // Flag op: Archive MUST ONLY see UID 10 (never Trash UID 88), Trash MUST ONLY see UID 88.
+    const flagCalls = storeCalls.filter((c) => c.flags.includes('\\Flagged'));
+    assert.deepEqual(
+      flagCalls.map((c) => `${c.folder}:${c.seq}`).sort(),
+      ['Archive:10', 'Trash:88'],
+      `flag replay must never mix UIDs across folders: ${JSON.stringify(flagCalls)}`,
+    );
+
+    // Mixed batch with still-pending temp UID m3 MUST remain pending with ONLY m3 left (NOT done!).
+    const opAfter1 = db.getPendingOp('op-flag-mixed');
+    assert.equal(opAfter1.status, 'pending', 'mixed op with unresolved temp UID must stay pending');
+    assert.deepEqual(opAfter1.payload.uids, [], 'already-applied confirmed UIDs must not be re-applied');
+    assert.deepEqual(opAfter1.payload.pendingMessageIds, ['m3'], 'only unresolved m3 must remain queued');
+
+    // Label op with empty uids and two different folders MUST issue one UID STORE per folder.
+    const labelCalls = storeCalls.filter((c) => c.flags.includes('Urgent'));
+    assert.deepEqual(
+      labelCalls.map((c) => `${c.folder}:${c.seq}`).sort(),
+      ['Archive:57', 'INBOX:25'],
+      `label replay must run separate UID STOREs per folder: ${JSON.stringify(labelCalls)}`,
+    );
+    assert.equal(db.getPendingOp('op-label-split').status, 'done');
+
+    // Now m3 gets its server UID 99 in Trash -> second flush applies ONLY Trash:99 and completes op.
+    db.db.prepare('UPDATE messages SET folder_id = ?, uid = ? WHERE id = ?').run(trash.id, 99, 'm3');
+    storeCalls.length = 0;
+    await sync.flushPendingOps('acc-r6-p1');
+    assert.deepEqual(
+      storeCalls.map((c) => `${c.folder}:${c.seq}`),
+      ['Trash:99'],
+      `second flush must apply only newly resolved m3 in Trash: ${JSON.stringify(storeCalls)}`,
+    );
+    assert.equal(db.getPendingOp('op-flag-mixed').status, 'done');
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('R6 P2 #4: multi-folder mailFlag and mailLabel scope inverseItems per folder for partial undo', () => {
+    const dir = makeTempDir();
+    const db = new MailDatabase(dir);
+    db.upsertAccount({
+      id: 'acc-r6-p2',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      vaultAccountLabel: 'acc-r6-p2',
+      vaultBindingId: 'vb-r6-p2',
+      imap: { host: 'imap.example.com', port: 993, tls: true },
+      smtp: { host: 'smtp.example.com', port: 465, tls: true },
+    });
+    const inbox = db.upsertFolder({ accountId: 'acc-r6-p2', path: 'INBOX', specialUse: 'inbox', uidValidity: '100', uidNext: 20 });
+    const archive = db.upsertFolder({ accountId: 'acc-r6-p2', path: 'Archive', specialUse: 'archive', uidValidity: '200', uidNext: 60 });
+
+    db.upsertMessage({
+      id: 'mf-inbox',
+      occurrenceId: 'occ-mf-inbox',
+      accountId: 'acc-r6-p2',
+      folderId: inbox.id,
+      uid: 10,
+      messageId: '<mf-inbox@example.com>',
+      threadId: 'th-mf-1',
+      subject: 'Inbox msg',
+      from: { name: 'Bob', address: 'bob@example.com' },
+      to: [{ name: 'Alice', address: 'alice@example.com' }],
+      dateMs: Date.now(),
+      flags: [],
+      labels: [],
+    });
+    db.upsertMessage({
+      id: 'mf-archive',
+      occurrenceId: 'occ-mf-archive',
+      accountId: 'acc-r6-p2',
+      folderId: archive.id,
+      uid: 50,
+      messageId: '<mf-archive@example.com>',
+      threadId: 'th-mf-2',
+      subject: 'Archive msg',
+      from: { name: 'Bob', address: 'bob@example.com' },
+      to: [{ name: 'Alice', address: 'alice@example.com' }],
+      dateMs: Date.now(),
+      flags: [],
+      labels: [],
+    });
+
+    const actions = new MailActions({ db, sync: null, outbox: null, uiActions: [] });
+
+    // Multi-folder mailFlag: INBOX op stays pending, Archive op finishes (done).
+    const flagRes = actions.mailFlag({ messageIds: ['mf-inbox', 'mf-archive'], starred: true });
+    const flagOps = db.listPendingOpsByUndoToken(flagRes.undoToken);
+    assert.equal(flagOps.length, 2);
+    const archiveFlagOp = flagOps.find((o) => o.payload.folderPath === 'Archive');
+    const inboxFlagOp = flagOps.find((o) => o.payload.folderPath === 'INBOX');
+    assert.deepEqual(
+      inboxFlagOp.inverse.items.map((i) => i.messageId),
+      ['mf-inbox'],
+      'INBOX op inverse must only contain INBOX messages',
+    );
+    assert.deepEqual(
+      archiveFlagOp.inverse.items.map((i) => i.messageId),
+      ['mf-archive'],
+      'Archive op inverse must only contain Archive messages',
+    );
+    db.markPendingOpDone(archiveFlagOp.id);
+
+    const undoFlag = actions.mailUndo({ undoToken: flagRes.undoToken });
+    assert.equal(undoFlag.undone, true);
+    const pendingAfterFlagUndo = db.listPendingOps('acc-r6-p2');
+    assert.ok(
+      pendingAfterFlagUndo.some(
+        (o) =>
+          o.opType === 'flag' &&
+          o.payload.folderPath === 'Archive' &&
+          o.payload.uids.includes(50) &&
+          o.payload.removeFlags.includes('\\Flagged'),
+      ),
+      `partial multi-folder flag undo must queue inverse IMAP removal for done Archive op: ${JSON.stringify(pendingAfterFlagUndo)}`,
+    );
+    for (const o of pendingAfterFlagUndo) db.markPendingOpDone(o.id);
+
+    // Multi-folder mailLabel: INBOX op stays pending, Archive op finishes (done).
+    const lblRes = actions.mailLabel({ messageIds: ['mf-inbox', 'mf-archive'], add: ['Work'] });
+    const lblOps = db.listPendingOpsByUndoToken(lblRes.undoToken);
+    assert.equal(lblOps.length, 2);
+    const archiveLblOp = lblOps.find((o) => o.payload.folderPath === 'Archive');
+    const inboxLblOp = lblOps.find((o) => o.payload.folderPath === 'INBOX');
+    assert.deepEqual(
+      inboxLblOp.inverse.items.map((i) => i.messageId),
+      ['mf-inbox'],
+      'INBOX label op inverse must only contain INBOX messages',
+    );
+    assert.deepEqual(
+      archiveLblOp.inverse.items.map((i) => i.messageId),
+      ['mf-archive'],
+      'Archive label op inverse must only contain Archive messages',
+    );
+    db.markPendingOpDone(archiveLblOp.id);
+
+    const undoLbl = actions.mailUndo({ undoToken: lblRes.undoToken });
+    assert.equal(undoLbl.undone, true);
+    const pendingAfterLblUndo = db.listPendingOps('acc-r6-p2');
+    assert.ok(
+      pendingAfterLblUndo.some(
+        (o) =>
+          o.opType === 'label' &&
+          o.payload.folderPath === 'Archive' &&
+          o.payload.uids.includes(50) &&
+          o.payload.removeLabels.includes('Work'),
+      ),
+      `partial multi-folder label undo must queue inverse IMAP removal for done Archive op: ${JSON.stringify(pendingAfterLblUndo)}`,
+    );
+
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('R7 P2 #1: Mail Add account discovery prints a kernel-valid ^[a-z0-9-]{1,32}$ account slug', async () => {
+    const { normalizeAccountSlug, formatAccountGrantCommand } = await import('../ui/setup-helpers.mjs');
+    const kernelAccountNameRe = /^[a-z0-9-]{1,32}$/;
+    for (const email of [
+      'alice@gmail.com',
+      'Alice.Smith_42+work@sub.example.co.uk',
+      'very.long.user.name.with.dots_and_underscores@corporate-mail.example.org',
+      '___@!!!',
+      '',
+    ]) {
+      const slug = normalizeAccountSlug(email);
+      assert.match(slug, kernelAccountNameRe, `slug for ${JSON.stringify(email)} must match kernel account_name(): got ${JSON.stringify(slug)}`);
+      const cmd = formatAccountGrantCommand(email, {
+        imap: { host: 'imap.fastmail.com', port: 993 },
+        smtp: { host: 'smtp.fastmail.com', port: 465 },
+      });
+      assert.ok(cmd && cmd.startsWith('/app account grant <mail-installation-id> '));
+      const parts = cmd.split(/\s+/);
+      assert.match(parts[4], kernelAccountNameRe, `printed /app account grant account arg must match kernel validator: ${parts[4]}`);
+    }
+    const appUiSrc = fs.readFileSync(new URL('../ui/app.mjs', import.meta.url), 'utf8');
+    assert.ok(
+      appUiSrc.includes('formatAccountGrantCommand'),
+      'apps/mail/ui/app.mjs must use formatAccountGrantCommand from setup-helpers.mjs',
+    );
+  });
 });
