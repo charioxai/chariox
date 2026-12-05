@@ -604,6 +604,12 @@ impl KernelRuntimeState {
                     if !crate::error::is_agent_deadline_refusal(&e) && !start_will_be_retried {
                         self.owned
                             .settle_failed_delegate_start(room, agent, &e.to_string())?;
+                        self.record_sub_agent_prompt_admission_failure(
+                            room,
+                            agent,
+                            &format!("inbox-{}", event.sequence),
+                            &e,
+                        );
                     }
                     // The parent is told once that the ended limit refused this work, with the way to
                     // extend it; the refused delivery itself stays retired.
