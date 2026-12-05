@@ -21,7 +21,7 @@ pub const DUPLEX_AGENT_TOOL_NAME: &str = "ask_chariox_agent";
 pub const OPENAI_REALTIME_URL: &str =
     "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview";
 pub const OPENAI_REALTIME_SAMPLE_RATE_HZ: u32 = 24_000;
-const MAX_TOOL_OUTPUT_CHARS: usize = 1_500;
+pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 1_500;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -188,7 +188,7 @@ impl<T: DuplexFrontTransport> DuplexSession<T> {
     }
 }
 
-fn parse_agent_tool_prompt(arguments_json: &str) -> Result<String, DaemonError> {
+pub(crate) fn parse_agent_tool_prompt(arguments_json: &str) -> Result<String, DaemonError> {
     let parsed: Value = serde_json::from_str(arguments_json).map_err(|_| {
         duplex_error(
             "voice_duplex_bad_tool_args",
@@ -211,7 +211,7 @@ fn parse_agent_tool_prompt(arguments_json: &str) -> Result<String, DaemonError> 
     Ok(prompt.to_owned())
 }
 
-fn truncate_tool_output(raw: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_tool_output(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_owned();
@@ -489,7 +489,7 @@ impl DuplexFrontTransport for OpenAiRealtimeTransport {
     }
 }
 
-fn duplex_error(code: &str, message: &str, retryable: bool) -> DaemonError {
+pub(crate) fn duplex_error(code: &str, message: &str, retryable: bool) -> DaemonError {
     DaemonError::RelayTransport {
         operation: "voice_duplex",
         code: code.to_owned(),

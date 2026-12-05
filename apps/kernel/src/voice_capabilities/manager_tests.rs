@@ -1,0 +1,736 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::Message;
+use zeroize::Zeroizing;
+
+use super::duplex::{AgentToolInvoker, DuplexAction, DUPLEX_AGENT_TOOL_NAME};
+use super::manager::{
+    duplex_vault_key, AgentPromptHandler, AgentToolInvocation, DuplexSessionManager,
+    KernelVaultKeyResolver, SpokenAgentToolBridge, StartDuplexSessionRequest, VaultKeyResolver,
+    EMPTY_AGENT_REPLY_FALLBACK, MAX_DUPLEX_AUDIO_CHUNK_BYTES, MAX_SESSIONS_PER_OWNER,
+};
+use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
+use crate::error::DaemonError;
+use crate::test_temp_dir::TestTempDir;
+use crate::voice::{vault_key, VoiceProvider};
+
+const OWNER_A: &str = "user-a";
+const OWNER_B: &str = "user-b";
+const OWNER_C: &str = "user-c";
+const SYNTHETIC_KEY: &str = "sk-duplex-synthetic-test-key-999";
+
+struct StaticKeyResolver {
+    key: String,
+}
+
+impl VaultKeyResolver for StaticKeyResolver {
+    fn resolve_key(
+        &self,
+        _owner_id: &str,
+        _provider_id: &str,
+        _vault: Option<&UserCredentialVaultConfig>,
+    ) -> Result<Zeroizing<String>, DaemonError> {
+        Ok(Zeroizing::new(self.key.clone()))
+    }
+}
+
+fn error_code(error: &DaemonError) -> &str {
+    match error {
+        DaemonError::RelayTransport { code, .. } => code.as_str(),
+        other => panic!("expected RelayTransport error, got: {other:?}"),
+    }
+}
+
+fn error_message(error: &DaemonError) -> &str {
+    match error {
+        DaemonError::RelayTransport { message, .. } => message.as_str(),
+        other => panic!("expected RelayTransport error, got: {other:?}"),
+    }
+}
+
+fn setup_vault(dir: &Path, label: &str) -> UserCredentialVaultConfig {
+    let vault = UserCredentialVaultConfig {
+        backend: CredentialVaultBackend::CharioxEncrypted,
+        service: format!("duplex-test-{label}"),
+        path: dir.join("vault.json").display().to_string(),
+        ..Default::default()
+    };
+    std::fs::create_dir_all(dir).unwrap();
+    crate::secret::create_chariox_encrypted_vault_for_test(
+        Path::new(&vault.path),
+        "synthetic-passphrase",
+    )
+    .unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault.path,
+        "synthetic-passphrase",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    vault
+}
+
+fn store_duplex_key(
+    vault: &UserCredentialVaultConfig,
+    owner_id: &str,
+    provider_id: &str,
+    secret: &str,
+) {
+    crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), vault)
+        .unwrap()
+        .set_vault_secret(&duplex_vault_key(owner_id, provider_id), secret)
+        .unwrap();
+}
+
+fn bridge_returning(reply: impl Into<String>) -> Arc<dyn AgentToolInvoker> {
+    let reply = reply.into();
+    let handler: AgentPromptHandler = Arc::new(move |_invocation| {
+        let reply = reply.clone();
+        Box::pin(async move { Ok(reply) })
+    });
+    Arc::new(SpokenAgentToolBridge::new(handler))
+}
+
+fn base_request(
+    owner_id: &str,
+    provider_id: &str,
+    vault: Option<UserCredentialVaultConfig>,
+    invoker: Arc<dyn AgentToolInvoker>,
+) -> StartDuplexSessionRequest {
+    StartDuplexSessionRequest {
+        owner_id: owner_id.to_owned(),
+        provider_id: provider_id.to_owned(),
+        room_session_id: format!("room-{owner_id}"),
+        agent_id: format!("agent-{owner_id}"),
+        voice: Some("alloy".to_owned()),
+        instructions: Some("Be concise and direct.".to_owned()),
+        vault,
+        invoker,
+    }
+}
+
+async fn next_ws_json(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Value {
+    while let Some(frame) = ws.next().await {
+        match frame.expect("valid websocket frame") {
+            Message::Text(text) => {
+                return serde_json::from_str(text.as_str()).expect("valid JSON websocket frame");
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected websocket frame from duplex client: {other:?}"),
+        }
+    }
+    panic!("websocket closed before expected client frame");
+}
+
+async fn spawn_sink_ws_server(max_connections: usize) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}");
+    let handle = tokio::spawn(async move {
+        for _ in 0..max_connections {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(frame) = ws.next().await {
+                    match frame {
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            });
+        }
+    });
+    (ws_url, handle)
+}
+
+#[tokio::test]
+async fn spoken_agent_tool_bridge_strips_code_handles_fallbacks_and_enforces_timeout() {
+    let seen: Arc<Mutex<Vec<AgentToolInvocation>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
+    let markdown_with_code = "\
+## Build Status
+
+All **42 tests** passed cleanly in `manager.rs`.
+
+```rust
+fn secret_impl() {
+    let should_never_be_spoken = 12345;
+    println!(\"raw rust code\");
+}
+```
+
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,3 @@
+-old_fn();
++new_fn();
+
+Traceback (most recent call last):
+  File \"/tmp/app.py\", line 10, in main
+
+2026-12-05T04:15:00Z INFO kernel::duplex raw log line
+
+Ready to deploy.
+";
+    let handler: AgentPromptHandler = Arc::new(move |invocation| {
+        seen_clone.lock().unwrap().push(invocation);
+        Box::pin(async move { Ok(markdown_with_code.to_owned()) })
+    });
+    let bridge = SpokenAgentToolBridge::new(handler);
+    let spoken = bridge
+        .invoke_agent("room-1", "agent-1", "Did tests pass?")
+        .await
+        .unwrap();
+
+    assert!(spoken.contains("All 42 tests passed cleanly in manager.rs."));
+    assert!(spoken.contains("Ready to deploy."));
+    assert!(!spoken.contains("secret_impl"));
+    assert!(!spoken.contains("should_never_be_spoken"));
+    assert!(!spoken.contains("diff --git"));
+    assert!(!spoken.contains("new_fn"));
+    assert!(!spoken.contains("Traceback"));
+    assert!(!spoken.contains("raw log line"));
+
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].room_session_id, "room-1");
+    assert_eq!(recorded[0].agent_id, "agent-1");
+    assert_eq!(recorded[0].prompt, "Did tests pass?");
+
+    // Code-only output falls back to concise spoken cue.
+    let code_only_bridge = bridge_returning("```rust\nfn main() {}\n```");
+    let code_only_reply = code_only_bridge
+        .invoke_agent("room-1", "agent-1", "Apply fix")
+        .await
+        .unwrap();
+    assert_eq!(code_only_reply, "Done. I updated the code.");
+
+    // Empty / whitespace output falls back to concise completion cue.
+    let empty_bridge = bridge_returning("   \n\t  ");
+    let empty_reply = empty_bridge
+        .invoke_agent("room-1", "agent-1", "Check status")
+        .await
+        .unwrap();
+    assert_eq!(empty_reply, EMPTY_AGENT_REPLY_FALLBACK);
+
+    // Slow handler exceeds bounded timeout cleanly.
+    let slow_handler: AgentPromptHandler = Arc::new(|_| {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok("too late".to_owned())
+        })
+    });
+    let timeout_bridge =
+        SpokenAgentToolBridge::new(slow_handler).with_timeout(Duration::from_millis(25));
+    let timeout_err = timeout_bridge
+        .invoke_agent("room-1", "agent-1", "Run slow task")
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&timeout_err), "voice_duplex_agent_timeout");
+}
+
+#[tokio::test]
+async fn manager_rejects_non_duplex_and_unknown_providers() {
+    let manager = DuplexSessionManager::new();
+    for provider_id in ["local-whisper", "local-piper", "unknown-provider"] {
+        let err = manager
+            .start_session(base_request(
+                OWNER_A,
+                provider_id,
+                None,
+                bridge_returning("ok"),
+            ))
+            .await
+            .err()
+            .expect("non-duplex provider must fail");
+        assert_eq!(error_code(&err), "voice_duplex_provider_unsupported");
+        assert!(
+            error_message(&err).contains("openai"),
+            "error should suggest duplex-capable providers: {}",
+            error_message(&err)
+        );
+    }
+    assert_eq!(manager.active_session_count(), 0);
+}
+
+#[tokio::test]
+async fn manager_rejects_locked_vault_and_missing_key_without_leaking_secrets() {
+    // Vault handle matches crate::voice::vault_key for shared cloud providers.
+    assert_eq!(
+        Some(duplex_vault_key(OWNER_A, "openai")),
+        vault_key(OWNER_A, VoiceProvider::Openai)
+    );
+    assert_eq!(
+        Some(duplex_vault_key(OWNER_A, "elevenlabs")),
+        vault_key(OWNER_A, VoiceProvider::Elevenlabs)
+    );
+    assert_ne!(
+        duplex_vault_key(OWNER_A, "openai"),
+        duplex_vault_key(OWNER_B, "openai")
+    );
+
+    let tmp = TestTempDir::new("duplex-vault-lock");
+    let vault = setup_vault(tmp.path(), "lock");
+    let manager = DuplexSessionManager::new();
+
+    // 1. No Vault config at all -> voice_no_key.
+    let err = manager
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .err()
+        .expect("missing vault config must fail");
+    assert_eq!(error_code(&err), "voice_no_key");
+
+    // 2. Unlocked Vault without key -> voice_no_key.
+    let err = manager
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            Some(vault.clone()),
+            bridge_returning("ok"),
+        ))
+        .await
+        .err()
+        .expect("missing vault key must fail");
+    assert_eq!(error_code(&err), "voice_no_key");
+
+    // 3. Key stored for OWNER_A -> OWNER_B still sees voice_no_key.
+    store_duplex_key(&vault, OWNER_A, "openai", SYNTHETIC_KEY);
+    let err = manager
+        .start_session(base_request(
+            OWNER_B,
+            "openai",
+            Some(vault.clone()),
+            bridge_returning("ok"),
+        ))
+        .await
+        .err()
+        .expect("other owner must not read OWNER_A key");
+    assert_eq!(error_code(&err), "voice_no_key");
+    assert!(!error_message(&err).contains(SYNTHETIC_KEY));
+
+    // 4. Relocked Vault refuses immediately without caching or leaking secret value.
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+    let err = manager
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            Some(vault),
+            bridge_returning("ok"),
+        ))
+        .await
+        .err()
+        .expect("locked vault must fail");
+    assert_eq!(error_code(&err), "voice_vault_locked");
+    assert!(!error_message(&err).contains(SYNTHETIC_KEY));
+    assert!(!err.to_string().contains(SYNTHETIC_KEY));
+    assert_eq!(manager.active_session_count(), 0);
+}
+
+#[tokio::test]
+async fn manager_enforces_owner_isolation_and_capacity_limits() {
+    let (ws_url, server_handle) = spawn_sink_ws_server(8).await;
+    let resolver: Arc<dyn VaultKeyResolver> = Arc::new(StaticKeyResolver {
+        key: SYNTHETIC_KEY.to_owned(),
+    });
+    let manager =
+        DuplexSessionManager::with_test_config(resolver, Some(ws_url), MAX_SESSIONS_PER_OWNER, 3);
+
+    // Owner A opens up to MAX_SESSIONS_PER_OWNER (2) sessions.
+    let a1 = manager
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .unwrap();
+    let a2 = manager
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(manager.list_sessions(OWNER_A).len(), 2);
+    assert_eq!(manager.active_session_count(), 2);
+
+    // 3rd session for Owner A fails with per-owner limit.
+    let owner_limit_err = manager
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .err()
+        .expect("exceeding per-owner limit must fail");
+    assert_eq!(error_code(&owner_limit_err), "voice_duplex_owner_limit");
+
+    // Owner B can still open a session (total now 3 == test global cap).
+    let b1 = manager
+        .start_session(base_request(
+            OWNER_B,
+            "openai",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(manager.list_sessions(OWNER_B).len(), 1);
+    assert_eq!(manager.list_sessions(OWNER_A).len(), 2);
+    assert_eq!(manager.active_session_count(), 3);
+
+    // Non-secret metadata never contains the API key.
+    let summary_json = serde_json::to_string(&manager.list_sessions(OWNER_A)).unwrap();
+    assert!(!summary_json.contains(SYNTHETIC_KEY));
+
+    // Owner C hits global capacity limit (3).
+    let global_limit_err = manager
+        .start_session(base_request(
+            OWNER_C,
+            "openai",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .err()
+        .expect("exceeding global limit must fail");
+    assert_eq!(error_code(&global_limit_err), "voice_duplex_capacity");
+
+    // Cross-owner isolation: Owner B cannot inspect, subscribe, send audio, barge in, or stop Owner A's session.
+    let a1_id = &a1.summary.session_id;
+    assert_eq!(
+        error_code(&manager.get_session(OWNER_B, a1_id).unwrap_err()),
+        "voice_duplex_session_unknown"
+    );
+    assert_eq!(
+        error_code(&manager.subscribe_actions(OWNER_B, a1_id).unwrap_err()),
+        "voice_duplex_session_unknown"
+    );
+    assert_eq!(
+        error_code(
+            &manager
+                .send_audio_pcm16(OWNER_B, a1_id, &[0, 0, 1, 0])
+                .await
+                .unwrap_err()
+        ),
+        "voice_duplex_session_unknown"
+    );
+    assert_eq!(
+        error_code(&manager.barge_in(OWNER_B, a1_id).await.unwrap_err()),
+        "voice_duplex_session_unknown"
+    );
+    assert_eq!(
+        error_code(&manager.stop_session(OWNER_B, a1_id).await.unwrap_err()),
+        "voice_duplex_session_unknown"
+    );
+
+    // PCM16 validation rejects odd-length and oversized chunks for the legitimate owner.
+    assert_eq!(
+        error_code(
+            &manager
+                .send_audio_pcm16(OWNER_A, a1_id, &[1, 2, 3])
+                .await
+                .unwrap_err()
+        ),
+        "voice_duplex_invalid_audio"
+    );
+    let oversized = vec![0_u8; MAX_DUPLEX_AUDIO_CHUNK_BYTES + 2];
+    assert_eq!(
+        error_code(
+            &manager
+                .send_audio_pcm16(OWNER_A, a1_id, &oversized)
+                .await
+                .unwrap_err()
+        ),
+        "voice_duplex_audio_too_large"
+    );
+
+    // Stopping all of Owner A's sessions frees capacity while leaving Owner B untouched.
+    let stopped_a = manager.stop_owner_sessions(OWNER_A).await;
+    assert_eq!(stopped_a.len(), 2);
+    assert!(manager.list_sessions(OWNER_A).is_empty());
+    assert_eq!(manager.list_sessions(OWNER_B).len(), 1);
+    assert_eq!(
+        manager
+            .get_session(OWNER_B, &b1.summary.session_id)
+            .unwrap(),
+        b1.summary
+    );
+
+    // Owner C can now start a session after capacity was freed.
+    let c1 = manager
+        .start_session(base_request(
+            OWNER_C,
+            "openai",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(manager.list_sessions(OWNER_C).len(), 1);
+
+    manager
+        .stop_session(OWNER_B, &b1.summary.session_id)
+        .await
+        .unwrap();
+    manager
+        .stop_session(OWNER_C, &c1.summary.session_id)
+        .await
+        .unwrap();
+    assert_eq!(manager.active_session_count(), 0);
+    drop(a2);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn manager_loopback_websocket_e2e_tool_bridge_spoken_stripping_barge_in_and_cleanup() {
+    let tmp = TestTempDir::new("duplex-e2e-ws");
+    let vault = setup_vault(tmp.path(), "e2e");
+    store_duplex_key(&vault, OWNER_A, "openai", SYNTHETIC_KEY);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}");
+    let user_audio_pcm: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+    let expected_audio_b64 = base64::engine::general_purpose::STANDARD.encode(&user_audio_pcm);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let captured_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let captured_beta: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let auth_clone = Arc::clone(&captured_auth);
+        let beta_clone = Arc::clone(&captured_beta);
+
+        let mut ws =
+            tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, resp: Response| {
+                *auth_clone.lock().unwrap() = req
+                    .headers()
+                    .get("Authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                *beta_clone.lock().unwrap() = req
+                    .headers()
+                    .get("OpenAI-Beta")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            captured_auth.lock().unwrap().as_deref(),
+            Some("Bearer sk-duplex-synthetic-test-key-999")
+        );
+        assert_eq!(
+            captured_beta.lock().unwrap().as_deref(),
+            Some("realtime=v1")
+        );
+
+        // 1. session.update registers ask_chariox_agent + server_vad.
+        let session_update = next_ws_json(&mut ws).await;
+        assert_eq!(session_update["type"], "session.update");
+        assert_eq!(
+            session_update["session"]["tools"][0]["name"],
+            DUPLEX_AGENT_TOOL_NAME
+        );
+        assert_eq!(
+            session_update["session"]["turn_detection"]["type"],
+            "server_vad"
+        );
+
+        // 2. Client sends user PCM16 audio chunk.
+        let audio_append = next_ws_json(&mut ws).await;
+        assert_eq!(audio_append["type"], "input_audio_buffer.append");
+        assert_eq!(audio_append["audio"], expected_audio_b64);
+
+        // 3. Server sends response.function_call_arguments.done invoking ask_chariox_agent.
+        let tool_call = json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "fc_e2e_1",
+            "name": DUPLEX_AGENT_TOOL_NAME,
+            "arguments": r#"{"prompt":"Summarize the refactor"}"#,
+        });
+        ws.send(Message::Text(tool_call.to_string().into()))
+            .await
+            .unwrap();
+
+        // 4. Client returns conversation.item.create + response.create with stripped spoken prose.
+        let item_create = next_ws_json(&mut ws).await;
+        assert_eq!(item_create["type"], "conversation.item.create");
+        assert_eq!(item_create["item"]["type"], "function_call_output");
+        assert_eq!(item_create["item"]["call_id"], "fc_e2e_1");
+        let tool_output = item_create["item"]["output"].as_str().unwrap();
+        assert!(
+            tool_output.contains("Refactored the duplex manager cleanly."),
+            "expected clean prose, got: {tool_output}"
+        );
+        assert!(
+            tool_output.contains("All unit tests pass."),
+            "expected trailing prose, got: {tool_output}"
+        );
+        assert!(
+            !tool_output.contains("fn secret_rust_code"),
+            "fenced Rust code block must be stripped before sending to duplex WS: {tool_output}"
+        );
+        assert!(
+            !tool_output.contains("let x = 42"),
+            "fenced Rust body must be stripped: {tool_output}"
+        );
+
+        let response_create = next_ws_json(&mut ws).await;
+        assert_eq!(response_create["type"], "response.create");
+
+        // 5. Client triggers barge_in -> server receives response.cancel.
+        let cancel_frame = next_ws_json(&mut ws).await;
+        assert_eq!(cancel_frame["type"], "response.cancel");
+
+        // 6. Client calls stop_session -> server receives Close / EOF cleanly.
+        while let Some(frame) = ws.next().await {
+            match frame {
+                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let agent_reply = "\
+Refactored the duplex manager cleanly.
+
+```rust
+fn secret_rust_code() {
+    let x = 42;
+    println!(\"{x}\");
+}
+```
+
+All unit tests pass.
+";
+    let invoker = bridge_returning(agent_reply);
+    let manager = DuplexSessionManager::with_test_config(
+        Arc::new(KernelVaultKeyResolver),
+        Some(ws_url),
+        MAX_SESSIONS_PER_OWNER,
+        16,
+    );
+
+    let mut started = manager
+        .start_session(base_request(OWNER_A, "openai", Some(vault), invoker))
+        .await
+        .unwrap();
+    let session_id = started.summary.session_id.clone();
+    assert_eq!(started.summary.owner_id, OWNER_A);
+    assert_eq!(started.summary.provider_id, "openai");
+    assert_eq!(manager.active_session_count(), 1);
+    assert!(!serde_json::to_string(&started.summary)
+        .unwrap()
+        .contains(SYNTHETIC_KEY));
+
+    // Send user audio chunk over the active duplex session.
+    manager
+        .send_audio_pcm16(OWNER_A, &session_id, &user_audio_pcm)
+        .await
+        .unwrap();
+
+    // Wait for tool completion action from SpokenAgentToolBridge.
+    let tool_action = tokio::time::timeout(Duration::from_secs(5), started.actions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match tool_action {
+        DuplexAction::AgentToolCompleted {
+            call_id,
+            prompt,
+            reply,
+        } => {
+            assert_eq!(call_id, "fc_e2e_1");
+            assert_eq!(prompt, "Summarize the refactor");
+            assert!(reply.contains("Refactored the duplex manager cleanly."));
+            assert!(!reply.contains("secret_rust_code"));
+        }
+        other => panic!("expected AgentToolCompleted, got: {other:?}"),
+    }
+
+    // Trigger barge_in -> server receives response.cancel and subscribers see StopPlayback.
+    manager.barge_in(OWNER_A, &session_id).await.unwrap();
+    let barge_action = tokio::time::timeout(Duration::from_secs(5), started.actions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(barge_action, DuplexAction::StopPlayback);
+
+    // Stop session -> releases capacity and closes WS cleanly.
+    let stopped = manager.stop_session(OWNER_A, &session_id).await.unwrap();
+    assert_eq!(stopped.session_id, session_id);
+    assert_eq!(manager.active_session_count(), 0);
+    assert!(manager.list_sessions(OWNER_A).is_empty());
+
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn manager_drop_cancels_active_session_tasks_cleanly() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}");
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = next_ws_json(&mut ws).await;
+        // Wait until client disconnects when manager drops.
+        while let Some(frame) = ws.next().await {
+            if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    });
+
+    let resolver: Arc<dyn VaultKeyResolver> = Arc::new(StaticKeyResolver {
+        key: SYNTHETIC_KEY.to_owned(),
+    });
+    let manager = DuplexSessionManager::with_test_config(resolver, Some(ws_url), 2, 16);
+    let _started = manager
+        .start_session(base_request(
+            OWNER_A,
+            "openai",
+            None,
+            bridge_returning("ok"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(manager.active_session_count(), 1);
+
+    drop(manager);
+
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
