@@ -443,7 +443,7 @@ impl ProviderAccountProfileRegistry {
                 atomic_write_private(&destination, contents).map_err(map_storage)?;
             }
             // When replacing an existing native profile with a bundle that omits
-            // an optional file (e.g. Antigravity `user_settings.pb`), remove any
+            // an optional file (e.g. Antigravity `jetski_state.pbtxt`), remove any
             // stale file from the previous account so credentials never mix.
             if let Some(table_paths) = native_login_relative_paths(&binding.provider) {
                 for relative_path in table_paths {

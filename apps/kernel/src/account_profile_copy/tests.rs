@@ -160,13 +160,13 @@ fn antigravity_profile(
         .resolve_environment("owner", "antigravity", &profile.profile_id)
         .unwrap();
     let gemini_dir = PathBuf::from(&environment[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV]);
-    let auth_dir = gemini_dir.join("antigravity");
+    let auth_dir = gemini_dir.join("antigravity-acp");
     fs::create_dir_all(&auth_dir).unwrap();
     if let Some(oauth_creds) = oauth_creds {
-        fs::write(auth_dir.join("oauth_creds.json"), oauth_creds).unwrap();
+        fs::write(auth_dir.join("antigravity-oauth-token"), oauth_creds).unwrap();
     }
     if let Some(user_settings) = user_settings {
-        fs::write(auth_dir.join("user_settings.pb"), user_settings).unwrap();
+        fs::write(auth_dir.join("jetski_state.pbtxt"), user_settings).unwrap();
     }
     (registry, profile.profile_id, gemini_dir)
 }
@@ -176,7 +176,7 @@ fn write_fake_antigravity_cli(path: &Path) {
 IFS= read -r _ || exit 1
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"version":"1.5.24"}}}'
 IFS= read -r _ || exit 1
-if [ -s "$GEMINI_HOME/antigravity/oauth_creds.json" ] && [ -s "$GEMINI_HOME/antigravity/user_settings.pb" ] && grep -q "refresh_token" "$GEMINI_HOME/antigravity/oauth_creds.json"; then
+if [ -s "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token" ] && [ -s "$GEMINI_HOME/antigravity-acp/jetski_state.pbtxt" ] && grep -q "refresh_token" "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token"; then
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-4-flash","availableModels":[{"modelId":"gemini-4-flash","name":"Gemini 4 Flash"}]}}}'
 else
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
@@ -200,7 +200,7 @@ fn agy_copy_export_picks_up_both_login_files() {
     let (registry, id, gemini_dir) =
         antigravity_profile(&root, "Source", Some(oauth), Some(settings));
     fs::write(
-        gemini_dir.join("antigravity/conversation_summaries.db"),
+        gemini_dir.join("antigravity-acp/conversation_summaries.db"),
         b"non-portable-session-history",
     )
     .unwrap();
@@ -220,10 +220,18 @@ fn agy_copy_export_picks_up_both_login_files() {
         "only the two Antigravity login files travel"
     );
     let decoded_oauth = base64::engine::general_purpose::STANDARD
-        .decode(files["antigravity/oauth_creds.json"].as_str().unwrap())
+        .decode(
+            files["antigravity-acp/antigravity-oauth-token"]
+                .as_str()
+                .unwrap(),
+        )
         .unwrap();
     let decoded_settings = base64::engine::general_purpose::STANDARD
-        .decode(files["antigravity/user_settings.pb"].as_str().unwrap())
+        .decode(
+            files["antigravity-acp/jetski_state.pbtxt"]
+                .as_str()
+                .unwrap(),
+        )
         .unwrap();
     assert_eq!(decoded_oauth, oauth);
     assert_eq!(decoded_settings, settings);
@@ -236,7 +244,11 @@ fn agy_copy_export_picks_up_both_login_files() {
 
     let mut oversized = oauth.to_vec();
     oversized.extend(std::iter::repeat_n(b'x', MAX_COPY_CREDENTIAL_BYTES));
-    fs::write(gemini_dir.join("antigravity/user_settings.pb"), oversized).unwrap();
+    fs::write(
+        gemini_dir.join("antigravity-acp/jetski_state.pbtxt"),
+        oversized,
+    )
+    .unwrap();
     let too_large = registry
         .export_account_copy_credential(&config, "owner", "antigravity", &id)
         .unwrap_err();
@@ -292,8 +304,8 @@ fn agy_copy_install_writes_both_files_mode_600_and_authenticates() {
         .resolve_environment("local", "antigravity", &receipt.account_profile)
         .unwrap();
     let target_gemini = PathBuf::from(&target_env[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV]);
-    let oauth_path = target_gemini.join("antigravity/oauth_creds.json");
-    let settings_path = target_gemini.join("antigravity/user_settings.pb");
+    let oauth_path = target_gemini.join("antigravity-acp/antigravity-oauth-token");
+    let settings_path = target_gemini.join("antigravity-acp/jetski_state.pbtxt");
     assert_eq!(fs::read(&oauth_path).unwrap(), oauth);
     assert_eq!(fs::read(&settings_path).unwrap(), settings);
     assert_eq!(
@@ -355,7 +367,7 @@ fn agy_copy_install_writes_both_files_mode_600_and_authenticates() {
                 .resolve_environment("owner", "antigravity", &source_id)
                 .unwrap()[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV],
         )
-        .join("antigravity/user_settings.pb"),
+        .join("antigravity-acp/jetski_state.pbtxt"),
         rotated_settings,
     )
     .unwrap();
@@ -371,7 +383,7 @@ fn agy_copy_install_writes_both_files_mode_600_and_authenticates() {
             .unwrap()[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV],
     );
     assert_eq!(
-        fs::read(replica_gemini.join("antigravity/user_settings.pb")).unwrap(),
+        fs::read(replica_gemini.join("antigravity-acp/jetski_state.pbtxt")).unwrap(),
         rotated_settings
     );
 }
@@ -418,7 +430,7 @@ fn agy_copy_digest_and_conflict_check_cover_the_bundle() {
     // Mutate ONLY user_settings.pb: the bundle digest must catch the change.
     let settings_v2 = &[0x0a, 0x02, b'v', b'2', 0xfe];
     fs::write(
-        source_gemini.join("antigravity/user_settings.pb"),
+        source_gemini.join("antigravity-acp/jetski_state.pbtxt"),
         settings_v2,
     )
     .unwrap();
@@ -433,12 +445,12 @@ fn agy_copy_digest_and_conflict_check_cover_the_bundle() {
 
     // Restore user_settings.pb, mutate ONLY oauth_creds.json: digest catches that too.
     fs::write(
-        source_gemini.join("antigravity/user_settings.pb"),
+        source_gemini.join("antigravity-acp/jetski_state.pbtxt"),
         settings_v1,
     )
     .unwrap();
     fs::write(
-        source_gemini.join("antigravity/oauth_creds.json"),
+        source_gemini.join("antigravity-acp/antigravity-oauth-token"),
         br#"{"refresh_token":"agy-refresh-v2","access_token":"agy-access-v2"}"#,
     )
     .unwrap();
@@ -469,7 +481,7 @@ fn agy_copy_digest_and_conflict_check_cover_the_bundle() {
             .unwrap()[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV],
     );
     fs::write(
-        target_gemini.join("antigravity/user_settings.pb"),
+        target_gemini.join("antigravity-acp/jetski_state.pbtxt"),
         b"target-refreshed-settings",
     )
     .unwrap();
@@ -478,7 +490,7 @@ fn agy_copy_digest_and_conflict_check_cover_the_bundle() {
         .unwrap();
     assert!(matches!(replay, AccountCopyInstall::Replay(ref r) if r == &receipt));
     assert_eq!(
-        fs::read(target_gemini.join("antigravity/user_settings.pb")).unwrap(),
+        fs::read(target_gemini.join("antigravity-acp/jetski_state.pbtxt")).unwrap(),
         b"target-refreshed-settings"
     );
 
@@ -512,7 +524,7 @@ fn agy_copy_replace_removes_stale_optional_user_settings() {
 IFS= read -r _ || exit 1
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"version":"1.5.24"}}}'
 IFS= read -r _ || exit 1
-if [ -s "$GEMINI_HOME/antigravity/oauth_creds.json" ] && grep -q "refresh_token" "$GEMINI_HOME/antigravity/oauth_creds.json"; then
+if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ] && [ -s "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token" ] && grep -q "refresh_token" "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token"; then
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-4-flash","availableModels":[{"modelId":"gemini-4-flash","name":"Gemini 4 Flash"}]}}}'
 else
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
@@ -554,13 +566,17 @@ fi
         .unwrap();
     let target_gemini = PathBuf::from(&target_env[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV]);
     assert_eq!(
-        fs::read(target_gemini.join("antigravity/user_settings.pb")).unwrap(),
+        fs::read(target_gemini.join("antigravity-acp/jetski_state.pbtxt")).unwrap(),
         settings_v1
     );
 
     // Replace with a new login that has no user_settings.pb; stale settings must disappear.
-    fs::write(source_gemini.join("antigravity/oauth_creds.json"), oauth_v2).unwrap();
-    fs::remove_file(source_gemini.join("antigravity/user_settings.pb")).unwrap();
+    fs::write(
+        source_gemini.join("antigravity-acp/antigravity-oauth-token"),
+        oauth_v2,
+    )
+    .unwrap();
+    fs::remove_file(source_gemini.join("antigravity-acp/jetski_state.pbtxt")).unwrap();
     let bundle_without_settings = source_registry
         .export_account_copy_credential(&config, "owner", "antigravity", &source_id)
         .unwrap();
@@ -574,12 +590,14 @@ fi
         AccountCopyInstall::Fresh(_)
     ));
     assert_eq!(
-        fs::read(target_gemini.join("antigravity/oauth_creds.json")).unwrap(),
+        fs::read(target_gemini.join("antigravity-acp/antigravity-oauth-token")).unwrap(),
         oauth_v2
     );
     assert!(
-        !target_gemini.join("antigravity/user_settings.pb").exists(),
-        "stale user_settings.pb from the replaced Antigravity copy must be removed"
+        !target_gemini
+            .join("antigravity-acp/jetski_state.pbtxt")
+            .exists(),
+        "stale jetski_state.pbtxt from the replaced Antigravity copy must be removed"
     );
 
     match previous_bin {

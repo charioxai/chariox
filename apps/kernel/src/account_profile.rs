@@ -58,8 +58,8 @@ pub(crate) fn native_login_relative_paths(provider: &str) -> Option<&'static [&'
         "codex" => Some(&["auth.json"]),
         "opencode" => Some(&["data/opencode/auth.json"]),
         "antigravity" => Some(&[
-            "antigravity/oauth_creds.json",
-            "antigravity/user_settings.pb",
+            "antigravity-acp/antigravity-oauth-token",
+            "antigravity-acp/jetski_state.pbtxt",
         ]),
         _ => None,
     }
@@ -5234,6 +5234,7 @@ impl AccountMaterializationExportError {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn as_daemon_error(&self) -> &DaemonError {
         match self {
             Self::SizeLimit(error) | Self::Other(error) => error,

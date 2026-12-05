@@ -146,11 +146,13 @@ pub(super) fn verify_antigravity_copy(
     let files = decode_native_copy_files("antigravity", credential)?;
     let (_stage, locator) = staging_profile(root, "antigravity")?;
     write_staged_files(&locator, &files).map_err(failed)?;
-    let status = crate::provider::antigravity_auth_status(
-        "__account_copy_stage__",
-        "__stage__",
-        &locator.environment(),
-    );
+    let mut stage_env = locator.environment();
+    // Force per-profile file token storage during staging verification so an OS
+    // keyring (macOS Keychain / Linux Secret Service) can never mask or reject
+    // the staged `antigravity-acp/antigravity-oauth-token`.
+    stage_env.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into());
+    let status =
+        crate::provider::antigravity_auth_status("__account_copy_stage__", "__stage__", &stage_env);
     crate::provider::invalidate_antigravity_account_catalog("__account_copy_stage__", "__stage__");
     let status = status.map_err(cli_missing_or_failed)?;
     match status.auth_state.as_str() {

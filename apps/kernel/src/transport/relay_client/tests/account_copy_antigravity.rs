@@ -7,7 +7,7 @@ fn write_fake_agy_cli(path: &Path) {
 IFS= read -r _ || exit 1
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"version":"1.5.24"}}}'
 IFS= read -r _ || exit 1
-if [ -s "$GEMINI_HOME/antigravity/oauth_creds.json" ] && [ -s "$GEMINI_HOME/antigravity/user_settings.pb" ] && grep -q "refresh_token" "$GEMINI_HOME/antigravity/oauth_creds.json"; then
+if [ -s "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token" ] && [ -s "$GEMINI_HOME/antigravity-acp/jetski_state.pbtxt" ] && grep -q "refresh_token" "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token"; then
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-4-flash","availableModels":[{"modelId":"gemini-4-flash","name":"Gemini 4 Flash"}]}}}'
 else
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
@@ -30,10 +30,10 @@ fn source_antigravity_login(
         .resolve_environment("local", "antigravity", &profile.profile_id)
         .unwrap();
     let gemini_dir = PathBuf::from(&environment[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV]);
-    let auth_dir = gemini_dir.join("antigravity");
+    let auth_dir = gemini_dir.join("antigravity-acp");
     std::fs::create_dir_all(&auth_dir).unwrap();
-    std::fs::write(auth_dir.join("oauth_creds.json"), oauth_creds).unwrap();
-    std::fs::write(auth_dir.join("user_settings.pb"), user_settings).unwrap();
+    std::fs::write(auth_dir.join("antigravity-oauth-token"), oauth_creds).unwrap();
+    std::fs::write(auth_dir.join("jetski_state.pbtxt"), user_settings).unwrap();
     profiles
         .update_observation(
             "local",
@@ -220,10 +220,10 @@ fn agy_copy_end_to_end_over_encrypted_relay() {
             .unwrap();
         let target_auth_dir =
             PathBuf::from(&target_env[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV])
-                .join("antigravity");
+                .join("antigravity-acp");
         assert_ne!(source_auth_dir, target_auth_dir);
-        let target_oauth = target_auth_dir.join("oauth_creds.json");
-        let target_settings = target_auth_dir.join("user_settings.pb");
+        let target_oauth = target_auth_dir.join("antigravity-oauth-token");
+        let target_settings = target_auth_dir.join("jetski_state.pbtxt");
         assert_eq!(std::fs::read(&target_oauth).unwrap(), oauth.as_bytes());
         assert_eq!(std::fs::read(&target_settings).unwrap(), settings);
         assert_eq!(
