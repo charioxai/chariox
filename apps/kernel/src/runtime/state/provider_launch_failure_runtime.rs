@@ -371,24 +371,74 @@ impl KernelRuntimeState {
 /// Test hook: the cleanup of a failed run (named by its Room and run) waits here, after it checked
 /// the Room's previous run and before it hands the Room back, until the test lets it go.
 #[cfg(test)]
-pub(super) static HAND_BACK_PAUSE: std::sync::Mutex<Option<HandBackPause>> =
-    std::sync::Mutex::new(None);
-
-/// The paused (Room, run), the sender that reports the pause, and the receiver that releases it.
-#[cfg(test)]
-pub(super) type HandBackPause = (
-    (String, String),
+type HandBackPause = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
 );
 
 #[cfg(test)]
-async fn pause_before_hand_back(session_id: &str, failed_run: &str) {
-    let pause = HAND_BACK_PAUSE
+static HAND_BACK_PAUSES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), HandBackPause>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(super) struct HandBackPauseGuard {
+    key: (String, String),
+    release: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[cfg(test)]
+impl HandBackPauseGuard {
+    pub(super) fn release(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HandBackPauseGuard {
+    fn drop(&mut self) {
+        HAND_BACK_PAUSES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+        self.release();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn pause_hand_back_for_test(
+    session_id: impl Into<String>,
+    failed_run: impl Into<String>,
+) -> (HandBackPauseGuard, tokio::sync::oneshot::Receiver<()>) {
+    let key = (session_id.into(), failed_run.into());
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let replaced = HAND_BACK_PAUSES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take_if(|((session, run), ..)| session == session_id && run == failed_run);
-    if let Some((_, reached, release)) = pause {
+        .insert(key.clone(), (reached_tx, release_rx));
+    assert!(
+        replaced.is_none(),
+        "hand-back pause already registered for {key:?}"
+    );
+    (
+        HandBackPauseGuard {
+            key,
+            release: Some(release_tx),
+        },
+        reached_rx,
+    )
+}
+
+#[cfg(test)]
+async fn pause_before_hand_back(session_id: &str, failed_run: &str) {
+    let pause = HAND_BACK_PAUSES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(session_id.to_owned(), failed_run.to_owned()));
+    if let Some((reached, release)) = pause {
         let _ = reached.send(());
         let _ = release.await;
     }

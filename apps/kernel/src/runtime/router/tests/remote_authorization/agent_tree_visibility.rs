@@ -325,3 +325,281 @@ async fn placed_child_waits() {
         assert!(!names_a_placed_child(&text), "{user}: {text}");
     }
 }
+
+#[test]
+fn a_bound_child_gone_with_its_room_stays_out_of_a_collaborators_waits_before_sweep() {
+    run_remote_authorization_large_stack_test(
+        "tree-placed-child-teardown",
+        placed_child_waits_after_room_teardown,
+    );
+}
+
+/// Reviewer P2 on #1857 (row 790): each parent yields on a bound cross-Room delegation to a child
+/// placed in a private Room. After the children finish and record their outcomes, the private Room
+/// ends through the real router before the sweep replays those results. Reading the parent through
+/// the real authorization paths must still show the wait to the owner while hiding both the child
+/// ID and the child work/task ID from Transparent and Full collaborators in tree, session state,
+/// and snapshot activity.
+async fn placed_child_waits_after_room_teardown() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation, Outcome, Registration};
+
+    let (room, worktree) = room("tree-placed-child-teardown");
+    let (away, under_child_id, under_child_task, under_root_id, under_root_task) = {
+        let mut app = room.app.lock().await;
+        let away = app
+            .sessions_mut()
+            .create_session(worktree.session_request().with_alias("private-away"))
+            .expect("the private room is created")
+            .id()
+            .to_string();
+        let store = app.durable_state_store();
+        let mut bind_placed_child = |parent: &str, alias: &str, suffix: &str| {
+            let child_id = crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    CreateAgentRequest::new(&away, "dev-stub")
+                        .with_alias(alias)
+                        .with_parent_agent_id(parent),
+                )
+                .expect("the child is placed in the private room")
+                .id()
+                .to_string();
+            let parent_task = format!("parent-task-{suffix}");
+            let child_task = format!("child-task-{suffix}");
+            let obligation_id = format!("delegate-{suffix}");
+            let reg_id = format!("reg-{suffix}");
+            store
+                .agent_lifecycle(Operation::Begin {
+                    owner: DEFAULT_LOCAL_USER_ID.into(),
+                    room: room.session_id.clone(),
+                    agent: parent.into(),
+                    prompt: parent_task.clone(),
+                    run: Some("parent-run".into()),
+                    now: 1,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::RegisterObligation {
+                    owner: DEFAULT_LOCAL_USER_ID.into(),
+                    room: room.session_id.clone(),
+                    agent: parent.into(),
+                    prompt: parent_task.clone(),
+                    run: Some("parent-run".into()),
+                    id: obligation_id.clone(),
+                    kind: "delegate".into(),
+                    resource: Some(child_id.clone()),
+                    now: 1,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::DispatchReceipt {
+                    id: obligation_id.clone(),
+                    accepted: true,
+                    resource: Some(child_id.clone()),
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Subscribe {
+                    task: parent_task.clone(),
+                    prompt: parent_task.clone(),
+                    registration: Registration {
+                        id: reg_id.clone(),
+                        task_id: parent_task.clone(),
+                        source_id: child_id.clone(),
+                        obligation_id: Some(obligation_id),
+                        source_cursor: 0,
+                        live: true,
+                        peer: false,
+                    },
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Begin {
+                    owner: DEFAULT_LOCAL_USER_ID.into(),
+                    room: away.clone(),
+                    agent: child_id.clone(),
+                    prompt: child_task.clone(),
+                    run: Some("child-run".into()),
+                    now: 1,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::BindCrossRoomDelegate {
+                    parent_task: parent_task.clone(),
+                    child_task: child_task.clone(),
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Yield {
+                    task: parent_task.clone(),
+                    prompt: parent_task.clone(),
+                    registrations: vec![reg_id],
+                    cursor: 0,
+                    deadline: Some(60_000),
+                    reason: "placed child result".into(),
+                    now: 2,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Settle {
+                    room: room.session_id.clone(),
+                    agent: parent.into(),
+                    prompt: parent_task,
+                    run: "parent-run".into(),
+                    has_answer: true,
+                    cancelled: false,
+                    now: 3,
+                })
+                .unwrap();
+            let Outcome::Settled { task, .. } = store
+                .agent_lifecycle(Operation::Settle {
+                    room: away.clone(),
+                    agent: child_id.clone(),
+                    prompt: child_task.clone(),
+                    run: "child-run".into(),
+                    has_answer: true,
+                    cancelled: false,
+                    now: 4,
+                })
+                .unwrap()
+            else {
+                panic!("child task should settle");
+            };
+            assert_eq!(task.state, ExecutionState::Done);
+            store
+                .agent_lifecycle(Operation::SourceOutcome {
+                    now: 5,
+                    public_answer: Some(serde_json::json!({
+                        "work_id": child_task,
+                        "agent_id": child_id,
+                        "excerpt": "private room result",
+                    })),
+                    room: away.clone(),
+                    source: child_task.clone(),
+                    occurrence: format!("task-terminal-{child_task}"),
+                    success: true,
+                })
+                .unwrap();
+            (child_id, child_task)
+        };
+        let (under_child_id, under_child_task) =
+            bind_placed_child(&room.child, "away-under-child", "under-child");
+        let (under_root_id, under_root_task) =
+            bind_placed_child(&room.root, "away-under-root", "under-root");
+        (
+            away,
+            under_child_id,
+            under_child_task,
+            under_root_id,
+            under_root_task,
+        )
+    };
+
+    // End the child's private Room through the real router before any lifecycle sweep runs.
+    let end_request = LocalDaemonRequest::EndSession(crate::local::EndSessionRequest {
+        session_id: away.clone(),
+    });
+    let ended = room
+        .router
+        .dispatch(
+            remote_command_for_request(&end_request, Some(DEFAULT_LOCAL_USER_ID)),
+            end_request,
+        )
+        .await
+        .expect("owner can end the private child room");
+    assert!(
+        matches!(ended, LocalDaemonResponse::SessionEnded { .. }),
+        "expected SessionEnded, got {ended:?}"
+    );
+    {
+        let app = room.app.lock().await;
+        assert!(
+            app.agents().get_agent(&under_child_id).is_err(),
+            "ending the private room removes the placed child under room.child"
+        );
+        assert!(
+            app.agents().get_agent(&under_root_id).is_err(),
+            "ending the private room removes the placed child under room.root"
+        );
+    }
+
+    let leaks_hidden_child = |text: &str| {
+        text.contains("away-under")
+            || text.contains(&under_child_id)
+            || text.contains(&under_root_id)
+            || text.contains(&under_child_task)
+            || text.contains(&under_root_task)
+    };
+
+    // The owner still sees both live bound waits before the sweep replays the outcomes.
+    let owner_tree = descendants(&room, DEFAULT_LOCAL_USER_ID).await;
+    let owner_child_node = owner_tree
+        .nodes
+        .iter()
+        .find(|node| node.agent_id == room.child);
+    let owner_child_wait =
+        serde_json::to_string(&owner_child_node.and_then(|node| node.liveness.as_ref())).unwrap();
+    assert!(
+        owner_child_wait.contains(&under_child_task),
+        "owner should still see the bound wait on room.child: {owner_child_wait}"
+    );
+    let owner_activity = session_state(&room, DEFAULT_LOCAL_USER_ID).await;
+    let owner_root_wait = serde_json::to_string(&owner_activity[&room.root].liveness).unwrap();
+    assert!(
+        owner_root_wait.contains(&under_root_task),
+        "owner should still see the bound wait on room.root: {owner_root_wait}"
+    );
+
+    // Transparent and Full collaborators see neither the child ID nor the work/task ID.
+    for user in ["transparent-user", "full-user"] {
+        let tree = descendants(&room, user).await;
+        assert_eq!(sorted_ids(&tree), both(&room), "{user}");
+        let tree_text = serde_json::to_string(&tree).unwrap();
+        assert!(!leaks_hidden_child(&tree_text), "{user}: {tree_text}");
+        let child_node = tree.nodes.iter().find(|node| node.agent_id == room.child);
+        assert_eq!(
+            child_node.and_then(|node| node.liveness.as_ref()),
+            None,
+            "{user}"
+        );
+
+        let activity = session_state(&room, user).await;
+        let activity_text = serde_json::to_string(&activity).unwrap();
+        assert!(
+            !leaks_hidden_child(&activity_text),
+            "{user}: {activity_text}"
+        );
+        // `room.root` may still show its visible same-Room sub-agent `tree-child`, never the
+        // vanished private-Room child or its task. `room.child` is a sub-agent (checked via the
+        // tree above) and is not exposed in freeform session state.
+        assert_eq!(
+            activity[&room.root]
+                .liveness
+                .waiting_on
+                .as_ref()
+                .map(|wait| wait.detail.as_str()),
+            Some("sub-agent tree-child"),
+            "{user}: {:?}",
+            activity[&room.root]
+        );
+        assert!(
+            !activity.contains_key(&room.child),
+            "{user}: sub-agent activity is omitted from freeform session state: {activity:?}"
+        );
+
+        let mut app = room.app.lock().await;
+        let store = app.durable_state_store();
+        let snapshot = crate::runtime::projection::SessionSnapshotProjection::from_daemon_app(
+            &mut app,
+            &room.session_id,
+            0,
+        )
+        .unwrap()
+        .redacted_for_user(user, &store)
+        .unwrap();
+        let snapshot_text = serde_json::to_string(&snapshot.agent_activity).unwrap();
+        assert!(
+            !leaks_hidden_child(&snapshot_text),
+            "{user}: {snapshot_text}"
+        );
+    }
+}
