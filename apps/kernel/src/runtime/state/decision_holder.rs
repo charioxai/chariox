@@ -639,23 +639,57 @@ fn child_decision_occurrence(interaction_id: &str, holder: &str, tenure: u32) ->
     format!("child-decision-{interaction_id}-{holder}-{tenure}")
 }
 
-/// What the card says beyond its title, so a holder can tell which command it is asked to allow.
-/// Secret-shaped values are redacted before the text is cut, so a cut never leaves half a token.
-/// A card with no title already has its text as the question. The flag is true when the text was
-/// cut: the part that was cut can be the part that matters, so a holder must be able to tell.
-fn card_detail(interaction: &crate::session::RuntimeInteraction) -> Option<(String, bool)> {
-    let title = interaction.title()?;
-    let message = interaction.message();
-    if message.trim().is_empty() || message == title {
-        return None;
-    }
+/// Redacts secret-shaped values before cutting the card's detail so a cut never leaves half a token.
+/// The flag is true when the text was cut: the part that was cut can be the part that matters, so a
+/// holder must be able to tell.
+fn bounded_detail(message: &str) -> (String, bool) {
     let redacted = crate::secret_redaction::redact_secrets(message);
     let mut detail: String = redacted.chars().take(DETAIL_LIMIT).collect();
     let truncated = redacted.chars().count() > DETAIL_LIMIT;
     if truncated {
         detail.push('…');
     }
-    Some((detail, truncated))
+    (detail, truncated)
+}
+
+/// The one-line `question` and optional `detail` a holder reads in its `child_decision` event.
+/// A card with a generic `"Question"` title (or no title) uses its redacted message as the
+/// question directly so the holder sees what was asked instead of `"Question"`, keeping `detail`
+/// only when the message exceeds `QUESTION_LIMIT`.
+fn card_question_and_detail(
+    interaction: &crate::session::RuntimeInteraction,
+) -> (String, Option<(String, bool)>) {
+    let title = interaction
+        .title()
+        .map(str::trim)
+        .filter(|title| !title.is_empty());
+    let message = interaction.message();
+    if let Some(title) = title.filter(|title| !title.eq_ignore_ascii_case("question")) {
+        let question = crate::secret_redaction::redact_secrets(title)
+            .chars()
+            .take(QUESTION_LIMIT)
+            .collect::<String>();
+        let detail = if message.trim().is_empty() || message == title {
+            None
+        } else {
+            Some(bounded_detail(message))
+        };
+        return (question, detail);
+    }
+    if message.trim().is_empty() {
+        return (
+            title
+                .unwrap_or_default()
+                .chars()
+                .take(QUESTION_LIMIT)
+                .collect(),
+            None,
+        );
+    }
+    let redacted = crate::secret_redaction::redact_secrets(message);
+    let question = redacted.chars().take(QUESTION_LIMIT).collect::<String>();
+    let detail = (redacted.chars().count() > QUESTION_LIMIT).then(|| bounded_detail(message));
+    (question, detail)
 }
 
 impl KernelRuntimeOwnedState {
@@ -692,12 +726,7 @@ impl KernelRuntimeOwnedState {
             .get_agent(child)
             .ok()
             .and_then(|agent| agent.alias().map(str::to_owned));
-        let question = interaction
-            .title()
-            .unwrap_or_else(|| interaction.message())
-            .chars()
-            .take(QUESTION_LIMIT)
-            .collect::<String>();
+        let (question, detail) = card_question_and_detail(interaction);
         let mut payload = serde_json::json!({
             "interaction_id": interaction_id,
             "child_agent_id": child,
@@ -710,7 +739,10 @@ impl KernelRuntimeOwnedState {
             "text_allowed": interaction.custom_choice().is_some(),
             "needs_answer": true,
         });
-        if let Some((detail, truncated)) = card_detail(interaction) {
+        if session_id != holder_room {
+            payload["room_id"] = session_id.into();
+        }
+        if let Some((detail, truncated)) = detail {
             payload["detail"] = detail.into();
             if truncated {
                 payload["detail_truncated"] = true.into();
