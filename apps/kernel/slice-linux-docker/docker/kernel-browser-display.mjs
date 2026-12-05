@@ -203,7 +203,10 @@ export class PortableEncoder {
   adoptPacket(packet){if(!packetName(packet))throw Error('MP-11: native packet bounds');this.packets.add(packet.name);}
   discard(encoded){
     const name=encoded?.packet?.name;
-    if(name&&this.packets.delete(name))try{unlinkSync(path.join(process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT,name))}catch(error){if(error.code!=='ENOENT')throw error}
+    if(name&&this.packets.delete(name)){
+      this.chainSequence=undefined;
+      try{unlinkSync(path.join(process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT,name))}catch(error){if(error.code!=='ENOENT')throw error}
+    }
   }
   // MP-11: forget the native reference chain and its delivery certificates.
   // L3: the worker may send the frames after this one itself, under the same
@@ -471,7 +474,8 @@ export class DisplayStream {
     const video=['video','stripes'].includes(payload.kind)||Boolean(source.native_tiles);
     const unpaced=video||source.push_delivery===true;
     if(source.push_delivery===true&&!currentBinding()){
-      this.capture?.invalidate();this.refiner?.invalidate();this.repair=null;
+      if(['video','stripes'].includes(payload.kind))this.invalidate(true,'superseded');
+      else{this.capture?.invalidate();this.refiner?.invalidate();this.repair=null;}
       this.discardSource(source);return null;
     }
     const deadline = this.now() + (urgent||unpaced?0:Math.max(0,bytes-this.tokens)*8000/this.bitrate);
