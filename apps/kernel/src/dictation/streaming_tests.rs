@@ -219,7 +219,7 @@ fn streaming_tracker_caches_below_min_delta_and_bounds_entries() {
 
     // Below MIN_PARTIAL_DELTA_BYTES on initial upload returns empty cached partial.
     let initial = tracker
-        .cached_if_fresh(OWNER, "u1", (MIN_PARTIAL_DELTA_BYTES - 2) as u64)
+        .cached_if_fresh(OWNER, "u1", 1, (MIN_PARTIAL_DELTA_BYTES - 2) as u64)
         .expect("below minimum delta returns cached empty hypothesis");
     assert_eq!(initial.text, "");
     assert_eq!(initial.stable_prefix, "");
@@ -227,11 +227,12 @@ fn streaming_tracker_caches_below_min_delta_and_bounds_entries() {
 
     // At MIN_PARTIAL_DELTA_BYTES, cache misses so caller runs Whisper.
     assert!(tracker
-        .cached_if_fresh(OWNER, "u1", MIN_PARTIAL_DELTA_BYTES as u64)
+        .cached_if_fresh(OWNER, "u1", 1, MIN_PARTIAL_DELTA_BYTES as u64)
         .is_none());
     let h1 = tracker.record(
         OWNER,
         "u1",
+        1,
         MIN_PARTIAL_DELTA_BYTES as u64,
         "Hello wor",
         "en",
@@ -245,6 +246,7 @@ fn streaming_tracker_caches_below_min_delta_and_bounds_entries() {
         .cached_if_fresh(
             OWNER,
             "u1",
+            1,
             (MIN_PARTIAL_DELTA_BYTES + MIN_PARTIAL_DELTA_BYTES / 2) as u64,
         )
         .expect("small delta should reuse cached partial");
@@ -252,8 +254,10 @@ fn streaming_tracker_caches_below_min_delta_and_bounds_entries() {
 
     // Once MIN_PARTIAL_DELTA_BYTES of new audio arrives, cache misses and stabilizer advances.
     let second_bytes = (MIN_PARTIAL_DELTA_BYTES * 2) as u64;
-    assert!(tracker.cached_if_fresh(OWNER, "u1", second_bytes).is_none());
-    let h2 = tracker.record(OWNER, "u1", second_bytes, "Hello world today", "en");
+    assert!(tracker
+        .cached_if_fresh(OWNER, "u1", 1, second_bytes)
+        .is_none());
+    let h2 = tracker.record(OWNER, "u1", 1, second_bytes, "Hello world today", "en");
     assert_eq!(h2.stable_prefix, "Hello");
     assert_eq!(h2.processed_bytes, second_bytes);
 
@@ -263,7 +267,7 @@ fn streaming_tracker_caches_below_min_delta_and_bounds_entries() {
         tracker.record_at(
             OWNER,
             &format!("cap-{idx}"),
-            MIN_PARTIAL_DELTA_BYTES as u64,
+            ((idx + 1) as u64, MIN_PARTIAL_DELTA_BYTES as u64),
             "hello",
             "en",
             base + Duration::from_millis(idx as u64),
@@ -274,7 +278,7 @@ fn streaming_tracker_caches_below_min_delta_and_bounds_entries() {
     // TTL expiration clears old entries.
     let after_ttl = base + UPLOAD_TTL + Duration::from_secs(5);
     assert!(tracker
-        .cached_if_fresh_at(OWNER, "cap-5", MIN_PARTIAL_DELTA_BYTES as u64, after_ttl)
+        .cached_if_fresh_at(OWNER, "cap-5", 6, MIN_PARTIAL_DELTA_BYTES as u64, after_ttl)
         .is_none());
     assert!(tracker.is_empty());
 }
@@ -640,4 +644,647 @@ async fn transcribe_partial_refuses_remote_service_without_consuming_upload() {
         service.lock().uploads.snapshot(OWNER, "remote-1").unwrap(),
         half_sec
     );
+}
+
+fn assert_starts_with_ci(text: &str, prefix: &str) {
+    let text_words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+    let prefix_words: Vec<String> = prefix.split_whitespace().map(str::to_lowercase).collect();
+    assert!(
+        text_words.len() >= prefix_words.len() && text_words[..prefix_words.len()] == prefix_words,
+        "expected text {text:?} to start (case-insensitively) with stable_prefix {prefix:?}"
+    );
+}
+
+#[test]
+fn streaming_tracker_stitches_30s_sliding_window_without_dropping_prefix() {
+    let mut tracker = StreamingPartialTracker::new();
+    let bytes_per_sec = 16_000_u64 * 2;
+
+    // 25 s (window_start_bytes == 0).
+    let p25 = tracker.record(
+        OWNER,
+        "long-stitch",
+        1,
+        25 * bytes_per_sec,
+        "We should ship the voice feature next week after testing",
+        "en",
+    );
+    assert_eq!(
+        p25.text,
+        "We should ship the voice feature next week after testing"
+    );
+    assert_eq!(p25.stable_prefix, "");
+    assert_starts_with_ci(&p25.text, &p25.stable_prefix);
+
+    // 30 s (still at PARTIAL_WINDOW_BYTES, window_start_bytes == 0), ends with cut-off word "partia".
+    let p30 = tracker.record(
+        OWNER,
+        "long-stitch",
+        1,
+        30 * bytes_per_sec,
+        "We should ship the voice feature next week after testing the streaming partia",
+        "en",
+    );
+    assert_eq!(
+        p30.stable_prefix,
+        "We should ship the voice feature next week after testing"
+    );
+    assert_starts_with_ci(&p30.text, &p30.stable_prefix);
+
+    // 35 s (window_start_bytes > 0): Whisper only hears 5s..35s, capitalizes the first word
+    // of the window, and corrects the unstable trailing word "partia" -> "partials".
+    let p35 = tracker.record(
+        OWNER,
+        "long-stitch",
+        1,
+        35 * bytes_per_sec,
+        "The voice feature next week after testing the streaming partials and barge in",
+        "en",
+    );
+    assert_eq!(
+        p35.text,
+        "We should ship the voice feature next week after testing the streaming partials and barge in"
+    );
+    assert_eq!(
+        p35.stable_prefix,
+        "We should ship the voice feature next week after testing the streaming"
+    );
+    assert!(p35.stable_prefix.len() > p30.stable_prefix.len());
+    assert_starts_with_ci(&p35.text, &p35.stable_prefix);
+
+    // 40 s (window_start_bytes > 0): Whisper hears 10s..40s, exact suffix overlap advances stable_prefix further.
+    let p40 = tracker.record(
+        OWNER,
+        "long-stitch",
+        1,
+        40 * bytes_per_sec,
+        "Next week after testing the streaming partials and barge in detector thoroughly",
+        "en",
+    );
+    assert_eq!(
+        p40.text,
+        "We should ship the voice feature next week after testing the streaming partials and barge in detector thoroughly"
+    );
+    assert_eq!(
+        p40.stable_prefix,
+        "We should ship the voice feature next week after testing the streaming partials and barge in"
+    );
+    assert!(p40.stable_prefix.len() > p35.stable_prefix.len());
+    assert_starts_with_ci(&p40.text, &p40.stable_prefix);
+
+    // 75 s (window jumped past all prior words with zero lexical overlap): anchors cleanly after prior text.
+    let p75 = tracker.record(
+        OWNER,
+        "long-stitch",
+        1,
+        75 * bytes_per_sec,
+        "completely new sentence later",
+        "en",
+    );
+    assert!(p75.text.starts_with(&p40.text));
+    assert!(p75.text.ends_with("completely new sentence later"));
+    assert_starts_with_ci(&p75.text, &p75.stable_prefix);
+    assert!(p75.stable_prefix.len() >= p40.stable_prefix.len());
+
+    // 80 s: subsequent pass overlaps the jumped window and keeps growing stable_prefix.
+    let p80 = tracker.record(
+        OWNER,
+        "long-stitch",
+        1,
+        80 * bytes_per_sec,
+        "completely new sentence later in the call",
+        "en",
+    );
+    assert!(p80.text.starts_with(&p40.text));
+    assert!(p80
+        .text
+        .ends_with("completely new sentence later in the call"));
+    assert!(p80.stable_prefix.ends_with("completely new sentence later"));
+    assert!(p80.stable_prefix.len() > p75.stable_prefix.len());
+    assert_starts_with_ci(&p80.text, &p80.stable_prefix);
+}
+
+#[tokio::test]
+async fn transcribe_partial_stitches_long_recording_past_30s_end_to_end() {
+    let (_dir, service, engine) = ready_streaming_service(
+        "dictation-streaming-stitch-e2e",
+        &[
+            "alpha beta gamma delta epsilon",
+            "alpha beta gamma delta epsilon zeta eta",
+            "Gamma delta epsilon zeta eta theta iota",
+            "Epsilon zeta eta theta iota kappa lambda",
+        ],
+    );
+
+    let append_seconds = |service: Arc<DictationService>, start_byte: usize, seconds: usize| async move {
+        let target_bytes = seconds * 16_000 * 2;
+        let chunk_size = 160_000;
+        let mut offset = start_byte;
+        let end = start_byte + target_bytes;
+        while offset < end {
+            let len = (end - offset).min(chunk_size);
+            let chunk = vec![0x01_u8; len];
+            service
+                .handle(
+                    OWNER,
+                    DictationCommand::AppendAudio {
+                        upload_id: "stitch-e2e".into(),
+                        offset: offset as u64,
+                        pcm_base64: encode_pcm(&chunk),
+                    },
+                )
+                .await
+                .unwrap();
+            offset += len;
+        }
+        offset
+    };
+
+    let mut offset = append_seconds(service.clone(), 0, 25).await;
+    let p25 = service
+        .transcribe_partial(OWNER, "stitch-e2e")
+        .await
+        .unwrap();
+    assert_eq!(p25.text, "alpha beta gamma delta epsilon");
+
+    offset = append_seconds(service.clone(), offset, 5).await;
+    let p30 = service
+        .transcribe_partial(OWNER, "stitch-e2e")
+        .await
+        .unwrap();
+    assert_eq!(p30.stable_prefix, "alpha beta gamma delta epsilon");
+
+    offset = append_seconds(service.clone(), offset, 5).await;
+    let p35 = service
+        .transcribe_partial(OWNER, "stitch-e2e")
+        .await
+        .unwrap();
+    assert_eq!(
+        p35.text,
+        "alpha beta gamma delta epsilon zeta eta theta iota"
+    );
+    assert_eq!(p35.stable_prefix, "alpha beta gamma delta epsilon zeta eta");
+    assert_starts_with_ci(&p35.text, &p35.stable_prefix);
+
+    let _offset = append_seconds(service.clone(), offset, 5).await;
+    let p40 = service
+        .transcribe_partial(OWNER, "stitch-e2e")
+        .await
+        .unwrap();
+    assert_eq!(
+        p40.text,
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda"
+    );
+    assert_eq!(
+        p40.stable_prefix,
+        "alpha beta gamma delta epsilon zeta eta theta iota"
+    );
+    assert_starts_with_ci(&p40.text, &p40.stable_prefix);
+
+    let calls = engine.calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[2].0, PARTIAL_WINDOW_BYTES / 2);
+    assert_eq!(calls[3].0, PARTIAL_WINDOW_BYTES / 2);
+}
+
+#[test]
+fn audio_uploads_meta_and_snapshot_window_track_generation_and_cap_slice() {
+    let mut uploads = AudioUploads::default();
+    let t0 = Instant::now();
+    let chunk = vec![0x22_u8; 64_000];
+
+    // Append 35 s (1,120,000 bytes) in 64,000-byte chunks (17.5 chunks).
+    let mut offset = 0;
+    let total = 35 * 16_000 * 2;
+    while offset < total {
+        let len = (total - offset).min(chunk.len());
+        uploads
+            .append_at(
+                OWNER,
+                "gen-1",
+                offset as u64,
+                &encode_pcm(&chunk[..len]),
+                t0,
+            )
+            .unwrap();
+        offset += len;
+    }
+
+    let (gen1, meta_bytes) = uploads.meta_at(OWNER, "gen-1", t0).unwrap();
+    assert_eq!(meta_bytes, total);
+
+    // snapshot_window clones only the trailing <= PARTIAL_WINDOW_BYTES on a 2-byte boundary.
+    let (win_gen, win_total, window) = uploads
+        .snapshot_window_at(OWNER, "gen-1", PARTIAL_WINDOW_BYTES, t0)
+        .unwrap();
+    assert_eq!(win_gen, gen1);
+    assert_eq!(win_total, total);
+    assert_eq!(window.len(), PARTIAL_WINDOW_BYTES);
+    assert_eq!(window.len() % 2, 0);
+
+    // Odd max_bytes is rounded down to an even 2-byte boundary.
+    let (_, _, small_window) = uploads.snapshot_window_at(OWNER, "gen-1", 101, t0).unwrap();
+    assert_eq!(small_window.len(), 100);
+
+    // After TTL expiry, reusing the same upload_id at offset 0 allocates a strictly higher generation.
+    let after_ttl = t0 + UPLOAD_TTL + Duration::from_secs(1);
+    uploads
+        .append_at(OWNER, "gen-1", 0, &encode_pcm(&[0x33_u8; 4_000]), after_ttl)
+        .unwrap();
+    let (gen2, new_bytes) = uploads.meta_at(OWNER, "gen-1", after_ttl).unwrap();
+    assert!(gen2 > gen1, "expected gen2 ({gen2}) > gen1 ({gen1})");
+    assert_eq!(new_bytes, 4_000);
+}
+
+#[test]
+fn streaming_tracker_guards_against_out_of_order_regression() {
+    let mut tracker = StreamingPartialTracker::new();
+    let now = Instant::now();
+
+    let h1 = tracker.record_at(OWNER, "u-reg", (1, 16_000), "hello world", "en", now);
+    let h2 = tracker.record_at(
+        OWNER,
+        "u-reg",
+        (1, 32_000),
+        "hello world today",
+        "en",
+        now + Duration::from_millis(10),
+    );
+    assert_eq!(h2.stable_prefix, "hello world");
+    assert_eq!(h2.processed_bytes, 32_000);
+
+    // Out-of-order older byte offset for the same generation must NOT overwrite backwards.
+    let stale_bytes = tracker.record_at(
+        OWNER,
+        "u-reg",
+        (1, 16_000),
+        "hello wor",
+        "en",
+        now + Duration::from_millis(20),
+    );
+    assert_eq!(stale_bytes, h2);
+
+    // Equal byte offset must NOT overwrite either.
+    let dup_bytes = tracker.record_at(
+        OWNER,
+        "u-reg",
+        (1, 32_000),
+        "mutated text",
+        "en",
+        now + Duration::from_millis(30),
+    );
+    assert_eq!(dup_bytes, h2);
+
+    // Advance to generation 2, then ensure stale generation 1 cannot overwrite generation 2.
+    let g2 = tracker.record_at(
+        OWNER,
+        "u-reg",
+        (2, 16_000),
+        "fresh recording",
+        "en",
+        now + Duration::from_millis(40),
+    );
+    assert_eq!(g2.text, "fresh recording");
+    assert_eq!(g2.stable_prefix, "");
+    assert_ne!(g2.text, h1.text);
+
+    let stale_gen = tracker.record_at(
+        OWNER,
+        "u-reg",
+        (1, 64_000),
+        "late result from generation one",
+        "en",
+        now + Duration::from_millis(50),
+    );
+    assert_eq!(stale_gen, g2);
+}
+
+#[test]
+fn reusing_upload_id_after_ttl_expiry_never_bleeds_stale_partial_state() {
+    let mut uploads = AudioUploads::default();
+    let mut tracker = StreamingPartialTracker::new();
+    let t0 = Instant::now();
+
+    let one_sec = constant_pcm_bytes(16_000, 1_000);
+    let quarter_sec = constant_pcm_bytes(4_000, 1_000);
+
+    // Recording #1 uploads 1 s and builds partial + stable_prefix state.
+    uploads
+        .append_at(OWNER, "rec-reuse", 0, &encode_pcm(&one_sec), t0)
+        .unwrap();
+    let (gen1, bytes1) = uploads.meta_at(OWNER, "rec-reuse", t0).unwrap();
+    tracker.record_at(
+        OWNER,
+        "rec-reuse",
+        (gen1, bytes1 as u64),
+        "old recording first pass",
+        "en",
+        t0,
+    );
+    uploads
+        .append_at(OWNER, "rec-reuse", bytes1 as u64, &encode_pcm(&one_sec), t0)
+        .unwrap();
+    let (gen1_b, bytes1_b) = uploads.meta_at(OWNER, "rec-reuse", t0).unwrap();
+    assert_eq!(gen1_b, gen1);
+    let old = tracker.record_at(
+        OWNER,
+        "rec-reuse",
+        (gen1, bytes1_b as u64),
+        "old recording first pass complete",
+        "en",
+        t0 + Duration::from_secs(1),
+    );
+    assert_eq!(old.stable_prefix, "old recording first pass");
+
+    // Upload expires (or is restarted with the same upload_id at offset 0 before tracker entry expires).
+    // Even if tracker entry were still alive (touched slightly later), generation mismatch & smaller byte
+    // count must discard the stale entry instead of saturating_sub to 0 and returning old text!
+    let t_reuse = t0 + UPLOAD_TTL + Duration::from_millis(100);
+    uploads
+        .append_at(OWNER, "rec-reuse", 0, &encode_pcm(&quarter_sec), t_reuse)
+        .unwrap();
+    let (gen2, bytes2) = uploads.meta_at(OWNER, "rec-reuse", t_reuse).unwrap();
+    assert!(gen2 > gen1);
+
+    let fresh_small = tracker
+        .cached_if_fresh_at(OWNER, "rec-reuse", gen2, bytes2 as u64, t_reuse)
+        .expect("quarter second of new upload returns empty cached hypothesis");
+    assert_eq!(
+        fresh_small,
+        PartialHypothesis {
+            text: String::new(),
+            stable_prefix: String::new(),
+            language: String::new(),
+            processed_bytes: 0,
+        },
+        "stale partial state from expired upload must NEVER bleed into reused upload_id"
+    );
+
+    // Even when the tracker entry is NOT yet TTL-expired (touched at t0 + 10s, checked at t0 + 20s),
+    // a new generation with the same upload_id must still discard the stale entry cleanly.
+    let t_mid = t0 + Duration::from_secs(10);
+    tracker.record_at(
+        OWNER,
+        "rec-same-ttl",
+        (10, 32_000),
+        "stale old text",
+        "en",
+        t_mid,
+    );
+    let fresh_same_ttl = tracker
+        .cached_if_fresh_at(
+            OWNER,
+            "rec-same-ttl",
+            11,
+            8_000,
+            t_mid + Duration::from_secs(5),
+        )
+        .expect("fresh generation below min delta must return empty hypothesis");
+    assert_eq!(fresh_same_ttl.text, "");
+    assert_eq!(fresh_same_ttl.stable_prefix, "");
+    assert_eq!(fresh_same_ttl.processed_bytes, 0);
+}
+
+#[tokio::test]
+async fn append_audio_at_offset_zero_clears_stale_partial_tracker_entry() {
+    let (_dir, service, _engine) =
+        ready_streaming_service("dictation-offset-zero-clear", &["new recording text"]);
+
+    // Seed a stale partial entry for "reuse-id" (simulating an upload that expired without Transcribe).
+    service
+        .lock()
+        .partials
+        .record(OWNER, "reuse-id", 1, 64_000, "stale previous text", "en");
+    assert_eq!(service.lock().partials.len(), 1);
+
+    // Starting a new recording at offset 0 clears the stale partial entry.
+    let quarter_sec = constant_pcm_bytes(4_000, 1_000);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "reuse-id".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&quarter_sec),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        service.lock().partials.is_empty(),
+        "successful AppendAudio at offset 0 must clear stale partials"
+    );
+
+    let partial = service.transcribe_partial(OWNER, "reuse-id").await.unwrap();
+    assert_eq!(partial.text, "");
+    assert_eq!(partial.stable_prefix, "");
+    assert_eq!(partial.processed_bytes, 0);
+}
+
+struct BlockingEngine {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    block_on_call: usize,
+    call_count: Mutex<usize>,
+    responses: Mutex<VecDeque<String>>,
+}
+
+impl BlockingEngine {
+    fn new(block_on_call: usize, responses: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            block_on_call,
+            call_count: Mutex::new(0),
+            responses: Mutex::new(responses.iter().map(|s| (*s).to_string()).collect()),
+        })
+    }
+
+    fn unblock(&self) {
+        let (lock, cvar) = &*self.release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    fn calls(&self) -> usize {
+        *self.call_count.lock().unwrap()
+    }
+}
+
+impl SpeechEngine for BlockingEngine {
+    fn transcribe(
+        &self,
+        _model: &Path,
+        _samples: &[f32],
+        language: Option<&str>,
+    ) -> Result<Transcription, String> {
+        let call_idx = {
+            let mut count = self.call_count.lock().unwrap();
+            *count += 1;
+            *count
+        };
+        if call_idx == self.block_on_call {
+            self.started.notify_one();
+            let (lock, cvar) = &*self.release;
+            let mut ready = lock.lock().unwrap();
+            while !*ready {
+                ready = cvar.wait(ready).unwrap();
+            }
+        }
+        let text = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| "fallback".to_string());
+        Ok(Transcription {
+            text,
+            language: language.unwrap_or("en").to_string(),
+        })
+    }
+
+    fn release(&self) {}
+}
+
+#[tokio::test]
+async fn concurrent_transcribe_partial_returns_cached_immediately_without_queuing() {
+    let dir = TestTempDir::new("dictation-concurrent-partial");
+    let spec = ModelSpec {
+        id: "test-blocking-model".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let engine = BlockingEngine::new(2, &["first partial", "second partial"]);
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+
+    let half_sec = constant_pcm_bytes(8_000, 1_000);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "conc-1".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&half_sec),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Pass #1 completes normally and populates cache.
+    let p1 = service.transcribe_partial(OWNER, "conc-1").await.unwrap();
+    assert_eq!(p1.text, "first partial");
+    assert_eq!(p1.processed_bytes, 16_000);
+
+    // Append another 0.5 s and also create a second upload with no cached partial yet.
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "conc-1".into(),
+                offset: 16_000,
+                pcm_base64: encode_pcm(&half_sec),
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "conc-2".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&half_sec),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Launch pass #2 which holds `self.transcribing` and blocks inside the engine.
+    let inflight = {
+        let svc = service.clone();
+        tokio::spawn(async move { svc.transcribe_partial(OWNER, "conc-1").await })
+    };
+    engine.started.notified().await;
+
+    // Concurrent transcribe_partial on conc-1 must return immediately (non-blocking) with cached p1.
+    let busy_cached = tokio::time::timeout(
+        Duration::from_millis(200),
+        service.transcribe_partial(OWNER, "conc-1"),
+    )
+    .await
+    .expect("concurrent partial must not block on busy semaphore")
+    .unwrap();
+    assert_eq!(busy_cached, p1);
+
+    // Concurrent transcribe_partial on conc-2 (no cached state yet) returns empty hypothesis immediately.
+    let busy_empty = tokio::time::timeout(
+        Duration::from_millis(200),
+        service.transcribe_partial(OWNER, "conc-2"),
+    )
+    .await
+    .expect("concurrent partial on fresh upload must not block")
+    .unwrap();
+    assert_eq!(
+        busy_empty,
+        PartialHypothesis {
+            text: String::new(),
+            stable_prefix: String::new(),
+            language: String::new(),
+            processed_bytes: 0,
+        }
+    );
+
+    // Release pass #2 and verify only 2 engine invocations occurred (nothing queued).
+    engine.unblock();
+    let p2 = inflight.await.unwrap().unwrap();
+    assert_eq!(p2.text, "second partial");
+    assert_eq!(p2.processed_bytes, 32_000);
+    assert_eq!(engine.calls(), 2);
+}
+
+#[test]
+fn barge_in_detector_preserves_speech_ended_when_onset_and_hangover_share_one_chunk() {
+    let speech_frame = sine_pcm_bytes(VAD_FRAME_BYTES / 2, 12_000.0, 350.0);
+    let silence_frame = vec![0_u8; VAD_FRAME_BYTES];
+
+    // Single chunk containing 60 ms speech (3 frames = onset) + 300 ms silence (15 frames = hangover).
+    let mut combined = Vec::with_capacity(VAD_FRAME_BYTES * 18);
+    for _ in 0..3 {
+        combined.extend_from_slice(&speech_frame);
+    }
+    for _ in 0..15 {
+        combined.extend_from_slice(&silence_frame);
+    }
+
+    // feed_pcm_events returns both ordered transitions within the same chunk.
+    let mut events_detector = BargeInDetector::new();
+    assert_eq!(
+        events_detector.feed_pcm_events(&combined),
+        vec![BargeInEvent::SpeechOnset, BargeInEvent::SpeechEnded]
+    );
+    assert!(!events_detector.is_speaking());
+    assert!(events_detector.feed_pcm_events(&silence_frame).is_empty());
+
+    // feed_pcm returns SpeechOnset on the combined chunk, then defers SpeechEnded to the next silent call.
+    let mut detector = BargeInDetector::new();
+    assert_eq!(detector.feed_pcm(&combined), BargeInEvent::SpeechOnset);
+    assert!(!detector.is_speaking());
+    assert_eq!(detector.feed_pcm(&silence_frame), BargeInEvent::SpeechEnded);
+    assert!(!detector.is_speaking());
+    assert_eq!(detector.feed_pcm(&silence_frame), BargeInEvent::Silent);
+
+    // If speech starts again immediately after a combined onset+hangover chunk, clear stale pending SpeechEnded.
+    detector.reset();
+    assert_eq!(detector.feed_pcm(&combined), BargeInEvent::SpeechOnset);
+    assert!(!detector.is_speaking());
+    let mut speech_60ms = Vec::with_capacity(VAD_FRAME_BYTES * 3);
+    for _ in 0..3 {
+        speech_60ms.extend_from_slice(&speech_frame);
+    }
+    assert_eq!(detector.feed_pcm(&speech_60ms), BargeInEvent::SpeechOnset);
+    assert!(detector.is_speaking());
+    assert_eq!(detector.feed_pcm(&speech_frame), BargeInEvent::Speaking);
 }
