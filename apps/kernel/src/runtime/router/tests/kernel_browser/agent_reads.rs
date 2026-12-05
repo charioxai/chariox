@@ -688,3 +688,341 @@ fn the_agent_reads_work_through_the_kernel_on_a_real_chromium() {
         })
     });
 }
+
+#[test]
+fn kernel_browser_tool_guidance_teaches_tab_reuse_and_explicit_new_tab() {
+    run_test(|| {
+        Box::pin(async {
+            let browser = Browser::new("row755-guidance").await;
+            let spec = browser
+                .router
+                .runtime_tool_specs_for_auth_token(&browser.token)
+                .into_iter()
+                .find(|spec| spec.name == "chariox.kernel_browser")
+                .unwrap();
+            for phrase in ["Stay in one tab", "navigate", "new_tab:true"] {
+                assert!(
+                    spec.description.contains(phrase),
+                    "missing tab-reuse guidance {phrase:?} in: {}",
+                    spec.description
+                );
+            }
+            let command = &spec.input_schema["properties"]["command"]["properties"];
+            assert_eq!(command["new_tab"]["type"], "boolean");
+            assert!(command["new_tab"]["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("new tab"));
+            browser.finish().await;
+        })
+    });
+}
+
+#[test]
+fn agent_open_reuses_its_tab_for_the_same_task_and_honors_explicit_new_tab() {
+    run_test(|| {
+        Box::pin(async {
+            let workspace = crate::test_support::TestWorktree::new("row755-tab-reuse");
+            let mut config = DaemonConfig::for_tests();
+            config.room_agent_tools = true;
+            let mut app = DaemonApp::bootstrap(config).unwrap();
+            let (session, agent_a) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(workspace.session_request())
+                .unwrap();
+            let agent_b = spawn_test_agent(&mut app, session.id(), "peer", "dev-stub");
+            let token_a = launch_test_provider(
+                &mut app,
+                session.id(),
+                agent_a.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+            )
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_string();
+            let token_b = launch_test_provider(
+                &mut app,
+                session.id(),
+                agent_b.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+            )
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_string();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+            let root = std::env::temp_dir().join(format!(
+                "chariox-row755-reuse-{:032x}",
+                rand::random::<u128>()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let script = root.join("stateful-controller.sh");
+            std::fs::write(
+                &script,
+                r##"set -eu
+root=$1
+mkdir -p "$root/tabs"
+if [ ! -f "$root/order" ]; then
+  printf 'host-tab-owner\n' > "$root/order"
+  printf 'https://mail.example/|doc-owner\n' > "$root/tabs/host-tab-owner"
+  printf '0\n' > "$root/seq"
+fi
+next_seq() {
+  n=$(cat "$root/seq")
+  n=$((n + 1))
+  printf '%s\n' "$n" > "$root/seq"
+  printf '%s' "$n"
+}
+tabs_json() {
+  out=""
+  while IFS= read -r tid; do
+    [ -n "$tid" ] || continue
+    [ -f "$root/tabs/$tid" ] || continue
+    line=$(cat "$root/tabs/$tid")
+    url=${line%%|*}
+    doc=${line#*|}
+    item=$(printf '{"tab_id":"%s","document_id":"%s","url":"%s"}' "$tid" "$doc" "$url")
+    if [ -n "$out" ]; then out="$out,$item"; else out="$item"; fi
+  done < "$root/order"
+  printf '[%s]' "$out"
+}
+field() {
+  rest=${1##*\"$2\":\"}
+  if [ "$rest" = "$1" ]; then printf ''; else printf '%s' "${rest%%\"*}"; fi
+}
+while IFS= read -r request; do
+  printf '%s\n' "$request" >> "$root/requests.log"
+  id=${request#*:}; id=${id%%,*}
+  case "$request" in
+    *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+    *'"method":"host.protect"'*|*'"method":"host.downloads.cleanup"'*|*'"method":"host.browser.retire_input"'*|*'"method":"host.revoke_subscriptions"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+    *'"op":"start"'*|*'"op":"state"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s}}\n' "$id" "$(tabs_json)" ;;
+    *'"op":"open"'*)
+      url=$(field "$request" url)
+      n=$(next_seq)
+      tid="host-tab-$n"
+      printf '%s\n' "$tid" >> "$root/order"
+      printf '%s|doc-%s\n' "$url" "$n" > "$root/tabs/$tid"
+      printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"%s","tabs":%s}}\n' "$id" "$tid" "$(tabs_json)" ;;
+    *'"op":"navigate"'*)
+      tid=$(field "$request" tab_id)
+      url=$(field "$request" url)
+      n=$(next_seq)
+      printf '%s|doc-nav-%s\n' "$url" "$n" > "$root/tabs/$tid"
+      printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s}}\n' "$id" "$(tabs_json)" ;;
+    *'"op":"close"'*)
+      tid=$(field "$request" tab_id)
+      rm -f "$root/tabs/$tid"
+      grep -vx "$tid" "$root/order" > "$root/order.tmp" || true
+      mv "$root/order.tmp" "$root/order"
+      printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s}}\n' "$id" "$(tabs_json)" ;;
+    *'"op":"input"'*)
+      act=$(field "$request" _action_id)
+      n=$(next_seq)
+      tid="host-tab-popup-$n"
+      printf '%s\n' "$tid" >> "$root/order"
+      printf 'https://site.example/oauth-popup|doc-popup-%s\n' "$n" > "$root/tabs/$tid"
+      printf '{"id":%s,"ok":true,"result":{"generation":1,"_tab_creation_actions":{"%s":"%s"},"tabs":%s}}\n' "$id" "$tid" "$act" "$(tabs_json)" ;;
+    *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+  esac
+done
+"##,
+            )
+            .unwrap();
+            let owner = agent_a.owner_user_id().to_string();
+            let runtime_state = router.runtime_state();
+            let host = runtime_state.kernel_browser_host_for_test();
+            host.install_fixture_backend(&owner, &script, &root);
+            host.protected_request(
+                &owner,
+                None,
+                "host.browser",
+                json!({"op":"start"}),
+                json!({"unknown":false,"values":[],"targets":[]}),
+            )
+            .unwrap();
+
+            tool_named(&router, &token_a, "chariox.load_kernel_browser", json!({}))
+                .await
+                .unwrap();
+            tool_named(&router, &token_b, "chariox.load_kernel_browser", json!({}))
+                .await
+                .unwrap();
+
+            // Start: 1 pre-existing owner tab.
+            let initial = tool(&router, &token_a, json!({"command":{"op":"state"}}))
+                .await
+                .unwrap()
+                .payload;
+            let start_tabs = initial["tabs"].as_array().unwrap().len();
+            assert_eq!(start_tabs, 1);
+
+            // Step A: sign in to site -> agent opens 1 tab of its own, leaving the owner's tab alone.
+            let login = tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"open","url":"https://site.example/login"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            let agent_tab = login["tab_id"].as_str().unwrap().to_string();
+            assert_eq!(agent_tab, "host-tab-1");
+            assert_eq!(login["tab_count"], start_tabs + 1);
+
+            // Step B: go to token settings via open -> reuses the agent's tab instead of spawning another.
+            let tokens = tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"open","url":"https://site.example/settings/tokens"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            assert_eq!(tokens["tab_id"], agent_tab);
+            assert_eq!(tokens["tab"]["tab_id"], agent_tab);
+            assert_eq!(tokens["tab"]["url"], "https://site.example/settings/tokens");
+            assert_eq!(tokens["tab_count"], start_tabs + 1);
+            assert!(
+                tokens.get("tabs_changed").is_none(),
+                "reusing the tab opens no extra tab: {tokens}"
+            );
+
+            // Step C: create token page via open -> STILL reuses the same tab (started + 1 at most).
+            let create = tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"open","url":"https://site.example/settings/tokens/new"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            assert_eq!(create["tab_id"], agent_tab);
+            assert_eq!(create["tab_count"], start_tabs + 1);
+
+            // Owner's original tab is untouched; total tabs = start_tabs + 1.
+            let mid = tool(&router, &token_a, json!({"command":{"op":"state"}}))
+                .await
+                .unwrap()
+                .payload;
+            let mid_tabs = mid["tabs"].as_array().unwrap();
+            assert_eq!(mid_tabs.len(), start_tabs + 1);
+            assert_eq!(mid_tabs[0]["tab_id"], "host-tab-owner");
+            assert_eq!(mid_tabs[0]["url"], "https://mail.example/");
+            assert_eq!(mid_tabs[1]["tab_id"], agent_tab);
+            assert_eq!(
+                mid_tabs[1]["url"],
+                "https://site.example/settings/tokens/new"
+            );
+
+            // Explicit new_tab:true DOES open a second tab when requested.
+            let extra = tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"open","url":"https://docs.example/","new_tab":true}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            let second_tab = extra["tab_id"].as_str().unwrap().to_string();
+            assert_ne!(second_tab, agent_tab);
+            assert_eq!(extra["tab_count"], start_tabs + 2);
+
+            // A subsequent plain open reuses the agent's latest tab (second_tab), not opening a 3rd.
+            let reused_second = tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"open","url":"https://docs.example/api"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            assert_eq!(reused_second["tab_id"], second_tab);
+            assert_eq!(reused_second["tab"]["url"], "https://docs.example/api");
+            assert_eq!(reused_second["tab_count"], start_tabs + 2);
+
+            // Closing second_tab makes the next plain open fall back to agent_tab.
+            tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"close","tab_id":second_tab,"generation":1}}),
+            )
+            .await
+            .unwrap();
+            let fallback = tool(
+                &router,
+                &token_a,
+                json!({"command":{"op":"open","url":"https://site.example/done"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            assert_eq!(fallback["tab_id"], agent_tab);
+            assert_eq!(fallback["tab_count"], start_tabs + 1);
+
+            // A popup link clicked via input still opens a new tab normally.
+            let doc_id = fallback["tab"]["document_id"].as_str().unwrap().to_string();
+            let clicked = tool(
+                &router,
+                &token_a,
+                json!({"document_id":doc_id,"command":{"op":"input","tab_id":agent_tab,"generation":1,"input":{"kind":"click","x":10,"y":10}}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            assert_eq!(clicked["tab_count"], start_tabs + 2);
+
+            // A different agent (agent B) gets its own tab instead of overwriting agent A's tab.
+            let peer_open = tool(
+                &router,
+                &token_b,
+                json!({"command":{"op":"open","url":"https://peer.example/"}}),
+            )
+            .await
+            .unwrap()
+            .payload;
+            assert_ne!(peer_open["tab_id"], agent_tab);
+            assert_eq!(peer_open["tab_count"], start_tabs + 3);
+
+            // A human/terminal open still opens a new tab unconditionally.
+            let human_open = host
+                .protected_request(
+                    &owner,
+                    None,
+                    "host.browser",
+                    json!({"op":"open","url":"https://human.example/"}),
+                    json!({"unknown":false,"values":[],"targets":[]}),
+                )
+                .unwrap();
+            assert_eq!(human_open["tabs"].as_array().unwrap().len(), start_tabs + 4);
+
+            // Verify the host controller received `navigate` (not `open`) for the reused calls.
+            let host_navs = host_requests(&root, "navigate");
+            let nav_urls: Vec<&str> = host_navs
+                .iter()
+                .filter_map(|req| req["url"].as_str())
+                .collect();
+            assert_eq!(
+                nav_urls,
+                vec![
+                    "https://site.example/settings/tokens",
+                    "https://site.example/settings/tokens/new",
+                    "https://docs.example/api",
+                    "https://site.example/done",
+                ]
+            );
+            // Controller never receives the agent-only `new_tab` field.
+            for req in host_requests(&root, "open") {
+                assert!(
+                    req.get("new_tab").is_none(),
+                    "new_tab must stay kernel-side: {req}"
+                );
+            }
+
+            router.runtime_state().shutdown_cleanup().await.unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+        })
+    });
+}
