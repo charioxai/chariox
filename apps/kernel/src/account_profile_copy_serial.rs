@@ -1,4 +1,4 @@
-//! Serialize native Codex export and logout across equivalent local credential roots.
+//! Serialize native file-login export and logout across equivalent local credential roots.
 use super::*;
 use std::sync::{MutexGuard, TryLockError, Weak};
 
@@ -143,7 +143,7 @@ impl ProviderAccountProfileRegistry {
         requested: &str,
         _role: CopyLogoutRole,
     ) -> Result<Option<CopyLogoutGate>, DaemonError> {
-        if normalize_provider(provider)? != "codex" {
+        if native_login_relative_paths(normalize_provider(provider)?).is_none() {
             return Ok(None);
         }
         let binding = self.copy_logout_binding(owner, provider, requested)?;

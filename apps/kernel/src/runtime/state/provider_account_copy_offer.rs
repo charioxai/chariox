@@ -94,6 +94,9 @@ impl KernelRuntimeState {
             .filter(|profile| {
                 profile.auth_state
                     == crate::account_profile::ProviderAccountAuthState::Authenticated
+                    && crate::provider_account_copy::provider_supports_account_copy(
+                        &profile.provider,
+                    )
             })
             .map(|profile| ProviderAccountCopyOffer {
                 source_kernel_id: config.daemon_id.clone(),
@@ -159,9 +162,9 @@ impl KernelRuntimeState {
                     else {
                         continue;
                     };
-                    if !["claude", "codex", "opencode", "antigravity"]
-                        .contains(&profile.provider.as_str())
-                        || profile.state != "authenticated"
+                    if !crate::provider_account_copy::provider_supports_account_copy(
+                        &profile.provider,
+                    ) || profile.state != "authenticated"
                         || !profile.copyable
                         || !crate::provider_account_copy::kernel_handles_copy_of(
                             &profile.provider,
@@ -428,6 +431,9 @@ pub(super) fn copy_peer_failure(code: &str) -> DaemonError {
             failure("provider_account_copy_credential_too_large")
         }
         "provider_account_copy_unsupported" => failure("provider_account_copy_unsupported"),
+        "provider_account_copy_provider_unsupported" => {
+            failure("provider_account_copy_provider_unsupported")
+        }
 
         "provider_account_copy_conflict" => failure("provider_account_copy_conflict"),
         "provider_account_copy_rejected" => failure("provider_account_copy_rejected"),
