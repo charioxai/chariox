@@ -5,7 +5,7 @@ import { HostDownloads } from "./kernel-browser-downloads.mjs";
 import { BrowserHeaderState } from "./kernel-browser-header.mjs";
 import {resolveDisplayTarget,nativeStateObservationOptions} from './kernel-browser-display-document.mjs';
 import { restoreCardFrames } from './kernel-browser-card-frame.mjs';
-import { rememberCardReferences, resolveCardRegion, forgetCardAnchor } from './kernel-browser-card-region.mjs';
+import { rememberCardReferences, resolveCardRegion, forgetCardAnchor, POPUP_OPENER_LOST_REASON } from './kernel-browser-card-region.mjs';
 import {capturePageScreenshot} from './kernel-browser-screenshot.mjs';
 import {REGION_KEYS,regionScreenshot} from './kernel-browser-screenshot-region.mjs';
 import {saveResource} from './kernel-browser-save.mjs';
@@ -242,8 +242,8 @@ export class KernelBrowserHost {
     const active = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget);
     const data = { generation: this.generation, active_tab_id: active?.tab_id ?? null, groups: this.savedGroups,
       tabs: [...this.tabs.values()].filter(tab => !this.browser?.appTabs?.apps || ![...this.browser.appTabs.apps.values()].some(app => app.targetId === tab.target_id)).slice(0, TAB_LIMIT).map(({ tab_id, url, opener_target_id }) => {
-        const live = [...this.tabs.values()], restored = this.restoredOpeners.get(tab_id);
-        const opener = live.find(other => other.target_id === opener_target_id)?.tab_id ?? (live.some(other => other.tab_id === restored) ? restored : undefined);
+        const live = [...this.tabs.values()];
+        const opener = live.find(other => other.target_id === opener_target_id)?.tab_id;
         const deferred = this.webBotAuthRestoreUrls.get(tab_id);
         const projectId = this.webBotAuthProjects.get(tab_id) ?? deferred?.projectId;
         const restoreUrl = deferred?.url ?? url;
@@ -320,7 +320,7 @@ export class KernelBrowserHost {
     if(this.displayTeardownErrors.length)throw new AggregateError(this.displayTeardownErrors.splice(0),'MD-DISPLAY: owned display teardown failed');
     this.backgroundHolds.clear();this.personInputAt.clear();
     clearInterval(this.spinner);this.spinner=null;this.agentBusy.clear();clearInterval(this.keepTimer);this.keepTimer=null;this.frozen=null;
-    this.tabs.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
+    this.tabs.clear();this.restoredOpeners.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
     this.popupEvidence.clear();
     this.observed = ++this.observations;
     this.observedDocuments.clear();
@@ -386,7 +386,9 @@ export class KernelBrowserHost {
         const url = restorationUrl(tab.url);
         const defer = tab.web_bot_auth === true && typeof tab.web_bot_auth_project_id === "string" && url !== "about:blank";
         if (defer) this.webBotAuthProjects.set(tab.tab_id, tab.web_bot_auth_project_id);
-        if (typeof tab.opener_tab_id === "string" && tab.opener_tab_id.startsWith("host-tab-")) this.restoredOpeners.set(tab.tab_id, tab.opener_tab_id);
+        if (typeof tab.opener_tab_id === "string" && tab.opener_tab_id.startsWith("host-tab-") && tab.opener_tab_id !== tab.tab_id) {
+          this.restoredOpeners.set(tab.tab_id, { openerTabId: tab.opener_tab_id, url, loaded: false, generation: this.generation });
+        }
         await this.createTab(defer ? "about:blank" : url, tab.tab_id, {
           signal,
           background: true,
@@ -640,10 +642,54 @@ export class KernelBrowserHost {
       if (this.chromium.desktop) this.chromium.desktop.browser = () => this.browser;
     }).catch(() => {});
   }
-  // Row 548: Chrome knows a Tab's opener only for the browser that opened it; a restored Tab keeps the link its snapshot saved.
+  // Row 691: Chrome restores saved popups by URL without window.opener (postMessage and window.close()
+  // silently do nothing). A restored popup has no live Chrome opener_target_id, whereas a popup in a
+  // running Chrome (including across a hot reload where Chrome stays live) keeps its live opener_target_id.
+  restoredOpenerId(tabId) {
+    const entry = this.restoredOpeners.get(tabId);
+    return typeof entry === "string" ? entry : entry?.openerTabId ?? null;
+  }
+  openerLostOnRestart(tabOrId) {
+    const tab = typeof tabOrId === "string" ? this.tabs.get(tabOrId) : tabOrId;
+    if (!tab || !this.restoredOpeners.has(tab.tab_id)) return false;
+    const hasLiveOpener = typeof tab.opener_target_id === "string"
+      && [...this.tabs.values()].some(other => other.target_id === tab.opener_target_id);
+    return !hasLiveOpener;
+  }
+  interruptedPopupForOpener(openerTabId, { generation } = {}) {
+    for (const [popupId, entry] of this.restoredOpeners) {
+      const savedOpenerId = typeof entry === "string" ? entry : entry?.openerTabId;
+      if (savedOpenerId !== openerTabId) continue;
+      if (typeof entry === "object" && entry !== null) {
+        if (entry.openerReported === true) continue;
+        if (typeof entry.generation === "number") {
+          if (entry.generation !== this.generation) continue;
+          if (typeof generation === "number" && generation >= entry.generation) continue;
+        }
+      }
+      const popup = this.tabs.get(popupId);
+      if (popup && this.openerLostOnRestart(popup)) return popup;
+    }
+    return null;
+  }
+  acknowledgeInterruptedOpener(openerTabId) {
+    for (const [popupId, entry] of this.restoredOpeners) {
+      const savedOpenerId = typeof entry === "string" ? entry : entry?.openerTabId;
+      if (savedOpenerId !== openerTabId) continue;
+      if (typeof entry === "object" && entry !== null) entry.openerReported = true;
+      else this.restoredOpeners.set(popupId, { openerTabId: savedOpenerId, openerReported: true });
+    }
+  }
+  // Row 548 / Row 691: Chrome knows a Tab's opener only for the browser that opened it; a restored popup
+  // keeps the opener_tab_id its snapshot saved and marks that its live window.opener was lost on cold restart.
   restoredOpener(tabId, tabIds) {
-    const opener = this.restoredOpeners.get(tabId);
-    return opener && [...tabIds.values()].includes(opener) ? { opener_tab_id: opener } : {};
+    const opener = this.restoredOpenerId(tabId);
+    if (!opener) return {};
+    return {
+      ...([...tabIds.values()].includes(opener) ? { opener_tab_id: opener } : {}),
+      opener_lost_on_restart: true,
+      popup_interrupted_reason: POPUP_OPENER_LOST_REASON,
+    };
   }
   // Row 548: the pointer buttons of one Tab, released without touching the browser. Best effort: a Tab already gone has nothing held.
   async releaseTabInput(tab) {
@@ -823,6 +869,23 @@ export class KernelBrowserHost {
     }
     for (const target of [...this.backgroundHolds.keys()]) if (![...this.tabs.values()].some(tab => tab.target_id === target)) void this.releaseBackground(target);
     for (const id of [...this.personInputAt.keys()]) if (!this.tabs.has(id)) this.personInputAt.delete(id);
+    const tabIdByTarget = new Map([...this.tabs.values()].map(tab => [tab.target_id, tab.tab_id]));
+    const openersWithLivePopup = new Set();
+    for (const tab of this.tabs.values()) {
+      const liveOpener = typeof tab.opener_target_id === "string" ? tabIdByTarget.get(tab.opener_target_id) : null;
+      if (liveOpener && liveOpener !== tab.tab_id) openersWithLivePopup.add(liveOpener);
+    }
+    for (const [id, entry] of [...this.restoredOpeners]) {
+      const tab = this.tabs.get(id);
+      const savedOpenerId = typeof entry === "string" ? entry : entry?.openerTabId;
+      if (!tab || (savedOpenerId && openersWithLivePopup.has(savedOpenerId))) { this.restoredOpeners.delete(id); continue; }
+      if (typeof entry === "object" && entry !== null && typeof entry.url === "string") {
+        const currentUrl = typeof tab.url === "string" ? tab.url : "";
+        const matchesRestored = currentUrl === entry.url || restorationUrl(currentUrl) === entry.url;
+        if (matchesRestored) entry.loaded = true;
+        else if (entry.loaded || (currentUrl && currentUrl !== "about:blank")) this.restoredOpeners.delete(id);
+      }
+    }
     // A surviving Tab keeps its committed page size; only retired Tabs drop theirs.
     for (const map of [this.layouts, this.layoutRevisions]) for (const id of [...map.keys()]) if (!this.tabs.has(id)) map.delete(id);
     // A Tab that opened in the resized window is laid out at the window's size, not the canonical one.
@@ -1338,6 +1401,7 @@ export class KernelBrowserHost {
       await this.browser.clearWebBotAuth?.(tab.tab_id);
       this.webBotAuthProjects.delete(tab.tab_id);
       this.webBotAuthRestoreUrls.delete(tab.tab_id);
+      this.restoredOpeners.delete(tab.tab_id);
       for (const observed of this.observedDocuments.values()) observed.delete(tab.tab_id);
       for (const references of this.cardReferences.values()) references.delete(tab.tab_id);
       for (const [id, anchor] of this.cardAnchors) if (anchor.tab_id === tab.tab_id) forgetCardAnchor(this, id);
@@ -1376,6 +1440,7 @@ export class KernelBrowserHost {
       // MP-08/MP-10: answer at commit, like a browser's address bar; the page loads
       // into attached views and later state reads reconcile its title.
       if (navigated?.download_started) return this.observe(this.tabState(), null, scope);
+      this.restoredOpeners.delete(tab.tab_id);
       const stored = this.tabs.get(tab.tab_id);
       if (!stored || typeof navigated?.document_id !== 'string' || !navigated.document_id) return this.observe(await this.reconcile(), null, scope);
       // A redirect commits another address: read the committed target, fenced to this document.
@@ -1398,7 +1463,18 @@ export class KernelBrowserHost {
       const snapshot = await this.browser.snapshot(binding);
       await rememberCardReferences(this, scope, tab, snapshot);
       const page = this.pageSize(tab.tab_id);
-      return this.observe({ generation: this.generation, snapshot, page_size: { css_width: page.width, css_height: page.height } }, tab, scope);
+      const openerLost = this.openerLostOnRestart(tab);
+      const savedOpener = openerLost ? this.restoredOpenerId(tab.tab_id) : null;
+      return this.observe({
+        generation: this.generation,
+        snapshot,
+        page_size: { css_width: page.width, css_height: page.height },
+        ...(openerLost ? {
+          opener_lost_on_restart: true,
+          ...(savedOpener && this.tabs.has(savedOpener) ? { opener_tab_id: savedOpener } : {}),
+          popup_interrupted_reason: POPUP_OPENER_LOST_REASON,
+        } : {}),
+      }, tab, scope);
     }
     if (command.op === "input") {
       if (app) this.browser.appTabs.noteActivity(tab.target_id);

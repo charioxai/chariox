@@ -429,6 +429,26 @@ impl KernelRuntimeState {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     return PageChangeFlow::Continue;
                 }
+                // Row 691: a terminal unavailable reason from rebind (such as a cold-restarted
+                // sign-in popup that lost window.opener) settles immediately with the controller's
+                // plain reason instead of retrying for 15 s and replacing the message.
+                Ok(RegionObservation::Unavailable { reason })
+                    if !matches!(
+                        reason.as_str(),
+                        "Browser restarted"
+                            | "Browser document changed"
+                            | "Browser element disappeared"
+                    ) =>
+                {
+                    if self
+                        .close_unavailable_browser_region_card(room, id, reason)
+                        .is_ok()
+                    {
+                        return PageChangeFlow::Done;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    return PageChangeFlow::Continue;
+                }
                 Ok(_) | Err(_) => {
                     if !failures.exhausted() {
                         tokio::time::sleep(Duration::from_secs(1)).await;

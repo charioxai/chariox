@@ -8,6 +8,15 @@ import { BrowserSnapshotError } from './browser-controller-snapshot.mjs';
 import { BrowserCardVerification, validateCardVerification } from './kernel-browser-card-verification.mjs';
 
 const validReference = ref => typeof ref === 'string' && /^(?:frame:.+:)?backend:[1-9][0-9]{0,15}$/.test(ref);
+// Row 691: Chrome restores saved popups by URL without window.opener, so OAuth/sign-in popups
+// cannot post back to their opener or close themselves after a cold restart.
+export const POPUP_OPENER_LOST_REASON =
+  'The sign-in popup was interrupted by a restart. Start the sign-in again from the original page.';
+function popupOpenerLost(host, tabId) {
+  if (typeof tabId !== 'string') return false;
+  if (typeof host.openerLostOnRestart === 'function') return host.openerLostOnRestart(tabId);
+  return Boolean(host.restoredOpeners?.has(tabId));
+}
 // Row 655: what the person can see of an element. An element that is not rendered, hidden (visibility),
 // inside a hidden or offscreen frame, or clipped to nothing by the viewport has no visible area: the card shows the
 // documented empty crop for it (never a box sized as if it were on screen), and a card is never registered on it as
@@ -303,6 +312,7 @@ async function confirmationReference(host, scope, command) {
 async function rebindCardRegion(host, command, scope, key) {
   if (!key || command.verification !== undefined || command.app_confirmation === true || command.release === true) throw new UserDomainRefusal('stale_reference');
   if (command.done_text !== undefined && (typeof command.done_text !== 'string' || !command.done_text.trim() || command.done_text.length > 200)) throw new UserDomainRefusal('stale_reference');
+  if (popupOpenerLost(host, command.tab_id)) return { state: 'unavailable', reason: POPUP_OPENER_LOST_REASON };
   const tab = await host.displayTarget({ tab_id: command.tab_id, generation: host.generation });
   const connection = await host.browser.ensureConnection();
   const sessionId = await host.browser.ensureTargetSession(connection, tab.target_id);
@@ -333,6 +343,12 @@ export async function resolveCardRegion(host, command, scope, signal, recovering
   if (anchor && (anchor.tab_id !== command.tab_id || anchor.ref !== command.ref)) throw new UserDomainRefusal('stale_reference');
   const remembered = anchor?.binding ?? host.cardReferences.get(scope)?.get(command.tab_id);
   const completion = () => ({state:'condition_met',reason:JSON.stringify({reason:'Verification accepted',card_id:command.card_id,tab_id:command.tab_id,generation:anchor.binding.generation,document_id:anchor.binding.document_id,verification_result:anchor.verification.receipt})});
+  // Row 691: a popup restored by URL after a cold restart has no window.opener (postMessage and
+  // window.close() do nothing). Never rebind or bind a card to a broken restored popup.
+  if (command.app_confirmation !== true && popupOpenerLost(host, command.tab_id)) {
+    if (anchor?.verification?.receipt?.result === 'accepted') return completion();
+    return { state: 'unavailable', reason: POPUP_OPENER_LOST_REASON };
+  }
   // A card that waits for a response or for page text ends only when that happens: losing its element first is not completion.
   const gone = async reason => {
     if (anchor?.verification?.receipt?.result === 'accepted') return completion();
@@ -343,7 +359,16 @@ export async function resolveCardRegion(host, command, scope, signal, recovering
   };
   // A card bound under an earlier controller generation outlives a restart only by rebinding: tell the
   // kernel the browser restarted before the empty reference memory reads as a changed document.
-  if (command.generation !== undefined && command.generation !== host.generation) return gone('Browser restarted');
+  // Row 691: if this card was open on the opener of a popup that lost window.opener on cold restart,
+  // interrupt the card plainly so the person/agent restarts the sign-in instead of following a dead popup.
+  if (command.generation !== undefined && command.generation !== host.generation) {
+    if (command.app_confirmation !== true && host.interruptedPopupForOpener?.(command.tab_id, { generation: command.generation })) {
+      if (anchor?.verification?.receipt?.result === 'accepted') return completion();
+      host.acknowledgeInterruptedOpener?.(command.tab_id);
+      return { state: 'unavailable', reason: POPUP_OPENER_LOST_REASON };
+    }
+    return gone('Browser restarted');
+  }
   // Row 666: the open card's Tab closed (a sign-in popup closes itself when the person is done, or the person closes it):
   // the card ends now like any card whose Tab closed, never as an element that is no longer available. An open card is
   // one with an anchor, or one the kernel observes again with its bound document (the host's own close retires the

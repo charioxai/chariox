@@ -867,3 +867,175 @@ test('666 an OAuth widget covering its opener grows the card; unrelated and cove
   covering = null;
   assert.deepEqual((await region({ card_id: 'oauth' })).region.rect, anchor, 'the card returns to the original anchor when the widget goes away');
 }));
+
+test('691 cold restart of an OAuth popup interrupts the card plainly; re-opening from opener completes; hot reload keeps opener untouched', () => withHost(async ({ host, snapshot, region, state }) => {
+  const opener = { tab_id: 'opener', target_id: 'opener-target', document_id: 'doc', url: 'https://claude.ai/login' };
+  const popup = { tab_id: 'popup', target_id: 'popup-target', opener_target_id: 'opener-target', document_id: 'doc', url: 'https://accounts.google.com/o/oauth2/auth' };
+  host.tabs.clear();
+  host.tabs.set(opener.tab_id, opener);
+  host.tabs.set(popup.tab_id, popup);
+  host.target = async command => {
+    const found = host.tabs.get(command.tab_id);
+    return found ? { ...found, document_id: state.document_id } : undefined;
+  };
+  host.displayTarget = async command => {
+    const found = host.tabs.get(command.tab_id);
+    if (!found) throw Object.assign(new Error('gone'), { code: 'browser_target_not_found' });
+    return { ...found, document_id: state.document_id };
+  };
+
+  // (c) Live popup (browser untouched / hot reload): card binds and stays present with live opener.
+  await host.request({ op: 'snapshot', tab_id: 'popup', generation: 1, observed_by: 'agent:a' });
+  const live = await region({ tab_id: 'popup', card_id: 'oauth-card' });
+  assert.equal(live.state, 'present');
+  const hotReloadPoll = await region({ tab_id: 'popup', card_id: 'oauth-card', generation: 1, document_id: 'doc' });
+  assert.equal(hotReloadPoll.state, 'present', 'hot reload with live Chrome keeps the popup card untouched');
+
+  // (a) Cold restart: generation increments, anchors clear, restored popup has no live opener_target_id.
+  host.generation = 2;
+  state.document_id = 'doc-after-cold-restart';
+  host.cardReferences.clear();
+  host.cardAnchors.clear();
+  host.tabs.set('opener', { tab_id: 'opener', target_id: 'opener-target-2', document_id: 'doc-after-cold-restart', url: 'https://claude.ai/login' });
+  host.tabs.set('popup', { tab_id: 'popup', target_id: 'popup-target-2', document_id: 'doc-after-cold-restart', url: 'https://accounts.google.com/o/oauth2/auth' });
+  host.restoredOpeners.set('popup', 'opener');
+
+  // Existing card on the popup tab gets a plain unavailable state (never condition_met, never silent rebind).
+  const interrupted = await region({ tab_id: 'popup', card_id: 'oauth-card', generation: 1, document_id: 'doc' });
+  assert.equal(interrupted.state, 'unavailable');
+  assert.match(interrupted.reason, /interrupted by a restart/i);
+  assert.match(interrupted.reason, /start the sign-in again/i);
+
+  // Rebinding the card onto the broken restored popup is refused with the same plain unavailable state.
+  const rebindRefused = await region({ tab_id: 'popup', card_id: 'oauth-card', ref: undefined, rebind: true });
+  assert.equal(rebindRefused.state, 'unavailable');
+  assert.match(rebindRefused.reason, /interrupted by a restart/i);
+
+  // Opening a brand-new card on the broken restored popup is also refused with the same plain unavailable state.
+  await host.request({ op: 'snapshot', tab_id: 'popup', generation: 2, observed_by: 'agent:a' });
+  const newCardOnBroken = await region({ tab_id: 'popup', card_id: 'oauth-card-2' });
+  assert.equal(newCardOnBroken.state, 'unavailable');
+  assert.match(newCardOnBroken.reason, /interrupted by a restart/i);
+
+  // Release still works cleanly on the interrupted popup.
+  assert.deepEqual(await region({ tab_id: 'popup', card_id: 'oauth-card', release: true }), { released: true });
+
+  // Existing card on the opener tab across cold restart also reports the interrupted popup,
+  // while starting a fresh card on the opener tab succeeds so the sign-in can be restarted.
+  const openerCardPoll = await region({ tab_id: 'opener', card_id: 'opener-card', generation: 1, document_id: 'doc' });
+  assert.equal(openerCardPoll.state, 'unavailable');
+  assert.match(openerCardPoll.reason, /interrupted by a restart/i);
+
+  await host.request({ op: 'snapshot', tab_id: 'opener', generation: 2, observed_by: 'agent:a' });
+  const freshOpenerCard = await region({ tab_id: 'opener', card_id: 'opener-card-restart' });
+  assert.equal(freshOpenerCard.state, 'present', 'fresh card on opener succeeds so the flow can be restarted');
+
+  // (b) Re-opening a fresh popup from the opener tab clears the interrupted state and completes cleanly.
+  host.tabs.delete('popup');
+  host.restoredOpeners.delete('popup');
+  const freshPopup = { tab_id: 'popup-fresh', target_id: 'popup-target-3', opener_target_id: 'opener-target-2', document_id: 'doc-after-cold-restart', url: 'https://accounts.google.com/o/oauth2/auth?retry=1' };
+  host.tabs.set('popup-fresh', freshPopup);
+  await host.request({ op: 'snapshot', tab_id: 'popup-fresh', generation: 2, observed_by: 'agent:a' });
+  const retryCard = await region({ tab_id: 'popup-fresh', card_id: 'oauth-card-retry' });
+  assert.equal(retryCard.state, 'present', 'fresh popup with live opener binds cleanly');
+  host.tabs.delete('popup-fresh');
+  const completed = await region({ tab_id: 'popup-fresh', card_id: 'oauth-card-retry', generation: 2, document_id: 'doc-after-cold-restart' });
+  assert.deepEqual(completed, { state: 'condition_met', reason: 'Browser tab closed' });
+}));
+
+test('691 navigating a restored popup tab allows new cards, and a subsequent cold restart does not kill an unrelated card on the opener', () => withHost(async ({ host, region, state }) => {
+  const opener = { tab_id: 'opener', target_id: 'opener-target', document_id: 'doc-2', url: 'https://claude.ai/login' };
+  const popup = { tab_id: 'popup', target_id: 'popup-target', document_id: 'doc-2', url: 'https://accounts.google.com/o/oauth2/auth' };
+  host.generation = 2;
+  state.document_id = 'doc-2';
+  host.tabs.clear();
+  host.tabs.set(opener.tab_id, opener);
+  host.tabs.set(popup.tab_id, popup);
+  host.target = async command => {
+    const found = host.tabs.get(command.tab_id);
+    return found ? { ...found, document_id: state.document_id } : undefined;
+  };
+  host.displayTarget = async command => {
+    const found = host.tabs.get(command.tab_id);
+    if (!found) throw Object.assign(new Error('gone'), { code: 'browser_target_not_found' });
+    return { ...found, document_id: state.document_id };
+  };
+  host.browser.manageTab = async () => {};
+  host.browser.navigate = async ({ target_id, url }) => {
+    for (const tab of host.tabs.values()) if (tab.target_id === target_id) {
+      tab.url = url;
+      tab.document_id = 'doc-navigated';
+    }
+    state.document_id = 'doc-navigated';
+    return { document_id: 'doc-navigated' };
+  };
+  host.restoredOpeners.set('popup', { openerTabId: 'opener', url: popup.url, loaded: true, generation: 2 });
+
+  // While still on the restored popup URL, a new card is refused.
+  await host.request({ op: 'snapshot', tab_id: 'popup', generation: 2, observed_by: 'agent:a' });
+  const refusedBeforeNav = await region({ tab_id: 'popup', card_id: 'reused-card' });
+  assert.equal(refusedBeforeNav.state, 'unavailable');
+  assert.match(refusedBeforeNav.reason, /interrupted by a restart/i);
+
+  // Navigating the restored popup tab clears opener_lost_on_restart and allows new cards on the reused tab.
+  await host.request({ op: 'navigate', tab_id: 'popup', generation: 2, url: 'https://example.com/new-page' });
+  await host.request({ op: 'snapshot', tab_id: 'popup', generation: 2, observed_by: 'agent:a' });
+  const afterNavCard = await region({ tab_id: 'popup', card_id: 'reused-card' });
+  assert.equal(afterNavCard.state, 'present', 'reused child tab allows new cards after navigation');
+
+  // Even with another lingering restored popup from cold restart #1 (generation 2), an unrelated card
+  // started on the opener in generation 2 survives cold restart #2 (generation 3) via normal rebind.
+  const lingering = { tab_id: 'popup-lingering', target_id: 'popup-lingering-target', document_id: 'doc-navigated', url: 'https://accounts.google.com/o/oauth2/auth' };
+  host.tabs.set(lingering.tab_id, lingering);
+  host.restoredOpeners.set(lingering.tab_id, { openerTabId: 'opener', url: lingering.url, loaded: true, generation: 2 });
+
+  await host.request({ op: 'snapshot', tab_id: 'opener', generation: 2, observed_by: 'agent:a' });
+  const openerCard = await region({ tab_id: 'opener', card_id: 'unrelated-opener-card', done_text: 'Continue' });
+  assert.equal(openerCard.state, 'present');
+
+  // Simulate cold restart #2: generation advances to 3, anchors/references clear.
+  host.generation = 3;
+  state.document_id = 'doc-3';
+  host.cardReferences.clear();
+  host.cardAnchors.clear();
+  const afterSecondRestart = await region({ tab_id: 'opener', card_id: 'unrelated-opener-card', generation: 2, document_id: 'doc-navigated', done_text: 'Continue' });
+  assert.deepEqual(afterSecondRestart, { state: 'unavailable', reason: 'Browser restarted' },
+    'unrelated opener card gets normal Browser restarted rebind instead of popup-interrupted error');
+}));
+
+test('691 rebindCardRegion validates command guards before checking popupOpenerLost', () => withHost(async ({ host, region }) => {
+  const popup = { tab_id: 'popup', target_id: 'popup-target', document_id: 'doc', url: 'https://accounts.google.com/o/oauth2/auth' };
+  host.tabs.set(popup.tab_id, popup);
+  host.target = async command => {
+    const found = host.tabs.get(command.tab_id);
+    return found ? { ...found, document_id: state.document_id } : undefined;
+  };
+  host.restoredOpeners.set('popup', { openerTabId: 'opener', url: popup.url, loaded: true, generation: 1 });
+
+  await assert.rejects(
+    region({ tab_id: 'popup', card_id: undefined, ref: undefined, rebind: true }),
+    { code: 'user_domain_stale_reference' },
+    'missing card_id still throws stale_reference on a tab with opener_lost_on_restart',
+  );
+  await assert.rejects(
+    region({ tab_id: 'popup', card_id: 'card-1', ref: undefined, rebind: true, app_confirmation: true }),
+    { code: 'user_domain_stale_reference' },
+    'app_confirmation rebind still throws stale_reference on a tab with opener_lost_on_restart',
+  );
+  await assert.rejects(
+    region({ tab_id: 'popup', card_id: 'card-1', ref: undefined, rebind: true, verification: { match_path: '/ok' } }),
+    { code: 'user_domain_stale_reference' },
+  );
+  await assert.rejects(
+    region({ tab_id: 'popup', card_id: 'card-1', ref: undefined, rebind: true, release: true }),
+    { code: 'user_domain_stale_reference' },
+  );
+  await assert.rejects(
+    region({ tab_id: 'popup', card_id: 'card-1', ref: undefined, rebind: true, done_text: '   ' }),
+    { code: 'user_domain_stale_reference' },
+  );
+
+  const validRebind = await region({ tab_id: 'popup', card_id: 'card-1', ref: undefined, rebind: true });
+  assert.equal(validRebind.state, 'unavailable');
+  assert.match(validRebind.reason, /interrupted by a restart/i);
+}));
