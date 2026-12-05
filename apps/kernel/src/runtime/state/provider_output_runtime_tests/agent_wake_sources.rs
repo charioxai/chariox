@@ -1274,6 +1274,300 @@ async fn agent_deadline_stops_an_active_turn_and_fences_later_admission() {
 }
 
 #[tokio::test]
+async fn agent_deadline_notifies_room_follower_across_reuse_and_clears_focus() {
+    let f = fixture("agent-deadline-room-follower-focus", false).await;
+    // A second Room's focused agent with no deadline must remain Focused throughout.
+    let other_worktree = crate::test_support::TestWorktree::new("agent-deadline-other-room");
+    let other_room = {
+        let mut app = f.app.lock().await;
+        let (session, _) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(other_worktree.session_request())
+            .unwrap();
+        session.id().to_string()
+    };
+    // Warm the session projection cache so ListSessions serves from the projection, as in live runs.
+    let initial_sessions = f.runtime.list_session_snapshots();
+    f.runtime
+        .owned
+        .session_projection
+        .update_list(initial_sessions.clone());
+    assert_eq!(
+        initial_sessions
+            .iter()
+            .find(|session| session.id() == f.room)
+            .unwrap()
+            .agents()[0]
+            .state(),
+        crate::agent::AgentState::Focused,
+        "a fresh Room agent starts focused"
+    );
+    f.runtime
+        .outside_part_request(
+            "room-follower",
+            true,
+            Some(crate::session::DEFAULT_LOCAL_USER_ID),
+            &crate::local::LocalDaemonRequest::SubscribeEvents(
+                crate::local::SubscribeEventsRequest {
+                    targets: vec![crate::local::EventTarget {
+                        kernel: f.runtime.owned.config_projection.snapshot().daemon_id,
+                        session_id: f.room.clone(),
+                        agent_id: None,
+                    }],
+                    sources: Vec::new(),
+                    like: None,
+                },
+            ),
+        )
+        .unwrap();
+
+    let seq_before = f.runtime.owned.session_projection.change_sequence();
+    let now = crate::session::unix_epoch_ms();
+    f.runtime
+        .set_agent_deadline(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            crate::local::SetAgentDeadlineRequest {
+                session_id: f.room.clone(),
+                agent_id: f.agent.clone(),
+                deadline_ms: Some(now - 2),
+            },
+        )
+        .await
+        .unwrap();
+    f.runtime.tick_agent_deadlines(now).await.unwrap();
+
+    // Half 1: Room-level follower receives one agent event naming the deadline reason AND idle run_state.
+    let events = f
+        .store()
+        .outside_list("room-follower", None, 100)
+        .unwrap()
+        .unwrap()
+        .events;
+    let reached: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.value,
+                crate::local::OutsideEventValue::Agent {
+                    run_state: Some(crate::local::EventRunState::Idle),
+                    reason: Some(reason),
+                    ..
+                } if reason == "deadline_reached"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reached.len(),
+        1,
+        "room follower must receive one idle/deadline_reached event: {events:?}"
+    );
+    assert_eq!(reached[0].session_id, f.room);
+    assert_eq!(reached[0].agent_id.as_deref(), Some(f.agent.as_str()));
+
+    // Half 2: Room/agent listings and projections must not show the ended agent as Focused.
+    assert!(
+        f.runtime.owned.session_projection.change_sequence() > seq_before,
+        "deadline stop must advance session_projection"
+    );
+    let projected_sessions = f
+        .runtime
+        .owned
+        .session_projection
+        .list()
+        .expect("cached session list remains available");
+    let projected_agent = projected_sessions
+        .iter()
+        .find(|session| session.id() == f.room)
+        .unwrap()
+        .agents()
+        .iter()
+        .find(|agent| agent.id() == f.agent)
+        .unwrap();
+    assert_ne!(
+        projected_agent.state(),
+        crate::agent::AgentState::Focused,
+        "cached ListSessions must not show an ended-deadline agent as Focused"
+    );
+    let other_projected = projected_sessions
+        .iter()
+        .find(|session| session.id() == other_room)
+        .unwrap();
+    assert_eq!(
+        other_projected.agents()[0].state(),
+        crate::agent::AgentState::Focused,
+        "unrelated non-deadline focused agents must remain Focused"
+    );
+    let crate::local::LocalDaemonResponse::AgentsListed { agents } = f
+        .runtime
+        .list_agents_response(crate::local::ListAgentsRequest {
+            session_id: f.room.clone(),
+        })
+    else {
+        panic!("expected AgentsListed");
+    };
+    assert_ne!(
+        agents[0].state(),
+        crate::agent::AgentState::Focused,
+        "ListAgents must not show an ended-deadline agent as Focused"
+    );
+    let session = f.runtime.session_for_state_read(&f.room).unwrap();
+    let activity = f.runtime.agent_activity_for_session(&session);
+    assert_eq!(
+        activity[&f.agent].status,
+        crate::runtime::projection::AgentRuntimeStatus::EndedDeadline
+    );
+    assert_eq!(
+        crate::runtime::projection::agent_state_label(&session.agents()[0], activity.get(&f.agent)),
+        "ended_deadline"
+    );
+
+    // Clearing the deadline (`agent deadline <a> none`) restores the focused agent cleanly.
+    let seq_before_clear = f.runtime.owned.session_projection.change_sequence();
+    f.runtime
+        .set_agent_deadline(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            crate::local::SetAgentDeadlineRequest {
+                session_id: f.room.clone(),
+                agent_id: f.agent.clone(),
+                deadline_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        f.runtime.owned.session_projection.change_sequence() > seq_before_clear,
+        "clearing an ended deadline must refresh session_projection"
+    );
+    let restored = f.runtime.session_for_state_read(&f.room).unwrap();
+    let restored_activity = f.runtime.agent_activity_for_session(&restored);
+    assert_eq!(
+        restored_activity[&f.agent].status,
+        crate::runtime::projection::AgentRuntimeStatus::Idle
+    );
+    assert_eq!(
+        restored.agents()[0].state(),
+        crate::agent::AgentState::Focused,
+        "clearing an ended deadline restores focus on the focused agent"
+    );
+
+    // Row 52 / expired deadline reuse: a second expiry without prior AckEvents must emit a second event.
+    let second_now = crate::session::unix_epoch_ms();
+    f.runtime
+        .set_agent_deadline(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            crate::local::SetAgentDeadlineRequest {
+                session_id: f.room.clone(),
+                agent_id: f.agent.clone(),
+                deadline_ms: Some(now - 1),
+            },
+        )
+        .await
+        .unwrap();
+    f.runtime.tick_agent_deadlines(second_now).await.unwrap();
+    let events_after_second = f
+        .store()
+        .outside_list("room-follower", None, 100)
+        .unwrap()
+        .unwrap()
+        .events;
+    let reached_after_second: Vec<_> = events_after_second
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.value,
+                crate::local::OutsideEventValue::Agent {
+                    run_state: Some(crate::local::EventRunState::Idle),
+                    reason: Some(reason),
+                    ..
+                } if reason == "deadline_reached"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reached_after_second.len(),
+        2,
+        "re-armed deadline expiry must emit a second event even when the first was not acked: {events_after_second:?}"
+    );
+    assert!(reached_after_second[1].cursor > reached_after_second[0].cursor);
+}
+
+#[tokio::test]
+async fn agent_deadline_cancels_active_task_with_deadline_reason_not_owner_stop() {
+    let f = fixture("agent-deadline-task-reason", true).await;
+    f.runtime
+        .outside_part_request(
+            "room-follower",
+            true,
+            Some(crate::session::DEFAULT_LOCAL_USER_ID),
+            &crate::local::LocalDaemonRequest::SubscribeEvents(
+                crate::local::SubscribeEventsRequest {
+                    targets: vec![crate::local::EventTarget {
+                        kernel: f.runtime.owned.config_projection.snapshot().daemon_id,
+                        session_id: f.room.clone(),
+                        agent_id: None,
+                    }],
+                    sources: Vec::new(),
+                    like: None,
+                },
+            ),
+        )
+        .unwrap();
+    let started = f.begin(&f.prompt_id);
+    let now = crate::session::unix_epoch_ms();
+    f.runtime
+        .set_agent_deadline(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            crate::local::SetAgentDeadlineRequest {
+                session_id: f.room.clone(),
+                agent_id: f.agent.clone(),
+                deadline_ms: Some(now - 1),
+            },
+        )
+        .await
+        .unwrap();
+    f.runtime.tick_agent_deadlines(now).await.unwrap();
+
+    let task = f.store().agent_task(&started.task_id).unwrap().unwrap();
+    assert_eq!(task.state, ExecutionState::Cancelled);
+    assert_eq!(task.reason, "deadline reached");
+    assert!(
+        !task.stopped_by_owner(),
+        "a deadline stop must not mark the task as stopped_by_owner"
+    );
+    assert!(
+        task.cancelled_on_purpose(),
+        "a deadline stop counts as an intentional cancellation for settlement"
+    );
+    let events = f
+        .store()
+        .outside_list("room-follower", None, 100)
+        .unwrap()
+        .unwrap()
+        .events;
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.value,
+            crate::local::OutsideEventValue::Agent {
+                task_state: Some(ExecutionState::Cancelled),
+                reason: Some(reason),
+                ..
+            } if reason == "deadline reached"
+        )),
+        "follower must see the cancelled work event with the deadline reason: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.value,
+            crate::local::OutsideEventValue::Agent {
+                run_state: Some(crate::local::EventRunState::Idle),
+                reason: Some(reason),
+                ..
+            } if reason == "deadline_reached"
+        )),
+        "follower must see the deadline_reached event with idle run_state: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn agent_deadline_is_not_stopped_while_an_owned_source_is_still_stopping() {
     let f = fixture("agent-deadline-pending-source", false).await;
     let task = f.begin("turn-1");

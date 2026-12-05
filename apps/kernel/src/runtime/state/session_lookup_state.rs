@@ -129,7 +129,10 @@ impl KernelRuntimeState {
             .list_sessions()
             .into_iter()
             .map(|mut session| {
-                session.set_agents(self.owned.agent_store.get_session_agents(session.id()));
+                let mut agents = self.owned.agent_store.get_session_agents(session.id());
+                self.owned
+                    .clear_focus_on_stopped_deadline_agents(session.id(), &mut agents);
+                session.set_agents(agents);
                 session
             })
             .collect()
@@ -190,14 +193,38 @@ impl KernelRuntimeState {
         &self,
         request: crate::local::ListAgentsRequest,
     ) -> LocalDaemonResponse {
-        LocalDaemonResponse::AgentsListed {
-            agents: self
-                .owned
-                .agent_store
-                .get_session_agents(&request.session_id)
-                .into_iter()
-                .filter(|agent| !agent.archived())
-                .collect(),
+        let mut agents: Vec<_> = self
+            .owned
+            .agent_store
+            .get_session_agents(&request.session_id)
+            .into_iter()
+            .filter(|agent| !agent.archived())
+            .collect();
+        self.owned
+            .clear_focus_on_stopped_deadline_agents(&request.session_id, &mut agents);
+        LocalDaemonResponse::AgentsListed { agents }
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    /// Agents stopped by a kernel deadline never project as `Focused` in Room or agent listings.
+    pub(super) fn clear_focus_on_stopped_deadline_agents(
+        &self,
+        session_id: &str,
+        agents: &mut [crate::agent::AgentInstance],
+    ) {
+        let Ok(stopped) = self.durable_state_store.stopped_deadline_agents(session_id) else {
+            return;
+        };
+        if stopped.is_empty() {
+            return;
+        }
+        for agent in agents {
+            if agent.state() == crate::agent::AgentState::Focused
+                && stopped.iter().any(|id| id == agent.id())
+            {
+                agent.set_state(crate::agent::AgentState::Idle);
+            }
         }
     }
 }

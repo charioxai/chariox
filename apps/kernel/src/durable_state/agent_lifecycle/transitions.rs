@@ -817,8 +817,14 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 });
             }
             if cancelled {
-                let by_agent = t.reason == super::supervision::AGENT_CANCELLED_REASON;
-                super::supervision::cancel_intent(tx, &mut t, by_agent)?;
+                let reason = if t.reason == super::supervision::AGENT_CANCELLED_REASON {
+                    super::supervision::CancelReason::Agent
+                } else if t.reason == super::supervision::DEADLINE_CANCELLED_REASON {
+                    super::supervision::CancelReason::Deadline
+                } else {
+                    super::supervision::CancelReason::Owner
+                };
+                super::supervision::cancel_intent(tx, &mut t, reason)?;
             } else if t.state != ExecutionState::Blocked {
                 let open = t
                     .obligations
@@ -897,6 +903,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         | Operation::Sweep { .. }
         | Operation::CancelTask { .. }
         | Operation::CancelTaskByAgent { .. }
+        | Operation::CancelTaskByDeadline { .. }
         | Operation::NoteTurnCancel { .. }
         | Operation::HandOverOwnerStop { .. }
         | Operation::LiftOwnerStop { .. }

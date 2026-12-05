@@ -267,6 +267,9 @@ pub(crate) fn agent_state_label(
     activity: Option<&AgentRuntimeActivity>,
 ) -> &'static str {
     use crate::agent::AgentState;
+    if activity.is_some_and(|activity| activity.status == AgentRuntimeStatus::EndedDeadline) {
+        return "ended_deadline";
+    }
     let yielded = activity.is_some_and(|activity| {
         activity.status == AgentRuntimeStatus::Idle && activity.liveness.waiting_on.is_some()
     });
