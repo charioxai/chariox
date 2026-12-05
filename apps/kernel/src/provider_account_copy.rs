@@ -28,7 +28,7 @@ pub struct ProviderAccountCopyBinding {
 
 impl ProviderAccountCopyBinding {
     pub(crate) fn validate(&self) -> Result<(), crate::error::DaemonError> {
-        if !["claude", "codex", "opencode", "antigravity"].contains(&self.provider.as_str())
+        if crate::provider::provider_descriptor(&self.provider).is_none()
             || ![
                 &self.operation_id,
                 &self.source_profile_id,

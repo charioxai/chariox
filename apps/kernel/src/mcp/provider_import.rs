@@ -179,7 +179,7 @@ pub fn discover_provider_mcp_import_candidates(
     let Some(provider) = crate::provider::canonical_provider_family(provider) else {
         return Err(DaemonError::InvalidConfig {
             field: "provider",
-            message: "only Codex, OpenCode, Claude, and Antigravity MCP import are supported",
+            message: "that provider cannot import MCP definitions",
         });
     };
     match provider {
@@ -295,7 +295,7 @@ pub fn discover_provider_mcp_import_candidates(
         }
         _ => Err(DaemonError::InvalidConfig {
             field: "provider",
-            message: "only Codex, OpenCode, Claude, and Antigravity MCP import are supported",
+            message: "that provider cannot import MCP definitions",
         }),
     }
 }

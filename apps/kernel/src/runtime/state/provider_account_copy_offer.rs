@@ -159,8 +159,7 @@ impl KernelRuntimeState {
                     else {
                         continue;
                     };
-                    if !["claude", "codex", "opencode", "antigravity"]
-                        .contains(&profile.provider.as_str())
+                    if crate::provider::provider_descriptor(&profile.provider).is_none()
                         || profile.state != "authenticated"
                         || !profile.copyable
                         || !crate::provider_account_copy::kernel_handles_copy_of(

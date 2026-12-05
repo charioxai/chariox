@@ -52,7 +52,6 @@ const MAX_OBSERVED_METADATA_OBJECT_FIELDS: usize = 80;
 const MAX_OBSERVED_METADATA_TEXT_CHARS: usize = 16_000;
 const MAX_PROMPT_PREVIEW_CHARS: usize = 240;
 const MAX_TITLE_CHARS: usize = 80;
-const DISCOVERED_EXTERNAL_PROVIDER_IDS: &[&str] = &["codex", "claude", "opencode", "antigravity"];
 
 static PROVIDER_TRANSCRIPT_PATH_INDEX: OnceLock<
     Mutex<BTreeMap<String, ExternalProviderTranscriptIndexEntry>>,
@@ -288,7 +287,7 @@ pub(crate) fn discover_external_provider_sessions(
 }
 
 pub(crate) fn discovered_external_provider_ids() -> &'static [&'static str] {
-    DISCOVERED_EXTERNAL_PROVIDER_IDS
+    &crate::provider::PROVIDER_IDS
 }
 
 pub(crate) fn external_provider_session_discovery_candidate_paths(

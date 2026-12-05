@@ -162,25 +162,23 @@ impl KernelRuntimeOwnedState {
         } else {
             agent.provider_account_profile()
         });
-        let target_account_profile = if crate::provider::canonical_provider_family(&target_provider)
-            .is_some_and(|provider| {
-                matches!(provider, "codex" | "claude" | "opencode" | "antigravity")
-            }) {
-            let account_owner_user_id =
-                crate::account_profile::provider_account_authority_owner_user_id(
-                    &self.config_projection.snapshot(),
-                    agent.owner_user_id(),
-                );
-            self.provider_account_profiles
-                .get(
-                    &account_owner_user_id,
-                    &target_provider,
-                    requested_account_profile,
-                )?
-                .profile_id
-        } else {
-            requested_account_profile.to_string()
-        };
+        let target_account_profile =
+            if crate::provider::canonical_provider_family(&target_provider).is_some() {
+                let account_owner_user_id =
+                    crate::account_profile::provider_account_authority_owner_user_id(
+                        &self.config_projection.snapshot(),
+                        agent.owner_user_id(),
+                    );
+                self.provider_account_profiles
+                    .get(
+                        &account_owner_user_id,
+                        &target_provider,
+                        requested_account_profile,
+                    )?
+                    .profile_id
+            } else {
+                requested_account_profile.to_string()
+            };
         let target_effort = match effort.as_ref() {
             Some(value) => value.as_deref(),
             None if family_changed => None,
@@ -550,9 +548,8 @@ impl KernelRuntimeOwnedState {
                     .map(str::trim)
                     .filter(|value| !value.is_empty());
                 let account_profile = if crate::provider::canonical_provider_family(&provider)
-                    .is_some_and(|family| {
-                        matches!(family, "codex" | "claude" | "opencode" | "antigravity")
-                    }) {
+                    .is_some()
+                {
                     let requested = requested_account.unwrap_or("default");
                     let account_owner_user_id =
                         crate::account_profile::provider_account_authority_owner_user_id(

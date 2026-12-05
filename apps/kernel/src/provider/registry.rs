@@ -122,15 +122,11 @@ impl ProviderRegistry {
     }
 
     pub fn advertised_provider_ids(&self) -> Vec<String> {
-        let ids = vec![
-            DevStubAdapter::KEY.to_string(),
-            ClaudeAdapter::KEY.to_string(),
-            "claude-headless".to_string(),
-            "claude-p".to_string(),
-            CodexAdapter::KEY.to_string(),
-            OpenCodeAdapter::KEY.to_string(),
-            AntigravityAdapter::KEY.to_string(),
-        ];
+        let mut ids = vec![DevStubAdapter::KEY.to_string()];
+        for descriptor in &super::PROVIDERS {
+            ids.push(descriptor.id.to_string());
+            ids.extend(descriptor.launch_variants.iter().map(|id| id.to_string()));
+        }
         #[cfg(not(test))]
         return ids;
         #[cfg(test)]
