@@ -947,13 +947,17 @@ impl KernelRuntimeState {
         // A question the turn blocked on died with the old process. Resuming the
         // provider would hand the model a refusal nobody gave; end the turn as
         // interrupted by the restart instead. A graceful stop withdrew the card
-        // and left the mark on the prompt; a crash left the card.
+        // and left the mark on the prompt; a crash left the card. A card handed
+        // over across a planned hot reload already has a live responder here.
         if prompt.question_wait_stopped()
             || session
                 .active_interaction_for_agent(agent_id)
                 .is_some_and(|interaction| {
                     interaction.kind() == crate::session::RuntimeInteractionKind::Choice
                         && interaction.native_origin().is_some()
+                        && !self
+                            .owned
+                            .has_adopted_waiting_tool_call(session.id(), interaction.id())
                 })
         {
             summary.unanswerable_local_prompts.push((

@@ -199,6 +199,14 @@ pub(super) fn interaction_presentation(card: &LiveRoomInteraction) -> &RuntimeIn
     card.presentation()
 }
 
+#[cfg(unix)]
+pub(super) fn admit_restored_card(
+    interaction: RuntimeInteraction,
+) -> Result<LiveRoomInteraction, DaemonError> {
+    require_registered_type(&interaction)?;
+    Ok(LiveRoomInteraction::admitted(interaction))
+}
+
 pub(super) fn admit_scoped_card(
     kind: InteractionSurface,
     interaction: &RuntimeInteraction,

@@ -25,6 +25,11 @@ impl KernelRuntimeOwnedState {
             if shutdown && super::super::is_handoff_interaction_id(&id) {
                 continue;
             }
+            #[cfg(unix)]
+            if shutdown && pending.waiting_tool_call.is_some() && crate::hot_reload::handing_over()
+            {
+                continue;
+            }
             let backing_card = self.kernel_operation_card(&id, &pending, &|session_id| {
                 self.session_store.get_session(session_id).ok()
             });
@@ -143,7 +148,16 @@ impl KernelRuntimeOwnedState {
 
 /// Answered only through a responder held by this kernel process: kernel
 /// operation decisions and every vault prompt (`vault-unlock-…`,
-/// `vault-manage-…`, `vault-passphrase-…`).
+/// `vault-manage-…`, `vault-passphrase-…`). Hand-offs are reconciled from their
+/// durable records and handed-over waiting cards keep their live wait across
+/// `SIGUSR2`, so neither is an orphan.
 fn waits_in_memory(interaction: &crate::session::RuntimeInteraction) -> bool {
+    if super::super::is_handoff_interaction_id(interaction.id()) {
+        return false;
+    }
+    #[cfg(unix)]
+    if crate::hot_reload::is_handed_over_interaction(interaction.id()) {
+        return false;
+    }
     interaction.kernel_operation_id().is_some() || interaction.id().starts_with("vault-")
 }

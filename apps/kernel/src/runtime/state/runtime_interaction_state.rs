@@ -176,10 +176,13 @@ impl KernelRuntimeState {
                     if let Ok(RelayPeerResponse::NativeInteractionResolved { resolution }) =
                         response
                     {
-                        let status = if resolution.status == "answered" {
-                            "answered"
-                        } else {
-                            "timed_out"
+                        let status = match resolution.status.as_str() {
+                            "answered" => "answered",
+                            "unavailable" => "unavailable",
+                            "interrupted_by_restart" => {
+                                super::runtime_interaction_owned_state::RESTART_INTERRUPTED_STATUS
+                            }
+                            _ => "timed_out",
                         };
                         let _ = tx.send(PendingInteractionResolution {
                             status,
@@ -195,6 +198,25 @@ impl KernelRuntimeState {
             .await
     }
 
+    pub(in crate::runtime::state) async fn create_runtime_interaction_with_handover(
+        &self,
+        kind: super::InteractionSurface,
+        session_id: &str,
+        interaction: crate::session::RuntimeInteraction,
+        waiting_tool_call: super::WaitingToolCallRegistration,
+    ) -> Result<oneshot::Receiver<PendingInteractionResolution>, DaemonError> {
+        let interaction = kind.present(interaction);
+        self.create_agent_interaction(
+            kind,
+            session_id,
+            interaction,
+            None,
+            None,
+            Some(waiting_tool_call),
+        )
+        .await
+    }
+
     pub(in crate::runtime) async fn create_runtime_interaction_with_forwarding(
         &self,
         kind: super::InteractionSurface,
@@ -204,7 +226,7 @@ impl KernelRuntimeState {
     ) -> Result<oneshot::Receiver<PendingInteractionResolution>, DaemonError> {
         let watch_browser = forwarding.is_some() && interaction.view().is_some();
         let receiver = self
-            .create_agent_interaction(kind, session_id, interaction, forwarding, None)
+            .create_agent_interaction(kind, session_id, interaction, forwarding, None, None)
             .await?;
         if watch_browser {
             self.resume_browser_region_cards();
@@ -219,7 +241,7 @@ impl KernelRuntimeState {
         interaction: crate::session::RuntimeInteraction,
         request: &crate::runtime::native_interaction_bridge::CodexApprovalRequest,
     ) -> Result<oneshot::Receiver<PendingInteractionResolution>, DaemonError> {
-        self.create_agent_interaction(kind, session_id, interaction, None, Some(request))
+        self.create_agent_interaction(kind, session_id, interaction, None, Some(request), None)
             .await
     }
 
@@ -230,6 +252,7 @@ impl KernelRuntimeState {
         interaction: crate::session::RuntimeInteraction,
         forwarding: Option<&crate::transport::relay_peer::RemoteNativeInteractionContext>,
         codex_approval: Option<&crate::runtime::native_interaction_bridge::CodexApprovalRequest>,
+        waiting_tool_call: Option<super::WaitingToolCallRegistration>,
     ) -> Result<oneshot::Receiver<PendingInteractionResolution>, DaemonError> {
         let agent_id = interaction
             .agent_id()
@@ -257,7 +280,7 @@ impl KernelRuntimeState {
                 request,
             )?;
         } else {
-            self.owned.register_runtime_interaction(
+            self.owned.register_runtime_interaction_with_handover(
                 crate::runtime::state::runtime_interaction_owned_state::InteractionRequest(
                     kind,
                     interaction,
@@ -267,6 +290,7 @@ impl KernelRuntimeState {
                 None,
                 forwarding,
                 None,
+                waiting_tool_call,
             )?;
         }
         self.announce_child_decision(session_id, event_interaction.id())
@@ -356,6 +380,42 @@ impl KernelRuntimeState {
         owner_user_id: &str,
         interaction: crate::session::RuntimeInteraction,
     ) -> Result<oneshot::Receiver<PendingInteractionResolution>, DaemonError> {
+        self.create_kernel_operation_interaction_inner(
+            kind,
+            session_id,
+            owner_user_id,
+            interaction,
+            None,
+        )
+        .await
+    }
+
+    pub(in crate::runtime::state) async fn create_kernel_operation_interaction_with_handover(
+        &self,
+        kind: super::InteractionSurface,
+        session_id: &str,
+        owner_user_id: &str,
+        interaction: crate::session::RuntimeInteraction,
+        waiting_tool_call: super::WaitingToolCallRegistration,
+    ) -> Result<oneshot::Receiver<PendingInteractionResolution>, DaemonError> {
+        self.create_kernel_operation_interaction_inner(
+            kind,
+            session_id,
+            owner_user_id,
+            interaction,
+            Some(waiting_tool_call),
+        )
+        .await
+    }
+
+    async fn create_kernel_operation_interaction_inner(
+        &self,
+        kind: super::InteractionSurface,
+        session_id: &str,
+        owner_user_id: &str,
+        interaction: crate::session::RuntimeInteraction,
+        waiting_tool_call: Option<super::WaitingToolCallRegistration>,
+    ) -> Result<oneshot::Receiver<PendingInteractionResolution>, DaemonError> {
         if interaction.kernel_operation_id().is_none() {
             return Err(DaemonError::LocalTransport {
                 operation: "create kernel operation interaction",
@@ -364,7 +424,7 @@ impl KernelRuntimeState {
         }
         let (tx, rx) = oneshot::channel();
         let id = interaction.id().to_owned();
-        self.owned.register_runtime_interaction(
+        self.owned.register_runtime_interaction_with_handover(
             crate::runtime::state::runtime_interaction_owned_state::InteractionRequest(
                 kind,
                 interaction,
@@ -374,6 +434,7 @@ impl KernelRuntimeState {
             Some(owner_user_id),
             None,
             None,
+            waiting_tool_call,
         )?;
         // A person-only decision is projected to terminals, never dispatched to an agent's prompt
         // or Meta delegation tools. One an agent may hold, such as a machine acquisition, tells its holder.

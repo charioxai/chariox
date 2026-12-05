@@ -276,6 +276,7 @@ async fn pruning_dead_store_tokens_closes_only_kernel_operation_responders() {
             super::super::PendingInteraction {
                 codex_approval_transfer: None,
                 checking_answer: Default::default(),
+                waiting_tool_call: None,
                 goal_approval: None,
                 async_task_id: None,
                 kernel_wide_interaction: None,

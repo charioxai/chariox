@@ -50,6 +50,7 @@ impl KernelRuntimeOwnedState {
             super::super::PendingInteraction {
                 codex_approval_transfer: None,
                 checking_answer: Default::default(),
+                waiting_tool_call: None,
                 goal_approval: None,
                 async_task_id: None,
                 session_id: String::new(),
