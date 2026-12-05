@@ -1023,8 +1023,10 @@ async fn cloud_voice_never_follows_redirects_and_scrubs_provider_errors() {
 
 fn linear_resample_pcm16_to_16khz(pcm: &[u8], from_hz: u32) -> Vec<u8> {
     let samples: Vec<f32> = pcm
-        .chunks_exact(2)
-        .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| f32::from(i16::from_le_bytes(*pair)))
         .collect();
     if samples.is_empty() || from_hz == 16_000 {
         return pcm.to_vec();
@@ -1050,9 +1052,11 @@ fn pcm16_rms(pcm: &[u8]) -> f64 {
         return 0.0;
     }
     let sum_sq: f64 = pcm
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
-            let sample = f64::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0;
+            let sample = f64::from(i16::from_le_bytes(*pair)) / 32768.0;
             sample * sample
         })
         .sum();
