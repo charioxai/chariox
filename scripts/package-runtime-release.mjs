@@ -8,7 +8,7 @@ import { bootArtifacts } from '../deploy/runtime-release/boot-release.mjs'
 
 // Run on the release signer. Lane drills use an ephemeral TEST key only.
 const options = Object.fromEntries(process.argv.slice(2).reduce((pairs, arg, i, args) => i % 2 ? pairs : [...pairs, [arg, args[i + 1]]], []))
-for (const name of ['kernel', 'bootstrap', 'enrollment-observer', 'bootstrap-unit', 'worker', 'relay', 'signing-key', 'source', 'output']) {
+for (const name of ['kernel', 'bootstrap', 'enrollment-observer', 'bootstrap-unit', 'worker', 'relay', 'avcodec', 'avutil', 'ffmpeg-license', 'ffmpeg-notice', 'signing-key', 'source', 'output']) {
   if (!options[`--${name}`]) throw new Error(`missing --${name}`)
 }
 const output = resolve(options['--output'])
@@ -27,12 +27,20 @@ const kernel = await readFile(options['--kernel'])
 const bootstrap = await readFile(options['--bootstrap'])
 const worker = await readFile(options['--worker'])
 const relay = await readFile(options['--relay'])
+const avcodec = await readFile(options['--avcodec'])
+const avutil = await readFile(options['--avutil'])
+const ffmpegLicense = await readFile(options['--ffmpeg-license'])
+const ffmpegNotice = await readFile(options['--ffmpeg-notice'])
 const attestation = Buffer.from(JSON.stringify({ schemaVersion: 1, sourceCommit, sourceTree, target: 'x86_64-unknown-linux-gnu', artifacts: [
   { name: 'chariox-kernel', sha256: sha(kernel) }, { name: 'chariox-managed-bootstrap', sha256: sha(bootstrap) }, { name: 'chariox-relay', sha256: sha(relay) },
+  { name: 'libavcodec.so.61', sha256: sha(avcodec) }, { name: 'libavutil.so.59', sha256: sha(avutil) },
+  { name: 'COPYING.LGPLv2.1', sha256: sha(ffmpegLicense) }, { name: 'FFMPEG-NOTICE.txt', sha256: sha(ffmpegNotice) },
 ] }) + '\n')
 const directory = dirname(fileURLToPath(import.meta.url))
 const contents = new Map([
   ['chariox-kernel', kernel], ['chariox-managed-bootstrap', bootstrap], ['chariox-app-wasm-worker', worker],
+  ['libavcodec.so.61', avcodec], ['libavutil.so.59', avutil],
+  ['COPYING.LGPLv2.1', ffmpegLicense], ['FFMPEG-NOTICE.txt', ffmpegNotice],
   ['chariox-enrollment-observer', await readFile(options['--enrollment-observer'])],
   ['chariox-managed-bootstrap.service', await readFile(options['--bootstrap-unit'])],
   ['chariox-build-attestation', attestation],

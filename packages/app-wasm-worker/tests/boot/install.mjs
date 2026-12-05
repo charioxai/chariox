@@ -13,6 +13,10 @@ const inputs = join(root, 'inputs');
 await put(join(inputs, 'chariox-kernel'), '#!/bin/sh\nexit 0\n');
 await put(join(inputs, 'chariox-managed-bootstrap'), '#!/bin/sh\nexit 0\n');
 await put(join(inputs, 'chariox-relay'), '#!/bin/sh\nexit 0\n');
+await put(join(inputs, 'libavcodec.so.61'), 'test-libavcodec.so.61\n', 0o644);
+await put(join(inputs, 'libavutil.so.59'), 'test-libavutil.so.59\n', 0o644);
+await put(join(inputs, 'COPYING.LGPLv2.1'), 'GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n', 0o644);
+await put(join(inputs, 'FFMPEG-NOTICE.txt'), 'FFmpeg 7.1.6 notice\n', 0o644);
 await copyFile(worker, join(inputs, 'chariox-app-wasm-worker'));
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 await put(join(inputs, 'signing-key.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), 0o600);
@@ -25,6 +29,8 @@ const packaged = JSON.parse(execFileSync('node', [join(sourceRoot, 'scripts/pack
   '--enrollment-observer', join(inputs, 'chariox-managed-bootstrap'), '--bootstrap-unit', join(inputs, 'chariox-managed-bootstrap'),
   '--kernel', join(inputs, 'chariox-kernel'), '--bootstrap', join(inputs, 'chariox-managed-bootstrap'),
   '--worker', join(inputs, 'chariox-app-wasm-worker'), '--relay', join(inputs, 'chariox-relay'),
+  '--avcodec', join(inputs, 'libavcodec.so.61'), '--avutil', join(inputs, 'libavutil.so.59'),
+  '--ffmpeg-license', join(inputs, 'COPYING.LGPLv2.1'), '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
   '--signing-key', join(inputs, 'signing-key.pem'), '--source', source, '--output', output], { encoding: 'utf8' }));
 const image = join(root, 'image');
 await put(join(image, 'etc/chariox/boot/release-public-key'), publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64'), 0o644);

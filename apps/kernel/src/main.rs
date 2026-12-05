@@ -54,8 +54,8 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
         }
         if arg == "--display-native-codec-probe" {
             println!(
-                "MP-08/MP-10: native decoder {}",
-                chariox_kernel::display_native::codec_decoder_library()
+                "MP-08/MP-10: native codec {}",
+                chariox_kernel::display_native::codec_probe_report()
             );
         }
         return Ok(());

@@ -19,6 +19,11 @@ export const bootArtifacts = new Map([
   ['chariox-managed-bootstrap.service', '/etc/systemd/system/chariox-managed-bootstrap.service'],
   // The kernel opens its WASM App worker beside its own executable (WasmRuntime::beside_kernel).
   ['chariox-app-wasm-worker', '/usr/local/bin/chariox-app-wasm-worker'],
+  // The kernel loads its pinned FFmpeg decoder libraries from <prefix>/lib/chariox/display-codecs/.
+  ['libavcodec.so.61', '/usr/local/lib/chariox/display-codecs/libavcodec.so.61'],
+  ['libavutil.so.59', '/usr/local/lib/chariox/display-codecs/libavutil.so.59'],
+  ['COPYING.LGPLv2.1', '/usr/local/lib/chariox/display-codecs/COPYING.LGPLv2.1'],
+  ['FFMPEG-NOTICE.txt', '/usr/local/lib/chariox/display-codecs/FFMPEG-NOTICE.txt'],
   ['chariox-build-attestation', '/usr/lib/chariox/build-attestation.json'],
   ['chariox-build-attestation-signature', '/usr/lib/chariox/build-attestation.sig'],
   ['chariox-builder-public-key', '/usr/lib/chariox/builder-public-key'],

@@ -46,6 +46,6 @@ export async function prepareNativeCodecEnvironment({worker,environment=process.
   const codec=await setup;
   return codec?{...environment,CHARIOX_BROWSER_DISPLAY_OPENH264:codec}:environment;
  }catch{
-  throw Object.assign(Error('MP-08/MP-10: native browser display codec setup failed; check network access and the compatible FFmpeg ABI, then retry'),{nativeStage:'native_codec_unavailable'});
+  throw Object.assign(Error('MP-08/MP-10: native browser display codec setup failed; check bundled release codec libraries and network access for Cisco OpenH264, then retry'),{nativeStage:'native_codec_unavailable'});
  }
 }

@@ -47,3 +47,19 @@ test('MP-11 cancel queued/running native target actions through the existing con
  const end=Date.now()+1000;while(!text.includes('"accepted":true')&&Date.now()<end)await new Promise(resolve=>setTimeout(resolve,10));
  assert.match(text,/"accepted":true/);input.end();await run;assert.equal(applied,0);
 });
+test('MP-11 Room slice binding forwards CHARIOX_BROWSER_DISPLAY_CODEC_DIR',()=>{
+ const prevUid=process.getuid;
+ const prevSliceId=process.env.CHARIOX_SLICE_ID;
+ const prevCodecDir=process.env.CHARIOX_BROWSER_DISPLAY_CODEC_DIR;
+ try {
+  process.getuid=()=>1001;
+  process.env.CHARIOX_SLICE_ID='slice-codec-env-test';
+  process.env.CHARIOX_BROWSER_DISPLAY_CODEC_DIR='/opt/chariox-slice/lib/chariox/display-codecs';
+  const native=new RoomNativeAccessibility();
+  assert.equal(native.surface.environment.CHARIOX_BROWSER_DISPLAY_CODEC_DIR,'/opt/chariox-slice/lib/chariox/display-codecs');
+ } finally {
+  process.getuid=prevUid;
+  if(prevSliceId===undefined)delete process.env.CHARIOX_SLICE_ID;else process.env.CHARIOX_SLICE_ID=prevSliceId;
+  if(prevCodecDir===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_CODEC_DIR;else process.env.CHARIOX_BROWSER_DISPLAY_CODEC_DIR=prevCodecDir;
+ }
+});

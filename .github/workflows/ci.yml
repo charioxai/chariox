@@ -255,7 +255,13 @@ jobs:
 
       - name: Install native display build dependencies
         # Clippy builds --all-features, which compiles the native-display C sources.
-        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libavcodec-dev libavutil-dev libyuv-dev libwebp-dev
+        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm xz-utils
+
+      - name: Build pinned LGPL FFmpeg display codec libraries
+        run: |
+          bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
+          echo "CHARIOX_NATIVE_DISPLAY_INCLUDE=$RUNNER_TEMP/display-codecs/include:/usr/include" >> "$GITHUB_ENV"
+          echo "CHARIOX_BROWSER_DISPLAY_CODEC_DIR=$RUNNER_TEMP/display-codecs/lib" >> "$GITHUB_ENV"
 
       - name: Allow unprivileged user namespaces for Bubblewrap
         # Ubuntu 24.04 runners set kernel.apparmor_restrict_unprivileged_userns=1, which blocks
@@ -287,7 +293,6 @@ jobs:
           node --test scripts/clippy-changed-lines-gate.test.mjs
           node scripts/clippy-changed-lines-gate.mjs
         env:
-          CHARIOX_NATIVE_DISPLAY_INCLUDE: /usr/include
           CHARIOX_NATIVE_DISPLAY_LIB: /usr/lib/x86_64-linux-gnu
 
       - name: Install official provider test harnesses
@@ -322,5 +327,4 @@ jobs:
         env:
           CHARIOX_BROWSER_DISPLAY_SOFTWARE: '1'
           CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER: libx264
-          CHARIOX_NATIVE_DISPLAY_INCLUDE: /usr/include
           CHARIOX_NATIVE_DISPLAY_LIB: /usr/lib/x86_64-linux-gnu

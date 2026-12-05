@@ -43,15 +43,23 @@ const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 // A release kernel opens its WASM App worker only beside itself (WasmRuntime::beside_kernel).
 const rustBinaries = ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker'];
+const linuxDisplayCodecs = [
+  'chariox/display-codecs/libavcodec.so.61',
+  'chariox/display-codecs/libavutil.so.59',
+  'chariox/display-codecs/COPYING.LGPLv2.1',
+  'chariox/display-codecs/FFMPEG-NOTICE.txt',
+];
 export const PLATFORMS = {
   'linux-x64': {
     bin: ['chariox', ...rustBinaries],
     libexec: [],
+    lib: linuxDisplayCodecs,
     linuxInstaller: true,
   },
   'darwin-arm64': {
     bin: ['chariox', ...rustBinaries],
     libexec: [],
+    lib: [],
     linuxInstaller: false,
   },
 };
@@ -152,6 +160,7 @@ function modeOf(path, sourceMode) {
   // to the kernel user before WasmRuntime::open will execute it.
   if (path === 'bin/chariox-app-wasm-worker') return 0o555;
   if (path.startsWith('bin/') || path.startsWith('libexec/') || path === 'install.sh') return 0o755;
+  if (path.startsWith('lib/')) return 0o644;
   return sourceMode & 0o111 ? 0o755 : 0o644;
 }
 
@@ -188,14 +197,19 @@ export async function assemble(options) {
   if (await lstat(output).then(() => true, () => false)) fail(`${output} already exists`);
   const sourceRoot = resolve(options.sourceRoot ?? repositoryRoot);
 
-  // --executables has the bundle's bin/ and libexec/ layout, the layout the macOS
+  // --executables has the bundle's bin/, libexec/ and lib/ layout, the layout the macOS
   // signing tool keeps, so its receipt names the same paths.
   const executables = resolve(options.executables ?? fail('--executables is required'));
   const setup = await lstat(join(executables, "bin/chariox-setup")).then(() => ["bin/chariox-setup"], error => error.code === "ENOENT" ? [] : Promise.reject(error));
-  const inputs = [...platform.bin.map(name => `bin/${name}`), ...setup, ...platform.libexec.map(name => `libexec/${name}`)]
+  const executableInputs = [...platform.bin.map(name => `bin/${name}`), ...setup, ...platform.libexec.map(name => `libexec/${name}`)]
     .map(path => [join(executables, path), path]);
-  for (const [source, path] of inputs) {
+  const libraryInputs = platform.lib.map(name => `lib/${name}`).map(path => [join(executables, path), path]);
+  const inputs = [...executableInputs, ...libraryInputs];
+  for (const [source, path] of executableInputs) {
     if (!((await regularFile(source, path)).mode & 0o100)) fail(`${path} is not executable: ${source}`);
+  }
+  for (const [source, path] of libraryInputs) {
+    await regularFile(source, path);
   }
   const unexpected = (await files(executables)).filter(path => !inputs.some(([, expected]) => expected === path));
   if (unexpected.length) fail(`--executables has files a ${options.platform} bundle does not ship: ${unexpected.join(', ')}`);
