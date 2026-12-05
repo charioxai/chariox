@@ -133,6 +133,7 @@ test("MP-08/MP-10/MP-11 current kernel admission refusals retain recovery action
     for (const message of [
       "Claude is signed out. Choose Sign in in Provider Accounts, then try again.",
       "claude account `x`: not authenticated; choose Sign in for this account in Provider Accounts, then retry",
+      "claude account `work:prod`: not authenticated; choose Sign in for this account in Provider Accounts, then retry",
     ]) {
       controller.show(message)
       await h.renderOnce()
@@ -142,7 +143,36 @@ test("MP-08/MP-10/MP-11 current kernel admission refusals retain recovery action
       await new Promise(resolve => setTimeout(resolve, 10))
     }
     assert.equal(retries, 4)
-    controller.show("unrelated prompt rejection")
-    assert.equal(controller.ownsInput(), false)
+    for (const ignored of [
+      "unrelated prompt rejection",
+      "Terminal is signed out. Run chariox cloud login first.",
+      "Terminal is signed out. Run /cloud login.",
+    ]) {
+      controller.show(ignored)
+      assert.equal(controller.ownsInput(), false, ignored)
+    }
+  } finally {controller.close();h.renderer.destroy()}
+})
+
+test("provider account recovery ignores non-provider sign-out notices and matches plain provider refusals", async () => {
+  const h = await createTestRenderer({width:100,height:40,useThread:false})
+  const box = new BoxRenderable(h.renderer, {position:"absolute",left:0,top:0})
+  h.renderer.root.add(box)
+  const controller = createProviderAccountRecoveryController({renderer:h.renderer,dimensions:()=>({width:100,height:40}),actions:()=>[
+    {label:"Open Provider Accounts",run(){}},{label:"Switch account",run(){}},{label:"Retry",run(){}},
+  ]})
+  try {
+    controller.assignBox(box)
+    for (const ignored of [
+      "Terminal is signed out. Run chariox cloud login first.",
+      "Terminal is signed out. Run /cloud login.",
+    ]) {
+      controller.show(ignored)
+      assert.equal(controller.ownsInput(), false, ignored)
+    }
+    controller.show("Claude is signed out. Choose Sign in in Provider Accounts, then try again.")
+    await h.renderOnce()
+    assert.equal(controller.ownsInput(), true)
+    assert.match(h.captureCharFrame(), /Open Provider Accounts/)
   } finally {controller.close();h.renderer.destroy()}
 })
