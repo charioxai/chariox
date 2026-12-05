@@ -517,7 +517,14 @@ impl KernelRuntimeState {
                         .agent_store
                         .set_agent_state(agent_id, crate::agent::AgentState::Error)?;
                 }
-                (completed, owned.clear_prompt_activity(provider_run.id()))
+                let released_claim = owned.clear_prompt_activity(provider_run.id());
+                if failed {
+                    // Refresh the cached session projection after marking the agent Error so
+                    // pre-lane reads like ListAgents do not observe the pre-error state
+                    // published by `end_turn`.
+                    let _ = owned.session_snapshot(session_id);
+                }
+                (completed, released_claim)
             }
             Err(error) => {
                 let Some(held) = owned

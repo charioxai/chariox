@@ -55,6 +55,214 @@ async fn settled_session_state_hides_foreign_activity_for_private_collaborators(
 }
 
 #[tokio::test]
+async fn private_collaborator_hides_foreign_live_activity_in_session_state_and_list_agents_and_preserves_counts(
+) {
+    for level in [
+        crate::session::CollaborationLevel::Private,
+        crate::session::CollaborationLevel::Transparent,
+    ] {
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+        let (session, owner) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new("workspace", "worktree"))
+            .unwrap();
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "private-check-client",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        let foreign = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_owner_user_id("foreign-owner"),
+            )
+            .unwrap();
+        let prompt = crate::session::PromptQueueItem::new(
+            app.sessions_mut().reserve_prompt_id(),
+            attachment.id(),
+            foreign.id(),
+            "foreign running work",
+            crate::session::PromptStatus::Queued,
+        );
+        let crate::session::PromptSubmissionOutcome::Started { .. } = app
+            .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+            .unwrap()
+        else {
+            panic!("foreign prompt should start");
+        };
+        let mut wire =
+            serde_json::to_value(app.sessions().get_session(session.id()).unwrap()).unwrap();
+        wire["members"][0]["collaboration_level"] = serde_json::to_value(level).unwrap();
+        app.sessions_mut()
+            .restore_session(serde_json::from_value(wire).unwrap());
+        let session_id = session.id().to_string();
+        let foreign_id = foreign.id().to_string();
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
+
+        // 1. Pre-lane GetSessionState (`projected_session_state_response` + `redact_response_for_user`)
+        // preserves collaboration_agent_counts and redacts Private foreign live activity.
+        assert!(
+            !router
+                .provider_launch_pending
+                .has_unsettled_launch(
+                    &session_id,
+                    &router.session_projection,
+                    &router.provider_run_projection,
+                )
+                .await,
+            "pre-lane GetSessionState must take the projected path"
+        );
+        let pre_lane_request = LocalDaemonRequest::GetSessionState(GetSessionStateRequest {
+            session_id: session_id.clone(),
+        });
+        let pre_lane_command = KernelCommand::from_local_request(
+            "pre-lane-state-redaction",
+            None,
+            None,
+            &pre_lane_request,
+        );
+        let LocalDaemonResponse::SessionState {
+            session: direct_session,
+            agent_activity: direct_activity,
+            ..
+        } = router
+            .dispatch(pre_lane_command, pre_lane_request)
+            .await
+            .unwrap()
+        else {
+            panic!("expected pre-lane SessionState");
+        };
+        let counts = direct_session
+            .collaboration_agent_counts()
+            .expect("projected_session_state_response must preserve collaboration_agent_counts");
+        assert_eq!(counts.owned_agent_count, 1);
+        assert_eq!(counts.other_user_agent_count, 1);
+        assert_eq!(counts.total_agent_count, 2);
+        let direct_foreign = direct_session
+            .agents()
+            .iter()
+            .find(|agent| agent.id() == foreign_id)
+            .expect("foreign agent present in roster");
+        assert_eq!(
+            direct_foreign.visible_in_freeform(),
+            level.can_view_agent_trace()
+        );
+        assert_eq!(
+            direct_activity.contains_key(&foreign_id),
+            level.can_view_agent_trace()
+        );
+        if level == crate::session::CollaborationLevel::Private {
+            assert_eq!(direct_foreign.state(), crate::agent::AgentState::Idle);
+            assert!(!direct_foreign.is_processing());
+        } else {
+            assert_eq!(direct_foreign.state(), crate::agent::AgentState::Working);
+            assert!(direct_foreign.is_processing());
+        }
+
+        // 2. Pre-lane ListAgents must redact Private foreign live activity.
+        let list_request = LocalDaemonRequest::ListAgents(ListAgentsRequest {
+            session_id: session_id.clone(),
+        });
+        let list_command =
+            KernelCommand::from_local_request("pre-lane-list-redaction", None, None, &list_request);
+        let LocalDaemonResponse::AgentsListed { agents } =
+            router.dispatch(list_command, list_request).await.unwrap()
+        else {
+            panic!("expected AgentsListed");
+        };
+        let listed_foreign = agents
+            .iter()
+            .find(|agent| agent.id() == foreign_id)
+            .expect("foreign handle listed");
+        assert_eq!(
+            listed_foreign.visible_in_freeform(),
+            level.can_view_agent_trace()
+        );
+        if level == crate::session::CollaborationLevel::Private {
+            assert_eq!(listed_foreign.state(), crate::agent::AgentState::Idle);
+            assert!(!listed_foreign.is_processing());
+        } else {
+            assert_eq!(listed_foreign.state(), crate::agent::AgentState::Working);
+            assert!(listed_foreign.is_processing());
+        }
+
+        // 3. Fallback GetSessionState (unsettled Starting launch) must also redact Private foreign live activity.
+        let starting_run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            format!("starting-private-run-{level:?}"),
+            session_id.clone(),
+            Some(owner.id().to_string()),
+            "dev-stub".to_string(),
+        );
+        {
+            let guard = app.lock().await;
+            guard
+                .sessions_mut()
+                .set_active_provider_run(&session_id, Some(starting_run.id().to_string()))
+                .unwrap();
+        }
+        router.provider_run_projection.update(starting_run);
+        router
+            .runtime_state
+            .session_for_state_read(&session_id)
+            .unwrap();
+        router
+            .provider_launch_pending
+            .insert_for_tests(session_id.clone())
+            .await;
+        assert!(
+            router
+                .provider_launch_pending
+                .has_unsettled_launch(
+                    &session_id,
+                    &router.session_projection,
+                    &router.provider_run_projection,
+                )
+                .await,
+            "fallback GetSessionState must take the unsettled launch path"
+        );
+        let state_request = LocalDaemonRequest::GetSessionState(GetSessionStateRequest {
+            session_id: session_id.clone(),
+        });
+        let state_command = KernelCommand::from_local_request(
+            "fallback-state-redaction",
+            None,
+            None,
+            &state_request,
+        );
+        let LocalDaemonResponse::SessionState {
+            session: fallback_session,
+            agent_activity: fallback_activity,
+            ..
+        } = router.dispatch(state_command, state_request).await.unwrap()
+        else {
+            panic!("expected fallback SessionState");
+        };
+        let fallback_foreign = fallback_session
+            .agents()
+            .iter()
+            .find(|agent| agent.id() == foreign_id)
+            .expect("foreign handle in fallback SessionState");
+        assert_eq!(
+            fallback_foreign.visible_in_freeform(),
+            level.can_view_agent_trace()
+        );
+        assert_eq!(
+            fallback_activity.contains_key(&foreign_id),
+            level.can_view_agent_trace()
+        );
+        if level == crate::session::CollaborationLevel::Private {
+            assert_eq!(fallback_foreign.state(), crate::agent::AgentState::Idle);
+            assert!(!fallback_foreign.is_processing());
+        } else {
+            assert_eq!(fallback_foreign.state(), crate::agent::AgentState::Working);
+            assert!(fallback_foreign.is_processing());
+        }
+    }
+}
+
+#[tokio::test]
 async fn list_sessions_uses_warmed_projection_without_app_lock() {
     let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
     let (session, _agent) = crate::app::KernelSessionService::new(&mut app)

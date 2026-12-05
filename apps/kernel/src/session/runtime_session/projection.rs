@@ -74,7 +74,11 @@ pub(super) fn redacted_for_user(mut session: RuntimeSession, user_id: &str) -> R
                         agent
                     } else {
                         let mut agent = agent.redacted_parameters();
-                        agent.set_visible_in_freeform(visible_agent_ids.contains(agent.id()));
+                        let visible = visible_agent_ids.contains(agent.id());
+                        agent.set_visible_in_freeform(visible);
+                        if !visible {
+                            agent.apply_projected_activity(crate::agent::AgentState::Idle, false);
+                        }
                         agent
                     }
                 })

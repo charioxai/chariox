@@ -2099,3 +2099,245 @@ fn running_turn_and_crash_continue_report_working_in_list_agents_and_session_age
         assert_eq!(finished_inspected["has_active_prompt"], false);
     });
 }
+
+#[test]
+fn fallback_get_session_state_does_not_pollute_projection_store_or_bump_change_sequence() {
+    run_agent_message_test_with_large_stack("row-103-fallback-projection", || async {
+        let worktree = crate::test_support::TestWorktree::new("row-103-fallback-projection");
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+        let (session, worker) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        let session_id = session.id().to_string();
+        let worker_id = worker.id().to_string();
+        start_agent_message_sender_turn(&mut app, &session_id, &worker_id);
+        let starting_run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "starting-fallback-run",
+            session_id.clone(),
+            Some(worker_id.clone()),
+            "dev-stub".to_string(),
+        );
+        app.sessions_mut()
+            .set_active_provider_run(&session_id, Some(starting_run.id().to_string()))
+            .expect("active provider run should update");
+
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        router.provider_run_projection.update(starting_run);
+
+        // Warm raw projection snapshot (worker is Focused and !is_processing in agent_store).
+        router
+            .runtime_state
+            .session_for_state_read(&session_id)
+            .expect("session snapshot should warm projection");
+        let cached_before = router
+            .session_projection
+            .get(&session_id)
+            .expect("projection should hold session");
+        let cached_worker_before = cached_before
+            .agents()
+            .iter()
+            .find(|agent| agent.id() == worker_id)
+            .expect("worker in projection");
+        assert_eq!(
+            cached_worker_before.state(),
+            crate::agent::AgentState::Focused,
+            "raw cached worker should remain Focused"
+        );
+        assert!(!cached_worker_before.is_processing());
+        let stored_last_activity = cached_worker_before.last_activity_at_ms();
+        let seq_before = router.session_projection.change_sequence();
+
+        // Force fallback GetSessionState path via unsettled Starting launch and advance wall clock.
+        router
+            .provider_launch_pending
+            .insert_for_tests(session_id.clone())
+            .await;
+        assert!(
+            router
+                .provider_launch_pending
+                .has_unsettled_launch(
+                    &session_id,
+                    &router.session_projection,
+                    &router.provider_run_projection,
+                )
+                .await,
+            "fallback GetSessionState must see an unsettled Starting launch"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        let state_req = LocalDaemonRequest::GetSessionState(GetSessionStateRequest {
+            session_id: session_id.clone(),
+        });
+        let state_cmd =
+            KernelCommand::from_local_request("cmd-fallback-state", None, None, &state_req);
+        let LocalDaemonResponse::SessionState {
+            session: resp_session,
+            agent_activity_revision,
+            ..
+        } = router
+            .dispatch(state_cmd, state_req)
+            .await
+            .expect("fallback GetSessionState should succeed")
+        else {
+            panic!("expected SessionState");
+        };
+        let resp_worker = resp_session
+            .agents()
+            .iter()
+            .find(|agent| agent.id() == worker_id)
+            .expect("worker in fallback response");
+        assert_eq!(resp_worker.state(), crate::agent::AgentState::Working);
+        assert!(resp_worker.is_processing());
+        assert_eq!(
+            resp_worker.last_activity_at_ms(),
+            stored_last_activity,
+            "read-only GetSessionState must not clobber last_activity_at_ms"
+        );
+        assert_eq!(
+            router.session_projection.change_sequence(),
+            seq_before,
+            "fallback GetSessionState must not bump session_projection change_sequence"
+        );
+        assert_eq!(agent_activity_revision, seq_before);
+        let cached_after = router
+            .session_projection
+            .get(&session_id)
+            .expect("projection should still hold session");
+        let cached_worker_after = cached_after
+            .agents()
+            .iter()
+            .find(|agent| agent.id() == worker_id)
+            .expect("worker in projection after read");
+        assert_eq!(
+            cached_worker_after.state(),
+            crate::agent::AgentState::Focused,
+            "fallback GetSessionState must not overwrite cached AgentState::Focused"
+        );
+        assert!(!cached_worker_after.is_processing());
+    });
+}
+
+#[test]
+fn meta_and_room_session_overview_project_running_worker_state() {
+    run_agent_message_test_with_large_stack("row-103-overview-projection", || async {
+        for room_agent_tools in [false, true] {
+            let worktree = crate::test_support::TestWorktree::new(if room_agent_tools {
+                "row-103-overview-room"
+            } else {
+                "row-103-overview-meta"
+            });
+            let mut config = DaemonConfig::for_tests();
+            config.room_agent_tools = room_agent_tools;
+            let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+            let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(worktree.session_request())
+                .expect("session should be created");
+            let attachment = crate::app::KernelSessionService::new(&mut app)
+                .attach(crate::attachment::AttachRequest::new(
+                    session.id(),
+                    "client-overview-proj",
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ))
+                .expect("client should attach");
+            let worker = spawn_test_agent(&mut app, session.id(), "worker-103", "dev-stub");
+            let meta = spawn_test_agent(&mut app, session.id(), "meta-103", "dev-stub");
+            let meta = app
+                .agents_mut()
+                .activate_agent_meta_mode(meta.id(), None)
+                .expect("meta mode should activate");
+            if !room_agent_tools {
+                app.agents_mut()
+                    .set_parent_agent(worker.id(), Some(crate::agent::AgentRef::local(meta.id())))
+                    .expect("worker parent should update");
+            }
+            let meta_run = launch_test_provider(
+                &mut app,
+                session.id(),
+                meta.id(),
+                "dev-stub",
+                "dev-stub",
+                "meta-model",
+            );
+            let _worker_run = launch_test_provider(
+                &mut app,
+                session.id(),
+                worker.id(),
+                "dev-stub",
+                "dev-stub",
+                "worker-model",
+            );
+            let meta_token = meta_run
+                .runtime_mcp_auth_token()
+                .expect("meta auth token")
+                .to_string();
+            let session_id = session.id().to_string();
+            let worker_id = worker.id().to_string();
+            let attachment_id = attachment.id().to_string();
+
+            let app = Arc::new(Mutex::new(app));
+            let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+            let submit_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                session_id: session_id.clone(),
+                attachment_id,
+                target_agent_id: Some(worker_id.clone()),
+                prompt: "running worker task\n".to_string(),
+                attachments: Vec::new(),
+            });
+            let submit_cmd =
+                KernelCommand::from_local_request("cmd-overview-submit", None, None, &submit_req);
+            router
+                .dispatch(submit_cmd, submit_req)
+                .await
+                .expect("worker prompt should start");
+
+            let overview = router
+                .runtime_state
+                .dispatch_authenticated_runtime_tool_call(
+                    &meta_token,
+                    "chariox_meta_session_overview",
+                    serde_json::json!({
+                        "include_workflows": false,
+                        "include_events": false
+                    }),
+                )
+                .await
+                .expect("session overview should dispatch");
+            assert!(overview.ok, "{:?}", overview.payload);
+
+            if room_agent_tools {
+                let worker_row = overview
+                    .payload
+                    .pointer("/agents")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|rows| rows.iter().find(|row| row["id"] == worker_id))
+                    .expect("worker in room_session_overview agents");
+                assert_eq!(
+                    worker_row["state"], "Working",
+                    "room_session_overview must project Working state for running worker: {worker_row}"
+                );
+            } else {
+                let owned_row = overview
+                    .payload
+                    .pointer("/agents/owned")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|rows| rows.iter().find(|row| row["id"] == worker_id))
+                    .expect("worker in meta_session_overview owned agents");
+                assert_eq!(
+                    owned_row["state"], "Working",
+                    "meta_session_overview owned_agent_refs must project Working state: {owned_row}"
+                );
+                let active_row = overview
+                    .payload
+                    .pointer("/completion_recommendation/active_owned_workers")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|rows| rows.iter().find(|row| row["id"] == worker_id))
+                    .expect("worker in completion_recommendation.active_owned_workers");
+                assert_eq!(
+                    active_row["state"], "Working",
+                    "meta_completion_recommendation active_owned_workers must project Working state: {active_row}"
+                );
+            }
+        }
+    });
+}

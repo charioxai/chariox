@@ -17,11 +17,12 @@ impl KernelRuntimeState {
         let include_events = args.include_events.unwrap_or(true);
         let session = self.meta_coherent_session_snapshot(session, agent)?;
         let session_agents = self.owned.agent_store.get_session_agents(session.id());
-        let owned_agents = session_agents
+        let mut owned_agents = session_agents
             .iter()
             .filter(|candidate| {
                 !candidate.is_metaagent() && candidate.parent_agent_id() == Some(agent.id())
             })
+            .cloned()
             .collect::<Vec<_>>();
         let pending_interactions = session
             .active_interactions()
@@ -67,14 +68,19 @@ impl KernelRuntimeState {
             &mut projected_metaagent,
             agent_activity.get(agent.id()),
         );
+        for owned in &mut owned_agents {
+            let activity = agent_activity.get(owned.id());
+            crate::runtime::projection::apply_runtime_activity_to_agent(owned, activity);
+        }
         let owned_agent_refs = owned_agents
             .iter()
-            .map(|agent| meta_owned_agent_ref_json(agent))
+            .map(meta_owned_agent_ref_json)
             .collect::<Vec<_>>();
+        let owned_agent_slices = owned_agents.iter().collect::<Vec<_>>();
         let completion_recommendation = meta_completion_recommendation(
             &session,
             agent,
-            &owned_agents,
+            &owned_agent_slices,
             &owned_workflow_runs,
             pending_interactions.len(),
             &agent_activity,
@@ -487,12 +493,18 @@ fn meta_completion_recommendation(
 ) -> serde_json::Value {
     let active_owned_workers = owned_agents
         .iter()
-        .filter(|agent| {
-            agent_activity
-                .get(agent.id())
-                .is_some_and(|activity| activity.busy)
+        .filter_map(|agent| {
+            let activity = agent_activity.get(agent.id())?;
+            if !activity.busy {
+                return None;
+            }
+            let mut projected = (*agent).clone();
+            crate::runtime::projection::apply_runtime_activity_to_agent(
+                &mut projected,
+                Some(activity),
+            );
+            Some(meta_owned_agent_ref_json(&projected))
         })
-        .map(|agent| meta_owned_agent_ref_json(agent))
         .collect::<Vec<_>>();
     let active_workflow_runs = owned_workflow_runs
         .iter()
@@ -621,13 +633,11 @@ mod tests {
             meta_completion_recommendation(&session, &metaagent, &[&worker], &[], 0, &activity);
 
         assert_eq!(recommendation["kind"], "should_wait");
-        assert_eq!(
-            recommendation["active_owned_workers"]
-                .as_array()
-                .expect("active workers should be an array")
-                .len(),
-            1
-        );
+        let active_workers = recommendation["active_owned_workers"]
+            .as_array()
+            .expect("active workers should be an array");
+        assert_eq!(active_workers.len(), 1);
+        assert_eq!(active_workers[0]["state"], "Working");
     }
 
     fn meta_session() -> crate::session::RuntimeSession {

@@ -8,6 +8,7 @@ use crate::local::{
 };
 use crate::runtime::projection::{ProviderRunProjectionStore, SessionStateProjectionStore};
 use crate::runtime::provider_launch_executor::ProviderLaunchPendingTracker;
+use crate::runtime::session_projection_refresh::redact_agent_activity_for_session;
 use crate::runtime::state::KernelRuntimeState;
 use crate::runtime::workflow_projection::{projected_resolve_workflow, projected_workflow_id};
 use crate::session::{EnvironmentError, RuntimeSession};
@@ -57,12 +58,7 @@ pub(crate) fn projected_session_state_response(
         caller_user_id,
         Some(runtime_state.durable_state_store()),
     )?;
-    let mut projected_agents = session.agents().to_vec();
-    crate::runtime::projection::apply_runtime_activity_to_agents(
-        &mut projected_agents,
-        &agent_activity,
-    );
-    session.set_agents(projected_agents);
+    session.apply_projected_agent_activity(&agent_activity);
     // Return unredacted session state here; `dispatch_pre_lane` applies the single
     // authoritative `redact_response_for_user` pass so sub-agent processes and jobs
     // are filtered against the full agent roster before sub-agents are stripped.
@@ -344,6 +340,7 @@ pub(crate) fn projected_session_inspection_response(
                 };
             let activity = runtime_state.agent_activity_status_for_session(&session);
             let session = session.redacted_for_user(caller_user_id);
+            let activity = redact_agent_activity_for_session(activity, &session, caller_user_id);
             let mut agents: Vec<_> = session
                 .agents()
                 .iter()
