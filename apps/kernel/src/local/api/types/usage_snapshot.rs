@@ -17,6 +17,26 @@ pub enum UsageUnitKind {
     Credit,
 }
 
+/// One agent's attributed share of an account's usage window (Settings > Accounts breakdown, row 536).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountAgentUsageShare {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_alias: Option<String>,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
+    /// Share of attributed account usage across agents in the window (0..=100, sums to 100).
+    pub share_percent: f64,
+    /// Attributed percentage points of the subscription window meter (sums to the account's window use).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_nanodollars: Option<String>,
+    pub total_tokens: u64,
+    pub tokens_per_hour: u64,
+}
+
 /// Aggregated usage and burn rate for a provider account (Settings > Accounts).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountUsageSummary {
@@ -38,6 +58,8 @@ pub struct AccountUsageSummary {
     pub total_tokens: u64,
     pub tokens_per_hour: u64,
     pub rate_window_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_agents: Vec<AccountAgentUsageShare>,
 }
 
 /// Usage references contain safe account identity, never profile locations or credentials.

@@ -73,6 +73,14 @@ pub(crate) async fn execute_provider_account_request(
                     &samples,
                     now_ms,
                 );
+                if let Some(summary) = account.summary.as_mut() {
+                    for entry in &mut summary.top_agents {
+                        let (session_alias, agent_label) = runtime_for_checks
+                            .usage_agent_and_session_labels(&entry.session_id, &entry.agent_id);
+                        entry.session_alias = session_alias;
+                        entry.agent_label = agent_label;
+                    }
+                }
             }
             Ok(LocalDaemonResponse::ProviderUsageSnapshot { accounts })
         }

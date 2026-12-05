@@ -722,6 +722,11 @@ fn row534_subscription_agent_and_account_summary_report_percent_burn_rate_and_to
     assert_eq!(acct["summary"]["used_percent"], 18.0);
     assert!(acct["summary"]["percent_per_hour"].as_f64().unwrap() >= 15.0);
     assert_eq!(acct["summary"]["total_tokens"], 44_000);
+    let top_agents = acct["summary"]["top_agents"].as_array().unwrap();
+    assert_eq!(top_agents.len(), 1);
+    assert_eq!(top_agents[0]["agent_id"], agent.id());
+    assert_eq!(top_agents[0]["share_percent"], 100.0);
+    assert_eq!(top_agents[0]["window_percent"], 8.0);
 }
 
 #[test]
@@ -1041,4 +1046,150 @@ fn row534_account_usage_samples_isolate_provider_and_owner_with_same_profile_id(
         assert_eq!(b_claude.len(), 1);
         assert_eq!(b_claude[0].used_percent, Some(88.0));
     });
+}
+
+#[test]
+fn row536_three_active_agents_provider_usage_snapshot_lists_top_agents_with_labels_and_sum() {
+    use crate::account_profile::{
+        ProviderAccountUsageAvailability, ProviderAccountUsageMeter, ProviderAccountUsageMeterKind,
+        ProviderAccountUsageMeterScope, ProviderAccountUsageMeterState,
+        ProviderAccountUsageSnapshot,
+    };
+    use crate::provider::{ModelTokenCounts, ModelTurnUsage};
+
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("usage-row536-top-agents");
+    let harness = LocalRouterTestHarness::new();
+    let now = crate::session::unix_epoch_ms();
+    let t0 = now.saturating_sub(30 * 60_000);
+    let resets = now + 4 * 3_600_000;
+    let profile = harness.with_app_mut(|app| {
+        let registry = app.provider_account_profile_registry();
+        let profile = registry
+            .create_managed(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                "Shared Pro",
+            )
+            .unwrap();
+        let make = |pct: f64, at: u64| ProviderAccountUsageSnapshot {
+            profile_id: profile.profile_id.clone(),
+            provider: "claude".into(),
+            availability: ProviderAccountUsageAvailability::Available,
+            meters: vec![ProviderAccountUsageMeter {
+                meter_id: "session_5h".into(),
+                label: "5-hour window".into(),
+                service_id: None,
+                kind: ProviderAccountUsageMeterKind::RollingLimit,
+                scope: ProviderAccountUsageMeterScope::Account,
+                used_percent: Some(pct),
+                used: None,
+                remaining: None,
+                total: None,
+                unit: Some("percent".into()),
+                window_duration_minutes: Some(300),
+                resets_at_ms: Some(resets),
+                state: ProviderAccountUsageMeterState::Healthy,
+                source: "claude.native_usage".into(),
+                observed_at_ms: at,
+            }],
+            observed_at_ms: Some(at),
+            source: "claude.native_usage".into(),
+            management_url: None,
+        };
+        registry
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &profile.profile_id,
+                make(10.0, t0),
+            )
+            .unwrap();
+        registry
+            .update_usage(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &profile.profile_id,
+                make(40.0, now),
+            )
+            .unwrap();
+        profile
+    });
+
+    let mut sessions = Vec::new();
+    for (alias, agent_alias, input, output) in [
+        ("RoomMid", "Builder", 30_000u64, 3_000u64),
+        ("RoomTop", "Planner", 50_000u64, 5_000u64),
+        ("RoomLow", "Reviewer", 20_000u64, 2_000u64),
+    ] {
+        let mut req = worktree.session_request();
+        req.alias = Some(alias.into());
+        let (session, agent) = match harness
+            .dispatch(LocalDaemonRequest::CreateSession(req))
+            .unwrap()
+        {
+            LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+            _ => panic!("expected session"),
+        };
+        harness
+            .dispatch(LocalDaemonRequest::AliasAgent(
+                crate::local::AliasAgentRequest {
+                    session_id: session.id().into(),
+                    agent_id: agent.id().into(),
+                    alias: agent_alias.into(),
+                },
+            ))
+            .unwrap();
+        harness.with_app_mut(|app| {
+            app.operational_history_store()
+                .save_model_usage_with_account(
+                    session.id(),
+                    agent.id(),
+                    "p1",
+                    "r1",
+                    "claude",
+                    Some(&profile.profile_id),
+                    t0 + 10 * 60_000,
+                    &[ModelTurnUsage {
+                        model: "claude-sonnet-5-5".into(),
+                        tokens: ModelTokenCounts {
+                            input_tokens: input,
+                            output_tokens: output,
+                            cached_input_tokens: 0,
+                            cache_write_input_tokens: 0,
+                        },
+                    }],
+                )
+                .unwrap();
+        });
+        sessions.push((session, agent));
+    }
+
+    let acct_resp = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::GetProviderUsageSnapshot(
+                crate::local::GetProviderUsageSnapshotRequest {},
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    let acct = acct_resp["ProviderUsageSnapshot"]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["profile_id"] == profile.profile_id)
+        .unwrap();
+    let top_agents = acct["summary"]["top_agents"].as_array().unwrap();
+    assert_eq!(top_agents.len(), 3);
+    assert_eq!(top_agents[0]["agent_label"], "Planner");
+    assert_eq!(top_agents[0]["session_alias"], "roomtop");
+    assert_eq!(top_agents[0]["share_percent"], 50.0);
+    assert_eq!(top_agents[0]["window_percent"], 15.0);
+    assert_eq!(top_agents[1]["agent_label"], "Builder");
+    assert_eq!(top_agents[1]["share_percent"], 30.0);
+    assert_eq!(top_agents[1]["window_percent"], 9.0);
+    assert_eq!(top_agents[2]["agent_label"], "Reviewer");
+    assert_eq!(top_agents[2]["share_percent"], 20.0);
+    assert_eq!(top_agents[2]["window_percent"], 6.0);
+    let _ = sessions;
 }

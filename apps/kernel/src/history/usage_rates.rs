@@ -1,9 +1,16 @@
 //! Per-agent usage attribution and per-account burn-rate calculation (row 534).
+use std::collections::BTreeMap;
+
 use crate::account_profile::{
     ProviderAccountUsageMeter, ProviderAccountUsageMeterKind, ProviderAccountUsageSnapshot,
 };
-use crate::local::{AccountUsageSummary, AgentConsumptionSummary, UsageUnitKind};
+use crate::local::{
+    AccountAgentUsageShare, AccountUsageSummary, AgentConsumptionSummary, UsageUnitKind,
+};
 use crate::provider::ModelTokenCounts;
+
+/// Maximum number of top agents returned per account breakdown (row 536).
+const MAX_ACCOUNT_TOP_AGENTS: usize = 8;
 
 /// Trailing window used for burn rates (1 hour).
 pub(crate) const RATE_WINDOW_SECS: u64 = 3_600;
@@ -101,6 +108,38 @@ fn credit_currency(usage: Option<&ProviderAccountUsageSnapshot>) -> String {
 
 fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
+}
+
+/// Rounds non-negative values to 2 decimal places via largest-remainder apportionment
+/// so the rounded entries sum cleanly to `round2(target_sum)` with no rounding drift.
+fn round2_to_target(values: &[f64], target_sum: f64) -> Vec<f64> {
+    if values.is_empty() {
+        return Vec::new();
+    }
+    let raw_sum: f64 = values.iter().copied().filter(|v| *v > 0.0).sum();
+    let target_hundredths = (target_sum.max(0.0) * 100.0).round() as i64;
+    if raw_sum <= 0.0 || target_hundredths <= 0 {
+        return vec![0.0; values.len()];
+    }
+    let scaled: Vec<f64> = values
+        .iter()
+        .map(|v| (v.max(0.0) / raw_sum) * (target_hundredths as f64))
+        .collect();
+    let mut floors: Vec<i64> = scaled.iter().map(|v| v.floor() as i64).collect();
+    let remainder = (target_hundredths - floors.iter().sum::<i64>()).max(0) as usize;
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| {
+        let frac_a = scaled[a] - (floors[a] as f64);
+        let frac_b = scaled[b] - (floors[b] as f64);
+        frac_b
+            .partial_cmp(&frac_a)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+    for idx in order.into_iter().take(remainder) {
+        floors[idx] += 1;
+    }
+    floors.into_iter().map(|v| (v as f64) / 100.0).collect()
 }
 
 fn effective_span_hours(
@@ -231,7 +270,7 @@ fn samples_in_window(
 
 /// Attributes subscription window percentage points to `(session_id, agent_id)` across
 /// observed provider meter samples and returns `(total_window_pct, recent_hour_window_pct)`.
-fn attribute_subscription_percent(
+fn attribute_subscription_percent_raw(
     session_id: &str,
     agent_id: &str,
     meter: &ProviderAccountUsageMeter,
@@ -327,7 +366,200 @@ fn attribute_subscription_percent(
     let cap = meter.used_percent.unwrap_or(100.0).clamp(0.0, 100.0);
     let capped_total = total_agent_pct.clamp(0.0, cap);
     let capped_recent = recent_agent_pct.clamp(0.0, capped_total);
-    (Some(round2(capped_total)), Some(capped_recent))
+    (Some(capped_total), Some(capped_recent))
+}
+
+fn attribute_subscription_percent(
+    session_id: &str,
+    agent_id: &str,
+    meter: &ProviderAccountUsageMeter,
+    account_turns: &[UsageTurnRecord],
+    samples: &[AccountMeterSample],
+    now_ms: u64,
+) -> (Option<f64>, Option<f64>) {
+    let (total, recent) = attribute_subscription_percent_raw(
+        session_id,
+        agent_id,
+        meter,
+        account_turns,
+        samples,
+        now_ms,
+    );
+    (total.map(round2), recent)
+}
+
+fn compute_account_top_agents_subscription(
+    meter: &ProviderAccountUsageMeter,
+    account_turns: &[UsageTurnRecord],
+    samples: &[AccountMeterSample],
+    now_ms: u64,
+) -> Vec<AccountAgentUsageShare> {
+    let (window_start_ms, window_end_ms) = current_window_bounds(meter, now_ms);
+    let mut by_agent: BTreeMap<(String, String), Vec<UsageTurnRecord>> = BTreeMap::new();
+    for turn in account_turns {
+        if turn.recorded_at_ms >= window_start_ms && turn.recorded_at_ms <= window_end_ms {
+            by_agent
+                .entry((turn.session_id.clone(), turn.agent_id.clone()))
+                .or_default()
+                .push(turn.clone());
+        }
+    }
+    if by_agent.is_empty() {
+        return Vec::new();
+    }
+    struct Candidate {
+        session_id: String,
+        agent_id: String,
+        raw_window_pct: f64,
+        total_tokens: u64,
+        tokens_per_hour: u64,
+    }
+    let mut candidates: Vec<Candidate> = by_agent
+        .into_iter()
+        .map(|((session_id, agent_id), turns)| {
+            let (raw_window_pct, _) = attribute_subscription_percent_raw(
+                &session_id,
+                &agent_id,
+                meter,
+                account_turns,
+                samples,
+                now_ms,
+            );
+            let (total_tokens, tokens_per_hour) = token_totals_and_rate(&turns, None, now_ms);
+            Candidate {
+                session_id,
+                agent_id,
+                raw_window_pct: raw_window_pct.unwrap_or(0.0).max(0.0),
+                total_tokens,
+                tokens_per_hour,
+            }
+        })
+        .collect();
+
+    let raw_pct_sum: f64 = candidates.iter().map(|c| c.raw_window_pct).sum();
+    candidates.sort_by(|a, b| {
+        b.raw_window_pct
+            .partial_cmp(&a.raw_window_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.total_tokens.cmp(&a.total_tokens))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+    });
+
+    let raw_weights: Vec<f64> = if raw_pct_sum > 0.0 {
+        candidates.iter().map(|c| c.raw_window_pct).collect()
+    } else {
+        candidates
+            .iter()
+            .map(|c| c.total_tokens.max(1) as f64)
+            .collect()
+    };
+    let share_percents = round2_to_target(&raw_weights, 100.0);
+    let window_percents = if raw_pct_sum > 0.0 {
+        round2_to_target(&raw_weights, round2(raw_pct_sum))
+            .into_iter()
+            .map(Some)
+            .collect::<Vec<_>>()
+    } else {
+        vec![None; candidates.len()]
+    };
+
+    candidates
+        .into_iter()
+        .zip(share_percents)
+        .zip(window_percents)
+        .take(MAX_ACCOUNT_TOP_AGENTS)
+        .map(
+            |((candidate, share_percent), window_percent)| AccountAgentUsageShare {
+                session_id: candidate.session_id,
+                session_alias: None,
+                agent_id: candidate.agent_id,
+                agent_label: None,
+                share_percent,
+                window_percent,
+                spend_nanodollars: None,
+                total_tokens: candidate.total_tokens,
+                tokens_per_hour: candidate.tokens_per_hour,
+            },
+        )
+        .collect()
+}
+
+fn compute_account_top_agents_credit(
+    account_turns: &[UsageTurnRecord],
+    now_ms: u64,
+) -> Vec<AccountAgentUsageShare> {
+    let mut by_agent: BTreeMap<(String, String), Vec<UsageTurnRecord>> = BTreeMap::new();
+    for turn in account_turns {
+        by_agent
+            .entry((turn.session_id.clone(), turn.agent_id.clone()))
+            .or_default()
+            .push(turn.clone());
+    }
+    if by_agent.is_empty() {
+        return Vec::new();
+    }
+    struct Candidate {
+        session_id: String,
+        agent_id: String,
+        spend_nanodollars: Option<u128>,
+        total_tokens: u64,
+        tokens_per_hour: u64,
+    }
+    let mut candidates: Vec<Candidate> = by_agent
+        .into_iter()
+        .map(|((session_id, agent_id), turns)| {
+            let (total_tokens, tokens_per_hour) = token_totals_and_rate(&turns, None, now_ms);
+            let (spend_nanodollars, _) = cost_totals_and_rate(&turns, None, now_ms);
+            Candidate {
+                session_id,
+                agent_id,
+                spend_nanodollars,
+                total_tokens,
+                tokens_per_hour,
+            }
+        })
+        .collect();
+    let all_priced = candidates
+        .iter()
+        .all(|c| c.spend_nanodollars.is_some_and(|v| v > 0));
+    candidates.sort_by(|a, b| {
+        let ord = if all_priced {
+            b.spend_nanodollars.cmp(&a.spend_nanodollars)
+        } else {
+            b.total_tokens.cmp(&a.total_tokens)
+        };
+        ord.then_with(|| b.total_tokens.cmp(&a.total_tokens))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+    });
+    let raw_weights: Vec<f64> = candidates
+        .iter()
+        .map(|c| {
+            if all_priced {
+                c.spend_nanodollars.unwrap_or(1) as f64
+            } else {
+                c.total_tokens.max(1) as f64
+            }
+        })
+        .collect();
+    let share_percents = round2_to_target(&raw_weights, 100.0);
+    candidates
+        .into_iter()
+        .zip(share_percents)
+        .take(MAX_ACCOUNT_TOP_AGENTS)
+        .map(|(candidate, share_percent)| AccountAgentUsageShare {
+            session_id: candidate.session_id,
+            session_alias: None,
+            agent_id: candidate.agent_id,
+            agent_label: None,
+            share_percent,
+            window_percent: None,
+            spend_nanodollars: candidate.spend_nanodollars.map(|v| v.to_string()),
+            total_tokens: candidate.total_tokens,
+            tokens_per_hour: candidate.tokens_per_hour,
+        })
+        .collect()
 }
 
 /// Computes aggregated usage and burn rate for one provider account (Settings > Accounts).
@@ -371,6 +603,8 @@ pub(crate) fn compute_account_summary(
             None
         };
 
+        let top_agents =
+            compute_account_top_agents_subscription(meter, account_turns, samples, now_ms);
         return Some(AccountUsageSummary {
             unit_kind: UsageUnitKind::Subscription,
             meter_id: Some(meter.meter_id.clone()),
@@ -383,6 +617,7 @@ pub(crate) fn compute_account_summary(
             total_tokens,
             tokens_per_hour,
             rate_window_secs: RATE_WINDOW_SECS,
+            top_agents,
         });
     }
 
@@ -398,6 +633,7 @@ pub(crate) fn compute_account_summary(
         return None;
     }
     let (spend_total, spend_rate) = cost_totals_and_rate(account_turns, None, now_ms);
+    let top_agents = compute_account_top_agents_credit(account_turns, now_ms);
     Some(AccountUsageSummary {
         unit_kind: UsageUnitKind::Credit,
         meter_id: None,
@@ -410,6 +646,7 @@ pub(crate) fn compute_account_summary(
         total_tokens,
         tokens_per_hour,
         rate_window_secs: RATE_WINDOW_SECS,
+        top_agents,
     })
 }
 
@@ -733,5 +970,111 @@ mod tests {
         ];
         let account = compute_account_summary(&usage, &[], &samples, now).unwrap();
         assert_eq!(account.percent_per_hour, Some(10.0));
+    }
+
+    #[test]
+    fn row536_three_active_agents_subscription_shares_add_up_to_window_use() {
+        let t0 = 1_700_000_000_000u64;
+        let now = t0 + 30 * 60_000;
+        let resets = t0 + 5 * 3_600_000;
+        let usage = sub_usage(30.0, now, resets);
+        let samples = vec![
+            AccountMeterSample {
+                meter_id: "session_5h".into(),
+                observed_at_ms: t0,
+                resets_at_ms: Some(resets),
+                window_duration_minutes: Some(300),
+                used_percent: Some(0.0),
+                used_amount: None,
+                unit: Some("percent".into()),
+            },
+            AccountMeterSample {
+                meter_id: "session_5h".into(),
+                observed_at_ms: now,
+                resets_at_ms: Some(resets),
+                window_duration_minutes: Some(300),
+                used_percent: Some(30.0),
+                used_amount: None,
+                unit: Some("percent".into()),
+            },
+        ];
+        let turns = vec![
+            turn(
+                "agent-mid",
+                t0 + 5 * 60_000,
+                30_000,
+                3_000,
+                Some(300_000_000),
+            ),
+            turn(
+                "agent-top",
+                t0 + 10 * 60_000,
+                50_000,
+                5_000,
+                Some(500_000_000),
+            ),
+            turn(
+                "agent-low",
+                t0 + 15 * 60_000,
+                20_000,
+                2_000,
+                Some(200_000_000),
+            ),
+        ];
+        let account = compute_account_summary(&usage, &turns, &samples, now).unwrap();
+        assert_eq!(account.used_percent, Some(30.0));
+        assert_eq!(account.top_agents.len(), 3);
+        assert_eq!(
+            account
+                .top_agents
+                .iter()
+                .map(|a| a.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agent-top", "agent-mid", "agent-low"]
+        );
+        let window_sum: f64 = account
+            .top_agents
+            .iter()
+            .map(|a| a.window_percent.unwrap())
+            .sum();
+        let share_sum: f64 = account.top_agents.iter().map(|a| a.share_percent).sum();
+        assert_eq!(round2(window_sum), 30.0);
+        assert_eq!(round2(share_sum), 100.0);
+        assert_eq!(account.top_agents[0].window_percent, Some(15.0));
+        assert_eq!(account.top_agents[1].window_percent, Some(9.0));
+        assert_eq!(account.top_agents[2].window_percent, Some(6.0));
+    }
+
+    #[test]
+    fn row536_three_active_agents_equal_thirds_keep_exact_sum() {
+        let t0 = 1_700_000_000_000u64;
+        let now = t0 + 20 * 60_000;
+        let usage = ProviderAccountUsageSnapshot {
+            profile_id: "opencode-1".into(),
+            provider: "opencode".into(),
+            availability: ProviderAccountUsageAvailability::Unavailable,
+            source: "opencode".into(),
+            observed_at_ms: None,
+            meters: Vec::new(),
+            management_url: None,
+        };
+        let turns = vec![
+            turn("agent-c", t0 + 2 * 60_000, 10_000, 0, None),
+            turn("agent-a", t0 + 4 * 60_000, 10_000, 0, None),
+            turn("agent-b", t0 + 6 * 60_000, 10_000, 0, None),
+        ];
+        let account = compute_account_summary(&usage, &turns, &[], now).unwrap();
+        assert_eq!(account.unit_kind, UsageUnitKind::Credit);
+        assert_eq!(account.top_agents.len(), 3);
+        let share_sum: f64 = account.top_agents.iter().map(|a| a.share_percent).sum();
+        assert_eq!(round2(share_sum), 100.0);
+        assert_eq!(
+            account
+                .top_agents
+                .iter()
+                .map(|a| a.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agent-a", "agent-b", "agent-c"]
+        );
     }
 }

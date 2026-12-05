@@ -351,6 +351,18 @@ export type QueuedPromptUpdatedPayload = QueuedPromptSteeredPayload
 
 export type UsageUnitKind = "subscription" | "credit"
 
+export type AccountAgentUsageShare = {
+  session_id: string
+  session_alias?: string
+  agent_id: string
+  agent_label?: string
+  share_percent: number
+  window_percent?: number
+  spend_nanodollars?: string
+  total_tokens: number
+  tokens_per_hour: number
+}
+
 export type AccountUsageSummary = {
   unit_kind: UsageUnitKind
   meter_id?: string
@@ -363,6 +375,7 @@ export type AccountUsageSummary = {
   total_tokens: number
   tokens_per_hour: number
   rate_window_secs: number
+  top_agents?: AccountAgentUsageShare[]
 }
 
 export type AgentConsumptionSummary = {
