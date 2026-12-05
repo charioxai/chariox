@@ -245,6 +245,142 @@ async fn a_task_identity_conflict_does_not_report_the_delegate_gone() {
     );
 }
 
+/// Row 449 + Row 564: when inbox delivery exhausts retries on "superseded turn or conflicting
+/// task identity", the delegate is still alive on that task and must not be marked Error or
+/// given a failed settlement / ProviderError notice.
+#[tokio::test]
+async fn a_task_identity_conflict_in_inbox_delivery_does_not_mark_live_agent_error() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let event = f.request("already-started-live-task");
+    let prompt_id = event.transport_prompt_id(false);
+    let now = crate::session::unix_epoch_ms();
+    let store = &f.runtime.owned.durable_state_store;
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: f.owner.clone(),
+            room: f.room.clone(),
+            agent: f.child.clone(),
+            prompt: prompt_id.clone(),
+            run: Some("run-1".into()),
+            now,
+        })
+        .unwrap();
+    let continuation_prompt = format!("task-catalog:{prompt_id}");
+    store
+        .agent_lifecycle(Operation::PrepareCatalogContinuation {
+            room: f.room.clone(),
+            agent: f.child.clone(),
+            prompt: prompt_id.clone(),
+            run: "run-1".into(),
+            next_prompt: continuation_prompt.clone(),
+            now,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::BeginContinuation {
+            task: prompt_id.clone(),
+            room: f.room.clone(),
+            agent: f.child.clone(),
+            prompt: continuation_prompt,
+            run: None,
+            now,
+        })
+        .unwrap();
+    f.runtime
+        .owned
+        .agent_store
+        .set_agent_state(&f.child, crate::agent::AgentState::Working)
+        .unwrap();
+
+    let first_error = f
+        .runtime
+        .deliver_agent_inbox(&f.room, &f.child)
+        .await
+        .expect_err("conflicting task identity should refuse duplicate start");
+    assert!(
+        super::agent_task_failure::is_conflicting_task_identity_error(&first_error.to_string()),
+        "expected conflicting task identity error, got {first_error}"
+    );
+    f.spend_start_attempts(event.sequence).await;
+    f.runtime.sweep_agent_lifecycle().await.unwrap();
+
+    let child = f.runtime.owned.agent_store.get_agent(&f.child).unwrap();
+    assert_eq!(
+        child.state(),
+        crate::agent::AgentState::Working,
+        "conflicting task identity must not overwrite a live agent's state with Error"
+    );
+    let history = f
+        .runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(&f.room, Some(&f.child))
+        .unwrap();
+    assert!(
+        history
+            .iter()
+            .all(|entry| entry.kind != crate::history::SessionHistoryEntryKind::ProviderError),
+        "conflicting task identity must not append a ProviderError failure notice: {history:?}"
+    );
+    assert!(
+        f.replies()
+            .iter()
+            .all(|reply| reply.payload["public_answer"]["reason"] != "failed_start"),
+        "delegate alive on its task must not be reported gone: {:?}",
+        f.replies()
+    );
+    let tasks = store.agent_tasks(Some(&f.room), Some(&f.child)).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].state, ExecutionState::Working);
+}
+
+#[tokio::test]
+async fn concurrently_archived_recipient_is_not_mutated_to_error_on_inbox_refusal() {
+    let f = Fixture::new();
+    f.runtime
+        .owned
+        .agent_store
+        .archive_agent(&f.child, true, &mut f.runtime.owned.session_store.write())
+        .unwrap();
+    let failed_prompt = crate::session::PromptQueueItem::new(
+        "agent-event-archived-1",
+        "attachment-archived",
+        &f.child,
+        "follow up",
+        crate::session::PromptStatus::Queued,
+    );
+    let error = DaemonError::ProviderProfileRefused {
+        reason: crate::error::ProviderProfileRefusal::Unauthenticated,
+        provider: "codex".into(),
+        account_name: "default".into(),
+    };
+    f.runtime.record_final_inbox_admission_failure(
+        &f.room,
+        &f.child,
+        &failed_prompt,
+        &error,
+        &error.to_string(),
+    );
+
+    let child = f.runtime.owned.agent_store.get_agent(&f.child).unwrap();
+    assert!(child.archived(), "agent should remain archived");
+    assert_ne!(
+        child.state(),
+        crate::agent::AgentState::Error,
+        "archived agent must not be mutated to Error"
+    );
+    let history = f
+        .runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(&f.room, Some(&f.child))
+        .unwrap();
+    assert!(
+        history.is_empty(),
+        "archived agent must not receive a refused prompt or failure settlement: {history:?}"
+    );
+}
+
 #[tokio::test]
 async fn delegate_failed_start_closes_the_delegate_obligation_so_the_parent_turn_ends() {
     let f = Fixture::new();

@@ -603,25 +603,16 @@ impl KernelRuntimeState {
                             self.record_agent_start_failure(room, agent, event.sequence, &e)?;
                     }
                     if !crate::error::is_agent_deadline_refusal(&e) && !start_will_be_retried {
+                        let diagnostic = e.to_string();
                         self.owned
-                            .settle_failed_delegate_start(room, agent, &e.to_string())?;
-                        if !matches!(
+                            .settle_failed_delegate_start(room, agent, &diagnostic)?;
+                        self.record_final_inbox_admission_failure(
+                            room,
+                            agent,
+                            &failed_prompt,
                             &e,
-                            DaemonError::VaultUnlock {
-                                code: "vault_unlock_declined",
-                                ..
-                            }
-                        ) {
-                            if let Ok(recipient) = self.owned.agent_store.get_agent(agent) {
-                                self.owned.record_prompt_admission_failure(
-                                    room,
-                                    &recipient,
-                                    &failed_prompt,
-                                    &e,
-                                );
-                                self.publish_changed_agent_trees();
-                            }
-                        }
+                            &diagnostic,
+                        );
                     }
                     // The parent is told once that the ended limit refused this work, with the way to
                     // extend it; the refused delivery itself stays retired.
@@ -636,6 +627,36 @@ impl KernelRuntimeState {
         }
         Ok(())
     }
+
+    pub(super) fn record_final_inbox_admission_failure(
+        &self,
+        room: &str,
+        agent: &str,
+        failed_prompt: &crate::session::PromptQueueItem,
+        error: &DaemonError,
+        diagnostic: &str,
+    ) {
+        if matches!(
+            error,
+            DaemonError::VaultUnlock {
+                code: "vault_unlock_declined",
+                ..
+            }
+        ) || super::agent_task_failure::is_conflicting_task_identity_error(diagnostic)
+        {
+            return;
+        }
+        let Ok(recipient) = self.owned.agent_store.get_agent(agent) else {
+            return;
+        };
+        if recipient.archived() {
+            return;
+        }
+        self.owned
+            .record_prompt_admission_failure(room, &recipient, failed_prompt, error);
+        self.publish_changed_agent_trees();
+    }
+
     fn inbox_row_is_pending(
         &self,
         room: &str,

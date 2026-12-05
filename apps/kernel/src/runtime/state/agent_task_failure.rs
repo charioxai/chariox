@@ -4,6 +4,12 @@
 use super::*;
 use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
 
+/// Row 449: a turn refused because its task already exists means the delegate is still alive on
+/// that task (blocked or resumed by its owner), not gone or in error.
+pub(super) fn is_conflicting_task_identity_error(diagnostic: &str) -> bool {
+    diagnostic.contains("superseded turn or conflicting task identity")
+}
+
 impl KernelRuntimeOwnedState {
     pub(super) fn block_vault_refused_inbox_start(
         &self,
@@ -64,7 +70,7 @@ impl KernelRuntimeOwnedState {
         // A turn refused because its task already exists means the delegate is alive on that
         // task (blocked, or resumed by its owner). Telling the parent it is gone ends a wait on
         // an agent that is still working (row 449).
-        if diagnostic.contains("superseded turn or conflicting task identity") {
+        if is_conflicting_task_identity_error(diagnostic) {
             crate::logging::warn_with_fields(
                 "daemon.agent_task",
                 "delegate start refused: its task already exists; not reported as gone",

@@ -606,3 +606,322 @@ fn refused_spawn_prompt_is_visible_in_outline_and_peek_before_and_after_restart(
         .join()
         .expect("test thread should not panic");
 }
+
+#[test]
+fn subsequent_inbox_admission_refusal_projects_new_failed_turn_without_polluting_prior_turn() {
+    std::thread::Builder::new()
+        .name("row-564-subsequent-inbox-refusal".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let executor = || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(64 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .expect("test runtime should build")
+            };
+            let env = TestMetaRuntimeEnv::new("row-564-subsequent-inbox-refusal");
+            let workspace = env.root.join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let mut config =
+                DaemonConfig::for_tests().with_session_history_root(env.root.join("history"));
+            config.room_agent_tools = true;
+            config.user_config.state.path = Some(env.root.join("state.db").display().to_string());
+            config.user_config.history.operational.path =
+                Some(env.root.join("events.db").display().to_string());
+            config.user_config.credential_vault.path =
+                env.root.join("vault.json").display().to_string();
+
+            let (room, parent_id, sub_id) = executor().block_on(async {
+                let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+                let (session, parent) = crate::app::KernelSessionService::new(&mut app)
+                    .create_session(CreateSessionRequest::new(
+                        workspace.to_string_lossy(),
+                        workspace.to_string_lossy(),
+                    ))
+                    .unwrap();
+                let owner = session.owner_user_id().to_owned();
+                let codex_profile = app
+                    .provider_account_profile_registry()
+                    .get(&owner, "codex", "default")
+                    .expect("default codex profile should exist")
+                    .profile_id;
+                app.provider_account_profile_registry()
+                    .mark_logged_out(&owner, "codex", &codex_profile)
+                    .expect("default codex profile should mark logged out");
+                let app = Arc::new(Mutex::new(app));
+                let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                let parent_token = launch(&app, session.id(), parent.id()).await;
+
+                let spawned = router
+                    .dispatch_authenticated_runtime_tool_call(
+                        &parent_token,
+                        "chariox.room.run_command",
+                        serde_json::json!({
+                            "command": "agent spawn sub564 --provider dev-stub --task \"First completed turn\""
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                assert!(spawned.ok, "working dev-stub spawn must succeed: {spawned:?}");
+
+                let tree = read_tree(&router, session.id(), parent.id()).await;
+                let sub_id = tree
+                    .nodes
+                    .iter()
+                    .find(|node| node.alias.as_deref() == Some("sub564"))
+                    .expect("sub564 should exist in ListDescendants")
+                    .agent_id
+                    .clone();
+                router
+                    .runtime_state
+                    .end_agent_turn_for_tests(session.id(), &sub_id, false)
+                    .await
+                    .expect("first turn should settle completed");
+
+                let update =
+                    LocalDaemonRequest::UpdateAgentProfile(crate::local::UpdateAgentProfileRequest {
+                        session_id: session.id().to_owned(),
+                        agent_id: sub_id.clone(),
+                        provider: Some("codex".to_string()),
+                        account_profile: Some(codex_profile),
+                        model: None,
+                        effort: None,
+                        clear_effort: true,
+                        service_tier: None,
+                        clear_service_tier: true,
+                        reason: None,
+                    });
+                router
+                    .dispatch(
+                        KernelCommand::from_local_request("switch-sub564-codex", None, None, &update),
+                        update,
+                    )
+                    .await
+                    .unwrap();
+
+                let now = crate::session::unix_epoch_ms();
+                let store = app.lock().await.durable_state_store();
+                store
+                    .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                        owner,
+                        room: session.id().to_owned(),
+                        agent: parent.id().to_owned(),
+                        prompt: "parent-inbox-turn".into(),
+                        run: None,
+                        now,
+                    })
+                    .unwrap();
+                store
+                    .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Send {
+                        task: "parent-inbox-turn".into(),
+                        prompt: "parent-inbox-turn".into(),
+                        event: crate::durable_state::agent_lifecycle::InboxEvent {
+                            sequence: 0,
+                            room_id: session.id().to_owned(),
+                            agent_id: sub_id.clone(),
+                            source_id: parent.id().to_owned(),
+                            occurrence_id: "inbox-refusal-follow-up".into(),
+                            kind: "message".into(),
+                            payload: serde_json::json!({
+                                "message": "Follow up on logged-out account"
+                            }),
+                            urgent: true,
+                            reply_requested: true,
+                            state: "pending".into(),
+                            prompt_id: None,
+                            target_prompt_id: None,
+                            provider_run_id: None,
+                            arrived_at_ms: None,
+                            attempted_at_ms: None,
+                            submit_epoch: None,
+                            resumed_at_ms: None,
+                        },
+                    })
+                    .unwrap();
+
+                let err = router
+                    .runtime_state
+                    .deliver_agent_inbox_for_test(session.id(), &sub_id)
+                    .await
+                    .expect_err("logged-out inbox delivery must refuse admission");
+                assert!(
+                    matches!(
+                        err,
+                        crate::error::DaemonError::ProviderProfileRefused {
+                            reason: crate::error::ProviderProfileRefusal::Unauthenticated,
+                            ..
+                        }
+                    ),
+                    "expected unauthenticated refusal, got {err}"
+                );
+
+                let assert_two_turns = |tree: &AgentTree,
+                                        outline: &SessionHistoryOutlineAgent,
+                                        peek: &AgentTranscriptPeek| {
+                    let node = tree
+                        .nodes
+                        .iter()
+                        .find(|node| node.agent_id == sub_id)
+                        .expect("sub564 should exist in ListDescendants");
+                    assert_eq!(node.state, AgentTreeState::Error, "{node:?}");
+                    assert_eq!(
+                        node.outcome,
+                        Some(TurnOutcomeKind::SignInRequired),
+                        "{node:?}"
+                    );
+                    assert!(
+                        node.reason
+                            .as_deref()
+                            .unwrap_or_default()
+                            .contains("not authenticated"),
+                        "{node:?}"
+                    );
+                    assert_eq!(tree.totals.live, 0, "{:?}", tree.totals);
+                    assert_eq!(tree.totals.running, 0, "{:?}", tree.totals);
+
+                    assert_eq!(
+                        outline.turns.len(),
+                        2,
+                        "outline must keep turn 1 and add failed turn 2 separately: {outline:?}"
+                    );
+                    assert_eq!(
+                        outline.turns[0].lifecycle,
+                        SessionHistoryOutlineTurnLifecycle::Completed,
+                        "prior turn must stay Completed: {outline:?}"
+                    );
+                    assert_eq!(
+                        outline.turns[0].user_prompt.entry.text.trim(),
+                        "First completed turn",
+                        "{:?}",
+                        outline.turns[0]
+                    );
+                    assert!(
+                        outline.turns[0]
+                            .blobs
+                            .iter()
+                            .all(|blob| blob.kind != crate::history::SessionHistoryEntryKind::ProviderError),
+                        "subsequent inbox refusal must not pollute prior turn: {:?}",
+                        outline.turns[0]
+                    );
+
+                    assert_eq!(
+                        outline.turns[1].lifecycle,
+                        SessionHistoryOutlineTurnLifecycle::Failed,
+                        "refused inbox prompt must project as its own Failed turn: {:?}",
+                        outline.turns[1]
+                    );
+                    assert_eq!(
+                        outline.turns[1]
+                            .outcome
+                            .as_ref()
+                            .map(|outcome| outcome.kind),
+                        Some(TurnOutcomeKind::SignInRequired),
+                        "{:?}",
+                        outline.turns[1]
+                    );
+                    assert!(
+                        outline.turns[1]
+                            .user_prompt
+                            .entry
+                            .text
+                            .contains("Follow up on logged-out account"),
+                        "{:?}",
+                        outline.turns[1]
+                    );
+                    assert!(
+                        outline.turns[1].blobs.iter().any(|blob| {
+                            blob.kind == crate::history::SessionHistoryEntryKind::ProviderError
+                                && blob.summary.contains("not authenticated")
+                        }),
+                        "turn 2 blobs must carry ProviderError refusal summary: {:?}",
+                        outline.turns[1]
+                    );
+                    let prefetched = outline
+                        .prefetched_blobs
+                        .as_deref()
+                        .expect("include_prefetched_content must populate prefetched_blobs");
+                    assert!(
+                        prefetched.iter().any(|page| {
+                            page.entries.iter().any(|entry| {
+                                entry.entry.kind
+                                    == crate::history::SessionHistoryEntryKind::ProviderError
+                                    && entry.entry.text.contains("not authenticated")
+                            })
+                        }),
+                        "prefetched_blobs must include turn 2 ProviderError text: {prefetched:?}"
+                    );
+                    assert!(
+                        peek.entries.iter().any(|entry| {
+                            entry.kind == AgentTranscriptEntryKind::Prompt
+                                && entry.status == AgentTranscriptEntryStatus::Failed
+                                && entry.title.starts_with("Inbox: 1 new event")
+                        }),
+                        "PeekAgentTranscript must include the failed inbox prompt: {peek:?}"
+                    );
+                    assert!(
+                        peek.entries.iter().any(|entry| {
+                            entry.kind == AgentTranscriptEntryKind::Error
+                                && entry.title.contains("not authenticated")
+                        }),
+                        "PeekAgentTranscript must surface the refused inbox notice: {peek:?}"
+                    );
+                };
+
+                let tree = read_tree(&router, session.id(), parent.id()).await;
+                let outline = read_outline(&router, session.id(), &sub_id).await;
+                let peek = peek_transcript(&router, session.id(), &sub_id).await;
+                assert_two_turns(&tree, &outline, &peek);
+
+                (session.id().to_owned(), parent.id().to_owned(), sub_id)
+            });
+
+            // Restart kernel and confirm both turns remain cleanly separated in durable history.
+            executor().block_on(async {
+                let app = DaemonApp::bootstrap(config).unwrap();
+                let app = Arc::new(Mutex::new(app));
+                let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                let tree = read_tree(&router, &room, &parent_id).await;
+                let outline = read_outline(&router, &room, &sub_id).await;
+                let peek = peek_transcript(&router, &room, &sub_id).await;
+                let node = tree
+                    .nodes
+                    .iter()
+                    .find(|node| node.agent_id == sub_id)
+                    .expect("sub564 should survive restart");
+                assert_eq!(node.state, AgentTreeState::Error, "{node:?}");
+                assert_eq!(
+                    node.outcome,
+                    Some(TurnOutcomeKind::SignInRequired),
+                    "{node:?}"
+                );
+                assert_eq!(outline.turns.len(), 2, "{outline:?}");
+                assert_eq!(
+                    outline.turns[0].lifecycle,
+                    SessionHistoryOutlineTurnLifecycle::Completed
+                );
+                assert!(outline.turns[0]
+                    .blobs
+                    .iter()
+                    .all(|blob| blob.kind != crate::history::SessionHistoryEntryKind::ProviderError));
+                assert_eq!(
+                    outline.turns[1].lifecycle,
+                    SessionHistoryOutlineTurnLifecycle::Failed
+                );
+                assert!(peek.entries.iter().any(|entry| {
+                    entry.kind == AgentTranscriptEntryKind::Prompt
+                        && entry.status == AgentTranscriptEntryStatus::Failed
+                        && entry.title.starts_with("Inbox: 1 new event")
+                }));
+                assert!(peek.entries.iter().any(|entry| {
+                    entry.kind == AgentTranscriptEntryKind::Error
+                        && entry.title.contains("not authenticated")
+                }));
+            });
+            drop(env);
+        })
+        .expect("test thread should spawn")
+        .join()
+        .expect("test thread should not panic");
+}
