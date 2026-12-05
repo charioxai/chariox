@@ -593,6 +593,7 @@ impl LoopbackCallbackListener {
         &self.redirect_uri
     }
 
+    #[cfg(test)]
     pub fn local_port(&self) -> u16 {
         self.listener.local_addr().map(|a| a.port()).unwrap_or(0)
     }
@@ -1331,6 +1332,7 @@ impl OAuthTokenManager {
         }
     }
 
+    #[cfg(test)]
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock = clock;
         self
@@ -1403,6 +1405,7 @@ impl OAuthTokenManager {
 
     /// Evicts any cached short-lived access token (e.g. if a remote server
     /// reports an authentication rejection before local expiry).
+    #[cfg(test)]
     pub fn invalidate(&self, credential_id: &str) {
         self.cache
             .lock()
@@ -2042,10 +2045,12 @@ mod tests {
         }
     }
 
+    type SeenFormFields = Vec<Vec<(String, String)>>;
+
     struct MockOAuthHttp {
         hits: Arc<AtomicUsize>,
         seen_urls: Arc<Mutex<Vec<String>>>,
-        seen_fields: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+        seen_fields: Arc<Mutex<SeenFormFields>>,
         delay: Duration,
     }
 
@@ -2308,7 +2313,7 @@ mod tests {
             http.seen_urls.lock().unwrap().as_slice(),
             &["https://oauth2.googleapis.com/token".to_owned()]
         );
-        let posted = &http.seen_fields.lock().unwrap()[0];
+        let posted = http.seen_fields.lock().unwrap()[0].clone();
         assert!(posted
             .iter()
             .any(|(k, v)| k == "client_secret" && v == "vault-only-secret-xyz"));

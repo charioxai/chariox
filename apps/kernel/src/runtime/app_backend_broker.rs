@@ -17,6 +17,7 @@ use chariox_app_runtime::{
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "Preserve the existing broker operation signature and explicit context arguments"
@@ -313,7 +314,6 @@ async fn publish_outgoing_event(
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Params {
         event_name: String,
-        #[allow(dead_code)]
         event_version: u32,
         occurrence_id: String,
         occurred_at_ms: u64,
@@ -339,7 +339,7 @@ async fn publish_outgoing_event(
             && parts.next().is_none()
             && params.occurrence_id.len() <= 87
     };
-    if !valid_id || params.event_name.is_empty() {
+    if !valid_id || params.event_name.is_empty() || params.event_version == 0 {
         return Err(RemoteError {
             code: "INVALID_ARGUMENT".into(),
             message: "Invalid evt1 occurrenceId or eventName".into(),

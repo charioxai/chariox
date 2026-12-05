@@ -3,7 +3,7 @@
 use chariox_app_package::TcpAccess;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -261,6 +261,3 @@ fn parse_pem_certificates(
     }
     Ok(certs)
 }
-
-#[allow(dead_code)]
-fn _assert_v6_type(_: Ipv6Addr) {}

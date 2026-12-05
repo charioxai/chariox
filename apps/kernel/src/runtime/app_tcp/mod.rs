@@ -33,13 +33,15 @@ use stream::{ManagedStream, ReadOutcome, StreamTransport, TlsTransport};
 use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
+type AccountStreamKey = (String, String, String);
+type AccountStreamMap = BTreeMap<AccountStreamKey, Vec<Weak<ManagedStream>>>;
+type SecretLookupResult = Result<(Option<String>, Zeroizing<String>), (&'static str, String)>;
+
 /// Process-wide registry mapping `(owner, installation, account_label)` to live
 /// bound `ManagedStream` instances so revoking or replacing an account binding
 /// immediately clears secret substitutions and aborts live streams.
-fn account_stream_registry(
-) -> &'static Mutex<BTreeMap<(String, String, String), Vec<Weak<ManagedStream>>>> {
-    static REGISTRY: OnceLock<Mutex<BTreeMap<(String, String, String), Vec<Weak<ManagedStream>>>>> =
-        OnceLock::new();
+fn account_stream_registry() -> &'static Mutex<AccountStreamMap> {
+    static REGISTRY: OnceLock<Mutex<AccountStreamMap>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -90,12 +92,7 @@ const MAX_STREAMS_PER_WORKER: usize = 32;
 
 /// Vault secret provider for `tcp.bind_account`.
 pub(crate) trait TcpAccountVault: Send + Sync {
-    fn secret(
-        &self,
-        credential_id: &str,
-        host: &str,
-        port: u16,
-    ) -> Result<(Option<String>, Zeroizing<String>), (&'static str, String)>;
+    fn secret(&self, credential_id: &str, host: &str, port: u16) -> SecretLookupResult;
 
     fn update_secret(
         &self,
@@ -482,7 +479,7 @@ impl AppTcpBroker {
             port: u16,
             #[serde(default = "default_true")]
             tls: bool,
-            #[serde(default, alias = "servername")]
+            #[serde(default)]
             sni: Option<String>,
             #[serde(default)]
             timeout_ms: Option<u64>,
@@ -598,7 +595,7 @@ impl AppTcpBroker {
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
             stream_id: String,
-            #[serde(default, alias = "sni", alias = "servername")]
+            #[serde(default)]
             server_name: Option<String>,
         }
         let params: Params = parse_params(params)?;
