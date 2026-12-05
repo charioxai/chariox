@@ -427,7 +427,8 @@ impl ProviderProcessServiceStore {
         self.write().mark_run_running(outcome.run().id())
     }
 
-    pub(crate) fn park_run_provider_only(
+    #[doc(hidden)]
+    pub fn park_run_provider_only(
         &self,
         session_id: &str,
         run_id: &str,
@@ -436,7 +437,8 @@ impl ProviderProcessServiceStore {
         self.write().park_run_provider_only(session_id, run_id)
     }
 
-    pub(crate) fn resume_run_provider_only(
+    #[doc(hidden)]
+    pub fn resume_run_provider_only(
         &self,
         session_id: &str,
         run_id: &str,
