@@ -36,12 +36,6 @@ impl KernelRuntimeState {
                 if let Err(error) = owned.require_linked_workflow_owner(&request.session_id) {
                     return (Err(error), None);
                 }
-                if let Err(error) = self
-                    .resolve_workflow_agent_selections(&request.session_id, &request.workflow_ref)
-                    .await
-                {
-                    return (Err(before_admission_error(error)), None);
-                }
                 let obligation = match caller_agent_id
                     .map(|id| {
                         let actor = self.owned.agent_store.get_agent(id)?;
@@ -550,7 +544,7 @@ impl KernelRuntimeState {
     ) {
         let owned = &self.owned;
         let session_id = request.session_id.clone();
-        let admitted = (|| -> Result<String, DaemonError> {
+        let admitted = (|| -> Result<(), DaemonError> {
             let session = owned.session_store.get_session(&request.session_id)?;
             // MP-08/MP-10/MP-11: history may already be pruned from hot state.
             // Resolve the same durable archive used by reads before classifying control.
@@ -569,12 +563,11 @@ impl KernelRuntimeState {
                     workflow_run_id: request.workflow_run_ref.clone(),
                 })?;
             owned.ensure_workflow_run_has_control_provenance(&session, &run)?;
-            Ok(run.workflow_id().to_string())
+            Ok(())
         })();
-        let workflow_id = match admitted {
-            Ok(workflow_id) => workflow_id,
-            Err(error) => return (Err(error), None),
-        };
+        if let Err(error) = admitted {
+            return (Err(error), None);
+        }
         if let Err(error) = owned.require_publication_activation() {
             return (Err(error), owned.session_snapshot(&session_id).ok());
         }
@@ -591,12 +584,6 @@ impl KernelRuntimeState {
             return (Err(error), None);
         }
         if let Err(error) = owned.require_linked_workflow_owner(&session_id) {
-            return (Err(error), None);
-        }
-        if let Err(error) = self
-            .resolve_workflow_agent_selections(&session_id, &workflow_id)
-            .await
-        {
             return (Err(error), None);
         }
         let result = match owned.workflow_resume_run(&request.session_id, &request.workflow_run_ref)

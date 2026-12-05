@@ -962,4 +962,284 @@ fn workflow_invoke_on_default_opencode_agent_without_configured_model_lazily_res
     let mapped = crate::transport::kernel_protocol::map_kernel_error(&error);
     assert_eq!(mapped.code, "provider_profile_unauthenticated");
     assert!(mapped.message.contains("opencode account `opencode-1`"));
+
+    // Review P2 Finding 1: ungated refused workflow invoke must preserve the durable run in
+    // Waiting state (via workflow_hold_refused_entry) rather than dropping it before admission.
+    let LocalDaemonResponse::WorkflowRunsListed { workflow_runs, .. } = harness
+        .dispatch(LocalDaemonRequest::ListWorkflowRuns(
+            ListWorkflowRunsRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: Some(workflow.id().to_string()),
+                cursor: None,
+                limit: None,
+            },
+        ))
+        .expect("listing workflow runs after refused workflow invoke should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let held_run = workflow_runs
+        .iter()
+        .find(|run| run.workflow_id() == workflow.id())
+        .expect("refused ungated workflow invoke must preserve its durable WorkflowRun");
+    let entry_node_run = held_run
+        .node_runs()
+        .first()
+        .expect("held workflow run must contain its entry node run");
+    assert_eq!(
+        entry_node_run.waiting_reason(),
+        Some(crate::session::WorkflowNodeWaitingReason::ProviderProfileUnauthenticated),
+        "held entry node must wait for ProviderProfileUnauthenticated"
+    );
+}
+
+#[test]
+fn workflow_invoke_with_deleted_node_agent_preserves_workflow_node_agent_missing() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("workflow-deleted-node-agent");
+    let harness = LocalRouterTestHarness::new();
+    let LocalDaemonResponse::SessionCreated { session, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .expect("session creation should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let LocalDaemonResponse::AgentSpawned { agent: extra, .. } = harness
+        .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            initial_task: None,
+            peer_spawn: None,
+            max_context_tokens: None,
+            no_subscribe: false,
+            account_profile: None,
+            session_id: session.id().to_string(),
+            alias: Some("temp-worker".to_string()),
+            provider: Some("dev-stub".to_string()),
+            model: None,
+            effort: None,
+            service_tier: None,
+            execution_mode: None,
+            permission_level: None,
+            worktree_id: None,
+            kernel_ref: None,
+            slice_ref: None,
+            worktree_placement: None,
+            metaagent: false,
+        }))
+        .expect("spawning dev-stub agent should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let LocalDaemonResponse::WorkflowCreated { workflow, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateWorkflow(CreateWorkflowRequest {
+            session_id: session.id().to_string(),
+            alias: Some("wf-missing-agent".to_string()),
+        }))
+        .expect("creating workflow should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let LocalDaemonResponse::WorkflowNodeAdded { node, .. } = harness
+        .dispatch(LocalDaemonRequest::AddWorkflowNode(
+            AddWorkflowNodeRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                agent_id: extra.id().to_string(),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("adding workflow node should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let LocalDaemonResponse::WorkflowEndpointCreated { endpoint, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateWorkflowEndpoint(
+            CreateWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                entry_node_id: node.id().to_string(),
+                alias: Some("entry".to_string()),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("creating workflow endpoint should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    harness
+        .dispatch(LocalDaemonRequest::DestroyAgent(DestroyAgentRequest {
+            session_id: session.id().to_string(),
+            agent_id: extra.id().to_string(),
+        }))
+        .expect("destroying workflow node agent should succeed");
+
+    let error = harness
+        .dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+            InvokeWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                endpoint_ref: endpoint.id().to_string(),
+                queue_ref: None,
+                prompt: Some("invoke with deleted node agent".to_string()),
+                publication_invocation: None,
+            },
+        ))
+        .expect_err("invoking workflow with deleted node agent must fail");
+    assert!(
+        matches!(error, DaemonError::WorkflowNodeAgentMissing { .. }),
+        "expected WorkflowNodeAgentMissing (not AgentNotFound), got: {error:?}"
+    );
+}
+
+#[test]
+fn workflow_invoke_healthy_endpoint_ignores_unresolved_unauthenticated_sibling_endpoint() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("workflow-sibling-endpoint");
+    let harness = LocalRouterTestHarness::new();
+    let profile = ensure_unauthenticated_profile(&harness, "opencode", "opencode-1", true);
+    set_config(&harness, "providers.default", "opencode");
+    seed_catalog(
+        &harness,
+        "opencode",
+        "opencode",
+        &profile.profile_id,
+        opencode_go_catalog(),
+    );
+
+    let LocalDaemonResponse::SessionCreated {
+        session,
+        agent: unauth_default,
+        ..
+    } = harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .expect("plain session creation should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    assert_eq!(unauth_default.model(), None);
+    let LocalDaemonResponse::AgentSpawned {
+        agent: healthy_agent,
+        ..
+    } = harness
+        .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            initial_task: None,
+            peer_spawn: None,
+            max_context_tokens: None,
+            no_subscribe: false,
+            account_profile: None,
+            session_id: session.id().to_string(),
+            alias: Some("healthy-worker".to_string()),
+            provider: Some("dev-stub".to_string()),
+            model: None,
+            effort: None,
+            service_tier: None,
+            execution_mode: None,
+            permission_level: None,
+            worktree_id: None,
+            kernel_ref: None,
+            slice_ref: None,
+            worktree_placement: None,
+            metaagent: false,
+        }))
+        .expect("spawning healthy dev-stub agent should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+
+    let LocalDaemonResponse::WorkflowCreated { workflow, .. } = harness
+        .dispatch(LocalDaemonRequest::CreateWorkflow(CreateWorkflowRequest {
+            session_id: session.id().to_string(),
+            alias: Some("wf-two-endpoints".to_string()),
+        }))
+        .expect("creating workflow should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let LocalDaemonResponse::WorkflowNodeAdded {
+        node: healthy_node, ..
+    } = harness
+        .dispatch(LocalDaemonRequest::AddWorkflowNode(
+            AddWorkflowNodeRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                agent_id: healthy_agent.id().to_string(),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("adding healthy node should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let LocalDaemonResponse::WorkflowNodeAdded {
+        node: unauth_node, ..
+    } = harness
+        .dispatch(LocalDaemonRequest::AddWorkflowNode(
+            AddWorkflowNodeRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                agent_id: unauth_default.id().to_string(),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("adding unauthenticated sibling node should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let LocalDaemonResponse::WorkflowEndpointCreated {
+        endpoint: healthy_endpoint,
+        ..
+    } = harness
+        .dispatch(LocalDaemonRequest::CreateWorkflowEndpoint(
+            CreateWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                entry_node_id: healthy_node.id().to_string(),
+                alias: Some("healthy".to_string()),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("creating healthy endpoint should succeed")
+    else {
+        panic!("unexpected local response");
+    };
+    let _ = harness
+        .dispatch(LocalDaemonRequest::CreateWorkflowEndpoint(
+            CreateWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                entry_node_id: unauth_node.id().to_string(),
+                alias: Some("unauth".to_string()),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("creating sibling endpoint should succeed");
+
+    let invoke_result = harness.dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+        InvokeWorkflowEndpointRequest {
+            session_id: session.id().to_string(),
+            workflow_ref: workflow.id().to_string(),
+            endpoint_ref: healthy_endpoint.id().to_string(),
+            queue_ref: None,
+            prompt: Some("run healthy endpoint".to_string()),
+            publication_invocation: None,
+        },
+    ));
+    assert!(
+        matches!(
+            invoke_result,
+            Ok(LocalDaemonResponse::WorkflowRunInvoked { .. })
+                | Ok(LocalDaemonResponse::WorkflowPromptEnqueued { .. })
+                | Err(DaemonError::LocalTransport {
+                    operation: "kernel_state_confinement",
+                    ..
+                })
+        ),
+        "invoking healthy endpoint must not be blocked by uninvoked unauthenticated sibling node: {invoke_result:?}"
+    );
+    let _ = harness.dispatch(LocalDaemonRequest::EndSession(EndSessionRequest {
+        session_id: session.id().to_string(),
+    }));
 }

@@ -105,6 +105,10 @@ impl KernelRuntimeOwnedState {
         fresh_context: bool,
         workflow_node_run_id: Option<&str>,
     ) -> Result<(String, Option<String>), DaemonError> {
+        // Lazily resolve any missing concrete model/variant (and OpenCode Go verification when
+        // the catalog default is an opencode-go/* model) right at workflow provider launch,
+        // preserving gated ingress, workflow_validate_agents errors, and refused-entry waiting.
+        self.resolve_workflow_agent_selection_sync(session_id, agent_id)?;
         // Admission and workflow-tool activation must be one critical section. Two concurrent
         // workflow prompts for the same agent can otherwise both observe the first run while it
         // is still Starting but before workflow tools are enabled, then create two provider
@@ -373,7 +377,10 @@ impl KernelRuntimeOwnedState {
         };
         let sessions = self.session_store.read();
         let workflow_run = sessions.resolve_workflow_run_ref(session_id, workflow_run_id)?;
-        let workflow = sessions.resolve_workflow_ref(session_id, workflow_run.workflow_id())?;
+        let Ok(workflow) = sessions.resolve_workflow_ref(session_id, workflow_run.workflow_id())
+        else {
+            return Ok(false);
+        };
         if !workflow.flush_agent_context_before_run()
             || !workflow_run.node_runs().iter().any(|node_run| {
                 node_run.id() == workflow_node_run_id && node_run.agent_id() == agent_id

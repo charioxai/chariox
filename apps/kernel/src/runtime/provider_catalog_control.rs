@@ -113,6 +113,60 @@ pub(super) async fn load_catalog(
     }
 }
 
+/// Synchronous catalog read for owned workflow launch paths that must resolve a missing default
+/// model lazily right before starting a provider run.
+pub(super) fn load_catalog_sync(
+    provider_catalog_projection: &ProviderCatalogProjectionStore,
+    config_projection: &DaemonConfigProjectionStore,
+    account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    request: crate::local::GetProviderCatalogRequest,
+    allow_stale: bool,
+) -> Result<crate::provider::OpenCodeProviderCatalog, DaemonError> {
+    let cache_key = provider_catalog_cache_key(owner_user_id, &request);
+    if let Some(catalog) =
+        provider_catalog_projection.get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
+    {
+        return Ok(catalog);
+    }
+    if allow_stale {
+        if let Some(catalog) = provider_catalog_projection.cached_scoped(&cache_key) {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                refresh_provider_catalog_in_background(
+                    provider_catalog_projection.clone(),
+                    config_projection.snapshot(),
+                    account_profiles.clone(),
+                    owner_user_id.to_string(),
+                    request,
+                    cache_key,
+                    FailureKept::No,
+                );
+            }
+            return Ok(catalog);
+        }
+    }
+    let generation = provider_catalog_projection.invalidation_generation();
+    let catalog = load_provider_catalog(
+        config_projection.snapshot(),
+        account_profiles.clone(),
+        owner_user_id.to_string(),
+        request,
+    )?;
+    provider_catalog_projection.clear_load_failure(&cache_key);
+    if !provider_catalog_projection.update_scoped_if_generation(
+        &cache_key,
+        catalog.clone(),
+        generation,
+    ) {
+        provider_catalog_projection.update_scoped_stale_if_absent(
+            &cache_key,
+            catalog.clone(),
+            generation,
+        );
+    }
+    Ok(catalog)
+}
+
 /// What a caller that must not wait for model discovery can use now.
 pub(super) enum HeldCatalog {
     /// The list held for the scope, or a stale one where allowed.
