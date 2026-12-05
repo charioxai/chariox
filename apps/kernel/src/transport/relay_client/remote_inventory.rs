@@ -178,6 +178,7 @@ pub(crate) async fn refresh_remote_inventory_projection(
             if verdict != LivePassVerdict::Publish {
                 return verdict;
             }
+            let mut fresh_linked_kernels = None;
             // Membership is the directory's: a machine Cloud no longer links (Remove unlinks it)
             // is forgotten by every kernel that remembers it through that directory, not only
             // the one that was asked. Records of a private relay or a pairing are no directory's.
@@ -192,6 +193,7 @@ pub(crate) async fn refresh_remote_inventory_projection(
                     &runtime_config.host_machine_id,
                 );
                 if let Some(membership) = seen.fresh_membership {
+                    fresh_linked_kernels = Some(membership.linked.clone());
                     projection.record_directory_read(membership.linked);
                     projection.record_directory_machines(directory, membership.linked_machines);
                     let unlinked = projection.gone_machines(
@@ -212,7 +214,7 @@ pub(crate) async fn refresh_remote_inventory_projection(
                 unix_epoch_ms(),
             );
             inventory.directory = directory.clone();
-            projection.publish_live(pass, inventory, seen.remote_kernels)
+            projection.publish_live(pass, inventory, seen.remote_kernels, fresh_linked_kernels)
         })?;
         match verdict {
             // A superseded pass has nothing to add: the newer list is the one shown.
