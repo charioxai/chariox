@@ -68,8 +68,8 @@ pub enum IncomingCallOutcome {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum OutboundCallOutcome {
     Placed {
-        call: CallRecord,
-        bridge: BridgeHandle,
+        call: Box<CallRecord>,
+        bridge: Box<BridgeHandle>,
     },
     ConfirmationRequired {
         number: String,
@@ -297,7 +297,10 @@ impl CallService {
                         started_at_ms,
                     },
                 );
-                Ok(OutboundCallOutcome::Placed { call, bridge })
+                Ok(OutboundCallOutcome::Placed {
+                    call: Box::new(call),
+                    bridge: Box::new(bridge),
+                })
             }
         }
     }
