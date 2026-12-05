@@ -15,13 +15,24 @@ pub(crate) struct ProviderCapabilities {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(crate) struct ProviderBackend {
+    pub(crate) id: &'static str,
+    pub(crate) label: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ProviderDescriptor {
     /// The adapter key and the account provider.
     pub(crate) id: &'static str,
     /// What people call it, in text the kernel shows or sends.
     pub(crate) display_name: &'static str,
-    /// Other ids a launch or a model id may carry for this same provider.
-    pub(crate) launch_variants: &'static [&'static str],
+    /// What a person can pick when starting an agent of this provider, the default first.
+    /// A backend whose id differs from the provider id is another way to launch it
+    /// (Claude: `claude-p`, `claude-headless`).
+    pub(crate) backends: &'static [ProviderBackend],
+    /// Whether the provider's own catalog lists other vendors' models (OpenCode does):
+    /// every catalog id that no provider claims belongs to it.
+    pub(crate) hosts_third_party_models: bool,
     pub(crate) capabilities: ProviderCapabilities,
 }
 
@@ -30,7 +41,17 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "claude",
         display_name: "Claude",
-        launch_variants: &["claude-headless", "claude-p"],
+        backends: &[
+            ProviderBackend {
+                id: "claude-p",
+                label: "Claude -p",
+            },
+            ProviderBackend {
+                id: "claude-headless",
+                label: "Claude headless",
+            },
+        ],
+        hosts_third_party_models: false,
         capabilities: ProviderCapabilities {
             native_login_command: true,
             waits_for_workflow_publication_completion: true,
@@ -40,7 +61,11 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "codex",
         display_name: "Codex",
-        launch_variants: &[],
+        backends: &[ProviderBackend {
+            id: "codex",
+            label: "Codex",
+        }],
+        hosts_third_party_models: false,
         capabilities: ProviderCapabilities {
             native_login_command: false,
             waits_for_workflow_publication_completion: true,
@@ -50,7 +75,11 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "opencode",
         display_name: "OpenCode",
-        launch_variants: &[],
+        backends: &[ProviderBackend {
+            id: "opencode",
+            label: "OpenCode",
+        }],
+        hosts_third_party_models: true,
         capabilities: ProviderCapabilities {
             native_login_command: true,
             waits_for_workflow_publication_completion: false,
@@ -60,7 +89,11 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
     ProviderDescriptor {
         id: "antigravity",
         display_name: "Antigravity",
-        launch_variants: &[],
+        backends: &[ProviderBackend {
+            id: "antigravity",
+            label: "Antigravity",
+        }],
+        hosts_third_party_models: false,
         capabilities: ProviderCapabilities {
             native_login_command: true,
             waits_for_workflow_publication_completion: true,
@@ -90,7 +123,7 @@ pub(crate) fn provider_descriptor_for_launch_id(id: &str) -> Option<&'static Pro
     let id = id.trim().to_ascii_lowercase();
     PROVIDERS
         .iter()
-        .find(|descriptor| descriptor.id == id || descriptor.launch_variants.contains(&id.as_str()))
+        .find(|descriptor| descriptor.id == id || descriptor.backends.iter().any(|backend| backend.id == id))
 }
 
 /// The position of a provider in the default account order; unknown ids come last.
@@ -110,8 +143,8 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for descriptor in &PROVIDERS {
             assert!(seen.insert(descriptor.id), "{}", descriptor.id);
-            for variant in descriptor.launch_variants {
-                assert!(seen.insert(variant), "{variant}");
+            for backend in descriptor.backends.iter().filter(|backend| backend.id != descriptor.id) {
+                assert!(seen.insert(backend.id), "{}", backend.id);
             }
         }
     }
@@ -137,8 +170,8 @@ mod tests {
                 descriptor.id
             );
             assert!(advertised.iter().any(|id| id == descriptor.id));
-            for variant in descriptor.launch_variants {
-                assert!(advertised.iter().any(|id| id == variant), "{variant}");
+            for backend in descriptor.backends {
+                assert!(advertised.iter().any(|id| id == backend.id), "{}", backend.id);
             }
         }
     }

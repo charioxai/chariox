@@ -424,6 +424,14 @@ Provider kinds/availability are projected from `provider_catalog`; a session's
 live agent roster is never part of this cache. Account selection and admission
 remain kernel-owned and caller-scoped.
 
+Provider names (local 1029): each `provider_commands` entry also carries the provider's `display_name`, its
+`backends` (what a person can pick when starting an agent, default first, each `{id, label}`; Claude: `claude-p`
+"Claude -p" and `claude-headless` "Claude headless") and `hosts_third_party_models` (its catalog lists other
+vendors' models and owns every catalog id no provider claims; OpenCode). The
+section therefore doubles as the kernel's list of providers: clients name, offer and group providers from it and
+keep no list of their own, so a provider added to the kernel appears without a client change. It adds no section,
+no revision and no credential; the revision of `provider_commands` changes when the list does.
+
 Both local and relay session/Room list subscriptions emit
 `client_catalog_changed { revision }` on catalog invalidation or changed model
 metadata. `revision` is a process-local change sequence, not a cross-restart
