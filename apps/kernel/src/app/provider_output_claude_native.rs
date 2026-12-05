@@ -2931,40 +2931,75 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
         let context_file = context_file.to_string();
         let output_ready = self.app.providers.output_ready_signal();
         let provider_run_id = provider_run_id.to_string();
+        let closes_at = std::time::Instant::now() + std::time::Duration::from_secs(300);
         std::thread::spawn(move || {
-            let input = match bridge.request_blocking(&session_id, interaction) {
-                Ok(resolution)
-                    if resolution.reply.as_deref() == Some("allow")
-                        || resolution.choice_id.as_deref() == Some("allow_once") =>
-                {
-                    claude_permission_recent_file(&context_file)
-                        .and_then(|path| fs::read_to_string(path).ok())
-                        .and_then(|text| {
-                            claude_workspace_trust_approval_input(&text).map(|input| input.to_vec())
-                        })
-                        .unwrap_or_default()
-                }
-                Ok(_) => vec![0x03],
-                Err(error) => {
-                    crate::logging::warn_with_fields(
-                        "daemon.provider_output",
-                        "Claude workspace trust interaction failed",
-                        serde_json::json!({
-                            "session_id": session_id,
-                            "interaction_id": interaction_id,
-                            "error": error.to_string(),
-                        }),
-                    );
-                    vec![0x03]
-                }
-            };
-            write_claude_permission_input(&context_file, &interaction_id, &input);
-            // MP-08 / MP-10 / MP-11: a reply can arrive after PTY output stops.
-            // Publish readiness only after the existing mailbox write.
-            output_ready.record(&provider_run_id);
+            let resolution = bridge.request_blocking(&session_id, interaction);
+            finish_claude_workspace_trust_resolution(
+                &session_id,
+                &provider_run_id,
+                &context_file,
+                &interaction_id,
+                &output_ready,
+                resolution,
+                closes_at,
+            );
         });
         Ok(())
     }
+}
+
+pub(crate) fn finish_claude_workspace_trust_resolution(
+    session_id: &str,
+    provider_run_id: &str,
+    context_file: &str,
+    interaction_id: &str,
+    output_ready: &crate::provider::output_ready::ProviderOutputReadySignal,
+    resolution: Result<crate::provider::ProviderNativeInteractionResolution, DaemonError>,
+    closes_at: std::time::Instant,
+) {
+    let input = match resolution {
+        Ok(resolution)
+            if resolution.reply.as_deref() == Some("allow")
+                || resolution.choice_id.as_deref() == Some("allow_once") =>
+        {
+            claude_permission_recent_file(context_file)
+                .and_then(|path| fs::read_to_string(path).ok())
+                .and_then(|text| {
+                    claude_workspace_trust_approval_input(&text).map(|input| input.to_vec())
+                })
+                .unwrap_or_default()
+        }
+        // A withdrawn card (e.g. an already-stopped turn before the deadline, or kernel
+        // shutdown even after a provider-terminal hold past 300 s) is not a user denial:
+        // leave the turn alone so shutdown/restart recovery owns it. A genuine post-deadline
+        // timeout without shutdown must still send Ctrl+C so dispatch does not hang forever.
+        Ok(resolution)
+            if claude_card_withdrawn(&resolution, closes_at)
+                || (crate::shutdown::in_progress()
+                    && resolution.status == "timed_out"
+                    && resolution.choice_id.is_none()
+                    && resolution.reply.is_none()) =>
+        {
+            return;
+        }
+        Ok(_) => vec![0x03],
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "daemon.provider_output",
+                "Claude workspace trust interaction failed",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "interaction_id": interaction_id,
+                    "error": error.to_string(),
+                }),
+            );
+            vec![0x03]
+        }
+    };
+    write_claude_permission_input(context_file, interaction_id, &input);
+    // MP-08 / MP-10 / MP-11: a reply can arrive after PTY output stops.
+    // Publish readiness only after the existing mailbox write.
+    output_ready.record(provider_run_id);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

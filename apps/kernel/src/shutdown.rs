@@ -36,7 +36,12 @@ impl Drop for StopCancels {
 
 /// True for a job holding [`StopCancels`] once the kernel has begun to stop.
 pub(crate) fn cancelled() -> bool {
-    STOP_CANCELS.with(Cell::get) && (STOPPING.load(Ordering::Acquire) || stopping_here())
+    STOP_CANCELS.with(Cell::get) && in_progress()
+}
+
+/// True once the kernel process has begun shutting down (or reloading).
+pub(crate) fn in_progress() -> bool {
+    STOPPING.load(Ordering::Acquire) || stopping_here()
 }
 
 #[cfg(test)]

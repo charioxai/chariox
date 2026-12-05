@@ -110,6 +110,19 @@ impl StartupTrustBridge {
             });
         wake.notify_all();
     }
+
+    pub(crate) fn resolve_withdrawn(&self) {
+        let (lock, wake) = &*self.resolution;
+        *lock
+            .lock()
+            .expect("startup trust resolution should not be poisoned") =
+            Some(crate::provider::ProviderNativeInteractionResolution {
+                status: "timed_out".to_string(),
+                choice_id: None,
+                reply: None,
+            });
+        wake.notify_all();
+    }
 }
 
 impl ProviderNativeInteractionBridge for StartupTrustBridge {

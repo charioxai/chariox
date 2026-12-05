@@ -30,6 +30,17 @@ impl KernelRuntimeOwnedState {
         began: bool,
     ) {
         let initiator = self.cancel_initiator(attachment_id);
+        self.note_turn_cancel_with_initiator(room, agent, prompt, initiator, began);
+    }
+
+    pub(super) fn note_turn_cancel_with_initiator(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+        initiator: CancelInitiator,
+        began: bool,
+    ) {
         if began != (initiator == CancelInitiator::Agent) {
             return;
         }

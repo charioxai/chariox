@@ -95,8 +95,6 @@ pub(crate) use prompt_lifecycle::{
 pub(crate) use provider_output_claude_native::clear_claude_context_delivery_for_settled_prompt;
 #[cfg(test)]
 pub(crate) use provider_output_claude_native::tests::{startup_readiness_run, StartupTrustBridge};
-#[cfg(test)]
-pub(crate) use provider_output_claude_native::ProviderOutputClaudeNativeBridge;
 pub(crate) use provider_output_claude_native::{
     claude_headless_owner_decision_pending, claude_headless_prompt_queued_behind_running_turn,
     claude_headless_prompt_written, claude_headless_stuck_screen_line,
@@ -107,6 +105,10 @@ pub(crate) use provider_output_claude_native::{
     write_claude_hook_context_response, ClaudeNativeDispatchAttempt, ClaudeNativeProcessOutcome,
     ClaudeTrustDialog, ClaudeTrustKeys, NativePromptHandoffPolicy,
     CLAUDE_NATIVE_CONTEXT_REJECTION_MESSAGE,
+};
+#[cfg(test)]
+pub(crate) use provider_output_claude_native::{
+    finish_claude_workspace_trust_resolution, ProviderOutputClaudeNativeBridge,
 };
 pub(crate) use provider_tool_close::{
     background_calls, ended_background_call_ids, ended_background_provider_tool_rows,
