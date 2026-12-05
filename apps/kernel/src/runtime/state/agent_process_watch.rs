@@ -564,12 +564,12 @@ impl KernelRuntimeState {
             }
             (_, _, ProviderWriteAccessMode::WorkspaceLiveSyncTracked) => {
                 format!(
-                    "This Room cannot run {action} while Workspace Live Sync is in tracked mode. Switch Build access by turning Workspace Live Sync off (workspace sync off) and try again."
+                    "This Room cannot run {action} while Workspace Live Sync is in tracked mode. Switch to unrestricted Build access (run /config set providers.workspace_live_sync off or start a Room with unrestricted Build access) and try again."
                 )
             }
             (_, _, ProviderWriteAccessMode::WorkspaceLiveSyncManaged) => {
                 format!(
-                    "This Room cannot run {action} while Workspace Live Sync is in managed mode. Switch Build access by turning Workspace Live Sync off (workspace sync off) and try again."
+                    "This Room cannot run {action} while Workspace Live Sync is in managed mode. Switch to unrestricted Build access (run /config set providers.workspace_live_sync off or start a Room with unrestricted Build access) and try again."
                 )
             }
             (_, _, ProviderWriteAccessMode::Unrestricted) => unreachable!(),
