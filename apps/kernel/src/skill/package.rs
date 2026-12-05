@@ -243,6 +243,22 @@ pub(crate) fn instruction_body(package: &CharioxSkillPackage) -> Result<String, 
     )
     .map_err(|_| failure("verified skill body must be UTF-8"))
 }
+pub(crate) fn package_single_skill_md(
+    skill_dir: &Path,
+    skill_md: &str,
+) -> Result<CharioxSkillPackage, DaemonError> {
+    let bytes = skill_md.as_bytes();
+    if bytes.len() as u64 > MAX_SKILL_PACKAGE_BYTES {
+        return Err(failure("skill package exceeds maximum byte size (10 MiB)"));
+    }
+    let files = vec![CharioxSkillPackageFile {
+        executable: false,
+        path: "SKILL.md".into(),
+        sha256: sha256_hex(bytes),
+        content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    }];
+    package_collected_files(skill_dir, files)
+}
 pub(crate) fn package_skill_directory(
     skill_dir: &Path,
 ) -> Result<CharioxSkillPackage, DaemonError> {

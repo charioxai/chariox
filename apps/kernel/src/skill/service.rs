@@ -20,12 +20,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// MP-08 / MP-10 / MP-11: an execution-side inventory resolves this root;
+/// MP-08 / MP-10 / MP-11: an execution-side inventory resolves this payload;
 /// it is not deserializable or accepted as client/model path authority.
+#[derive(Debug, Clone)]
+pub(crate) enum VerifiedNativeSkillPayload {
+    Directory(PathBuf),
+    BuiltIn {
+        package: CharioxSkillPackage,
+        locator: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct VerifiedNativeSkillSource {
     pub selection: SkillSelection,
-    pub root: PathBuf,
+    pub payload: VerifiedNativeSkillPayload,
     pub digest: String,
     pub source_machine: Option<String>,
 }
@@ -116,16 +125,22 @@ impl SkillCatalogService {
                 let verified=native_sources.get(&index)
                     .filter(|verified|&verified.selection==selection)
                     .ok_or_else(||failure("provider import requires a current execution-local source; refresh the focused provider"))?;
-                let package = package_skill_directory(&verified.root)?;
+                let (package, locator) = match &verified.payload {
+                    VerifiedNativeSkillPayload::Directory(root) => {
+                        let package = package_skill_directory(root)?;
+                        (package, safe_locator(&root.to_string_lossy())?)
+                    }
+                    VerifiedNativeSkillPayload::BuiltIn { package, locator } => {
+                        super::package::verify_package(package)?;
+                        (package.clone(), safe_locator(locator)?)
+                    }
+                };
                 if package.version_hash != verified.digest {
                     return Err(failure(
                         "native source changed after review; refresh and reselect",
                     ));
                 }
-                (
-                    package,
-                    Some(safe_locator(&verified.root.to_string_lossy())?),
-                )
+                (package, Some(locator))
             } else {
                 if native_sources.contains_key(&index) {
                     return Err(failure("native source does not match its reviewed action"));

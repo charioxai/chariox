@@ -32,6 +32,8 @@ pub struct SkillInventoryBinding {
     pub started_at_ms: u64,
 }
 
+pub(crate) const OPENCODE_BUILT_IN_LOCATION: &str = "<built-in>";
+
 #[derive(Debug, Clone)]
 pub struct NativeSkillCandidate {
     pub name: String,
@@ -41,6 +43,9 @@ pub struct NativeSkillCandidate {
     pub supports_load_ack: bool,
     /// Hash of body actually retained by the harness (OpenCode inventory).
     pub observed_body_digest: Option<String>,
+    /// Retained body for a built-in skill shipped inside the harness binary
+    /// (OpenCode `<built-in>` skills), where no on-disk SKILL.md exists.
+    pub built_in_body: Option<String>,
     pub discovery_error: Option<String>,
     /// The Claude plugin that ships this skill; Claude invokes it as `<plugin>:<name>`.
     pub plugin: Option<String>,
@@ -62,6 +67,7 @@ pub struct NativeSkillInventory {
     // Execution-local paths are deliberately absent from the serialized entry.
     paths: BTreeMap<String, PathBuf>,
     physical_digests: BTreeMap<String, String>,
+    built_in_packages: BTreeMap<String, crate::skill::CharioxSkillPackage>,
     provenance: NativeSkillProvenance,
 }
 
@@ -111,6 +117,7 @@ impl NativeSkillInventory {
         let mut entries = Vec::new();
         let mut paths = BTreeMap::new();
         let mut physical_digests = BTreeMap::new();
+        let mut built_in_packages = BTreeMap::new();
         for candidate in candidates {
             let invocation_name = candidate.invocation_name();
             let entry_id =
@@ -123,67 +130,84 @@ impl NativeSkillInventory {
             let mut digest = None;
             let mut default_state = SkillState::Auto;
             let mut complete_manifest = false;
-            if candidate.skill_file.is_absolute()
+            let is_opencode_built_in = binding.provider == "opencode"
+                && candidate.skill_file == std::path::Path::new(OPENCODE_BUILT_IN_LOCATION);
+            let packaged = if candidate.skill_file.is_absolute()
                 && candidate
                     .skill_file
                     .file_name()
                     .is_some_and(|n| n == "SKILL.md")
             {
-                let packaged = candidate
+                candidate
                     .skill_file
                     .parent()
                     .ok_or_else(|| failure("native skill has no package root"))
-                    .and_then(package_skill_directory);
-                if let Ok(package) = packaged {
-                    physical_digests.insert(entry_id.clone(), package.version_hash.clone());
-                    use base64::Engine;
-                    let body = package
-                        .files
-                        .iter()
-                        .find(|f| f.path == "SKILL.md")
-                        .and_then(|f| {
-                            base64::engine::general_purpose::STANDARD
-                                .decode(&f.content_base64)
-                                .ok()
-                        })
-                        .and_then(|bytes| String::from_utf8(bytes).ok());
-                    let metadata = body
-                        .as_deref()
-                        .and_then(|body| parse_frontmatter(body).ok());
-                    if let Some(metadata) = metadata.filter(|m| m.name == candidate.name) {
-                        default_state = match binding.provider.as_str() {
-                            "codex" => match codex_invocation_state(&package) {
-                                Ok(state) => state,
-                                Err(_) => {
-                                    exposure = NativeSkillExposure::Unverified;
-                                    discovery_error =
-                                        Some("Codex native invocation policy is unverified".into());
-                                    SkillState::Auto
-                                }
-                            },
-                            // Pinned OpenCode 1.19.0 only uses name/description;
-                            // it ignores Claude invocation-control frontmatter.
-                            "opencode" => SkillState::Auto,
-                            _ => metadata.default_state,
-                        };
-                        let observed_matches =
-                            candidate
-                                .observed_body_digest
-                                .as_ref()
-                                .is_none_or(|expected| {
-                                    body.as_deref().and_then(native_body).is_some_and(|body| {
-                                        &hash(body.trim().as_bytes()) == expected
-                                    })
-                                });
-                        if observed_matches {
-                            digest = Some(package.version_hash);
-                            complete_manifest = true;
-                        } else {
-                            discovery_error = Some(
-                                "harness retains a different native body; refresh native discovery"
-                                    .into(),
-                            );
-                        }
+                    .and_then(package_skill_directory)
+                    .ok()
+                    .map(|package| (package, false))
+            } else if is_opencode_built_in {
+                candidate
+                    .built_in_body
+                    .as_deref()
+                    .and_then(|body| {
+                        built_in_skill_package(&candidate.name, &candidate.description, body).ok()
+                    })
+                    .map(|package| (package, true))
+            } else {
+                None
+            };
+            if let Some((package, is_built_in)) = packaged {
+                physical_digests.insert(entry_id.clone(), package.version_hash.clone());
+                if is_built_in {
+                    built_in_packages.insert(entry_id.clone(), package.clone());
+                }
+                use base64::Engine;
+                let body = package
+                    .files
+                    .iter()
+                    .find(|f| f.path == "SKILL.md")
+                    .and_then(|f| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(&f.content_base64)
+                            .ok()
+                    })
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
+                let metadata = body
+                    .as_deref()
+                    .and_then(|body| parse_frontmatter(body).ok());
+                if let Some(metadata) = metadata.filter(|m| m.name == candidate.name) {
+                    default_state = match binding.provider.as_str() {
+                        "codex" => match codex_invocation_state(&package) {
+                            Ok(state) => state,
+                            Err(_) => {
+                                exposure = NativeSkillExposure::Unverified;
+                                discovery_error =
+                                    Some("Codex native invocation policy is unverified".into());
+                                SkillState::Auto
+                            }
+                        },
+                        // Pinned OpenCode 1.19.0 only uses name/description;
+                        // it ignores Claude invocation-control frontmatter.
+                        "opencode" => SkillState::Auto,
+                        _ => metadata.default_state,
+                    };
+                    let observed_matches =
+                        candidate
+                            .observed_body_digest
+                            .as_ref()
+                            .is_none_or(|expected| {
+                                body.as_deref()
+                                    .and_then(native_body)
+                                    .is_some_and(|body| &hash(body.trim().as_bytes()) == expected)
+                            });
+                    if observed_matches {
+                        digest = Some(package.version_hash);
+                        complete_manifest = true;
+                    } else {
+                        discovery_error = Some(
+                            "harness retains a different native body; refresh native discovery"
+                                .into(),
+                        );
                     }
                 }
             }
@@ -193,8 +217,12 @@ impl NativeSkillInventory {
                 }
                 if discovery_error.is_none() {
                     discovery_error = Some(
-                        "complete native package or invocation metadata could not be verified"
-                            .into(),
+                        if is_opencode_built_in {
+                            "OpenCode built-in skill metadata or body could not be verified"
+                        } else {
+                            "complete native package or invocation metadata could not be verified"
+                        }
+                        .into(),
                     );
                 }
             }
@@ -244,6 +272,7 @@ impl NativeSkillInventory {
             revision,
             paths,
             physical_digests,
+            built_in_packages,
             provenance: binding.into(),
         })
     }
@@ -267,6 +296,14 @@ impl NativeSkillInventory {
             .paths
             .get(entry_id)
             .ok_or_else(|| failure("native execution path is unavailable"))?;
+        if let Some(package) = self.built_in_packages.get(entry_id) {
+            if entry.digest.as_ref() != Some(&package.version_hash) {
+                return Err(failure(
+                    "native package changed since inventory; refresh and reselect",
+                ));
+            }
+            return Ok(path.as_path());
+        }
         let package = package_skill_directory(
             path.parent()
                 .ok_or_else(|| failure("native skill root is unavailable"))?,
@@ -388,6 +425,7 @@ pub fn codex_skill_candidates(
                 // A listing is availability, not an observed native skill load.
                 supports_load_ack: true,
                 observed_body_digest: None,
+                built_in_body: None,
                 discovery_error: (!errors.is_empty())
                     .then(|| "Codex reported skill discovery errors".into()),
                 plugin: None,
@@ -409,6 +447,24 @@ pub use roots::filesystem_skill_candidates;
 
 #[cfg(test)]
 mod tests;
+
+// Package a built-in OpenCode skill (shipped inside the binary with no on-disk
+// files) as a canonical single-file SKILL.md package from its retained body.
+fn built_in_skill_package(
+    name: &str,
+    description: &str,
+    body: &str,
+) -> Result<crate::skill::CharioxSkillPackage, DaemonError> {
+    let name_yaml =
+        serde_json::to_string(name).map_err(|_| failure("invalid OpenCode built-in skill name"))?;
+    let description_yaml = serde_json::to_string(description)
+        .map_err(|_| failure("invalid OpenCode built-in skill description"))?;
+    let skill_md = format!("---\nname: {name_yaml}\ndescription: {description_yaml}\n---\n{body}");
+    crate::skill::package_single_skill_md(
+        std::path::Path::new(OPENCODE_BUILT_IN_LOCATION),
+        &skill_md,
+    )
+}
 
 // Body retained by OpenCode's ConfigMarkdown parser, without YAML frontmatter.
 fn native_body(body: &str) -> Option<&str> {

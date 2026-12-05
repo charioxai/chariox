@@ -164,6 +164,9 @@ fn opencode_skill_candidates(
             if observed_body.is_none() && exposure != NativeSkillExposure::Disabled {
                 exposure = NativeSkillExposure::Unverified;
             }
+            let location = skill.get("location").and_then(Value::as_str).unwrap_or("");
+            let is_built_in =
+                location == crate::provider::skill_inventory::OPENCODE_BUILT_IN_LOCATION;
             Some(NativeSkillCandidate {
                 name: name.into(),
                 description: skill
@@ -171,17 +174,17 @@ fn opencode_skill_candidates(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .into(),
-                skill_file: skill
-                    .get("location")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .into(),
+                skill_file: location.into(),
                 exposure,
                 supports_load_ack: true,
                 observed_body_digest: observed_body.map(|body| {
                     use sha2::{Digest, Sha256};
                     format!("{:x}", Sha256::digest(body.trim().as_bytes()))
                 }),
+                built_in_body: is_built_in
+                    .then_some(observed_body)
+                    .flatten()
+                    .map(str::to_string),
                 discovery_error: observed_body
                     .is_none()
                     .then(|| "official native inventory did not provide its retained body".into()),
@@ -265,6 +268,7 @@ mod tests {
             supports_load_ack: true,
             observed_body_digest: retained
                 .map(|body| format!("{:x}", Sha256::digest(body.trim().as_bytes()))),
+            built_in_body: None,
             discovery_error: None,
             plugin: None,
         };
@@ -293,5 +297,26 @@ mod tests {
         assert!(glob_matches("internal-*", "internal-docs"));
         assert!(glob_matches("r?view", "review"));
         assert!(!glob_matches("review.*", "review-other"));
+    }
+    #[test]
+    fn built_in_skill_retains_body_only_for_built_in_location_and_follows_permissions() {
+        let skills = serde_json::json!([
+            {"name":"customize-opencode","description":"Configure opencode","content":"# Built-in","location":"<built-in>"},
+            {"name":"review","description":"Review","content":"# Disk","location":"/skills/review/SKILL.md"}
+        ]);
+        let agents = serde_json::json!([
+            {"name":"build","permission":[{"permission":"*","pattern":"*","action":"allow"}]},
+            {"name":"restricted","permission":[
+                {"permission":"*","pattern":"*","action":"allow"},
+                {"permission":"skill","pattern":"customize-opencode","action":"deny"}
+            ]}
+        ]);
+        let allowed = opencode_skill_candidates(&skills, &agents, "build").unwrap();
+        assert_eq!(allowed[0].exposure, NativeSkillExposure::Confirmed);
+        assert_eq!(allowed[0].built_in_body.as_deref(), Some("# Built-in"));
+        assert_eq!(allowed[1].built_in_body, None);
+        let denied = opencode_skill_candidates(&skills, &agents, "restricted").unwrap();
+        assert_eq!(denied[0].exposure, NativeSkillExposure::Disabled);
+        assert_eq!(denied[0].built_in_body.as_deref(), Some("# Built-in"));
     }
 }
