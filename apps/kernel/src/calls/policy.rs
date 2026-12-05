@@ -185,9 +185,15 @@ impl CallPolicy {
     }
 
     pub fn evaluate_inbound(&self, raw_number: &str, minute_of_day: u16) -> InboundDecision {
-        let number = match normalize_phone_number(raw_number) {
+        let normalized = normalize_phone_number(raw_number);
+        let number = match normalized {
             Ok(number) => number,
             Err(error) => {
+                if matches!(self.inbound_mode, InboundCallMode::AskOwner) {
+                    return InboundDecision::AskOwner {
+                        reason: "inbound call from withheld or unparsed caller id requires owner approval".to_string(),
+                    };
+                }
                 return InboundDecision::Decline {
                     reason: format!("invalid caller number: {error}"),
                 };
