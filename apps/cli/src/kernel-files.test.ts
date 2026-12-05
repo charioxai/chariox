@@ -464,3 +464,120 @@ test("put of an empty file and of a file whose partial is already whole still as
     assert.deepEqual(requestsOf(kernel, "WriteKernelFile").map(write => [write.offset, String(write.data_base64).length]), [[0, 0], [CHUNK + 3, 0]])
   })
 })
+
+test("put starts fresh instead of failing with file_hash_mismatch when a stale partial belongs to a different upload", async () => {
+  for (const overwrite of [true, false]) {
+    for (const [label, size] of [["same-size", CHUNK + 17], ["larger", 2 * CHUNK + 29], ["smaller", Math.floor(CHUNK / 2)]] as const) {
+      await withRig(async ({ kernel, store, dir, socket }) => {
+        const stalePartial = Buffer.alloc(CHUNK + 17, 0xaa)
+        const replacement = Buffer.alloc(size, 0x5b)
+        const remote = `/srv/${label}-${overwrite ? "ow" : "new"}.bin`
+        if (overwrite) store.files.set(remote, Buffer.from("previous-published"))
+        store.partials.set(remote, stalePartial)
+        const local = join(dir, `${label}.bin`)
+        await writeFile(local, replacement)
+
+        const argv = ["files", "put", ...socket, ...(overwrite ? ["--overwrite"] : []), local, remote]
+        const result = await chariox(argv)
+        assert.equal(result.exit, 0, `${label} (overwrite=${overwrite}): ${result.stderr}`)
+        assert.deepEqual(store.files.get(remote), replacement)
+        assert.equal(store.partials.has(remote), false)
+        const printed = JSON.parse(result.stdout)
+        assert.equal(printed.sha256, sha256(replacement))
+        assert.equal(printed.resumed_from, 0)
+        assert.equal(printed.bytes_sent_or_received, replacement.length)
+        const writes = requestsOf(kernel, "WriteKernelFile")
+        assert.equal(writes[0]!.offset, 0, `${label} (overwrite=${overwrite}) must start from offset 0`)
+        assert.notEqual(writes[0]!.upload_id, "00000000-0000-0000-0000-000000000001", "stale partial identity must not be reused")
+      })
+    }
+  }
+})
+
+test("put with --overwrite still resumes from a matching partial of the same file without re-sending its prefix", async () => {
+  await withRig(async ({ kernel, store, dir, socket }) => {
+    const content = randomBytes(2 * CHUNK + 19)
+    await writeFile(join(dir, "same.bin"), content)
+    store.files.set("/srv/same.bin", Buffer.from("old-version"))
+    store.partials.set("/srv/same.bin", content.subarray(0, CHUNK + 11))
+
+    const result = await chariox(["files", "put", ...socket, "--overwrite", join(dir, "same.bin"), "/srv/same.bin"])
+    assert.equal(result.exit, 0, result.stderr)
+    assert.deepEqual(store.files.get("/srv/same.bin"), content)
+    assert.deepEqual(requestsOf(kernel, "WriteKernelFile").map(write => write.offset), [CHUNK + 11, 2 * CHUNK + 11])
+    assert.ok(requestsOf(kernel, "WriteKernelFile").every(write => write.upload_id === "00000000-0000-0000-0000-000000000001"))
+    const printed = JSON.parse(result.stdout)
+    assert.equal(printed.resumed_from, CHUNK + 11)
+    assert.equal(printed.bytes_sent_or_received, content.length - (CHUNK + 11))
+  })
+})
+
+test("put recovers once from offset 0 if a resumed partial changes before write and fails with file_hash_mismatch", async () => {
+  const content = randomBytes(2 * CHUNK + 5)
+  let swapped = false
+  let activeStore: FakeKernelFiles | null = null
+  await withRig(async ({ kernel, store, dir, socket }) => {
+    activeStore = store
+    await writeFile(join(dir, "race.bin"), content)
+    store.partials.set("/srv/race.bin", Buffer.from(content.subarray(0, CHUNK)))
+    const result = await chariox(["files", "put", ...socket, "--overwrite", join(dir, "race.bin"), "/srv/race.bin"])
+    assert.equal(result.exit, 0, result.stderr)
+    assert.deepEqual(store.files.get("/srv/race.bin"), content)
+    const printed = JSON.parse(result.stdout)
+    assert.equal(printed.resumed_from, 0)
+    assert.equal(printed.bytes_sent_or_received, content.length)
+    const writes = requestsOf(kernel, "WriteKernelFile")
+    assert.ok(writes.some(write => write.offset === CHUNK), "first attempt resumed after prefix matched")
+    assert.ok(writes.some(write => write.offset === 0), "recovery must re-upload from offset 0")
+  }, serve => (socket, frame) => {
+    // Mutate the partial in-place after its prefix hash was checked, simulating a race.
+    if (!swapped && "WriteKernelFile" in frame.request) {
+      const req = frame.request.WriteKernelFile as { path: string; offset: number }
+      if (req.offset > 0 && activeStore) {
+        swapped = true
+        const corrupted = Buffer.from(content.subarray(0, CHUNK))
+        corrupted[0] = corrupted[0]! ^ 0xff
+        activeStore.partials.set(req.path, corrupted)
+      }
+    }
+    serve(socket, frame)
+  })
+})
+
+test("put still fails with file_hash_mismatch on a fresh upload when the target reports a hash mismatch", async () => {
+  const corrupting = (serve: ReturnType<typeof serveKernelFiles>) => (socket: WebSocket, frame: FakeKernelFrame) => {
+    if ("WriteKernelFile" in frame.request) {
+      const write = frame.request.WriteKernelFile as { data_base64: string }
+      const bytes = Buffer.from(write.data_base64, "base64")
+      if (bytes.length > 0) bytes[0] = bytes[0]! ^ 1
+      write.data_base64 = bytes.toString("base64")
+    }
+    serve(socket, frame)
+  }
+  await withRig(async ({ kernel, store, dir, socket }) => {
+    const content = randomBytes(CHUNK + 5)
+    await writeFile(join(dir, "bad.bin"), content)
+    const result = await chariox(["files", "put", ...socket, join(dir, "bad.bin"), "/srv/bad.bin"])
+    assert.equal(result.exit, 1)
+    assert.equal(JSON.parse(result.stderr).error.code, "file_hash_mismatch")
+    assert.equal(store.files.has("/srv/bad.bin"), false)
+    assert.equal(store.partials.has("/srv/bad.bin"), false)
+    assert.deepEqual(requestsOf(kernel, "WriteKernelFile").map(w => w.offset), [0, CHUNK])
+  }, corrupting)
+})
+
+test("get recovers from offset 0 when a stale local .chariox-partial belongs to a different download", async () => {
+  await withRig(async ({ store, dir, socket }) => {
+    const remote = randomBytes(2 * CHUNK + 13)
+    store.files.set("/srv/fresh.bin", remote)
+    const stale = Buffer.alloc(CHUNK + 5, 0xcc)
+    await writeFile(join(dir, "fresh.bin.chariox-partial"), stale, { mode: 0o600 })
+    const result = await chariox(["files", "get", ...socket, "/srv/fresh.bin", join(dir, "fresh.bin")])
+    assert.equal(result.exit, 0, result.stderr)
+    assert.deepEqual(await readFile(join(dir, "fresh.bin")), remote)
+    assert.deepEqual(await readdir(dir), ["fresh.bin"])
+    const printed = JSON.parse(result.stdout)
+    assert.equal(printed.resumed_from, 0)
+    assert.equal(printed.bytes_sent_or_received, remote.length)
+  })
+})
