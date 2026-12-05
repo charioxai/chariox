@@ -1,3 +1,5 @@
+import { formatAccountGrantCommand } from './setup-helpers.mjs';
+
 const state = {
   accounts: [],
   folders: [],
@@ -348,13 +350,11 @@ el('btn-setup-discover').onclick = async () => {
   try {
     const res = await callBackend('mail_setup_discover', { email });
     const lines = [];
-    if (res?.imap?.host && res?.smtp?.host) {
-      const acctSlug = email.replace(/[^a-zA-Z0-9._-]+/g, '-').toLowerCase();
+    const grantCmd = formatAccountGrantCommand(email, res);
+    if (grantCmd) {
       lines.push(`Discovered IMAP ${res.imap.host}:${res.imap.port} & SMTP ${res.smtp.host}:${res.smtp.port}.`);
       lines.push('Bind your Vault app-password entry with:');
-      lines.push(
-        `/app account grant <mail-installation-id> ${acctSlug} mail-secret <vault-entry-id> --allow write --auth-kind secret --tcp-endpoint ${res.imap.host}:${res.imap.port} --tcp-endpoint ${res.smtp.host}:${res.smtp.port}`,
-      );
+      lines.push(grantCmd);
       lines.push('');
     }
     lines.push(JSON.stringify(res, null, 2));

@@ -2539,4 +2539,31 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it('R7 P2 #1: Mail Add account discovery prints a kernel-valid ^[a-z0-9-]{1,32}$ account slug', async () => {
+    const { normalizeAccountSlug, formatAccountGrantCommand } = await import('../ui/setup-helpers.mjs');
+    const kernelAccountNameRe = /^[a-z0-9-]{1,32}$/;
+    for (const email of [
+      'alice@gmail.com',
+      'Alice.Smith_42+work@sub.example.co.uk',
+      'very.long.user.name.with.dots_and_underscores@corporate-mail.example.org',
+      '___@!!!',
+      '',
+    ]) {
+      const slug = normalizeAccountSlug(email);
+      assert.match(slug, kernelAccountNameRe, `slug for ${JSON.stringify(email)} must match kernel account_name(): got ${JSON.stringify(slug)}`);
+      const cmd = formatAccountGrantCommand(email, {
+        imap: { host: 'imap.fastmail.com', port: 993 },
+        smtp: { host: 'smtp.fastmail.com', port: 465 },
+      });
+      assert.ok(cmd && cmd.startsWith('/app account grant <mail-installation-id> '));
+      const parts = cmd.split(/\s+/);
+      assert.match(parts[4], kernelAccountNameRe, `printed /app account grant account arg must match kernel validator: ${parts[4]}`);
+    }
+    const appUiSrc = fs.readFileSync(new URL('../ui/app.mjs', import.meta.url), 'utf8');
+    assert.ok(
+      appUiSrc.includes('formatAccountGrantCommand'),
+      'apps/mail/ui/app.mjs must use formatAccountGrantCommand from setup-helpers.mjs',
+    );
+  });
 });
