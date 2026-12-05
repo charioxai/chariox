@@ -91,15 +91,41 @@ impl KernelRuntimeState {
                     &other_tasks
                 };
                 let task = tasks.iter().rev().find(|task| task.agent_id == agent.id());
+                let outcome = match task {
+                    Some(task)
+                        if matches!(
+                            task.state,
+                            ExecutionState::Done | ExecutionState::Cancelled
+                        ) =>
+                    {
+                        let task_outcome = self.owned.finished_task_outcome(task, None);
+                        // A later prompt refused before task admission leaves no newer task, only a
+                        // newer failed settlement in operational history.
+                        self.owned
+                            .latest_recorded_turn_outcome(agent.session_id(), agent.id())
+                            .filter(|(prompt_id, settled_at_ms, outcome)| {
+                                outcome.is_error()
+                                    && prompt_id.as_deref() != Some(task.prompt_id.as_str())
+                                    && *settled_at_ms >= task.last_progress_at_ms
+                            })
+                            .map(|(_, _, outcome)| outcome)
+                            .or(Some(task_outcome))
+                    }
+                    Some(_) => None,
+                    None => self
+                        .owned
+                        .latest_recorded_turn_outcome(agent.session_id(), agent.id())
+                        .map(|(_, _, outcome)| outcome),
+                };
+                let failed = outcome
+                    .as_ref()
+                    .is_some_and(crate::provider::TurnOutcome::is_error);
                 Some(NodeTurn {
                     active,
                     parked: task.is_some_and(|task| task.state == ExecutionState::Waiting),
                     blocked: task.is_some_and(|task| task.state == ExecutionState::Blocked),
-                    outcome: task
-                        .filter(|task| {
-                            matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
-                        })
-                        .map(|task| self.owned.finished_task_outcome(task, None)),
+                    failed,
+                    outcome,
                 })
             },
             &|agent| {

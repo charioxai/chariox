@@ -23,6 +23,8 @@ pub(crate) struct NodeTurn {
     pub(crate) active: bool,
     pub(crate) parked: bool,
     pub(crate) blocked: bool,
+    /// True when durable history records the agent's latest turn as failed (also across restarts).
+    pub(crate) failed: bool,
     pub(crate) outcome: Option<TurnOutcome>,
 }
 
@@ -55,6 +57,7 @@ fn node_state(
         Some(PromptStatus::Dispatching) => AgentTreeState::Starting,
         Some(PromptStatus::Running | PromptStatus::Cancelling) => AgentTreeState::Running,
         _ if room.agent_is_waiting(agent.id()) => AgentTreeState::Waiting,
+        _ if turn.failed => AgentTreeState::Error,
         _ => AgentTreeState::Idle,
     }
 }

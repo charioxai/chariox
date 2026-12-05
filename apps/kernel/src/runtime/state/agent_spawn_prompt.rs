@@ -31,7 +31,13 @@ impl KernelRuntimeState {
             .owned
             .operational_history_store
             .load_prompt_settlement_event(room, agent.id(), &prompt_id)?
-            .is_some()
+            .is_some_and(|event| {
+                event
+                    .metadata
+                    .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+                    .and_then(serde_json::Value::as_str)
+                    != Some("failed")
+            })
         {
             return Ok(());
         }
@@ -51,16 +57,22 @@ impl KernelRuntimeState {
             refresh_projection: true,
         };
         prepared.prepare_task_prompt_identity(|| self.owned.session_store.reserve_prompt_id())?;
-        let submission = self
-            .submit_prepared_prompt(prepared)
-            .await
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "agent.spawn",
-                message: format!(
-                    "agent {} was created, but its first prompt could not be admitted: {error}",
-                    agent.agent_ref()
-                ),
-            })?;
+        let failed_prompt = prepared.prompt.clone();
+        let submission = match self.submit_prepared_prompt(prepared).await {
+            Ok(submission) => submission,
+            Err(error) => {
+                self.owned
+                    .record_prompt_admission_failure(room, agent, &failed_prompt, &error);
+                self.publish_changed_agent_trees();
+                return Err(DaemonError::LocalTransport {
+                    operation: "agent.spawn",
+                    message: format!(
+                        "agent {} was created, but its first prompt could not be admitted: {error}",
+                        agent.agent_ref()
+                    ),
+                });
+            }
+        };
         if let Some(dispatch) = submission.dispatch {
             if let PromptSubmissionOutcome::Started { prompt } = submission.outcome {
                 self.start_active_turn_with_trace_id(

@@ -371,6 +371,25 @@ impl KernelRuntimeOwnedState {
         self.append_provider_failure_entry(session_id, provider_run_id, agent_id, notice);
     }
 
+    /// A failed turn's calm explanation and recovery attributed to a specific prompt that
+    /// was refused before becoming active.
+    pub(super) fn record_provider_failure_notice_for_prompt(
+        &self,
+        session_id: &str,
+        provider_run_id: &str,
+        agent_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+        notice: String,
+    ) {
+        self.append_provider_failure_entry_with_prompt(
+            session_id,
+            provider_run_id,
+            agent_id,
+            Some(prompt),
+            notice,
+        );
+    }
+
     /// A refused dispatch shows the owner a typed explanation and recovery; a
     /// kernel-side error stays an internal diagnostic.
     pub(super) fn record_dispatch_failure_output(
@@ -415,6 +434,23 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         message: String,
     ) {
+        self.append_provider_failure_entry_with_prompt(
+            session_id,
+            provider_run_id,
+            agent_id,
+            None,
+            message,
+        );
+    }
+
+    fn append_provider_failure_entry_with_prompt(
+        &self,
+        session_id: &str,
+        provider_run_id: &str,
+        agent_id: &str,
+        prompt: Option<&crate::session::PromptQueueItem>,
+        message: String,
+    ) {
         if message.is_empty() {
             return;
         }
@@ -429,8 +465,14 @@ impl KernelRuntimeOwnedState {
             );
             return;
         }
-        let prompt_metadata =
-            self.active_prompt_transcript_metadata_for_agent(session_id, Some(agent_id));
+        let prompt_metadata = match prompt {
+            Some(prompt) => ActivePromptTranscriptMetadata {
+                prompt_id: Some(prompt.id().to_string()),
+                prompt_origin: Some(prompt.prompt_origin()),
+                source_attachment_id: Some(prompt.source_attachment_id().to_string()),
+            },
+            None => self.active_prompt_transcript_metadata_for_agent(session_id, Some(agent_id)),
+        };
         let history_entry = crate::history::SessionHistoryEntry::provider_output(
             session_id,
             provider_run_id,
@@ -440,7 +482,35 @@ impl KernelRuntimeOwnedState {
             message.clone(),
         )
         .with_prompt_origin(prompt_metadata.prompt_origin)
-        .with_source_attachment_id(prompt_metadata.source_attachment_id);
+        .with_source_attachment_id(prompt_metadata.source_attachment_id.clone());
+        if let Some(prompt) = prompt {
+            let mut prepared = self.prepare_history_entries(session_id, vec![history_entry]);
+            for item in &mut prepared {
+                item.context = self.operational_history_context(
+                    &item.entry,
+                    Some(prompt.id()),
+                    prompt.workflow_run_id(),
+                    prompt.workflow_node_run_id(),
+                );
+            }
+            let sequence = self
+                .append_prepared_history_entries(prepared)
+                .into_iter()
+                .next();
+            self.fan_out_terminal_outputs(
+                session_id,
+                vec![TerminalOutputBatchAppend {
+                    provider_run_id: provider_run_id.to_string(),
+                    agent_id: Some(agent_id.to_string()),
+                    kind: crate::terminal::TerminalOutputKind::ProviderError,
+                    merge_key: None,
+                    sequence,
+                    prompt: Some(prompt_metadata),
+                    bytes: message.into_bytes(),
+                }],
+            );
+            return;
+        }
         self.append_history_and_fan_out(
             session_id,
             None,
