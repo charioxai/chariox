@@ -2315,16 +2315,22 @@ pub(crate) fn finish_provider_event_submit(
         state: state.into(),
         now: crate::session::unix_epoch_ms(),
     })? {
-        Outcome::Event(settled) => Ok(Some(EventSubmitReceipt {
-            steered,
-            stale: false,
-            notice: Some(if state == "failed" {
-                opencode_steer_conflict_notice(settled.sequence)
-            } else {
-                receipt_notice(&settled)
-            }),
-            refused: (settled.state == "pending").then_some(settled),
-        })),
+        Outcome::Event(settled) => {
+            let retired_refusal = settled.state == "expired" && state == "rejected";
+            let refused = settled.state == "pending" || retired_refusal;
+            Ok(Some(EventSubmitReceipt {
+                steered,
+                stale: false,
+                notice: (!retired_refusal).then(|| {
+                    if state == "failed" {
+                        opencode_steer_conflict_notice(settled.sequence)
+                    } else {
+                        receipt_notice(&settled)
+                    }
+                }),
+                refused: refused.then_some(settled),
+            }))
+        }
         _ => Err(error("receipt outcome mismatch")),
     }
 }

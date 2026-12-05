@@ -5,6 +5,7 @@ mod goal_waits;
 mod goal_yields;
 mod open_sources;
 mod owner_wait;
+mod process_match_lifecycle;
 mod stale_waits;
 mod unwaited_timers;
 mod wakeable_agents;
