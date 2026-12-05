@@ -402,11 +402,6 @@ impl RoomTerminalService {
             .ok()
             .flatten()
             .and_then(|pid| i32::try_from(pid).ok());
-        if shell_pid.is_some() {
-            // The session sweep ends what stays in the session, after a job that is
-            // detaching had time to leave; an immediate group kill would not wait.
-            pty.hand_group_cleanup_to_owner(&run_id);
-        }
         let record = TerminalRecord {
             terminal_id: terminal_id.clone(),
             scope: spec.scope.clone(),

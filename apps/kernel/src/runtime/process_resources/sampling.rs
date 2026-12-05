@@ -128,7 +128,8 @@ const NOTHING_LEFT_GRACE: std::time::Duration = std::time::Duration::from_secs(1
 #[cfg(unix)]
 const MARKER_NAME: &str = "CHARIOX_RESOURCE_DOMAIN";
 
-#[cfg(unix)]
+// Linux tells a workload's processes by its cgroup; only the watchdog tests mark them there.
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
 pub(super) fn new_marker() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
@@ -994,6 +995,16 @@ impl From<SamplingError> for String {
     }
 }
 
+/// A table read a test fails with `errno`: a shortage the next tick
+/// retries, any other failure a table the watch cannot use.
+fn injected_failure(errno: i32) -> SamplingError {
+    let error = std::io::Error::from_raw_os_error(errno);
+    match shortage(&error) {
+        Some(errno) => SamplingError::Short(errno),
+        None => SamplingError::Unusable(error.to_string()),
+    }
+}
+
 /// Sampling can retry when the kernel gets descriptors, files or memory back.
 fn shortage(error: &std::io::Error) -> Option<i32> {
     #[cfg(unix)]
@@ -1176,7 +1187,7 @@ fn fresh_rows(root: u32) -> Result<Vec<Row>, String> {
 
 pub(super) fn process_rows(root: u32) -> Result<std::sync::Arc<Vec<Row>>, SamplingError> {
     if let Some(errno) = table_failure::injected(root) {
-        return Err(SamplingError::Short(errno));
+        return Err(injected_failure(errno));
     }
     #[cfg(test)]
     if let Some(rows) = TEST_SAMPLER.with(|sampler| sampler.borrow().as_ref().map(Sampler::rows)) {

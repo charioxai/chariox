@@ -38,6 +38,8 @@ if (args[0] === "info") { console.log("engine-synthetic"); process.exit(0); }
 if (args[0] === "inspect" && !args.includes("--format") && !args.includes("-f")) {
  console.log(JSON.stringify([{Id: "a".repeat(64), State: {Running: true, Paused: false, Restarting: false, Status: "running", Pid: 123, StartedAt: "start", FinishedAt: ""}, HostConfig: {PidMode: "", RestartPolicy: {Name: "no"}}, Config: {Labels: {"io.chariox.slice.id": "slice-1", "io.chariox.slice.owner-kernel-id": "kernel-a", "io.chariox.slice.owner-machine-id": "machine-a"}}}])); process.exit(0);
 }
+if (args[0] === "exec" && args.at(-2) === "id" && args.at(-1) === "-u") { console.log("1001"); process.exit(0); }
+if (args[0] === "run" && args.includes("nsenter")) process.exit(0);
 if (args[0] === "exec" && args.includes("python3")) { console.log(JSON.stringify({disposition: "clear", profileProcessCount: 0})); process.exit(0); }
 if (args[0] === "inspect") {
  const format = args[args.indexOf("--format") + 1] ?? "";

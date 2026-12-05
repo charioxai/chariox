@@ -26,7 +26,7 @@ pub(crate) struct OwnedProcessSignals {
     retiring: bool,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ProcessWitness {
     root: u32,
     exclusive_session: Option<u32>,
@@ -35,6 +35,21 @@ pub(crate) struct ProcessWitness {
 }
 
 impl ProcessWitness {
+    /// A Room job leading the session it was launched in, as the record a hot
+    /// reload hands over names it; its processes are in its run.
+    pub(crate) fn launched(pid: u32) -> Self {
+        #[cfg(target_os = "linux")]
+        let start = linux_start(pid).ok().flatten().unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let start = String::new();
+        Self {
+            root: pid,
+            exclusive_session: Some(pid),
+            owned: BTreeMap::from([(pid, start)]),
+            marker: None,
+        }
+    }
+
     pub(crate) fn pid(&self) -> u32 {
         self.root
     }
@@ -1208,7 +1223,21 @@ impl FrozenLinuxProcess {
             if std::fs::read_link(root.join("ns/pid"))? != namespace {
                 return Err(io::Error::other("stopped process changed PID namespace"));
             }
-            tasks_stopped(self.pid)
+            for task in std::fs::read_dir(root.join("task"))? {
+                let stat = match std::fs::read(task?.path().join("stat")) {
+                    Ok(stat) => stat,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                let state = stat
+                    .iter()
+                    .rposition(|byte| *byte == b')')
+                    .and_then(|end| stat.get(end + 2));
+                if !matches!(state, Some(b'T' | b't' | b'Z' | b'X')) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         })();
         // A process can exit while the namespace and threads are being read.
         if witnessed_exit(&self.start, witnessed_row(self.pid)?)? {

@@ -672,13 +672,13 @@ mod wake_allocation_tests {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            let mut child = crate::process_spawn::spawn_command(command).unwrap();
+            let mut child = command.spawn().unwrap();
             std::fs::write(state.join("owned.pid"), child.id().to_string()).unwrap();
             Self {
                 stdin: Some(child.stdin.take().unwrap().into()),
                 stdout: Some(child.stdout.take().unwrap().into()),
                 stderr: Some(child.stderr.take().unwrap().into()),
-                child: ClaudeChild::Started(child),
+                child: ClaudeChild::started(child),
                 _state: state,
             }
         }

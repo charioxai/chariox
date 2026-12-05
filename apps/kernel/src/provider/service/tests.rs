@@ -1187,3 +1187,111 @@ for line in sys.stdin:
         Some("PUBLISHED https://github.com/me/project")
     );
 }
+
+/// A launch accepted before the stop initializes its binding later, on its own
+/// task: the stop's run retirement never owns that child.
+#[test]
+fn an_accepted_structured_launch_starts_no_child_once_the_kernel_stops() {
+    let root = crate::test_support::TestWorktree::new("structured-launch-after-stop");
+    let marker = root.path().join("child-started");
+    let request = LaunchProviderRequest::new("s", "claude", "claude", "default", "sonnet");
+    let run = RuntimeProviderRun::new(
+        "accepted-before-stop",
+        &request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "accepted-before-stop".into(),
+            pty_target: None,
+            pty_program: Some("/bin/sh".into()),
+            pty_args: vec![
+                "-c".into(),
+                "touch \"$0\"; exec cat".into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            pty_env: Default::default(),
+            pty_env_remove: vec![],
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let store = crate::provider::ProviderProcessServiceStore::new(ProviderProcessService::new());
+    store.write().insert_run_for_test(run.clone());
+
+    store.stop_launches_for_shutdown();
+    let binding = store.initialize_runtime_binding_with_credentials(
+        &run,
+        &crate::provider::ProviderCredentialEnvironment::default(),
+    );
+
+    let started = marker.exists();
+    // Dropping a binding that got through retires (ends) the child it started.
+    let refused = match binding {
+        Ok(binding) => {
+            drop(binding);
+            None
+        }
+        Err(error) => Some(error.to_string()),
+    };
+    assert!(
+        !started,
+        "a structured child started after the kernel began to stop"
+    );
+    let refused = refused.expect("the binding must be refused once the kernel stops");
+    assert!(refused.contains("the kernel is stopping"), "{refused}");
+}
+
+/// The stop begins while an admitted launch is still on its way to the spawn
+/// (resource and pipe setup): the spawn itself is refused, not only the binding.
+#[test]
+fn a_structured_spawn_paused_past_its_admission_starts_no_child_once_the_stop_begins() {
+    let root = crate::test_support::TestWorktree::new("structured-spawn-paused-past-admission");
+    let marker = root.path().join("child-started");
+    let request = LaunchProviderRequest::new("s", "claude", "claude", "default", "sonnet");
+    let run = RuntimeProviderRun::new(
+        "paused-past-admission",
+        &request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "paused-past-admission".into(),
+            pty_target: None,
+            pty_program: Some("/bin/sh".into()),
+            pty_args: vec![
+                "-c".into(),
+                "touch \"$0\"; exec cat".into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            pty_env: Default::default(),
+            pty_env_remove: vec![],
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let store = crate::provider::ProviderProcessServiceStore::new(ProviderProcessService::new());
+    store.write().insert_run_for_test(run.clone());
+    let (entered, release) = store.spawn_gate().pause_next_start_for_test();
+    let launching = store.clone();
+    let launch = std::thread::spawn(move || {
+        launching
+            .initialize_runtime_binding_with_credentials(
+                &run,
+                &crate::provider::ProviderCredentialEnvironment::default(),
+            )
+            // A binding that got through retires (ends) its child when dropped here.
+            .map(|binding| binding.is_some())
+            .map_err(|error| error.to_string())
+    });
+    entered
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the admitted launch reaches its spawn");
+
+    store.stop_launches_for_shutdown();
+    release.send(()).unwrap();
+    let result = launch.join().unwrap();
+
+    let refused = result.expect_err("the spawn must be refused once the stop began");
+    assert!(refused.contains("the kernel is stopping"), "{refused}");
+    assert!(
+        !marker.exists(),
+        "a structured child started after the stop began"
+    );
+}

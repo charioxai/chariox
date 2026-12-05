@@ -146,7 +146,7 @@ impl Workload {
         }
         let (program, args) =
             prepared.command(if launcher { "python3" } else { "/bin/sh" }.into(), argv);
-        let mut command = std::process::Command::new(program);
+        let mut command = prepared.joined(std::process::Command::new(program));
         command.args(args);
         // SAFETY: only `prctl` runs between fork and exec. The root dies with
         // the test that started it; its commands die with it.
@@ -329,9 +329,9 @@ pub(super) fn pool(ceiling_mib: u64) -> Arc<pool::Pool> {
 
 pub(super) fn domain(pool: &Arc<pool::Pool>, unit: &str, cgroup: bool) -> PreparedDomain {
     if cgroup {
-        let prepared = PreparedDomain::in_pool(unit, None, pool.clone());
+        let prepared = PreparedDomain::in_pool(unit, None, pool.clone()).unwrap();
         #[cfg(target_os = "linux")]
-        assert!(prepared.cgroup.is_some(), "cgroup delegation required");
+        assert!(prepared.cgroup().is_some(), "cgroup delegation required");
         prepared
     } else {
         PreparedDomain::watchdog(unit, None, pool.clone())
@@ -1000,7 +1000,7 @@ fn a_fast_runaway_is_paused_before_the_oom_killer() {
 fn owner_cap(cgroup: bool) {
     let pool = super::tests::roomy();
     let prepared = if cgroup {
-        PreparedDomain::in_pool("capped", Some(128 * MIB), pool)
+        PreparedDomain::in_pool("capped", Some(128 * MIB), pool).unwrap()
     } else {
         PreparedDomain::watchdog("capped", Some(128 * MIB), pool)
     };

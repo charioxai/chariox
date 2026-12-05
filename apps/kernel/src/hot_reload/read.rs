@@ -108,6 +108,12 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
     let agent_covered = covers(&mut document, &mut unreadable);
     let leases = parts(&mut document, "leases", &mut unreadable, lease_part);
     let retiring = parts(&mut document, "retiring", &mut unreadable, provider_part);
+    let pending_ends = parts(
+        &mut document,
+        "pending_ends",
+        &mut unreadable,
+        pending_end_part,
+    );
     // What is left is the document's own: descriptors and listeners.
     let mut handover: Handover = serde_json::from_value(document).map_err(|e| e.to_string())?;
     handover.user_domain = user_domain;
@@ -121,6 +127,7 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
     handover.agent_covered = agent_covered;
     handover.leases = leases;
     handover.retiring = retiring;
+    handover.pending_ends = pending_ends;
     Ok(ReadHandover {
         handover,
         unreadable,
@@ -331,6 +338,14 @@ fn released_job_part(part: &Value) -> Salvaged {
     }
 }
 
+fn pending_end_part(part: &Value) -> Salvaged {
+    let leader = number(part, &["leader"]).map(|pid| pid as u32);
+    Salvaged {
+        pids: leader.into_iter().collect(),
+        ..Salvaged::default()
+    }
+}
+
 fn local_job_part(part: &Value) -> Salvaged {
     // A running command owns a ProcessWitness (birth identities + launch claim),
     // optional cgroup, and its state/log/output descriptors. Salvaging the full
@@ -386,6 +401,7 @@ pub(super) fn salvage_document(body: &[u8]) -> Vec<Unreadable> {
         ("released_jobs", released_job_part),
         ("watched", watched_part),
         ("local_jobs", local_job_part),
+        ("pending_ends", pending_end_part),
     ];
     let mut unreadable = Vec::new();
     for (list, salvage) in lists {

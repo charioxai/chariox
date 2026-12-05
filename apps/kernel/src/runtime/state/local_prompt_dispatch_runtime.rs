@@ -1914,11 +1914,9 @@ impl KernelRuntimeState {
                 return;
             }
             let provider_credential_env = started.provider_credential_env.clone();
+            let binding_state = state.clone();
             let binding = tokio::task::spawn_blocking(move || {
-                crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
-                    &run,
-                    &provider_credential_env,
-                )
+                binding_state.initialize_provider_runtime_binding(&run, &provider_credential_env)
             })
             .await
             .map_err(|error| DaemonError::LocalTransport {

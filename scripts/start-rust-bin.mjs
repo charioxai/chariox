@@ -14,7 +14,14 @@ const repoRoot = path.resolve(__dirname, "..")
 const kernelDir = path.join(repoRoot, "apps/kernel")
 const relayDir = path.join(repoRoot, "apps/relay")
 
-export async function startRustBin(binaryName) {
+/** On Linux the kernel contains every provider process in a cgroup of its
+ * own, which systemd delegates to a transient scope; elsewhere it runs as is. */
+export function delegatedCommand(binaryPath, args, { platform = process.platform, uid = process.getuid?.() } = {}) {
+  if (platform !== "linux") return [binaryPath, args]
+  return ["systemd-run", [...(uid === 0 ? [] : ["--user"]), "--scope", "--quiet", "-p", "Delegate=yes", binaryPath, ...args]]
+}
+
+export async function startRustBin(binaryName, { delegated = false } = {}) {
   const binaryPath = rustBinaryPath(repoRoot, binaryName)
   const inputs = [
     path.join(repoRoot, "Cargo.toml"),
@@ -31,7 +38,10 @@ export async function startRustBin(binaryName) {
     await run("cargo", ["build", "--manifest-path", rustManifestPath(repoRoot, binaryName), "--bin", binaryName], repoRoot)
   }
 
-  const child = spawn(binaryPath, process.argv.slice(2), {
+  const [command, args] = delegated
+    ? delegatedCommand(binaryPath, process.argv.slice(2))
+    : [binaryPath, process.argv.slice(2)]
+  const child = spawn(command, args, {
     cwd: repoRoot,
     stdio: "inherit",
     env: process.env,

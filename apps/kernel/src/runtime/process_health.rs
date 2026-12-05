@@ -74,14 +74,38 @@ pub fn process_running(pid: u32) -> bool {
     resident_set_bytes_for_pid(pid).is_some()
 }
 
-/// Kills `pid` and the descendants found in one snapshot, each by its start
-/// identity, so a PID reused in the meantime is never signalled. There is no
-/// grace period in which a descendant's PID could be recycled.
-#[cfg(unix)]
+/// Ends `pid`, a child of this kernel its caller has not reaped, with all it
+/// started: its run on Linux, its run's process group on macOS (where `pid`
+/// leads it). Whether its run was ended.
+#[cfg(target_os = "linux")]
 pub(crate) fn terminate_process_tree(pid: u32) -> bool {
-    super::owned_process_signals::OwnedProcessSignals::for_pid(pid)
-        .and_then(|mut owned| owned.kill_owned_processes())
-        .is_ok()
+    let Some(target) = signal_pid(pid) else {
+        return false;
+    };
+    match super::process_resources::Run::of_process(pid) {
+        Some(run) => run.end(),
+        None => {
+            // SAFETY: the caller's own unreaped child, never 0, 1 or a group.
+            unsafe { libc::kill(target, libc::SIGKILL) };
+            false
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn terminate_process_tree(pid: u32) -> bool {
+    let Some(target) = signal_pid(pid) else {
+        return false;
+    };
+    // SAFETY: the caller's own unreaped child; its group only where it leads it.
+    unsafe {
+        if libc::getpgid(target) == target {
+            libc::kill(-target, libc::SIGKILL) == 0
+        } else {
+            libc::kill(target, libc::SIGKILL);
+            false
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -135,15 +159,17 @@ mod tests {
         assert_eq!(super::signal_pid(i32::MAX as u32), Some(i32::MAX));
     }
 
+    /// The tree is the child's run: a descendant in a session of its own ends too.
     #[cfg(target_os = "linux")]
     #[test]
     fn terminating_a_process_tree_ends_its_descendants_at_once() {
         use std::io::{BufRead, BufReader};
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 60 & echo $!; wait"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let run = crate::runtime::process_resources::Run::new("tree-test").unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "setsid sleep 60 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped());
+        let mut child = crate::process_spawn::spawn_command(command, &run).unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)

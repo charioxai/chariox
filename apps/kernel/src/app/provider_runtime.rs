@@ -1,8 +1,7 @@
 use crate::app::DaemonApp;
 use crate::error::DaemonError;
 use crate::provider::{
-    AgentEndpointMode, LaunchProviderRequest, ProviderProcessService, ProviderRuntimeBinding,
-    RuntimeProviderRun,
+    AgentEndpointMode, LaunchProviderRequest, ProviderRuntimeBinding, RuntimeProviderRun,
 };
 
 use super::provider_activation::ProviderRunActivationState;
@@ -68,7 +67,7 @@ impl DaemonApp {
     ) -> Result<RuntimeProviderRun, DaemonError> {
         let started =
             self.begin_workflow_provider_launch_for_node(request, workflow_node_run_id)?;
-        let binding = ProviderProcessService::initialize_runtime_binding_with_credentials(
+        let binding = self.providers.initialize_runtime_binding_with_credentials(
             &started.run,
             &started.provider_credential_env,
         );
@@ -500,7 +499,7 @@ impl DaemonApp {
         } else {
             self.start_provider_launch(request)?
         };
-        let binding = match ProviderProcessService::initialize_runtime_binding_with_credentials(
+        let binding = match self.providers.initialize_runtime_binding_with_credentials(
             &started.run,
             &started.provider_credential_env,
         ) {
@@ -532,7 +531,7 @@ impl DaemonApp {
         workflow_tools_enabled: bool,
     ) -> Result<RuntimeProviderRun, DaemonError> {
         let started = self.start_detached_provider_launch(request, workflow_tools_enabled)?;
-        let binding = ProviderProcessService::initialize_runtime_binding_with_credentials(
+        let binding = self.providers.initialize_runtime_binding_with_credentials(
             &started.run,
             &started.provider_credential_env,
         );

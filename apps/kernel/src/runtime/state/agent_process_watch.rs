@@ -58,6 +58,8 @@ struct OwnedChild {
     handing_over: bool,
     /// What the output showed when supervision stopped for a hot reload.
     handed_over: Option<OutputSnapshot>,
+    /// The run of a command no resource watch holds (a privileged one).
+    run: Option<crate::runtime::process_resources::Run>,
 }
 
 impl OwnedChild {
@@ -85,6 +87,12 @@ impl OwnedChild {
     fn adopted(pid: u32, birth: u64, wake: &str, origin: Origin, pipes: Vec<OwnedFd>) -> Self {
         Self::of(Leader::Adopted(pid), birth, wake, origin, pipes)
     }
+    /// Keeps `run` for as long as the command is supervised.
+    fn holding(mut self, run: crate::runtime::process_resources::Run) -> Self {
+        self.run = Some(run);
+        self
+    }
+
     fn of(child: Leader, birth: u64, wake: &str, origin: Origin, pipes: Vec<OwnedFd>) -> Self {
         Self {
             child,
@@ -99,6 +107,7 @@ impl OwnedChild {
             pipes,
             handing_over: false,
             handed_over: None,
+            run: None,
         }
     }
     fn fail_settlement(&mut self) {
@@ -367,15 +376,24 @@ fn spawn(
     removed: &[String],
     resources: &crate::runtime::process_resources::PreparedDomain,
 ) -> std::io::Result<Child> {
-    spawn_owned_session(command(wake, argv, cwd, env, removed, resources)?)
+    spawn_owned_session(
+        command(wake, argv, cwd, env, removed, resources)?,
+        &resources.run()?,
+    )
 }
 
-/// The child leads its own session, so the kernel owns its whole group.
-fn spawn_owned_session(mut command: Command) -> std::io::Result<Child> {
-    use std::os::unix::process::CommandExt;
+/// The child leads its own session, so the kernel owns its whole group, and
+/// joins `run`, which the caller keeps (on macOS joining is the `setsid`).
+fn spawn_owned_session(
+    command: Command,
+    run: &crate::runtime::process_resources::Run,
+) -> std::io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    let mut command = command;
     #[cfg(target_os = "linux")]
     // SAFETY: prctl is async-signal-safe; the child dies with the kernel.
     unsafe {
+        use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
             if libc::setsid() < 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(std::io::Error::last_os_error());
@@ -383,7 +401,7 @@ fn spawn_owned_session(mut command: Command) -> std::io::Result<Child> {
             Ok(())
         });
     }
-    crate::process_spawn::spawn_command(command)
+    crate::process_spawn::spawn_command(command, run)
 }
 
 /// Counts the process under its agent's share of the memory ceiling and lists
@@ -1050,7 +1068,11 @@ impl KernelRuntimeState {
 #[cfg(test)]
 mod tests {
     pub(super) fn test_resources() -> crate::runtime::process_resources::PreparedDomain {
-        crate::runtime::process_resources::PreparedDomain::for_tests()
+        let resources = crate::runtime::process_resources::PreparedDomain::new("test").unwrap();
+        // A test's process outlives the domain it passes to `spawn`: its run
+        // stays for the test binary's life, as a watch would hold it.
+        std::mem::forget(resources.run().unwrap());
+        resources
     }
 
     use super::*;
@@ -1137,17 +1159,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
         let args = watched.get_args().collect::<Vec<_>>();
         let managed_args = managed.get_args().collect::<Vec<_>>();
+        // It joins its run between fork and exec, so the boundary starts it.
+        assert_eq!(watched.get_program(), "/usr/bin/bwrap");
         assert_eq!(
-            watched.get_program(),
-            "/bin/sh",
-            "it joins its resource domain first"
-        );
-        assert_eq!(
-            args[args.len() - managed_args.len() - 1..],
-            [std::ffi::OsStr::new("/usr/bin/bwrap")]
-                .into_iter()
-                .chain(managed_args.iter().copied())
-                .collect::<Vec<_>>(),
+            args, managed_args,
             "a watched process gets exactly the managed command isolation boundary"
         );
         assert_eq!(watched.get_current_dir(), managed.get_current_dir());

@@ -156,32 +156,32 @@ impl KernelRuntimeState {
         for attempt in 1..=max_attempts {
             recheck()?;
             let id = format!("vault-command-{:016x}", rand::random::<u64>());
-            let (mut command, resources) = match &request.launch {
+            let (mut command, resources, run) = match &request.launch {
                 KernelLaunch::Isolated => {
                     let run = &context
                         .ok_or_else(|| failed(&"an isolated command needs an agent"))?
                         .run;
-                    // Build the isolated launch before creating the empty cgroup
-                    // directory so setup latency does not widen the race window.
-                    let launch = isolated_launch(
+                    let resources = crate::runtime::process_resources::PreparedDomain::new(
+                        run.agent_instance_id().unwrap_or(run.id()),
+                    )
+                    .map_err(|e| failed(&e))?;
+                    let command = command(
                         &id,
                         &request.argv,
                         &request.cwd,
                         run.pty_env(),
                         run.pty_env_remove(),
+                        &resources,
                     )
                     .map_err(|e| failed(&e))?;
-                    let resources = crate::runtime::process_resources::PreparedDomain::new(
-                        run.agent_instance_id().unwrap_or(run.id()),
-                    )
-                    .map_err(|e| failed(&e))?;
-                    let command =
-                        wrap_isolated_launch(launch, &resources).map_err(|e| failed(&e))?;
-                    (command, Some(resources))
+                    let run = resources.run().map_err(|e| failed(&e))?;
+                    (command, Some(resources), run)
                 }
                 KernelLaunch::Privileged { sudo } => (
                     super::privileged_command(&id, sudo, &request.argv, &request.cwd),
                     None,
+                    crate::runtime::process_resources::Run::new("privileged-command")
+                        .map_err(|e| failed(&e))?,
                 ),
             };
             for (name, value) in &request.env {
@@ -191,8 +191,80 @@ impl KernelRuntimeState {
                 command.stdin(Stdio::piped());
             }
             #[cfg(all(test, target_os = "linux"))]
-            before_spawn_hook::run(resources.as_ref().and_then(|r| r.cgroup_path()).as_deref());
-            let mut child = spawn_owned_session(command).map_err(|e| failed(&e))?;
+            let cgroup_path = resources.as_ref().and_then(|r| r.cgroup_path());
+            #[cfg(all(test, target_os = "linux"))]
+            before_spawn_hook::run(cgroup_path.as_deref());
+            #[cfg(target_os = "linux")]
+            let vanished_before_spawn = matches!(request.launch, KernelLaunch::Isolated)
+                && resources
+                    .as_ref()
+                    .and_then(|r| r.run().ok().and_then(|run| run.path().map(|p| p.to_path_buf())))
+                    .is_some_and(|path| !path.is_dir());
+            #[cfg(target_os = "linux")]
+            if vanished_before_spawn {
+                crate::logging::warn_with_fields(
+                    "agent_process_watch.resources",
+                    "isolated command cgroup vanished before admission",
+                    serde_json::json!({
+                        "attempt": attempt,
+                        "max_attempts": max_attempts,
+                    }),
+                );
+                if attempt < max_attempts && Instant::now() < deadline {
+                    continue;
+                }
+                return Ok(KernelCommandOutput {
+                    exit: KernelCommandExit::Exited(
+                        crate::runtime::process_resources::RESOURCE_GROUP_UNAVAILABLE_EXIT,
+                    ),
+                    truncated: false,
+                    stdout: Zeroizing::new(Vec::new()),
+                    stderr: Zeroizing::new(
+                        format!(
+                            "{}\n",
+                            crate::runtime::process_resources::RESOURCE_GROUP_UNAVAILABLE_NOTICE
+                        )
+                        .into_bytes(),
+                    ),
+                });
+            }
+            let mut child = match spawn_owned_session(command, &run) {
+                Ok(child) => child,
+                Err(error) => {
+                    #[cfg(target_os = "linux")]
+                    if matches!(request.launch, KernelLaunch::Isolated)
+                        && run.path().is_some_and(|path| !path.is_dir())
+                    {
+                        crate::logging::warn_with_fields(
+                            "agent_process_watch.resources",
+                            "isolated command cgroup vanished during spawn admission",
+                            serde_json::json!({
+                                "attempt": attempt,
+                                "max_attempts": max_attempts,
+                                "error": error.to_string(),
+                            }),
+                        );
+                        if attempt < max_attempts && Instant::now() < deadline {
+                            continue;
+                        }
+                        return Ok(KernelCommandOutput {
+                            exit: KernelCommandExit::Exited(
+                                crate::runtime::process_resources::RESOURCE_GROUP_UNAVAILABLE_EXIT,
+                            ),
+                            truncated: false,
+                            stdout: Zeroizing::new(Vec::new()),
+                            stderr: Zeroizing::new(
+                                format!(
+                                    "{}\n",
+                                    crate::runtime::process_resources::RESOURCE_GROUP_UNAVAILABLE_NOTICE
+                                )
+                                .into_bytes(),
+                            ),
+                        });
+                    }
+                    return Err(failed(&error));
+                }
+            };
             if let (Some(mut pipe), Some(input)) = (child.stdin.take(), request.stdin.clone()) {
                 // A command that never reads stdin must not stall the kernel.
                 std::thread::spawn(move || {
@@ -205,33 +277,22 @@ impl KernelRuntimeState {
             ];
             let pid = child.id();
             let owned: Owned = Arc::new(std::sync::Mutex::new(
-                OwnedChild::new(child, &id).map_err(|e| failed(&e))?,
+                OwnedChild::new(child, &id)
+                    .map_err(|e| failed(&e))?
+                    .holding(run),
             ));
-            if let Some(resources) = resources {
-                match resources.start(pid) {
-                    Ok(domain) => {
-                        domain.bind_key(&id);
-                        if let Some((run, agent)) =
-                            context.and_then(|c| Some((&c.run, c.run.agent_instance_id()?)))
-                        {
-                            domain.list_as(
-                                run.session_id(),
-                                crate::runtime::process_resources::SessionProcessOwner::Agent(
-                                    agent.into(),
-                                ),
-                            );
-                        }
-                        if let Ok(mut child) = owned.lock() {
-                            child.resources = Some(domain);
-                        }
-                    }
-                    Err(error) => {
-                        crate::logging::error_with_fields(
-                            "agent_process_watch.resources",
-                            "command resource monitoring could not start",
-                            serde_json::json!({"error": error.to_string()}),
-                        );
-                    }
+            if let Some(Ok(domain)) = resources.map(|resources| resources.start(pid)) {
+                domain.bind_key(&id);
+                if let Some((run, agent)) =
+                    context.and_then(|c| Some((&c.run, c.run.agent_instance_id()?)))
+                {
+                    domain.list_as(
+                        run.session_id(),
+                        crate::runtime::process_resources::SessionProcessOwner::Agent(agent.into()),
+                    );
+                }
+                if let Ok(mut child) = owned.lock() {
+                    child.resources = Some(domain);
                 }
             }
             let processes = &self.owned.agent_wakes.processes;
@@ -285,29 +346,6 @@ impl KernelRuntimeState {
             });
             if let Some(error) = cancelled {
                 return Err(error);
-            }
-            #[cfg(target_os = "linux")]
-            if attempt < max_attempts && Instant::now() < deadline && !processes.stopping() {
-                let cgroup_path = owned
-                    .lock()
-                    .ok()
-                    .and_then(|c| c.resources.as_ref().and_then(|d| d.cgroup_path()));
-                if cgroup_vanished_before_exec(&exit, &stdout.0, &stderr.0, cgroup_path.as_deref())
-                {
-                    crate::logging::warn_with_fields(
-                        "agent_process_watch.cgroup_retry",
-                        "command did not start because its process cgroup vanished before admission; retrying setup with a fresh resource domain",
-                        serde_json::json!({
-                            "attempt": attempt,
-                            "max_attempts": max_attempts,
-                            "vanished_cgroup": cgroup_path
-                                .as_ref()
-                                .map(|path| path.display().to_string())
-                                .unwrap_or_default(),
-                        }),
-                    );
-                    continue;
-                }
             }
             return Ok(KernelCommandOutput {
                 exit,

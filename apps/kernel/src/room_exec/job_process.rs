@@ -11,13 +11,16 @@ use tokio::io::AsyncReadExt as _;
 use tokio::net::unix::pipe::Receiver;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::output_end;
 use super::process::{self, Process};
 use super::{
-    buffer::PIPE_READ_BYTES, CancelReason, ExecOutcome, ExecStream, Record, RoomExecService,
+    buffer::PIPE_READ_BYTES, CancelReason, ExecOutcome, ExecStream, LaunchIntent, Record,
+    RoomExecService,
 };
-use crate::runtime::bounded_process::AsyncChildOwner as _;
-use crate::runtime::owned_process_signals::{OwnedProcessSignals, ProcessWitness};
-use crate::runtime::process_resources::{LaunchPermit, OomKill, PreparedDomain, ProcessDomain};
+use crate::runtime::owned_process_signals::ProcessWitness;
+use crate::runtime::process_resources::{
+    LaunchPermit, OomKill, PreparedDomain, ProcessDomain, Run, SessionProcessOwner,
+};
 
 pub(super) type TransferRequest = oneshot::Sender<DetachedProcess>;
 
@@ -74,12 +77,21 @@ impl StreamsHandover {
         }
     }
 
-    pub(super) fn discard(self) {
+    pub(super) fn discard(self, intent: &LaunchIntent) {
         if let ChildState::Running(child) = self.child {
             let pid = child.witness.pid();
-            let mut signals = child.witness.into_signals();
-            let _ = signals.kill_group();
-            let _ = signals.kill_owned_processes();
+            // Whatever the job started, in any session, ends with its run.
+            if let Ok(run) = PreparedDomain::adopted(&child.domain, child.cgroup.as_deref())
+                .and_then(|domain| domain.run())
+            {
+                run.started(pid);
+                if !run.end() {
+                    // The leader stays unreaped until the end is over.
+                    run.finish_end_later(&intent.session_id, intent.process_owner())
+                        .give(pid, Box::new(move || !matches!(try_reap(pid), Ok(None))));
+                    return;
+                }
+            }
             let _ = try_reap(pid);
         }
     }
@@ -92,17 +104,68 @@ enum JobChild {
 
 struct AdoptedChild {
     pid: u32,
-    signals: OwnedProcessSignals,
+    /// The job's run, for a leader that exited during the reload: what it
+    /// left in its run still ends with it.
+    run: Option<Run>,
     domain: Option<ProcessDomain>,
     unit: String,
     memory_stop: Option<u64>,
+    reaped: bool,
+    /// The job's session and owner: a run left pending ends with their Stop.
+    owner: (String, SessionProcessOwner),
+}
+
+impl AdoptedChild {
+    fn end_processes(&self) -> bool {
+        match (&self.domain, &self.run) {
+            (Some(domain), _) => domain.end_processes(),
+            (None, Some(run)) => run.end(),
+            (None, None) => true,
+        }
+    }
+
+    fn may_reap(&self) -> bool {
+        match (&self.domain, &self.run) {
+            (Some(domain), _) => domain.may_reap(),
+            (None, Some(run)) => run.may_reap(),
+            (None, None) => true,
+        }
+    }
+
+    /// Reaps the leader once it has exited; whether it is reaped (or can no
+    /// longer be).
+    fn reap(&mut self) -> bool {
+        self.reaped = self.reaped || !matches!(try_reap(self.pid), Ok(None));
+        self.reaped
+    }
+
+    /// As `Process::settle`. A leader that exited during a reload has no
+    /// watch: its run stays registered for Stop, a reload or the deadline.
+    fn settle(mut self) {
+        if !self.may_reap() {
+            let handover = match (self.domain.as_mut(), &self.run) {
+                (Some(domain), _) => domain.finish_end_later(),
+                (None, Some(run)) => {
+                    Some(run.finish_end_later(&self.owner.0, self.owner.1.clone()))
+                }
+                (None, None) => None,
+            };
+            if let Some(handover) = handover {
+                let leader = self.pid;
+                handover.give(leader, Box::new(move || self.reap()));
+                return;
+            }
+        }
+        self.reap();
+    }
 }
 
 impl Drop for AdoptedChild {
     fn drop(&mut self) {
-        let _ = self.signals.kill_group();
-        let _ = self.signals.kill_owned_processes();
-        let _ = try_reap(self.pid);
+        self.end_processes();
+        if !self.reaped {
+            let _ = try_reap(self.pid);
+        }
     }
 }
 
@@ -118,13 +181,6 @@ impl JobChild {
         match self {
             Self::Started(process) => Some(&process.domain),
             Self::Adopted(process) => process.domain.as_ref(),
-        }
-    }
-
-    fn signals(&mut self) -> &mut OwnedProcessSignals {
-        match self {
-            Self::Started(process) => &mut process.signals,
-            Self::Adopted(process) => &mut process.signals,
         }
     }
 
@@ -147,7 +203,7 @@ impl JobChild {
         let cgroup = self.domain().and_then(ProcessDomain::cgroup_path);
         let memory_stop = self.memory_stop();
         ChildHandover {
-            witness: self.signals().witness(),
+            witness: ProcessWitness::launched(self.pid()),
             domain,
             cgroup,
             memory_stop,
@@ -156,16 +212,29 @@ impl JobChild {
 
     fn adopt(handover: ChildHandover, record: &Record) -> io::Result<Self> {
         let pid = handover.witness.pid();
+        let prepared = PreparedDomain::adopted(&handover.domain, handover.cgroup.as_deref())?;
         let mut process = AdoptedChild {
             pid,
-            signals: handover.witness.into_signals(),
+            run: None,
             domain: None,
             unit: handover.domain,
             memory_stop: handover.memory_stop,
+            reaped: false,
+            owner: (
+                record.intent.session_id.clone(),
+                record.intent.process_owner(),
+            ),
         };
-        if !process::exited_pid(pid)? {
-            let domain =
-                PreparedDomain::adopted(&process.unit, handover.cgroup.as_deref())?.start(pid)?;
+        if process::exited_pid(pid)? {
+            // It exited during the reload but is still this program's
+            // unreaped child, so on macOS its PID still names the run's group:
+            // what it left there ends with the job.
+            process.run = prepared.run().ok();
+            if let Some(run) = &process.run {
+                run.started(pid);
+            }
+        } else {
+            let domain = prepared.start(pid)?;
             domain.bind_key(&process.unit);
             domain.list_as(&record.intent.session_id, record.intent.process_owner());
             process.domain = Some(domain);
@@ -173,19 +242,34 @@ impl JobChild {
         Ok(Self::Adopted(process))
     }
 
+    /// After the job's result: the leader is reaped once its run's record
+    /// allows, or the run's watch finishes the end (`Process::settle`).
+    fn settle(self) {
+        match self {
+            Self::Started(process) => process.settle(),
+            Self::Adopted(process) => process.settle(),
+        }
+    }
+
     async fn end(&mut self, inspection: Option<io::Error>) -> ChildExit {
-        let cleanup = self
-            .signals()
-            .kill_group()
-            .and_then(|_| self.signals().kill_owned_processes());
+        // Whatever the job started, in any session, ends with its run.
+        let ended = match self {
+            Self::Started(process) => process.domain.end_processes(),
+            Self::Adopted(process) => process.end_processes(),
+        };
+        let cleanup = if ended {
+            Ok(())
+        } else {
+            Err(io::Error::other("the job's processes have not exited"))
+        };
         let status = match self {
             Self::Started(process) => {
                 if cleanup.is_err() {
                     let _ = process.child.start_kill();
                 }
-                process.child.supervised_wait().await
+                process.exit_status().await
             }
-            Self::Adopted(process) => reap(process.pid).await,
+            Self::Adopted(process) => observed_exit(process.pid).await,
         };
         let outcome = if let Some(error) = inspection.or_else(|| cleanup.err()) {
             ExecOutcome::Failed {
@@ -216,10 +300,12 @@ fn try_reap(pid: u32) -> io::Result<Option<std::process::ExitStatus>> {
     }
 }
 
-async fn reap(pid: u32) -> io::Result<std::process::ExitStatus> {
+/// The adopted leader's exit status, read without reaping it
+/// (`JobChild::settle` reaps).
+async fn observed_exit(pid: u32) -> io::Result<std::process::ExitStatus> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(status) = try_reap(pid)? {
+            if let Some(status) = process::observed_exit(pid)? {
                 return Ok(status);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -236,6 +322,14 @@ struct Supervisor {
     stdout: Option<Receiver>,
     stderr: Option<Receiver>,
     outcome: Option<ChildExit>,
+    /// The group the job's leader led; none for a job that ended before a reload.
+    run_group: Option<u32>,
+    /// Whether the pipes were read to their end after the job's run ended.
+    output_settled: bool,
+    /// The pipes still open after the job's run ended, read on until their
+    /// grace has passed (`output_end`).
+    stdout_end: Option<output_end::Ending>,
+    stderr_end: Option<output_end::Ending>,
 }
 
 pub(super) fn start(
@@ -272,6 +366,8 @@ pub(super) fn start(
     };
     let stdin = process.child.stdin.take().expect("piped stdin");
     let writer = process::start_input(stdin, input, cancel.clone());
+    // The leader started a session of its own, so its PID names its group.
+    let run_group = process.child.id();
     let supervisor = Supervisor {
         child: Some(JobChild::Started(process)),
         permit: Some(permit),
@@ -279,6 +375,10 @@ pub(super) fn start(
         stdout: Some(stdout),
         stderr: Some(stderr),
         outcome: None,
+        run_group,
+        output_settled: false,
+        stdout_end: None,
+        stderr_end: None,
     };
     tokio::spawn(supervisor.run(service, record, cancel, requests));
 }
@@ -291,6 +391,7 @@ pub(super) fn resume(
     record: Arc<Record>,
     requests: mpsc::Receiver<TransferRequest>,
 ) -> io::Result<()> {
+    let run_group = handover.pid();
     let (child, outcome) = match handover.child {
         ChildState::Running(child) => (Some(JobChild::adopt(child, &record)?), None),
         ChildState::Ended(outcome) => (None, Some(outcome)),
@@ -305,6 +406,10 @@ pub(super) fn resume(
         stdout,
         stderr,
         outcome,
+        run_group,
+        output_settled: false,
+        stdout_end: None,
+        stderr_end: None,
     };
     tokio::spawn(supervisor.run(service, record, cancel, requests));
     Ok(())
@@ -314,6 +419,7 @@ enum Step {
     Transfer(TransferRequest),
     Cancel,
     Inspect,
+    OutputEnded,
     Stdout(io::Result<usize>),
     Stderr(io::Result<usize>),
 }
@@ -332,6 +438,14 @@ impl Supervisor {
         let mut stdout = vec![0u8; PIPE_READ_BYTES];
         let mut stderr = vec![0u8; PIPE_READ_BYTES];
         let outcome = loop {
+            if self.child.is_none() && !self.output_settled {
+                self.output_settled = true;
+                if let Err(error) = self.begin_output_end(&record) {
+                    break ExecOutcome::Failed {
+                        message: format!("job output pipe failed: {error}"),
+                    };
+                }
+            }
             if self.child.is_none() && self.stdout.is_none() && self.stderr.is_none() {
                 break self
                     .outcome
@@ -339,11 +453,17 @@ impl Supervisor {
                     .expect("ended job has an outcome")
                     .notice(&record);
             }
+            let until = [&self.stdout_end, &self.stderr_end]
+                .into_iter()
+                .flatten()
+                .map(|ending| ending.until)
+                .min();
             let step = tokio::select! {
                 biased;
                 Some(request) = requests.recv() => Step::Transfer(request),
                 _ = process::cancelled(&mut cancel) => Step::Cancel,
                 _ = tick.tick(), if self.child.is_some() => Step::Inspect,
+                _ = tokio::time::sleep_until(until.unwrap_or_else(tokio::time::Instant::now)), if until.is_some() => Step::OutputEnded,
                 next = read(&mut self.stdout, &mut self.stderr, &mut stdout, &mut stderr) => next,
             };
             match step {
@@ -395,8 +515,21 @@ impl Supervisor {
                         sampled = std::time::Instant::now();
                     }
                 }
-                Step::Stdout(Ok(0)) => self.stdout = None,
-                Step::Stderr(Ok(0)) => self.stderr = None,
+                Step::OutputEnded => {
+                    if let Err(error) = self.end_output(&record) {
+                        break ExecOutcome::Failed {
+                            message: format!("job output pipe failed: {error}"),
+                        };
+                    }
+                }
+                Step::Stdout(Ok(0)) => {
+                    self.stdout = None;
+                    self.stdout_end = None;
+                }
+                Step::Stderr(Ok(0)) => {
+                    self.stderr = None;
+                    self.stderr_end = None;
+                }
                 Step::Stdout(Ok(length)) => push(&record, ExecStream::Stdout, &stdout[..length]),
                 Step::Stderr(Ok(length)) => push(&record, ExecStream::Stderr, &stderr[..length]),
                 Step::Stdout(Err(error)) | Step::Stderr(Err(error)) => {
@@ -453,6 +586,42 @@ impl Supervisor {
         })
     }
 
+    /// The job's run has ended: what it left in its pipes is read, and a
+    /// pipe without EOF yet is read on until its grace has passed
+    /// (`output_end`), while the supervisor still serves a cancellation or a
+    /// reload.
+    fn begin_output_end(&mut self, record: &Record) -> io::Result<()> {
+        for (pipe, ending, stream) in [
+            (&mut self.stdout, &mut self.stdout_end, ExecStream::Stdout),
+            (&mut self.stderr, &mut self.stderr_end, ExecStream::Stderr),
+        ] {
+            let Some(receiver) = pipe.as_ref() else {
+                continue;
+            };
+            match output_end::begin(receiver, record, stream, self.run_group)? {
+                Some(begun) => *ending = Some(begun),
+                None => *pipe = None,
+            }
+        }
+        Ok(())
+    }
+
+    /// The grace has passed: the pipes end here, and whoever still held one
+    /// is named.
+    fn end_output(&mut self, record: &Record) -> io::Result<()> {
+        let mut ends = Vec::new();
+        for (pipe, ending, stream) in [
+            (&mut self.stdout, &mut self.stdout_end, ExecStream::Stdout),
+            (&mut self.stderr, &mut self.stderr_end, ExecStream::Stderr),
+        ] {
+            if let (Some(receiver), Some(ending)) = (pipe.take(), ending.take()) {
+                ends.push(ending.finish(&receiver, record, stream)?);
+            }
+        }
+        output_end::report(record, &ends);
+        Ok(())
+    }
+
     async fn end_child(&mut self, inspection: Option<io::Error>) {
         if let Some(child) = &mut self.child {
             self.outcome = Some(child.end(inspection).await);
@@ -462,7 +631,9 @@ impl Supervisor {
             let child = self.child.take();
             let permit = self.permit.take();
             let _ = tokio::task::spawn_blocking(move || {
-                drop(child);
+                if let Some(child) = child {
+                    child.settle();
+                }
                 drop(permit);
             })
             .await;

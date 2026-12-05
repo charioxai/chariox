@@ -630,6 +630,51 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
+    /// The stop waits (outside waits, decisions, the output pump) before its cleanup
+    /// ends providers, and the shutdown deadline may end the process meanwhile.
+    #[tokio::test]
+    async fn a_provider_launch_after_the_stop_began_starts_no_process_before_cleanup() {
+        let worktree = crate::test_support::TestWorktree::new("launch-after-stop-began");
+        let mut app = crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+            .expect("daemon bootstrap");
+        let (session, _agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+
+        runtime.begin_shutdown().await;
+        let mut app = app.lock().await;
+        let launch = app.launch_provider(crate::provider::LaunchProviderRequest::new(
+            session.id(),
+            "dev-stub",
+            "claude-code",
+            "default",
+            "sonnet",
+        ));
+
+        let error = match launch {
+            Ok(run) => {
+                // End the exact process this test started before failing.
+                let _ = crate::app::ProviderProcessTracker::new(&mut app).remove_run(run.id());
+                panic!(
+                    "a launch after the stop began started provider run {}",
+                    run.id()
+                );
+            }
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("the kernel is stopping"),
+            "the refusal must say why and that a retry works later: {error}"
+        );
+        assert!(app
+            .provider_process_tracking
+            .snapshot()
+            .processes
+            .is_empty());
+    }
+
     #[tokio::test]
     async fn mp08_mp11_refused_delegated_grant_preserves_kernel_enrollment() {
         crate::test_support::isolated_env_test!();

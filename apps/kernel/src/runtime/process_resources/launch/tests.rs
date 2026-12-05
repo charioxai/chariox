@@ -73,7 +73,8 @@ fn completed_binary_peak_survives_cache_reload_and_holds_the_same_command() {
     let mut permit = admission.reserve("learn", &argv, &dir, false).unwrap();
     let prepared = permit.prepare().unwrap();
     let (program, args) = prepared.command(argv[0].clone(), argv[1..].to_vec());
-    let mut child = std::process::Command::new(program)
+    let mut child = prepared
+        .joined(std::process::Command::new(program))
         .args(args)
         .current_dir(&dir)
         .stdout(std::process::Stdio::piped())
@@ -134,7 +135,8 @@ fn running_binary_consumes_the_unit_charge_shared_by_its_process_leaf() {
     let mut first = admission.reserve("first", &argv, cwd, false).unwrap();
     let prepared = first.prepare().unwrap();
     let (program, args) = prepared.command(argv[0].clone(), argv[1..].to_vec());
-    let mut child = std::process::Command::new(program)
+    let mut child = prepared
+        .joined(std::process::Command::new(program))
         .args(args)
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -294,7 +296,8 @@ fn running_writer_consumes_disk_prediction_before_free_space_is_sampled() {
     let mut first = admission.reserve("writer", &argv, &dir, false).unwrap();
     let prepared = first.prepare().unwrap();
     let (program, args) = prepared.command(argv[0].clone(), argv[1..].to_vec());
-    let mut child = std::process::Command::new(program)
+    let mut child = prepared
+        .joined(std::process::Command::new(program))
         .args(args)
         .current_dir(&dir)
         .stdin(std::process::Stdio::piped())
