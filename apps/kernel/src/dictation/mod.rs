@@ -18,11 +18,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use self::audio::{pcm16_to_f32, AudioError, AudioUploads};
+pub(crate) use self::audio::pcm16_to_f32;
+use self::audio::{AudioError, AudioUploads};
 pub(crate) use self::catalog::ModelSpec;
-pub(crate) use self::engine::SpeechEngine;
 use self::engine::Transcription;
-use self::engine::WhisperEngine;
+pub(crate) use self::engine::{SpeechEngine, WhisperEngine};
 pub use self::streaming::{
     partial_window, pcm16_rms_dbfs, stabilize_prefix, BargeInDetector, BargeInEvent,
     PartialHypothesis, StreamingPartialTracker, MIN_PARTIAL_DELTA_BYTES, PARTIAL_WINDOW_BYTES,
@@ -597,7 +597,7 @@ fn read_key(
 }
 
 /// Drops whisper's non-speech annotations such as `[BLANK_AUDIO]` and `(music)`.
-fn spoken_text(raw: &str) -> String {
+pub(crate) fn spoken_text(raw: &str) -> String {
     let mut text = String::new();
     let mut rest = raw;
     while let Some(start) = rest.find(['[', '(']) {

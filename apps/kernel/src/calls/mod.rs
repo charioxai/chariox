@@ -1,9 +1,12 @@
 //! Kernel phone call service: ModemManager backend, person-owned call policy, and audio bridge.
 
+pub mod agent_loop;
 pub mod bridge;
 pub mod modem;
 pub mod policy;
 
+#[cfg(test)]
+mod agent_loop_tests;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +16,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
+pub use agent_loop::{
+    resample_pcm16_linear, BufferCallAudioSink, CallAgentConfig, CallAgentResponder,
+    CallAgentSession, CallAgentTurn, CallAudioSink, CallFuture, CallLoopEvent, CallTranscriber,
+    InterruptibleReplyOutcome, LocalWhisperCallTranscriber, OutboundFrameResult,
+    PreparedOutboundReply, DEFAULT_OUTBOUND_FRAME_BYTES, MAX_CALLER_UTTERANCE_BYTES,
+};
 pub use bridge::{
     BridgeHandle, CallAudioBridge, LoopbackCallBridge, PipeWireCallBridge,
     DEFAULT_CALL_SAMPLE_RATE_HZ, DEFAULT_MODEM_CAPTURE_NODE, DEFAULT_MODEM_PLAYBACK_NODE,
