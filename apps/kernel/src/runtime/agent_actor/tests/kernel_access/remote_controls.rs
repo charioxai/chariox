@@ -143,6 +143,7 @@ async fn assert_revoked_remote_control(operation: RemoteControl) {
             attachment_id: attachment.id().into(),
             target_agent_id: Some(agent.id().into()),
             expected_prompt_id: Some(active_id.clone()),
+            expected_stop_ends: None,
         })
     };
     let mut command =

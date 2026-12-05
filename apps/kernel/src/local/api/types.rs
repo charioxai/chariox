@@ -732,4 +732,8 @@ pub use workspace::*;
 /// pushes `ui_action_requested` / `ui_action_cancelled` on that subscription only. Runtime tools `chariox.ui_*`.
 /// Local 1024 (person doc & assets): `SyncPersonDoc` -> `PersonDocSynced`, `person_doc` resource,
 /// `ReadPersonAsset` / `WritePersonAsset` chunked transfer, `PersonDocSynced.missing`.
+/// Local 1024 (relay peer unchanged, row 868): `AgentWaitKind::Declared` (a wait the agent declares on a timer) and
+/// `AgentLiveness.stop_ends` (what a Stop of the agent ends besides its turn); `CancelActivePrompt.expected_stop_ends`
+/// carries the Stop list the person approved; a Stop whose list changed, or that finds a turn started when it expected
+/// none, cancels nothing and answers `StopScopeChanged` with the current `stop_ends` (and `active_prompt_id` of a running turn).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;

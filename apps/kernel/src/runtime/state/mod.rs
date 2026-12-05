@@ -316,7 +316,7 @@ pub(crate) struct KernelRuntimeState {
     /// so dropping the runtime frees the kernel instead of leaving a cycle.
     terminal_wake_driver: Option<Arc<terminal_wake::TerminalWakeDriver>>,
     /// Keeps the driver of adopted background commands alive; the registry holds it weakly.
-    adopted_process_wake_driver: Option<Arc<dyn wake_driver::WakeDriver>>,
+    adopted_process_wake_driver: Option<Arc<adopted_process_wake::AdoptedProcessDriver>>,
     interaction_wake_driver: Option<Arc<interaction_wake::InteractionWakeDriver>>,
     job_wake_driver: Option<Arc<jobs::JobDriver>>,
     /// MP-08 / MP-09 / MP-10 / MP-11: work services retain this callback weakly
@@ -2038,6 +2038,7 @@ mod supervision_step;
 mod task_work_flight;
 mod terminal_wake;
 mod terminal_wake_worker;
+mod turn_start_waits;
 #[cfg(test)]
 mod workflow_blocked_claim_retry_tests;
 // MD-3: typed internal seam for display integration; public protocol remains coordinator-owned.

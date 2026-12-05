@@ -757,6 +757,7 @@ fn local_daemon_protocol_queued_prompt_controls_shape_is_versioned() {
             attachment_id: "attachment-1".to_string(),
             target_agent_id: Some("agent-1".to_string()),
             expected_prompt_id: None,
+            expected_stop_ends: None,
         });
     let active_cancel_snapshot =
         serde_json::to_value(active_cancel_request).expect("active cancel request should encode");
@@ -774,6 +775,7 @@ fn local_daemon_protocol_queued_prompt_controls_shape_is_versioned() {
             attachment_id: "attachment-1".into(),
             target_agent_id: Some("agent-1".into()),
             expected_prompt_id: Some("prompt-A".into()),
+            expected_stop_ends: None,
         });
     assert_eq!(
         serde_json::to_value(conditional).unwrap(),
@@ -1192,6 +1194,7 @@ fn mp08_exact_prompt_cancellation_shape_requires_a_new_protocol() {
         attachment_id: "attachment".into(),
         target_agent_id: Some("agent".into()),
         expected_prompt_id: Some("home-prompt".into()),
+        expected_stop_ends: None,
     });
     let expected = serde_json::json!({"CancelActivePrompt": {
         "session_id":"session", "attachment_id":"attachment", "target_agent_id":"agent", "expected_prompt_id":"home-prompt",

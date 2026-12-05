@@ -1,0 +1,47 @@
+{
+  "local": 1024,
+  "peer": 460,
+  "liveness": {
+    "waiting_on": {
+      "kind": "declared",
+      "detail": "review from Bob",
+      "since_ms": 7000,
+      "due_at_ms": 127000
+    },
+    "waiting_events": [
+      {
+        "id": "wake-1",
+        "kind": "declared",
+        "label": "wait review from Bob",
+        "since_ms": 7000,
+        "due_at_ms": 127000,
+        "work_id": "task-1",
+        "wait_started_at_ms": 7000,
+        "cancel_wake_id": "wake-1"
+      },
+      {
+        "id": "wake-2",
+        "kind": "background_command",
+        "label": "command cargo test -p chariox-kernel",
+        "since_ms": 9000,
+        "work_id": "task-1",
+        "wait_started_at_ms": 9000,
+        "cancel_wake_id": "wake-2"
+      }
+    ],
+    "stop_ends": [
+      {
+        "kind": "declared",
+        "label": "review from Bob"
+      },
+      {
+        "kind": "command",
+        "label": "cargo test -p chariox-kernel"
+      },
+      {
+        "kind": "sub_agent",
+        "label": "sub-agent builder"
+      }
+    ]
+  }
+}

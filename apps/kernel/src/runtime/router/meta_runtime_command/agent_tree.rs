@@ -570,6 +570,7 @@ impl CommandRouter {
                 attachment_id,
                 target_agent_id: Some(target.id().to_string()),
                 expected_prompt_id: None,
+                expected_stop_ends: None,
             });
         match Box::pin(self.dispatch(meta_kernel_command(provider_run, parent, &request), request))
             .await

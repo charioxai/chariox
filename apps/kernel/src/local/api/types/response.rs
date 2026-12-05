@@ -528,6 +528,15 @@ pub enum LocalDaemonResponse {
     PromptCompleted { completion: PromptCompletion<PromptReceipt>, },
     PromptCancelled { cancellation: PromptCancellation<PromptReceipt>, },
     NothingToStop { session_id: String, agent_id: String, },
+    /// Row 868: a Stop whose approved scope is no longer the agent's; nothing was cancelled.
+    /// `active_prompt_id` names a turn that is running now.
+    StopScopeChanged {
+        session_id: String,
+        agent_id: String,
+        stop_ends: Vec<crate::runtime::projection::AgentStopTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_prompt_id: Option<String>,
+    },
     ActivePromptSteered {
         session_id: String,
         agent_id: String,

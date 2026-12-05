@@ -278,6 +278,15 @@ impl WatchSet {
         self.armed.retain(|armed| armed.owner.wake_id != wake_id);
     }
 
+    /// Whose command a wake's watches are about: its owner, and the number of the owner's latest
+    /// line when it armed them (`None`: the owner had typed none).
+    pub(super) fn watched_command(&self, wake_id: &str) -> Option<(&WatchOwner, Option<u64>)> {
+        self.armed
+            .iter()
+            .find(|armed| armed.owner.wake_id == wake_id)
+            .map(|armed| (&armed.owner, armed.binding.line))
+    }
+
     pub(super) fn is_waiting_for_input(&self) -> bool {
         self.armed
             .iter()

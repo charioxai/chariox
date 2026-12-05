@@ -1037,6 +1037,39 @@ impl Drop for StartingKernel {
     }
 }
 
+/// Every OS: a job the fixture started without a session of its own ends with the fixture's run
+/// (Linux: its cgroup; macOS: the group the fixture leads).
+#[test]
+fn reaping_a_fixture_ends_a_job_still_in_its_group() {
+    let root = std::env::temp_dir().join(format!("a{:016x}", rand::random::<u64>()));
+    std::fs::create_dir(&root).unwrap();
+    let seconds = 400_000 + std::process::id() % 100_000;
+    let mut child = contained(
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("sleep {seconds} & exec sleep 600")),
+        &root,
+    )
+    .spawn()
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !crate::test_support::detached_sleeper_running(seconds) {
+        assert!(std::time::Instant::now() < deadline, "the job should start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    reap_fixture(&mut child, &root);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while crate::test_support::detached_sleeper_running(seconds)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !crate::test_support::detached_sleeper_running(seconds),
+        "a job in the fixture's group must end with it"
+    );
+}
+
 /// Linux: a job in its own session is still in the run; on macOS it escapes.
 #[cfg(target_os = "linux")]
 #[test]

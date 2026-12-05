@@ -145,6 +145,12 @@ pub struct CancelActivePromptRequest {
     /// Cancel only this active prompt (including its pending submission alias).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_prompt_id: Option<String>,
+    /// Row 868: what the person approved this Stop to end, as the client showed it (the agent's
+    /// `liveness.stop_ends`). When the agent's list differs, or a turn started although none was
+    /// expected (`expected_prompt_id` absent), nothing is cancelled and the answer is
+    /// `StopScopeChanged` with the current list. Absent: no check (older clients).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_stop_ends: Option<Vec<crate::runtime::projection::AgentStopTarget>>,
 }
 
 /// Cancel one task at its displayed revision, including its retained resources.

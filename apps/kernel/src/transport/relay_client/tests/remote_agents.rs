@@ -3739,6 +3739,7 @@ async fn remote_machine_agents_cancel_prompts_through_the_home_session_async() {
             attachment_id: attachment_id.clone(),
             target_agent_id: None,
             expected_prompt_id: None,
+            expected_stop_ends: None,
         })
     };
     let cancellation_request = cancel_request();

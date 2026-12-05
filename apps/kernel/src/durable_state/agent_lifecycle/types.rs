@@ -1220,6 +1220,12 @@ pub(crate) enum Operation {
         prompt: Option<String>,
         pending: bool,
     },
+    /// Row 868: the kernel ends a wake whose purpose is gone (a declared wait once the agent's
+    /// next turn started; a command whose provider woke the agent for it itself). It settles like
+    /// the agent's own cancellation: its receipt is handled and nothing wakes.
+    SettleSupersededWake {
+        id: String,
+    },
     WakeAlerted {
         id: String,
         sequence: u64,
@@ -1268,6 +1274,13 @@ pub(crate) enum Outcome {
     },
     Swept(Vec<AgentTaskExecution>),
     Wakes(Vec<AgentWake>),
+    /// The wakes an owner's cancel ended, and how the agent hears of it, decided in the cancel's
+    /// own transaction: `notice` when no yield waits on them (a notice at its next turn); else the
+    /// cancel receipt is the waiting yield's wake.
+    OwnerCancelled {
+        wakes: Vec<AgentWake>,
+        notice: bool,
+    },
     PeerFollowed(super::peer_follows::PeerFollowed),
     /// Whether the link was new, or an earlier attempt of the same spawn had written it.
     CreatedPeerRecorded {

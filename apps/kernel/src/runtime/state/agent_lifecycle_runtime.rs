@@ -195,7 +195,7 @@ impl KernelRuntimeOwnedState {
             if !cancellations.is_empty() {
                 let notices = serde_json::to_string(&cancellations)
                     .map_err(|_| ledger::error("task cancellation context encoding failed"))?;
-                context.push_str(&format!("\n<chariox-owner-cancellations>The work below was cancelled. Keep it cancelled. After handling each notice, use chariox.events.ack with its sequence and handled:true; do not restart that work or send a courtesy reply.\n{notices}\n</chariox-owner-cancellations>"));
+                context.push_str(&format!("\n<chariox-owner-cancellations>The work and waits below were cancelled. Keep that work cancelled. After handling each notice, use chariox.events.ack with its sequence and handled:true; do not restart that work or send a courtesy reply.\n{notices}\n</chariox-owner-cancellations>"));
             }
             if let Some(queued) = self.queued_messages_notice(room, agent)? {
                 context.push('\n');

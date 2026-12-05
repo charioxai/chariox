@@ -72,6 +72,8 @@ const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/leased-computer-507.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/outside-events.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/owner-agent-cancellation-987.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/stop-scope-1024.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/agent-declared-wait-1024.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/owner-managed-event-connections-1000.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/provider-tool-background-lifecycle.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/provider-tool-images-910.json",
