@@ -45,13 +45,18 @@ pub(super) fn launch(
             format!("{provider}:auth-logout")
         }
     };
-    let launch = crate::provider::managed_isolated_utility_launch(
+    let mut launch = crate::provider::managed_isolated_utility_launch(
         program.to_string_lossy().to_string(),
         args,
         environment,
         None,
         &auth_label,
     )?;
+    if provider == "antigravity" {
+        launch
+            .pty_env_remove
+            .extend(crate::provider::antigravity_provider_env_remove(None));
+    }
     Ok(launch)
 }
 

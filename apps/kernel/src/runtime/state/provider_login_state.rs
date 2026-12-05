@@ -391,6 +391,8 @@ impl ProviderLoginProcessRecord {
             "Open the Claude authorization link to sign in. If Claude gives you a code, paste it below."
         } else if self.provider == "claude" {
             "Open the sign-in link, then paste the whole code here."
+        } else if self.provider == "antigravity" {
+            "Open the sign-in link, then paste the authorization code or callback URL here."
         } else if self.backend == ProviderLoginProcessBackend::Terminal {
             "Choose the sign-in option shown by the provider."
         } else {
@@ -415,16 +417,16 @@ impl ProviderLoginProcessRecord {
             (self.backend == ProviderLoginProcessBackend::Terminal).then(|| {
                 crate::session::RuntimeInteractionCustomChoice::secret(
                     "provider-response",
-                    if self.provider == "claude" {
+                    if matches!(self.provider.as_str(), "claude" | "antigravity") {
                         "Sign-in code"
                     } else {
                         "Send response"
                     },
                     Some(
-                        if self.provider == "claude" {
-                            "Paste the whole code"
-                        } else {
-                            "Enter your response"
+                        match self.provider.as_str() {
+                            "claude" => "Paste the whole code",
+                            "antigravity" => "Paste the code or callback URL",
+                            _ => "Enter your response",
                         }
                         .to_string(),
                     ),

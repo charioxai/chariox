@@ -24,6 +24,7 @@ pub(crate) const ANTIGRAVITY_STRUCTURED_ENDPOINT: &str = "stdio://antigravity";
 const ANTIGRAVITY_ENV_OVERRIDE: &str = "CHARIOX_ANTIGRAVITY_BIN";
 pub(crate) const ANTIGRAVITY_GEMINI_DIR_ENV: &str = "CHARIOX_ANTIGRAVITY_GEMINI_DIR";
 pub(crate) const ANTIGRAVITY_APP_DATA_DIR_NAME: &str = "antigravity-acp";
+const ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 const ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 
 static ANTIGRAVITY_EXECUTABLE_RESOLUTION: ExecutableResolutionState =
@@ -169,7 +170,13 @@ pub(crate) fn antigravity_acp_profile_env(
         .filter(|dir| !dir.is_empty())
     {
         env.insert("GEMINI_HOME".to_string(), gemini_dir.to_string());
-        env.insert("AGY_ACP_FORCE_FILE_STORAGE".to_string(), "1".to_string());
+        // Force per-profile file token storage inside `<gemini_dir>/antigravity-acp`
+        // so OS keyrings (macOS Keychain / Linux Secret Service) never share one token
+        // across separate Antigravity profiles.
+        env.insert(
+            ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV.to_string(),
+            "1".to_string(),
+        );
     }
     env
 }
@@ -344,8 +351,10 @@ mod tests {
             Some("/tmp/ag-named-profile")
         );
         assert_eq!(
-            env.get("AGY_ACP_FORCE_FILE_STORAGE").map(String::as_str),
+            env.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
             Some("1")
         );
+        assert_eq!(env.get("AGY_ACP_FORCE_FILE_STORAGE"), None);
     }
 }
