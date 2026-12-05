@@ -1,0 +1,1219 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use sha2::{Digest, Sha256};
+
+use super::catalog::{FileSpec, RuntimeSpec, VoiceCatalog, VoiceSpec};
+use super::download::{
+    download_file, extract_tar_gz_safely, extract_tar_gz_with_limit, file_sha256,
+};
+use super::engine::{SynthesizedAudio, TtsEngine};
+use super::pipewire::PipeWirePlayback;
+use super::remote::{CloudVoiceServices, CLOUD_TTS_SAMPLE_RATE_HZ};
+use super::spoken::{prepare_spoken_text, SpokenSummary, DEFAULT_MAX_SPOKEN_CHARS};
+use super::*;
+use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
+use crate::test_temp_dir::TestTempDir;
+
+const OWNER: &str = "user-a";
+const OTHER_OWNER: &str = "user-b";
+
+struct ScriptedEngine {
+    seen: Mutex<Vec<(String, String)>>,
+    pcm: Vec<u8>,
+    fail: bool,
+    released: AtomicUsize,
+}
+
+impl TtsEngine for ScriptedEngine {
+    fn synthesize(
+        &self,
+        dir: &Path,
+        voice: &VoiceSpec,
+        text: &str,
+    ) -> Result<SynthesizedAudio, DaemonError> {
+        assert!(
+            voice.is_installed(dir),
+            "engine should only run when voice model is installed"
+        );
+        self.seen
+            .lock()
+            .unwrap()
+            .push((voice.id.clone(), text.to_string()));
+        if self.fail {
+            return Err(refuse("voice_synthesis_failed", "scripted failure", true));
+        }
+        Ok(SynthesizedAudio {
+            pcm: self.pcm.clone(),
+            sample_rate_hz: voice.sample_rate_hz,
+        })
+    }
+
+    fn release(&self) {
+        self.released.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn error_code(error: &DaemonError) -> &str {
+    match error {
+        DaemonError::RelayTransport { code, .. } => code.as_str(),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+fn error_message(error: &DaemonError) -> String {
+    match error {
+        DaemonError::RelayTransport { message, .. } => message.clone(),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+fn build_tar_gz(builder_fn: impl FnOnce(&mut tar::Builder<GzEncoder<Vec<u8>>>)) -> Vec<u8> {
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    builder_fn(&mut builder);
+    let encoder = builder.into_inner().unwrap();
+    encoder.finish().unwrap()
+}
+
+fn build_valid_piper_tar_gz() -> Vec<u8> {
+    build_tar_gz(|builder| {
+        let mut dir_header = tar::Header::new_gnu();
+        dir_header.set_entry_type(tar::EntryType::Directory);
+        dir_header.set_size(0);
+        dir_header.set_mode(0o755);
+        dir_header.set_cksum();
+        builder
+            .append_data(&mut dir_header, "piper", std::io::empty())
+            .unwrap();
+
+        let bin_bytes = b"#!/bin/sh\necho fake-piper\n";
+        let mut bin_header = tar::Header::new_gnu();
+        bin_header.set_entry_type(tar::EntryType::Regular);
+        bin_header.set_size(bin_bytes.len() as u64);
+        bin_header.set_mode(0o4755); // setuid bit must be stripped on extraction
+        bin_header.set_cksum();
+        builder
+            .append_data(&mut bin_header, "piper/piper", &bin_bytes[..])
+            .unwrap();
+
+        let lib_bytes = b"fake-onnxruntime-library";
+        let mut lib_header = tar::Header::new_gnu();
+        lib_header.set_entry_type(tar::EntryType::Regular);
+        lib_header.set_size(lib_bytes.len() as u64);
+        lib_header.set_mode(0o644);
+        lib_header.set_cksum();
+        builder
+            .append_data(
+                &mut lib_header,
+                "piper/libonnxruntime.so.1.14.1",
+                &lib_bytes[..],
+            )
+            .unwrap();
+
+        let mut sym_header = tar::Header::new_gnu();
+        sym_header.set_entry_type(tar::EntryType::Symlink);
+        sym_header.set_size(0);
+        sym_header.set_mode(0o777);
+        sym_header.set_cksum();
+        builder
+            .append_link(
+                &mut sym_header,
+                "piper/libonnxruntime.so",
+                "libonnxruntime.so.1.14.1",
+            )
+            .unwrap();
+    })
+}
+
+/// Serves one static file over loopback HTTP, optionally honouring `Range` requests.
+fn serve_bytes(
+    body: Vec<u8>,
+    honour_range: bool,
+    requests: usize,
+) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/artifact", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for _ in 0..requests {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let head_str = String::from_utf8_lossy(&head);
+            let range = head_str.lines().find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("range: bytes=")
+                    .map(|value| value.trim_end_matches('-').to_string())
+            });
+            log.lock().unwrap().push(range.clone());
+            let (status, start) = match (&range, honour_range) {
+                (Some(start), true) => ("206 Partial Content", start.parse::<usize>().unwrap()),
+                _ => ("200 OK", 0),
+            };
+            let payload = &body[start..];
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(payload);
+        }
+    });
+    (url, seen)
+}
+
+fn test_catalog(
+    runtime_url: String,
+    runtime_bytes: &[u8],
+    model_url: String,
+    model_bytes: &[u8],
+    config_url: String,
+    config_bytes: &[u8],
+) -> VoiceCatalog {
+    VoiceCatalog {
+        runtime: Some(RuntimeSpec {
+            id: "test-piper".to_string(),
+            archive: FileSpec {
+                file_name: "piper-test.tar.gz".to_string(),
+                url: runtime_url,
+                sha256: sha256_hex(runtime_bytes),
+                size_bytes: runtime_bytes.len() as u64,
+            },
+            executable_relpath: "piper/piper".to_string(),
+            library_relpath: "piper".to_string(),
+        }),
+        voices: vec![VoiceSpec {
+            id: "en_US-test".to_string(),
+            language: "en".to_string(),
+            sample_rate_hz: 22_050,
+            model: FileSpec {
+                file_name: "en_US-test.onnx".to_string(),
+                url: model_url,
+                sha256: sha256_hex(model_bytes),
+                size_bytes: model_bytes.len() as u64,
+            },
+            config: FileSpec {
+                file_name: "en_US-test.onnx.json".to_string(),
+                url: config_url,
+                sha256: sha256_hex(config_bytes),
+                size_bytes: config_bytes.len() as u64,
+            },
+        }],
+    }
+}
+
+async fn settle_download(service: &Arc<VoiceService>) -> VoiceStatus {
+    for _ in 0..300 {
+        let status = service.status(OWNER, None);
+        if !matches!(status.model, VoiceModelState::Downloading { .. })
+            && !matches!(service.lock().download, Download::Running { .. })
+        {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("voice download did not settle");
+}
+
+fn setup_vault(dir: &Path, label: &str) -> UserCredentialVaultConfig {
+    let vault = UserCredentialVaultConfig {
+        backend: CredentialVaultBackend::CharioxEncrypted,
+        service: format!("voice-test-{label}"),
+        path: dir.join("vault.json").display().to_string(),
+        ..Default::default()
+    };
+    std::fs::create_dir_all(dir).unwrap();
+    crate::secret::create_chariox_encrypted_vault_for_test(
+        Path::new(&vault.path),
+        "synthetic-passphrase",
+    )
+    .unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault.path,
+        "synthetic-passphrase",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    vault
+}
+
+fn store_key(vault: &UserCredentialVaultConfig, owner: &str, provider: VoiceProvider, value: &str) {
+    crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), vault)
+        .unwrap()
+        .set_vault_secret(&vault_key(owner, provider).unwrap(), value)
+        .unwrap();
+}
+
+fn fake_cloud_server(
+    status: u16,
+    extra_headers: String,
+    body: Vec<u8>,
+) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/speech", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let content_len = String::from_utf8_lossy(&head)
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|val| val.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let mut req_body = vec![0_u8; content_len];
+        stream.read_exact(&mut req_body).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 {status} Test\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        stream.write_all(&body).unwrap();
+        head.extend(req_body);
+        head
+    });
+    (url, handle)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Spoken text preparation tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spoken_empty_and_whitespace_return_empty() {
+    assert_eq!(
+        prepare_spoken_text("", DEFAULT_MAX_SPOKEN_CHARS),
+        SpokenSummary {
+            text: String::new(),
+            truncated: false,
+        }
+    );
+    assert_eq!(
+        prepare_spoken_text("   \n\t  \n", DEFAULT_MAX_SPOKEN_CHARS),
+        SpokenSummary {
+            text: String::new(),
+            truncated: false,
+        }
+    );
+}
+
+#[test]
+fn spoken_strips_code_diffs_ansi_logs_and_traces() {
+    let raw = "\
+\x1b[32m## Summary\x1b[0m
+
+I updated `VoiceService` in `apps/kernel/src/voice/mod.rs` and ran `cargo test --workspace`.
+
+```rust
+fn secret_impl() {
+    println!(\"hello\");
+}
+```
+
+~~~sh
+echo ignored
+~~~
+
+diff --git a/foo.rs b/foo.rs
+--- a/foo.rs
++++ b/foo.rs
+@@ -1,3 +1,4 @@
+-old line
++new line
+
+2026-12-04T16:56:31Z INFO kernel::voice starting synthesis
+00000000: 48 65 6c 6c 6f 20 57 6f 72 6c 64
+{\"level\":\"debug\",\"msg\":\"raw json log\"}
+Traceback (most recent call last):
+  File \"/tmp/app.py\", line 42, in main
+    at handleRequest (server.ts:19:4)
+  0: 0x55a12345 - std::panicking::begin_panic
+
+| Col A | Col B |
+| --- | --- |
+| 1 | 2 |
+
+> See [the voice docs](https://example.com/voice) or https://example.com/raw for **more** _details_ ![icon](https://example.com/a.png).
+
+- First fix works
+- Second fix passes
+";
+    let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
+    assert!(!summary.truncated);
+    assert!(summary.text.contains("Summary."));
+    assert!(summary.text.contains("VoiceService"));
+    assert!(!summary.text.contains("apps/kernel/src/voice/mod.rs"));
+    assert!(!summary.text.contains("cargo test --workspace"));
+    assert!(!summary.text.contains("secret_impl"));
+    assert!(!summary.text.contains("echo ignored"));
+    assert!(!summary.text.contains("diff --git"));
+    assert!(!summary.text.contains("new line"));
+    assert!(!summary.text.contains("\x1b["));
+    assert!(!summary.text.contains("starting synthesis"));
+    assert!(!summary.text.contains("48 65 6c"));
+    assert!(!summary.text.contains("raw json log"));
+    assert!(!summary.text.contains("Traceback"));
+    assert!(!summary.text.contains("server.ts"));
+    assert!(!summary.text.contains("Col A"));
+    assert!(!summary.text.contains("https://"));
+    assert!(!summary.text.contains("icon"));
+    assert!(summary.text.contains("the voice docs"));
+    assert!(summary.text.contains("more details"));
+    assert!(summary.text.contains("First fix works. Second fix passes"));
+}
+
+#[test]
+fn spoken_code_only_returns_concise_cue_with_truncated_true() {
+    let raw = "```rust\nfn main() { println!(\"hi\"); }\n```\n";
+    let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
+    assert_eq!(summary.text, "Done. I updated the code.");
+    assert!(summary.truncated);
+}
+
+#[test]
+fn spoken_truncates_cleanly_at_sentence_boundary_preserving_decimals() {
+    let raw = "Version 3.14 built cleanly. All forty tests passed! Here is a very long trailing explanation that pushes past the spoken character budget so it must be omitted cleanly.";
+    let summary = prepare_spoken_text(raw, 60);
+    assert!(summary.truncated);
+    assert_eq!(
+        summary.text,
+        "Version 3.14 built cleanly. All forty tests passed!"
+    );
+    assert!(summary.text.chars().count() <= 60);
+}
+
+#[test]
+fn spoken_preserves_underscores_inside_identifiers() {
+    let raw = "Selected `en_US` voice with _clean_ emphasis.";
+    let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
+    assert_eq!(summary.text, "Selected en_US voice with clean emphasis.");
+}
+
+// ---------------------------------------------------------------------------
+// 2. Catalog tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn catalog_pins_expected_targets_and_public_domain_voices() {
+    for (os, arch, expected_size) in [
+        ("linux", "x86_64", 26_460_462_u64),
+        ("linux", "aarch64", 26_004_717_u64),
+        ("macos", "aarch64", 19_146_957_u64),
+        ("macos", "x86_64", 19_146_927_u64),
+    ] {
+        let runtime = RuntimeSpec::for_target(os, arch).expect("supported target");
+        assert_eq!(runtime.archive.size_bytes, expected_size);
+        assert_eq!(runtime.archive.sha256.len(), 64);
+    }
+    assert!(RuntimeSpec::for_target("windows", "x86_64").is_none());
+
+    let catalog = VoiceCatalog::pinned();
+    assert_eq!(
+        catalog.resolve_voice(None, None).id,
+        "en_US-ljspeech-medium"
+    );
+    assert_eq!(catalog.resolve_voice(None, None).sample_rate_hz, 22_050);
+    assert_eq!(
+        catalog.resolve_voice(None, Some("es")).id,
+        "es_ES-carlfm-x_low"
+    );
+    assert_eq!(
+        catalog.resolve_voice(None, Some("es")).sample_rate_hz,
+        16_000
+    );
+    assert_eq!(
+        catalog
+            .resolve_voice(Some("es_ES-carlfm-x_low"), Some("en"))
+            .id,
+        "es_ES-carlfm-x_low"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Download & safe tar extraction tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn download_file_resumes_partial_and_rejects_sha256_mismatch() {
+    let tmp = TestTempDir::new("voice-dl-resume");
+    let body = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
+    let (url, seen) = serve_bytes(body.clone(), true, 1);
+    let spec = FileSpec {
+        file_name: "voice.onnx".to_string(),
+        url,
+        sha256: sha256_hex(&body),
+        size_bytes: body.len() as u64,
+    };
+    let dest = tmp.join("voices").join("voice.onnx");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(spec.partial_path(dest.parent().unwrap()), &body[..16]).unwrap();
+
+    let progress = AtomicU64::new(0);
+    download_file(&spec, &dest, &progress, 100).unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![Some("16".to_string())]);
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    assert_eq!(progress.load(Ordering::Relaxed), 100 + body.len() as u64);
+    assert!(!spec.partial_path(dest.parent().unwrap()).exists());
+    assert_eq!(file_sha256(&dest).unwrap(), spec.sha256);
+
+    // SHA-256 mismatch deletes `.part` and refuses install.
+    let (bad_url, _) = serve_bytes(body.clone(), true, 1);
+    let bad_spec = FileSpec {
+        file_name: "bad.onnx".to_string(),
+        url: bad_url,
+        sha256: "0".repeat(64),
+        size_bytes: body.len() as u64,
+    };
+    let bad_dest = tmp.join("voices").join("bad.onnx");
+    let err = download_file(&bad_spec, &bad_dest, &AtomicU64::new(0), 0).unwrap_err();
+    assert!(err.contains("checksum"));
+    assert!(!bad_dest.exists());
+    assert!(!bad_spec.partial_path(bad_dest.parent().unwrap()).exists());
+}
+
+#[test]
+fn tar_extraction_allows_intra_root_symlink_and_strips_setuid() {
+    let tmp = TestTempDir::new("voice-tar-ok");
+    let archive_path = tmp.join("piper.tar.gz");
+    std::fs::write(&archive_path, build_valid_piper_tar_gz()).unwrap();
+    let target = tmp.join("runtime");
+
+    extract_tar_gz_safely(&archive_path, &target, Some("abc123")).unwrap();
+
+    assert!(target.join("piper/piper").is_file());
+    assert_eq!(
+        std::fs::read_to_string(target.join(".installed-sha256"))
+            .unwrap()
+            .trim(),
+        "abc123"
+    );
+    let link_target = std::fs::read_link(target.join("piper/libonnxruntime.so")).unwrap();
+    assert_eq!(link_target, Path::new("libonnxruntime.so.1.14.1"));
+    assert_eq!(
+        std::fs::read(target.join("piper/libonnxruntime.so")).unwrap(),
+        b"fake-onnxruntime-library"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(target.join("piper/piper"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o755);
+    }
+}
+
+#[test]
+fn tar_extraction_rejects_traversal_absolute_hardlink_escaping_symlink_fifo_and_size_limit() {
+    let tmp = TestTempDir::new("voice-tar-reject");
+
+    // 1. `..` path traversal
+    let traversal = build_tar_gz(|builder| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(4);
+        h.set_mode(0o644);
+        // Write raw header name bytes directly to bypass tar::Builder's own `..` guard.
+        h.as_gnu_mut().unwrap().name[..11].copy_from_slice(b"../evil.txt");
+        h.set_cksum();
+        builder.append(&h, &b"evil"[..]).unwrap();
+    });
+    let p = tmp.join("traversal.tar.gz");
+    std::fs::write(&p, traversal).unwrap();
+    let err = extract_tar_gz_safely(&p, &tmp.join("out1"), None).unwrap_err();
+    assert!(err.contains("traversal"), "unexpected error: {err}");
+    assert!(!tmp.join("evil.txt").exists());
+
+    // 2. Absolute path
+    let abs = build_tar_gz(|builder| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(4);
+        h.set_mode(0o644);
+        h.as_gnu_mut().unwrap().name[..12].copy_from_slice(b"/tmp/abs.txt");
+        h.set_cksum();
+        builder.append(&h, &b"evil"[..]).unwrap();
+    });
+    let p = tmp.join("abs.tar.gz");
+    std::fs::write(&p, abs).unwrap();
+    let err = extract_tar_gz_safely(&p, &tmp.join("out2"), None).unwrap_err();
+    assert!(err.contains("absolute"), "unexpected error: {err}");
+
+    // 3. Hardlink
+    let hardlink = build_tar_gz(|builder| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Link);
+        h.set_size(0);
+        h.set_mode(0o644);
+        h.set_cksum();
+        builder
+            .append_link(&mut h, "piper/link", "piper/target")
+            .unwrap();
+    });
+    let p = tmp.join("hardlink.tar.gz");
+    std::fs::write(&p, hardlink).unwrap();
+    let err = extract_tar_gz_safely(&p, &tmp.join("out3"), None).unwrap_err();
+    assert!(err.contains("hardlink"), "unexpected error: {err}");
+
+    // 4. Symlink escaping target dir
+    let bad_sym = build_tar_gz(|builder| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_size(0);
+        h.set_mode(0o777);
+        h.set_cksum();
+        builder
+            .append_link(&mut h, "piper/escape", "../../etc/passwd")
+            .unwrap();
+    });
+    let p = tmp.join("bad_sym.tar.gz");
+    std::fs::write(&p, bad_sym).unwrap();
+    let err = extract_tar_gz_safely(&p, &tmp.join("out4"), None).unwrap_err();
+    assert!(err.contains("escaping"), "unexpected error: {err}");
+
+    // 5. FIFO entry
+    let fifo = build_tar_gz(|builder| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Fifo);
+        h.set_size(0);
+        h.set_mode(0o644);
+        h.set_cksum();
+        builder
+            .append_data(&mut h, "piper/pipe", std::io::empty())
+            .unwrap();
+    });
+    let p = tmp.join("fifo.tar.gz");
+    std::fs::write(&p, fifo).unwrap();
+    let err = extract_tar_gz_safely(&p, &tmp.join("out5"), None).unwrap_err();
+    assert!(err.contains("FIFO"), "unexpected error: {err}");
+
+    // 6. Extracted byte limit exceeded
+    let big = build_tar_gz(|builder| {
+        let data = vec![b'A'; 4096];
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        builder
+            .append_data(&mut h, "piper/blob", &data[..])
+            .unwrap();
+    });
+    let p = tmp.join("big.tar.gz");
+    std::fs::write(&p, big).unwrap();
+    let err = extract_tar_gz_with_limit(&p, &tmp.join("out6"), None, 1024).unwrap_err();
+    assert!(
+        err.contains("maximum extracted size"),
+        "unexpected error: {err}"
+    );
+    assert!(!tmp.join("out6").exists());
+}
+
+// ---------------------------------------------------------------------------
+// 4. PipeWire helper tests
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn pipewire_playback_invokes_pw_play_with_raw_s16_args_and_stdin() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TestTempDir::new("voice-pw-play");
+    let captured_args = tmp.join("args.txt");
+    let captured_pcm = tmp.join("stdin.pcm");
+    let script = tmp.join("fake-pw-play");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"pw-play 1.0\"; exit 0; fi\nprintf '%s\\n' \"$@\" > \"{}\"\ncat > \"{}\"\n",
+            captured_args.display(),
+            captured_pcm.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let player = PipeWirePlayback::with_binary(script);
+    assert!(player.is_available());
+
+    let pcm = vec![0x12_u8, 0x34, 0x56, 0x78];
+    player.play_pcm(&pcm, 22_050).unwrap();
+
+    let args = std::fs::read_to_string(&captured_args).unwrap();
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        vec![
+            "--raw",
+            "--rate",
+            "22050",
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "-"
+        ]
+    );
+    assert_eq!(std::fs::read(&captured_pcm).unwrap(), pcm);
+
+    let missing = PipeWirePlayback::with_binary(tmp.join("nonexistent-pw-play"));
+    assert!(!missing.is_available());
+}
+
+// ---------------------------------------------------------------------------
+// 5. VoiceService local + chunked audio + cancellation + settings tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn voice_service_downloads_synthesizes_chunks_and_enforces_owner_isolation() {
+    let tmp = TestTempDir::new("voice-service-local");
+    let tar_bytes = build_valid_piper_tar_gz();
+    let model_bytes = b"synthetic-onnx-model-bytes".to_vec();
+    let config_bytes = b"{\"audio\":{\"sample_rate\":22050}}".to_vec();
+
+    let (runtime_url, _) = serve_bytes(tar_bytes.clone(), true, 1);
+    let (model_url, _) = serve_bytes(model_bytes.clone(), true, 1);
+    let (config_url, _) = serve_bytes(config_bytes.clone(), true, 1);
+
+    let catalog = test_catalog(
+        runtime_url,
+        &tar_bytes,
+        model_url,
+        &model_bytes,
+        config_url,
+        &config_bytes,
+    );
+    let pcm_len = VOICE_MAX_CHUNK_BYTES + 1024;
+    let fake_pcm: Vec<u8> = (0..pcm_len).map(|i| (i % 251) as u8).collect();
+    let engine = Arc::new(ScriptedEngine {
+        seen: Mutex::new(Vec::new()),
+        pcm: fake_pcm.clone(),
+        fail: false,
+        released: AtomicUsize::new(0),
+    });
+
+    let service = VoiceService::with_parts(
+        tmp.path().to_path_buf(),
+        catalog,
+        engine.clone(),
+        CloudVoiceServices::default(),
+    );
+
+    let initial = service.status(OWNER, None);
+    assert_eq!(initial.model, VoiceModelState::NotDownloaded);
+    assert!(!initial.configured);
+
+    // Speaking before download is refused cleanly.
+    let err = service
+        .speak_text(OWNER, "Hello world.", false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&err), "voice_model_missing");
+
+    // Download runtime + voice model.
+    service.download_model(OWNER, None).unwrap();
+    let settled = settle_download(&service).await;
+    assert_eq!(settled.model, VoiceModelState::Ready);
+    assert!(settled.configured);
+
+    // Second download call is idempotent and stays Ready.
+    let again = service.download_model(OWNER, None).unwrap();
+    assert_eq!(again.model, VoiceModelState::Ready);
+
+    // Synthesize Markdown input (stripped to spoken prose).
+    let ready = service
+        .speak_text(
+            OWNER,
+            "## Done\n\n```rust\nfn x(){}\n```\nAll tests passed.",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready.spoken_text, "Done. All tests passed.");
+    assert_eq!(ready.sample_rate_hz, 22_050);
+    assert_eq!(ready.total_bytes, fake_pcm.len() as u64);
+    assert!(!ready.truncated);
+    assert_eq!(
+        engine.seen.lock().unwrap().as_slice(),
+        &[(
+            "en_US-test".to_string(),
+            "Done. All tests passed.".to_string()
+        )]
+    );
+    assert_eq!(engine.released.load(Ordering::SeqCst), 0);
+
+    // Other owner cannot read OWNER's utterance.
+    let err = service
+        .read_audio_chunk(OTHER_OWNER, &ready.utterance_id, 0)
+        .unwrap_err();
+    assert_eq!(error_code(&err), "voice_utterance_unknown");
+
+    // Read chunk 1 (128 KiB, eof = false) then chunk 2 (1024 bytes, eof = true).
+    let c1 = service
+        .read_audio_chunk(OWNER, &ready.utterance_id, 0)
+        .unwrap();
+    assert!(!c1.eof);
+    let d1 = base64::engine::general_purpose::STANDARD
+        .decode(&c1.pcm_base64)
+        .unwrap();
+    assert_eq!(d1.len(), VOICE_MAX_CHUNK_BYTES);
+
+    let c2 = service
+        .read_audio_chunk(OWNER, &ready.utterance_id, d1.len() as u64)
+        .unwrap();
+    assert!(c2.eof);
+    let d2 = base64::engine::general_purpose::STANDARD
+        .decode(&c2.pcm_base64)
+        .unwrap();
+    assert_eq!(d2.len(), 1024);
+
+    let mut combined = d1;
+    combined.extend_from_slice(&d2);
+    assert_eq!(combined, fake_pcm);
+
+    // Utterance is discarded after eof.
+    let err = service
+        .read_audio_chunk(OWNER, &ready.utterance_id, 0)
+        .unwrap_err();
+    assert_eq!(error_code(&err), "voice_utterance_unknown");
+
+    // Cancel removes buffered utterance immediately.
+    let u2 = service
+        .speak_text(OWNER, "Cancel me.", true, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.cancel_speak(OWNER, Some(&u2.utterance_id)),
+        Some(u2.utterance_id.clone())
+    );
+    let err = service
+        .read_audio_chunk(OWNER, &u2.utterance_id, 0)
+        .unwrap_err();
+    assert_eq!(error_code(&err), "voice_utterance_unknown");
+
+    // Settings validation & persistence.
+    let err = service
+        .set_language(OWNER, Some("not-a-lang".into()), None)
+        .unwrap_err();
+    assert_eq!(error_code(&err), "voice_language_invalid");
+    let err = service
+        .set_voice(OWNER, Some("../escape".into()), None)
+        .unwrap_err();
+    assert_eq!(error_code(&err), "voice_invalid");
+
+    let st = service
+        .set_language(OWNER, Some("es".into()), None)
+        .unwrap();
+    assert_eq!(st.language.as_deref(), Some("es"));
+    let st = service
+        .set_voice(OWNER, Some("alloy".into()), None)
+        .unwrap();
+    assert_eq!(st.voice.as_deref(), Some("alloy"));
+
+    let reloaded = VoiceService::new(tmp.path().to_path_buf());
+    let st = reloaded.status(OWNER, None);
+    assert_eq!(st.language.as_deref(), Some("es"));
+    assert_eq!(st.voice.as_deref(), Some("alloy"));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Cloud voice Vault isolation, relock, redirects(0), and error scrubbing
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cloud_voice_uses_vault_key_isolates_owners_and_refuses_relocked_vault() {
+    for provider in [VoiceProvider::Openai, VoiceProvider::Elevenlabs] {
+        let tmp = TestTempDir::new(&format!("voice-cloud-{provider:?}"));
+        let pcm_body = vec![0x01_u8, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let (url, req_handle) = fake_cloud_server(
+            200,
+            "Content-Type: audio/pcm\r\n".to_string(),
+            pcm_body.clone(),
+        );
+        let vault = setup_vault(tmp.path(), &format!("ok-{provider:?}"));
+
+        let service = VoiceService::with_parts(
+            tmp.path().to_path_buf(),
+            VoiceCatalog::pinned(),
+            Arc::new(ScriptedEngine {
+                seen: Mutex::default(),
+                pcm: Vec::new(),
+                fail: true,
+                released: AtomicUsize::new(0),
+            }),
+            CloudVoiceServices::for_test(url),
+        );
+
+        service.set_service(OWNER, provider, Some(&vault)).unwrap();
+        assert_eq!(
+            service.status(OWNER, Some(&vault)).key_state,
+            VoiceKeyState::Missing
+        );
+
+        store_key(&vault, OWNER, provider, "synthetic-voice-api-key");
+        assert_eq!(
+            service.status(OWNER, Some(&vault)).key_state,
+            VoiceKeyState::Saved
+        );
+        // Other owner has a different Vault handle and sees Missing.
+        assert_eq!(
+            service.status(OTHER_OWNER, Some(&vault)).key_state,
+            VoiceKeyState::Missing
+        );
+        assert_ne!(vault_key(OWNER, provider), vault_key(OTHER_OWNER, provider));
+
+        let ready = service
+            .speak_text(OWNER, "Hello cloud voice.", false, Some(vault.clone()))
+            .await
+            .unwrap();
+        assert_eq!(ready.sample_rate_hz, CLOUD_TTS_SAMPLE_RATE_HZ);
+        assert_eq!(ready.total_bytes, pcm_body.len() as u64);
+
+        let chunk = service
+            .read_audio_chunk(OWNER, &ready.utterance_id, 0)
+            .unwrap();
+        assert!(chunk.eof);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&chunk.pcm_base64)
+                .unwrap(),
+            pcm_body
+        );
+
+        let raw_req = String::from_utf8_lossy(&req_handle.join().unwrap()).to_string();
+        if provider == VoiceProvider::Openai {
+            assert!(raw_req.contains("Authorization: Bearer synthetic-voice-api-key\r\n"));
+            assert!(raw_req.contains("\"model\":\"gpt-4o-mini-tts\""));
+            assert!(raw_req.contains("\"response_format\":\"pcm\""));
+        } else {
+            assert!(raw_req.contains("xi-api-key: synthetic-voice-api-key\r\n"));
+            assert!(raw_req.contains("\"model_id\":\"eleven_flash_v2_5\""));
+        }
+
+        // Key value never leaks into settings.json or serialized status.
+        let saved = std::fs::read_to_string(tmp.join("settings.json")).unwrap();
+        assert!(!saved.contains("synthetic-voice-api-key"));
+        let status_json = serde_json::to_string(&service.status(OWNER, Some(&vault))).unwrap();
+        assert!(!status_json.contains("synthetic-voice-api-key"));
+
+        // Relocking the Vault immediately refuses speech without cache lag.
+        crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+        assert_eq!(
+            service.status(OWNER, Some(&vault)).key_state,
+            VoiceKeyState::Locked
+        );
+        let err = service
+            .speak_text(OWNER, "Should fail locked.", false, Some(vault.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&err), "voice_vault_locked");
+    }
+}
+
+#[tokio::test]
+async fn cloud_voice_never_follows_redirects_and_scrubs_provider_errors() {
+    // 1. Redirect refusal (`redirects(0)`): target server must never receive a request.
+    let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    target_listener.set_nonblocking(true).unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let redirect_header = format!("Location: http://{target_addr}/steal\r\n");
+    let (redirect_url, _req) = fake_cloud_server(302, redirect_header, b"moved".to_vec());
+    let adapter = CloudVoiceServices::for_test(redirect_url);
+    let err = adapter
+        .synthesize(VoiceProvider::Openai, "synthetic-secret-key", "hello", None)
+        .unwrap_err();
+    assert_eq!(error_code(&err), "voice_synthesis_failed");
+    assert!(!error_message(&err).contains("synthetic-secret-key"));
+    assert!(
+        matches!(target_listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "redirect target must never be contacted"
+    );
+
+    // 2. Typed errors never echo provider error bodies.
+    for provider in [VoiceProvider::Openai, VoiceProvider::Elevenlabs] {
+        for (status, body, expected_code) in [
+            (
+                401,
+                r#"{"error":{"message":"synthetic-secret-echo"}}"#,
+                "voice_bad_key",
+            ),
+            (
+                403,
+                r#"{"detail":{"status":"invalid_api_key","message":"synthetic-secret-echo"}}"#,
+                "voice_bad_key",
+            ),
+            (
+                402,
+                r#"{"error":{"message":"synthetic-secret-echo"}}"#,
+                "voice_quota",
+            ),
+            (
+                429,
+                r#"{"error":{"message":"synthetic-secret-echo"}}"#,
+                "voice_quota",
+            ),
+            (
+                401,
+                r#"{"detail":{"status":"quota_exceeded","message":"synthetic-secret-echo"}}"#,
+                "voice_quota",
+            ),
+            (
+                503,
+                r#"{"error":{"message":"synthetic-secret-echo"}}"#,
+                "voice_network",
+            ),
+        ] {
+            let (url, _handle) = fake_cloud_server(
+                status,
+                "Content-Type: application/json\r\n".to_string(),
+                body.as_bytes().to_vec(),
+            );
+            let err = CloudVoiceServices::for_test(url)
+                .synthesize(provider, "synthetic-secret-echo", "hello", None)
+                .unwrap_err();
+            assert_eq!(error_code(&err), expected_code);
+            assert!(
+                !error_message(&err).contains("synthetic-secret-echo"),
+                "provider body leaked in error message"
+            );
+        }
+    }
+
+    // 3. Invalid characters in key refused before any network dial.
+    let err = CloudVoiceServices::for_test("http://127.0.0.1:1/unused".into())
+        .synthesize(VoiceProvider::Openai, "bad\r\nheader", "hello", None)
+        .unwrap_err();
+    assert_eq!(error_code(&err), "voice_bad_key");
+}
+
+// ---------------------------------------------------------------------------
+// 7. Live Piper -> Whisper round-trip test (#[ignore])
+// ---------------------------------------------------------------------------
+
+fn linear_resample_pcm16_to_16khz(pcm: &[u8], from_hz: u32) -> Vec<u8> {
+    let samples: Vec<f32> = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| f32::from(i16::from_le_bytes(*pair)))
+        .collect();
+    if samples.is_empty() || from_hz == 16_000 {
+        return pcm.to_vec();
+    }
+    let ratio = f64::from(from_hz) / 16_000.0;
+    let out_len = ((samples.len() as f64) / ratio).floor() as usize;
+    let mut out = Vec::with_capacity(out_len * 2);
+    for i in 0..out_len {
+        let src = (i as f64) * ratio;
+        let idx = src.floor() as usize;
+        let frac = (src - idx as f64) as f32;
+        let s0 = samples[idx.min(samples.len() - 1)];
+        let s1 = samples[(idx + 1).min(samples.len() - 1)];
+        let interp = (s0 + (s1 - s0) * frac).round().clamp(-32768.0, 32767.0) as i16;
+        out.extend_from_slice(&interp.to_le_bytes());
+    }
+    out
+}
+
+fn pcm16_rms(pcm: &[u8]) -> f64 {
+    let count = pcm.len() / 2;
+    if count == 0 {
+        return 0.0;
+    }
+    let sum_sq: f64 = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let sample = f64::from(i16::from_le_bytes(*pair)) / 32768.0;
+            sample * sample
+        })
+        .sum();
+    (sum_sq / count as f64).sqrt()
+}
+
+#[ignore]
+#[tokio::test]
+async fn live_piper_to_whisper_roundtrip() {
+    let voice_dir = PathBuf::from("/root/.chariox/dev/voice/live-cache/voice");
+    let dictation_dir = PathBuf::from("/root/.chariox/dev/voice/live-cache/dictation");
+    std::fs::create_dir_all(&voice_dir).unwrap();
+    std::fs::create_dir_all(&dictation_dir).unwrap();
+
+    // 1. Download (or reuse) Piper runtime + en_US-ljspeech-medium.
+    let voice = VoiceService::new(voice_dir);
+    voice.download_model(OWNER, None).unwrap();
+    let voice_status = {
+        let mut final_status = None;
+        for _ in 0..6000 {
+            let status = voice.status(OWNER, None);
+            if matches!(
+                status.model,
+                VoiceModelState::Ready | VoiceModelState::Failed { .. }
+            ) {
+                final_status = Some(status);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        final_status.expect("Piper download did not finish in time")
+    };
+    assert_eq!(
+        voice_status.model,
+        VoiceModelState::Ready,
+        "Piper download failed: {:?}",
+        voice_status.model
+    );
+
+    // 2. Synthesize target sentence and read all chunks.
+    let sentence = "The build finished with zero errors.";
+    let synth_started = Instant::now();
+    let ready = voice
+        .speak_text(OWNER, sentence, false, None)
+        .await
+        .expect("Piper synthesis succeeded");
+    let synth_elapsed = synth_started.elapsed();
+    assert_eq!(ready.sample_rate_hz, 22_050);
+
+    let mut raw_pcm = Vec::with_capacity(ready.total_bytes as usize);
+    let mut offset = 0_u64;
+    loop {
+        let chunk = voice
+            .read_audio_chunk(OWNER, &ready.utterance_id, offset)
+            .unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&chunk.pcm_base64)
+            .unwrap();
+        offset += bytes.len() as u64;
+        raw_pcm.extend_from_slice(&bytes);
+        if chunk.eof {
+            break;
+        }
+    }
+    assert_eq!(raw_pcm.len() as u64, ready.total_bytes);
+
+    let rms = pcm16_rms(&raw_pcm);
+    assert!(
+        rms > 0.01,
+        "synthesized audio is unexpectedly quiet: rms={rms}"
+    );
+
+    // 3. Resample 22,050 Hz -> 16,000 Hz mono s16le PCM.
+    let pcm_16k = linear_resample_pcm16_to_16khz(&raw_pcm, ready.sample_rate_hz);
+
+    // 4. Download (or reuse) Whisper model and transcribe back.
+    let dictation = crate::dictation::DictationService::new(dictation_dir);
+    dictation
+        .handle(OWNER, crate::local::DictationCommand::DownloadModel)
+        .await
+        .unwrap();
+    loop {
+        let res = dictation
+            .handle(OWNER, crate::local::DictationCommand::Status)
+            .await
+            .unwrap();
+        if let crate::local::DictationResult::Status { status } = res {
+            match status.model {
+                crate::local::DictationModelState::Ready => break,
+                crate::local::DictationModelState::Failed { reason } => {
+                    panic!("Whisper download failed: {reason}");
+                }
+                _ => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    }
+
+    // Pad with 0.25s silence on each end so Whisper hears clean boundaries.
+    let pad = vec![0_u8; 16_000 * 2 / 4];
+    let mut padded = Vec::with_capacity(pad.len() * 2 + pcm_16k.len());
+    padded.extend_from_slice(&pad);
+    padded.extend_from_slice(&pcm_16k);
+    padded.extend_from_slice(&pad);
+
+    let upload_id = "voice-roundtrip";
+    let mut upload_offset = 0_u64;
+    for chunk in padded.chunks(128 * 1024) {
+        dictation
+            .handle(
+                OWNER,
+                crate::local::DictationCommand::AppendAudio {
+                    upload_id: upload_id.to_string(),
+                    offset: upload_offset,
+                    pcm_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                },
+            )
+            .await
+            .unwrap();
+        upload_offset += chunk.len() as u64;
+    }
+
+    let result = dictation
+        .handle(
+            OWNER,
+            crate::local::DictationCommand::Transcribe {
+                upload_id: upload_id.to_string(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap();
+    let transcript = match result {
+        crate::local::DictationResult::Transcript { text, .. } => text,
+        other => panic!("unexpected dictation result: {other:?}"),
+    };
+
+    println!(
+        "LIVE PIPER->WHISPER ROUNDTRIP: synth_ms={} pcm_bytes={} rms={:.4} transcript={:?}",
+        synth_elapsed.as_millis(),
+        raw_pcm.len(),
+        rms,
+        transcript
+    );
+
+    let normalized: String = transcript
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        (normalized.contains("build") || normalized.contains("built"))
+            && normalized.contains("finished")
+            && normalized.contains("zero")
+            && normalized.contains("error"),
+        "expected transcript matching {sentence:?}, got {transcript:?} (normalized: {normalized:?})"
+    );
+}
