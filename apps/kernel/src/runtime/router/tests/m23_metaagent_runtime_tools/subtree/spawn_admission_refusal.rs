@@ -8,7 +8,11 @@ use crate::account_profile::{
     ProviderAccountUsageMeterKind, ProviderAccountUsageMeterScope, ProviderAccountUsageMeterState,
     ProviderAccountUsageSnapshot,
 };
-use crate::local::{AgentTree, AgentTreeState, ListDescendantsRequest};
+use crate::local::{
+    AgentTranscriptEntryKind, AgentTranscriptEntryStatus, AgentTranscriptPeek, AgentTree,
+    AgentTreeState, GetSessionHistoryOutlineRequest, ListDescendantsRequest,
+    PeekAgentTranscriptRequest, SessionHistoryOutlineAgent, SessionHistoryOutlineTurnLifecycle,
+};
 use crate::provider::TurnOutcomeKind;
 
 fn register_exhausted_codex_profile(app: &mut DaemonApp, label: &str) -> String {
@@ -72,6 +76,46 @@ fn register_exhausted_codex_profile(app: &mut DaemonApp, label: &str) -> String 
             }),
         )
         .expect("exhausted account observation should persist");
+    let catalog_request = crate::local::GetProviderCatalogRequest {
+        provider: Some("codex".to_string()),
+        account_profiles: std::collections::BTreeMap::from([(
+            "codex".to_string(),
+            profile.profile_id.clone(),
+        )]),
+        ..Default::default()
+    };
+    let cache_key = crate::runtime::provider_catalog_control::provider_catalog_cache_key(
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        &catalog_request,
+    );
+    app.provider_catalog_projection_store().update_scoped(
+        &cache_key,
+        crate::provider::OpenCodeProviderCatalog {
+            all: vec![crate::provider::OpenCodeProviderInfo {
+                id: "codex".to_string(),
+                name: "Codex".to_string(),
+                remote_machine_aliases: Vec::new(),
+                models: std::collections::BTreeMap::from([(
+                    "gpt-5.4".to_string(),
+                    crate::provider::OpenCodeProviderModel {
+                        id: "gpt-5.4".to_string(),
+                        name: "GPT-5.4".to_string(),
+                        status: "active".to_string(),
+                        limit: None,
+                        variants: std::collections::BTreeMap::new(),
+                        aliases: Vec::new(),
+                        service_tiers: Vec::new(),
+                        default_service_tier: None,
+                    },
+                )]),
+            }],
+            default: std::collections::BTreeMap::from([(
+                "codex".to_string(),
+                "gpt-5.4".to_string(),
+            )]),
+            connected: vec!["codex".to_string()],
+        },
+    );
     profile.profile_id
 }
 
@@ -91,6 +135,132 @@ async fn read_tree(router: &CommandRouter, room: &str, root: &str) -> AgentTree 
         LocalDaemonResponse::AgentTree { tree } => tree,
         other => panic!("expected AgentTree, got {other:?}"),
     }
+}
+
+async fn read_outline(
+    router: &CommandRouter,
+    room: &str,
+    agent_id: &str,
+) -> SessionHistoryOutlineAgent {
+    let request = LocalDaemonRequest::GetSessionHistoryOutline(GetSessionHistoryOutlineRequest {
+        session_id: room.to_owned(),
+        agent_ids: Some(vec![agent_id.to_owned()]),
+        latest_prompt_count: None,
+        cursor: None,
+        after_sequence: None,
+        include_prefetched_content: true,
+    });
+    match router
+        .dispatch(
+            KernelCommand::from_local_request("outline-read", None, None, &request),
+            request,
+        )
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionHistoryOutline { mut agents } => {
+            assert_eq!(agents.len(), 1, "expected 1 outline agent: {agents:?}");
+            agents.remove(0)
+        }
+        other => panic!("expected SessionHistoryOutline, got {other:?}"),
+    }
+}
+
+async fn peek_transcript(
+    router: &CommandRouter,
+    room: &str,
+    agent_id: &str,
+) -> AgentTranscriptPeek {
+    let request = LocalDaemonRequest::PeekAgentTranscript(PeekAgentTranscriptRequest {
+        session_id: room.to_owned(),
+        agent_id: agent_id.to_owned(),
+        limit: None,
+        before: None,
+    });
+    match router
+        .dispatch(
+            KernelCommand::from_local_request("peek-read", None, None, &request),
+            request,
+        )
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::AgentTranscriptPeek { peek } => peek,
+        other => panic!("expected AgentTranscriptPeek, got {other:?}"),
+    }
+}
+
+fn assert_refused_transcript_visible(
+    outline: &SessionHistoryOutlineAgent,
+    peek: &AgentTranscriptPeek,
+    expected_prompt: &str,
+    expected_account_label: &str,
+) {
+    assert_eq!(
+        outline.turns.len(),
+        1,
+        "GetSessionHistoryOutline must return 1 failed turn: {outline:?}"
+    );
+    let turn = &outline.turns[0];
+    assert_eq!(
+        turn.lifecycle,
+        SessionHistoryOutlineTurnLifecycle::Failed,
+        "{turn:?}"
+    );
+    assert_eq!(
+        turn.outcome.as_ref().map(|outcome| outcome.kind),
+        Some(TurnOutcomeKind::UsageLimit),
+        "{turn:?}"
+    );
+    assert_eq!(
+        turn.user_prompt.entry.text.trim(),
+        expected_prompt,
+        "{turn:?}"
+    );
+    assert!(
+        turn.blobs.iter().any(|blob| {
+            blob.kind == crate::history::SessionHistoryEntryKind::ProviderError
+                && blob.summary.contains(expected_account_label)
+                && blob
+                    .summary
+                    .contains("usage allowance and credits are exhausted")
+        }),
+        "turn blobs must include ProviderError with refusal summary: {turn:?}"
+    );
+    let prefetched = outline
+        .prefetched_blobs
+        .as_deref()
+        .expect("include_prefetched_content must populate prefetched_blobs");
+    assert!(
+        prefetched.iter().any(|page| {
+            page.entries.iter().any(|entry| {
+                entry.entry.kind == crate::history::SessionHistoryEntryKind::ProviderError
+                    && entry.entry.text.contains(expected_account_label)
+                    && entry
+                        .entry
+                        .text
+                        .contains("usage allowance and credits are exhausted")
+            })
+        }),
+        "prefetched_blobs must include full ProviderError failure notice: {prefetched:?}"
+    );
+
+    assert!(
+        peek.entries.iter().any(|entry| {
+            entry.kind == AgentTranscriptEntryKind::Prompt
+                && entry.status == AgentTranscriptEntryStatus::Failed
+                && entry.title == expected_prompt
+        }),
+        "PeekAgentTranscript must include failed prompt row: {peek:?}"
+    );
+    assert!(
+        peek.entries.iter().any(|entry| {
+            entry.kind == AgentTranscriptEntryKind::Error
+                && entry.title.contains(expected_account_label)
+                && entry.title.contains("usage allowance and credits")
+        }),
+        "PeekAgentTranscript must include ProviderError failure notice: {peek:?}"
+    );
 }
 
 #[test]
@@ -309,6 +479,126 @@ fn spawn_with_exhausted_codex_account_reports_error_and_reason_in_tree_and_survi
                 );
                 assert_eq!(recovered.reason, None, "{recovered:?}");
                 assert!(!profile_id.is_empty());
+
+                let recovered_outline = read_outline(&router, &room, &sub_id).await;
+                assert!(
+                    recovered_outline.turns.len() >= 2,
+                    "refused and recovered turns should both be visible: {recovered_outline:?}"
+                );
+                assert_eq!(
+                    recovered_outline.turns[0].lifecycle,
+                    SessionHistoryOutlineTurnLifecycle::Failed,
+                    "earlier refused attempt must stay failed: {recovered_outline:?}"
+                );
+                assert_eq!(
+                    recovered_outline.turns[0]
+                        .outcome
+                        .as_ref()
+                        .map(|outcome| outcome.kind),
+                    Some(TurnOutcomeKind::UsageLimit),
+                    "earlier refused attempt must keep its UsageLimit outcome after recovery: {recovered_outline:?}"
+                );
+                let latest_turn = recovered_outline.turns.last().expect("latest turn");
+                assert_eq!(
+                    latest_turn.lifecycle,
+                    SessionHistoryOutlineTurnLifecycle::Completed,
+                    "{latest_turn:?}"
+                );
+            });
+            drop(env);
+        })
+        .expect("test thread should spawn")
+        .join()
+        .expect("test thread should not panic");
+}
+
+#[test]
+fn refused_spawn_prompt_is_visible_in_outline_and_peek_before_and_after_restart() {
+    std::thread::Builder::new()
+        .name("row-564-outline-and-peek".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let executor = || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(64 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .expect("test runtime should build")
+            };
+            let env = TestMetaRuntimeEnv::new("row-564-outline-and-peek");
+            let workspace = env.root.join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let mut config =
+                DaemonConfig::for_tests().with_session_history_root(env.root.join("history"));
+            config.room_agent_tools = true;
+            config.user_config.state.path = Some(env.root.join("state.db").display().to_string());
+            config.user_config.history.operational.path =
+                Some(env.root.join("events.db").display().to_string());
+            config.user_config.credential_vault.path =
+                env.root.join("vault.json").display().to_string();
+
+            let (room, sub_id) = executor().block_on(async {
+                let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+                let (session, parent) = crate::app::KernelSessionService::new(&mut app)
+                    .create_session(CreateSessionRequest::new(
+                        workspace.to_string_lossy(),
+                        workspace.to_string_lossy(),
+                    ))
+                    .unwrap();
+                let profile_id =
+                    register_exhausted_codex_profile(&mut app, "Exhausted account 564");
+                let app = Arc::new(Mutex::new(app));
+                let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                let parent_token = launch(&app, session.id(), parent.id()).await;
+
+                let spawned = router
+                    .dispatch_authenticated_runtime_tool_call(
+                        &parent_token,
+                        "chariox.room.run_command",
+                        serde_json::json!({
+                            "command": format!(
+                                "agent spawn sub564 --provider codex --account-profile {profile_id} --task \"Reply with ok\""
+                            )
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                assert!(!spawned.ok, "exhausted account must refuse spawn: {spawned:?}");
+
+                let tree = read_tree(&router, session.id(), parent.id()).await;
+                let node = tree
+                    .nodes
+                    .iter()
+                    .find(|node| node.alias.as_deref() == Some("sub564"))
+                    .expect("sub564 should exist in ListDescendants");
+
+                let outline = read_outline(&router, session.id(), &node.agent_id).await;
+                let peek = peek_transcript(&router, session.id(), &node.agent_id).await;
+                assert_refused_transcript_visible(
+                    &outline,
+                    &peek,
+                    "Reply with ok",
+                    "Exhausted account 564",
+                );
+
+                (session.id().to_owned(), node.agent_id.clone())
+            });
+
+            // Restart kernel and verify GetSessionHistoryOutline and PeekAgentTranscript still
+            // show the failed turn and ProviderError failure notice from durable history.
+            executor().block_on(async {
+                let app = DaemonApp::bootstrap(config).unwrap();
+                let app = Arc::new(Mutex::new(app));
+                let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                let outline = read_outline(&router, &room, &sub_id).await;
+                let peek = peek_transcript(&router, &room, &sub_id).await;
+                assert_refused_transcript_visible(
+                    &outline,
+                    &peek,
+                    "Reply with ok",
+                    "Exhausted account 564",
+                );
             });
             drop(env);
         })

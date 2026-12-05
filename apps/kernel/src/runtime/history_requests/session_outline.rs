@@ -314,15 +314,22 @@ fn load_scoped_agent_outline(
                         .or(event.turn_id.as_deref())
                         .is_none_or(|owner| owner == prompt_id)
             });
-            if let Some(settlement) =
-                operational_history.load_prompt_settlement_event(session_id, agent_id, prompt_id)?
-            {
-                if !events
-                    .iter()
-                    .any(|event| event.event_id == settlement.event_id)
+            // A held task may settle after a newer prompt starts. Its latest outcome belongs
+            // to its own turn, unless a later retry reused the same prompt_id (e.g. spawn retry).
+            let has_later_same_prompt = prompts[index + 1..].iter().any(|later| {
+                later.prompt_id.as_deref().or(later.turn_id.as_deref()) == Some(prompt_id)
+            });
+            if !has_later_same_prompt {
+                if let Some(settlement) = operational_history
+                    .load_prompt_settlement_event(session_id, agent_id, prompt_id)?
                 {
-                    events.push(settlement);
-                    events.sort_by_key(|event| event.sequence);
+                    if !events
+                        .iter()
+                        .any(|event| event.event_id == settlement.event_id)
+                    {
+                        events.push(settlement);
+                        events.sort_by_key(|event| event.sequence);
+                    }
                 }
             }
         }

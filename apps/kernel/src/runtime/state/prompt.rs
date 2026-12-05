@@ -835,6 +835,31 @@ impl KernelRuntimeOwnedState {
     ) {
         let failure = crate::provider::TurnOutcome::from_admission_error(agent.provider(), error);
         let settled_at_ms = crate::session::unix_epoch_ms();
+        let started_at_ms = prompt.created_at_ms().min(settled_at_ms);
+        if let Err(history_error) = self.append_started_user_prompt_history(
+            session_id,
+            prompt.source_attachment_id(),
+            prompt,
+            started_at_ms,
+        ) {
+            crate::logging::warn_with_fields(
+                "daemon.prompt_delivery",
+                "failed to record refused user prompt in history",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent.id(),
+                    "prompt_id": prompt.id(),
+                    "error": history_error.to_string(),
+                }),
+            );
+        }
+        self.record_provider_failure_notice_for_prompt(
+            session_id,
+            "provider-run-admission-refused",
+            agent.id(),
+            prompt,
+            failure.notice(),
+        );
         self.record_completed_prompt_settlement(
             session_id,
             agent.id(),
@@ -843,13 +868,7 @@ impl KernelRuntimeOwnedState {
             settled_at_ms,
             crate::git_observer::CompletedTurnSettlementStatus::Failed,
             None,
-            Some(failure.clone()),
-        );
-        self.record_provider_failure_notice(
-            session_id,
-            "provider-run-admission-refused",
-            agent.id(),
-            failure.notice(),
+            Some(failure),
         );
         if let Err(state_error) = self
             .agent_store
