@@ -734,14 +734,14 @@ async fn a_privileged_run_in_restricted_mode_explains_mode_and_next_step_and_run
             ProviderWriteAccessMode::WorkspaceLiveSyncTracked,
             false,
             "tracked mode",
-            "workspace sync off",
+            "/config set providers.workspace_live_sync off",
         ),
         (
             AgentExecutionMode::Build,
             ProviderWriteAccessMode::WorkspaceLiveSyncManaged,
             false,
             "managed mode",
-            "workspace sync off",
+            "/config set providers.workspace_live_sync off",
         ),
         (
             AgentExecutionMode::Plan,
@@ -755,7 +755,7 @@ async fn a_privileged_run_in_restricted_mode_explains_mode_and_next_step_and_run
             ProviderWriteAccessMode::Unrestricted,
             true,
             "active Build turn",
-            "Build access",
+            "unrestricted Build access",
         ),
     ];
 
@@ -763,7 +763,8 @@ async fn a_privileged_run_in_restricted_mode_explains_mode_and_next_step_and_run
         let mut snapshot = serde_json::to_value(&f.run).unwrap();
         snapshot["write_access_mode"] = serde_json::to_value(write_access).unwrap();
         if ended {
-            snapshot["state"] = serde_json::to_value(crate::provider::ProviderRunState::Parked).unwrap();
+            snapshot["state"] =
+                serde_json::to_value(crate::provider::ProviderRunState::Parked).unwrap();
         }
         let run: crate::provider::RuntimeProviderRun = serde_json::from_value(snapshot).unwrap();
         f.app.lock().await.providers_mut().insert_run_for_test(run);
@@ -782,24 +783,31 @@ async fn a_privileged_run_in_restricted_mode_explains_mode_and_next_step_and_run
         .unwrap_err()
         .to_string();
         assert!(
-            refused.contains("This Room cannot run a privileged command"),
+            refused.contains("This Room cannot run a privileged command")
+                && refused.contains("unrestricted Build access"),
             "missing plain privileged refusal: {refused}"
         );
         assert!(
             refused.contains(state_hint) && refused.contains(action_hint),
             "expected state ({state_hint}) and action ({action_hint}): {refused}"
         );
-        for internal in [
+        for forbidden in [
             "watched processes",
             "unrestricted build run",
             "workspace_live_sync_mode",
+            "workspace sync off",
+            "/workspace sync",
+            "config workspace-live-sync",
         ] {
             assert!(
-                !refused.contains(internal),
-                "internal wording `{internal}` leaked: {refused}"
+                !refused.contains(forbidden),
+                "internal or discontinued wording `{forbidden}` leaked: {refused}"
             );
         }
-        assert!(!marker.exists(), "command must not run in {mode:?}/{write_access:?}");
+        assert!(
+            !marker.exists(),
+            "command must not run in {mode:?}/{write_access:?}"
+        );
         assert!(
             !dir.join("argv").exists(),
             "sudo must not be invoked in {mode:?}/{write_access:?}"
