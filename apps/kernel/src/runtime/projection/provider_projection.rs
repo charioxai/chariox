@@ -534,23 +534,29 @@ struct CachedProviderCatalogProjection {
 }
 
 impl ProviderCatalogProjectionStore {
+    fn load_lock_for(&self, cache_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .load_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(cache_key).and_then(std::sync::Weak::upgrade) {
+            lock
+        } else {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            locks.insert(cache_key.into(), Arc::downgrade(&lock));
+            lock
+        }
+    }
+
     // Coalesce one scope without making an unrelated account wait for its native server.
     pub(crate) async fn lock_load(&self, cache_key: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = {
-            let mut locks = self
-                .load_locks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            locks.retain(|_, lock| lock.strong_count() > 0);
-            if let Some(lock) = locks.get(cache_key).and_then(std::sync::Weak::upgrade) {
-                lock
-            } else {
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
-                locks.insert(cache_key.into(), Arc::downgrade(&lock));
-                lock
-            }
-        };
-        lock.lock_owned().await
+        self.load_lock_for(cache_key).lock_owned().await
+    }
+
+    // Blocking counterpart for synchronous workflow launch paths running off Tokio async workers.
+    pub(crate) fn lock_load_blocking(&self, cache_key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.load_lock_for(cache_key).blocking_lock_owned()
     }
 
     pub(crate) fn get_scoped(

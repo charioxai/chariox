@@ -50,19 +50,40 @@ impl KernelRuntimeState {
                     Ok(id) => id.flatten(),
                     Err(error) => return (Err(before_admission_error(error)), None),
                 };
-                let (outcome, dispatches) = match owned
-                    .workflow_enqueue_prompt_by_agent_and_maybe_start(
-                        &request.session_id,
-                        &request.workflow_ref,
-                        &request.endpoint_ref,
-                        request.prompt.clone(),
-                        request.queue_ref.as_deref(),
-                        request.publication_invocation.clone(),
-                        caller_agent_id,
-                        caller_agent_id.is_none().then_some(caller_user_id),
-                        obligation.as_deref(),
-                        new_workflow_code,
-                    ) {
+                let owned_bg = self.owned.clone();
+                let session_id_bg = request.session_id.clone();
+                let workflow_ref_bg = request.workflow_ref.clone();
+                let endpoint_ref_bg = request.endpoint_ref.clone();
+                let prompt_bg = request.prompt.clone();
+                let queue_ref_bg = request.queue_ref.clone();
+                let publication_invocation_bg = request.publication_invocation.clone();
+                let caller_agent_id_bg = caller_agent_id.map(str::to_string);
+                let invoking_user_bg = caller_agent_id
+                    .is_none()
+                    .then(|| caller_user_id.to_string());
+                let obligation_bg = obligation.clone();
+                let new_workflow_code_bg = new_workflow_code.cloned();
+                let enqueue_result = tokio::task::spawn_blocking(move || {
+                    owned_bg.workflow_enqueue_prompt_by_agent_and_maybe_start(
+                        &session_id_bg,
+                        &workflow_ref_bg,
+                        &endpoint_ref_bg,
+                        prompt_bg,
+                        queue_ref_bg.as_deref(),
+                        publication_invocation_bg,
+                        caller_agent_id_bg.as_deref(),
+                        invoking_user_bg.as_deref(),
+                        obligation_bg.as_deref(),
+                        new_workflow_code_bg.as_ref(),
+                    )
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "invoke workflow endpoint",
+                    message: error.to_string(),
+                })
+                .and_then(|outcome| outcome);
+                let (outcome, dispatches) = match enqueue_result {
                     Ok(outcome) => outcome,
                     Err(error) => return (Err(error), None),
                 };
@@ -503,8 +524,15 @@ impl KernelRuntimeState {
         // Capture cancellation against the interrupted turn's provider before
         // promotion can prepare a replacement provider for the shared agent.
         // A cancelling prompt keeps its successor queued until abort settlement.
-        let mut workflow_dispatches = owned.workflow_maybe_start_next_queued_prompt(session_id);
-        workflow_dispatches.extend(owned.workflow_retry_blocked_claims());
+        let owned_bg = self.owned.clone();
+        let session_id_bg = session_id.to_string();
+        let workflow_dispatches = tokio::task::spawn_blocking(move || {
+            let mut dispatches = owned_bg.workflow_maybe_start_next_queued_prompt(&session_id_bg);
+            dispatches.extend(owned_bg.workflow_retry_blocked_claims());
+            dispatches
+        })
+        .await
+        .unwrap_or_default();
         self.spawn_workflow_prompt_dispatches(workflow_dispatches);
         Ok((workflow_run, owned.session_snapshot(session_id)?))
     }
@@ -586,8 +614,19 @@ impl KernelRuntimeState {
         if let Err(error) = owned.require_linked_workflow_owner(&session_id) {
             return (Err(error), None);
         }
-        let result = match owned.workflow_resume_run(&request.session_id, &request.workflow_run_ref)
-        {
+        let owned_bg = self.owned.clone();
+        let session_id_bg = request.session_id.clone();
+        let workflow_run_ref_bg = request.workflow_run_ref.clone();
+        let resume_result = tokio::task::spawn_blocking(move || {
+            owned_bg.workflow_resume_run(&session_id_bg, &workflow_run_ref_bg)
+        })
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "resume workflow run",
+            message: error.to_string(),
+        })
+        .and_then(|outcome| outcome);
+        let result = match resume_result {
             Ok((workflow_run, dispatches)) => {
                 self.spawn_workflow_prompt_dispatches(dispatches);
                 owned.workflow_session(&request.session_id).map(|session| {

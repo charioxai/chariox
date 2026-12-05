@@ -3275,3 +3275,136 @@ async fn queued_workflow_start_and_resume_preserve_state_and_lazily_resolve_defa
         "resuming stopped node run must lazily resolve concrete effort on node_run.agent_id()"
     );
 }
+
+#[tokio::test]
+async fn workflow_invoke_offloads_blocking_resolution_and_records_room_list_change() {
+    let (runtime, session_id, _workflow_id, _endpoint_id, _root) = runtime_with_idle_workflow();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+
+    // Part 1: execute_workflow_invoke_endpoint_request must offload synchronous resolution/launch
+    // via spawn_blocking so a slow cold catalog load does not stall sibling tasks on the same
+    // current_thread Tokio runtime.
+    let claude_profile = runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "claude", "default")
+        .expect("default claude profile should exist");
+    runtime
+        .owned
+        .provider_account_profiles
+        .update_observation(
+            owner,
+            "claude",
+            &claude_profile.profile_id,
+            crate::account_profile::ProviderAccountAuthState::Authenticated,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("marking claude profile authenticated should succeed");
+    let mut slow_config = runtime.owned.config_projection.snapshot();
+    slow_config.provider_catalog_read_delay_ms = 250;
+    runtime.owned.config_projection.update(slow_config);
+    let claude_agent = {
+        let mut sessions = runtime.owned.session_store.write();
+        runtime
+            .owned
+            .agent_store
+            .create_agent(
+                crate::agent::CreateAgentRequest::new(&session_id, "claude")
+                    .with_alias("slow-cold-claude")
+                    .with_account_profile(claude_profile.profile_id.clone()),
+                &mut sessions,
+            )
+            .expect("creating unresolved claude agent should succeed")
+    };
+    let (claude_wf_id, claude_ep_id) = {
+        let mut service = runtime.owned.session_store.write();
+        let wf = service
+            .create_workflow(&session_id, Some("wf-slow-catalog".into()))
+            .expect("creating workflow should succeed");
+        let node = service
+            .add_workflow_node_owned(
+                &session_id,
+                wf.id(),
+                claude_agent.id(),
+                owner.to_string(),
+                owner.to_string(),
+                "slow-cold-claude".to_string(),
+            )
+            .expect("adding node should succeed");
+        let ep = service
+            .create_workflow_endpoint(&session_id, wf.id(), node.id(), Some("slow-ep".into()))
+            .expect("creating endpoint should succeed");
+        (wf.id().to_string(), ep.id().to_string())
+    };
+    runtime
+        .owned
+        .persist_workflow_runtime_session(&session_id, "slow_catalog_baseline")
+        .unwrap();
+
+    let sibling_ran_during_invoke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sibling_flag = sibling_ran_during_invoke.clone();
+    let invoke_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let invoke_done_for_sibling = invoke_done.clone();
+    let sibling = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        if !invoke_done_for_sibling.load(std::sync::atomic::Ordering::SeqCst) {
+            sibling_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let _ = runtime
+        .execute_workflow_invoke_endpoint_request(
+            crate::local::InvokeWorkflowEndpointRequest {
+                session_id: session_id.clone(),
+                workflow_ref: claude_wf_id,
+                endpoint_ref: claude_ep_id,
+                prompt: Some("offloaded invoke".into()),
+                queue_ref: None,
+                publication_invocation: None,
+            },
+            owner,
+            None,
+            None,
+        )
+        .await;
+    invoke_done.store(true, std::sync::atomic::Ordering::SeqCst);
+    sibling.await.expect("sibling task should join");
+    assert!(
+        sibling_ran_during_invoke.load(std::sync::atomic::Ordering::SeqCst),
+        "execute_workflow_invoke_endpoint_request must offload blocking catalog/launch work off the Tokio async worker thread"
+    );
+
+    // Part 2: verify_opencode_go_account_sync must record a room list change notification.
+    let mut fast_config = runtime.owned.config_projection.snapshot();
+    fast_config.provider_catalog_read_delay_ms = 0;
+    runtime.owned.config_projection.update(fast_config);
+    let opencode_profile = runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "opencode", "default")
+        .expect("default opencode profile should exist");
+    runtime
+        .owned
+        .provider_account_profiles
+        .update_observation(
+            owner,
+            "opencode",
+            &opencode_profile.profile_id,
+            crate::account_profile::ProviderAccountAuthState::NotConfigured,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("marking opencode profile unauthenticated should succeed");
+    let before_seq = runtime.room_list_change_sequence();
+    let _ = runtime
+        .owned
+        .verify_opencode_go_account_sync(owner, &opencode_profile.profile_id);
+    assert!(
+        runtime.room_list_change_sequence() > before_seq,
+        "verify_opencode_go_account_sync must call record_room_list_change() after updating auth observation"
+    );
+}

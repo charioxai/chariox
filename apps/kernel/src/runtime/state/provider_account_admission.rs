@@ -214,6 +214,7 @@ impl KernelRuntimeOwnedState {
             Ok(())
         })();
         self.provider_catalog_projection.invalidate();
+        self.runtime_projection_changes.record_change();
         result
     }
 }

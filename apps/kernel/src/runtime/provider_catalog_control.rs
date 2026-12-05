@@ -114,7 +114,8 @@ pub(super) async fn load_catalog(
 }
 
 /// Synchronous catalog read for owned workflow launch paths that must resolve a missing default
-/// model lazily right before starting a provider run.
+/// model lazily right before starting a provider run. Coalesces cold loads with async `load_catalog`
+/// via the shared per-scope load lock and runs cold blocking work off Tokio runtime threads.
 pub(super) fn load_catalog_sync(
     provider_catalog_projection: &ProviderCatalogProjectionStore,
     config_projection: &DaemonConfigProjectionStore,
@@ -145,26 +146,53 @@ pub(super) fn load_catalog_sync(
             return Ok(catalog);
         }
     }
-    let generation = provider_catalog_projection.invalidation_generation();
-    let catalog = load_provider_catalog(
-        config_projection.snapshot(),
-        account_profiles.clone(),
-        owner_user_id.to_string(),
-        request,
-    )?;
-    provider_catalog_projection.clear_load_failure(&cache_key);
-    if !provider_catalog_projection.update_scoped_if_generation(
-        &cache_key,
-        catalog.clone(),
-        generation,
-    ) {
-        provider_catalog_projection.update_scoped_stale_if_absent(
+    run_cold_blocking(|| {
+        let _load_guard = provider_catalog_projection.lock_load_blocking(&cache_key);
+        if let Some(catalog) =
+            provider_catalog_projection.get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
+        {
+            return Ok(catalog);
+        }
+        let generation = provider_catalog_projection.invalidation_generation();
+        let catalog = load_provider_catalog(
+            config_projection.snapshot(),
+            account_profiles.clone(),
+            owner_user_id.to_string(),
+            request,
+        )?;
+        provider_catalog_projection.clear_load_failure(&cache_key);
+        if !provider_catalog_projection.update_scoped_if_generation(
             &cache_key,
             catalog.clone(),
             generation,
-        );
+        ) {
+            provider_catalog_projection.update_scoped_stale_if_absent(
+                &cache_key,
+                catalog.clone(),
+                generation,
+            );
+        }
+        Ok(catalog)
+    })
+}
+
+fn run_cold_blocking<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    // Run cold blocking catalog discovery and per-scope mutex acquisition outside any Tokio
+    // runtime context so neither `blocking_lock_owned` nor `block_on_relay_query` (`block_in_place`)
+    // can ever panic on a `current_thread` Tokio runtime.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("chariox-sync-catalog".to_string())
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, f)
+                .expect("spawning scoped sync catalog helper thread")
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+        })
+    } else {
+        f()
     }
-    Ok(catalog)
 }
 
 /// What a caller that must not wait for model discovery can use now.
@@ -722,5 +750,68 @@ mod tests {
             "a foreign caller cannot resolve the replica or its cache"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn load_catalog_sync_coalesces_with_lock_load_and_avoids_current_thread_panic() {
+        let root = crate::test_support::TestTempDir::new("sync-catalog-coalesce");
+        let registry = crate::account_profile::ProviderAccountProfileRegistry::open(
+            root.path().join("profiles.json"),
+        )
+        .unwrap();
+        let mut config = crate::config::DaemonConfig::for_tests();
+        // Configure relay_url + relay_token so a cold load exercises block_on_relay_query on a
+        // current_thread Tokio runtime without panicking on block_in_place.
+        config.relay_url = Some("http://127.0.0.1:1".into());
+        config.relay_token = Some("test-relay-token".into());
+        let config = DaemonConfigProjectionStore::new(config);
+        let projection = ProviderCatalogProjectionStore::default();
+        let owner = "sync-coalesce-owner";
+        let request = crate::local::GetProviderCatalogRequest::default();
+        let key = provider_catalog_cache_key(owner, &request);
+
+        // Part 1: single-flight coalescing with async lock_load.
+        let guard = projection.lock_load(&key).await;
+        let projection_bg = projection.clone();
+        let config_bg = config.clone();
+        let registry_bg = registry.clone();
+        let req_bg = request.clone();
+        let bg = tokio::task::spawn_blocking(move || {
+            load_catalog_sync(
+                &projection_bg,
+                &config_bg,
+                &registry_bg,
+                owner,
+                req_bg,
+                false,
+            )
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            !bg.is_finished(),
+            "load_catalog_sync must wait on the per-scope load lock instead of bypassing coalescing"
+        );
+        let sentinel = crate::provider::OpenCodeProviderCatalog {
+            all: vec![],
+            default: BTreeMap::new(),
+            connected: vec!["coalesced-sentinel".into()],
+        };
+        projection.update_scoped(&key, sentinel.clone());
+        drop(guard);
+        let loaded = bg.await.expect("blocking task should join").unwrap();
+        assert_eq!(
+            loaded.connected,
+            vec!["coalesced-sentinel".to_string()],
+            "load_catalog_sync must reuse the catalog populated while waiting on lock_load"
+        );
+
+        // Part 2: cold load called on a current_thread Tokio runtime with relay_url/relay_token
+        // set must not panic inside block_on_relay_query (block_in_place).
+        let cold_owner = "sync-cold-current-thread-owner";
+        let cold = load_catalog_sync(&projection, &config, &registry, cold_owner, request, false);
+        assert!(
+            cold.is_ok(),
+            "cold load_catalog_sync on current_thread runtime must succeed without panicking: {cold:?}"
+        );
     }
 }
