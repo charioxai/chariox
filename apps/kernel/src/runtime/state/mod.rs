@@ -356,6 +356,7 @@ struct KernelRuntimeOwnedState {
     deadline_work_found: DeadlineWorkFound,
     app_control: crate::runtime::app_control::AppControlService,
     dev_app_bindings: Arc<app_dev_runtime::DevAppBindings>,
+    pending_app_inbox_settlements: Arc<app_inbox_runtime::PendingInboxSettlements>,
     critical_approval_passkeys: critical_approval_passkey::CriticalApprovalPasskeys,
     passkey_prompts: Arc<passkey_prompts::PasskeyPromptBoard>,
     kernel_access: crate::runtime::kernel_access::AccessStore,
@@ -1365,6 +1366,7 @@ impl KernelRuntimeState {
                     ),
                 app_control,
                 dev_app_bindings: Default::default(),
+                pending_app_inbox_settlements: Default::default(),
                 critical_approval_passkeys:
                     critical_approval_passkey::CriticalApprovalPasskeys::new(
                         &config_projection.snapshot().user_config.credential_vault,

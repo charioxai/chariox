@@ -596,6 +596,12 @@ pub struct AppInboxRouteSummary {
     pub delivered: u64,
     pub failed: u64,
     pub expired: u64,
+    /// Protocol 1024: delivery attempts refused with retryable backpressure because the inbox was
+    /// full (each retry attempted while full increments this counter).
+    #[serde(default)]
+    pub overflow_rejected: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_overflow_at_ms: Option<u64>,
 }
 
 /// Protocol 354: the owner's answer to an App's file request (`host.pick_file`):

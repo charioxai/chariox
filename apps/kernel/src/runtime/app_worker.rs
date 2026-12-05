@@ -98,6 +98,9 @@ const ENDING_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) enum DeliveryError {
     #[error(transparent)]
     Worker(#[from] AppWorkerError),
+    /// The occurrence expired in the worker peer dispatch queue before being written to the worker.
+    #[error("app_delivery_dispatch_expired")]
+    DispatchExpired,
     /// The App's handler answered with an error: its code and message.
     #[error("app_handler_failed: {0}")]
     Handler(String),

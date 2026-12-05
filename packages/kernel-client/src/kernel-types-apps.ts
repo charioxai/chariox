@@ -118,6 +118,9 @@ export interface AppInboxRouteSummary {
   delivered: number
   failed: number
   expired: number
+  /** Protocol 1024: retryable backpressure rejections when the App inbox was full. */
+  overflow_rejected: number
+  last_overflow_at_ms?: number
 }
 
 /** Protocol 359: a generator connection an App may act through. */

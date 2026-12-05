@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1023,
+  "local_protocol": 1024,
   "requests": [
     {
       "SetAppInboxRoutePaused": {
@@ -36,7 +36,8 @@
             "pending": 0,
             "delivered": 3,
             "failed": 0,
-            "expired": 0
+            "expired": 0,
+            "overflow_rejected": 0
           }
         ]
       }
