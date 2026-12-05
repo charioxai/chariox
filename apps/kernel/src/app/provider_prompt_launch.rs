@@ -29,6 +29,7 @@ impl DaemonApp {
                 run.state(),
                 ProviderRunState::Starting | ProviderRunState::Running
             )
+            || run.settings_stale()
         {
             return Ok(None);
         }

@@ -483,9 +483,16 @@ impl KernelRuntimeOwnedState {
                 },
             );
         }
-        // MP-08/MP-10/MP-11: Project inputs require normal activation after the
-        // old turn settles. Never dispatch this queue head to an unvalidated process.
-        if self.project_prompt_provider_requires_resolution(&session, &provider_run) {
+        // MP-08/MP-10/MP-11: Project inputs or pending/stale settings require normal activation
+        // after the old turn settles. Never dispatch this queue head to a stale process.
+        let provider_run_stale = self
+            .provider_store
+            .get_run(&provider_run_id)
+            .is_ok_and(|run| run.settings_stale() && run.client_interface().is_chariox());
+        if self.agent_store.has_pending_profile(agent_id)
+            || provider_run_stale
+            || self.project_prompt_provider_requires_resolution(&session, &provider_run)
+        {
             return self.finalize_local_completion_without_queued_advance(
                 session_id,
                 agent_id,
@@ -494,7 +501,11 @@ impl KernelRuntimeOwnedState {
                 released_workflow_claim,
                 QueueHeadHeld {
                     next_prompt_id: next_queued_prompt.id(),
-                    cause: "the project's provider settings must be resolved first",
+                    cause: if provider_run_stale || self.agent_store.has_pending_profile(agent_id) {
+                        "the agent's provider settings must be resolved first"
+                    } else {
+                        "the project's provider settings must be resolved first"
+                    },
                 },
             );
         }
