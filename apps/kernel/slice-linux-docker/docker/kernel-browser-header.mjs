@@ -34,6 +34,7 @@ export class BrowserHeaderState {
       // metadata; the page and its input never wait for an icon download.
       entry.history = Promise.resolve().then(() => browser.resolvePageTarget(tab.target_id)).then(async ({ connection, sessionId }) => {
         const h = await connection.send('Page.getNavigationHistory', {}, sessionId);
+        if (this.tabs.get(tab.tab_id) !== entry) return;
         if (this.tabHistory) {
           const observed = this.tabHistory.observe(tab.tab_id, h, {
             connection, sessionId, deferred: this.isDeferred?.(tab.tab_id) === true,

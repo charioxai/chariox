@@ -35,6 +35,7 @@ function emptyEntry() {
     trimInitialBlank: false,
     pendingInitialUrl: null,
     trimmedBeforeId: null,
+    isolatedEntryId: null,
     resetSentUpToId: null,
     anchorEntryId: null,
     pendingStep: null,
@@ -96,6 +97,7 @@ export class TabHistoryRegistry {
   noteTabCreated(tabId, targetUrl) {
     const entry = this.entryFor(tabId);
     entry.trimmedBeforeId = null;
+    entry.isolatedEntryId = null;
     entry.resetSentUpToId = null;
     entry.anchorEntryId = null;
     entry.pendingStep = null;
@@ -109,13 +111,19 @@ export class TabHistoryRegistry {
     }
   }
 
-  noteExplicitNavigate(tabId) {
-    const entry = this.tabs.get(tabId);
+  noteExplicitNavigate(tabId, { trimInitialBlank = false, targetUrl = null } = {}) {
+    const entry = trimInitialBlank ? this.entryFor(tabId) : this.tabs.get(tabId);
     if (!entry) return;
     entry.forward = [];
     entry.pendingStep = null;
     entry.anchorEntryId = null;
-    entry.pendingInitialUrl = null;
+    if (trimInitialBlank && typeof targetUrl === "string" && targetUrl !== "about:blank") {
+      entry.isolatedEntryId = null;
+      entry.trimInitialBlank = true;
+      entry.pendingInitialUrl = targetUrl;
+    } else {
+      entry.pendingInitialUrl = null;
+    }
   }
 
   effectiveLive(entry, rawHistory) {
@@ -139,9 +147,11 @@ export class TabHistoryRegistry {
       const committed = (Number.isInteger(currentRaw?.id) && currentRaw.id > entry.pendingStep.priorMaxEntryId)
         || (entry.pendingStep.sameUrl && currentRaw?.url === entry.pendingStep.url);
       if (committed) {
-        if (entry.pendingStep.sameUrl && currentRaw?.id === entry.pendingStep.priorMaxEntryId && Number.isInteger(currentRaw?.id)) {
-          entry.trimmedBeforeId = currentRaw.id - 1;
-        }
+        entry.isolatedEntryId = entry.pendingStep.sameUrl
+          && Number.isInteger(currentRaw?.id)
+          && currentRaw.id <= entry.pendingStep.priorMaxEntryId
+          ? currentRaw.id
+          : null;
         entry.pendingStep = null;
         entry.pendingInitialUrl = null;
         entry.anchorEntryId = Number.isInteger(currentRaw?.id) ? currentRaw.id : null;
@@ -152,7 +162,9 @@ export class TabHistoryRegistry {
 
     const kept = entry.trimmedBeforeId === null
       ? rawEntries
-      : rawEntries.filter(item => !Number.isInteger(item?.id) || item.id > entry.trimmedBeforeId);
+      : rawEntries.filter(item => !Number.isInteger(item?.id)
+        || item.id > entry.trimmedBeforeId
+        || item.id === entry.isolatedEntryId);
     const currentIndex = kept.indexOf(currentRaw);
     if (currentIndex === -1) {
       return { entries: [], currentIndex: -1, currentRaw, shouldReset: false, syntheticOnly: true };
@@ -248,6 +260,7 @@ export class TabHistoryRegistry {
       back: entry.back,
       forward: entry.forward,
       trimmedBeforeId: entry.trimmedBeforeId,
+      isolatedEntryId: entry.isolatedEntryId,
       resetSentUpToId: entry.resetSentUpToId,
       anchorEntryId: entry.anchorEntryId,
       pendingStep: entry.pendingStep,
@@ -259,11 +272,12 @@ export class TabHistoryRegistry {
     const sameUrl = eff.currentRaw?.url === nextUrl;
     let committed = false;
     try {
-      await sendInput("Page.navigate", { url: nextUrl }, () => {
+      const result = await sendInput("Page.navigate", { url: nextUrl }, () => {
         committed = true;
         entry.back = nextStacks.back;
         entry.forward = nextStacks.forward;
         entry.trimmedBeforeId = priorMaxEntryId;
+        entry.isolatedEntryId = null;
         entry.resetSentUpToId = null;
         entry.anchorEntryId = null;
         entry.pendingStep = { priorMaxEntryId, url: nextUrl, sameUrl };
@@ -271,6 +285,9 @@ export class TabHistoryRegistry {
         entry.pendingInitialUrl = nextUrl;
         entry.live = null;
       });
+      if (result?.errorText || result?.isDownload) {
+        if (committed) Object.assign(entry, rollback);
+      }
     } catch (error) {
       if (committed) Object.assign(entry, rollback);
       throw error;
@@ -282,7 +299,7 @@ export class TabHistoryRegistry {
     if (!entry) return { url: currentSafeUrl, back: [], forward: [] };
 
     let url = currentSafeUrl;
-    if (url === "about:blank" && entry.pendingInitialUrl && (entry.trimInitialBlank || entry.pendingStep)) {
+    if (entry.pendingInitialUrl && (entry.pendingStep || (entry.trimInitialBlank && url === "about:blank"))) {
       url = sanitizedHistoryUrl(entry.pendingInitialUrl, protectedValues) ?? "about:blank";
     }
 

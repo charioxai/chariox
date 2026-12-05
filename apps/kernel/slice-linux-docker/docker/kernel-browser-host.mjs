@@ -1408,13 +1408,14 @@ export class KernelBrowserHost {
         this.foreground.reset();await this.closeCompositors();
         await this.browser.manageTab({...binding,action:'activate'},{signal});
       }
-      const navigated = await this.browser.navigate({ ...binding, url: navigationUrl(command.url) }, { signal });
-      this.webBotAuthRestoreUrls.delete(tab.tab_id);
-      this.tabHistory.noteExplicitNavigate(tab.tab_id);
-      this.header.invalidate(tab.tab_id);
+      const targetUrl = navigationUrl(command.url);
+      const navigated = await this.browser.navigate({ ...binding, url: targetUrl }, { signal });
       // MP-08/MP-10: answer at commit, like a browser's address bar; the page loads
       // into attached views and later state reads reconcile its title.
       if (navigated?.download_started) return this.observe(this.tabState(), null, scope);
+      const wasDeferred = this.webBotAuthRestoreUrls.delete(tab.tab_id);
+      this.tabHistory.noteExplicitNavigate(tab.tab_id, { trimInitialBlank: wasDeferred, targetUrl });
+      this.header.invalidate(tab.tab_id);
       const stored = this.tabs.get(tab.tab_id);
       if (!stored || typeof navigated?.document_id !== 'string' || !navigated.document_id) return this.observe(await this.reconcile(), null, scope);
       // A redirect commits another address: read the committed target, fenced to this document.
