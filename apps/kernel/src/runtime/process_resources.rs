@@ -212,6 +212,26 @@ pub(crate) fn validate_executable(
     Ok(())
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct DelegatedParentTestGuard {
+    _guard: cgroup::TestParentGuard,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn override_delegated_parent_for_test(
+    parent: std::path::PathBuf,
+) -> DelegatedParentTestGuard {
+    DelegatedParentTestGuard {
+        _guard: cgroup::override_delegated_parent(parent),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const RESOURCE_GROUP_UNAVAILABLE_EXIT: i32 = 125;
+#[cfg(target_os = "linux")]
+pub(crate) const RESOURCE_GROUP_UNAVAILABLE_NOTICE: &str =
+    "The command did not run because its resource group was unavailable. It is safe to retry.";
+
 pub(crate) struct PreparedDomain {
     unit: String,
     /// The owner-set hard cap; without one only the shared ceiling applies.
@@ -243,10 +263,22 @@ impl PreparedDomain {
 
     fn in_pool(unit: &str, cap: Option<u64>, pool: Arc<pool::Pool>) -> Self {
         #[cfg(target_os = "linux")]
-        let cgroup = pool
-            .budget()
-            .and_then(|budget| cgroup::Domain::create(&budget, unit))
-            .map(Arc::new);
+        let cgroup = {
+            let mut created = None;
+            for _ in 0..2 {
+                let Some(budget) = pool.budget() else {
+                    break;
+                };
+                if let Some(domain) = cgroup::Domain::create(&budget, unit) {
+                    created = Some(Arc::new(domain));
+                    break;
+                }
+                if budget.exists() {
+                    break;
+                }
+            }
+            created
+        };
         #[cfg(target_os = "linux")]
         if cgroup.is_none() {
             static NOTICE: std::sync::Once = std::sync::Once::new();
@@ -357,15 +389,16 @@ impl PreparedDomain {
         // Kernel services may be OOM-protected. Workloads must be killable
         // by their own controller; inheriting -1000 makes memory.max loop.
         let admission = match &self.marker {
-            None => r#"
-                printf '%s\n' "$$" > "$1/cgroup.procs" || {
-                    printf '%s\n' 'The command did not run because its resource group was unavailable. It is safe to retry.' >&2
-                    exit 125
-                }
+            None => format!(
+                r#"
+                printf '%s\n' "$$" > "$1/cgroup.procs" || {{
+                    printf '%s\n' '{RESOURCE_GROUP_UNAVAILABLE_NOTICE}' >&2
+                    exit {RESOURCE_GROUP_UNAVAILABLE_EXIT}
+                }}
                 shift
                 exec "$@"
             "#
-            .to_string(),
+            ),
             Some(marker) => format!(
                 "export {}; shift; exec \"$@\"",
                 sampling::marker_entry(marker)
@@ -399,6 +432,11 @@ impl PreparedDomain {
             .unwrap_or_default();
         #[cfg(not(target_os = "linux"))]
         String::new()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn cgroup_path(&self) -> Option<std::path::PathBuf> {
+        self.cgroup.as_ref().map(|group| group.path().to_path_buf())
     }
 
     pub(crate) fn start(self, pid: u32) -> std::io::Result<ProcessDomain> {
@@ -516,7 +554,13 @@ impl PreparedDomain {
                 let ended = released
                     && samples.is_empty()
                     && match &self.cgroup {
-                        Some(group) => group.pids().is_ok_and(|pids| pids.is_empty()),
+                        Some(group) => match group.pids() {
+                            Ok(pids) => pids.is_empty(),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                tree.left_nothing_running()
+                            }
+                            Err(_) => false,
+                        },
                         None => tree.left_nothing_running(),
                     };
                 #[cfg(all(unix, not(target_os = "linux")))]

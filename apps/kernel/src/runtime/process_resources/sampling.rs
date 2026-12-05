@@ -411,12 +411,23 @@ impl ProcessTree {
         self.ids.retain(|pid, _| self.owned.contains_key(pid));
         #[cfg(target_os = "linux")]
         if let Some(group) = self.cgroup.clone() {
-            for pid in group.pids().map_err(|error| match shortage(&error) {
-                Some(errno) => SamplingError::Short(errno),
-                None => SamplingError::Unusable(format!(
-                    "owned process cgroup membership unavailable: {error}"
-                )),
-            })? {
+            // A vanished cgroup cannot hold any process (Linux rejects `rmdir`
+            // with EBUSY while populated). Treating `NotFound` as empty keeps
+            // the monitor from racing to SIGKILL the wrapping shell before it
+            // reports its own exit 125 admission failure.
+            let pids = match group.pids() {
+                Ok(pids) => pids,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => {
+                    return Err(match shortage(&error) {
+                        Some(errno) => SamplingError::Short(errno),
+                        None => SamplingError::Unusable(format!(
+                            "owned process cgroup membership unavailable: {error}"
+                        )),
+                    });
+                }
+            };
+            for pid in pids {
                 if pid > 1 && !self.owned.contains_key(&pid) && group.owns(pid) {
                     if let Ok((identity, _)) = inspect(pid) {
                         if group.owns(pid) && same_process(pid, &identity) {

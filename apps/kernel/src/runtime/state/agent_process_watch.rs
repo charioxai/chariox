@@ -16,6 +16,8 @@ mod handover;
 mod run;
 use handover::Origin;
 pub(crate) use handover::{WatchedHandover, WatchedProcessTransfer};
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::runtime::state) use run::before_spawn_hook;
 pub(super) use run::{KernelCommand, KernelCommandExit, KernelCommandOutput, KernelLaunch};
 
 const ENV_ALLOW: &[&str] = &[
@@ -242,17 +244,15 @@ fn signal_owned_session(child: &Owned, signal: libc::c_int) -> bool {
     signalled
 }
 
-/// Builds the launch through the same managed isolation every other
-/// agent-launched command uses, then adds kernel session ownership and the
-/// agent's resource domain.
-fn command(
+/// Builds the managed isolated utility launch before creating a per-command
+/// cgroup directory, so isolation setup never widens the empty-cgroup window.
+fn isolated_launch(
     wake: &str,
     argv: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
     removed: &[String],
-    resources: &crate::runtime::process_resources::PreparedDomain,
-) -> std::io::Result<Command> {
+) -> std::io::Result<crate::provider::ProviderLaunchResult> {
     let mut environment = BTreeMap::new();
     for key in ENV_ALLOW {
         if removed.iter().any(|r| r == key) {
@@ -266,14 +266,21 @@ fn command(
         super::agent_process_group::WAKE_MARKER_ENV.into(),
         wake.into(),
     );
-    let launch = crate::provider::managed_isolated_utility_launch(
+    crate::provider::managed_isolated_utility_launch(
         argv[0].clone(),
         argv[1..].to_vec(),
         environment,
         Some(cwd.to_path_buf()),
         "agent-watched-process",
     )
-    .map_err(std::io::Error::other)?;
+    .map_err(std::io::Error::other)
+}
+
+/// Wraps a prepared isolated launch with the agent's resource domain.
+fn wrap_isolated_launch(
+    launch: crate::provider::ProviderLaunchResult,
+    resources: &crate::runtime::process_resources::PreparedDomain,
+) -> std::io::Result<Command> {
     let program = launch
         .pty_program
         .ok_or_else(|| std::io::Error::other("watched process launch has no executable"))?;
@@ -292,6 +299,21 @@ fn command(
         command.current_dir(directory);
     }
     Ok(command)
+}
+
+/// Builds the launch through the same managed isolation every other
+/// agent-launched command uses, then adds kernel session ownership and the
+/// agent's resource domain.
+#[cfg(test)]
+fn command(
+    wake: &str,
+    argv: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    removed: &[String],
+    resources: &crate::runtime::process_resources::PreparedDomain,
+) -> std::io::Result<Command> {
+    wrap_isolated_launch(isolated_launch(wake, argv, cwd, env, removed)?, resources)
 }
 
 /// The launch of a privileged run: `sudo` as the kernel's own user, outside the
@@ -336,6 +358,7 @@ fn privileged_command(wake: &str, sudo: &Path, argv: &[String], cwd: &Path) -> C
     command
 }
 
+#[cfg(test)]
 fn spawn(
     wake: &str,
     argv: &[String],
@@ -718,6 +741,16 @@ impl KernelRuntimeState {
             );
             return Err(error);
         }
+        let launch =
+            match isolated_launch(&wake.id, &argv, &cwd, run.pty_env(), run.pty_env_remove()) {
+                Ok(launch) => launch,
+                Err(e) => {
+                    self.settle_failed_process_launch(&wake, format!("launch failed: {e}"));
+                    return Err(crate::durable_state::agent_lifecycle::error(format!(
+                        "process launch failed: {e}"
+                    )));
+                }
+            };
         let resources = match crate::runtime::process_resources::PreparedDomain::new(
             run.agent_instance_id().unwrap_or(run.id()),
         ) {
@@ -729,14 +762,7 @@ impl KernelRuntimeState {
                 )));
             }
         };
-        let spawned = spawn(
-            &wake.id,
-            &argv,
-            &cwd,
-            run.pty_env(),
-            run.pty_env_remove(),
-            &resources,
-        );
+        let spawned = wrap_isolated_launch(launch, &resources).and_then(spawn_owned_session);
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {

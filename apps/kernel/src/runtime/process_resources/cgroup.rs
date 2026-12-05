@@ -86,6 +86,11 @@ impl Budget {
         &self.path
     }
 
+    /// Whether this budget's cgroup directory still exists on disk.
+    pub fn exists(&self) -> bool {
+        self.path.is_dir()
+    }
+
     /// Memory the workloads hold that cannot be reclaimed without swap.
     pub fn used(&self) -> u64 {
         unreclaimable(&self.path).unwrap_or(0)
@@ -94,7 +99,11 @@ impl Budget {
     fn unit(self: &Arc<Self>, key: &str) -> Option<Arc<Unit>> {
         let mut units = self.units.lock().ok()?;
         units.retain(|_, unit| unit.strong_count() > 0);
-        if let Some(unit) = units.get(key).and_then(Weak::upgrade) {
+        if let Some(unit) = units
+            .get(key)
+            .and_then(Weak::upgrade)
+            .filter(|unit| unit.path.is_dir())
+        {
             return Some(unit);
         }
         let path = self.path.join(format!("unit-{}", rand::random::<u128>()));
@@ -123,16 +132,26 @@ pub(super) struct Domain {
 }
 impl Domain {
     pub fn create(budget: &Arc<Budget>, unit_key: &str) -> Option<Self> {
-        let unit = budget.unit(unit_key)?;
-        let path = unit
-            .path
-            .join(format!("process-{}", rand::random::<u128>()));
-        std::fs::create_dir(&path).ok()?;
-        Some(Self {
-            path,
-            unit,
-            members_outlive: AtomicBool::new(false),
-        })
+        // If an external cleaner removed the cached unit directory between
+        // lookup and `create_dir`, replace the unit once instead of degrading.
+        for _ in 0..2 {
+            let unit = budget.unit(unit_key)?;
+            let path = unit
+                .path
+                .join(format!("process-{}", rand::random::<u128>()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    return Some(Self {
+                        path,
+                        unit,
+                        members_outlive: AtomicBool::new(false),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+        }
+        None
     }
     /// Moves what runs in `previous`, the domain a child of the previous kernel
     /// program was started in (hot reload), into this one and removes the
@@ -226,11 +245,13 @@ impl Drop for Domain {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         if let Err(error) = std::fs::remove_dir(&self.path) {
-            crate::logging::warn_with_fields(
-                "process_resources.cleanup",
-                "could not remove empty process cgroup",
-                serde_json::json!({"path": self.path, "error": error.to_string()}),
-            );
+            if error.kind() != std::io::ErrorKind::NotFound {
+                crate::logging::warn_with_fields(
+                    "process_resources.cleanup",
+                    "could not remove empty process cgroup",
+                    serde_json::json!({"path": self.path, "error": error.to_string()}),
+                );
+            }
         }
     }
 }
@@ -362,10 +383,41 @@ fn own() -> Option<PathBuf> {
 /// The parent of the kernel's own cgroup, when it delegates the memory
 /// controller and this user can create the budget's directory there.
 pub(super) fn delegated_parent() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(parent) = TEST_PARENT_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return delegated_parent_of(&parent.join("kernel"), can_create_budget);
+    }
     static PARENT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     PARENT
         .get_or_init(|| delegated_parent_of(&own()?, can_create_budget))
         .clone()
+}
+
+#[cfg(test)]
+static TEST_PARENT_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(super) struct TestParentGuard;
+
+#[cfg(test)]
+impl Drop for TestParentGuard {
+    fn drop(&mut self) {
+        *TEST_PARENT_OVERRIDE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(super) fn override_delegated_parent(parent: PathBuf) -> TestParentGuard {
+    *TEST_PARENT_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(parent);
+    TestParentGuard
 }
 
 fn delegated_parent_of(own: &Path, can_create: impl Fn(&Path) -> bool) -> Option<PathBuf> {
@@ -652,6 +704,28 @@ mod tests {
         let restarted = Budget::create_under(parent).expect("budget");
         assert!(!left.exists(), "previous instance's budget kept");
         drop(restarted);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn b4_a_vanished_unit_recreates_instead_of_failing_domain_create() {
+        let (root, own) = service();
+        let parent = own.parent().unwrap();
+        let budget = Budget::create_under(parent).expect("budget");
+        let first = Domain::create(&budget, "agent-1").expect("first domain");
+        let first_unit = first.unit.path.clone();
+        // External cleanup removes both the empty leaf and its now-empty unit
+        // while `first` still holds the cached `Arc<Unit>`.
+        std::fs::remove_dir(first.path()).unwrap();
+        std::fs::remove_dir(&first_unit).unwrap();
+        let second = Domain::create(&budget, "agent-1")
+            .expect("vanished cached unit must be recreated instead of degrading out of cgroups");
+        assert!(second.path().is_dir(), "fresh domain directory must exist");
+        assert_ne!(
+            second.unit.path, first_unit,
+            "recreated unit must use a fresh directory"
+        );
+        drop((second, first, budget));
         let _ = std::fs::remove_dir_all(root);
     }
 }
