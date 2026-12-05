@@ -1793,3 +1793,551 @@ fn deadline_refuses_later_messages_and_settles_the_queued_message_once() {
         );
     });
 }
+
+#[test]
+fn running_turn_and_crash_continue_report_working_in_list_agents_and_session_agent_tools() {
+    run_agent_message_test_with_large_stack("row-103-working-state", || async {
+        let worktree = crate::test_support::TestWorktree::new("row-103-working-state");
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+        let (session, observer) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "client-row-103",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("client should attach");
+        let observer = app
+            .agents_mut()
+            .alias_agent(observer.id(), Some("observer".to_string()))
+            .expect("observer alias should update");
+        let worker = spawn_test_agent(&mut app, session.id(), "oc-54", "dev-stub");
+        let observer_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            observer.id(),
+            "dev-stub",
+            "dev-stub",
+            "observer-model",
+        );
+        let worker_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            worker.id(),
+            "dev-stub",
+            "dev-stub",
+            "worker-model",
+        );
+        let observer_token = observer_run
+            .runtime_mcp_auth_token()
+            .expect("observer run should expose runtime MCP auth")
+            .to_string();
+        let session_id = session.id().to_string();
+        let worker_id = worker.id().to_string();
+        let first_run_id = worker_run.id().to_string();
+        let attachment_id = attachment.id().to_string();
+
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+
+        let submit_worker_prompt = |cmd_id: &str, text: &str| {
+            let router = router.clone();
+            let session_id = session_id.clone();
+            let attachment_id = attachment_id.clone();
+            let worker_id = worker_id.clone();
+            let cmd_id = cmd_id.to_string();
+            let text = text.to_string();
+            async move {
+                let request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                    session_id,
+                    attachment_id,
+                    target_agent_id: Some(worker_id),
+                    prompt: text,
+                    attachments: Vec::new(),
+                });
+                let command = KernelCommand::from_local_request(cmd_id, None, None, &request);
+                router
+                    .dispatch(command, request)
+                    .await
+                    .expect("prompt submission should succeed")
+            }
+        };
+
+        let list_worker = |cmd_id: &str| {
+            let router = router.clone();
+            let session_id = session_id.clone();
+            let worker_id = worker_id.clone();
+            let cmd_id = cmd_id.to_string();
+            async move {
+                let request = LocalDaemonRequest::ListAgents(ListAgentsRequest { session_id });
+                let command = KernelCommand::from_local_request(cmd_id, None, None, &request);
+                match router
+                    .dispatch(command, request)
+                    .await
+                    .expect("ListAgents should succeed")
+                {
+                    LocalDaemonResponse::AgentsListed { agents } => agents
+                        .into_iter()
+                        .find(|agent| agent.id() == worker_id)
+                        .expect("worker should be listed"),
+                    other => panic!("unexpected ListAgents response: {other:?}"),
+                }
+            }
+        };
+
+        let get_worker_tool = || {
+            let router = router.clone();
+            let token = observer_token.clone();
+            async move {
+                let result = router
+                    .runtime_state
+                    .dispatch_authenticated_runtime_tool_call(
+                        &token,
+                        crate::transport::runtime_tools::GET_SESSION_AGENT_TOOL,
+                        serde_json::json!({ "agent": "@oc-54" }),
+                    )
+                    .await
+                    .expect("get_session_agent should dispatch");
+                assert!(result.ok, "{:?}", result.payload);
+                result.payload["agent"].clone()
+            }
+        };
+
+        let list_worker_tool = || {
+            let router = router.clone();
+            let token = observer_token.clone();
+            let worker_id = worker_id.clone();
+            async move {
+                let result = router
+                    .runtime_state
+                    .dispatch_authenticated_runtime_tool_call(
+                        &token,
+                        crate::transport::runtime_tools::LIST_SESSION_AGENTS_TOOL,
+                        serde_json::json!({}),
+                    )
+                    .await
+                    .expect("list_session_agents should dispatch");
+                assert!(result.ok, "{:?}", result.payload);
+                result.payload["agents"]
+                    .as_array()
+                    .expect("agents array")
+                    .iter()
+                    .find(|row| row["id"] == worker_id)
+                    .cloned()
+                    .expect("worker row should be listed")
+            }
+        };
+
+        // 1. Control case: a normal, never-crashed running turn must report Working / is_processing: true.
+        submit_worker_prompt("cmd-row103-start-1", "sleep 70\n").await;
+
+        let listed_fast = list_worker("cmd-row103-list-1").await;
+        assert_eq!(
+            listed_fast.state(),
+            crate::agent::AgentState::Working,
+            "ListAgents fast path must report Working while a normal turn runs"
+        );
+        assert!(
+            listed_fast.is_processing(),
+            "ListAgents fast path must report is_processing=true while a normal turn runs"
+        );
+        let LocalDaemonResponse::AgentsListed { agents } = router
+            .runtime_state
+            .list_agents_response(ListAgentsRequest {
+                session_id: session_id.clone(),
+            })
+        else {
+            panic!("expected AgentsListed");
+        };
+        let listed_fallback = agents
+            .into_iter()
+            .find(|agent| agent.id() == worker_id)
+            .expect("worker in fallback ListAgents");
+        assert_eq!(listed_fallback.state(), crate::agent::AgentState::Working);
+        assert!(listed_fallback.is_processing());
+
+        let state_request = LocalDaemonRequest::GetSessionState(GetSessionStateRequest {
+            session_id: session_id.clone(),
+        });
+        let state_command =
+            KernelCommand::from_local_request("cmd-row103-state-1", None, None, &state_request);
+        match router
+            .dispatch(state_command, state_request)
+            .await
+            .expect("GetSessionState should succeed")
+        {
+            LocalDaemonResponse::SessionState {
+                session,
+                agent_activity,
+                ..
+            } => {
+                let state_worker = session
+                    .agents()
+                    .iter()
+                    .find(|agent| agent.id() == worker_id)
+                    .expect("worker in SessionState");
+                assert_eq!(state_worker.state(), crate::agent::AgentState::Working);
+                assert!(state_worker.is_processing());
+                let activity = agent_activity
+                    .get(&worker_id)
+                    .expect("worker activity in SessionState");
+                assert_eq!(
+                    activity.status,
+                    crate::runtime::projection::AgentRuntimeStatus::Working
+                );
+                assert!(activity.busy);
+            }
+            other => panic!("unexpected GetSessionState response: {other:?}"),
+        }
+
+        let inspected = get_worker_tool().await;
+        assert_eq!(inspected["has_active_prompt"], true);
+        assert_eq!(
+            inspected["state"], "working",
+            "get_session_agent must report working while a normal turn runs: {inspected}"
+        );
+        assert_eq!(
+            inspected["is_processing"], true,
+            "get_session_agent must report is_processing=true while a normal turn runs: {inspected}"
+        );
+        let listed_row = list_worker_tool().await;
+        assert_eq!(listed_row["state"], "working", "{listed_row}");
+        assert_eq!(listed_row["has_active_prompt"], true);
+
+        // 2. Crash the provider run (kill -9 -> status 137 -> provider_crashed).
+        {
+            let guard = app.lock().await;
+            let ended = guard
+                .providers_mut()
+                .mark_run_ended_provider_only(&session_id, &first_run_id)
+                .expect("provider run should end")
+                .into_run();
+            guard.update_provider_run_projection(ended);
+        }
+        let outcome = router
+            .runtime_state
+            .settle_unexpected_provider_run_exit(
+                &session_id,
+                &first_run_id,
+                &worker_id,
+                crate::provider::ProviderRunTermination::process_exit(137, 999),
+            )
+            .await
+            .expect("unexpected provider exit should settle");
+        assert!(outcome.had_active_prompt);
+
+        let crashed_listed = list_worker("cmd-row103-list-crashed").await;
+        assert_eq!(crashed_listed.state(), crate::agent::AgentState::Error);
+        assert!(!crashed_listed.is_processing());
+        let crashed_inspected = get_worker_tool().await;
+        assert_eq!(crashed_inspected["state"], "error", "{crashed_inspected}");
+        assert_eq!(crashed_inspected["is_processing"], false);
+        assert_eq!(crashed_inspected["has_active_prompt"], false);
+        assert_eq!(
+            crashed_inspected["failure"]["outcome"]["kind"],
+            "provider_crashed"
+        );
+
+        // 3. Continue after provider_crashed: starts a replacement run and active turn.
+        {
+            let mut guard = app.lock().await;
+            launch_test_provider(
+                &mut guard,
+                &session_id,
+                &worker_id,
+                "dev-stub",
+                "dev-stub",
+                "worker-model",
+            );
+        }
+        submit_worker_prompt("cmd-row103-continue", "Continue\n").await;
+
+        let resumed_listed = list_worker("cmd-row103-list-resumed").await;
+        assert_eq!(
+            resumed_listed.state(),
+            crate::agent::AgentState::Working,
+            "ListAgents must report Working while a continued turn runs"
+        );
+        assert!(
+            resumed_listed.is_processing(),
+            "ListAgents must report is_processing=true while a continued turn runs"
+        );
+        let resumed_inspected = get_worker_tool().await;
+        assert_eq!(resumed_inspected["has_active_prompt"], true);
+        assert_eq!(
+            resumed_inspected["state"], "working",
+            "get_session_agent must report working after Continue: {resumed_inspected}"
+        );
+        assert_eq!(
+            resumed_inspected["is_processing"], true,
+            "get_session_agent must report is_processing=true after Continue: {resumed_inspected}"
+        );
+        assert!(
+            resumed_inspected["failure"].is_null(),
+            "prior provider_crashed failure must not show while continued turn runs: {resumed_inspected}"
+        );
+        let resumed_row = list_worker_tool().await;
+        assert_eq!(resumed_row["state"], "working", "{resumed_row}");
+
+        // 4. Turn finishes cleanly: state returns to Idle/Focused and is_processing returns to false.
+        router
+            .runtime_state
+            .end_agent_turn_for_test(&session_id, &worker_id, "done")
+            .await
+            .expect("continued turn should finish");
+
+        let finished_listed = list_worker("cmd-row103-list-finished").await;
+        assert_ne!(finished_listed.state(), crate::agent::AgentState::Working);
+        assert_ne!(finished_listed.state(), crate::agent::AgentState::Error);
+        assert!(!finished_listed.is_processing());
+        let finished_inspected = get_worker_tool().await;
+        assert_ne!(finished_inspected["state"], "working");
+        assert_ne!(finished_inspected["state"], "error");
+        assert_eq!(finished_inspected["is_processing"], false);
+        assert_eq!(finished_inspected["has_active_prompt"], false);
+    });
+}
+
+#[test]
+fn fallback_get_session_state_does_not_pollute_projection_store_or_bump_change_sequence() {
+    run_agent_message_test_with_large_stack("row-103-fallback-projection", || async {
+        let worktree = crate::test_support::TestWorktree::new("row-103-fallback-projection");
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+        let (session, worker) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        let session_id = session.id().to_string();
+        let worker_id = worker.id().to_string();
+        start_agent_message_sender_turn(&mut app, &session_id, &worker_id);
+        let starting_run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "starting-fallback-run",
+            session_id.clone(),
+            Some(worker_id.clone()),
+            "dev-stub".to_string(),
+        );
+        app.sessions_mut()
+            .set_active_provider_run(&session_id, Some(starting_run.id().to_string()))
+            .expect("active provider run should update");
+
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        router.provider_run_projection.update(starting_run);
+
+        // Warm raw projection snapshot (worker is Focused and !is_processing in agent_store).
+        router
+            .runtime_state
+            .session_for_state_read(&session_id)
+            .expect("session snapshot should warm projection");
+        let cached_before = router
+            .session_projection
+            .get(&session_id)
+            .expect("projection should hold session");
+        let cached_worker_before = cached_before
+            .agents()
+            .iter()
+            .find(|agent| agent.id() == worker_id)
+            .expect("worker in projection");
+        assert_eq!(
+            cached_worker_before.state(),
+            crate::agent::AgentState::Focused,
+            "raw cached worker should remain Focused"
+        );
+        assert!(!cached_worker_before.is_processing());
+        let stored_last_activity = cached_worker_before.last_activity_at_ms();
+        let seq_before = router.session_projection.change_sequence();
+
+        // Force fallback GetSessionState path via unsettled Starting launch and advance wall clock.
+        router
+            .provider_launch_pending
+            .insert_for_tests(session_id.clone())
+            .await;
+        assert!(
+            router
+                .provider_launch_pending
+                .has_unsettled_launch(
+                    &session_id,
+                    &router.session_projection,
+                    &router.provider_run_projection,
+                )
+                .await,
+            "fallback GetSessionState must see an unsettled Starting launch"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        let state_req = LocalDaemonRequest::GetSessionState(GetSessionStateRequest {
+            session_id: session_id.clone(),
+        });
+        let state_cmd =
+            KernelCommand::from_local_request("cmd-fallback-state", None, None, &state_req);
+        let LocalDaemonResponse::SessionState {
+            session: resp_session,
+            agent_activity_revision,
+            ..
+        } = router
+            .dispatch(state_cmd, state_req)
+            .await
+            .expect("fallback GetSessionState should succeed")
+        else {
+            panic!("expected SessionState");
+        };
+        let resp_worker = resp_session
+            .agents()
+            .iter()
+            .find(|agent| agent.id() == worker_id)
+            .expect("worker in fallback response");
+        assert_eq!(resp_worker.state(), crate::agent::AgentState::Working);
+        assert!(resp_worker.is_processing());
+        assert_eq!(
+            resp_worker.last_activity_at_ms(),
+            stored_last_activity,
+            "read-only GetSessionState must not clobber last_activity_at_ms"
+        );
+        assert_eq!(
+            router.session_projection.change_sequence(),
+            seq_before,
+            "fallback GetSessionState must not bump session_projection change_sequence"
+        );
+        assert_eq!(agent_activity_revision, seq_before);
+        let cached_after = router
+            .session_projection
+            .get(&session_id)
+            .expect("projection should still hold session");
+        let cached_worker_after = cached_after
+            .agents()
+            .iter()
+            .find(|agent| agent.id() == worker_id)
+            .expect("worker in projection after read");
+        assert_eq!(
+            cached_worker_after.state(),
+            crate::agent::AgentState::Focused,
+            "fallback GetSessionState must not overwrite cached AgentState::Focused"
+        );
+        assert!(!cached_worker_after.is_processing());
+    });
+}
+
+#[test]
+fn meta_and_room_session_overview_project_running_worker_state() {
+    run_agent_message_test_with_large_stack("row-103-overview-projection", || async {
+        for room_agent_tools in [false, true] {
+            let worktree = crate::test_support::TestWorktree::new(if room_agent_tools {
+                "row-103-overview-room"
+            } else {
+                "row-103-overview-meta"
+            });
+            let mut config = DaemonConfig::for_tests();
+            config.room_agent_tools = room_agent_tools;
+            let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+            let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(worktree.session_request())
+                .expect("session should be created");
+            let attachment = crate::app::KernelSessionService::new(&mut app)
+                .attach(crate::attachment::AttachRequest::new(
+                    session.id(),
+                    "client-overview-proj",
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ))
+                .expect("client should attach");
+            let worker = spawn_test_agent(&mut app, session.id(), "worker-103", "dev-stub");
+            let meta = spawn_test_agent(&mut app, session.id(), "meta-103", "dev-stub");
+            let meta = app
+                .agents_mut()
+                .activate_agent_meta_mode(meta.id(), None)
+                .expect("meta mode should activate");
+            if !room_agent_tools {
+                app.agents_mut()
+                    .set_parent_agent(worker.id(), Some(crate::agent::AgentRef::local(meta.id())))
+                    .expect("worker parent should update");
+            }
+            let meta_run = launch_test_provider(
+                &mut app,
+                session.id(),
+                meta.id(),
+                "dev-stub",
+                "dev-stub",
+                "meta-model",
+            );
+            let _worker_run = launch_test_provider(
+                &mut app,
+                session.id(),
+                worker.id(),
+                "dev-stub",
+                "dev-stub",
+                "worker-model",
+            );
+            let meta_token = meta_run
+                .runtime_mcp_auth_token()
+                .expect("meta auth token")
+                .to_string();
+            let session_id = session.id().to_string();
+            let worker_id = worker.id().to_string();
+            let attachment_id = attachment.id().to_string();
+
+            let app = Arc::new(Mutex::new(app));
+            let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+            let submit_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                session_id: session_id.clone(),
+                attachment_id,
+                target_agent_id: Some(worker_id.clone()),
+                prompt: "running worker task\n".to_string(),
+                attachments: Vec::new(),
+            });
+            let submit_cmd =
+                KernelCommand::from_local_request("cmd-overview-submit", None, None, &submit_req);
+            router
+                .dispatch(submit_cmd, submit_req)
+                .await
+                .expect("worker prompt should start");
+
+            let overview = router
+                .runtime_state
+                .dispatch_authenticated_runtime_tool_call(
+                    &meta_token,
+                    "chariox_meta_session_overview",
+                    serde_json::json!({
+                        "include_workflows": false,
+                        "include_events": false
+                    }),
+                )
+                .await
+                .expect("session overview should dispatch");
+            assert!(overview.ok, "{:?}", overview.payload);
+
+            if room_agent_tools {
+                let worker_row = overview
+                    .payload
+                    .pointer("/agents")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|rows| rows.iter().find(|row| row["id"] == worker_id))
+                    .expect("worker in room_session_overview agents");
+                assert_eq!(
+                    worker_row["state"], "Working",
+                    "room_session_overview must project Working state for running worker: {worker_row}"
+                );
+            } else {
+                let owned_row = overview
+                    .payload
+                    .pointer("/agents/owned")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|rows| rows.iter().find(|row| row["id"] == worker_id))
+                    .expect("worker in meta_session_overview owned agents");
+                assert_eq!(
+                    owned_row["state"], "Working",
+                    "meta_session_overview owned_agent_refs must project Working state: {owned_row}"
+                );
+                let active_row = overview
+                    .payload
+                    .pointer("/completion_recommendation/active_owned_workers")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|rows| rows.iter().find(|row| row["id"] == worker_id))
+                    .expect("worker in completion_recommendation.active_owned_workers");
+                assert_eq!(
+                    active_row["state"], "Working",
+                    "meta_completion_recommendation active_owned_workers must project Working state: {active_row}"
+                );
+            }
+        }
+    });
+}

@@ -260,22 +260,65 @@ pub enum AgentWaitKind {
 }
 
 /// The state `agent children` and the session agent inspection name for an
-/// agent. One that yielded on a job, timer or source is waiting, not idle: its
-/// `liveness.waiting_on` says on what and since when.
+/// agent. Runtime activity is authoritative when present; one that yielded on a
+/// job, timer or source is waiting, not idle: its `liveness.waiting_on` says on
+/// what and since when.
 pub(crate) fn agent_state_label(
     agent: &crate::agent::AgentInstance,
     activity: Option<&AgentRuntimeActivity>,
 ) -> &'static str {
     use crate::agent::AgentState;
-    let yielded = activity.is_some_and(|activity| {
-        activity.status == AgentRuntimeStatus::Idle && activity.liveness.waiting_on.is_some()
-    });
+    if let Some(activity) = activity {
+        return match activity.status {
+            AgentRuntimeStatus::Error => "error",
+            AgentRuntimeStatus::Working => "working",
+            AgentRuntimeStatus::EndedDeadline => "ended (deadline)",
+            AgentRuntimeStatus::Idle if activity.liveness.waiting_on.is_some() => "waiting",
+            AgentRuntimeStatus::Idle => match agent.state() {
+                AgentState::Focused => "focused",
+                AgentState::Idle | AgentState::Working | AgentState::Error => "idle",
+            },
+        };
+    }
     match agent.state() {
-        AgentState::Idle | AgentState::Focused if yielded => "waiting",
         AgentState::Idle => "idle",
         AgentState::Working => "working",
         AgentState::Focused => "focused",
         AgentState::Error => "error",
+    }
+}
+
+/// Projects authoritative runtime activity onto an [`AgentInstance`] copy for
+/// read responses (`ListAgents`, `GetSessionState`, room agent summaries)
+/// without modifying `last_activity_at_ms`.
+pub(crate) fn apply_runtime_activity_to_agent(
+    agent: &mut crate::agent::AgentInstance,
+    activity: Option<&AgentRuntimeActivity>,
+) {
+    let Some(activity) = activity else {
+        return;
+    };
+    let state = match activity.status {
+        AgentRuntimeStatus::Working => crate::agent::AgentState::Working,
+        AgentRuntimeStatus::Error => crate::agent::AgentState::Error,
+        AgentRuntimeStatus::Idle | AgentRuntimeStatus::EndedDeadline => match agent.state() {
+            crate::agent::AgentState::Working | crate::agent::AgentState::Error => {
+                crate::agent::AgentState::Idle
+            }
+            state => state,
+        },
+    };
+    agent.apply_projected_activity(state, activity.busy);
+}
+
+pub(crate) fn apply_runtime_activity_to_agents(
+    agents: &mut [crate::agent::AgentInstance],
+    activity: &BTreeMap<String, AgentRuntimeActivity>,
+) {
+    for agent in agents {
+        if agent.visible_in_freeform() {
+            apply_runtime_activity_to_agent(agent, activity.get(agent.id()));
+        }
     }
 }
 
@@ -1729,5 +1772,176 @@ mod tests {
         assert!(events
             .iter()
             .all(|event| event.task_id == "t1" && event.wait_started_at_ms == 7_000));
+    }
+
+    #[test]
+    fn agent_state_label_and_agent_projection_follow_runtime_activity() {
+        use crate::agent::{AgentInstance, AgentState, GridPosition};
+
+        let make_agent = |id: &str, agent_ref: &str| {
+            AgentInstance::new(
+                id,
+                agent_ref,
+                "s1",
+                None,
+                "opencode",
+                None,
+                None,
+                None,
+                GridPosition::new(0, 0, 1, 1),
+            )
+        };
+
+        let mut idle = idle_activity();
+        idle.status = AgentRuntimeStatus::Idle;
+        idle.busy = false;
+        idle.active_prompt_count = 0;
+
+        let mut working = idle.clone();
+        working.status = AgentRuntimeStatus::Working;
+        working.busy = true;
+        working.active_prompt_count = 1;
+
+        let mut waiting = idle.clone();
+        waiting.liveness.waiting_on = Some(AgentWaitingOn {
+            kind: AgentWaitKind::Timer,
+            detail: "check".to_string(),
+            resource: None,
+            since_ms: 1_000,
+            due_at_ms: None,
+        });
+
+        let mut errored = idle.clone();
+        errored.status = AgentRuntimeStatus::Error;
+
+        let mut ended_deadline = idle.clone();
+        ended_deadline.status = AgentRuntimeStatus::EndedDeadline;
+
+        for stored in [AgentState::Idle, AgentState::Focused] {
+            let mut agent = make_agent("a1", "r1");
+            agent.set_state(stored);
+            assert_eq!(agent_state_label(&agent, Some(&working)), "working");
+            assert_eq!(agent_state_label(&agent, Some(&waiting)), "waiting");
+            assert_eq!(agent_state_label(&agent, Some(&errored)), "error");
+            assert_eq!(
+                agent_state_label(&agent, Some(&ended_deadline)),
+                "ended (deadline)"
+            );
+            assert_eq!(
+                agent_state_label(&agent, Some(&idle)),
+                if stored == AgentState::Focused {
+                    "focused"
+                } else {
+                    "idle"
+                }
+            );
+
+            let mut projected = agent.clone();
+            apply_runtime_activity_to_agent(&mut projected, Some(&working));
+            assert_eq!(projected.state(), AgentState::Working);
+            assert!(projected.is_processing());
+
+            apply_runtime_activity_to_agent(&mut projected, Some(&idle));
+            assert_eq!(projected.state(), AgentState::Idle);
+            assert!(!projected.is_processing());
+        }
+
+        let mut focused_idle = make_agent("a2", "r2");
+        focused_idle.set_state(AgentState::Focused);
+        apply_runtime_activity_to_agent(&mut focused_idle, Some(&idle));
+        assert_eq!(focused_idle.state(), AgentState::Focused);
+        assert!(!focused_idle.is_processing());
+
+        let mut stale = make_agent("a3", "r3");
+        stale.set_state(AgentState::Working);
+        stale.set_processing(true);
+        assert_eq!(agent_state_label(&stale, Some(&idle)), "idle");
+        apply_runtime_activity_to_agent(&mut stale, Some(&idle));
+        assert_eq!(stale.state(), AgentState::Idle);
+        assert!(!stale.is_processing());
+    }
+
+    #[test]
+    fn apply_runtime_activity_preserves_last_activity_at_ms_and_clears_stale_error() {
+        use crate::agent::{AgentInstance, AgentState, GridPosition};
+
+        const FIXED_TS: u64 = 1_700_000_000_000;
+        let base = AgentInstance::new(
+            "a-ts",
+            "r-ts",
+            "s1",
+            None,
+            "opencode",
+            None,
+            None,
+            None,
+            GridPosition::new(0, 0, 1, 1),
+        );
+        let mut wire = serde_json::to_value(&base).expect("agent should serialize");
+        wire["last_activity_at_ms"] = serde_json::json!(FIXED_TS);
+        let base: AgentInstance = serde_json::from_value(wire).expect("agent should deserialize");
+        assert_eq!(base.last_activity_at_ms(), FIXED_TS);
+
+        let mut idle = idle_activity();
+        idle.status = AgentRuntimeStatus::Idle;
+        idle.busy = false;
+
+        let mut working = idle.clone();
+        working.status = AgentRuntimeStatus::Working;
+        working.busy = true;
+        working.active_prompt_count = 1;
+
+        let mut errored = idle.clone();
+        errored.status = AgentRuntimeStatus::Error;
+
+        let mut ended_deadline = idle.clone();
+        ended_deadline.status = AgentRuntimeStatus::EndedDeadline;
+
+        let mut agent = base.clone();
+        apply_runtime_activity_to_agent(&mut agent, Some(&working));
+        assert_eq!(agent.state(), AgentState::Working);
+        assert!(agent.is_processing());
+        assert_eq!(
+            agent.last_activity_at_ms(),
+            FIXED_TS,
+            "projection must not clobber last_activity_at_ms on Working"
+        );
+
+        apply_runtime_activity_to_agent(&mut agent, Some(&errored));
+        assert_eq!(agent.state(), AgentState::Error);
+        assert!(!agent.is_processing());
+        assert_eq!(
+            agent.last_activity_at_ms(),
+            FIXED_TS,
+            "projection must not clobber last_activity_at_ms on Error"
+        );
+
+        apply_runtime_activity_to_agent(&mut agent, Some(&idle));
+        assert_eq!(
+            agent.state(),
+            AgentState::Idle,
+            "Idle runtime activity must clear stale AgentState::Error"
+        );
+        assert!(!agent.is_processing());
+        assert_eq!(
+            agent.last_activity_at_ms(),
+            FIXED_TS,
+            "projection must not clobber last_activity_at_ms on Idle"
+        );
+
+        apply_runtime_activity_to_agent(&mut agent, Some(&errored));
+        assert_eq!(agent.state(), AgentState::Error);
+        apply_runtime_activity_to_agent(&mut agent, Some(&ended_deadline));
+        assert_eq!(
+            agent.state(),
+            AgentState::Idle,
+            "EndedDeadline runtime activity must clear stale AgentState::Error"
+        );
+        assert!(!agent.is_processing());
+        assert_eq!(
+            agent.last_activity_at_ms(),
+            FIXED_TS,
+            "projection must not clobber last_activity_at_ms on EndedDeadline"
+        );
     }
 }

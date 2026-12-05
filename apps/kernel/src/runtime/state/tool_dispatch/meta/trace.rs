@@ -224,9 +224,13 @@ impl KernelRuntimeState {
         let active_owned_workers = self
             .meta_owned_regular_agents(session.id(), metaagent)
             .into_iter()
-            .filter_map(|agent| {
+            .filter_map(|mut agent| {
                 let activity = agent_activity.get(agent.id())?;
                 if activity.busy {
+                    crate::runtime::projection::apply_runtime_activity_to_agent(
+                        &mut agent,
+                        Some(activity),
+                    );
                     Some(serde_json::json!({
                         "agent": meta_owned_agent_ref_json(&agent),
                         "activity": activity,
@@ -241,7 +245,11 @@ impl KernelRuntimeState {
             .agent_store
             .get_agent(&subscription.target_agent_id)
             .ok()
-            .map(|agent| meta_owned_agent_ref_json(&agent));
+            .map(|mut agent| {
+                let activity = agent_activity.get(agent.id());
+                crate::runtime::projection::apply_runtime_activity_to_agent(&mut agent, activity);
+                meta_owned_agent_ref_json(&agent)
+            });
         let last_meaningful_output = items.iter().rev().find_map(|item| {
             let kind = item_kind(item)?;
             if kind == "prompt_echo" {

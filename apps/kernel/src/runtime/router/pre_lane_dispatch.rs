@@ -200,6 +200,7 @@ impl CommandRouter {
             }
         }
         if let Some(response) = projected_session_inspection_response(
+            &self.runtime_state,
             &self.session_projection,
             request,
             view_user_id,

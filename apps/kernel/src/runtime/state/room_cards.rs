@@ -308,12 +308,18 @@ impl KernelRuntimeState {
             .owned
             .durable_state_store
             .agent_tasks(Some(target.id()), None)?;
+        let activity = self.agent_activity_status_for_session(&target);
         let agents = target.agents().iter().filter(|agent| agent.parent_agent_id().is_none() && agent.visible_in_freeform()).map(|agent| {
+            let mut projected = agent.clone();
+            crate::runtime::projection::apply_runtime_activity_to_agent(
+                &mut projected,
+                activity.get(agent.id()),
+            );
             let task = tasks.iter().filter(|task| task.agent_id == agent.id()).max_by_key(|task| task.last_progress_at_ms)
                 .map(|task| serde_json::json!({"work_id":task.task_id,"prompt_id":task.prompt_id,"state":crate::durable_state::agent_lifecycle::work_state(&task.state)}));
             serde_json::json!({
-                "id":agent.id(),"agent_ref":agent.agent_ref(),"alias":agent.alias(),
-                "state":agent.state(),"is_processing":agent.is_processing(),
+                "id":projected.id(),"agent_ref":projected.agent_ref(),"alias":projected.alias(),
+                "state":projected.state(),"is_processing":projected.is_processing(),
                 "active_prompt_id":target.active_prompt_for_agent(agent.id()).map(|prompt|prompt.id()),
                 "work": task,
             })

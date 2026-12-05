@@ -16,20 +16,28 @@ impl KernelRuntimeState {
             Vec::new()
         };
         let session = session.redacted_for_user(agent.owner_user_id());
-        let visible_agents = session
+        let mut visible_agents = session
             .agents()
             .iter()
             .filter(|candidate| candidate.visible_in_freeform())
+            .cloned()
             .collect::<Vec<_>>();
         let visible_ids = visible_agents
             .iter()
-            .map(|candidate| candidate.id())
+            .map(|candidate| candidate.id().to_string())
             .collect::<std::collections::BTreeSet<_>>();
         let activity = self
             .agent_activity_for_session(&session)
             .into_iter()
             .filter(|(id, _)| visible_ids.contains(id.as_str()))
             .collect::<std::collections::BTreeMap<_, _>>();
+        for candidate in &mut visible_agents {
+            let candidate_activity = activity.get(candidate.id());
+            crate::runtime::projection::apply_runtime_activity_to_agent(
+                candidate,
+                candidate_activity,
+            );
+        }
         let tasks = self
             .owned
             .durable_state_store
@@ -42,7 +50,7 @@ impl KernelRuntimeState {
             ok: true,
             payload: serde_json::json!({
                 "session_id": session.id(),
-                "agents": visible_agents.iter().map(|candidate| room_public_agent_ref_json(candidate)).collect::<Vec<_>>(),
+                "agents": visible_agents.iter().map(room_public_agent_ref_json).collect::<Vec<_>>(),
                 "workflows": if include_workflows { session.workflows().to_vec() } else { Vec::new() },
                 "workflow_runs": workflow_runs,
                 "activity": activity,

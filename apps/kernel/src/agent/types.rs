@@ -810,6 +810,13 @@ impl AgentInstance {
         self.last_activity_at_ms = crate::session::unix_epoch_ms();
     }
 
+    /// Applies projected runtime activity onto a read copy without overwriting
+    /// `last_activity_at_ms`.
+    pub(crate) fn apply_projected_activity(&mut self, state: AgentState, is_processing: bool) {
+        self.state = state;
+        self.is_processing = is_processing;
+    }
+
     pub fn set_position(&mut self, position: GridPosition) {
         self.position = position;
     }
