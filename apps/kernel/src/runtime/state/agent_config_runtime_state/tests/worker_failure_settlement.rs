@@ -161,6 +161,7 @@ async fn assert_offline_worker_failure_settlement(
                 &crate::app::StartedProviderLaunch {
                     run,
                     previous_active_run_id: None,
+                    active_run_generation: 0,
                     older_launches: Vec::new(),
                     provider_credential_env: Default::default(),
                 },

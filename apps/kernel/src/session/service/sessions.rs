@@ -148,6 +148,7 @@ impl SessionService {
                 })?;
         self.room_environments.remove(session_id);
         self.ephemeral_session_ids.remove(session_id);
+        self.active_run_ownership.remove(session_id);
         let project_id = deleted.project_id().to_string();
         let project_has_visible_sessions = self
             .sessions_in_project(&project_id)?
@@ -227,12 +228,32 @@ impl SessionService {
         Ok(session)
     }
 
+    pub fn get_session_with_active_run_generation(
+        &self,
+        session_id: &str,
+    ) -> Result<(RuntimeSession, u64), DaemonError> {
+        let session = self.get_session(session_id)?;
+        let generation = self
+            .active_run_ownership
+            .get(session_id)
+            .map_or(0, |ownership| ownership.generation);
+        Ok((session, generation))
+    }
+
     pub fn set_active_provider_run(
         &mut self,
         session_id: &str,
         provider_run_id: Option<String>,
     ) -> Result<RuntimeSession, DaemonError> {
-        self.launch_claims.remove(session_id);
+        self.set_active_provider_run_with_generation(session_id, provider_run_id)
+            .map(|(session, _)| session)
+    }
+
+    pub fn set_active_provider_run_with_generation(
+        &mut self,
+        session_id: &str,
+        provider_run_id: Option<String>,
+    ) -> Result<(RuntimeSession, u64), DaemonError> {
         let session = self.get_session_mut_for_operation(session_id, "set active provider run")?;
 
         session.set_active_provider_run(provider_run_id);
@@ -247,7 +268,14 @@ impl SessionService {
 
         let _ = session.transition_to(target_status);
         session.touch();
-        Ok(session.clone())
+        let updated = session.clone();
+        let ownership = self
+            .active_run_ownership
+            .entry(session_id.to_owned())
+            .or_default();
+        ownership.generation = ownership.generation.wrapping_add(1);
+        ownership.launch_claim = None;
+        Ok((updated, ownership.generation))
     }
 
     /// Moves the session's active provider run from `from` (`None`: no run) to `to` only while
@@ -267,30 +295,37 @@ impl SessionService {
     }
 
     /// Makes `run_id`, a launch that just went live, the session's active run while the session
-    /// still names no run, `named` (what it named when the launch made its last change to it), or
-    /// a run of `older_launches` (launches still in their handshake when this one started) that
-    /// its own launch made active on going live. A run chosen any other way since (a person's
-    /// focus) keeps the session. Returns whether the launch took it.
+    /// still names no run, still holds `named` at `expected_generation` (no intervening write,
+    /// including a person's focus reselecting the same run), or holds a run of `older_launches`
+    /// (launches still in their handshake when this one started) that its own launch made active
+    /// on going live. Any intervening non-launch write advances the generation and clears any
+    /// launch claim, so an older completion cannot re-create a claim after focus and a pending
+    /// launch cannot override the person's selection. Returns whether the launch took the session.
     pub fn publish_launched_provider_run(
         &mut self,
         session_id: &str,
         run_id: &str,
         named: Option<&str>,
+        expected_generation: u64,
         older_launches: &[String],
     ) -> Result<bool, DaemonError> {
         let session = self.get_session(session_id)?;
+        let ownership = self.active_run_ownership.get(session_id);
+        let current_generation = ownership.map_or(0, |ownership| ownership.generation);
+        let launch_claim = ownership.and_then(|ownership| ownership.launch_claim.as_deref());
         let takes = match session.active_provider_run_id() {
             None => true,
-            current if current == named => true,
+            current if current == named && current_generation == expected_generation => true,
             Some(current) => {
-                self.launch_claims.get(session_id).map(String::as_str) == Some(current)
-                    && older_launches.iter().any(|older| older == current)
+                launch_claim == Some(current) && older_launches.iter().any(|older| older == current)
             }
         };
         if takes {
             self.set_active_provider_run(session_id, Some(run_id.to_owned()))?;
-            self.launch_claims
-                .insert(session_id.to_owned(), run_id.to_owned());
+            self.active_run_ownership
+                .entry(session_id.to_owned())
+                .or_default()
+                .launch_claim = Some(run_id.to_owned());
         }
         Ok(takes)
     }
