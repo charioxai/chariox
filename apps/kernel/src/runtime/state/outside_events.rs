@@ -343,6 +343,9 @@ impl KernelRuntimeOwnedState {
         interaction: &crate::session::RuntimeInteraction,
         phase: InteractionPhase<'_>,
     ) -> Result<(), DaemonError> {
+        if !interaction.is_card() {
+            return Ok(());
+        }
         // A decision an ancestor agent holds is not listed to the user; it is listed when it
         // reaches the user, in the room agent's panel.
         if matches!(&phase, InteractionPhase::Pending(pending) if pending.holder != super::DecisionHolder::User)

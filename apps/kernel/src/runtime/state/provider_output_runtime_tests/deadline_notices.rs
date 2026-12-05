@@ -709,3 +709,388 @@ async fn taxonomy_actual_deadline_transition_is_a_tree_warning_and_pane_status_w
     assert_eq!(reached.state, crate::local::AgentDeadlineState::Reached);
     assert!(reached.stopped_at_ms.is_some());
 }
+
+// Row 754 + 517: an expired child deadline sends `child_time_limit_ended` to the parent and keeps
+// the child's pane status, while every card listing (`room cards <room>`, `room cards`,
+// `ListOwnerInteractions`) and outside decision stream reports zero cards.
+#[tokio::test]
+async fn row754_expired_child_deadline_is_never_listed_in_room_cards_or_outside_events() {
+    use crate::durable_state::agent_lifecycle::Operation;
+    let team = team_with("deadline-no-room-cards", None, true).await;
+    let grant = team.runtime.insert_access_grant_for_test(&team.room);
+    let target = crate::local::EventTarget {
+        kernel: team.runtime.owned.config_projection.snapshot().daemon_id,
+        session_id: team.room.clone(),
+        agent_id: None,
+    };
+    team.runtime
+        .subscribe_outside_part(&grant, true, vec![target.clone()])
+        .unwrap();
+
+    set_deadline(&team, &team.child, crate::session::unix_epoch_ms() - 1).await;
+    for _ in 0..2 {
+        tick_deadline_through_local_cleanup(
+            &team,
+            &team.child_run,
+            crate::session::unix_epoch_ms(),
+        )
+        .await;
+    }
+
+    let store = &team.runtime.owned.durable_state_store;
+    let ended_events: Vec<_> = store
+        .agent_inbox(&team.room, &team.parent, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "child_time_limit_ended")
+        .collect();
+    assert_eq!(ended_events.len(), 1, "{ended_events:?}");
+    let seq = ended_events[0].sequence;
+    store
+        .agent_lifecycle(Operation::MarkShown {
+            room: team.room.clone(),
+            agent: team.parent.clone(),
+            sequences: vec![seq],
+            reader: None,
+        })
+        .unwrap();
+    team.runtime
+        .ack_agent_inbox(
+            &team.room,
+            &team.parent,
+            None,
+            &serde_json::json!({"sequence": seq, "handled": true}),
+            1,
+        )
+        .await
+        .unwrap();
+
+    let session = team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&team.room)
+        .unwrap();
+    let parent_agent = team
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&team.parent)
+        .unwrap();
+    let owner = session.owner_user_id().to_string();
+
+    // Child pane keeps its PaneStatus warning, never a card.
+    let pane_status = session
+        .active_interactions()
+        .iter()
+        .find(|interaction| {
+            interaction.related_agent_id() == Some(team.child.as_str())
+                && interaction.is_pane_status()
+        })
+        .expect("child pane retains its deadline pane status");
+    assert!(pane_status.card_type().is_empty());
+    let status_id = pane_status.id().to_owned();
+
+    // No card surface lists the deadline pane status.
+    assert!(
+        team.runtime.list_owner_interactions(&owner).is_empty(),
+        "ListOwnerInteractions must stay empty"
+    );
+    let room_cards = team
+        .runtime
+        .owner_room_cards(&team.parent, &team.room, None)
+        .unwrap();
+    assert_eq!(
+        room_cards["cards"].as_array().unwrap().len(),
+        0,
+        "room cards <room> must not list pane status: {room_cards}"
+    );
+    let kernel_decisions = team
+        .runtime
+        .owner_kernel_decisions(&session, &parent_agent)
+        .unwrap();
+    assert_eq!(
+        kernel_decisions["cards"].as_array().unwrap().len(),
+        0,
+        "room cards (kernel decisions) must not list pane status: {kernel_decisions}"
+    );
+    assert!(
+        team.runtime
+            .owner_room_card(&team.parent, &status_id, Some(&team.room))
+            .is_err(),
+        "room card <id> must not expose pane status as a pending card"
+    );
+
+    // Neither live outside events nor a late subscriber's open_decisions sees a deadline card.
+    let live_interactions: Vec<_> = team
+        .runtime
+        .outside_store()
+        .outside_list(&grant, None, 100)
+        .unwrap()
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.value,
+                crate::local::OutsideEventValue::Interaction { .. }
+            )
+        })
+        .collect();
+    assert!(
+        live_interactions.is_empty(),
+        "outside events must not publish pane status as an interaction: {live_interactions:?}"
+    );
+    let late_grant = team.runtime.insert_access_grant_for_test(&team.room);
+    team.runtime
+        .subscribe_outside_part(&late_grant, true, vec![target])
+        .unwrap();
+    let replayed: Vec<_> = team
+        .runtime
+        .outside_store()
+        .outside_list(&late_grant, None, 100)
+        .unwrap()
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.value,
+                crate::local::OutsideEventValue::Interaction { .. }
+            )
+        })
+        .collect();
+    assert!(
+        replayed.is_empty(),
+        "open_decisions must not replay pane status as a pending interaction: {replayed:?}"
+    );
+
+    // Room list activity, room overview, and pane feed also report zero waiting cards.
+    let room_activity =
+        crate::runtime::room_list_activity::room_list_session_activity_summary(&session, &owner);
+    assert_eq!(
+        room_activity.pending_interaction_count, 0,
+        "room list activity must not count pane status as a pending card"
+    );
+    let overview = team
+        .runtime
+        .dispatch_meta_runtime_tool_call_for_agent(
+            &team.room,
+            &team.parent,
+            crate::transport::runtime_tools::META_SESSION_OVERVIEW_TOOL,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        overview.payload["pending_interactions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "room overview must not list pane status as a pending card: {overview:?}"
+    );
+    let snapshot = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    let child_feed = crate::runtime::pane_feed::project_pane_feed(
+        &crate::runtime::pane_feed::PaneFeedSources {
+            session: &snapshot,
+            activity: &std::collections::BTreeMap::new(),
+            processes: &[],
+            inbox: &[],
+            accounts: &[],
+            cloud_origin: None,
+        },
+        &team.child,
+    )
+    .unwrap();
+    assert!(
+        child_feed.cards.is_empty(),
+        "pane feed must not list pane status as a waiting card: {child_feed:?}"
+    );
+    assert_ne!(
+        child_feed.state,
+        crate::local::PaneState::WaitingForAnswer,
+        "pane feed must not enter WaitingForAnswer for a deadline pane status"
+    );
+}
+
+// Row 754 + 517: a root agent without a parent keeps its pane status warning (and Room notice)
+// when its deadline ends, still without appearing as a card in room cards or ListOwnerInteractions.
+#[tokio::test]
+async fn row754_expired_root_deadline_keeps_pane_status_without_listing_a_card() {
+    let team = team_with("deadline-root-pane-status", None, true).await;
+    let parent_run = team
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&team.room, &team.parent)
+        .expect("running root agent has provider")
+        .id()
+        .to_string();
+    set_deadline(&team, &team.parent, crate::session::unix_epoch_ms() - 1).await;
+    for _ in 0..2 {
+        tick_deadline_through_local_cleanup(&team, &parent_run, crate::session::unix_epoch_ms())
+            .await;
+    }
+
+    let session = team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&team.room)
+        .unwrap();
+    let root_agent = team
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&team.parent)
+        .unwrap();
+    let owner = session.owner_user_id().to_string();
+
+    let status = session
+        .active_interactions()
+        .iter()
+        .find(|interaction| {
+            interaction.related_agent_id() == Some(team.parent.as_str())
+                && interaction.is_pane_status()
+        })
+        .expect("root agent keeps its pane status warning");
+    assert_eq!(status.shown_in_agent_id(), Some(team.parent.as_str()));
+    assert!(status.card_type().is_empty());
+    assert!(status.choice("extend_limit").is_some());
+    assert!(status.choice("dismiss").is_some());
+
+    assert!(team.runtime.list_owner_interactions(&owner).is_empty());
+    let room_cards = team
+        .runtime
+        .owner_room_cards(&team.parent, &team.room, None)
+        .unwrap();
+    assert_eq!(
+        room_cards["cards"].as_array().unwrap().len(),
+        0,
+        "{room_cards}"
+    );
+    let kernel_decisions = team
+        .runtime
+        .owner_kernel_decisions(&session, &root_agent)
+        .unwrap();
+    assert_eq!(
+        kernel_decisions["cards"].as_array().unwrap().len(),
+        0,
+        "{kernel_decisions}"
+    );
+    let room_activity =
+        crate::runtime::room_list_activity::room_list_session_activity_summary(&session, &owner);
+    assert_eq!(room_activity.pending_interaction_count, 0);
+    let snapshot = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    let root_feed = crate::runtime::pane_feed::project_pane_feed(
+        &crate::runtime::pane_feed::PaneFeedSources {
+            session: &snapshot,
+            activity: &std::collections::BTreeMap::new(),
+            processes: &[],
+            inbox: &[],
+            accounts: &[],
+            cloud_origin: None,
+        },
+        &team.parent,
+    )
+    .unwrap();
+    assert!(root_feed.cards.is_empty(), "{root_feed:?}");
+
+    // Extending the deadline closes the root agent's pane status cleanly.
+    set_deadline(
+        &team,
+        &team.parent,
+        crate::session::unix_epoch_ms() + 3_600_000,
+    )
+    .await;
+    let session = team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&team.room)
+        .unwrap();
+    assert!(
+        session.active_interactions().is_empty(),
+        "extending the limit settles the pane status"
+    );
+}
+
+// Row 754: when a child's parent has already stopped at its own limit (no living ancestor),
+// the child's expiry emits no child_time_limit_ended to the stopped parent, keeps its pane
+// status warning, and still lists zero cards on every card surface.
+#[tokio::test]
+async fn row754_expired_child_with_stopped_parent_keeps_pane_status_without_listing_a_card() {
+    let team = team_with("deadline-stopped-parent-pane-status", None, true).await;
+    let parent_run = team
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&team.room, &team.parent)
+        .expect("running parent has provider")
+        .id()
+        .to_string();
+    set_deadline(&team, &team.parent, crate::session::unix_epoch_ms() - 1).await;
+    for _ in 0..2 {
+        tick_deadline_through_local_cleanup(&team, &parent_run, crate::session::unix_epoch_ms())
+            .await;
+    }
+
+    set_deadline(&team, &team.child, crate::session::unix_epoch_ms() - 1).await;
+    for _ in 0..2 {
+        tick_deadline_through_local_cleanup(
+            &team,
+            &team.child_run,
+            crate::session::unix_epoch_ms(),
+        )
+        .await;
+    }
+
+    let store = &team.runtime.owned.durable_state_store;
+    assert!(
+        store
+            .agent_inbox(&team.room, &team.parent, 0)
+            .unwrap()
+            .into_iter()
+            .all(|event| event.kind != "child_time_limit_ended"),
+        "stopped parent is not a living ancestor and must not receive child_time_limit_ended"
+    );
+    let session = team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&team.room)
+        .unwrap();
+    let parent_agent = team
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&team.parent)
+        .unwrap();
+    let owner = session.owner_user_id().to_string();
+    assert!(
+        session.active_interactions().iter().any(|interaction| {
+            interaction.related_agent_id() == Some(team.child.as_str())
+                && interaction.is_pane_status()
+        }),
+        "child retains its pane status warning when no living ancestor exists"
+    );
+    assert!(team.runtime.list_owner_interactions(&owner).is_empty());
+    let room_cards = team
+        .runtime
+        .owner_room_cards(&team.parent, &team.room, None)
+        .unwrap();
+    assert_eq!(
+        room_cards["cards"].as_array().unwrap().len(),
+        0,
+        "{room_cards}"
+    );
+    let kernel_decisions = team
+        .runtime
+        .owner_kernel_decisions(&session, &parent_agent)
+        .unwrap();
+    assert_eq!(
+        kernel_decisions["cards"].as_array().unwrap().len(),
+        0,
+        "{kernel_decisions}"
+    );
+}
