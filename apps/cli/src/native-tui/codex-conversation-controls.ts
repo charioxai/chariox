@@ -8,6 +8,7 @@ import type { CodexNativeBindingState } from "./codex-turn-submission.js"
 import { getNativeProviderRun } from "./provider-run-control.js"
 import { steerActivePromptRequest } from "../ipc-requests.js"
 import { preparePromptAttachmentsForSubmit } from "../prompt-attachment-transfer.js"
+import { describeCliError } from "../runtime.js"
 import { extractCodexAttachments, extractCodexSteeringPrompt } from "./codex-prompt.js"
 
 // MP-08 / MP-10: Both the turn/start reply and later output projections
@@ -23,6 +24,7 @@ export async function handleCodexNativeTurnSteer(
   options: {
     client: LocalIpcClient, sessionId: string, attachmentId: string, recovery?: RemoteAttachmentRecovery, agentId: string,
     bindState: CodexNativeBindingState, inlineLocalAttachments: boolean,
+    debug?: (label: string, payload: unknown) => void,
   },
   sendClient: (message: unknown) => void,
 ) {
@@ -67,7 +69,11 @@ export async function handleCodexNativeTurnSteer(
     }
     sendClient({ id: message.id, result: { turnId } })
   } catch (error) {
-    sendClient({ id: message.id, error: { code: -32000, message: error instanceof Error ? error.message : String(error) } })
+    options.debug?.("native_prompt_steer_failed", {
+      agentId: options.agentId,
+      error: error instanceof Error ? error.message : String(error),
+    })
+    sendClient({ id: message.id, error: { code: -32000, message: describeCliError(error) } })
   }
 }
 

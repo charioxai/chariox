@@ -9,8 +9,10 @@ import { FOLLOWS_NOTHING_NOTE } from "./events-command.js"
 // inside a provider sandbox, pids this process can see are not host pids.
 function holderPid(flags: Map<string, string | true>): { holder_pid?: number } {
   if (!flags.has("--holder-pid")) return {}
-  const holder = Number(flags.get("--holder-pid"))
-  if (!Number.isSafeInteger(holder) || holder <= 1) throw new CommandFailure("usage", "Access requires a positive integer holder pid")
+  const raw = String(flags.get("--holder-pid") ?? "").trim()
+  const holder = raw ? Number(raw) : NaN
+  if (holder === 1) throw new CommandFailure("usage", "PID 1 cannot hold kernel access. Pass the caller process PID (greater than 1).")
+  if (!Number.isSafeInteger(holder) || holder < 1) throw new CommandFailure("usage", "Holder PID must be a whole number greater than 1. Pass the caller process PID.")
   return { holder_pid: holder }
 }
 
@@ -67,8 +69,10 @@ async function requestAccess(argv: string[]): Promise<void> {
 
 async function coverProcess(argv: string[]): Promise<void> {
   const flags = parseFlags("access cover", argv)
-  const pid = Number(flags.get("--pid"))
-  if (!Number.isSafeInteger(pid) || pid <= 1) throw new CommandFailure("usage", "Cover requires a positive integer --pid")
+  const rawPid = String(flags.get("--pid") ?? "").trim()
+  const pid = rawPid ? Number(rawPid) : NaN
+  if (pid === 1) throw new CommandFailure("usage", "PID 1 cannot be covered by a kernel access grant. Pass the process PID to cover (greater than 1).")
+  if (!Number.isSafeInteger(pid) || pid < 1) throw new CommandFailure("usage", "Cover --pid must be a whole number greater than 1. Pass the process PID to cover.")
   const client = kernelUnixClient(flags.get("--socket") as string | undefined)
   try {
     const response = await client.send<KernelAccessCoveredResponse>({ CoverKernelAccessProcess: { pid } })
@@ -78,9 +82,10 @@ async function coverProcess(argv: string[]): Promise<void> {
 
 async function accessStatus(argv: string[]): Promise<void> {
   const flags = parseFlags("access status", argv)
+  const payload = holderPid(flags)
   const client = kernelUnixClient(flags.get("--socket") as string | undefined)
   try {
-    const response = await client.send<KernelAccessStatusResponse>({ GetKernelAccessStatus: holderPid(flags) })
+    const response = await client.send<KernelAccessStatusResponse>({ GetKernelAccessStatus: payload })
     printStatus(response.KernelAccessStatus.status)
   } finally { await client.close() }
 }
