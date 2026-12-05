@@ -1156,3 +1156,81 @@ fn explicit_focus_on_active_workflow_launch_blocks_older_and_detached_handshakes
         );
     }
 }
+
+#[test]
+fn spawning_child_agent_does_not_bump_focus_generation_or_block_detached_recovery() {
+    let mut app =
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
+    let worktree = crate::test_support::TestWorktree::new("child-spawn-focus-gen");
+    let (session, parent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session create should succeed");
+
+    let started = app
+        .start_detached_provider_launch(
+            LaunchProviderRequest::new(session.id(), "dev-stub", "dev-stub", "default", "sonnet")
+                .with_agent_id(parent.id()),
+            false,
+        )
+        .expect("detached recovery launch should start");
+    let generation_before = app.sessions().active_focus_generation(session.id());
+    assert_eq!(started.focus_generation, generation_before);
+
+    // Spawn a single child agent (parent set -> new_agent_focus_target is None).
+    let child = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            CreateAgentRequest::new(session.id(), "dev-stub")
+                .with_alias("child-1")
+                .with_parent_agent_id(parent.id()),
+        )
+        .expect("child agent should spawn");
+    assert_ne!(child.id(), parent.id());
+    assert_eq!(
+        app.sessions().active_focus_generation(session.id()),
+        generation_before,
+        "spawning a child agent must not advance active_focus_generations"
+    );
+    assert_eq!(
+        app.sessions()
+            .get_session(session.id())
+            .unwrap()
+            .focused_agent_id(),
+        Some(parent.id()),
+        "session focus must remain on parent"
+    );
+
+    // Spawn a batch of child agents (all have parent -> new_agent_focus_target is None).
+    let mut sessions = app.sessions.write();
+    let batch = app
+        .agents
+        .create_agents(
+            vec![
+                CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("child-2")
+                    .with_parent_agent_id(parent.id()),
+                CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("child-3")
+                    .with_parent_agent_id(parent.id()),
+            ],
+            &mut sessions,
+        )
+        .expect("child batch should spawn");
+    drop(sessions);
+    assert_eq!(batch.len(), 2);
+    assert_eq!(
+        app.sessions().active_focus_generation(session.id()),
+        generation_before,
+        "batch-spawning child agents must not advance active_focus_generations"
+    );
+
+    app.finish_detached_provider_launch(&started, Ok(None))
+        .expect("detached recovery launch should finish");
+    assert_eq!(
+        app.sessions()
+            .get_session(session.id())
+            .unwrap()
+            .active_provider_run_id(),
+        Some(started.run.id()),
+        "in-flight detached recovery must still publish active_provider_run_id after child spawns"
+    );
+}
