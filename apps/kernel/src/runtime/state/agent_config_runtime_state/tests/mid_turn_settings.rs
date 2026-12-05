@@ -1401,3 +1401,132 @@ fn get_agent_settings_uses_interactive_priority() {
         crate::runtime::command::KernelCommandPriority::Interactive
     );
 }
+
+/// Row 814 (round 2): `update_agent_profile` marks an idle agent's live run as `Ended` before
+/// persisting the updated profile. Even if a subsequent fallible step (such as
+/// `persist_current_local_agent_profile`) returns `Err`, the ended run's PTY process and
+/// `provider_process_tracking` entry must still be retired rather than orphaned.
+#[tokio::test]
+async fn an_idle_agent_profile_change_retires_ended_pty_even_if_persistence_fails() {
+    let turn = idle_turn_on("dev-stub").await;
+    turn.runtime
+        .update_agent_profile(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some("live-pty-model".into()),
+            None,
+        )
+        .await
+        .expect("initial idle model change retires the mock run");
+
+    let live_run_id = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            app.ensure_prompt_provider_run_for_agent(&turn.session_id, &turn.agent_id)
+        })
+        .await
+        .expect("dev-stub launches a real PTY run");
+    let has_pty_before = turn
+        .runtime
+        .with_app_side_effect({
+            let live_run_id = live_run_id.clone();
+            move |app| Ok::<_, crate::error::DaemonError>(app.pty().has_process(&live_run_id))
+        })
+        .await
+        .unwrap();
+    assert!(
+        has_pty_before,
+        "precondition: dev-stub run {live_run_id} must own a live PTY"
+    );
+    let tracking_before = turn.runtime.owned.provider_process_tracking.snapshot();
+    assert!(
+        tracking_before.run_processes.contains_key(&live_run_id)
+            && !tracking_before.processes.is_empty(),
+        "precondition: dev-stub run {live_run_id} must be tracked in provider_process_tracking"
+    );
+
+    // Fence the durable writer so `persist_current_local_agent_profile` returns `Err` after
+    // `self.owned.update_agent_profile` has already ended `live_run_id`.
+    turn.runtime
+        .owned
+        .durable_state_store
+        .fence_writer()
+        .expect("durable writer fences cleanly");
+
+    let error = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            super::super::SettingsContext::person(),
+        )
+        .await
+        .expect_err("profile persistence must fail once the durable writer is fenced");
+    assert!(
+        error.to_string().contains("durable_state.fenced")
+            || error.to_string().to_lowercase().contains("fenced"),
+        "expected fenced durable writer error, got: {error}"
+    );
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&live_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended
+    );
+
+    let retired = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let has_pty = turn
+                .runtime
+                .with_app_side_effect({
+                    let live_run_id = live_run_id.clone();
+                    move |app| {
+                        Ok::<_, crate::error::DaemonError>(app.pty().has_process(&live_run_id))
+                    }
+                })
+                .await
+                .unwrap();
+            let tracking = turn.runtime.owned.provider_process_tracking.snapshot();
+            if !has_pty
+                && !tracking.run_processes.contains_key(&live_run_id)
+                && tracking.processes.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    if retired.is_err() {
+        let has_pty = turn
+            .runtime
+            .with_app_side_effect({
+                let live_run_id = live_run_id.clone();
+                move |app| Ok::<_, crate::error::DaemonError>(app.pty().has_process(&live_run_id))
+            })
+            .await
+            .unwrap();
+        let tracking = turn.runtime.owned.provider_process_tracking.snapshot();
+        turn.runtime
+            .remove_terminated_provider_processes(vec![live_run_id.clone()])
+            .await;
+        panic!(
+            "terminated provider run {live_run_id} was left with an orphaned PTY or tracking entry after post-update persistence failed (has_pty={has_pty}, run_processes={:?}, processes_len={})",
+            tracking.run_processes,
+            tracking.processes.len()
+        );
+    }
+}

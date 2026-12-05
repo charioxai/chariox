@@ -1400,13 +1400,28 @@ impl KernelRuntimeState {
                 .await?;
             }
 
-            let update = self.owned.update_agent_profile(
+            let mut terminated_run_ids = Vec::new();
+            let update_result = self.owned.update_agent_profile(
                 session_id,
                 agent_id,
                 caller_user_id,
                 selections,
-            )?;
-            let terminated_run_ids = update.terminated_run_ids;
+                &mut terminated_run_ids,
+            );
+            if !terminated_run_ids.is_empty() {
+                // Every run recorded here is already ended in provider_store and detached
+                // from the session; retire its PTY off the request path immediately so
+                // neither an error inside update_agent_profile nor a later fallible step
+                // can orphan the live process or its tracking entry, while app-lock
+                // contention from other providers still cannot stall an idle update.
+                let state = self.clone();
+                tokio::spawn(async move {
+                    state
+                        .remove_terminated_provider_processes(terminated_run_ids)
+                        .await;
+                });
+            }
+            let update = update_result?;
             let mut agent = update.agent;
             if let Some(remote_update) = update.remote_update {
                 self.confirm_remote_agent_profile(agent_id, &remote_update)
@@ -1424,22 +1439,12 @@ impl KernelRuntimeState {
                     .await?;
             } else {
                 agent = self.owned.persist_current_local_agent_profile(agent.id())?;
+                let _ = self.owned.session_snapshot(session_id)?;
                 if agent.usage_limit_stop().is_none() {
                     self.sync_usage_limit_interaction(&agent).await?;
                 }
             }
             self.invalidate_workflow_copies_after_source_agent_change(session_id, agent_id)?;
-            if !terminated_run_ids.is_empty() {
-                // The run is already ended in provider_store and detached from the session;
-                // retire its PTY off the request path so app-lock contention from other
-                // providers cannot stall an idle agent's profile update.
-                let state = self.clone();
-                tokio::spawn(async move {
-                    state
-                        .remove_terminated_provider_processes(terminated_run_ids)
-                        .await;
-                });
-            }
             Ok(agent)
         }
         .await;
