@@ -35,9 +35,9 @@ pub use recall_tools::*;
 pub use skill_tools::*;
 pub use slice_tools::{canonical_slice_tool_name, slice_runtime_tool_specs};
 pub use terminal_tools::*;
-pub(crate) use validation::{
-    normalize_provider_tool_input_schema, validate_provider_tool_input_schema,
-};
+pub(crate) use validation::normalize_provider_tool_input_schema;
+#[cfg(test)]
+pub(crate) use validation::validate_provider_tool_input_schema;
 pub use validation::{validate_json_output_schema, validate_workflow_handoff_schema};
 pub use workflow_tools::*;
 pub use workspace_live_sync_tools::*;

@@ -38,6 +38,7 @@ pub fn validate_workflow_handoff_schema(
 /// providers (notably Anthropic's Messages API, which requires a JSON Schema
 /// Draft 2020-12 root object with `properties` and rejects top-level `oneOf`,
 /// `anyOf`, `allOf`, and `not`).
+#[cfg(test)]
 pub(crate) fn validate_provider_tool_input_schema(
     tool_name: &str,
     schema: &Value,
