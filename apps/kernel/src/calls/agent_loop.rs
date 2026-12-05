@@ -399,6 +399,10 @@ impl CallAgentSession {
         self.agent_speaking
     }
 
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
     pub fn barge_in_count(&self) -> usize {
         self.barge_in_count
     }
@@ -413,7 +417,13 @@ impl CallAgentSession {
 
     /// Queues already-resampled 16 kHz mono s16le PCM for paced outbound playback.
     pub fn enqueue_outbound_pcm(&mut self, mut pcm_16khz_s16le: Vec<u8>) {
-        if pcm_16khz_s16le.len() % 2 != 0 {
+        if self.ended {
+            self.outbound_pcm.clear();
+            self.outbound_offset = 0;
+            self.agent_speaking = false;
+            return;
+        }
+        if !pcm_16khz_s16le.len().is_multiple_of(2) {
             pcm_16khz_s16le.pop();
         }
         self.outbound_offset = 0;
@@ -427,6 +437,13 @@ impl CallAgentSession {
         &mut self,
         raw_reply: &str,
     ) -> Result<PreparedOutboundReply, DaemonError> {
+        if self.ended {
+            self.abort_outbound_playback()?;
+            return Ok(PreparedOutboundReply {
+                spoken_reply: String::new(),
+                outbound_pcm_bytes: 0,
+            });
+        }
         let spoken = prepare_spoken_text(raw_reply, self.config.max_spoken_chars);
         if spoken.text.is_empty() {
             self.outbound_pcm.clear();
@@ -448,6 +465,10 @@ impl CallAgentSession {
 
     /// Writes the next outbound TTS chunk to the sink and updates `agent_speaking`.
     pub fn step_outbound_frame(&mut self) -> Result<OutboundFrameResult, DaemonError> {
+        if self.ended {
+            self.abort_outbound_playback()?;
+            return Ok(OutboundFrameResult::Idle);
+        }
         if !self.agent_speaking || self.outbound_offset >= self.outbound_pcm.len() {
             self.outbound_pcm.clear();
             self.outbound_offset = 0;
@@ -485,6 +506,16 @@ impl CallAgentSession {
         caller_rx_frames: &[&[u8]],
         elapsed_secs: u64,
     ) -> Result<InterruptibleReplyOutcome, DaemonError> {
+        if self.ended || elapsed_secs >= u64::from(self.config.max_call_duration_secs) {
+            self.end_call_for_max_duration()?;
+            return Ok(InterruptibleReplyOutcome {
+                spoken_reply: String::new(),
+                total_outbound_bytes: 0,
+                emitted_bytes: 0,
+                interrupted: false,
+                event: CallLoopEvent::MaxDurationReached,
+            });
+        }
         let prepared = self.start_reply_playback(raw_reply).await?;
         let mut emitted_bytes = 0usize;
         let mut last_event = CallLoopEvent::Silent;
@@ -535,46 +566,52 @@ impl CallAgentSession {
         elapsed_secs: u64,
     ) -> Result<CallLoopEvent, DaemonError> {
         if self.ended || elapsed_secs >= u64::from(self.config.max_call_duration_secs) {
-            self.ended = true;
-            self.abort_outbound_playback()?;
-            self.utterance_pcm.clear();
-            self.pre_roll.clear();
-            self.vad.reset();
+            self.end_call_for_max_duration()?;
             return Ok(CallLoopEvent::MaxDurationReached);
         }
 
-        match self.vad.feed_pcm(pcm_16khz_frame) {
-            BargeInEvent::Silent => {
-                self.push_pre_roll(pcm_16khz_frame);
-                Ok(CallLoopEvent::Silent)
-            }
-            BargeInEvent::SpeechOnset => {
-                let interrupted = self.agent_speaking;
-                if interrupted {
-                    self.abort_outbound_playback()?;
-                    self.barge_in_count += 1;
-                }
-                self.flush_pre_roll_into_utterance();
-                self.append_utterance(pcm_16khz_frame);
+        // Use feed_pcm_events so oversized chunks containing both onset and hangover silence
+        // never leave a stale deferred SpeechEnded behind in BargeInDetector.
+        let events = self.vad.feed_pcm_events(pcm_16khz_frame);
+        let saw_onset = events.contains(&BargeInEvent::SpeechOnset);
+        let saw_ended = events.contains(&BargeInEvent::SpeechEnded);
 
-                if interrupted {
-                    Ok(CallLoopEvent::BargeInInterrupted)
-                } else if !self.vad.is_speaking() {
-                    // Single oversized chunk contained both speech onset and full hangover silence.
-                    self.finish_utterance().await
-                } else {
-                    Ok(CallLoopEvent::SpeechStarted)
-                }
+        if saw_onset {
+            let interrupted = self.agent_speaking;
+            if interrupted {
+                self.abort_outbound_playback()?;
+                self.barge_in_count += 1;
             }
-            BargeInEvent::Speaking => {
-                self.append_utterance(pcm_16khz_frame);
-                Ok(CallLoopEvent::Listening)
-            }
-            BargeInEvent::SpeechEnded => {
-                self.append_utterance(pcm_16khz_frame);
+            self.flush_pre_roll_into_utterance();
+            self.append_utterance(pcm_16khz_frame);
+
+            if interrupted {
+                Ok(CallLoopEvent::BargeInInterrupted)
+            } else if saw_ended && !self.vad.is_speaking() {
+                // Single oversized chunk contained both speech onset and full hangover silence.
                 self.finish_utterance().await
+            } else {
+                Ok(CallLoopEvent::SpeechStarted)
             }
+        } else if saw_ended {
+            self.append_utterance(pcm_16khz_frame);
+            self.finish_utterance().await
+        } else if self.vad.is_speaking() {
+            self.append_utterance(pcm_16khz_frame);
+            Ok(CallLoopEvent::Listening)
+        } else {
+            self.push_pre_roll(pcm_16khz_frame);
+            Ok(CallLoopEvent::Silent)
         }
+    }
+
+    fn end_call_for_max_duration(&mut self) -> Result<(), DaemonError> {
+        self.ended = true;
+        self.abort_outbound_playback()?;
+        self.utterance_pcm.clear();
+        self.pre_roll.clear();
+        self.vad.reset();
+        Ok(())
     }
 
     async fn finish_utterance(&mut self) -> Result<CallLoopEvent, DaemonError> {

@@ -476,6 +476,99 @@ async fn caller_utterance_buffer_is_bounded_and_empty_transcript_skips_agent() {
     assert!(tts.seen_texts().is_empty());
 }
 
+#[tokio::test]
+async fn oversized_chunk_with_onset_and_hangover_finishes_utterance_once_without_duplicate_turn() {
+    let transcriber = Arc::new(MockTranscriber::new(&["Check status."]));
+    let responder = Arc::new(MockResponder::new(&["Everything is green."]));
+    let tts = Arc::new(MockTtsEngine::new(16_000, 320));
+    let sink = Arc::new(BufferCallAudioSink::new());
+
+    let config = CallAgentConfig::new(
+        "90",
+        "0",
+        "+14155550190",
+        CallDirection::Incoming,
+        PathBuf::from("/unused"),
+    );
+    let mut session = CallAgentSession::new(
+        config,
+        transcriber.clone(),
+        responder.clone(),
+        tts.clone(),
+        sink,
+    );
+
+    let speech = speech_frame_20ms(10_000);
+    let silence = silence_frame_20ms();
+    let mut oversized = Vec::with_capacity(VAD_FRAME_BYTES * (4 + DEFAULT_HANGOVER_FRAMES));
+    for _ in 0..4 {
+        oversized.extend_from_slice(&speech);
+    }
+    for _ in 0..DEFAULT_HANGOVER_FRAMES {
+        oversized.extend_from_slice(&silence);
+    }
+
+    let first = session.feed_caller_frame(&oversized, 1).await.unwrap();
+    assert!(matches!(first, CallLoopEvent::TurnCompleted { .. }));
+    assert_eq!(transcriber.received_bytes().len(), 1);
+    assert_eq!(responder.seen_turns().len(), 1);
+    assert_eq!(tts.seen_texts().len(), 1);
+
+    // Next silent frame must NOT fire a duplicate finish_utterance() from deferred SpeechEnded.
+    let followup = session.feed_caller_frame(&silence, 2).await.unwrap();
+    assert_eq!(followup, CallLoopEvent::Silent);
+    assert_eq!(transcriber.received_bytes().len(), 1);
+    assert_eq!(responder.seen_turns().len(), 1);
+    assert_eq!(tts.seen_texts().len(), 1);
+}
+
+#[tokio::test]
+async fn outbound_playback_and_stream_reply_enforce_max_duration_and_ended_state() {
+    let transcriber = Arc::new(MockTranscriber::new(&["Hello"]));
+    let responder = Arc::new(MockResponder::new(&["Hi"]));
+    let tts = Arc::new(MockTtsEngine::new(16_000, 1_600));
+    let sink = Arc::new(BufferCallAudioSink::new());
+
+    let mut config = CallAgentConfig::new(
+        "91",
+        "0",
+        "+14155550191",
+        CallDirection::Outgoing,
+        PathBuf::from("/unused"),
+    );
+    config.max_call_duration_secs = 60;
+    let mut session =
+        CallAgentSession::new(config, transcriber, responder, tts.clone(), sink.clone());
+
+    let silence = silence_frame_20ms();
+    let outcome = session
+        .stream_reply_interruptible("Still talking past limit.", &[&silence], 60)
+        .await
+        .unwrap();
+    assert_eq!(outcome.event, CallLoopEvent::MaxDurationReached);
+    assert_eq!(outcome.emitted_bytes, 0);
+    assert_eq!(outcome.total_outbound_bytes, 0);
+    assert!(session.is_ended());
+    assert!(tts.seen_texts().is_empty());
+    assert!(sink.take_pcm_bytes().is_empty());
+
+    // Once ended, direct start_reply_playback / enqueue_outbound_pcm / step_outbound_frame stay idle.
+    let prepared = session
+        .start_reply_playback("Should not synthesize after call ended.")
+        .await
+        .unwrap();
+    assert_eq!(prepared.outbound_pcm_bytes, 0);
+    assert!(tts.seen_texts().is_empty());
+
+    session.enqueue_outbound_pcm(vec![1, 2, 3, 4]);
+    assert!(!session.is_agent_speaking());
+    assert_eq!(
+        session.step_outbound_frame().unwrap(),
+        OutboundFrameResult::Idle
+    );
+    assert!(sink.take_pcm_bytes().is_empty());
+}
+
 struct LiveCallResponder;
 
 impl CallAgentResponder for LiveCallResponder {
