@@ -484,18 +484,19 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 )
                 .map_err(sql)?;
             }
-            e.state = if matches!(state.as_str(), "rejected" | "recovered") {
-                "pending".into()
+            let refused = matches!(state.as_str(), "rejected" | "recovered");
+            e.state = if refused {
+                super::wakes::requeued_state(&e).into()
             } else {
                 state
             };
-            if e.state == "pending" {
+            if refused {
                 if let Some(prompt) = e.prompt_id.as_deref() {
                     revert_refused_wake(tx, &e, prompt)?;
                 }
                 // Steering is a busy refusal even when its receipt arrives
                 // after the turn ends or the admitted attempt times out.
-                if e.target_prompt_id.is_none() {
+                if e.state == "pending" && e.target_prompt_id.is_none() {
                     tx.execute(
                         "INSERT INTO agent_inbox_refusals VALUES(?1,?2) ON CONFLICT(sequence) DO NOTHING",
                         params![sql_integer(e.sequence)?, sql_integer(now)?],

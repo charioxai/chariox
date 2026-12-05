@@ -460,6 +460,12 @@ impl InboxEvent {
             "source_completed" | "source_lost" | "child_finished" | "peer_event"
         )
     }
+    /// A process output match its watched process's cancel retired after the match was admitted to
+    /// a turn: it starts no turn if handed back to the queue.
+    pub(crate) fn is_retired_process_match(&self) -> bool {
+        self.kind == "process_output_matched"
+            && self.payload[super::wakes::PROCESS_CANCELLED] == true
+    }
     /// The outcome is about this obligation source (a child's task id also names its `child_finished`).
     pub(crate) fn reports_source(&self, source: &str) -> bool {
         self.source_id == source

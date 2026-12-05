@@ -309,3 +309,172 @@ async fn a_start_waiting_on_the_vault_owner_adds_no_retry_notice() {
         .expect("the wait is recorded");
     assert_eq!(failure.attempts, 0, "no attempt was spent");
 }
+
+impl Fixture {
+    /// Row 867: the child starts a watched process in a turn that then ends; the process emits a
+    /// `process_output_matched` event. When `admit` is true, the match is admitted (`submitting`)
+    /// before the owner cancels the watched process (entering `cancelling`).
+    fn cancelled_process_match(&self, admit: bool) -> InboxEvent {
+        let store = &self.runtime.owned.durable_state_store;
+        let now = crate::session::unix_epoch_ms();
+        let Outcome::Task(task) = store
+            .agent_lifecycle(Operation::Begin {
+                owner: self.owner.clone(),
+                room: self.room.clone(),
+                agent: self.child.clone(),
+                prompt: "watch-turn".into(),
+                run: Some("watch-run".into()),
+                now,
+            })
+            .unwrap()
+        else {
+            panic!("task")
+        };
+        let watch: crate::durable_state::agent_lifecycle::AgentWake =
+            serde_json::from_value(serde_json::json!({
+                "id": "watch-proc", "task_id": task.task_id, "room_id": self.room,
+                "agent_id": self.child, "registration_id": "completion-watch-proc",
+                "kind": "process", "label": "watch-proc", "state": "starting", "created_at_ms": now,
+                "verified_at_ms": null, "next_due_ms": null, "interval_ms": null,
+                "command": ["sh", "-c", "echo ready; sleep 60"], "match_text": "ready",
+                "matched_at_ms": null, "pid": null, "exit_code": null, "fire_count": 0,
+                "missed_fires": 0, "last_fired_at_ms": null, "last_sequence": null,
+                "last_delivery": null, "last_delivered_at_ms": null,
+                "last_acknowledged_at_ms": null, "alerted_sequence": null
+            }))
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::CreateWake {
+                task: task.task_id.clone(),
+                prompt: task.prompt_id.clone(),
+                wake: watch,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::ProcessStarted {
+                id: "watch-proc".into(),
+                pid: 4242,
+                now: now + 1,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::Settle {
+                room: self.room.clone(),
+                agent: self.child.clone(),
+                prompt: "watch-turn".into(),
+                run: "watch-run".into(),
+                has_answer: true,
+                cancelled: false,
+                now: now + 2,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::ProcessMatched {
+                id: "watch-proc".into(),
+                line: "ready".into(),
+                now: now + 3,
+            })
+            .unwrap();
+        let matched = self
+            .child_inbox()
+            .into_iter()
+            .find(|e| e.kind == "process_output_matched")
+            .expect("process matched");
+        if admit {
+            store
+                .agent_lifecycle(Operation::Attempt {
+                    room: self.room.clone(),
+                    agent: self.child.clone(),
+                    sequence: matched.sequence,
+                    prompt: format!("agent-event-{}-{}", self.child, matched.sequence),
+                    target: None,
+                    run: None,
+                    now: now + 4,
+                    work: None,
+                    through: matched.sequence,
+                })
+                .unwrap();
+        }
+        store
+            .agent_lifecycle(Operation::CancelOwnerWake {
+                id: "watch-proc".into(),
+                room: self.room.clone(),
+                owner: self.owner.clone(),
+            })
+            .unwrap();
+        matched
+    }
+}
+
+/// Row 867: cancelling a watched process retires its queued `process_output_matched` immediately
+/// so inbox delivery starts no turn while the process is still exiting.
+#[tokio::test]
+async fn cancelling_a_watched_process_retires_its_pending_match_so_delivery_starts_no_turn() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let matched = f.cancelled_process_match(false);
+    let tasks_before = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&f.room), Some(&f.child))
+        .unwrap()
+        .len();
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.child)
+        .await
+        .unwrap();
+    assert_eq!(f.state_of(matched.sequence), "expired");
+    let tasks_after = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&f.room), Some(&f.child))
+        .unwrap()
+        .len();
+    assert_eq!(
+        tasks_after, tasks_before,
+        "retired process_output_matched must not start a turn"
+    );
+}
+
+/// Row 867: an admitted `process_output_matched` whose watch was cancelled expires on start
+/// failure without failing a waiting parent or posting a retry notice.
+#[tokio::test]
+async fn a_refused_start_of_a_retired_process_match_fails_no_one_waiting_on_the_agent() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let matched = f.cancelled_process_match(true);
+    let request = f.request("awaiting-the-child");
+    let refused = crate::error::DaemonError::LocalTransport {
+        operation: "start_agent",
+        message: "the room directory does not exist".into(),
+    };
+    let retried = f
+        .runtime
+        .record_agent_start_failure(&f.room, &f.child, matched.sequence, &refused)
+        .unwrap();
+    assert!(
+        retried,
+        "a retired process match must not report a terminal start failure for waiting callers"
+    );
+    assert_eq!(f.state_of(matched.sequence), "expired");
+    assert_eq!(f.state_of(request.sequence), "pending");
+    assert!(
+        f.notices().iter().all(|n| !n.contains("could not start")),
+        "a retired process match has no retry to announce: {:?}",
+        f.notices()
+    );
+}
+
+/// Row 867: a busy refusal or restart recovery that retires a cancelled watch's match posts no
+/// receipt notice into the pane.
+#[tokio::test]
+async fn a_busy_refusal_of_a_retired_process_match_says_nothing_in_the_pane() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let matched = f.cancelled_process_match(true);
+    let said = f.notices();
+    f.runtime
+        .record_agent_delivery_receipt(&f.room, &f.child, matched.sequence, "rejected")
+        .unwrap();
+    assert_eq!(f.state_of(matched.sequence), "expired");
+    assert_eq!(f.notices(), said, "no notice for a retired process match");
+}

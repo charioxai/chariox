@@ -473,7 +473,9 @@ impl KernelRuntimeState {
                 .unwrap_or(false)
             {
                 self.record_agent_delivery_receipt(room, agent, event.sequence, "rejected")?;
-                self.deliver_skipped_steer_again(room, agent, event.sequence, &dispatch, None);
+                if self.inbox_row_is_pending(room, agent, event.sequence)? {
+                    self.deliver_skipped_steer_again(room, agent, event.sequence, &dispatch, None);
+                }
                 return Ok(());
             }
 
@@ -1029,6 +1031,10 @@ impl KernelRuntimeState {
         else {
             unreachable!()
         };
+        // The agent is still there for the next delivery; a retired process match failed no one.
+        if event.state == "expired" {
+            return Ok(true);
+        }
         self.owned.record_wake_refused(&event);
         let failure = self
             .owned
@@ -1078,6 +1084,10 @@ impl KernelRuntimeState {
         // uncertain receipt needs a client notice. Sweep surfaces bounded failures.
         if event.state == "pending" {
             self.owned.record_wake_refused(&event);
+            return Ok(());
+        }
+        // A refusal retired a match whose watched process was cancelled: there is no delivery to reconcile.
+        if event.state == "expired" && matches!(state, "rejected" | "recovered") {
             return Ok(());
         }
         self.owned.record_notice_for_agent(
