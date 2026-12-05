@@ -9,8 +9,8 @@ impl SessionService {
         workspace_id: Option<&str>,
     ) -> Result<RuntimeSession, DaemonError> {
         let normalized_ref = session_ref.trim().to_lowercase();
-        if let Ok(session) = self.get_session(&normalized_ref) {
-            if session.status() == SessionStatus::Ended {
+        if !normalized_ref.is_empty() {
+            if let Ok(session) = self.get_session(&normalized_ref) {
                 return Ok(session);
             }
         }

@@ -748,6 +748,234 @@ async fn ended_session_can_be_deleted_by_exact_id_without_becoming_resolvable() 
 }
 
 #[tokio::test]
+async fn live_hidden_session_can_be_deleted_by_exact_id_and_cleans_up_runtime_state() {
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot"),
+    ));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
+    let worktree = crate::test_support::TestWorktree::new("hidden-live-delete");
+    let create_request = LocalDaemonRequest::CreateSession(
+        worktree
+            .session_request()
+            .with_hidden(true)
+            .with_alias("hidden-live"),
+    );
+    let create_command =
+        KernelCommand::from_local_request("cmd-hidden-delete-create", None, None, &create_request);
+    let (session_id, agent_id) = match router
+        .dispatch(create_command, create_request)
+        .await
+        .expect("hidden session create should succeed")
+    {
+        LocalDaemonResponse::SessionCreated { session, agent, .. } => {
+            assert!(session.is_hidden());
+            assert_ne!(session.status(), crate::session::SessionStatus::Ended);
+            (session.id().to_string(), agent.id().to_string())
+        }
+        other => panic!("unexpected create response: {other:?}"),
+    };
+
+    let attach_req = attach_request(&session_id, "cli-hidden-delete");
+    let attach_command =
+        KernelCommand::from_local_request("cmd-hidden-delete-attach", None, None, &attach_req);
+    let attachment_id = match router
+        .dispatch(attach_command, attach_req)
+        .await
+        .expect("attach should succeed")
+    {
+        LocalDaemonResponse::SessionAttached { attachment } => attachment.id().to_string(),
+        other => panic!("unexpected attach response: {other:?}"),
+    };
+
+    let provider_run_id = {
+        let mut locked = app.lock().await;
+        let run = locked
+            .launch_provider(
+                LaunchProviderRequest::new(
+                    &session_id,
+                    "dev-stub",
+                    "claude-code",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(&agent_id),
+            )
+            .expect("provider launch should succeed");
+        locked.update_provider_run_projection(run.clone());
+        run.id().to_string()
+    };
+
+    let list_request = LocalDaemonRequest::ListSessions(ListSessionsRequest);
+    let list_command =
+        KernelCommand::from_local_request("cmd-hidden-delete-list", None, None, &list_request);
+    match router
+        .dispatch(list_command, list_request)
+        .await
+        .expect("list should succeed")
+    {
+        LocalDaemonResponse::SessionsListed { sessions } => {
+            assert!(
+                sessions.iter().all(|session| session.id() != session_id),
+                "hidden session must stay out of ListSessions"
+            );
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+
+    let resolve_request = LocalDaemonRequest::ResolveSession(ResolveSessionRequest {
+        session_ref: session_id.clone(),
+        workspace_id: None,
+    });
+    let resolve_command = KernelCommand::from_local_request(
+        "cmd-hidden-delete-resolve",
+        None,
+        None,
+        &resolve_request,
+    );
+    assert!(matches!(
+        router.dispatch(resolve_command, resolve_request).await,
+        Err(DaemonError::SessionNotFound { .. })
+    ));
+
+    let delete_request = LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+        session_ref: session_id.clone(),
+        workspace_id: None,
+    });
+    let delete_command =
+        KernelCommand::from_local_request("cmd-hidden-delete-delete", None, None, &delete_request);
+    let deleted = match router
+        .dispatch(delete_command, delete_request)
+        .await
+        .expect("deleting a live hidden session by exact id should end and delete it")
+    {
+        LocalDaemonResponse::SessionDeleted { session } => session,
+        other => panic!("unexpected delete response: {other:?}"),
+    };
+    assert_eq!(deleted.id(), session_id);
+    assert_eq!(deleted.status(), crate::session::SessionStatus::Ended);
+    assert!(
+        !router.session_runtime.has_lane(&session_id).await,
+        "deleting a live hidden session should remove its lane"
+    );
+
+    {
+        let locked = app.lock().await;
+        assert!(matches!(
+            locked.sessions().get_session(&session_id),
+            Err(DaemonError::SessionNotFound { .. })
+        ));
+        assert!(locked.agents().get_agent(&agent_id).is_err());
+        assert!(locked.attachments().get_attachment(&attachment_id).is_err());
+        assert_eq!(
+            locked
+                .providers()
+                .get_run(&provider_run_id)
+                .expect("terminated provider run record should exist")
+                .state(),
+            crate::provider::ProviderRunState::Ended
+        );
+        let deleted_events = locked
+            .durable_state_store()
+            .load_events_by_kind("session.deleted")
+            .expect("durable delete events should read");
+        assert!(
+            deleted_events
+                .iter()
+                .any(|event| event.subject_id.as_deref() == Some(session_id.as_str())),
+            "deleting a live hidden session should persist session.deleted"
+        );
+    }
+
+    let missing_delete = LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+        session_ref: "nonexistent-room-id".to_string(),
+        workspace_id: None,
+    });
+    let missing_command =
+        KernelCommand::from_local_request("cmd-hidden-delete-missing", None, None, &missing_delete);
+    assert!(matches!(
+        router.dispatch(missing_command, missing_delete).await,
+        Err(DaemonError::SessionNotFound { session_id }) if session_id == "nonexistent-room-id"
+    ));
+}
+
+#[tokio::test]
+async fn live_hidden_session_in_removed_project_can_still_be_deleted() {
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot"),
+    ));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
+    let worktree = crate::test_support::TestWorktree::new("hidden-removed-project");
+    let visible_create = LocalDaemonRequest::CreateSession(worktree.session_request());
+    let visible_cmd =
+        KernelCommand::from_local_request("cmd-hidden-proj-visible", None, None, &visible_create);
+    let (visible_id, project_id) = match router
+        .dispatch(visible_cmd, visible_create)
+        .await
+        .expect("visible session create should succeed")
+    {
+        LocalDaemonResponse::SessionCreated { session, .. } => {
+            (session.id().to_string(), session.project_id().to_string())
+        }
+        other => panic!("unexpected response: {other:?}"),
+    };
+
+    let hidden_create = LocalDaemonRequest::CreateSession(
+        worktree
+            .session_request()
+            .with_hidden(true)
+            .with_project_selection(crate::session::SessionProjectSelection::Existing {
+                project_id: project_id.clone(),
+            }),
+    );
+    let hidden_cmd =
+        KernelCommand::from_local_request("cmd-hidden-proj-hidden", None, None, &hidden_create);
+    let hidden_id = match router
+        .dispatch(hidden_cmd, hidden_create)
+        .await
+        .expect("hidden session in existing project should succeed")
+    {
+        LocalDaemonResponse::SessionCreated { session, .. } => session.id().to_string(),
+        other => panic!("unexpected response: {other:?}"),
+    };
+
+    let delete_visible = LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+        session_ref: visible_id,
+        workspace_id: None,
+    });
+    let delete_visible_cmd = KernelCommand::from_local_request(
+        "cmd-hidden-proj-delete-visible",
+        None,
+        None,
+        &delete_visible,
+    );
+    router
+        .dispatch(delete_visible_cmd, delete_visible)
+        .await
+        .expect("deleting visible session should remove project");
+
+    let delete_hidden = LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+        session_ref: hidden_id.clone(),
+        workspace_id: None,
+    });
+    let delete_hidden_cmd = KernelCommand::from_local_request(
+        "cmd-hidden-proj-delete-hidden",
+        None,
+        None,
+        &delete_hidden,
+    );
+    let deleted = match router
+        .dispatch(delete_hidden_cmd, delete_hidden)
+        .await
+        .expect("deleting live hidden session whose project was already removed should succeed")
+    {
+        LocalDaemonResponse::SessionDeleted { session } => session,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(deleted.id(), hidden_id);
+    assert_eq!(deleted.status(), crate::session::SessionStatus::Ended);
+}
+
+#[tokio::test]
 async fn missing_delete_session_uses_warmed_projection_without_app_lock() {
     let app = Arc::new(Mutex::new(
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot"),
