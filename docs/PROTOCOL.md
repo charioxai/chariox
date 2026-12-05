@@ -2964,9 +2964,59 @@ Protocol v295 clients may render Actor colors and pointer presence and may publi
 
 No minimum version changes for clients that do not use these Environment controls. A released client that invokes `environment.start`, `environment.stop`, or `environment.retry` must require protocol v270 or newer; one that updates the canonical viewport must require v271 or newer; one that requests or depends on human takeover state must require v272 or newer; one that releases input must require v273 or newer; one that renders Action ordering or queue state must require v274 or newer; one that replays Environment events must require v275 or newer; one that renders active cancellation state must require v276 or newer; one that cancels Actions must require v277 or newer; one that renders Action timing or terminal outcomes must require v278 or newer; one that lists Action history must require v279 or newer; one that submits human pointer clicks must require v294 or newer; one that renders or publishes pointer presence must require v295 or newer; one that captures a Room screenshot or reads its chunks must require v296 or newer; one that submits human pointer movement, drag, scroll, text, or key input must require v302 or newer; one that writes or reads the human clipboard contract must require v303 or newer.
 
+## 4.1.0 UI Surfaces (protocol 1025)
+
+A person's shell tab offers its UI to agents (Apps v2 view actions, carried to the person's client). The relay peer
+protocol is unchanged: a leased agent's UI call runs on its home kernel, which holds the person's links.
+
+```
+Subscribe { session_id: "__ui_surface__", attachment_id: "__ui_surface__", subscription_scope: "ui_surface", heartbeat_interval_ms? }
+Request  RegisterUiSurface { subscription_request_id, name, kind: "desktop"|"phone"|"tablet",
+                             registrations: [UiActionDeclaration], state: Object }   -> UiSurfaceRegistered { surface_id }
+Request  UpdateUiState { surface_id, revision: u64, state: Object }                  -> UiStateUpdated { revision }
+Request  AnswerUiAction { call_id, ok: bool, value?, code?, message? }               -> UiActionAnswered { call_id }
+Request  UnregisterUiSurface { surface_id }                                          -> UiSurfaceUnregistered { surface_id }
+Event    ui_action_requested { surface_id, call_id, agent: { id, name, colour }, action, input, deadline_ms }
+Event    ui_action_cancelled { surface_id, call_id, code }                           // CANCELLED | deadline
+```
+
+- Relay only, like `kernel_resources`: a direct socket refuses the scope and the four requests with `ui_surface_relay_only`.
+- The surface is bound to the named subscription and lives exactly as long as it; a new registration on it replaces the
+  surface. A call in flight on a surface that ends fails `UI_CLIENT_GONE` and is never sent again.
+- Registrations are checked against the compiled `apps/kernel/src/runtime/ui_surface/shell-ui-actions.json` with
+  `check_registration` (`ui_action_mismatch`). State is at most 64 KiB, an answer at most 256 KiB.
+- The subscription belongs to the person client that opened it (its authenticated identity and subscription key);
+  Register, UpdateUiState, AnswerUiAction and UnregisterUiSurface from any other client are refused `ui_surface_not_yours`.
+- The surface's client is the requester's authenticated identity (`KernelCaller.client_id`). A person relay connection's
+  `SubmitPrompt`/`SubmitPrompts` records that identity for the prompt's attachment, which is the origin the turn's UI tools use.
+  Only relay clients hold surfaces, so a prompt from the local TUI or CLI records none.
+- Runtime tools `chariox.ui_clients`, `ui_state`, `ui_changes`, `ui_catalog`, `ui_invoke`, `ui_point`, `ui_highlight`, `ui_batch`. Target: named
+  (`client`, `name`, `kind`, each tab matched on both name and kind), else the origin client, else the only open client;
+  `UI_CLIENT_NOT_OPEN`, `AMBIGUOUS_CLIENT`. A turn lists, reads and drives only the surfaces of one person (the surface's
+  `KernelCaller.user_id`): its origin's person, or with no origin the Room's owner (the enrolled owner and `local` are one).
+  One queue per surface, a 20 s deadline counted from the call (queue wait included), the agent's Stop withdraws the
+  call (`CANCELLED`), and an answer that arrives with the deadline or the Stop wins. Acting tools need a turn (`no_active_turn`).
+- `chariox.ui_changes {target?, since, wait_ms?}` (C1) is built in the kernel from the client's `UpdateUiState`: each newer
+  revision is compared with the state before it, top-level key by key. It answers `{client, name, kind, revision,
+  reset: false, changes: [{revision, changed: {key: new value}, removed: [key]}]}` with the changes after `since`, or
+  `{client, name, kind, revision, reset: true, state}` when they are not all kept: 256 changes per surface, a change over
+  16 KiB is not kept, and a `since` past the surface's revision (another tab's, an earlier registration's) resets too. An
+  update that changes no key records nothing. With nothing newer it waits up to `wait_ms` (at most 30000) outside the
+  surface's queue; a surface that ends meanwhile answers `UI_CLIENT_GONE`.
+- `chariox.ui_batch {target?, steps: [{action, input?} | {tool: "point", control? | x, y, label?} | {tool: "highlight",
+  control}]}` (C1, 1 to 16 steps) needs a turn and resolves one surface. Every step passes the gates of the tool it stands
+  for (declared, input schema, registered) before the first runs; the steps then run in order, each through the
+  surface's queue as its own call with its own 20 s deadline, and the batch stops at the first failure. It answers
+  `{ok: true, steps: [{action, outcome: "ok", value}]}`, or `{ok: false, stopped_at, code, message, steps}` where the
+  failed step is `{action, outcome: <code>, message}` and every other step not run is `{action, outcome: "not_run"}`.
+  The agent's Stop ends the step in flight `CANCELLED`; nothing after it is sent. Nothing is rolled back. Each step logs
+  one `ui_tool` line (`tool: "ui_batch"`, `action` the step's; a batch refused as a whole logs one with `action: "-"`).
+  Focused check:
+  `cargo test -p chariox-kernel --lib -- ui_surface ui_agent`.
+
 ## 4.1.1 Kernel Resource Subscription
 
-Status: protocol 1015 adds `pane_feed` (section 3.3.2.1). Protocol 1006 serves `vault_status`, `vault_entries`, `provider_accounts`
+Status: protocol 1030 adds `archived_rooms` ("Archived Rooms (1030)"). Protocol 1015 adds `pane_feed` (section 3.3.2.1). Protocol 1006 serves `vault_status`, `vault_entries`, `provider_accounts`
 and `app_installations` (Cloud `docs/CLIENT_DATA_PLANE.md` section 6); the other
 resources listed below, `changes`, multi-part snapshots and the conditional
 `AttachSessionView` are not implemented yet. The relay peer protocol is unchanged
@@ -3048,7 +3098,7 @@ Resources (v1): `vault_status`, `vault_entries`, `provider_accounts`,
 `provider_catalog`, `provider_commands`, `terminal_commands`, `app_installations`,
 `user_app_views`, `extensions`, `notification_sources`, `session_processes`,
 `room_terminals`, `slices`, `user_config`, `dictation_status`,
-`project_environment`, `person_inbox` and `pane_feed` (`{ session_id, agent_id }`, section
+`project_environment`, `person_inbox`, `archived_rooms` and `pane_feed` (`{ session_id, agent_id }`, section
 3.3.2.1). `provider_catalog` and `provider_commands` take the
 scope params `{ provider?, account_profiles?, execution_location? }` of
 `GetProviderCatalog`; the params are part of the watch key and of the revision; later `room_list`, which replaces the
@@ -6187,6 +6237,20 @@ It persists the Room's `pinned` flag on its session and publishes the normal
 session and Room list projections so all of the person's clients see it.
 Like Project stars, the Room owner controls the pin. Room stars do not change
 last-used ordering. Legacy session records default to unpinned.
+
+### Archived Rooms (1030)
+
+The `archived_rooms` kernel resource (section 4.1.1, no params) has the snapshot
+data `{ rooms: [{ id, alias?, project_id, archived_at_ms? }] }`: the watching
+caller's ended Rooms, newest archive first, including Rooms retired from memory.
+Rooms of an archived Project are left out; they come back with `RestoreProject`.
+A Room archived (`EndSession`), restored, deleted, or its Project archived,
+restored or deleted, pushes a new revision. `archived_at_ms` is the Room's last
+use, which ending it records.
+`RestoreSession { session_id }` returns `SessionRestored { session }`: the Room
+is parked again with its own agents and appears in the Room list. It refuses a
+Room that is not ended, one of an archived Project, and a caller who does not
+own the Room.
 
 Clients use these requests only with protocol 588 or newer. Protocol 567 clients
 continue to work; web clients attached to a 567 kernel keep Room stars in their

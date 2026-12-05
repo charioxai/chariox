@@ -68,6 +68,7 @@ mod session_control;
 mod slice;
 mod terminal_command_catalog;
 mod terminal_interaction;
+mod ui_surface;
 mod usage_snapshot;
 mod vault_secret;
 mod watcher;
@@ -133,6 +134,7 @@ pub use session_control::*;
 pub use slice::*;
 pub use terminal_command_catalog::*;
 pub use terminal_interaction::*;
+pub use ui_surface::*;
 pub use usage_snapshot::*;
 pub use vault_secret::*;
 pub use watcher::*;
@@ -712,4 +714,9 @@ pub use workspace::*;
 /// per Room Browser pane) and `snapshot` (one JPEG answering `snapshot_wanted`, a new count on `OwnerViewStatus`).
 /// Local 1023 (relay peer 460, Landing 17): one number for the union's members; the "1017" notes above
 /// (Antigravity, service tiers, row 582 managed logins, typed machine `reason`) describe its changes.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;
+/// 1025: agents act on the person's UI. A shell tab opens a `ui_surface` relay subscription and registers on it
+/// (`RegisterUiSurface` -> `UiSurfaceRegistered`, `UpdateUiState`, `AnswerUiAction`, `UnregisterUiSurface`); the kernel
+/// pushes `ui_action_requested` / `ui_action_cancelled` on that subscription only. Runtime tools `chariox.ui_*`.
+/// 1030: archived Rooms. The `archived_rooms` kernel resource lists the caller's ended Rooms outside archived Projects;
+/// `RestoreSession` -> `SessionRestored` brings one back with its agents.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1030;

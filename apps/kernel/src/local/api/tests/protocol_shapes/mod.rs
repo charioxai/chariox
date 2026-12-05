@@ -26,6 +26,7 @@ mod app_publisher;
 mod app_standing;
 mod app_view_inspection;
 mod apps;
+mod archived_rooms;
 mod browser_artifact;
 mod browser_import;
 mod browser_mirror;

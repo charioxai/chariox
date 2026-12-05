@@ -78,6 +78,7 @@ use super::{
 };
 
 mod agent_deadline_dispatch;
+mod archived_rooms;
 mod cloud_kernel_ownership;
 mod leased_backing_session;
 mod prompt_complete_task;

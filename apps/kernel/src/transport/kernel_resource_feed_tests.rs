@@ -75,19 +75,28 @@ impl Kernel {
             },
         });
         // The owner changes the Vault from a terminal of their own.
+        self.dispatch_as_owner(&format!("upsert-{id}"), request)
+            .await;
+    }
+
+    async fn dispatch_as_owner(
+        &self,
+        command_id: &str,
+        request: LocalDaemonRequest,
+    ) -> crate::local::LocalDaemonResponse {
         let terminal = self
             .router
             .local_terminal_caller(KernelCommandSource::LocalCli, "owner-terminal")
             .await;
         let command = KernelCommand::from_local_request_with_caller(
-            format!("upsert-{id}"),
+            command_id.to_string(),
             KernelCommandSource::LocalCli,
             terminal,
             None,
             None,
             &request,
         );
-        self.router.dispatch(command, request).await.unwrap();
+        self.router.dispatch(command, request).await.unwrap()
     }
 }
 
@@ -336,6 +345,78 @@ async fn a_collaborators_app_list_is_answered_empty_and_the_owners_is_not_change
     );
 }
 
+fn archived_room_ids(body: &Value) -> Vec<String> {
+    body["snapshot"]["data"]["rooms"]
+        .as_array()
+        .expect("a snapshot of the archived Rooms")
+        .iter()
+        .map(|room| room["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn archived_rooms_are_pushed_when_a_room_is_archived_and_restored() {
+    let kernel = Kernel::new();
+    let worktree = crate::test_support::TestWorktree::new("resource-feed-archived-rooms");
+    let crate::local::LocalDaemonResponse::SessionCreated { session, .. } = kernel
+        .dispatch_as_owner(
+            "create-room",
+            LocalDaemonRequest::CreateSession(worktree.session_request()),
+        )
+        .await
+    else {
+        panic!("expected a new Room");
+    };
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("archived_rooms", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (_, body) = next_change(&mut events).await;
+    assert!(archived_room_ids(&body).is_empty());
+
+    kernel
+        .dispatch_as_owner(
+            "archive-room",
+            LocalDaemonRequest::EndSession(crate::local::EndSessionRequest {
+                session_id: session.id().into(),
+            }),
+        )
+        .await;
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(archived_room_ids(&body), [session.id()]);
+    let room = &body["snapshot"]["data"]["rooms"][0];
+    assert_eq!(room["project_id"], json!(session.project_id()));
+    assert!(room["archived_at_ms"].is_u64(), "{room}");
+
+    kernel
+        .dispatch_as_owner(
+            "restore-room",
+            LocalDaemonRequest::RestoreSession(crate::local::RestoreSessionRequest {
+                session_id: session.id().into(),
+            }),
+        )
+        .await;
+    let (_, body) = next_change(&mut events).await;
+    assert!(archived_room_ids(&body).is_empty());
+
+    // Another person's feed shows none of the owner's Rooms.
+    kernel
+        .dispatch_as_owner(
+            "archive-room-again",
+            LocalDaemonRequest::EndSession(crate::local::EndSessionRequest {
+                session_id: session.id().into(),
+            }),
+        )
+        .await;
+    let (inbox, mut events) = kernel.feed();
+    submit_watch_set(&inbox, vec![watch("archived_rooms", None)], collaborator())
+        .await
+        .unwrap();
+    let (_, body) = next_change(&mut events).await;
+    assert!(archived_room_ids(&body).is_empty());
+}
+
 #[test]
 fn an_unlocked_vault_is_read_again_when_its_lease_ends() {
     let ends_at_ms = crate::session::unix_epoch_ms() + 2_000;
@@ -355,6 +436,10 @@ fn only_resource_changing_commands_signal_the_feed() {
         "provider_account.rename",
         "provider.logout",
         "app.uninstall",
+        "session.end",
+        "session.restore",
+        "project.archive",
+        "project.restore",
     ] {
         assert!(may_change_resources(changing), "{changing}");
     }
@@ -365,6 +450,8 @@ fn only_resource_changing_commands_signal_the_feed() {
         "kernel_browser",
         "prompt.submit",
         "app.user_view.call",
+        "session.attach",
+        "project.list",
     ] {
         assert!(!may_change_resources(unrelated), "{unrelated}");
     }

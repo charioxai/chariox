@@ -14,7 +14,7 @@ export default {
   name: 'perf-budget-tighten-only',
   ratchet: 'diff',
   rule: 'docs/PERFORMANCE_BUDGETS.md: a performance budget only tightens; a raise needs a "budget raised:" line approved in review',
-  rootFix: 'bring the measured number back under the budget, or add the line "budget raised: <id>: <why>" to the commit message and get it approved in review',
+  rootFix: 'bring the measured number back under the budget, or add the line "budget raised: <id>: <why>" to the commit message and get it approved in review. Web first load (web.initial_bundle_*): default lazy-load new code; only the first-click path (New Room + machine setup) may stay in the first load and raise this budget, with a "budget raised" line naming it',
   scan(ctx) {
     const findings = []
     const files = ctx.files.filter(file => BUDGET_FILE.test(file) || file === AGENT_FILE)

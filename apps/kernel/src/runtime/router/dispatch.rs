@@ -44,6 +44,13 @@ impl CommandRouter {
                 Box::pin(router.dispatch_authorized(command, request)),
             )
             .await;
+        if let Ok(accepted) = &response {
+            router.runtime_state.ui_surfaces().note_prompt_origin(
+                &response_command,
+                &follow_request,
+                accepted,
+            );
+        }
         if let (Some(grant_id), Ok(response)) =
             (response_command.external_grant_id(), &mut response)
         {

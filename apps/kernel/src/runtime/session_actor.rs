@@ -29,6 +29,7 @@ impl SessionActor {
                 | LocalDaemonRequest::ArchiveProject(_)
                 | LocalDaemonRequest::DeleteProject(_)
                 | LocalDaemonRequest::RestoreProject(_)
+                | LocalDaemonRequest::RestoreSession(_)
                 | LocalDaemonRequest::AttachToSession(_)
                 | LocalDaemonRequest::DetachFromSession(_)
                 | LocalDaemonRequest::FocusAgent(_)

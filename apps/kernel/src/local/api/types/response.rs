@@ -169,6 +169,7 @@ pub enum LocalDaemonResponse {
     ProjectArchived { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
     ProjectDeleted { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
     ProjectRestored { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
+    SessionRestored { session: RuntimeSession, },
     SessionsListed { sessions: Vec<RuntimeSession>, },
     SessionResolved { session: RuntimeSession, },
     /// MP-08 / MP-09 / MP-10 / MP-11 A12: compact, home-owned control confirmation; local 1023 names it work.
@@ -244,6 +245,10 @@ pub enum LocalDaemonResponse {
     ClientCatalogRevisions { revisions: ClientCatalogRevisions, },
     ClientCatalogSnapshot { snapshot: ClientCatalogSnapshot, },
     KernelResourcesWatched { refused: Vec<KernelResourceRefusal>, },
+    UiSurfaceRegistered { surface_id: String, },
+    UiStateUpdated { revision: u64, },
+    UiActionAnswered { call_id: String, },
+    UiSurfaceUnregistered { surface_id: String, },
     ProviderCommandCatalogs { catalogs: BTreeMap<String, ProviderCommandCatalog>, },
     McpServerInstalled { mcp: CharioxMcpServerConfig, path: PathBuf, },
     McpServerUpdated { mcp: CharioxMcpServerConfig, path: PathBuf, },
