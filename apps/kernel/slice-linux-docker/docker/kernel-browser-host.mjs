@@ -28,7 +28,7 @@ import { hostErrorLabel, hostFailureMessage } from './kernel-browser-error-label
 // The kernel's daemon log carries the lines of the controller's stderr that start with this prefix (fixed labels only).
 const LAUNCH_FAILURES_BEFORE_REBUILD = 3;
 const lifecycleLog = text => process.stderr.write(`CHARIOX-LOG ${text}\n`);
-import { BrowserCdpClient, isTrustedStaleReferenceError } from "./browser-controller-cdp.mjs";
+import { BrowserCdpClient, isTrustedStaleReferenceError, publicBrowserCaptureFailure } from "./browser-controller-cdp.mjs";
 import { BrowserControllerStdioServer, handleBrowserControllerRequest } from "./browser-controller.mjs";
 import { NativeAccessibility } from './native-accessibility.mjs';
 import { NativeComputer } from './native-computer.mjs';
@@ -1788,6 +1788,8 @@ export class KernelBrowserHost {
       if (error instanceof AgentToolRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       const uploadFailure = request.params?.input?.kind === 'upload' ? publicUploadFailure(error) : null;
       if (uploadFailure) return { id: request.id, ok: false, error: uploadFailure };
+      const captureFailure = request.method === 'host.secret' && request.params?.op === 'capture' ? publicBrowserCaptureFailure(error) : null;
+      if (captureFailure) return { id: request.id, ok: false, error: captureFailure };
       if (isTrustedStaleReferenceError(error)) return {id:request.id,ok:false,error:{code:"user_domain_stale_reference",message:"User-domain request refused"}};
       // A cancelled request that may have dispatched input stops the browser (no held keys/buttons). A
       // cancelled read-only observation (a viewer's credit on a huge page) must not stop every Tab (MP-08/MP-10).
