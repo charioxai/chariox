@@ -236,15 +236,13 @@ fn mmcli_json_parsers_handle_realistic_oneplus6_sdm845_outputs() {
                 "direction": "incoming",
                 "state": "ringing-in",
                 "state-reason": "incoming-new",
-                "multiparty": "no"
+                "multiparty": "no",
+                "audio-port": "pcm"
             },
-            "audio": {
-                "port": "pcm",
-                "format": {
-                    "encoding": "pcm",
-                    "resolution": "s16le",
-                    "rate": "16000"
-                }
+            "audio-format": {
+                "encoding": "pcm",
+                "resolution": "s16le",
+                "rate": "16000"
             }
         }
     }"#;
@@ -552,4 +550,123 @@ fn pipewire_bridge_defaults_and_missing_binary_error_handling() {
         .expect_err("missing pw-play must fail cleanly");
     assert!(error.to_string().contains("PipeWire"));
     assert!(!broken.is_bridged("1"));
+}
+
+#[test]
+fn ask_owner_mode_asks_owner_for_withheld_or_non_e164_caller_ids() {
+    let policy = CallPolicy {
+        inbound_mode: InboundCallMode::AskOwner,
+        blocked_numbers: vec!["+19005550199".to_string()],
+        ..CallPolicy::default()
+    };
+    assert!(matches!(
+        policy.evaluate_inbound("", 12 * 60),
+        InboundDecision::AskOwner { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate_inbound("Private", 12 * 60),
+        InboundDecision::AskOwner { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate_inbound("+19005550199", 12 * 60),
+        InboundDecision::Decline { .. }
+    ));
+
+    // RejectAll and AutoAnswerAllowed still decline withheld callers.
+    assert!(matches!(
+        CallPolicy::default().evaluate_inbound("", 12 * 60),
+        InboundDecision::Decline { .. }
+    ));
+}
+
+#[tokio::test]
+async fn hangup_failure_or_mismatched_modem_preserves_active_call_and_bridge() {
+    struct FlakyHangupBackend {
+        inner: Arc<MockModemBackend>,
+        fail_hangup: std::sync::atomic::AtomicBool,
+    }
+    impl ModemBackend for FlakyHangupBackend {
+        fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>> {
+            self.inner.list_modems()
+        }
+        fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<CallRecord>> {
+            self.inner.list_calls(modem_id)
+        }
+        fn create_and_start_call(
+            &self,
+            modem_id: &str,
+            number: &str,
+        ) -> ModemFuture<'_, CallRecord> {
+            self.inner.create_and_start_call(modem_id, number)
+        }
+        fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, CallRecord> {
+            self.inner.accept_call(modem_id, call_id)
+        }
+        fn hangup_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+            let modem_id = modem_id.to_string();
+            let call_id = call_id.to_string();
+            let fail = self.fail_hangup.load(std::sync::atomic::Ordering::SeqCst);
+            let inner = Arc::clone(&self.inner);
+            Box::pin(async move {
+                if fail {
+                    return Err(super::refuse(
+                        "calls_modem_unavailable",
+                        "temporary modem timeout",
+                        true,
+                    ));
+                }
+                inner.hangup_call(&modem_id, &call_id).await
+            })
+        }
+        fn send_dtmf(&self, modem_id: &str, call_id: &str, tones: &str) -> ModemFuture<'_, ()> {
+            self.inner.send_dtmf(modem_id, call_id, tones)
+        }
+    }
+
+    let tmp = crate::test_support::TestTempDir::new("calls-hangup-keep");
+    let inner = Arc::new(MockModemBackend::new());
+    let backend = Arc::new(FlakyHangupBackend {
+        inner: Arc::clone(&inner),
+        fail_hangup: std::sync::atomic::AtomicBool::new(true),
+    });
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service = CallService::with_parts(
+        tmp.path().to_path_buf(),
+        Arc::clone(&backend) as Arc<dyn ModemBackend>,
+        Arc::clone(&bridge) as Arc<dyn CallAudioBridge>,
+    );
+    let incoming = inner
+        .simulate_incoming_call("0", "+14155550101")
+        .expect("simulate incoming");
+    let (answered, _) = service
+        .answer_call("0", &incoming.id)
+        .await
+        .expect("answer call");
+    assert_eq!(service.active_calls().len(), 1);
+    assert!(bridge.is_bridged(&answered.id));
+
+    // Transient hangup failure must preserve active_calls and bridge so retry/max_duration still works!
+    let err = service
+        .hangup_call("0", &answered.id)
+        .await
+        .expect_err("transient failure must propagate");
+    assert!(err.to_string().contains("temporary modem timeout"));
+    assert_eq!(service.active_calls().len(), 1);
+    assert!(bridge.is_bridged(&answered.id));
+
+    // Mismatched modem_id ("1") must NOT tear down modem "0"'s call or bridge!
+    backend
+        .fail_hangup
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(service.hangup_call("1", &answered.id).await.is_err());
+    assert_eq!(service.active_calls().len(), 1);
+    assert!(bridge.is_bridged(&answered.id));
+
+    // Retry on real modem "0" succeeds and cleanly removes active call and bridge.
+    service
+        .hangup_call("0", &answered.id)
+        .await
+        .expect("retry hangup succeeds");
+    assert!(service.active_calls().is_empty());
+    assert!(!bridge.is_bridged(&answered.id));
 }
