@@ -439,16 +439,10 @@ impl DaemonApp {
             .agent_instance_id()
             .filter(|_| run.turn_substitute().is_none())
         {
-            self.agents.set_agent_runtime_profile_durably(
+            self.agents.sync_agent_profile_from_launched_run_durably(
                 &self.durable_state,
                 agent_id,
-                run.provider(),
-                Some(run.model().to_string()),
-                run.variant().map(str::to_string),
-                Some(crate::account_profile::provider_account_selection_for_run(&run).to_string()),
-                run.resume_state().clone(),
-                Some(run.id()),
-                None,
+                &run,
             )?;
             if !self
                 .prompt_state_owner
@@ -644,19 +638,10 @@ impl DaemonApp {
                 .agent_instance_id()
                 .filter(|_| run.turn_substitute().is_none())
             {
-                self.agents.set_agent_runtime_profile_durably(
+                self.agents.sync_agent_profile_from_launched_run_durably(
                     &self.durable_state,
                     agent_id,
-                    run.provider(),
-                    Some(run.model().to_string()),
-                    run.variant().map(str::to_string),
-                    Some(
-                        crate::account_profile::provider_account_selection_for_run(&run)
-                            .to_string(),
-                    ),
-                    run.resume_state().clone(),
-                    Some(run.id()),
-                    None,
+                    &run,
                 )?;
             }
             self.update_provider_run_projection(run.clone());

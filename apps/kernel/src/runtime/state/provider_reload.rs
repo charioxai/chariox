@@ -303,13 +303,18 @@ impl KernelRuntimeState {
                 return Ok(ProviderReloadOutcome::Unaffected);
             }
             let config = owned.config_projection.snapshot();
-            let durable_resume_state = owned
-                .agent_store
-                .get_agent(agent_id)?
-                .provider_resume_state()
-                .clone();
+            let agent = owned.agent_store.get_agent(agent_id)?;
+            let durable_resume_state = agent.provider_resume_state().clone();
             let mut launch_request =
                 policy_reload_launch_request(&run, agent_id, durable_resume_state);
+            if launch_request.variant.is_none()
+                && crate::provider::canonical_provider_family(run.provider())
+                    .unwrap_or(run.provider())
+                    == crate::provider::canonical_provider_family(agent.provider())
+                        .unwrap_or(agent.provider())
+            {
+                launch_request = launch_request.with_variant(agent.effort().map(str::to_string));
+            }
             launch_request = launch_request.with_workspace_live_sync_mode(
                 crate::provider::provider_workspace_live_sync_mode_for_session(
                     run.provider(),
