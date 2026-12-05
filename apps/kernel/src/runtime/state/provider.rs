@@ -426,8 +426,13 @@ impl KernelRuntimeOwnedState {
             &self.provider_process_tracking,
             &run,
         );
-        self.session_store
-            .set_active_provider_run(run.session_id(), Some(run.id().to_string()))?;
+        self.session_store.publish_launched_provider_run(
+            run.session_id(),
+            run.id(),
+            Some(run.id()),
+            &started.older_launches,
+            started.focus_generation,
+        )?;
         let _ = self.session_snapshot(run.session_id())?;
         crate::logging::info_with_fields(
             "daemon.app",

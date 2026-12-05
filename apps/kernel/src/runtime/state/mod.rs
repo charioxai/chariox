@@ -399,6 +399,7 @@ struct KernelRuntimeOwnedState {
             BTreeMap<String, crate::provider::ProviderCredentialEnvironment>,
         >,
     >,
+    pending_provider_launch_focus_generations: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     trigger_resend_claims: agent_trigger_runtime_state::TriggerResendClaims,
     workflow_provider_launch_lock: Arc<std::sync::Mutex<()>>,
     workflow_instance_provision_lock: Arc<std::sync::Mutex<()>>,
@@ -1395,6 +1396,9 @@ impl KernelRuntimeState {
                 room_setup,
                 provider_catalog_projection,
                 pending_provider_launch_credentials: Arc::new(std::sync::Mutex::new(
+                    BTreeMap::new(),
+                )),
+                pending_provider_launch_focus_generations: Arc::new(std::sync::Mutex::new(
                     BTreeMap::new(),
                 )),
                 trigger_resend_claims: Default::default(),
