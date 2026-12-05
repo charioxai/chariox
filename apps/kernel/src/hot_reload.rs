@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::room_terminal::{RoomTerminalService, TerminalHandover};
 use crate::runtime::kernel_wedge_watchdog::Hold;
-use crate::runtime::state::JobHandover;
+use crate::runtime::state::{JobHandover, WaitingToolCallHandover};
 
 mod job_state_file;
 mod read;
@@ -84,6 +84,10 @@ struct Handover {
     // Handed-over processes whose stop failed, each with the tree recorded for it: the next
     // program keeps stopping them and never adopts one (`RETIRING`).
     retiring: Vec<ProviderHandover>,
+    // Row 692: waiting blocking card calls (`request_popup`, blocking secret cards, action cards)
+    // keep their open MCP HTTP/1.1 connection alive across `exec` so the person's answer reaches
+    // the waiting agent after the reload.
+    waiting_tool_calls: Vec<WaitingToolCallHandover>,
     // A pipe holding the providers' launch credentials: they stay in memory.
     credentials_fd: Option<i32>,
     // A memory file holding the unlocked Vault keys, so a program update does
@@ -109,6 +113,7 @@ impl Handover {
             agent_covered: AgentCovered::new(),
             leases: Vec::new(),
             retiring: Vec::new(),
+            waiting_tool_calls: Vec::new(),
             credentials_fd: None,
             vault_fd: None,
             listeners: lock(&LISTENERS).clone(),
@@ -128,6 +133,11 @@ impl Handover {
                     .flat_map(|watched| watched.fds().iter().copied()),
             )
             .chain(self.local_jobs.iter().flat_map(JobHandover::fds))
+            .chain(
+                self.waiting_tool_calls
+                    .iter()
+                    .map(WaitingToolCallHandover::socket_fd),
+            )
             .chain(self.credentials_fd)
             .chain(self.vault_fd)
             .chain(self.listeners.values().copied())
@@ -407,6 +417,7 @@ static RECEIVED_USER_DOMAIN: Mutex<Option<crate::runtime::kernel_browser_host::L
 static RECEIVED_REVOKED_REACH_RUNS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static RECEIVED_AGENT_COVERED: Mutex<AgentCovered> = Mutex::new(BTreeMap::new());
 static RECEIVED_LEASES: Mutex<Vec<crate::app::LeaseHandover>> = Mutex::new(Vec::new());
+static RECEIVED_WAITING_TOOL_CALLS: Mutex<Vec<WaitingToolCallHandover>> = Mutex::new(Vec::new());
 
 type AgentCovered = BTreeMap<String, Vec<crate::runtime::kernel_access::process::ProcessIdentity>>;
 // The handed-over runs' tool identities, from the handover until a recovered prompt claims the run:
@@ -511,6 +522,9 @@ pub fn receive() {
     for fd in handover.local_jobs.iter().flat_map(JobHandover::fds) {
         set_close_on_exec(fd, true);
     }
+    for call in &handover.waiting_tool_calls {
+        set_close_on_exec(call.socket_fd(), true);
+    }
     let mut handover = handover;
     if let Some(fd) = handover.credentials_fd {
         receive_credentials(fd, &mut handover.providers);
@@ -529,6 +543,7 @@ pub fn receive() {
     *lock(&RECEIVED_PENDING_ENDS) = std::mem::take(&mut handover.pending_ends);
     *lock(&RECEIVED_WATCHED) = std::mem::take(&mut handover.watched);
     *lock(&RECEIVED_JOB_READERS) = std::mem::take(&mut handover.local_jobs);
+    *lock(&RECEIVED_WAITING_TOOL_CALLS) = std::mem::take(&mut handover.waiting_tool_calls);
     note_for_log(
         false,
         "kernel program replaced in place",
@@ -1266,6 +1281,16 @@ fn hand_over_unclaimed_providers(handover: &mut Handover) {
     }
 }
 
+/// Whether `run_id` belongs to a handed-over provider run of `agent_id` in `session_id` that is
+/// still awaiting restart-recovery claim or adoption.
+pub(crate) fn is_handed_over_run_for_agent(run_id: &str, session_id: &str, agent_id: &str) -> bool {
+    lock(&RECEIVED_PROVIDERS).iter().any(|p| {
+        p.run_id == run_id && p.session_id == session_id && p.agent_id.as_deref() == Some(agent_id)
+    }) || lock(&UNCLAIMED_RUNS).get(run_id).is_some_and(|run| {
+        run.session_id() == session_id && run.agent_instance_id() == Some(agent_id)
+    }) || lock(&ADOPTING).contains_key(run_id)
+}
+
 /// Ends handed-over turns no recovered prompt claimed, as a restart would have, and stops the
 /// retiring processes once more. A restored lease keeps its run for the agent's next turn.
 pub(crate) fn end_unclaimed_providers() {
@@ -1432,7 +1457,10 @@ pub(crate) struct PreparedForTests;
 impl PreparedForTests {
     pub(crate) fn new() -> Self {
         *lock(&PREPARED) = Some(Prepared {
-            handover: Handover::default(),
+            handover: Handover {
+                format: HANDOVER_FORMAT,
+                ..Handover::default()
+            },
             masters: Vec::new(),
             watched_resources: Vec::new(),
             kernel: None,
@@ -1609,6 +1637,68 @@ pub(crate) fn hand_over_user_domain(access: crate::runtime::kernel_browser_host:
     if let Some(prepared) = lock(&PREPARED).as_mut() {
         prepared.handover.user_domain = access;
     }
+}
+
+/// Keeps a waiting blocking card call and its open MCP TCP socket until `exec`.
+pub(crate) fn hand_over_waiting_tool_call(call: WaitingToolCallHandover, socket: OwnedFd) -> bool {
+    let mut prepared = lock(&PREPARED);
+    let Some(prepared) = prepared.as_mut() else {
+        return false;
+    };
+    prepared.handover.waiting_tool_calls.push(call);
+    prepared.masters.push(socket);
+    true
+}
+
+/// Whether `interaction_id` is currently held in an outgoing or received hot-reload handover.
+pub(crate) fn is_handed_over_interaction(interaction_id: &str) -> bool {
+    lock(&PREPARED).as_ref().is_some_and(|prepared| {
+        prepared
+            .handover
+            .waiting_tool_calls
+            .iter()
+            .any(|call| call.interaction_id == interaction_id)
+    }) || lock(&RECEIVED_WAITING_TOOL_CALLS)
+        .iter()
+        .any(|call| call.interaction_id == interaction_id)
+}
+
+/// Takes the waiting blocking card calls handed over by the previous kernel program, once.
+pub(crate) fn take_waiting_tool_calls() -> Vec<WaitingToolCallHandover> {
+    std::mem::take(&mut *lock(&RECEIVED_WAITING_TOOL_CALLS))
+}
+
+#[cfg(test)]
+pub(crate) fn roundtrip_waiting_tool_calls_for_tests() -> usize {
+    use std::os::fd::IntoRawFd as _;
+
+    let mut prepared = lock(&PREPARED);
+    let Some(prepared) = prepared.as_mut() else {
+        return 0;
+    };
+    let body = serde_json::to_vec(&prepared.handover).expect("handover serializes");
+    let ReadHandover {
+        handover,
+        unreadable,
+    } = read_handover(&body).expect("handover deserializes");
+    assert!(unreadable.is_empty(), "handover parts readable");
+    let count = handover.waiting_tool_calls.len();
+    // Transfer socket fd ownership from `prepared.masters` to `RECEIVED_WAITING_TOOL_CALLS`
+    // (mirroring `exec` keeping inherited descriptors open for the successor process).
+    let waiting_fds: std::collections::BTreeSet<i32> = handover
+        .waiting_tool_calls
+        .iter()
+        .map(WaitingToolCallHandover::socket_fd)
+        .collect();
+    let masters = std::mem::take(&mut prepared.masters);
+    for fd in masters {
+        if waiting_fds.contains(&fd.as_raw_fd()) {
+            let _ = fd.into_raw_fd();
+        }
+    }
+    prepared.handover.waiting_tool_calls.clear();
+    *lock(&RECEIVED_WAITING_TOOL_CALLS) = handover.waiting_tool_calls;
+    count
 }
 
 /// Keeps the owner's gateway revocations of live provider runs for the next program.

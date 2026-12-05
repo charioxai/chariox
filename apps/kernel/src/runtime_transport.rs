@@ -821,6 +821,8 @@ where
     );
     let launch_admission_task =
         tokio::spawn(async move { launch_admission_state.run_provider_turn_admission().await });
+    #[cfg(unix)]
+    router.adopt_handed_over_waiting_tool_calls();
     let _restart_recovery_task = router.runtime_state().spawn_durable_restart_recovery();
     router.runtime_state().resume_file_transfers();
     let wake_state = router.runtime_state();

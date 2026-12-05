@@ -156,6 +156,7 @@ impl KernelRuntimeState {
                     state: self.clone(),
                     session_id: session_id.to_string(),
                     interaction_id: id.clone(),
+                    handed_over: None,
                 });
                 receiver
             }

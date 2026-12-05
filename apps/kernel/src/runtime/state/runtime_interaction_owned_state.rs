@@ -18,6 +18,12 @@ mod user_domain;
 pub(crate) const INTERACTION_ALREADY_PENDING: &str =
     "Interaction subject or identity is already pending";
 
+/// Row 692: outcome when a waiting card is interrupted by a kernel restart (never `timed_out`,
+/// which is reserved for the person not answering before the card's deadline).
+pub(in crate::runtime) const RESTART_INTERRUPTED_STATUS: &str = "interrupted_by_restart";
+pub(in crate::runtime) const RESTART_INTERRUPTED_MESSAGE: &str =
+    "The card was interrupted by a restart: raise it again.";
+
 /// Whether registering an interaction was refused only until a pending one is
 /// answered.
 pub(crate) fn interaction_waits(error: &DaemonError) -> bool {

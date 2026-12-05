@@ -552,42 +552,81 @@ impl KernelRuntimeState {
                 }),
             });
         }
+        let card_type = if interaction.view().is_some() {
+            "popup_browser_region"
+        } else {
+            "Question"
+        };
+        let (waiting_reg, handed_over) = super::super::WaitingToolCallRegistration::capture(
+            super::super::WaitingToolCallKind::Popup {
+                replaced: replaced.clone(),
+            },
+            card_type,
+            timeout_sec,
+        );
         let resolution_rx = self
-            .create_runtime_interaction(
-                if interaction.view().is_some() {
-                    crate::runtime::state::InteractionSurface::named("popup_browser_region")
-                } else {
-                    crate::runtime::state::InteractionSurface::named("Question")
-                },
+            .create_runtime_interaction_with_handover(
+                crate::runtime::state::InteractionSurface::named(card_type),
                 &session_id,
                 interaction,
+                waiting_reg,
             )
             .await?;
         // The card is only answerable while this tool call waits: when the
         // provider gives up on the call, withdraw it instead of leaving a dead card.
+        // A hot reload disarms this guard so the successor kernel keeps the card open.
         let _close = super::super::runtime_vault_unlock_state::CloseInteractionOnDrop {
             state: self.clone(),
             session_id: session_id.clone(),
             interaction_id: interaction_id.clone(),
+            handed_over: Some(Arc::clone(&handed_over)),
         };
         self.resume_browser_region_cards();
         if let Some(timeout_sec) = timeout_sec {
             let state = self.clone();
             let timeout_session_id = session_id.clone();
             let timeout_interaction_id = interaction_id.clone();
+            let timeout_handed_over = Arc::clone(&handed_over);
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(timeout_sec)).await;
+                if timeout_handed_over.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 let _ = state
                     .timeout_runtime_interaction(&timeout_session_id, &timeout_interaction_id)
                     .await;
             });
         }
-        let resolution = resolution_rx
-            .await
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "runtime_tool_request_popup",
-                message: format!("popup interaction dropped before resolution: {error}"),
-            })?;
+        let resolution = match resolution_rx.await {
+            Ok(resolution) => resolution,
+            Err(_) if handed_over.load(std::sync::atomic::Ordering::SeqCst) => {
+                // Handed over across `SIGUSR2`: keep the HTTP handler suspended until `mcp_task`
+                // drops it so hyper writes nothing on the inherited socket.
+                return std::future::pending().await;
+            }
+            Err(_)
+                if self
+                    .owned
+                    .kernel_stopping
+                    .load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                PendingInteractionResolution {
+                    status:
+                        super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_STATUS,
+                    choice_id: None,
+                    reply: Some(
+                        super::super::runtime_interaction_owned_state::RESTART_INTERRUPTED_MESSAGE
+                            .into(),
+                    ),
+                }
+            }
+            Err(error) => {
+                return Err(DaemonError::LocalTransport {
+                    operation: "runtime_tool_request_popup",
+                    message: format!("popup interaction dropped before resolution: {error}"),
+                });
+            }
+        };
         let mut payload = serde_json::json!({
             "interaction_id": interaction_id,
             "status": popup_status(resolution.status, resolution.choice_id.as_deref()),

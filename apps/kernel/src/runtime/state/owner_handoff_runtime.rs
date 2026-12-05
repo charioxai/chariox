@@ -394,8 +394,16 @@ impl KernelRuntimeState {
         let room = session_id.to_owned();
         tokio::spawn(async move {
             // A claimed answer drops the responder; only a kernel timeout or
-            // withdrawal resolves it.
+            // withdrawal resolves it. Never settle as expired while the kernel is stopping
+            // (a hot reload or cold restart lets `reconcile_handoff` re-arm the card).
             if let Ok(resolution) = receiver.await {
+                if state
+                    .owned
+                    .kernel_stopping
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
                 let reason = (resolution.status == "timed_out").then_some("timeout");
                 let result = outcome(
                     &RuntimeHandoff::interaction_id(&handoff.obligation_id),

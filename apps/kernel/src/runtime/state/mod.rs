@@ -831,7 +831,12 @@ mod vault_carry_hold;
 mod vault_creation;
 pub(crate) mod vault_unlock_request;
 mod vault_unlock_requests;
+mod waiting_tool_call_handover;
 pub(crate) use slice_runtime_state::SliceAgentRelaunchManifest;
+#[cfg(unix)]
+pub(crate) use waiting_tool_call_handover::WaitingToolCallHandover;
+pub(in crate::runtime::state) use waiting_tool_call_handover::WaitingToolCallRegistration;
+pub(crate) use waiting_tool_call_handover::{ActionCardRunner, WaitingToolCallKind};
 mod kernel_browser_audience;
 mod kernel_browser_command_error;
 mod kernel_browser_downloads;
