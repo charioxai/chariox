@@ -2165,3 +2165,52 @@ fn a_stored_session_needs_a_non_empty_project_id() {
     assert!(serde_json::from_value::<RuntimeSession>(missing).is_err());
     assert!(serde_json::from_value::<RuntimeSession>(empty).is_err());
 }
+
+#[test]
+fn resolve_session_ref_for_delete_resolves_live_hidden_session_by_exact_id_only() {
+    let mut service = SessionService::new(&test_config());
+    let visible = service
+        .create_session(CreateSessionRequest::new("workspace-1", "worktree-1").with_alias("main"))
+        .expect("visible session should be created");
+    let hidden = service
+        .create_session(
+            CreateSessionRequest::new("workspace-1", "worktree-2")
+                .with_hidden(true)
+                .with_alias("hidden-live"),
+        )
+        .expect("hidden session should be created");
+
+    assert!(matches!(
+        service.resolve_session_ref(hidden.id(), Some("workspace-1")),
+        Err(DaemonError::SessionNotFound { .. })
+    ));
+    assert!(matches!(
+        service.resolve_session_ref_for_delete("hidden-live", Some("workspace-1")),
+        Err(DaemonError::SessionNotFound { .. })
+    ));
+    assert!(matches!(
+        service.resolve_session_ref_for_delete(&hidden.id()[..14], Some("workspace-1")),
+        Err(DaemonError::SessionNotFound { .. })
+    ));
+
+    let resolved = service
+        .resolve_session_ref_for_delete(&format!("  {}  ", hidden.id().to_uppercase()), None)
+        .expect("live hidden session should resolve for delete by exact id");
+    assert_eq!(resolved.id(), hidden.id());
+    assert!(resolved.is_hidden());
+    assert_ne!(resolved.status(), SessionStatus::Ended);
+
+    let visible_resolved = service
+        .resolve_session_ref_for_delete("main", Some("workspace-1"))
+        .expect("visible session should still resolve by alias");
+    assert_eq!(visible_resolved.id(), visible.id());
+
+    assert!(matches!(
+        service.resolve_session_ref_for_delete("nonexistent-id", None),
+        Err(DaemonError::SessionNotFound { .. })
+    ));
+    assert!(matches!(
+        service.resolve_session_ref_for_delete("   ", None),
+        Err(DaemonError::SessionNotFound { .. })
+    ));
+}

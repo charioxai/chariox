@@ -1197,6 +1197,9 @@ impl KernelRuntimeState {
         }
         self.stop_managed_environment_for_session_lifecycle(&session_id)
             .await;
+        for agent in owned.agent_store.get_session_agents(&session_id) {
+            self.forget_agent_grants(agent.id());
+        }
         let worker_agents = self.agents_leased_to_workers(&session_id);
         let (session, terminated_run_ids, removed_project) =
             owned.delete_session(session_before_delete)?;
@@ -1211,6 +1214,7 @@ impl KernelRuntimeState {
         );
         owned.clear_session_prompt_runtime_state(&session_id);
         owned.remove_session_projection_after_durable_mutation(&session_id);
+        owned.terminal_stream.remove_session(&session_id);
         let notification_availability = self.sync_agent_notification_trigger_availability();
         // MP-08/MP-10/MP-11: after commit, upgrade retirement to a worker wipe.
         // A missed write is reconstructed from the orphaned slice on start/reconnect.
