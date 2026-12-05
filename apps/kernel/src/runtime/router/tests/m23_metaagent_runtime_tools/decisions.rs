@@ -597,3 +597,200 @@ async fn cross_room_settled_and_authority_drop() {
         "xroom-drop-user must no longer be held by a: {a_inbox_after}"
     );
 }
+
+#[test]
+fn cross_room_held_async_popup_answer_schedules_immediate_wake_delivery() {
+    run_large_stack_async_test(
+        "decision-commands-cross-room-async-popup-wake",
+        cross_room_async_popup_wake,
+    );
+}
+
+async fn cross_room_async_popup_wake() {
+    let world = world("decision-commands-cross-room-async-popup-wake").await;
+    world
+        .app
+        .lock()
+        .await
+        .agents()
+        .update_agent_config(
+            &world.ids["b"],
+            None,
+            Some(Some(AgentPermissionLevel::Yolo)),
+            None,
+            None,
+        )
+        .unwrap();
+    let parent_b = world
+        .app
+        .lock()
+        .await
+        .agents()
+        .get_agent(&world.ids["b"])
+        .unwrap();
+    let xchild = world
+        .router
+        .runtime_state
+        .spawn_agent(
+            CreateAgentRequest::new(&world.other_room, "dev-stub")
+                .with_alias("xchild")
+                .with_parent(&parent_b),
+        )
+        .await
+        .unwrap()
+        .id()
+        .to_owned();
+    let xchild_token = launch(&world.app, &world.other_room, &xchild).await;
+    let (owner, prompt_id, run_id) = {
+        let mut app = world.app.lock().await;
+        crate::test_support::admit_room_test_turn(&mut app, &world.other_room, &xchild);
+        let session = app.sessions().get_session(&world.other_room).unwrap();
+        let prompt_id = session
+            .active_prompt_for_agent(&xchild)
+            .unwrap()
+            .id()
+            .to_owned();
+        let run_id = app
+            .providers()
+            .get_run_for_agent(&world.other_room, &xchild)
+            .unwrap()
+            .id()
+            .to_owned();
+        (session.owner_user_id().to_owned(), prompt_id, run_id)
+    };
+    let store = world.router.runtime_state.durable_state_store();
+    store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+            owner,
+            room: world.other_room.clone(),
+            agent: xchild.clone(),
+            prompt: prompt_id.clone(),
+            run: Some(run_id),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let task = store
+        .agent_turn_task(&world.other_room, &xchild, &prompt_id)
+        .unwrap()
+        .expect("started child task");
+
+    // Cross-room child asks an async request_popup(wait: false) and yields on it.
+    let popup = world
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            &xchild_token,
+            crate::transport::runtime_tools::REQUEST_POPUP_TOOL,
+            serde_json::json!({
+                "wait": false,
+                "message": "Ship release now?",
+                "choices": [
+                    {"id": "yes", "label": "Yes", "reply": "Ship it."},
+                    {"id": "no", "label": "No", "reply": "Wait."}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(popup.ok, "{popup:?}");
+    let interaction_id = popup.payload["interaction_id"].as_str().unwrap().to_owned();
+    let registration_id = popup.payload["registration_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let yielded = world
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            &xchild_token,
+            "chariox.events.yield",
+            serde_json::json!({
+                "work_id": task.task_id,
+                "origin_prompt_id": prompt_id,
+                "registration_ids": [registration_id],
+                "inbox_cursor": 0,
+                "reason": "Waiting for parent decision",
+                "deadline_ms": crate::session::unix_epoch_ms() + 600_000,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(yielded.ok, "{yielded:?}");
+    world
+        .router
+        .runtime_state
+        .end_agent_turn_for_tests(&world.other_room, &xchild, false)
+        .await
+        .unwrap();
+
+    // Parent b in world.room holds the cross-room question and answers it via guided --room.
+    let inbox = world
+        .router
+        .runtime_state
+        .read_agent_inbox(&world.room, &world.ids["b"], None, &serde_json::json!({}))
+        .unwrap();
+    let row = inbox["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| {
+            event["kind"] == "child_decision"
+                && event["payload"]["interaction_id"] == interaction_id
+        })
+        .unwrap_or_else(|| panic!("missing child_decision {interaction_id}: {inbox}"));
+    assert_eq!(row["payload"]["room_id"], world.other_room);
+    assert!(
+        row["guidance"].as_str().unwrap().contains(&format!(
+            "agent answer {interaction_id} <choice|text> --room {}",
+            world.other_room
+        )),
+        "{row}"
+    );
+
+    let answered = room_command(
+        &world,
+        "b",
+        &format!(
+            "agent answer {interaction_id} yes --room {}",
+            world.other_room
+        ),
+    )
+    .await;
+    assert!(answered.ok, "{answered:?}");
+    assert_eq!(answered.payload["response"]["status"], "answered");
+
+    // Immediate wake delivery must fire without waiting for the 30s reconciliation sweep.
+    let mut delivered = false;
+    for _ in 0..40 {
+        let wake = store.agent_wake(&interaction_id).unwrap().unwrap();
+        let receipt = store
+            .agent_inbox(&world.other_room, &xchild, 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.source_id == interaction_id);
+        if wake.last_delivered_at_ms.is_some()
+            || receipt
+                .as_ref()
+                .is_some_and(|event| event.state != "pending")
+        {
+            delivered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        delivered,
+        "answering a cross-room held async request_popup(wait: false) must schedule immediate wake delivery"
+    );
+    let receipt = store
+        .agent_inbox(&world.other_room, &xchild, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.source_id == interaction_id)
+        .expect("question answer receipt recorded in child inbox");
+    assert_ne!(
+        receipt.state, "pending",
+        "child wake receipt must be delivered immediately: {receipt:?}"
+    );
+    assert_eq!(receipt.payload["public_answer"]["choice_id"], "yes");
+    assert_eq!(receipt.payload["public_answer"]["reply"], "Ship it.");
+}

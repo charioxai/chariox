@@ -1128,6 +1128,7 @@ impl KernelRuntimeState {
                         child: &child,
                     }),
                 );
+                self.schedule_question_answer_delivery(interaction_id)?;
                 Ok(ChildDecisionStatus::Answered)
             }
             Err(error) => match error.to_string() {
