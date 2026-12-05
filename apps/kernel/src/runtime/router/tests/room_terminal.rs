@@ -1190,3 +1190,241 @@ fn start_now_runs_memory_held_exec_open_job_through_run_command() {
         .unwrap();
     });
 }
+
+#[test]
+fn direct_immediate_and_enveloped_exec_open_job_through_run_command() {
+    run("direct-and-enveloped-exec-open-job", || async {
+        use crate::local::{JobNeeds, RunCommandOperation as Op, RunCommandResult as Res};
+        use crate::room_exec::{ExecOutcome, ExecState, ExecStream};
+        use base64::Engine as _;
+
+        let worktree = crate::test_support::TestWorktree::new("direct_enveloped_exec_open_job");
+        let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon boots");
+        let room = app
+            .sessions_mut()
+            .create_session(worktree.session_request())
+            .expect("room creates")
+            .id()
+            .to_string();
+        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+
+        // 1) Direct non-queued ExecOpenJob polled ONLY via ExecList finishes without ExecRead/ExecStdinClose.
+        let Res::ExecOpened { exec_id: direct_id } = command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecOpenJob {
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "echo direct-immediate-523".into(),
+                ],
+                needs: JobNeeds {
+                    memory_gib: Some(1),
+                    cpus: None,
+                },
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected exec_opened");
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let Res::ExecListed { execs } =
+                    command_request(&router, DEFAULT_LOCAL_USER_ID, &room, Op::ExecList)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("expected exec_listed");
+                };
+                if execs
+                    .iter()
+                    .any(|exec| exec.exec_id == direct_id && exec.state == ExecState::Finished)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("direct immediate exec_open_job must finish without ExecRead or ExecStdinClose");
+        let Res::ExecOutput { output } = command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecRead {
+                exec_id: direct_id.clone(),
+                after_cursor: 0,
+                wait_ms: 250,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected exec_output");
+        };
+        assert_eq!(output.outcome, Some(ExecOutcome::Exited { code: 0 }));
+        let stdout: Vec<u8> = output
+            .chunks
+            .into_iter()
+            .filter(|chunk| chunk.stream == ExecStream::Stdout)
+            .flat_map(|chunk| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(&chunk.data_base64)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(String::from_utf8_lossy(&stdout), "direct-immediate-523\n");
+        command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecClose { exec_id: direct_id },
+        )
+        .await
+        .unwrap();
+
+        // 2) Enveloped wire ExecOpenJob: ExecStartNow + ExecRead arrive before offset-0 ExecWrite.
+        let command = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf '%s:%s' \"$SELECTED_523\" \"$CHARIOX_AGENT_WAKE_ID\"".into(),
+        ];
+        let Res::ExecOpened { exec_id: env_id } = command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecOpenJob {
+                command: crate::jobs::wrap_command_for_wire(command.clone()),
+                needs: JobNeeds {
+                    memory_gib: Some(4096),
+                    cpus: None,
+                },
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected exec_opened");
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let Res::ExecListed { execs } =
+                    command_request(&router, DEFAULT_LOCAL_USER_ID, &room, Op::ExecList)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("expected exec_listed");
+                };
+                if execs.iter().any(|exec| {
+                    exec.exec_id == env_id
+                        && matches!(exec.state, ExecState::Queued { .. })
+                        && exec.command == command
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("enveloped exec_open_job with 4096 GiB must queue with unwrapped display command");
+        command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecStartNow {
+                exec_id: env_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecRead {
+                exec_id: env_id.clone(),
+                after_cursor: 0,
+                wait_ms: 50,
+            },
+        )
+        .await
+        .unwrap();
+        let envelope = serde_json::json!({
+            "argv": command,
+            "env": { "SELECTED_523": "wire-env" },
+            "job_id": "job-523-wire"
+        })
+        .to_string()
+            + "\n";
+        let Res::ExecInput { next_offset } = command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecWrite {
+                exec_id: env_id.clone(),
+                offset: 0,
+                data_base64: base64::engine::general_purpose::STANDARD.encode(envelope.as_bytes()),
+            },
+        )
+        .await
+        .expect("ExecStartNow and ExecRead must not close enveloped job stdin") else {
+            panic!("expected exec_input");
+        };
+        command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecStdinClose {
+                exec_id: env_id.clone(),
+                offset: next_offset,
+            },
+        )
+        .await
+        .unwrap();
+        let (stdout, outcome) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut cursor = 0;
+            let mut stdout = Vec::new();
+            loop {
+                let Res::ExecOutput { output } = command_request(
+                    &router,
+                    DEFAULT_LOCAL_USER_ID,
+                    &room,
+                    Op::ExecRead {
+                        exec_id: env_id.clone(),
+                        after_cursor: cursor,
+                        wait_ms: 250,
+                    },
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected exec_output");
+                };
+                cursor = output.next_cursor;
+                for chunk in output.chunks {
+                    if chunk.stream == ExecStream::Stdout {
+                        stdout.extend(
+                            base64::engine::general_purpose::STANDARD
+                                .decode(&chunk.data_base64)
+                                .unwrap(),
+                        );
+                    }
+                }
+                if let Some(outcome) = output.outcome {
+                    break (stdout, outcome);
+                }
+            }
+        })
+        .await
+        .expect("enveloped exec_open_job must complete with envelope env");
+        assert_eq!(outcome, ExecOutcome::Exited { code: 0 });
+        assert_eq!(String::from_utf8_lossy(&stdout), "wire-env:job-523-wire");
+        command_request(
+            &router,
+            DEFAULT_LOCAL_USER_ID,
+            &room,
+            Op::ExecClose { exec_id: env_id },
+        )
+        .await
+        .unwrap();
+    });
+}

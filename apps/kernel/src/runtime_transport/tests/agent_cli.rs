@@ -138,8 +138,11 @@ impl AgentCliKernel {
         let state = self.router.runtime_state();
         let execs = state.room_execs();
         let argv = vec!["/bin/sh".to_string(), "-c".into(), script.into()];
-        let exec_id = execs
-            .open_job_as(
+        let input = serde_json::json!({"argv": argv, "env": {}, "job_id": "job-agent-cli"})
+            .to_string()
+            + "\n";
+        execs
+            .open_enveloped_job_as(
                 &room.session_id,
                 &room.owner_user_id,
                 &room.workspace,
@@ -148,21 +151,9 @@ impl AgentCliKernel {
                 Some(state.clone()),
                 started_by.map(|(agent, _)| agent.to_string()),
                 started_by.map(|(_, run)| run.to_string()),
+                Some(input.into_bytes()),
             )
-            .unwrap();
-        let input = serde_json::json!({"argv": argv, "env": {}, "job_id": "job-agent-cli"})
-            .to_string()
-            + "\n";
-        let next = execs
-            .write(
-                &room.session_id,
-                &exec_id,
-                0,
-                &base64::engine::general_purpose::STANDARD.encode(input),
-            )
-            .unwrap();
-        execs.close_stdin(&room.session_id, &exec_id, next).unwrap();
-        exec_id
+            .unwrap()
     }
 
     /// What the job printed before `JOB_ENV_END`, read as `env` output, and the
