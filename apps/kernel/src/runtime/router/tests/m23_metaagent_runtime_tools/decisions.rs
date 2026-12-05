@@ -251,3 +251,349 @@ async fn peer_flags_and_unknown_ids() {
     let done = room_command(&world, "b", "agent answer perm-peer allow").await;
     assert!(done.ok, "own-room answering is unchanged: {done:?}");
 }
+
+#[test]
+fn required_parent_answers_cross_room_provider_stall_using_guided_room_command() {
+    run_large_stack_async_test(
+        "decision-commands-cross-room-stall",
+        required_parent_cross_room_stall,
+    );
+}
+
+async fn required_parent_cross_room_stall() {
+    let world = world("decision-commands-cross-room-stall").await;
+    for agent in ["a", "b"] {
+        world
+            .app
+            .lock()
+            .await
+            .agents()
+            .update_agent_config(
+                &world.ids[agent],
+                None,
+                Some(Some(AgentPermissionLevel::Required)),
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let parent_b = world
+        .app
+        .lock()
+        .await
+        .agents()
+        .get_agent(&world.ids["b"])
+        .unwrap();
+    let xchild = world
+        .router
+        .runtime_state
+        .spawn_agent(
+            CreateAgentRequest::new(&world.other_room, "dev-stub")
+                .with_alias("xchild")
+                .with_parent(&parent_b),
+        )
+        .await
+        .unwrap()
+        .id()
+        .to_owned();
+    launch(&world.app, &world.other_room, &xchild).await;
+
+    let stall_id = "provider-stall-cross-room-test";
+    let owner = world
+        .app
+        .lock()
+        .await
+        .sessions()
+        .get_session(&world.other_room)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    let interaction = RuntimeInteraction::for_kernel_operation(
+        stall_id,
+        stall_id,
+        "Agent stalled",
+        "xchild has been waiting for its provider for 10 minutes without progress.",
+        vec![
+            RuntimeInteractionChoice::new("resume", "Resume", "resume", None),
+            RuntimeInteractionChoice::new("cancel", "Cancel", "cancel", None),
+        ],
+    )
+    .without_timeout()
+    .with_related_agent_id(xchild.clone())
+    .with_level(RuntimeInteractionLevel::Critical);
+    let mut answer = world
+        .router
+        .runtime_state
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::PaneStatus,
+            &world.other_room,
+            &owner,
+            interaction,
+        )
+        .await
+        .unwrap();
+
+    let inbox = world
+        .router
+        .runtime_state
+        .read_agent_inbox(&world.room, &world.ids["b"], None, &serde_json::json!({}))
+        .unwrap();
+    let row = inbox["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| {
+            event["kind"] == "child_decision" && event["payload"]["interaction_id"] == stall_id
+        })
+        .unwrap_or_else(|| panic!("missing child_decision {stall_id}: {inbox}"));
+    let guided_cmd = format!(
+        "agent answer {stall_id} <choice> --room {}",
+        world.other_room
+    );
+    assert_eq!(row["payload"]["room_id"], world.other_room);
+    assert!(
+        row["guidance"].as_str().unwrap().contains(&guided_cmd),
+        "{row}"
+    );
+
+    let result = room_command(
+        &world,
+        "b",
+        &format!("agent answer {stall_id} cancel --room {}", world.other_room),
+    )
+    .await;
+    assert!(
+        result.ok,
+        "Required-permission holder must answer its cross-room child's provider-stall decision via guided --room command: {result:?}"
+    );
+    assert_eq!(result.payload["response"]["status"], "answered");
+    assert_eq!(
+        answer.try_recv().unwrap().choice_id.as_deref(),
+        Some("cancel")
+    );
+    let audit = world
+        .router
+        .runtime_state
+        .durable_state_store()
+        .load_subject_events_by_kind(stall_id, "interaction.answered", 10)
+        .unwrap();
+    assert_eq!(audit[0].payload["answered_by_agent"], world.ids["b"]);
+}
+
+#[test]
+fn cross_room_held_decision_with_room_flag_reports_settled_by_user_and_promotes_on_authority_drop()
+{
+    run_large_stack_async_test(
+        "decision-commands-cross-room-settled-drop",
+        cross_room_settled_and_authority_drop,
+    );
+}
+
+async fn cross_room_settled_and_authority_drop() {
+    let world = world("decision-commands-cross-room-settled-drop").await;
+    for agent in ["a", "b"] {
+        world
+            .app
+            .lock()
+            .await
+            .agents()
+            .update_agent_config(
+                &world.ids[agent],
+                None,
+                Some(Some(AgentPermissionLevel::Yolo)),
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let parent_b = world
+        .app
+        .lock()
+        .await
+        .agents()
+        .get_agent(&world.ids["b"])
+        .unwrap();
+    let xchild = world
+        .router
+        .runtime_state
+        .spawn_agent(
+            CreateAgentRequest::new(&world.other_room, "dev-stub")
+                .with_alias("xchild")
+                .with_parent(&parent_b),
+        )
+        .await
+        .unwrap()
+        .id()
+        .to_owned();
+    launch(&world.app, &world.other_room, &xchild).await;
+
+    // 1. User settles a cross-room held decision before the holder runs the guided --room command.
+    let mut settled_rx = world
+        .router
+        .runtime_state
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &world.other_room,
+            permission_card("xroom-settled", &xchild),
+        )
+        .await
+        .unwrap();
+    world
+        .router
+        .runtime_state
+        .resolve_runtime_interaction(&world.other_room, "xroom-settled", "allow", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        settled_rx.try_recv().unwrap().choice_id.as_deref(),
+        Some("allow")
+    );
+    let late = room_command(
+        &world,
+        "b",
+        &format!(
+            "agent answer xroom-settled allow --room {}",
+            world.other_room
+        ),
+    )
+    .await;
+    assert!(!late.ok, "{late:?}");
+    assert!(late.payload.get("error").is_none(), "{late:?}");
+    assert_eq!(
+        late.payload["response"]["status"], "settled_by_user",
+        "already-settled cross-room held card must report settled_by_user: {late:?}"
+    );
+    let wrong_room = room_command(
+        &world,
+        "b",
+        &format!("agent answer xroom-settled allow --room {}", world.room),
+    )
+    .await;
+    assert_eq!(
+        wrong_room.payload["response"]["status"], "unknown_interaction",
+        "wrong --room must not match a settled card from another room: {wrong_room:?}"
+    );
+
+    // 2. Authority drop while holding a cross-room decision moves it up instead of denying.
+    let mut drop_rx = world
+        .router
+        .runtime_state
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &world.other_room,
+            permission_card("xroom-drop", &xchild),
+        )
+        .await
+        .unwrap();
+    world
+        .app
+        .lock()
+        .await
+        .agents()
+        .update_agent_config(
+            &world.ids["b"],
+            None,
+            Some(Some(AgentPermissionLevel::Required)),
+            None,
+            None,
+        )
+        .unwrap();
+    let dropped = room_command(
+        &world,
+        "b",
+        &format!("agent answer xroom-drop allow --room {}", world.other_room),
+    )
+    .await;
+    assert!(!dropped.ok, "{dropped:?}");
+    assert!(
+        dropped.payload.get("error").is_none(),
+        "authority drop must return typed not_holder, not a denial error: {dropped:?}"
+    );
+    assert_eq!(dropped.payload["response"]["status"], "not_holder");
+    assert!(drop_rx.try_recv().is_err(), "card must remain pending");
+
+    // Promoted to grandparent `a` (still Yolo), who can now answer it with --room.
+    let a_inbox = world
+        .router
+        .runtime_state
+        .read_agent_inbox(&world.room, &world.ids["a"], None, &serde_json::json!({}))
+        .unwrap();
+    assert!(
+        a_inbox["events"].as_array().unwrap().iter().any(|event| {
+            event["kind"] == "child_decision"
+                && event["payload"]["interaction_id"] == "xroom-drop"
+                && event["needs_answer"] == true
+        }),
+        "xroom-drop must move up to eligible ancestor a: {a_inbox}"
+    );
+    let answered = room_command(
+        &world,
+        "a",
+        &format!("agent answer xroom-drop allow --room {}", world.other_room),
+    )
+    .await;
+    assert!(answered.ok, "{answered:?}");
+    assert_eq!(answered.payload["response"]["status"], "answered");
+    assert_eq!(
+        drop_rx.try_recv().unwrap().choice_id.as_deref(),
+        Some("allow")
+    );
+
+    // 3. Authority drop with no eligible ancestor moves the cross-room card up to the user.
+    let mut user_rx = world
+        .router
+        .runtime_state
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+            &world.other_room,
+            permission_card("xroom-drop-user", &xchild),
+        )
+        .await
+        .unwrap();
+    world
+        .app
+        .lock()
+        .await
+        .agents()
+        .update_agent_config(
+            &world.ids["a"],
+            None,
+            Some(Some(AgentPermissionLevel::Required)),
+            None,
+            None,
+        )
+        .unwrap();
+    let dropped_to_user = room_command(
+        &world,
+        "a",
+        &format!(
+            "agent answer xroom-drop-user allow --room {}",
+            world.other_room
+        ),
+    )
+    .await;
+    assert!(!dropped_to_user.ok, "{dropped_to_user:?}");
+    assert!(
+        dropped_to_user.payload.get("error").is_none(),
+        "{dropped_to_user:?}"
+    );
+    assert_eq!(dropped_to_user.payload["response"]["status"], "not_holder");
+    assert!(user_rx.try_recv().is_err());
+    let a_inbox_after = world
+        .router
+        .runtime_state
+        .read_agent_inbox(&world.room, &world.ids["a"], None, &serde_json::json!({}))
+        .unwrap();
+    assert!(
+        a_inbox_after["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| {
+                !(event["kind"] == "child_decision"
+                    && event["payload"]["interaction_id"] == "xroom-drop-user"
+                    && event["needs_answer"] == true)
+            }),
+        "xroom-drop-user must no longer be held by a: {a_inbox_after}"
+    );
+}

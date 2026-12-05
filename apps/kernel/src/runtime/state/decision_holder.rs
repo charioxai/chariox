@@ -1019,6 +1019,36 @@ impl KernelRuntimeState {
         )
     }
 
+    /// Whether `interaction_id` in `card_room` is a child decision currently held by `holder`, or
+    /// one already settled after having been offered to `holder` for that room.
+    pub(crate) fn caller_handles_room_child_decision(
+        &self,
+        holder_room: &str,
+        holder: &str,
+        card_room: &str,
+        interaction_id: &str,
+    ) -> bool {
+        if let Some(pending) = self.owned.pending_interactions.write().get(interaction_id) {
+            return pending.session_id == card_room
+                && pending.holder == DecisionHolder::Agent(holder.to_owned());
+        }
+        self.owned
+            .durable_state_store
+            .agent_work_inbox(holder_room, holder, 0, None)
+            .is_ok_and(|events| {
+                events.iter().any(|event| {
+                    event.kind == CHILD_DECISION_EVENT
+                        && event.payload["interaction_id"] == interaction_id
+                        && event
+                            .payload
+                            .get("room_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(holder_room)
+                            == card_room
+                })
+            })
+    }
+
     /// `agent answer`: only the current holder answers; the answer is a choice id or free text.
     /// A holder refused because it may no longer answer (a permission change above it, its own
     /// question to the user, its deadline) does not keep the decision: it moves on at once.
