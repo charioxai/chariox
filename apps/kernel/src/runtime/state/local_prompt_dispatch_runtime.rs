@@ -1832,6 +1832,22 @@ impl KernelRuntimeState {
                 &state.owned.provider_store,
                 &provider_run_id,
             );
+            let focus_generation = state
+                .owned
+                .take_pending_provider_launch_focus_generation(&provider_run_id)
+                .unwrap_or_else(|| {
+                    launch_run
+                        .as_ref()
+                        .and_then(|run| {
+                            state
+                                .owned
+                                .session_store
+                                .active_provider_run_and_focus_generation(run.session_id())
+                                .ok()
+                                .map(|(_, generation)| generation)
+                        })
+                        .unwrap_or(0)
+                });
             for retired_provider_run_id in retired_provider_run_ids {
                 if let Err(error) = state
                     .retire_workflow_provider_process(&retired_provider_run_id)
@@ -1856,7 +1872,7 @@ impl KernelRuntimeState {
                                         run: launch_run,
                                         previous_active_run_id: None,
                                         older_launches: Vec::new(),
-                                        focus_generation: 0,
+                                        focus_generation,
                                         provider_credential_env,
                                     },
                                     &error,
@@ -1908,7 +1924,7 @@ impl KernelRuntimeState {
                             run,
                             previous_active_run_id: None,
                             older_launches: Vec::new(),
-                            focus_generation: 0,
+                            focus_generation,
                             provider_credential_env,
                         };
                         state.fail_provider_launch(&started, &error).await;
@@ -1920,7 +1936,7 @@ impl KernelRuntimeState {
                 run: run.clone(),
                 previous_active_run_id: None,
                 older_launches: Vec::new(),
-                focus_generation: 0,
+                focus_generation,
                 provider_credential_env,
             };
             // A target still retiring is waited for, bounded; a launch it outlasts fails while
