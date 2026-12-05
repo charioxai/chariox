@@ -403,21 +403,21 @@ impl CallService {
     }
 }
 
+fn is_call_already_gone_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("already terminated")
+        || lower.contains("does not exist")
+        || lower.contains("call not found")
+        || lower.contains("couldn't find call")
+        || lower.contains("no such object")
+}
+
 fn is_call_already_gone_error(error: &DaemonError) -> bool {
     match error {
         DaemonError::RelayTransport { code, message, .. } => {
-            let lower = message.to_ascii_lowercase();
-            code == "calls_not_found"
-                || lower.contains("already terminated")
-                || lower.contains("does not exist")
-                || lower.contains("call not found")
+            code == "calls_not_found" || is_call_already_gone_message(message)
         }
-        DaemonError::LocalTransport { message, .. } => {
-            let lower = message.to_ascii_lowercase();
-            lower.contains("already terminated")
-                || lower.contains("does not exist")
-                || lower.contains("call not found")
-        }
+        DaemonError::LocalTransport { message, .. } => is_call_already_gone_message(message),
         _ => false,
     }
 }
