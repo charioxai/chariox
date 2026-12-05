@@ -88,6 +88,8 @@ pub(crate) async fn create_relay_leased_agent(
     account_profile: &str,
     model: Option<String>,
     effort: Option<String>,
+    service_tier: Option<String>,
+    service_tier_inherited: Option<bool>,
     execution_mode: Option<AgentExecutionMode>,
     permission_level: Option<AgentPermissionLevel>,
     workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
@@ -101,6 +103,8 @@ pub(crate) async fn create_relay_leased_agent(
             account_profile,
             model,
             effort,
+            service_tier,
+            service_tier_inherited,
             execution_mode,
             permission_level,
             workspace_live_sync_mode,
@@ -137,6 +141,7 @@ pub(crate) async fn update_relay_leased_agent_profile(
     account_profile: String,
     model: Option<String>,
     effort: Option<String>,
+    service_tier: Option<String>,
 ) -> Result<LeasedAgent, DaemonError> {
     runtime_state
         .update_relay_leased_agent_profile(
@@ -145,6 +150,7 @@ pub(crate) async fn update_relay_leased_agent_profile(
             account_profile,
             model,
             effort,
+            service_tier,
         )
         .await
 }

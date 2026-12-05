@@ -52,7 +52,7 @@ async fn sudo_operations_watched_commands_keep_plan_and_write_fences() {
             .dispatch_authenticated_runtime_tool_call(
                 "sudo-fixture-bearer",
                 "chariox.events.process",
-                serde_json::json!({"task_id":task.task_id, "origin_prompt_id":turn.prompt_id,
+                serde_json::json!({"work_id":task.task_id, "origin_prompt_id":turn.prompt_id,
                 "label":"restricted run must not execute", "argv":["/bin/echo","must-not-run"],
                 "match_text":"must-not-run"}),
             )
@@ -120,7 +120,7 @@ async fn watched_process_rechecks_modes_after_owner_approval() {
         else {
             panic!("task missing")
         };
-        let request = serde_json::json!({"task_id":task.task_id, "origin_prompt_id":turn.prompt_id,
+        let request = serde_json::json!({"work_id":task.task_id, "origin_prompt_id":turn.prompt_id,
             "label":"mode changes while command approval is open", "argv":["/bin/true"]});
         let (result, ()) = tokio::join!(
             f.router.dispatch_authenticated_runtime_tool_call(

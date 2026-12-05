@@ -390,7 +390,17 @@ impl KernelRuntimeState {
             let Some(translated) =
                 self.arguments_with_home_origin(provider_run, &remote_context, &arguments)?
             else {
-                return Ok(Some(origin_rejected(skill_tool)));
+                // The leased agent's running turn on this worker is the one it can retry from.
+                let given = arguments
+                    .get("origin_prompt_id")
+                    .and_then(serde_json::Value::as_str);
+                let current = match provider_run.agent_instance_id() {
+                    Some(agent) => self
+                        .running_agent_message_sender_prompt(provider_run.session_id(), agent)?
+                        .filter(|current| Some(current.as_str()) != given),
+                    None => None,
+                };
+                return Ok(Some(origin_rejected(skill_tool, current.as_deref())));
             };
             forwarded_arguments = translated;
         }
@@ -684,14 +694,18 @@ impl KernelRuntimeState {
     }
 }
 
-fn origin_rejected(skill_tool: bool) -> crate::transport::runtime_tools::RuntimeToolResult {
+fn origin_rejected(
+    skill_tool: bool,
+    current: Option<&str>,
+) -> crate::transport::runtime_tools::RuntimeToolResult {
     crate::transport::runtime_tools::RuntimeToolResult {
         ok: false,
         payload: serde_json::json!({
             "error": if skill_tool {
                 "skill tool belongs to a different or finished turn; use the current prompt_id"
+                    .to_string()
             } else {
-                "agent message belongs to a different sender turn; message was not sent"
+                crate::runtime::state::agent_lifecycle_runtime::sender_turn_refusal(current)
             }
         }),
     }
@@ -705,15 +719,25 @@ mod origin_rejection_tests {
     // reported as a rejected agent message, or the agent cannot recover.
     #[test]
     fn leased_skill_tool_origin_rejection_names_the_current_prompt() {
-        let skill = origin_rejected(true).payload["error"]
+        let skill = origin_rejected(true, Some("prompt-now")).payload["error"]
             .as_str()
             .unwrap()
             .to_string();
         assert!(skill.contains("skill tool") && skill.contains("current prompt_id"));
-        let message = origin_rejected(false).payload["error"]
+    }
+
+    // Row 30: a leased agent's stale message names its current turn and the retry, as on home.
+    #[test]
+    fn leased_agent_message_origin_rejection_names_the_current_turn_and_the_retry() {
+        let stale = origin_rejected(false, Some("prompt-now")).payload["error"]
             .as_str()
             .unwrap()
             .to_string();
-        assert!(message.contains("agent message"));
+        assert_eq!(stale, "stale sender turn. The current turn is `prompt-now`. Retry send_agent_message with origin_prompt_id set to `prompt-now`.");
+        let ended = origin_rejected(false, None).payload["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(ended, "sender has no running turn. Send the message from a running turn using the origin_prompt_id supplied for that turn.");
     }
 }

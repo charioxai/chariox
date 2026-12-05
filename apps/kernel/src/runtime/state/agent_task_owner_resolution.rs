@@ -1,10 +1,13 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: explicit owner disposition and visible failure.
 use super::*;
-use crate::durable_state::agent_lifecycle::{AgentTaskExecution, Operation, Outcome};
+use crate::durable_state::agent_lifecycle::{
+    AgentTaskExecution, CancelInitiator, Operation, Outcome,
+};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum OwnerTaskAction {
-    Cancel,
+    /// Who cancels: the owner, or an agent above the task's agent.
+    Cancel(CancelInitiator),
     Resume,
     StartFreshAgent,
 }
@@ -44,7 +47,7 @@ impl KernelRuntimeState {
                 .is_ok_and(|agent| agent.archived())
         {
             let error = crate::durable_state::agent_lifecycle::error(
-                "unarchive this agent before resuming its task",
+                "unarchive this agent before resuming it",
             );
             self.record_agent_task_owner_failure(task, &error);
             return Err(error);
@@ -72,6 +75,12 @@ impl KernelRuntimeState {
                 task: task.task_id.clone(),
                 revision: task.blocked_revision,
                 resume,
+                initiator: match action {
+                    OwnerTaskAction::Cancel(initiator) => initiator,
+                    OwnerTaskAction::Resume | OwnerTaskAction::StartFreshAgent => {
+                        CancelInitiator::Owner
+                    }
+                },
                 now: crate::session::unix_epoch_ms(),
             }) {
             Ok(Outcome::Task(next)) => next,
@@ -147,7 +156,7 @@ impl KernelRuntimeState {
                 && crate::provider::switch_turn::needs_fresh_agent(&current.reason)
         }) {
             return Err(crate::durable_state::agent_lifecycle::error(
-                "This task's recovery decision has changed",
+                "This agent's recovery decision has changed",
             ));
         }
         let source = self.owned.agent_store.get_agent(&task.agent_id)?;
@@ -220,8 +229,8 @@ impl KernelRuntimeState {
                 .attachment_store
                 .list_session_attachment_ids(&task.room_id),
             format!(
-                "Owner action failed for task {}: {error}. Check the latest task card and try again.",
-                task.task_id
+                "Owner action failed for agent {}: {error}. Check its latest card and try again.",
+                task.agent_id
             ),
         );
         self.owned

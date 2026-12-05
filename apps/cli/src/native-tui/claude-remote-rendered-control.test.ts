@@ -39,7 +39,7 @@ test("rendered Claude interruption accepts a task parked after the activity snap
     requests.push(request)
     return request.GetSessionState
       ? { SessionState: { agent_activity: { agent: { active_prompt_count: 1 } } } }
-      : { AgentTaskUpdated: { session_id: "session", task: { task_id: "parked-task", state: "Cancelled" } } }
+      : { AgentWorkUpdated: { session_id: "session", work: { work_id: "parked-task", state: "Cancelled" } } }
   } } as unknown as LocalIpcClient
   await sendClaudeRemoteRenderedInput(client, "session", "attachment", "run", "\u001b", "agent")
   assert.deepEqual(requests.at(-1), { CancelActivePrompt: {

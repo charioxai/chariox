@@ -1,6 +1,6 @@
 // Row 363: an owner's agent moves an agent in the tree as the owner can with SetAgentParent, with the
-// same refusals. The new parent then controls the agent, the old parent no longer does, and the
-// agent keeps its id and history.
+// same refusals. The new parent then controls the agent, the old parent keeps only the peer
+// control of row 405, and the agent keeps its id and history.
 
 use super::*;
 

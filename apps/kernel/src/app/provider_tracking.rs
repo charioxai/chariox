@@ -27,9 +27,20 @@ pub(crate) struct ProviderProcessTrackingStore {
 pub(crate) struct ProviderProcessTrackingState {
     pub(crate) processes: BTreeMap<String, TrackedProviderProcess>,
     pub(crate) run_processes: BTreeMap<String, String>,
+    /// Row 776: background processes an owner's agent asked to keep under its own access after
+    /// their parent exits, by provider run. They count as that run's process tree.
+    pub(crate) agent_covered:
+        BTreeMap<String, Vec<crate::runtime::kernel_access::process::ProcessIdentity>>,
 }
 
 impl ProviderProcessTrackingStore {
+    /// A starting kernel's store: the runs it adopts from a hot reload keep their covers.
+    pub(crate) fn received() -> Self {
+        let store = Self::default();
+        store.write().agent_covered = crate::hot_reload::take_agent_covered();
+        store
+    }
+
     pub(crate) fn read(&self) -> MutexGuard<'_, ProviderProcessTrackingState> {
         self.inner
             .lock()

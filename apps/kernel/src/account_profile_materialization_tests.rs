@@ -524,3 +524,53 @@ fn opencode_auth_store_without_services_counts_as_signed_out() {
             .unwrap());
     }
 }
+
+#[test]
+fn a_claude_export_never_reads_the_registry_twice_while_a_writer_waits() {
+    // Row 813: the export held its read guard and read the registry again. Once a writer queued
+    // between the two reads, std's writer-preferring RwLock parked the export, the writer and
+    // every later reader for good, and the kernel froze.
+    let fixture = ProfileFixture::new();
+    let profile = fixture
+        .registry
+        .create_managed("owner", "claude", "Work")
+        .unwrap();
+    let environment = fixture
+        .registry
+        .resolve_environment("owner", "claude", &profile.profile_id)
+        .unwrap();
+    fs::write(
+        Path::new(&environment["CLAUDE_CONFIG_DIR"]).join(".credentials.json"),
+        br#"{"claudeAiOauth":{"refreshToken":"fixture-refresh"}}"#,
+    )
+    .unwrap();
+    let registry =
+        Arc::new(ProviderAccountProfileRegistry::open(fixture.root.join("accounts.json")).unwrap());
+    let (done, finished) = std::sync::mpsc::channel();
+    {
+        let registry = Arc::clone(&registry);
+        let profile_id = profile.profile_id.clone();
+        std::thread::spawn(move || {
+            let held = Arc::clone(&registry);
+            // While the export holds its first read guard, a writer starts and this waits until
+            // it is queued: with a writer waiting, no new read guard is handed out.
+            WHILE_REGISTRY_READ_HELD.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    let writer = Arc::clone(&held);
+                    std::thread::spawn(move || drop(writer.write_document().unwrap()));
+                    while held.document.try_read().is_ok() {
+                        std::thread::yield_now();
+                    }
+                })))
+            });
+            let exported = registry
+                .export_materialization("owner", "claude", &profile_id)
+                .map(drop);
+            let _ = done.send(exported);
+        });
+    }
+    let exported = finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("a Claude export froze behind a writer queued during its registry read");
+    exported.unwrap();
+}

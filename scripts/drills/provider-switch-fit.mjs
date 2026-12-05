@@ -237,7 +237,7 @@ async function minimum() {
   } })
   const prompt = await submit(rig, rig.parent, `Reply with the brief's original marker.\n${"Required request data. ".repeat(5_000)}`)
   const card = await until(async () => (await state(rig)).session.active_interactions?.find(card =>
-    card.id.startsWith("task-blocked-") && card.related_agent_id === rig.parent), "the minimum-size recovery decision", 150_000)
+    card.id.startsWith("work-blocked-") && card.related_agent_id === rig.parent), "the minimum-size recovery decision", 150_000)
   assert.match(card.message, /cannot fit.*message|cannot fit.*handoff/i)
   assert.deepEqual(card.choices.map(c => c.id).sort(), ["cancel", "start_fresh_agent"])
   await rpc({ RespondToInteraction: { session_id: rig.room, interaction_id: card.id, choice_id: "start_fresh_agent" } })

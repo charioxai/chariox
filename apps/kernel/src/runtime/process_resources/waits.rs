@@ -132,7 +132,8 @@ pub(crate) fn size(bytes: u64) -> String {
     if bytes != 0 && bytes < 1024 * MIB {
         return format!("{} MB", (bytes + MIB / 2) / MIB);
     }
-    let tenths = (bytes * 10 + 512 * MIB) / (1024 * MIB);
+    // Reservations add up saturating, so a total can be `u64::MAX`.
+    let tenths = (u128::from(bytes) * 10 + u128::from(512 * MIB)) / u128::from(1024 * MIB);
     match tenths % 10 {
         0 => format!("{} GB", tenths / 10),
         decimal => format!("{}.{decimal} GB", tenths / 10),

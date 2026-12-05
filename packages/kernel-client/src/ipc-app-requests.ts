@@ -347,6 +347,12 @@ export function startAppOAuthRequest(options: {
   scopes?: string[]
   tcpEndpoints?: Array<{ host: string; port: number; starttls?: boolean }>
   loginHint?: string
+  presentInSessionId?: string
+  bindOnComplete?: {
+    account: string
+    credential: string
+    allow: "read" | "write" | "destructive"
+  }
 }) {
   return {
     StartAppOAuth: {
@@ -364,12 +370,20 @@ export function startAppOAuthRequest(options: {
           }
         : {}),
       ...(options.loginHint ? { login_hint: options.loginHint } : {}),
+      ...(options.presentInSessionId !== undefined
+        ? { present_in_session_id: options.presentInSessionId }
+        : {}),
+      ...(options.bindOnComplete ? { bind_on_complete: options.bindOnComplete } : {}),
     },
   }
 }
 
 export function getAppOAuthStatusRequest(flowId: string) {
   return { GetAppOAuthStatus: { flow_id: flowId } }
+}
+
+export function cancelAppOAuthRequest(flowId: string) {
+  return { CancelAppOAuth: { flow_id: flowId } }
 }
 
 export const clientAppViewMinimumProtocolVersion = 999

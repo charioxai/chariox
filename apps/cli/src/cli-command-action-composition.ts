@@ -498,11 +498,11 @@ export function createCliCommandActionComposition(deps: CliCommandActionComposit
       const attachment = attachmentState()
       if (!attachment) throw new Error("goal needs an attached terminal")
       const sessionId = sessionState().id
-      const response = await client.send<{ PromptSubmitted?: { session_id: string }; SessionState?: { session: RuntimeSession }; AgentTaskUpdated?: { session_id: string; task: AgentTaskExecution } }>(submitPromptRequest(sessionId, attachment.id, targetAgentId, text, []))
-      if (response.AgentTaskUpdated) {
-        const update = response.AgentTaskUpdated
-        if (update.session_id !== sessionId || update.task.agent_id !== targetAgentId) throw new Error("foreign goal control confirmation")
-        deps.applySessionState(withAgentTaskUpdate(sessionState(), update.session_id, update.task))
+      const response = await client.send<{ PromptSubmitted?: { session_id: string }; SessionState?: { session: RuntimeSession }; AgentWorkUpdated?: { session_id: string; work: AgentTaskExecution } }>(submitPromptRequest(sessionId, attachment.id, targetAgentId, text, []))
+      if (response.AgentWorkUpdated) {
+        const update = response.AgentWorkUpdated
+        if (update.session_id !== sessionId || update.work.agent_id !== targetAgentId) throw new Error("foreign goal control confirmation")
+        deps.applySessionState(withAgentTaskUpdate(sessionState(), update.session_id, update.work))
         requestRootRender()
         return
       }

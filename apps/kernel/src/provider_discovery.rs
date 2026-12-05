@@ -18,7 +18,7 @@ use crate::account_profile::{
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 
-const PROVIDERS: [&str; 3] = ["codex", "claude", "opencode"];
+const PROVIDERS: [&str; 4] = ["codex", "claude", "opencode", "antigravity"];
 const MACHINE_LOCATIONS_FILE: &str = ".config/chariox/provider-locations.json";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -184,6 +184,7 @@ fn provider_installed(provider: &str) -> bool {
         "codex" => crate::provider::resolve_codex_executable().is_ok(),
         "claude" => crate::provider::resolve_claude_executable().is_ok(),
         "opencode" => crate::provider::resolve_opencode_executable().is_ok(),
+        "antigravity" => crate::provider::resolve_antigravity_executable().is_ok(),
         _ => false,
     }
 }

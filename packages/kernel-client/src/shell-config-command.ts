@@ -300,12 +300,14 @@ export async function readNewVaultPassphrase(readSecret?: (prompt: string) => Pr
   return { ok: true, passphrase }
 }
 
-const offloadUsage = "usage: config agents-offload [on|off | classes <class,...>|smallest | max <n>|default | cap <amount>|none]"
+export const agentsOffloadUsage = "usage: config agents-offload [budget|ask|on|off | classes <class,...>|smallest | max <n>|default | cap <amount>|none]"
+const offloadUsage = agentsOffloadUsage
 
-/** One change to the owner's offload setting, or none to read it. The kernel validates the value. */
-function offloadChange(keyPath: string | undefined, rest: readonly string[]): { path: string; value: string | null } | null | "usage" {
+/** One change to the owner's no-ask offload budget, or none to read it. The kernel validates the value. */
+export function parseAgentsOffloadChange(keyPath: string | undefined, rest: readonly string[]): { path: string; value: string | null } | null | "usage" {
   if (!keyPath) return null
-  if ((keyPath === "on" || keyPath === "off") && !rest.length) return { path: "agents.offload_without_asking", value: keyPath === "on" ? "true" : "false" }
+  if ((keyPath === "on" || keyPath === "budget") && !rest.length) return { path: "agents.offload_without_asking", value: "true" }
+  if ((keyPath === "off" || keyPath === "ask") && !rest.length) return { path: "agents.offload_without_asking", value: "false" }
   const [value, ...extra] = rest
   if (!value || extra.length) return "usage"
   if (keyPath === "classes") return { path: "agents.offload_classes", value: value === "smallest" ? null : value }
@@ -341,9 +343,12 @@ async function accountBound(deps: ShellConfigCommandDeps): Promise<string> {
   }
 }
 
-function offloadSummary(agents: { offload_without_asking?: boolean; offload_classes?: string[]; offload_max_machines?: number; offload_daily_cap_micros?: number } | undefined): string {
-  const on = agents?.offload_without_asking === true
+export function formatAgentsOffloadSummary(agents: { offload_without_asking?: boolean; offload_classes?: string[]; offload_max_machines?: number; offload_daily_cap_micros?: number } | undefined): string {
+  const withinBudget = agents?.offload_without_asking === true
   const classes = agents?.offload_classes?.length ? agents.offload_classes.join(", ") : "the smallest offered"
-  const cap = agents?.offload_daily_cap_micros === undefined ? "no daily cap" : `at most ${agents.offload_daily_cap_micros / 1_000_000} per day in the account's currency`
-  return `Agents may offload and acquire machines without asking: ${on ? "On" : "Off"} (classes: ${classes}; at most ${agents?.offload_max_machines ?? 4} at the same time; ${cap})`
+  const cap = agents?.offload_daily_cap_micros === undefined ? "no daily approval threshold" : `new machines require approval once daily spend reaches ${agents.offload_daily_cap_micros / 1_000_000} in the account's currency`
+  return `Offload and acquire machines without asking: ${withinBudget ? "Within budget" : "Ask every time"} (allowed sizes: ${classes}; at most ${agents?.offload_max_machines ?? 4} at the same time; ${cap})`
 }
+
+const offloadChange = parseAgentsOffloadChange
+const offloadSummary = formatAgentsOffloadSummary

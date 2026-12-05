@@ -130,6 +130,9 @@ impl<'a> KernelSessionService<'a> {
         if let Some(effort) = defaults.effort.as_deref() {
             agent_request = agent_request.with_effort(effort.to_string());
         }
+        if let Some(service_tier) = defaults.service_tier.as_deref() {
+            agent_request = agent_request.with_service_tier(service_tier.to_string());
+        }
         if let Some(account_profile) = defaults.account_profile.as_deref() {
             agent_request = agent_request.with_account_profile(account_profile.to_string());
         }
@@ -213,6 +216,9 @@ impl<'a> KernelSessionService<'a> {
             }
             if let Some(effort) = defaults.effort.as_deref() {
                 agent_request = agent_request.with_effort(effort.to_string());
+            }
+            if let Some(service_tier) = defaults.service_tier.as_deref() {
+                agent_request = agent_request.with_service_tier(service_tier.to_string());
             }
             if let Some(account_profile) = defaults.account_profile.as_deref() {
                 agent_request = agent_request.with_account_profile(account_profile.to_string());

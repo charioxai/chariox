@@ -83,6 +83,19 @@ impl OutputPublications {
         claim
     }
 
+    /// Runs with a received batch not yet published: its turn may be completing.
+    pub(super) fn pending_runs(&self) -> Vec<String> {
+        let mut runs = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        runs.retain(|_, claims| {
+            claims.retain(|claim| claim.strong_count() != 0);
+            !claims.is_empty()
+        });
+        runs.keys().cloned().collect()
+    }
+
     pub(super) fn pending(&self, run_id: &str) -> bool {
         let mut runs = self
             .0

@@ -126,6 +126,7 @@ async fn a_retry_after_the_lead_shows_what_the_wake_left_open_and_the_ack_throug
         .read_agent_inbox(
             &team.room,
             &team.parent,
+            None,
             &serde_json::json!({"after": lead}),
         )
         .unwrap();
@@ -143,6 +144,7 @@ async fn a_retry_after_the_lead_shows_what_the_wake_left_open_and_the_ack_throug
         .ack_agent_inbox(
             &team.room,
             &team.parent,
+            None,
             &serde_json::json!({"through": last, "handled": true}),
             crate::session::unix_epoch_ms(),
         )

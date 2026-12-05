@@ -124,14 +124,14 @@ try {
   await rpc(requests.submitPromptRequest(room, attachment, agent.id, 'Keep this fixture turn open.', []))
   const task = await until(async () => {
     const state = (await rpc({ GetSessionState: { session_id: room } })).SessionState
-    return (state.agent_tasks ?? state.session.agent_tasks).find(t => t.agent_id === agent.id && t.state === 'working')
+    return (state.agent_work ?? state.session.agent_work).find(t => t.agent_id === agent.id && t.state === 'working')
   }, 'working fixture task')
   let origin = task.prompt_id
 
   async function invoke(name, arguments_) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const authority = name.startsWith('chariox.events.')
-        ? { task_id: task.task_id, origin_prompt_id: origin }
+        ? { work_id: task.work_id, origin_prompt_id: origin }
         : {}
       const response = await fixtureMcp.call('tools/call', {
         name, arguments: { ...authority, ...arguments_ },
@@ -169,7 +169,7 @@ try {
   assert.equal(smallRoom.agents.length, 1)
   assert.equal(smallRoom.agents[0].id, agent.id)
   assert.equal(smallRoom.agents[0].provider, 'dev-stub')
-  assert.equal(smallRoom.agent_tasks[0].task_id, task.task_id)
+  assert.equal(smallRoom.agent_work[0].work_id, task.work_id)
   await readPage('chariox.events.cancel_wake', { wake_id: small.wake_id })
   console.log('M2 PASS: one agent, one active task, and one scheduled timer retain their fields.')
 
@@ -230,7 +230,7 @@ try {
         assert(truncated || result.page.receipts.length < 500 ||
           result.page.receipts[0].sequence !== expected.at(-1), name)
       } else {
-        assert(truncated || result.page.agent_tasks.some(t => t.obligations.some(o => o.status === 'cancelled')), name)
+        assert(truncated || result.page.agent_work.some(t => t.obligations.some(o => o.status === 'cancelled')), name)
       }
       console.log(`M1 RED: ${name} ${truncated ? 'exceeded the MCP text limit' : 'failed the ordering, completeness or history check'}.`)
     }
@@ -243,7 +243,7 @@ try {
         const page = await readPage(name, args)
         if (name === wakes) assert.equal(typeof page.scheduler.stalled, 'boolean')
         if (name === roster && pageCount === 0) {
-          assert(page.agent_tasks.every(t => t.obligations.every(o => o.status !== 'cancelled')))
+          assert(page.agent_work.every(t => t.obligations.every(o => o.status !== 'cancelled')))
         }
         rows.push(...page[field])
         assert(++pageCount <= 100, 'cursor advanced')

@@ -3,7 +3,7 @@
 use chariox_app_package::TcpAccess;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -84,7 +84,9 @@ impl AppTcpPolicy {
         let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
         if trimmed.is_empty()
             || trimmed.len() > 253
-            || trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+            || trimmed
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
             || trimmed.contains('/')
             || trimmed.contains('@')
         {
@@ -121,10 +123,18 @@ impl AppTcpPolicy {
         let normalized = self.check_host_syntax(host)?;
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((normalized.as_str(), port))
             .await
-            .map_err(|error| ("DNS_ERROR", format!("Failed to resolve `{normalized}`: {error}")))?
+            .map_err(|error| {
+                (
+                    "DNS_ERROR",
+                    format!("Failed to resolve `{normalized}`: {error}"),
+                )
+            })?
             .collect();
         if addrs.is_empty() {
-            return Err(("DNS_ERROR", format!("No addresses resolved for `{normalized}`")));
+            return Err((
+                "DNS_ERROR",
+                format!("No addresses resolved for `{normalized}`"),
+            ));
         }
         for addr in &addrs {
             self.check_ip(addr.ip())?;
@@ -147,7 +157,12 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
             }
             let seg = v6.segments();
             // Deprecated IPv4-compatible IPv6 (::a.b.c.d)
-            if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
             {
                 return true;
             }
@@ -246,6 +261,3 @@ fn parse_pem_certificates(
     }
     Ok(certs)
 }
-
-#[allow(dead_code)]
-fn _assert_v6_type(_: Ipv6Addr) {}

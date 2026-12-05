@@ -40,6 +40,14 @@ fn a_held_command_says_what_it_waits_for_and_its_place_in_line() {
 }
 
 fn room_with_a_waiting_task(wake: Option<serde_json::Value>) -> (RuntimeSession, AgentInstance) {
+    room_with_a_task("waiting", "wait for the timer", wake)
+}
+
+fn room_with_a_task(
+    state: &str,
+    reason: &str,
+    wake: Option<serde_json::Value>,
+) -> (RuntimeSession, AgentInstance) {
     let agent = AgentInstance::new(
         "agent",
         "agent",
@@ -63,7 +71,7 @@ fn room_with_a_waiting_task(wake: Option<serde_json::Value>) -> (RuntimeSession,
     session.set_agents(vec![agent.clone()]);
     session.set_agent_tasks(vec![serde_json::from_value(serde_json::json!({
         "task_id": "task", "room_id": "room", "agent_id": "agent", "prompt_id": "task",
-        "provider_run_id": null, "revision": 1, "state": "waiting", "reason": "wait for the timer",
+        "provider_run_id": null, "revision": 1, "state": state, "reason": reason,
         "obligations": [],
         "wait": {"registration_ids": ["reg"], "inbox_cursor": 0, "deadline_ms": 5_000, "started_at_ms": 1},
         "last_progress_at_ms": 1, "correction_used": false, "pending_prompt_id": null,
@@ -140,4 +148,78 @@ fn a_waiting_task_with_no_armed_wake_shows_its_reason_and_deadline() {
             .count(),
         1
     );
+}
+
+/// Row 816: the pane names the agent's state and what it waits for, never the kernel's ledger.
+#[test]
+fn the_pane_shows_the_agent_state_never_a_task() {
+    for (state, reason, kind, text) in [
+        ("waiting", "", "Waiting", "Waiting for the next event"),
+        ("blocked", "", "Blocked", "Waiting for the next event"),
+        (
+            "cancelled",
+            "Stopped by an agent",
+            "Agent",
+            "Stopped by an agent",
+        ),
+    ] {
+        let (session, agent) = room_with_a_task(state, reason, None);
+        let shown = stripes(&session, &agent, &[]);
+        assert_eq!(shown.len(), 1, "{state}: {shown:?}");
+        assert_eq!(
+            (shown[0].kind.as_str(), shown[0].text.as_str()),
+            (kind, text),
+            "{state}"
+        );
+        let visible = format!("{} {} {:?}", shown[0].kind, shown[0].text, shown[0].detail);
+        assert!(!visible.to_lowercase().contains("task"), "{visible}");
+    }
+}
+
+/// Row 816: a goal shows its real state; cancelled reads cancelled, never done.
+#[test]
+fn a_goal_shows_its_real_state_and_cancelled_reads_cancelled() {
+    let goal = |id: &str, state: &str| {
+        serde_json::json!({
+            "task_id": id, "room_id": "room", "agent_id": "agent", "prompt_id": id,
+            "provider_run_id": null, "revision": 1, "state": state, "reason": "",
+            "obligations": [], "wait": null, "last_progress_at_ms": 1, "correction_used": false,
+            "pending_prompt_id": null,
+            "goal": {
+                "schema_version": 1, "id": format!("goal:{id}"), "owner_user_id": "owner",
+                "room_id": "room", "agent_id": "agent", "objective": "Ship it",
+                "original_prompt_id": id, "objective_revision": 1, "created_at_ms": 1,
+                "active_elapsed_ms": 0, "waiting_elapsed_ms": 0, "state_since_ms": 1,
+                "check_in_minutes": 5, "next_check_in_ms": null, "paused": false,
+                "continuation_sequence": 0, "check_count": 0, "evaluation": null,
+                "final_answer": null, "evidence": [],
+            },
+        })
+    };
+    let (mut session, agent) = room_with_a_task("done", "", None);
+    for (state, word) in [
+        ("working", "/goal · WORKING"),
+        ("waiting", "/goal · WAITING"),
+        ("blocked", "/goal · BLOCKED"),
+        ("done", "/goal · DONE"),
+        ("cancelled", "/goal · CANCELLED"),
+    ] {
+        // A later finished turn keeps the goal off the "Stopped" row the latest cancelled work gets.
+        let later = serde_json::json!({
+            "task_id": "later", "room_id": "room", "agent_id": "agent", "prompt_id": "later",
+            "provider_run_id": null, "revision": 1, "state": "done", "reason": "",
+            "obligations": [], "wait": null, "last_progress_at_ms": 1, "correction_used": false,
+            "pending_prompt_id": null,
+        });
+        session.set_agent_tasks(vec![
+            serde_json::from_value(goal("goal", state)).unwrap(),
+            serde_json::from_value(later).unwrap(),
+        ]);
+        let kinds = stripes(&session, &agent, &[])
+            .into_iter()
+            .map(|stripe| stripe.kind)
+            .filter(|kind| kind.starts_with("/goal"))
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, [word], "{state}");
+    }
 }

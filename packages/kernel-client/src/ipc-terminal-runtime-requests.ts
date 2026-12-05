@@ -276,7 +276,7 @@ export function cancelActivePromptRequest(sessionId: string, attachmentId: strin
 export const agentCancellationMinimumProtocolVersion = 987
 
 export function cancelAgentTaskRequest(sessionId: string, attachmentId: string, taskId: string, revision: number) {
-  return { CancelAgentTask: { session_id: sessionId, attachment_id: attachmentId, task_id: taskId, revision } }
+  return { CancelAgentWork: { session_id: sessionId, attachment_id: attachmentId, work_id: taskId, revision } }
 }
 
 export function cancelAgentWakeRequest(sessionId: string, attachmentId: string, wakeId: string) {

@@ -15,6 +15,7 @@ export type RuntimeProviderRun = {
   turn_accounting_model?: string | null
   turn_accounting_pending?: string | null
   variant: string | null
+  service_tier?: string | null
   usage_tokens_total: number | null
   usage?: {
     accounting?: ProviderTokenAccounting | null

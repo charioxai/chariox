@@ -35,6 +35,13 @@ const WAKE_CHECK_LIMIT: Duration = Duration::from_secs(180);
 
 /// What a report of a lost watch tells its agent to do: the kernel never starts the work again, the agent does.
 const LOST_NEXT_STEP: &str = "what it watched is gone: start it again and watch the new one";
+/// What a report of work that ended while no kernel watched it tells its agent: it may have done
+/// its job, and running it again repeats its effects.
+const ENDED_UNWATCHED_NEXT_STEP: &str =
+    "it may have finished its work: check its output and what it changed before running it again";
+/// What a report of a watch whose source may still be running tells its agent: a second start
+/// would run the work twice.
+const UNSUPERVISED_NEXT_STEP: &str = "it may still be running: look at it before starting it again";
 
 pub(crate) struct AgentWakeMonitor {
     pub(super) started_at_ms: u64,
@@ -370,7 +377,7 @@ impl KernelRuntimeState {
                 continue;
             }
             if wake.state == "cancelled" {
-                self.wake_notice(&wake, format!("Wake alert: '{}' was due and ended without firing: its task is blocked until its owner resumes or cancels it", wake.label));
+                self.wake_notice(&wake, format!("Wake alert: '{}' was due and ended without firing: the agent waits until its owner resumes or cancels it", wake.label));
                 recipients.insert((wake.room_id, wake.agent_id));
                 continue;
             }
@@ -741,10 +748,7 @@ impl KernelRuntimeState {
                 Ok(driver) => driver.recover(&wake),
                 Err(error) => Recovery::Lost(error.to_string()),
             };
-            if let Recovery::Lost(reason) = recovery {
-                self.withdraw_owner_wait_card(&wake);
-                self.report_lost_wake(&wake, now, &format!("the kernel restarted: {reason}"))?;
-            }
+            self.report_recovered_wake(&wake, now, recovery)?;
         }
         monitor.drivers.reconcile_ended();
         Ok(())
@@ -760,18 +764,66 @@ impl KernelRuntimeState {
                 Ok(driver) => driver.liveness(&wake),
                 Err(error) => Liveness::Lost(error.to_string()),
             };
-            if let Liveness::Lost(reason) = liveness {
-                self.report_lost_wake(&wake, now, &reason)?;
-            }
+            let ended = match liveness {
+                Liveness::Live => continue,
+                Liveness::Lost(reason) => Recovery::Lost(reason),
+                Liveness::Unsupervised(reason) => Recovery::Unsupervised(reason),
+            };
+            self.report_ended_wake(&wake, now, ended)?;
         }
         Ok(())
     }
 
+    /// What a restart's recovery found for one source from an earlier kernel, told to its agent.
+    pub(super) fn report_recovered_wake(
+        &self,
+        wake: &AgentWake,
+        now: u64,
+        recovery: Recovery,
+    ) -> Result<(), DaemonError> {
+        let Some((headline, reason, next)) = ended_report(recovery) else {
+            return Ok(());
+        };
+        self.withdraw_owner_wait_card(wake);
+        self.report_wake_end(
+            wake,
+            now,
+            &format!("the kernel restarted: {reason}"),
+            headline,
+            next,
+        )
+    }
+
+    /// A watch that ended without its source's answer, told to its agent with what to do next.
+    pub(super) fn report_ended_wake(
+        &self,
+        wake: &AgentWake,
+        now: u64,
+        ended: Recovery,
+    ) -> Result<(), DaemonError> {
+        let Some((headline, reason, next)) = ended_report(ended) else {
+            return Ok(());
+        };
+        self.report_wake_end(wake, now, &reason, headline, next)
+    }
+
+    #[cfg(test)]
     pub(super) fn report_lost_wake(
         &self,
         wake: &AgentWake,
         now: u64,
         reason: &str,
+    ) -> Result<(), DaemonError> {
+        self.report_wake_end(wake, now, reason, "was lost", LOST_NEXT_STEP)
+    }
+
+    fn report_wake_end(
+        &self,
+        wake: &AgentWake,
+        now: u64,
+        reason: &str,
+        headline: &str,
+        next: &str,
     ) -> Result<(), DaemonError> {
         let reason = crate::secret_redaction::redact_secrets(reason).into_owned();
         self.owned
@@ -780,15 +832,16 @@ impl KernelRuntimeState {
                 id: wake.id.clone(),
                 occurrence: format!("{}-lost", wake.id),
                 kind: "source_lost_reported".into(),
-                payload: serde_json::json!({"reason": reason}),
-                summary: Some(format!("lost: {reason}")),
+                // The agent reads its inbox when woken: the next step travels with the outcome.
+                payload: serde_json::json!({"reason": reason, "next": next}),
+                summary: Some(format!("{headline}: {reason}")),
                 end: Some(WakeEnd::Lost),
                 now,
             })?;
         self.wake_notice(
             wake,
             format!(
-                "Wake alert: '{}' was lost ({reason}); it is not relaunched; {LOST_NEXT_STEP}",
+                "Wake alert: '{}' {headline} ({reason}); it is not relaunched; {next}",
                 wake.label
             ),
         );
@@ -874,6 +927,21 @@ impl KernelRuntimeState {
     }
 }
 
+/// The headline, reason and next step of a watch that ended without its source's answer; none for
+/// one still watched.
+fn ended_report(ended: Recovery) -> Option<(&'static str, String, &'static str)> {
+    Some(match ended {
+        Recovery::Reattached => return None,
+        Recovery::Lost(reason) => ("was lost", reason, LOST_NEXT_STEP),
+        Recovery::EndedUnwatched(reason) => (
+            "ended while the kernel was down",
+            reason,
+            ENDED_UNWATCHED_NEXT_STEP,
+        ),
+        Recovery::Unsupervised(reason) => ("is no longer watched", reason, UNSUPERVISED_NEXT_STEP),
+    })
+}
+
 /// What a watch lost across a cold restart tells its owner: when the process
 /// was last seen, whether recovery stopped it or it ended while the kernel
 /// was down, and (as #1757's `LOST_NEXT_STEP`) what to do.
@@ -889,16 +957,18 @@ fn lost_watch_report(wake: &AgentWake, now: u64, outcome: LostWatch) -> String {
         LostWatch::Stopped => ("the kernel restarted and stopped it and its exit is unknown", LOST_NEXT_STEP),
         LostWatch::NotFound => (
             "no process of it was found after the restart, so it ended while the kernel was down and its exit is unknown",
-            LOST_NEXT_STEP,
+            ENDED_UNWATCHED_NEXT_STEP,
         ),
         // Survivors cannot be ruled out: never say the work is gone.
         LostWatch::StoppedSome => (
             "the kernel restarted and stopped the processes it could attribute to it, but cannot rule out others it started, so it may still be running and its exit is unknown",
             CHECK_FIRST,
         ),
+        // It most likely ended unwatched, maybe after doing its work (a migration leaves no
+        // survivor): finding none is no reason to run it again.
         LostWatch::NoneAttributed => (
             "no process of it was found after the restart, so it most likely ended while the kernel was down, but the kernel cannot rule out others it started, so it may still be running and its exit is unknown",
-            CHECK_FIRST,
+            "check for what remains first, then check its output and what it changed before deciding to run it again",
         ),
         LostWatch::Unconfirmed => (
             "the kernel restarted and could not confirm that it, or anything it started, has stopped, so it may still be running and its exit is unknown",

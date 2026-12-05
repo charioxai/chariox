@@ -345,6 +345,44 @@ fn sudo_shell_cli_child() {
         });
 }
 
+/// Serves `f`'s kernel on `kernel.sock` in `root`, the socket its agents' shells reach, until
+/// the returned shutdown is sent or dropped.
+async fn serve_on_socket(
+    f: &super::tests::Fixture,
+    root: &Path,
+) -> (
+    ShellDrillShutdown,
+    tokio::task::JoinHandle<Result<(), DaemonError>>,
+) {
+    let socket = root.join("kernel.sock");
+    let mut config = f.state.owned.config_projection.snapshot();
+    config.local_socket_path = socket.clone();
+    config.runtime_mcp_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    f.state.owned.config_projection.update(config);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(
+        crate::runtime_transport::run_kernel_websocket_server_with_router_on_listener(
+            Arc::new(f.router.clone()),
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            async {
+                let _ = stopped.await;
+            },
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (ShellDrillShutdown(Some(stop)), server)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sudo_shell_live_throwaway_kernel_cli_keeps_owner_authority_after_yield() {
     let scratch = ShellDrillScratch::new();
@@ -371,36 +409,7 @@ done
         cli_command
     );
     let f = fixture_with_provider(Some(&script));
-    let socket = scratch_root.join("kernel.sock");
-    {
-        let mut config = f.state.owned.config_projection.snapshot();
-        config.local_socket_path = socket.clone();
-        config.runtime_mcp_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        f.state.owned.config_projection.update(config);
-    }
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let mut shutdown = ShellDrillShutdown(Some(stop));
-    let router = Arc::new(f.router.clone());
-    let server = tokio::spawn(
-        crate::runtime_transport::run_kernel_websocket_server_with_router_on_listener(
-            router,
-            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            async {
-                let _ = stopped.await;
-            },
-        ),
-    );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !socket.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let (mut shutdown, server) = serve_on_socket(&f, scratch_root).await;
     let state = f.state.clone();
     let request = f.request.clone();
     let entry = tokio::spawn(async move {
@@ -993,6 +1002,7 @@ idle()
         let started = crate::app::StartedProviderLaunch {
             run: f.run.clone(),
             previous_active_run_id: None,
+            older_launches: Vec::new(),
             provider_credential_env: Default::default(),
         };
         if runtime_completion {
@@ -1206,4 +1216,540 @@ async fn a_sub_agent_requests_one_owner_access_card_with_its_own_identity() {
         }
         assert!(f.state.passkey_prompts_for("local").is_empty());
     }
+}
+
+/// Row 776: the owner's agent starts a background command from a shell call that then exits.
+/// Covered while it was in the agent's tree, the command keeps the agent's access after the
+/// shell is gone; an uncovered sibling does not, and nothing outside the tree can be covered.
+#[tokio::test]
+async fn an_owners_agent_covers_its_background_process_past_the_shell_that_started_it() {
+    let scratch = ShellDrillScratch::new();
+    let dir = scratch.path().display().to_string();
+    let script = format!(
+        "(sleep 120 & echo $! > {dir}/covered; sleep 120 & echo $! > {dir}/uncovered; \
+         while [ ! -e {dir}/release ]; do sleep 0.05; done) & while :; do sleep 1; done"
+    );
+    let f = fixture_with_provider(Some(&script));
+    let _turn = running(&f);
+    let covered: u32 = file(&scratch.path().join("covered"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    let uncovered: u32 = file(&scratch.path().join("uncovered"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    // The shell publishes $! before its child execs: read identities only once both run `sleep`.
+    wait_for_sleep_exec(covered).await;
+    wait_for_sleep_exec(uncovered).await;
+    let identity = |pid: u32| inspect(pid).unwrap().0;
+    let reach = f
+        .state
+        .reach_for_peer(&identity(covered))
+        .expect("the command is in the agent's tree while its shell runs");
+    assert!(f.state.reach_for_peer(&identity(uncovered)).is_ok());
+    let process = f
+        .state
+        .cover_agent_process(
+            &reach.run_id,
+            &crate::local::CoverKernelAccessProcessRequest {
+                pid: covered,
+                start: Some(identity(covered).start),
+            },
+        )
+        .expect("the owner's agent covers its own background command");
+    assert_eq!(process.pid, covered);
+    // The kernel's own process is outside any agent's tree.
+    assert!(f
+        .state
+        .cover_agent_process(
+            &reach.run_id,
+            &crate::local::CoverKernelAccessProcessRequest {
+                pid: std::process::id(),
+                start: None,
+            },
+        )
+        .is_err());
+
+    std::fs::write(scratch.path().join("release"), b"1").unwrap();
+    let shell_gone =
+        |pid: u32| f.state.reach_for_peer(&identity(pid)).is_err() || parent_of(pid) == Some(1);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !shell_gone(uncovered) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the shell that linked the commands to the agent exits");
+    assert!(
+        f.state.reach_for_peer(&identity(uncovered)).is_err(),
+        "an uncovered command loses the agent's access with its shell"
+    );
+    let kept = f
+        .state
+        .reach_for_peer(&identity(covered))
+        .expect("the covered command keeps the agent's access after its shell exits");
+    assert_eq!(kept.id, reach.id);
+    for pid in [covered, uncovered] {
+        // SAFETY: one signal to exactly the pids this test started.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
+/// The pid of `pid`'s parent now, from the OS, as the kernel reads it on every platform.
+fn parent_of(pid: u32) -> Option<u32> {
+    inspect(pid).ok().map(|(_, parent)| parent)
+}
+
+/// Row 776: a command covered while it was still its launcher keeps the agent's access after
+/// it execs in the same process and after the shell that linked it to the agent exits.
+#[tokio::test]
+async fn an_owners_agent_cover_survives_the_exec_of_the_covered_launcher() {
+    let scratch = ShellDrillScratch::new();
+    let dir = scratch.path().display().to_string();
+    let script = format!(
+        "(sh -c 'while [ ! -e {dir}/exec ]; do sleep 0.05; done; exec sleep 120' & \
+         echo $! > {dir}/launcher; sleep 120 & echo $! > {dir}/sibling; \
+         while [ ! -e {dir}/release ]; do sleep 0.05; done) & while :; do sleep 1; done"
+    );
+    let f = fixture_with_provider(Some(&script));
+    let _turn = running(&f);
+    let pid = |name: &str| {
+        let path = scratch.path().join(name);
+        async move { file(&path).await.trim().parse::<u32>().unwrap() }
+    };
+    let (launcher, sibling) = (pid("launcher").await, pid("sibling").await);
+    let identity = |pid: u32| inspect(pid).unwrap().0;
+    let cover = |pid: u32| {
+        let run_id = f.state.reach_for_peer(&identity(pid)).unwrap().run_id;
+        f.state.cover_agent_process(
+            &run_id,
+            &crate::local::CoverKernelAccessProcessRequest { pid, start: None },
+        )
+    };
+    let reach = f.state.reach_for_peer(&identity(launcher)).unwrap();
+    cover(launcher).expect("the agent covers its launcher before it execs");
+    let shell = parent_of(launcher).unwrap();
+
+    std::fs::write(scratch.path().join("exec"), b"1").unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !identity(launcher).executable.ends_with("/sleep") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the launcher execs its command in the same process");
+    let _cleanup = SiblingCleanup::new(vec![launcher, sibling]);
+    // A later cover by the agent keeps the earlier one, which now runs another program.
+    cover(sibling).expect("the agent covers a second command");
+
+    std::fs::write(scratch.path().join("release"), b"1").unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while parent_of(launcher) == Some(shell) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the shell that linked the command to the agent exits");
+    let kept = f
+        .state
+        .reach_for_peer(&identity(launcher))
+        .expect("the exec'd command keeps the agent's access after its shell exits");
+    assert_eq!(kept.id, reach.id);
+    assert!(f.state.reach_for_peer(&identity(sibling)).is_ok());
+}
+
+/// Row 776: an agent's covers end with its run, on either teardown of the run, so the covers
+/// of ended runs do not pile up for every later access lookup to carry.
+#[tokio::test]
+async fn an_owners_agent_covers_end_with_its_run() {
+    let scratch = ShellDrillScratch::new();
+    let dir = scratch.path().display().to_string();
+    let script = format!(
+        "(sleep 120 & echo $! > {dir}/covered; \
+         while [ ! -e {dir}/release ]; do sleep 0.05; done) & while :; do sleep 1; done"
+    );
+    let f = fixture_with_provider(Some(&script));
+    let _turn = running(&f);
+    let covered: u32 = file(&scratch.path().join("covered"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    // The shell publishes $! before its child execs: capture the `sleep`, not the shell.
+    let identity = wait_for_sleep_exec(covered).await;
+    let _cleanup = SiblingCleanup::new(vec![covered]);
+    let run_id = f.state.reach_for_peer(&identity).unwrap().run_id;
+    f.state
+        .cover_agent_process(
+            &run_id,
+            &crate::local::CoverKernelAccessProcessRequest {
+                pid: covered,
+                start: None,
+            },
+        )
+        .unwrap();
+    let covers = || {
+        f.state
+            .owned
+            .provider_process_tracking
+            .snapshot()
+            .agent_covered
+    };
+    assert!(covers().contains_key(&run_id));
+
+    // Removal makes one attempt and keeps a provider tree that has not stopped yet for a retry.
+    crate::test_support::retry_while_retiring(&mut *f.app.lock().await, |app| {
+        crate::app::ProviderProcessTracker::new(app).remove_run(&run_id)
+    })
+    .unwrap();
+    assert!(
+        !covers().contains_key(&run_id),
+        "the ended run's covers stay behind"
+    );
+    assert!(f.state.reach_for_peer(&identity).is_err());
+
+    // The runtime's teardown of a run takes them as well.
+    f.state
+        .owned
+        .provider_process_tracking
+        .write()
+        .agent_covered
+        .insert(run_id.clone(), vec![identity]);
+    f.state
+        .owned
+        .remove_provider_process_tracking_for_run(&run_id, None);
+    assert!(
+        !covers().contains_key(&run_id),
+        "the ended run's covers stay behind"
+    );
+}
+
+/// Row 776: a cover verified while its run was live and stored after the run's teardown dropped
+/// the run's covers does not bring them back: the ended run's entry stays gone.
+#[tokio::test]
+async fn a_cover_stored_after_its_runs_teardown_leaves_no_entry() {
+    let scratch = ShellDrillScratch::new();
+    let dir = scratch.path().display().to_string();
+    let script = format!(
+        "(sleep 120 & echo $! > {dir}/covered; \
+         while [ ! -e {dir}/release ]; do sleep 0.05; done) & while :; do sleep 1; done"
+    );
+    let f = fixture_with_provider(Some(&script));
+    let _turn = running(&f);
+    let covered: u32 = file(&scratch.path().join("covered"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    let _cleanup = SiblingCleanup::new(vec![covered]);
+    let run_id = f
+        .state
+        .reach_for_peer(&wait_for_sleep_exec(covered).await)
+        .unwrap()
+        .run_id;
+    // The teardown has ended the run and dropped its covers; its process tree is still tracked,
+    // as it is until the same teardown removes it.
+    let mut ended = f.state.owned.provider_store.get_run(&run_id).unwrap();
+    ended.mark_ended();
+    f.state
+        .owned
+        .provider_store
+        .write()
+        .insert_run_for_test(ended);
+    f.state
+        .owned
+        .provider_process_tracking
+        .write()
+        .agent_covered
+        .remove(&run_id);
+
+    let refused = f.state.cover_agent_process(
+        &run_id,
+        &crate::local::CoverKernelAccessProcessRequest {
+            pid: covered,
+            start: None,
+        },
+    );
+    assert!(
+        !f.state
+            .owned
+            .provider_process_tracking
+            .snapshot()
+            .agent_covered
+            .contains_key(&run_id),
+        "the ended run's covers came back"
+    );
+    assert_eq!(
+        crate::runtime::kernel_access::Refusal::exact(&refused.unwrap_err()),
+        Some(crate::runtime::kernel_access::Refusal::Ended)
+    );
+}
+
+/// Row 776: restart recovery ends the handed-over runs no recovered prompt claimed, and with them
+/// the covers the hot reload carried for them; a claimed, running run keeps its covers.
+#[tokio::test]
+async fn restart_recovery_ends_the_covers_of_unclaimed_handed_over_runs() {
+    let f = fixture_with_provider(None);
+    let cover = inspect(std::process::id()).unwrap().0;
+    let unclaimed = "a-handed-over-run-no-prompt-claimed".to_string();
+    let covers = BTreeMap::from([
+        (f.run.id().to_string(), vec![cover.clone()]),
+        (unclaimed.clone(), vec![cover.clone()]),
+    ]);
+    f.state
+        .owned
+        .provider_process_tracking
+        .write()
+        .agent_covered = covers;
+
+    f.state.end_agent_covers_left_by_restart();
+
+    assert_eq!(
+        f.state
+            .owned
+            .provider_process_tracking
+            .snapshot()
+            .agent_covered,
+        BTreeMap::from([(f.run.id().to_string(), vec![cover])]),
+        "the unclaimed run's covers stay behind"
+    );
+}
+
+/// Row 776: a stopping kernel has copied, or is about to copy, the covers it hands to the next
+/// program, so it refuses a later cover for a retry there instead of acknowledging one it drops.
+#[tokio::test]
+async fn a_stopping_kernel_refuses_an_owners_agent_cover_for_a_retry() {
+    let scratch = ShellDrillScratch::new();
+    let dir = scratch.path().display().to_string();
+    let script = format!(
+        "(sleep 120 & echo $! > {dir}/covered; \
+         while [ ! -e {dir}/release ]; do sleep 0.05; done) & while :; do sleep 1; done"
+    );
+    let f = fixture_with_provider(Some(&script));
+    let _turn = running(&f);
+    let covered: u32 = file(&scratch.path().join("covered"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    let _cleanup = SiblingCleanup::new(vec![covered]);
+    let run_id = f
+        .state
+        .reach_for_peer(&wait_for_sleep_exec(covered).await)
+        .unwrap()
+        .run_id;
+    let stopping = |value: bool| {
+        f.state
+            .owned
+            .kernel_stopping
+            .store(value, std::sync::atomic::Ordering::SeqCst)
+    };
+    stopping(true);
+    let refused = f.state.cover_agent_process(
+        &run_id,
+        &crate::local::CoverKernelAccessProcessRequest {
+            pid: covered,
+            start: None,
+        },
+    );
+    stopping(false);
+    let refusal = crate::runtime::kernel_access::Refusal::exact(&refused.unwrap_err());
+    assert_eq!(
+        refusal,
+        Some(crate::runtime::kernel_access::Refusal::Unconfirmed)
+    );
+    assert!(refusal.unwrap().transport_error().retryable);
+    assert!(!f
+        .state
+        .owned
+        .provider_process_tracking
+        .snapshot()
+        .agent_covered
+        .contains_key(&run_id));
+}
+
+#[test]
+#[ignore = "background command of the owner's agent for the cover drill"]
+fn agent_cover_background_child() {
+    let (Ok(root), Ok(label)) = (
+        std::env::var("CHARIOX_AGENT_COVER_ROOT"),
+        std::env::var("CHARIOX_AGENT_COVER_LABEL"),
+    ) else {
+        return;
+    };
+    // Its own session, as a detached command's: the end of the agent's terminal leaves it running.
+    unsafe { libc::setsid() };
+    let root = Path::new(&root);
+    let go = root.join(format!("{label}-go"));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            loop {
+                let Ok(frame) = std::fs::read_to_string(&go) else {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                };
+                std::fs::remove_file(&go).unwrap();
+                let (mut socket, _) = tokio_tungstenite::client_async(
+                    "ws://localhost/kernel",
+                    tokio::net::UnixStream::connect(root.join("kernel.sock"))
+                        .await
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                socket.send(Message::Text(frame.into())).await.unwrap();
+                let text = loop {
+                    let Some(Ok(Message::Text(text))) = socket.next().await else {
+                        continue;
+                    };
+                    let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if result["request_id"] == "probe" {
+                        break text;
+                    }
+                };
+                let partial = root.join(format!("{label}-result.partial"));
+                std::fs::write(&partial, text.as_bytes()).unwrap();
+                std::fs::rename(&partial, root.join(format!("{label}-result"))).unwrap();
+            }
+        });
+}
+
+/// What the background command `label` got back for `request` through the kernel's socket.
+async fn from_background(
+    root: &Path,
+    label: &str,
+    request: serde_json::Value,
+) -> serde_json::Value {
+    let result = root.join(format!("{label}-result"));
+    let _ = std::fs::remove_file(&result);
+    let frame = serde_json::json!({"type": "request", "request_id": "probe",
+        "command_id": format!("{label}-{}", rand::random::<u64>()), "request": request});
+    // Renamed into place, so the command never reads a half-written request.
+    let partial = root.join(format!("{label}-go.partial"));
+    std::fs::write(&partial, frame.to_string()).unwrap();
+    std::fs::rename(&partial, root.join(format!("{label}-go"))).unwrap();
+    let response = serde_json::from_str(&file(&result).await).unwrap();
+    std::fs::remove_file(&result).unwrap();
+    response
+}
+
+/// Row 776 through the real socket: the owner's agent covers a background command from its shell;
+/// once the shell exits, the command still has the agent's access and a sibling it did not cover
+/// has none; the cover ends with the agent's run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owners_agent_covers_its_background_command_through_the_kernel_socket() {
+    let scratch = ShellDrillScratch::new();
+    let root = scratch.path();
+    let executable = std::env::current_exe().unwrap();
+    let background = |label: &str| {
+        format!(
+            "CHARIOX_AGENT_COVER_ROOT='{0}' CHARIOX_AGENT_COVER_LABEL={label} '{1}' \
+             agent_cover_background_child --ignored > /dev/null 2>&1 & echo $! > '{0}/{label}'",
+            root.display(),
+            executable.display()
+        )
+    };
+    let script = format!(
+        r#"
+(
+    {2}
+    {3}
+    while [ ! -e '{0}/release' ]; do
+        if test -f '{0}/probe'; then
+            rm '{0}/probe'
+            CHARIOX_SUDO_SHELL_PROBE_ROOT='{0}' '{1}' sudo_shell_cli_child --ignored > /dev/null 2>&1
+        fi
+        sleep .02
+    done
+) &
+while :; do sleep 1; done
+"#,
+        root.display(),
+        executable.display(),
+        background("covered"),
+        background("sibling"),
+    );
+    let f = fixture_with_provider(Some(&script));
+    let (mut shutdown, server) = serve_on_socket(&f, root).await;
+    let _turn = running(&f);
+    let pid = |label: &str| {
+        let path = root.join(label);
+        async move { file(&path).await.trim().parse::<u32>().unwrap() }
+    };
+    let (covered, sibling) = (pid("covered").await, pid("sibling").await);
+    let settled = |pid: u32| {
+        let executable = std::fs::canonicalize(&executable).unwrap();
+        async move {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while Path::new(&inspect(pid).unwrap().0.executable) != executable {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    settled(covered).await;
+    settled(sibling).await;
+    let _cleanup = SiblingCleanup::new(vec![covered, sibling]);
+    let shell = parent_of(covered).unwrap();
+
+    // The shell names the command it started, as `chariox access cover --pid $!` does.
+    std::fs::write(
+        root.join("probe-frame.json"),
+        serde_json::json!({"type": "request", "request_id": "probe", "command_id": "cover",
+            "request": {"CoverKernelAccessProcess": {"pid": covered}}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(root.join("probe"), "probe").unwrap();
+    let cover: serde_json::Value = serde_json::from_str(&file(&root.join("result")).await).unwrap();
+    assert!(cover["error"].is_null(), "{cover}");
+    assert_eq!(
+        cover["response"]["KernelAccessCovered"]["process"]["pid"],
+        covered
+    );
+
+    std::fs::write(root.join("release"), b"1").unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while parent_of(covered) == Some(shell) || parent_of(sibling) == Some(shell) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the shell that linked the commands to the agent exits");
+    let status = serde_json::json!({"GetKernelAccessStatus": {}});
+    let list = serde_json::json!({"ListSessions": null});
+    let state = |response: &serde_json::Value| {
+        response["response"]["KernelAccessStatus"]["status"]["state"].clone()
+    };
+    let kept = from_background(root, "covered", status.clone()).await;
+    assert_eq!(state(&kept), "granted", "{kept}");
+    let listed = from_background(root, "covered", list.clone()).await;
+    assert!(listed["error"].is_null(), "{listed}");
+    let refused = from_background(root, "sibling", list.clone()).await;
+    assert!(!refused["error"].is_null(), "{refused}");
+    assert_ne!(
+        state(&from_background(root, "sibling", status.clone()).await),
+        "granted"
+    );
+
+    // Removal makes one attempt and keeps a provider tree that has not stopped yet for a retry.
+    crate::test_support::retry_while_retiring(&mut *f.app.lock().await, |app| {
+        crate::app::ProviderProcessTracker::new(app).remove_run(f.run.id())
+    })
+    .unwrap();
+    let ended = from_background(root, "covered", status).await;
+    assert_ne!(state(&ended), "granted", "{ended}");
+    let refused = from_background(root, "covered", list).await;
+    assert!(!refused["error"].is_null(), "{refused}");
+
+    let _ = shutdown.0.take().unwrap().send(());
+    server.await.unwrap().unwrap();
 }

@@ -930,7 +930,7 @@ async fn a_notification_turn_runs_under_the_held_task_whose_call_ended_in_its_ba
         .dispatch_authenticated_runtime_tool_call(
             &token,
             "chariox.events.inbox",
-            serde_json::json!({"task_id": team.task.task_id, "origin_prompt_id": team.child_prompt.id()}),
+            serde_json::json!({"work_id": team.task.task_id, "origin_prompt_id": team.child_prompt.id()}),
         )
         .await
         .expect("the turn acts for the task whose call ended");
@@ -1996,4 +1996,294 @@ async fn a_wake_turn_that_leaves_its_outcome_unacknowledged_is_still_held_for_it
     sweep(&team).await;
     assert!(working(&team));
     assert!(child_finished(&team).is_empty());
+}
+
+/// One message on `task`'s turn `prompt`, from `from` to `to`.
+fn send(
+    team: &Team,
+    task: &str,
+    prompt: &str,
+    from: &str,
+    to: &str,
+    text: &str,
+    reply: bool,
+) -> u64 {
+    let mut event = crate::durable_state::agent_lifecycle::occurrence(
+        &team.room,
+        to,
+        from,
+        &format!("{from}-{text}"),
+        "message",
+        serde_json::json!({ "message": text }),
+    );
+    event.reply_requested = reply;
+    let crate::durable_state::agent_lifecycle::Outcome::Event(event) = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Send {
+            task: task.into(),
+            prompt: prompt.into(),
+            event,
+        })
+        .unwrap()
+    else {
+        panic!("sent")
+    };
+    event.sequence
+}
+
+/// The parent asks the working child for a reply; the child reads the request in its turn.
+fn parent_asks_and_child_reads(team: &Team) -> u64 {
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: team.room.clone(),
+            agent: team.parent.clone(),
+            prompt: "asker-turn".into(),
+            run: None,
+            now: 1,
+        })
+        .unwrap();
+    let question = send(
+        team,
+        "asker-turn",
+        "asker-turn",
+        &team.parent,
+        &team.child,
+        "Is the port free?",
+        true,
+    );
+    let read = team
+        .runtime
+        .read_agent_inbox(&team.room, &team.child, None, &serde_json::json!({}))
+        .unwrap();
+    assert!(
+        read["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["sequence"] == question),
+        "{read}"
+    );
+    question
+}
+
+fn reply_results(team: &Team, question: u64) -> Vec<serde_json::Value> {
+    let source = format!("agent-event-{}-{question}", team.child);
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&team.room, &team.parent, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.source_id == source)
+        .map(|event| event.payload["public_answer"].clone())
+        .collect()
+}
+
+/// A request read in a turn that is held for its background call settles at that turn's end,
+/// as it would at any turn's end: with the message that turn sent the asker, else with no
+/// answer. The notification turn after the call is later work and changes neither.
+#[tokio::test]
+async fn a_request_read_in_a_turn_held_for_a_background_call_settles_when_that_turn_ends() {
+    for replied in [true, false] {
+        let team = team_with(
+            &format!("background-hold-read-request-{replied}"),
+            None,
+            false,
+        )
+        .await;
+        let child_task = team.task.task_id.clone();
+        let child_prompt = team.child_prompt.id().to_owned();
+        let question = parent_asks_and_child_reads(&team);
+        if replied {
+            send(
+                &team,
+                &child_task,
+                &child_prompt,
+                &team.child,
+                &team.parent,
+                "The port is free.",
+                false,
+            );
+        }
+        apply(
+            &team,
+            vec![
+                tool_chunk(&lifecycle("claude_background_launched")),
+                text_chunk("started the server"),
+            ],
+        )
+        .await;
+        team.runtime
+            .owned
+            .complete_local_prompt_without_advance(&team.room, &team.child, Some(&team.child_run))
+            .unwrap();
+        let settlement = team
+            .runtime
+            .owned
+            .settle_agent_task(
+                &team.room,
+                &team.child,
+                &team.child_prompt,
+                &team.child_run,
+                false,
+            )
+            .unwrap();
+        assert!(settlement.is_none(), "replied {replied}: {settlement:?}");
+        assert!(working(&team), "replied {replied}");
+        let expected = if replied {
+            serde_json::json!({"agent_id": team.child, "excerpt": "The port is free."})
+        } else {
+            serde_json::json!({
+                "kind": "no_answer",
+                "agent_id": team.child,
+                "reason": "No answer to this request. It arrived while the agent was busy.",
+            })
+        };
+        assert_eq!(
+            reply_results(&team, question),
+            vec![expected.clone()],
+            "replied {replied}: at the held turn's end"
+        );
+        // The notification turn messages the asker too; the request was already answered.
+        apply(
+            &team,
+            vec![
+                ended_at(crate::session::unix_epoch_ms()),
+                text_chunk("the server exited with code 0"),
+            ],
+        )
+        .await;
+        send(
+            &team,
+            &child_task,
+            &child_prompt,
+            &team.child,
+            &team.parent,
+            "The server exited.",
+            false,
+        );
+        team.runtime
+            .settle_owned_provider_prompt(&team.room, &team.child_run, true, false, false)
+            .await
+            .unwrap();
+        assert_eq!(child_finished(&team).len(), 1, "replied {replied}");
+        assert_eq!(
+            reply_results(&team, question),
+            vec![expected],
+            "replied {replied}: after the notification turn"
+        );
+    }
+}
+
+/// Review 1856-2: two held tasks on one run, the newer one still Working. The notification turn
+/// of the older one reads and acknowledges a reply request through its own task: the request
+/// settles when that turn ends, not with the newer task.
+#[tokio::test]
+async fn a_request_read_in_the_older_held_tasks_notification_turn_settles_at_its_end() {
+    let team = child_with_a_call_running("background-hold-older-notification-read").await;
+    let message_prompt = status_message(&team, false).await;
+    let mut launched = lifecycle("claude_background_launched");
+    launched["id"] = "message-job".into();
+    apply(&team, vec![tool_chunk(&launched)]).await;
+    team.runtime
+        .settle_owned_provider_prompt(&team.room, &team.child_run, true, false, true)
+        .await
+        .unwrap();
+    let message_task = || {
+        team.runtime
+            .owned
+            .durable_state_store
+            .agent_turn_task(&team.room, &team.child, &message_prompt)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(message_task().state, ExecutionState::Working);
+    assert!(working(&team));
+
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                chunks: vec![
+                    ended_at(crate::session::unix_epoch_ms()),
+                    text_chunk("the server exited with code 0"),
+                ],
+                provider_own_turn: ProviderOwnTurnSignal::Running,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: team.room.clone(),
+            agent: team.parent.clone(),
+            prompt: "asker-turn".into(),
+            run: None,
+            now: 1,
+        })
+        .unwrap();
+    let question = send(
+        &team,
+        "asker-turn",
+        "asker-turn",
+        &team.parent,
+        &team.child,
+        "Is the port free?",
+        true,
+    );
+    let token = team
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&team.child_run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    let turn = serde_json::json!({"work_id": team.task.task_id, "origin_prompt_id": team.child_prompt.id()});
+    let read = team
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(&token, "chariox.events.inbox", turn.clone())
+        .await
+        .unwrap();
+    assert!(
+        read.ok && read.payload.to_string().contains("Is the port free?"),
+        "{}",
+        read.payload
+    );
+    let mut ack = turn;
+    ack["sequence"] = question.into();
+    let acked = team
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(&token, "chariox.events.ack", ack)
+        .await
+        .unwrap();
+    assert!(acked.ok, "{}", acked.payload);
+    apply_own_turn(&team, ProviderOwnTurnSignal::Ended, true, Vec::new()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    team.runtime
+        .settle_owned_provider_prompt(&team.room, &team.child_run, false, false, false)
+        .await
+        .unwrap();
+    assert!(!working(&team), "the older task's turn ended");
+    assert_eq!(message_task().state, ExecutionState::Working);
+    assert_eq!(
+        reply_results(&team, question),
+        vec![serde_json::json!({
+            "kind": "no_answer",
+            "agent_id": team.child,
+            "reason": "No answer to this request. It arrived while the agent was busy.",
+        })]
+    );
 }

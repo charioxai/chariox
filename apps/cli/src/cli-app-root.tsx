@@ -425,11 +425,11 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     getFallbackStreamingAgentId: () => focusedAgentId() ?? streamingAgentId(),
     getCancellableTaskAgentId: () => {
       const agent = focusedAgentId() ?? sessionState().focused_agent_id
-      return sessionState().agent_tasks?.some((task) => task.agent_id === agent
+      return sessionState().agent_work?.some((task) => task.agent_id === agent
         && (!["done", "cancelled"].includes(task.state)
           || task.obligations.some((obligation) => obligation.status === "open"))) ? agent ?? null : null
     },
-    onNothingToCancel: () => setStatusLine("No active prompt or unfinished task on the focused agent."),
+    onNothingToCancel: () => setStatusLine("Nothing to cancel: the focused agent is idle."),
     cancelActivePrompt: (sessionId, attachmentId, targetAgentId) => cancelActivePrompt(client, sessionId, attachmentId, targetAgentId),
     onCancellationRequested: (targetAgentId) => {
       appLogger?.info("requested active prompt cancellation")
@@ -594,7 +594,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     getCwd: () => process.cwd(),
     flashFooter: (message, tone, display) => flashFooter(message, tone, display),
   })
-  const subAgents = createCliSubAgentsComposition({ client, session: sessionState, attached: isAttached, focusedAgentId, width: () => dimensions().width })
+  const subAgents = createCliSubAgentsComposition({ client, session: sessionState, attached: isAttached, attachmentId: () => attachmentState()?.id ?? null, focusedAgentId, width: () => dimensions().width, failed: error => appLogger?.error("sub_agents_cancel_failed", { error: formatError(error) }) })
   const {
     assignDialogOverlayBox, closeActiveDialogOverlay, closeHotkeys, closeSessionBrowserDialog,
     closeTerminalPairingDialog, captureCopyKey, capturePaste, replayCopyKey, discardCopyInput, copyPromptSelection, dialogOverlayOpen, handleHotkeysToggleShortcut,

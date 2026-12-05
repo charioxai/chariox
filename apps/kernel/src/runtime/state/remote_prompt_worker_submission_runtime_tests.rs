@@ -1474,6 +1474,7 @@ async fn leased_prompt_uses_shared_handoff_dispatch_before_provider_submission()
                 account_profile: leased.account_profile.clone(),
                 model: leased.model.clone(),
                 effort: leased.effort.clone(),
+                service_tier: None,
             },
             None,
             "Continue the investigation",

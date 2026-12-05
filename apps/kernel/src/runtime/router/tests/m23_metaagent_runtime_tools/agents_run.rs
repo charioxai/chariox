@@ -355,6 +355,140 @@ async fn cancelled_call_restores_ends() {
     );
 }
 
+/// What a client reads of `agent`'s waits: the room's own agent in its pane (the session state),
+/// a sub-agent on its node in the tree below the room's agent. The labels it lists and what it
+/// names first.
+async fn read_waits(
+    world: &World,
+    agent: &str,
+) -> (
+    Vec<String>,
+    Option<crate::runtime::projection::AgentWaitingOn>,
+) {
+    let liveness = if agent == world.ids["a"] {
+        let request = LocalDaemonRequest::GetSessionState(crate::local::GetSessionStateRequest {
+            session_id: world.room.clone(),
+        });
+        let LocalDaemonResponse::SessionState { agent_activity, .. } = world
+            .router
+            .dispatch(
+                KernelCommand::from_local_request("agents-run-pane", None, None, &request),
+                request,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("session state")
+        };
+        Some(agent_activity[agent].liveness.clone())
+    } else {
+        let request = LocalDaemonRequest::ListDescendants(crate::local::ListDescendantsRequest {
+            session_id: world.room.clone(),
+            agent_id: world.ids["a"].clone(),
+        });
+        let LocalDaemonResponse::AgentTree { tree } = world
+            .router
+            .dispatch(
+                KernelCommand::from_local_request("agents-run-tree", None, None, &request),
+                request,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("agent tree")
+        };
+        tree.nodes
+            .into_iter()
+            .find(|node| node.agent_id == agent)
+            .expect("the caller is a node of the tree")
+            .liveness
+    }
+    .unwrap_or_default();
+    (
+        liveness
+            .waiting_events
+            .iter()
+            .map(|event| event.label.clone())
+            .collect(),
+        liveness.waiting_on,
+    )
+}
+
+/// Row 566: an agent blocked in `chariox.agents.run` waits on its workers, not on its provider:
+/// the room's agent in its pane, a sub-agent on its tree node. Each worker still running is named,
+/// and none once the call returned.
+#[test]
+fn a_room_agent_blocked_on_its_workers_waits_on_each_one_still_running() {
+    run_large_stack_async_test("agents-run-pane-waits", || {
+        blocked_caller_waits_on_workers("agents-run-pane-waits", "a")
+    });
+}
+
+#[test]
+fn a_sub_agent_blocked_on_its_workers_waits_on_each_one_still_running() {
+    run_large_stack_async_test("agents-run-node-waits", || {
+        blocked_caller_waits_on_workers("agents-run-node-waits", "b")
+    });
+}
+
+async fn blocked_caller_waits_on_workers(label: &'static str, who: &'static str) {
+    use crate::runtime::projection::AgentWaitKind;
+    let world = world(label).await;
+    let caller = world.ids[who].clone();
+    let prompt = running_turn_of(&world, &caller).await;
+    let call = world.router.dispatch_authenticated_runtime_tool_call(
+        &world.tokens[who],
+        AGENTS_RUN,
+        serde_json::json!({
+            "workers": [
+                {"name": "w1", "brief": "summarise module one"},
+                {"name": "w2", "brief": "summarise module two"},
+            ],
+            "origin_prompt_id": prompt,
+        }),
+    );
+    let mut call = Box::pin(call);
+    let drive = async {
+        let workers = started_workers(&world, &["w1", "w2"]).await;
+        let (labels, waiting_on) = read_waits(&world, &caller).await;
+        assert_eq!(labels, vec!["sub-agent w1", "sub-agent w2"]);
+        let waiting_on = waiting_on.expect("the caller waits on something");
+        assert_eq!(waiting_on.kind, AgentWaitKind::Source, "{waiting_on:?}");
+        assert_eq!(waiting_on.detail, "sub-agent w1");
+
+        world
+            .router
+            .runtime_state
+            .end_agent_turn_for_test(&world.room, &workers[0].1, "answer of w1")
+            .await
+            .unwrap();
+        let (labels, _) = read_waits(&world, &caller).await;
+        assert_eq!(labels, vec!["sub-agent w2"], "an ended worker is no wait");
+        workers
+    };
+    let workers = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::select! {
+            outcome = &mut call => panic!("the call returned while a worker ran: {outcome:?}"),
+            workers = drive => workers,
+        }
+    })
+    .await
+    .expect("the workers started");
+    world
+        .router
+        .runtime_state
+        .end_agent_turn_for_test(&world.room, &workers[1].1, "answer of w2")
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(60), call)
+        .await
+        .expect("the call returns once both workers ended")
+        .unwrap();
+    assert!(result.ok, "{:?}", result.payload);
+    let (labels, _) = read_waits(&world, &caller).await;
+    assert!(labels.is_empty(), "{labels:?}");
+}
+
 #[tokio::test]
 async fn meta_controllers_and_regular_agents_both_discover_agents_run() {
     let env = TestMetaRuntimeEnv::new("agents-run-discovery");

@@ -297,6 +297,10 @@ pub struct SessionService {
     max_workflow_queues_per_workflow: usize,
     workflow_default_max_concurrent: u32,
     next_workspace_link_number: u64,
+    /// Per session, the run a launch made its active run on going live, until anything else
+    /// sets the active run: a later launch takes the session only from such a run, never from
+    /// one chosen since (a person's focus).
+    launch_claims: BTreeMap<String, String>,
 }
 
 mod core;

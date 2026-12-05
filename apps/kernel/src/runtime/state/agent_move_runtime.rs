@@ -8,6 +8,81 @@ use crate::agent_move::{
 
 const AGENT_TURN_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
+fn move_claim_conflict_error(kind: crate::agent_move::MoveClaimKind) -> DaemonError {
+    match kind {
+        crate::agent_move::MoveClaimKind::Deferred => move_error(
+            "This agent already has a Move waiting for its turn to end. Cancel it before requesting another",
+        ),
+        crate::agent_move::MoveClaimKind::Immediate => move_error(
+            "This agent already has a Move in progress. Wait for it to settle before requesting another",
+        ),
+    }
+}
+
+fn is_leased_agent_not_found(error: &DaemonError) -> bool {
+    match error {
+        DaemonError::LeasedAgentNotFound { .. } => true,
+        DaemonError::RelayTransport { code, .. } => code == "leased_agent_not_found",
+        _ => false,
+    }
+}
+
+fn missing_worker_lease_recovery_error(remote: &crate::agent::RemoteAgentBinding) -> DaemonError {
+    let workspace_note = match remote.worker_worktree_id.as_deref() {
+        Some(path) if !path.trim().is_empty() => format!(
+            " Its retained worker workspace at `{path}` on machine `{}` has NOT been deleted or treated as disposable.",
+            remote.worker_machine_id
+        ),
+        _ => format!(
+            " Its retained worker workspace on machine `{}` has NOT been deleted or treated as disposable.",
+            remote.worker_machine_id
+        ),
+    };
+    move_error(format!(
+        "Worker kernel `{}` on machine `{}` no longer has leased agent `{}` and has no durable Move backing to reconcile automatically.{workspace_note} This agent's home binding and conversation history were left intact. To recover safely without losing work, inspect or copy the retained files from machine `{}` (or run a turn on the worker to renew its lease in that workspace) before detaching or retrying Return.",
+        remote.worker_kernel_id,
+        remote.worker_machine_id,
+        remote.leased_agent_id,
+        remote.worker_machine_id,
+    ))
+}
+
+fn is_missing_retained_workspace_error(error: &DaemonError) -> bool {
+    let text = error.to_string();
+    text.contains("retained workspace directory") && text.contains("missing or unmounted")
+}
+
+fn is_retired_before_activation_error(error: &DaemonError) -> bool {
+    error
+        .to_string()
+        .contains("expired before activation and was retired")
+}
+
+fn format_move_source_probe_error(
+    remote: &crate::agent::RemoteAgentBinding,
+    error: DaemonError,
+) -> DaemonError {
+    if is_leased_agent_not_found(&error) {
+        return missing_worker_lease_recovery_error(remote);
+    }
+    if is_missing_retained_workspace_error(&error) {
+        return error;
+    }
+    move_error(format!(
+        "Move source compatibility could not be verified: {error}. Update/restart both selected kernels before retrying"
+    ))
+}
+
+fn format_move_source_prepare_error(
+    remote: &crate::agent::RemoteAgentBinding,
+    error: DaemonError,
+) -> DaemonError {
+    if is_leased_agent_not_found(&error) {
+        return missing_worker_lease_recovery_error(remote);
+    }
+    error
+}
+
 impl KernelRuntimeState {
     pub(super) async fn recover_agent_moves_after_restart(&self) -> usize {
         self.clear_stale_agent_move_statuses().await;
@@ -111,22 +186,39 @@ impl KernelRuntimeState {
         agent_id: &str,
         target_ref: Option<String>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        self.authorize_current_external_command()?;
+        let status_generation = self.owned.agent_moves.allocate_status_generation();
         let wait = self
             .owned
             .agent_moves
             .waiting
-            .begin(crate::agent_move::wait_key(session_id, agent_id))
-            .ok_or_else(|| move_error("This agent already has a Move waiting for its turn to end. Cancel it before requesting another"))?;
-        let waiting = self
-            .publish_agent_move_status(
-                agent_id,
-                Some(AgentMoveStatus::new(
-                    target_ref.clone(),
-                    AgentMoveStage::WaitingForTurn,
-                )),
+            .begin(
+                crate::agent_move::wait_key(session_id, agent_id),
+                status_generation,
             )
-            .await?;
-        let state = self.clone();
+            .map_err(move_claim_conflict_error)?;
+        let waiting = match self
+            .publish_agent_move_status_authorized_for_wait(
+                agent_id,
+                AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::WaitingForTurn),
+                &wait,
+            )
+            .await
+        {
+            Ok(agent) => agent,
+            Err(error) => {
+                drop(wait);
+                if !self.owned.agent_moves.dispatch_fenced(session_id, agent_id) {
+                    let _ = self
+                        .as_kernel()
+                        .spawn_agent_move_queue_promotion(session_id, agent_id);
+                }
+                return Err(error);
+            }
+        };
+        // Once the Move wait has been accepted and published, the home kernel owns its deferred
+        // execution so it settles after the requesting controller's provider turn ends.
+        let state = self.as_kernel();
         let (session_id, agent_id) = (session_id.to_string(), agent_id.to_string());
         tokio::spawn(async move {
             state
@@ -170,6 +262,11 @@ impl KernelRuntimeState {
                 serde_json::json!({"agent_id": agent_id, "error": error.to_string()}),
             );
         }
+        // Any exit path from the deferred task has dropped its `MoveWait`; resume queued work if
+        // the agent is no longer fenced.
+        if !self.owned.agent_moves.dispatch_fenced(session_id, agent_id) {
+            let _ = self.spawn_agent_move_queue_promotion(session_id, agent_id);
+        }
     }
 
     /// A deferred Move passes its `wait`: no request waits for the result, so a failure is published as
@@ -183,14 +280,64 @@ impl KernelRuntimeState {
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         let agent_id = agent.id().to_string();
         let deferred = wait.is_some();
-        self.publish_agent_move_status(
-            &agent_id,
-            Some(AgentMoveStatus::new(
-                target_ref.clone(),
-                AgentMoveStage::Moving,
-            )),
-        )
-        .await?;
+        let wait_key = crate::agent_move::wait_key(session_id, &agent_id);
+        if !deferred {
+            if let Some(existing) = self.owned.agent_moves.waiting.active_claim_kind(&wait_key) {
+                return Err(move_claim_conflict_error(existing));
+            }
+        }
+        // Serialize Move admission, `Moving` publication, transaction execution, and settlement
+        // under the per-agent home operation lock, and acquire the shared atomic claim with
+        // deferred wait registration before publishing `Moving`.
+        let _operation = self
+            .owned
+            .agent_moves
+            .operation(format!("home:{session_id}:{agent_id}"))
+            .await;
+        let _immediate_claim = if deferred {
+            None
+        } else {
+            Some(
+                self.owned
+                    .agent_moves
+                    .waiting
+                    .begin_immediate(wait_key)
+                    .map_err(move_claim_conflict_error)?,
+            )
+        };
+        let (wait, move_generation) = if let Some(wait) = wait {
+            match self
+                .publish_agent_move_status_for_wait_transition(
+                    &agent_id,
+                    AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::Moving),
+                    &wait,
+                )
+                .await?
+            {
+                Some((_, generation)) => (Some(wait), generation),
+                None => {
+                    // The wait was cancelled or superseded before `Moving` took effect; drop the
+                    // wait and promote queued work if the agent is now unfenced.
+                    drop(wait);
+                    if !self
+                        .owned
+                        .agent_moves
+                        .dispatch_fenced(session_id, &agent_id)
+                    {
+                        let _ = self.spawn_agent_move_queue_promotion(session_id, &agent_id);
+                    }
+                    return self.owned.agent_store.get_agent(&agent_id);
+                }
+            }
+        } else {
+            let (_, generation) = self
+                .publish_agent_move_status_with_generation(
+                    &agent_id,
+                    AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::Moving),
+                )
+                .await?;
+            (None, generation)
+        };
         // Publishing waited for the app; a revoked caller must not continue into the peers.
         let result = match self.authorize_current_external_command() {
             Ok(()) => {
@@ -213,7 +360,9 @@ impl KernelRuntimeState {
             )),
             _ => None,
         };
-        let published = self.publish_agent_move_status(&agent_id, settled).await;
+        let published = self
+            .settle_agent_move_status(&agent_id, settled, Some(move_generation))
+            .await;
         // Preflight can also queue work under its temporary transition claim.
         if !self
             .owned
@@ -235,11 +384,6 @@ impl KernelRuntimeState {
         target_ref: Option<String>,
         wait: Option<MoveWait>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        let _operation = self
-            .owned
-            .agent_moves
-            .operation(format!("home:{session_id}:{}", agent.id()))
-            .await;
         let agent = self.owned.agent_store.get_agent(agent.id())?;
         if let Some(previous) = self.owned.agent_moves.for_agent(session_id, agent.id()) {
             if matches!(previous.phase, HomeMovePhase::Complete { .. })
@@ -381,7 +525,8 @@ impl KernelRuntimeState {
                             context,
                         },
                     )
-                    .await.map_err(|error| move_error(format!("Move source compatibility could not be verified: {error}. Update/restart both selected kernels before retrying")))?;
+                    .await
+                    .map_err(|error| format_move_source_probe_error(remote, error))?;
                 let Response::SourceCompatible {
                     native,
                     relay_peer_protocol_version,
@@ -487,7 +632,8 @@ impl KernelRuntimeState {
                                     context,
                                 },
                             )
-                            .await?;
+                            .await
+                            .map_err(|error| format_move_source_prepare_error(remote, error))?;
                         let Response::SourcePrepared { capture } = response else {
                             return Err(move_error(
                                 "Source did not return a durable checkpoint and Project capture",
@@ -644,7 +790,7 @@ impl KernelRuntimeState {
                 HomeMovePhase::Committed { receipt } => {
                     let readiness = operation.composition.readiness.clone().ok_or_else(|| move_error("Committed Move readiness is missing; reconcile the original generation"))?;
                     let commit = if operation.target_ref.is_some() {
-                        let response = self
+                        let response = match self
                             .move_peer_target(
                                 &operation,
                                 Request::ActivateTarget {
@@ -652,7 +798,35 @@ impl KernelRuntimeState {
                                     readiness: Box::new(readiness.clone()),
                                 },
                             )
-                            .await?;
+                            .await
+                        {
+                            Ok(response) => response,
+                            Err(error) if is_retired_before_activation_error(&error) => {
+                                // Worker lease expired before activation; verify via AbortTarget
+                                // that the target never activated before rolling back to source.
+                                let aborted = self
+                                    .move_peer_target(
+                                        &operation,
+                                        Request::AbortTarget {
+                                            identity: operation.identity.clone(),
+                                        },
+                                    )
+                                    .await?;
+                                if aborted != Response::TargetAborted {
+                                    return Err(move_error(
+                                        "Target cancellation is uncertain; reconnect and retry this Move",
+                                    ));
+                                }
+                                self.restore_agent_move_source_route(&operation).await?;
+                                operation.phase = HomeMovePhase::Cancelling;
+                                let operation = self.owned.agent_moves.save_home(operation)?;
+                                self.finish_agent_move_abort(operation).await?;
+                                return Err(move_error(
+                                    "The target lease expired before activation; this Move was safely rolled back to its source and the agent is ready to use again",
+                                ));
+                            }
+                            Err(error) => return Err(error),
+                        };
                         let Response::Activated { receipt: commit } = response else {
                             return Err(move_error(
                                 "Target activation is uncertain; query this Move generation",
@@ -719,5 +893,15 @@ impl KernelRuntimeState {
                 HomeMovePhase::RolledBack { reason } => return Err(move_error(reason)),
             };
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_agent_move_claim_kind_for_test(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<crate::agent_move::MoveClaimKind> {
+        let key = crate::agent_move::wait_key(session_id, agent_id);
+        self.owned.agent_moves.waiting.active_claim_kind(&key)
     }
 }

@@ -431,6 +431,12 @@ impl KernelRuntimeState {
         connection_class: Option<crate::local::KernelConnectionClass>,
     ) -> Result<(), DaemonError> {
         let agent = self.answering_agent();
+        // The session passes only a person's own identity. An owner's agent driving the Room
+        // through reach answers as the owner its run acts for, which the kernel set on its caller.
+        let caller_user_id = caller_user_id.or_else(|| {
+            agent.as_ref()?;
+            self.interaction_answerer.as_ref()?.user_id.as_deref()
+        });
         let card = agent
             .as_ref()
             .map(|_| self.delegated_card(caller_user_id, interaction_id))

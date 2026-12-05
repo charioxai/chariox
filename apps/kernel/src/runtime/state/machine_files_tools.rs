@@ -1,6 +1,7 @@
 //! Agent tools for the files of the owner's machines: list a folder, read a page, copy or move
 //! a file or folder from one machine to another. A copy is a kernel transfer job like the one a
 //! client starts; the bytes go from machine to machine and the model sees only the outcome.
+use super::peer_agent_outbound::PeerKernel;
 use super::*;
 use crate::local::{
     FileTransferConflict, FileTransferEndpoint, FileTransferJob, KernelDirectoryEntry,
@@ -272,15 +273,27 @@ impl KernelRuntimeState {
         let Some(reference) = reference.map(str::trim).filter(|name| !name.is_empty()) else {
             return Ok(Target::Here);
         };
-        let kernel = self
-            .resolve_peer_kernel(reference)
+        let peer = self
+            .resolve_peer(reference)
             .await
             .map_err(super::machine_files_runtime::error_text)?;
-        let Some(kernel) = kernel else {
+        let Some(peer) = peer else {
             return Ok(Target::Here);
         };
+        let kernel = peer.kernel_id().to_owned();
         self.peer_owner_of_agent(agent, &kernel)
             .map_err(super::machine_files_runtime::error_text)?;
+        match &peer {
+            PeerKernel::Live { local_protocol, .. }
+                if !exchanges_files_with_this_kernel(*local_protocol) =>
+            {
+                return Err(format!(
+                    "the machine `{reference}` runs an older Chariox release that cannot exchange files with this kernel; update it, then try again"
+                ));
+            }
+            // A slice runs the release its home provisioned it from, so its home reads its file wire.
+            PeerKernel::Live { .. } | PeerKernel::SliceHome(_) => {}
+        }
         Ok(Target::There {
             kernel,
             name: reference.to_owned(),
@@ -637,5 +650,43 @@ fn transfer_result(destination: &Target, job: &FileTransferJob) -> RuntimeToolRe
             RuntimeToolResult { ok: false, payload }
         }
         _ => RuntimeToolResult { ok: true, payload },
+    }
+}
+
+/// The local protocol whose file slices travel as bytes (`data_base64`, peer 452). An older kernel
+/// reads no file reply of this one and sends none this one reads, so every file it sends or takes
+/// would wait out the link window at 0 bytes (row 778). Its gateway capability says nothing about
+/// the file wire: protocol 1014 already advertised `framed_plaintext_v1`.
+const FILE_BYTES_LOCAL_PROTOCOL: u32 = 1015;
+
+fn exchanges_files_with_this_kernel(local_protocol: Option<u32>) -> bool {
+    local_protocol.is_some_and(|version| version >= FILE_BYTES_LOCAL_PROTOCOL)
+}
+
+#[cfg(test)]
+mod release_tests {
+    // The 11-29 replacement machine ran protocol 1014 and advertised the gateway's byte framing.
+    #[test]
+    fn a_kernel_without_the_byte_wire_cannot_exchange_files() {
+        let mut presence: chariox_relay::protocol::RelayKernelPresence =
+            serde_json::from_value(serde_json::json!({
+                "kernel_id": "kernel-7d5d19d790725aeb",
+                "machine_id": "agent-vm-s",
+                "public_key": "key",
+                "capabilities": [crate::transport::framed_plaintext::CAPABILITY],
+                "local_protocol": 1014,
+            }))
+            .unwrap();
+        assert!(!super::exchanges_files_with_this_kernel(
+            presence.local_protocol
+        ));
+        presence.local_protocol = None;
+        assert!(!super::exchanges_files_with_this_kernel(
+            presence.local_protocol
+        ));
+        presence.local_protocol = Some(super::FILE_BYTES_LOCAL_PROTOCOL);
+        assert!(super::exchanges_files_with_this_kernel(
+            presence.local_protocol
+        ));
     }
 }

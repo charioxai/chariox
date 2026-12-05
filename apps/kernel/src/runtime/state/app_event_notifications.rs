@@ -95,9 +95,9 @@ impl KernelRuntimeOwnedState {
         // Paginate with limit 100 (the registry max page size).
         let mut cursor: Option<String> = None;
         loop {
-            let Ok(list) = self
-                .durable_state_store
-                .list_app_installations(owner, cursor.as_deref(), 100)
+            let Ok(list) =
+                self.durable_state_store
+                    .list_app_installations(owner, cursor.as_deref(), 100)
             else {
                 break;
             };
@@ -113,8 +113,10 @@ impl KernelRuntimeOwnedState {
                 };
                 for (event_name, options) in outgoing {
                     use sha2::Digest;
-                    let route_id = crate::durable_state::workflow_notifications::app_event::OUTGOING_ROUTE_ID;
-                    let (name, display_name) = naming::app_event_names(&event_name, Some(&inst.app_id));
+                    let route_id =
+                        crate::durable_state::workflow_notifications::app_event::OUTGOING_ROUTE_ID;
+                    let (name, display_name) =
+                        naming::app_event_names(&event_name, Some(&inst.app_id));
                     let source = WorkflowNotificationSource {
                         kind: NotificationSourceKind::AppEvent,
                         source_id: format!(

@@ -7,7 +7,7 @@ fn agent_release_notes_protocol_shape() {
     let bytes = include_bytes!("agent-release-notes.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "9e9e92969f071a9b7a731c23dc5bc3f4c7701e48eb624c22fece4e5f68af3dd2"
+        "20a9cd7ebe396a773d282a2085c59a3f1c6cfdda92aa71555a165865dbd1b36f"
     );
     let fixture: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

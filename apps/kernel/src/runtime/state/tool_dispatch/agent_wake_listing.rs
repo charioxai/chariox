@@ -173,17 +173,17 @@ impl KernelRuntimeState {
         Ok(json!({
             "now_ms": now,
             "wake": wake_entry(&wake),
-            "task": holder.map(|t| wait_row(&t)),
+            "work": holder.map(|t| wait_row(&t)),
         }))
     }
 }
 
-/// One task's wait as the agent reads it: what it waits on and until when.
+/// One piece of work's wait as the agent reads it: what it waits on and until when.
 pub(super) fn wait_row(task: &AgentTaskExecution) -> Value {
     json!({
-        "task_id": task.task_id,
+        "work_id": task.task_id,
         "prompt_id": task.prompt_id,
-        "state": task.state,
+        "state": crate::durable_state::agent_lifecycle::work_state(&task.state),
         "reason": task.reason,
         "registration_ids": task.wait.as_ref().map(|w| &w.registration_ids),
         "deadline_ms": task.wait.as_ref().and_then(|w| w.deadline_ms),

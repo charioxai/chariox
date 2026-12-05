@@ -86,7 +86,11 @@ impl AccountBinding {
     pub(crate) fn matches_tcp_endpoint(&self, host: &str, port: u16) -> bool {
         let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
         self.tcp_endpoints.iter().any(|ep| {
-            ep.port == port && ep.host.trim_end_matches('.').eq_ignore_ascii_case(&host_lower)
+            ep.port == port
+                && ep
+                    .host
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(&host_lower)
         })
     }
 }
@@ -311,8 +315,7 @@ fn apply(connection: &mut Connection, command: AccountCommand) -> Result<(), &'s
                 .map_err(storage)?;
             let mut next_binding_id = binding.vault_binding_id.clone();
             if let Some((prev_binding_id, prev_cred_id, prev_tcp)) = prev {
-                let changed =
-                    prev_cred_id != binding.vault_credential_id || prev_tcp != tcp_json;
+                let changed = prev_cred_id != binding.vault_credential_id || prev_tcp != tcp_json;
                 if changed {
                     super::app_standing::forget_account(
                         &transaction,
@@ -322,22 +325,16 @@ fn apply(connection: &mut Connection, command: AccountCommand) -> Result<(), &'s
                     )
                     .map_err(storage)?;
                     if next_binding_id.is_empty() || next_binding_id == prev_binding_id {
-                        next_binding_id = format!(
-                            "vb-{}-{:016x}",
-                            binding.bound_at_ms,
-                            rand::random::<u64>()
-                        );
+                        next_binding_id =
+                            format!("vb-{}-{:016x}", binding.bound_at_ms, rand::random::<u64>());
                     }
                 } else {
                     next_binding_id = prev_binding_id;
                 }
             }
             if next_binding_id.is_empty() {
-                next_binding_id = format!(
-                    "vb-{}-{:016x}",
-                    binding.bound_at_ms,
-                    rand::random::<u64>()
-                );
+                next_binding_id =
+                    format!("vb-{}-{:016x}", binding.bound_at_ms, rand::random::<u64>());
             }
             transaction
                 .execute(
@@ -422,7 +419,10 @@ mod tests {
         bind("github", "work", RouteSafety::Write).unwrap();
         let mut expected = binding("work", RouteSafety::Write);
         expected.vault_binding_id = initial_binding_id.clone();
-        assert_eq!(store.app_accounts("alice", "github").unwrap(), vec![expected]);
+        assert_eq!(
+            store.app_accounts("alice", "github").unwrap(),
+            vec![expected]
+        );
         assert!(store.app_accounts("alice", "todo").unwrap().is_empty());
         assert!(store.app_accounts("bob", "github").unwrap().is_empty());
 

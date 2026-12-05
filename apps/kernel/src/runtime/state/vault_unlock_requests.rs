@@ -52,6 +52,49 @@ fn requests(path: &Path) -> Arc<VaultRequests> {
         .clone()
 }
 
+/// The agents (Room, agent) whose Vault use waits on their Room's unlock card now, and how many
+/// of their uses wait.
+fn waiting_agents() -> &'static Mutex<BTreeMap<(String, String), usize>> {
+    static WAITING: OnceLock<Mutex<BTreeMap<(String, String), usize>>> = OnceLock::new();
+    WAITING.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// One Vault use of an agent waiting on the unlock card, for as long as it waits.
+pub(super) struct AgentVaultWait((String, String));
+
+impl AgentVaultWait {
+    pub(super) fn begin(session: &str, agent: &str) -> Self {
+        let key = (session.to_owned(), agent.to_owned());
+        *waiting_agents()
+            .lock()
+            .expect("vault waits poisoned")
+            .entry(key.clone())
+            .or_default() += 1;
+        Self(key)
+    }
+}
+
+impl Drop for AgentVaultWait {
+    fn drop(&mut self) {
+        let mut waiting = waiting_agents().lock().expect("vault waits poisoned");
+        if let Some(count) = waiting.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                waiting.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Whether a Vault use of the agent waits on its Room's unlock card now. A card the person left
+/// open after its use stopped waiting holds nothing of the agent's.
+pub(super) fn agent_waits_on_vault(session: &str, agent: &str) -> bool {
+    waiting_agents()
+        .lock()
+        .expect("vault waits poisoned")
+        .contains_key(&(session.to_owned(), agent.to_owned()))
+}
+
 pub(super) fn vault_unlock_request_lock(path: &Path) -> Arc<AsyncMutex<()>> {
     requests(path).mutation.clone()
 }

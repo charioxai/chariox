@@ -2,6 +2,7 @@ pub(crate) mod aegs_network_policy;
 pub(crate) mod agent_account_admission;
 pub mod agent_actor;
 pub(crate) mod agent_control_executor;
+pub(crate) mod agent_machine_install;
 pub mod agent_prompt_service;
 mod agent_tree_projection;
 pub(crate) mod agent_utility_executor;
@@ -32,6 +33,7 @@ pub(crate) mod app_lifecycle;
 pub(crate) mod app_lock;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_log_broker;
+pub(crate) mod app_oauth;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_on_demand;
 pub(crate) mod app_operation_budget;
@@ -43,7 +45,6 @@ pub(crate) mod app_snapshot_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_snapshot_restore;
 pub(crate) mod app_state_broker;
-pub(crate) mod app_oauth;
 pub(crate) mod app_tcp;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_validation_broker;
@@ -54,8 +55,6 @@ pub(crate) mod app_wake_pump;
 pub(crate) mod app_worker;
 mod app_workspace_broker;
 pub(crate) mod bounded_process;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-pub(crate) mod builtin_apps;
 pub(crate) mod browser_artifact;
 pub(crate) mod browser_controller_action;
 pub(crate) mod browser_controller_app_view;
@@ -69,6 +68,8 @@ pub(crate) mod browser_controller_snapshot;
 pub(crate) mod browser_controller_tab;
 pub(crate) mod browser_import_admission;
 pub(crate) mod browser_import_payload;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub(crate) mod builtin_apps;
 pub mod capability_executor;
 pub(crate) mod capability_registry;
 pub(crate) mod card_action;
@@ -77,6 +78,7 @@ pub(crate) mod child_shutdown;
 mod claude_setup_token_login;
 mod client_catalog_revisions;
 pub(crate) mod cloud_api_client;
+pub(crate) mod cloud_machine_notices;
 pub(crate) mod cloud_machine_rebind;
 mod cloud_relay_authorization;
 pub(crate) mod cloud_relay_connection_executor;

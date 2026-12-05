@@ -38,6 +38,7 @@ fn terminal_output_drain_streams_parallel_agent_prompts_for_same_attachment() {
             provider: Some("dev-stub".to_string()),
             model: Some("claude-code".to_string()),
             effort: Some("default".to_string()),
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,

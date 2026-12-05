@@ -243,7 +243,7 @@ impl KernelRuntimeState {
             handoff_id,
             HandoffStatus::Cancelled,
             "withdrawn",
-            Some("task_cancelled"),
+            Some("work_cancelled"),
         );
         self.finish_handoff(room, &handoff, &result, "kernel");
         true

@@ -2,6 +2,11 @@
 use super::*;
 
 impl KernelRuntimeState {
+    #[cfg(test)]
+    pub(crate) fn agent_move_dispatch_fenced(&self, session_id: &str, agent_id: &str) -> bool {
+        self.owned.agent_moves.dispatch_fenced(session_id, agent_id)
+    }
+
     pub(super) fn spawn_agent_move_queue_promotion(
         &self,
         session_id: &str,

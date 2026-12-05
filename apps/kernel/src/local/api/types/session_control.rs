@@ -184,7 +184,7 @@ pub struct GetSessionStateRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListFinishedRoomTasksRequest {
+pub struct ListFinishedRoomWorkRequest {
     pub session_id: String,
     pub before: Option<i64>,
 }

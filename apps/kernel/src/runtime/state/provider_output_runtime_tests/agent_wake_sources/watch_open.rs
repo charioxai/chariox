@@ -186,6 +186,7 @@ impl Fixture {
                         sequence: event.sequence,
                         handled: true,
                         now: crate::session::unix_epoch_ms(),
+                        reader: None,
                     })
                     .unwrap();
             }
@@ -229,6 +230,7 @@ async fn a_task_whose_wait_the_agent_settled_is_not_finished_while_it_holds_anot
             room: f.room.clone(),
             agent: f.agent.clone(),
             sequences: vec![ended[0].sequence],
+            reader: None,
         })
         .unwrap();
     f.store()
@@ -238,6 +240,7 @@ async fn a_task_whose_wait_the_agent_settled_is_not_finished_while_it_holds_anot
             sequence: ended[0].sequence,
             handled: true,
             now: crate::session::unix_epoch_ms(),
+            reader: None,
         })
         .unwrap();
     f.runtime.sweep_agent_lifecycle().await.unwrap();

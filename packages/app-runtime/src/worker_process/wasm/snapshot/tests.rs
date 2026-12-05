@@ -20,11 +20,13 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "wasm-snapshot-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
+        let path = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "wasm-snapshot-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
         std::fs::create_dir(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = Dir::open_private(&path).unwrap();
@@ -136,16 +138,19 @@ fn an_update_without_migrations_does_not_checkpoint_private_files() {
 
 #[test]
 fn migration_rewinds_links_large_files_and_more_than_ten_thousand_entries() {
-    use std::os::unix::{
-        ffi::OsStringExt,
-        fs::{symlink, MetadataExt},
-    };
+    #[cfg(not(target_os = "macos"))]
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::{symlink, MetadataExt};
     let f = Fixture::new();
     let data = f.path.join("data");
     symlink("value", data.join("link")).unwrap();
     symlink("/outside-must-not-be-followed", data.join("outside")).unwrap();
     std::fs::hard_link(data.join("value"), data.join("hard")).unwrap();
+    #[cfg(not(target_os = "macos"))]
     let name = std::ffi::OsString::from_vec(vec![b'n', b'\\', 0xff]);
+    // macOS APFS rejects invalid UTF-8 bytes in filenames with EILSEQ; keep backslash + multibyte UTF-8.
+    #[cfg(target_os = "macos")]
+    let name = std::ffi::OsString::from("n\\é");
     std::fs::write(data.join(&name), b"raw name").unwrap();
     std::fs::create_dir(data.join("empty")).unwrap();
     let large = File::create(data.join("large")).unwrap();

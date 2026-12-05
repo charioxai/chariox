@@ -16,13 +16,13 @@ export async function executeStopCommand(
   deps: ShellStopCommandDeps,
 ): Promise<ShellCommandResult> {
   const [kind, id, rawRevision] = parsed.args
-  const revision = kind === "task" && rawRevision !== undefined && /^\d+$/u.test(rawRevision)
+  const revision = kind === "work" && rawRevision !== undefined && /^\d+$/u.test(rawRevision)
     ? Number(rawRevision) : undefined
   if (parsed.args.length > 0 && !(
-    kind === "task" && parsed.args.length === 3 && id && revision !== undefined && Number.isSafeInteger(revision)
+    kind === "work" && parsed.args.length === 3 && id && revision !== undefined && Number.isSafeInteger(revision)
     || kind === "timer" && parsed.args.length === 2 && id
   )) {
-    return { ok: false, message: "usage: stop [task <task-id> <revision> | timer <wake-id>]" }
+    return { ok: false, message: "usage: stop [work <work-id> <revision> | timer <wake-id>]" }
   }
   if (!context.sessionId) {
     return { ok: false, message: "no current session; run `session new` or `session use <ref>` first" }
@@ -31,18 +31,18 @@ export async function executeStopCommand(
   if (!attachmentId.ok) {
     return { ok: false, message: attachmentId.message }
   }
-  const request = kind === "task"
+  const request = kind === "work"
     ? cancelAgentTaskRequest(context.sessionId, attachmentId.attachmentId, id!, revision!)
     : kind === "timer"
       ? cancelAgentWakeRequest(context.sessionId, attachmentId.attachmentId, id!)
       : cancelActivePromptRequest(context.sessionId, attachmentId.attachmentId, context.agentId)
   const response = await deps.client.send(request)
-  if ("AgentTaskUpdated" in response) {
-    const payload = response.AgentTaskUpdated as { session_id: string; task: { task_id: string } }
-    return { ok: true, message: kind === "timer" ? `cancelled timer ${id}` : `cancelled task ${payload.task.task_id}`, data: payload }
+  if ("AgentWorkUpdated" in response) {
+    const payload = response.AgentWorkUpdated as { session_id: string; work: { work_id: string } }
+    return { ok: true, message: kind === "timer" ? `cancelled timer ${id}` : `cancelled work ${payload.work.work_id}`, data: payload }
   }
-  if (kind === "task" || kind === "timer") {
-    throw new Error("unexpected response variant: expected AgentTaskUpdated")
+  if (kind === "work" || kind === "timer") {
+    throw new Error("unexpected response variant: expected AgentWorkUpdated")
   }
   if ("NothingToStop" in response) {
     return { ok: true, message: "nothing to stop", data: response.NothingToStop }

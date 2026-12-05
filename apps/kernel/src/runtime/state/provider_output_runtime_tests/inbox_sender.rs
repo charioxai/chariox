@@ -20,7 +20,7 @@ fn send(team: &super::child_finished::Family, to: &str, from: &str, id: &str) {
 
 fn read(team: &super::child_finished::Family, reader: &str) -> serde_json::Value {
     team.runtime
-        .read_agent_inbox(&team.room, reader, &serde_json::json!({}))
+        .read_agent_inbox(&team.room, reader, None, &serde_json::json!({}))
         .unwrap()
 }
 

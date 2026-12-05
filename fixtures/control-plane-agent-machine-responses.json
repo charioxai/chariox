@@ -1,0 +1,57 @@
+{
+  "acquire": {
+    "kind": "machine",
+    "request_id": "req-contract-1",
+    "revision": 1,
+    "available_actions": [],
+    "allocation_ref": "env-contract-1",
+    "state": "creating",
+    "access_state": "pending",
+    "access_reason": null,
+    "kernel_target": null
+  },
+  "get": {
+    "kind": "machine",
+    "request_id": "req-contract-1",
+    "revision": 1,
+    "available_actions": ["stop", "release"],
+    "allocation_ref": "env-contract-1",
+    "state": "ready",
+    "access_state": "pending",
+    "access_reason": null,
+    "kernel_target": {
+      "kernel_id": "k-contract-1",
+      "machine_id": "m-contract-1",
+      "relay_realm_id": "owner-realm",
+      "key_thumbprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "release": {
+    "kind": "machine",
+    "request_id": "req-contract-1",
+    "revision": 2,
+    "available_actions": [],
+    "allocation_ref": "env-contract-1",
+    "state": "deleted",
+    "access_state": "pending",
+    "access_reason": null,
+    "kernel_target": null
+  },
+  "list": {
+    "kind": "machines",
+    "machines": [
+      {
+        "allocation_ref": "env-contract-1",
+        "request_id": "req-contract-1",
+        "name": "Contract box",
+        "state": "ready",
+        "revision": 1,
+        "since": "2026-11-30T20:00:00.000Z",
+        "kernel_id": "k-contract-1",
+        "machine_id": "m-contract-1",
+        "available_actions": ["stop", "release"]
+      }
+    ],
+    "saved_states": []
+  }
+}

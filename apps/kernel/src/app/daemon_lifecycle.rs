@@ -118,9 +118,18 @@ impl DaemonApp {
         }
 
         let offered_ptys = self.offer_provider_ptys_for_hot_reload(session_id);
+        // Only a kernel handing over to its replacement passes running turns on.
+        #[cfg(unix)]
+        let ending = if crate::hot_reload::handing_over() {
+            crate::provider::RunEnding::HandedOverToReload
+        } else {
+            crate::provider::RunEnding::Ended
+        };
+        #[cfg(not(unix))]
+        let ending = crate::provider::RunEnding::Ended;
         let terminated_runs = self
             .providers
-            .terminate_session_runs_provider_only(session_id)?;
+            .terminate_session_runs_provider_only(session_id, ending)?;
         let terminated_run_ids = terminated_runs
             .runs()
             .iter()
@@ -229,6 +238,8 @@ impl DaemonApp {
             ),
         );
         let runtime_state = router.runtime_state();
+        #[cfg(unix)]
+        runtime_state.start_work_held_for_reload_on_reopen();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let managed_activity_task = managed_activity_reporter
             .map(|reporter| tokio::spawn(reporter.run(runtime_state.clone(), shutdown_rx.clone())));
@@ -329,16 +340,9 @@ impl DaemonApp {
             // A hot reload stops like a planned restart, except that running
             // terminals are handed over; main then replaces the program.
             #[cfg(unix)]
-            tokio::select! {
-                () = wait_for_shutdown_signal() => {}
-                () = hot_reload => {}
-            }
+            stop_or_hand_over(StopSignals::register(), hot_reload).await;
             #[cfg(not(unix))]
             wait_for_shutdown_signal().await;
-            #[cfg(unix)]
-            if crate::hot_reload::handing_over() {
-                crate::shutdown::begin_hot_reload();
-            }
             crate::shutdown::begin();
             runtime_state.finish_outside_waits_on_shutdown().await;
             let _ = shutdown_tx.send(true);
@@ -451,37 +455,77 @@ async fn run_remote_execution_lease_reaper(
     }
 }
 
+/// Waits for a stop signal or a prepared hot reload, and starts the hot reload's handover. A stop
+/// signal is a stop whenever it arrives: also while a prepared reload still answers its requester,
+/// and during the handover.
 #[cfg(unix)]
-async fn wait_for_shutdown_signal() {
-    use tokio::signal::unix::{signal, SignalKind};
-
-    let mut terminate = match signal(SignalKind::terminate()) {
-        Ok(signal) => Some(signal),
-        Err(error) => {
-            crate::logging::warn_with_fields(
-                "daemon.shutdown",
-                "failed to register SIGTERM handler",
-                serde_json::json!({ "error": error.to_string() }),
-            );
-            None
-        }
+async fn stop_or_hand_over(
+    mut stop_signals: StopSignals,
+    hot_reload: impl std::future::Future<Output = ()>,
+) {
+    let stop_signal = tokio::select! {
+        signal = stop_signals.recv() => Some(signal),
+        () = hot_reload => None,
     };
-    let mut hangup = match signal(SignalKind::hangup()) {
-        Ok(signal) => Some(signal),
-        Err(error) => {
-            crate::logging::warn_with_fields(
-                "daemon.shutdown",
-                "failed to register SIGHUP handler",
-                serde_json::json!({ "error": error.to_string() }),
-            );
-            None
+    if !crate::hot_reload::handing_over() {
+        return;
+    }
+    match stop_signal {
+        Some(signal) => crate::hot_reload::reload_becomes_stop(signal),
+        None => {
+            crate::shutdown::begin_hot_reload();
+            tokio::spawn(async move {
+                let signal = stop_signals.recv().await;
+                crate::hot_reload::reload_becomes_stop(signal);
+            });
         }
-    };
+    }
+}
 
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = wait_for_unix_signal(&mut terminate) => {}
-        _ = wait_for_unix_signal(&mut hangup) => {}
+/// The stop signals, registered once: a signal that arrives while the kernel already stops for a
+/// hot reload is still received.
+#[cfg(unix)]
+struct StopSignals {
+    terminate: Option<tokio::signal::unix::Signal>,
+    hangup: Option<tokio::signal::unix::Signal>,
+    interrupt: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl StopSignals {
+    fn register() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        let register = |kind: SignalKind, name: &str| match signal(kind) {
+            Ok(signal) => Some(signal),
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.shutdown",
+                    format!("failed to register {name} handler"),
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                None
+            }
+        };
+        Self {
+            terminate: register(SignalKind::terminate(), "SIGTERM"),
+            hangup: register(SignalKind::hangup(), "SIGHUP"),
+            interrupt: register(SignalKind::interrupt(), "SIGINT"),
+        }
+    }
+
+    /// The name of the next stop signal, logged: a stop always names what asked for it.
+    async fn recv(&mut self) -> &'static str {
+        let signal = tokio::select! {
+            () = wait_for_unix_signal(&mut self.terminate) => "SIGTERM",
+            () = wait_for_unix_signal(&mut self.hangup) => "SIGHUP",
+            () = wait_for_unix_signal(&mut self.interrupt) => "SIGINT",
+        };
+        crate::logging::info_with_fields(
+            "daemon.shutdown",
+            "kernel stop requested",
+            serde_json::json!({ "signal": signal }),
+        );
+        signal
     }
 }
 
@@ -586,5 +630,54 @@ async fn run_legacy_workflow_history_migration(
             "bounded background incremental reclaim worker failed",
             serde_json::json!({"error": error.to_string()}),
         ),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A restart request is prepared and answered; its future still waits out the reply grace
+    /// when the supervisor's SIGTERM arrives. Run in a child process: the stop signal handlers
+    /// it registers stay for the life of the process.
+    #[test]
+    fn a_stop_signal_while_a_prepared_reload_answers_its_requester_is_a_stop() {
+        const CHILD: &str = "CHARIOX_RELOAD_GRACE_STOP_TEST";
+        let name = concat!(
+            module_path!(),
+            "::a_stop_signal_while_a_prepared_reload_answers_its_requester_is_a_stop"
+        );
+        if std::env::var_os(CHILD).is_some() {
+            let _prepared = crate::hot_reload::PreparedForTests::new();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let stop_signals = StopSignals::register();
+                let reply_grace = tokio::time::sleep(Duration::from_secs(20));
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                });
+                stop_or_hand_over(stop_signals, reply_grace).await;
+            });
+            assert!(
+                !crate::hot_reload::handing_over(),
+                "the stop signal left the prepared hot reload running"
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.split_once("::").unwrap().1, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{diagnostic}");
+        assert!(
+            diagnostic.contains("hot reload became a stop: SIGTERM"),
+            "{diagnostic}"
+        );
     }
 }

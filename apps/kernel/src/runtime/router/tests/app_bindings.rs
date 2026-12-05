@@ -615,6 +615,7 @@ async fn a_persons_spawn_gets_the_foreground_app_and_a_meta_agents_spawn_does_no
         provider: Some("dev-stub".into()),
         model: None,
         effort: None,
+        service_tier: None,
         execution_mode: None,
         permission_level: None,
         worktree_id: None,

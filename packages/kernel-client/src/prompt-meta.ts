@@ -136,7 +136,7 @@ function formatProvider(provider: string) {
 function formatModel(model: string) {
   const normalized = model.trim()
   if (!normalized || normalized === "default") return "Default"
-  for (const prefix of ["codex/", "claude/", "claude-p/", "claude-headless/"]) {
+  for (const prefix of ["codex/", "claude/", "claude-p/", "claude-headless/", "antigravity/"]) {
     if (normalized.startsWith(prefix)) return normalized.slice(prefix.length)
   }
   return normalized
@@ -175,6 +175,9 @@ function formatKnownLabel(value: string) {
       if (/^codex$/i.test(part)) {
         return "Codex"
       }
+      if (/^antigravity$/i.test(part)) {
+        return "Antigravity"
+      }
       return part.charAt(0).toUpperCase() + part.slice(1)
     })
     .join("")
@@ -194,7 +197,7 @@ function toneForProvider(provider: string): PromptMetaTone {
   if (normalized.includes("anthropic") || normalized.includes("claude")) {
     return "warning"
   }
-  if (normalized.includes("google") || normalized.includes("gemini") || normalized.includes("deepseek")) {
+  if (normalized.includes("google") || normalized.includes("gemini") || normalized.includes("antigravity") || normalized.includes("deepseek")) {
     return "success"
   }
   if (normalized.includes("xai") || normalized.includes("grok")) {

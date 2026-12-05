@@ -39,7 +39,7 @@ test("row 524 a panel shows the wait reason and its age, and a stall", async () 
   const [revision, setRevision] = createSignal(0)
   const controller = new SubAgentsController({ send: async () => { throw new Error("no read") }, changed: () => setRevision(value => value + 1), sessionId: () => "s" })
   const since = Date.now() - 12 * 60_000
-  const waiting = { ...node("builder", "room", "waiting", 1), liveness: { waiting_on: { kind: "background_command" as const, detail: "cargo test", since_ms: since }, waiting_events: [{ id: "w", kind: "background_command" as const, label: "command cargo test", since_ms: since, task_id: "t", wait_started_at_ms: since }] } }
+  const waiting = { ...node("builder", "room", "waiting", 1), liveness: { waiting_on: { kind: "background_command" as const, detail: "cargo test", since_ms: since }, waiting_events: [{ id: "w", kind: "background_command" as const, label: "command cargo test", since_ms: since, work_id: "t", wait_started_at_ms: since }] } }
   const hung = { ...node("hung", "room", "running", 2), liveness: { stalled: true, last_activity_at_ms: Date.now() - 90 * 60_000 } }
   controller.apply(live([waiting, hung, node("rest", "room", "idle", 3)]))
   const harness = await testRender(() => createComponent(SubAgentsPane, { controller, revision, width: 70, onFocus: id => controller.chooseRow(id) }), { width: 70, height: 18, useThread: false })

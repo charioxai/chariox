@@ -89,7 +89,11 @@ pub(crate) fn redact_response_for_user(
             let session = redact_session(session)?;
             LocalDaemonResponse::SessionState {
                 room_workflows,
-                agent_activity: redact_agent_activity_for_session(agent_activity, &session),
+                agent_activity: redact_agent_activity_for_session(
+                    agent_activity,
+                    &session,
+                    caller_user_id,
+                ),
                 agent_activity_revision,
                 processes: processes
                     .into_iter()

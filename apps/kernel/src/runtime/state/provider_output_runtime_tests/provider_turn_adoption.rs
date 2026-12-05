@@ -162,7 +162,7 @@ async fn a_turn_claude_starts_on_its_own_runs_as_a_kernel_turn_with_a_task_and_s
         ))
     );
     assert!(context.contains(&format!(
-        "task_id `{0}` and origin_prompt_id `{0}`",
+        "work_id `{0}` and origin_prompt_id `{0}`",
         adopted.id()
     )));
     assert!(!context.contains(team.child_prompt.id()));
@@ -251,7 +251,7 @@ async fn events_inbox(
         .dispatch_authenticated_runtime_tool_call(
             &token,
             "chariox.events.inbox",
-            serde_json::json!({"task_id": task_id, "origin_prompt_id": origin_prompt_id}),
+            serde_json::json!({"work_id": task_id, "origin_prompt_id": origin_prompt_id}),
         )
         .await
         .map(|result| result.payload)

@@ -19,6 +19,188 @@ function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+import {
+  buildHostOAuthStartPayload,
+  createSettingsController,
+  describeOAuthErrorCode,
+  normalizeAccountLabel,
+} from '../ui/components/settings.mjs';
+
+describe('Mail Settings Host OAuth UI payload and typed error guidance', () => {
+  it('builds secret-free chariox.oauth.start payload with bind_on_complete', () => {
+    const payload = buildHostOAuthStartPayload({
+      providerId: 'google',
+      email: 'Alice.Test@gmail.com',
+      vaultAccountLabel: 'Work Gmail!',
+      imap: { host: 'imap.gmail.com', port: 993, starttls: false },
+      smtp: { host: 'smtp.gmail.com', port: 465, starttls: false },
+    });
+    assert.equal(payload.provider_id, 'google');
+    assert.equal(payload.vault_credential_id, 'mail-oauth-google-work-gmail');
+    assert.deepEqual(payload.scopes, ['https://mail.google.com/']);
+    assert.deepEqual(payload.tcp_endpoints, [
+      { host: 'imap.gmail.com', port: 993 },
+      { host: 'smtp.gmail.com', port: 465 },
+    ]);
+    assert.equal(payload.login_hint, 'Alice.Test@gmail.com');
+    assert.deepEqual(payload.bind_on_complete, {
+      account: 'work-gmail',
+      credential: 'mail-account',
+      allow: 'write',
+    });
+    assert.equal(normalizeAccountLabel('  My_Mail@Home  '), 'my-mail-home');
+  });
+
+  it('describes typed OAuth error codes without raw protocol dumps', () => {
+    assert.match(describeOAuthErrorCode('cancelled', 'google'), /cancelled/i);
+    assert.match(
+      describeOAuthErrorCode('imap_disabled_by_tenant', 'microsoft'),
+      /Microsoft organization policy/i,
+    );
+    assert.match(
+      describeOAuthErrorCode('redirect_rejected', 'yahoo'),
+      /App Password/i,
+    );
+    assert.match(describeOAuthErrorCode('vault_locked', 'google'), /Vault is locked/i);
+  });
+
+  it('clears OAuth polling on close and surfaces mail_account_register errors after binding', async () => {
+    const makeEl = (tag = 'div') => {
+      const classes = new Set();
+      const listeners = new Map();
+      const el = {
+        tagName: tag.toUpperCase(),
+        type: '',
+        value: '',
+        placeholder: '',
+        disabled: false,
+        textContent: '',
+        innerHTML: '',
+        className: '',
+        dataset: {},
+        style: {},
+        children: [],
+        classList: {
+          add: (c) => classes.add(c),
+          remove: (c) => classes.delete(c),
+          toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : force ? classes.add(c) : classes.delete(c)),
+          contains: (c) => classes.has(c),
+        },
+        setAttribute() {},
+        append(...nodes) {
+          for (const n of nodes) if (n) el.children.push(n);
+        },
+        replaceChildren(...nodes) {
+          el.children = nodes.filter(Boolean);
+        },
+        querySelectorAll() {
+          return [];
+        },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        async click() {
+          for (const fn of listeners.get('click') ?? []) await fn({ target: el });
+        },
+      };
+      return el;
+    };
+    const walk = (node, pred, out = []) => {
+      if (pred(node)) out.push(node);
+      for (const c of node.children ?? []) walk(c, pred, out);
+      return out;
+    };
+
+    const origDocument = globalThis.document;
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    const intervals = new Map();
+    let nextTimerId = 1;
+    globalThis.document = { createElement: (tag) => makeEl(tag) };
+    globalThis.setInterval = (fn) => {
+      const id = nextTimerId++;
+      intervals.set(id, fn);
+      return id;
+    };
+    globalThis.clearInterval = (id) => {
+      intervals.delete(id);
+    };
+
+    try {
+      let pollMode = 'awaiting';
+      const calls = [];
+      const setupPanel = makeEl('div');
+      const modalEl = makeEl('div');
+      const closeBtnEl = makeEl('button');
+      const controller = createSettingsController({
+        modalEl,
+        tabsEl: makeEl('div'),
+        panelsByTab: { setup: setupPanel },
+        closeBtnEl,
+        callBackend: async (method, input) => {
+          calls.push({ method, input });
+          if (method === 'mail_setup_discover') {
+            return {
+              found: true,
+              source: 'ispdb',
+              providerId: 'google',
+              oauth: { scopes: ['https://mail.google.com/'] },
+              imap: { host: 'imap.gmail.com', port: 993 },
+              smtp: { host: 'smtp.gmail.com', port: 465 },
+            };
+          }
+          if (method === 'chariox.oauth.start') {
+            return { flow_id: 'oauth-flow-1', status: 'awaiting_callback' };
+          }
+          if (method === 'chariox.oauth.status') {
+            if (pollMode === 'awaiting') return { flow_id: 'oauth-flow-1', status: 'awaiting_callback' };
+            return {
+              flow_id: 'oauth-flow-1',
+              status: 'completed',
+              binding_status: 'bound',
+              bound_account: { account: 'alice' },
+            };
+          }
+          if (method === 'mail_account_register') {
+            throw new Error('SQLite disk full during register');
+          }
+          return {};
+        },
+        callbacks: {},
+      });
+
+      controller.open({ accounts: [], preferences: {}, availableActions: [] }, 'setup');
+      const emailInput = walk(setupPanel, (n) => n.tagName === 'INPUT' && n.type === 'email')[0];
+      emailInput.value = 'alice@gmail.com';
+      const discoverBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Discover'))[0];
+      await discoverBtn.click();
+
+      const oauthBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Sign in with Google'))[0];
+      await oauthBtn.click();
+      assert.equal(intervals.size, 1, 'OAuth start registers poll interval');
+
+      // Closing the modal clears the active poll timer so it never leaks.
+      controller.close();
+      assert.equal(intervals.size, 0, 'close() clears active OAuth poll timer');
+
+      // Re-start and verify mail_account_register failure surfaces in errBox instead of being swallowed.
+      await oauthBtn.click();
+      assert.equal(intervals.size, 1);
+      pollMode = 'bound';
+      const [pollFn] = [...intervals.values()];
+      await pollFn();
+      assert.equal(intervals.size, 0, 'bound outcome stops poll interval');
+      const errNodes = walk(setupPanel, (n) => n.textContent.includes('SQLite disk full during register'));
+      assert.equal(errNodes.length, 1, 'registerAccount error is rendered to the user');
+    } finally {
+      globalThis.document = origDocument;
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+    }
+  });
+});
+
 describe('mail_setup_plan real entry point (MailActions.mailSetupPlan)', () => {
   it('routes email string and preferredRoute through MailActions.mailSetupPlan', async () => {
     const dir = makeTempDir('chariox-mail-m2-tool-');
@@ -26,7 +208,7 @@ describe('mail_setup_plan real entry point (MailActions.mailSetupPlan)', () => {
       const db = new MailDatabase(dir);
       const actions = new MailActions({ db });
 
-      // Gmail default -> OAuth2 with kernel StartAppOAuth/GetAppOAuthStatus step
+      // Gmail default -> OAuth2 with kernel StartAppOAuth/GetAppOAuthStatus/CancelAppOAuth step
       const gmailOAuth = await actions.mailSetupPlan({
         email: 'user@gmail.com',
       });
@@ -34,7 +216,17 @@ describe('mail_setup_plan real entry point (MailActions.mailSetupPlan)', () => {
       assert.equal(gmailOAuth.providerId, 'google');
       assert.equal(gmailOAuth.authMode, 'oauth2');
       assert.equal(gmailOAuth.oauth.redirectContract.mode, 'loopback_ip');
-      assert.deepEqual(gmailOAuth.steps[0].kernelRequests, ['StartAppOAuth', 'GetAppOAuthStatus']);
+      assert.equal(gmailOAuth.steps[0].availability, 'ready');
+      assert.deepEqual(gmailOAuth.steps[0].kernelRequests, [
+        'StartAppOAuth',
+        'GetAppOAuthStatus',
+        'CancelAppOAuth',
+      ]);
+      assert.deepEqual(gmailOAuth.steps[0].hostMethods, [
+        'chariox.oauth.start',
+        'chariox.oauth.status',
+        'chariox.oauth.cancel',
+      ]);
       assertOnlyRegisteredCardTypes(gmailOAuth);
 
       // preferredRoute: 'app_password' is respected through the real action entry point

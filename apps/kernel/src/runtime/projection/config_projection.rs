@@ -243,7 +243,7 @@ impl DaemonConfigProjectionStore {
     }
 
     pub(crate) fn update(&self, mut config: DaemonConfig) {
-        {
+        let enrollment_changed = {
             let mut projected = self
                 .config
                 .lock()
@@ -292,7 +292,12 @@ impl DaemonConfigProjectionStore {
                     *pending = None;
                 }
             }
+            let changed = projected.cloud_relay != config.cloud_relay;
             *projected = config.clone();
+            changed
+        };
+        if enrollment_changed {
+            crate::runtime::cloud_machine_notices::enrollment_changed();
         }
         self.notify_observers(&config);
     }

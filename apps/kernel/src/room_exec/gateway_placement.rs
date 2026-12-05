@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::placement::{ExecPlacement, PlacementFuture};
-use super::{error, ExecOutput, LaunchIntent};
+use super::{error, ExecOutput, ExecState, LaunchIntent};
 use crate::error::DaemonError;
 use crate::local::{
     LocalDaemonRequest, LocalDaemonResponse, RunCommandOperation, RunCommandRequest,
@@ -299,6 +299,24 @@ impl ExecPlacement for GatewayExecPlacement {
             let command_id = format!("place:{exec_id}:cancel");
             match self.call(command_id, None, operation).await? {
                 RunCommandResult::ExecCancelled => Ok(()),
+                _ => Err(unexpected()),
+            }
+        })
+    }
+
+    fn state<'a>(&'a self, exec_id: &'a str) -> PlacementFuture<'a, Option<ExecState>> {
+        Box::pin(async move {
+            // Each list is its own question: the target's ledger must not answer it with an
+            // earlier list.
+            let command_id = format!("place:{exec_id}:list:{:x}", rand::random::<u64>());
+            match self
+                .call(command_id, None, RunCommandOperation::ExecList)
+                .await?
+            {
+                RunCommandResult::ExecListed { execs } => Ok(execs
+                    .into_iter()
+                    .find(|exec| exec.exec_id == exec_id)
+                    .map(|exec| exec.state)),
                 _ => Err(unexpected()),
             }
         })

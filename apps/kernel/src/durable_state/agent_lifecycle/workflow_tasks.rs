@@ -159,7 +159,7 @@ pub(super) fn settle_unstarted_delegates(
         }
         let mut reason = serde_json::json!({"task_id": task.task_id, "workflow_run_id": source,
             "obligation_id": obligation.id, "source_id": obligation.resource_id, "success": false,
-            "reason": "Workflow terminated before this delegate's provider task was admitted",
+            "reason": "Workflow terminated before this delegate's prompt was admitted",
             "failure": run.failure_events().last().map(|e| e.message().chars().take(2048).collect::<String>()),
             "recovery": "Correct the reported workflow/provider configuration and invoke a new workflow run; this delegate is cancelled"});
         crate::secret_redaction::redact_json_secrets(&mut reason);

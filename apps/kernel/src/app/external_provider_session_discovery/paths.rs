@@ -65,6 +65,15 @@ pub(super) fn provider_session_candidate_paths(
             );
         }
     }
+    if provider_matches(provider_filter, "antigravity") {
+        for root in antigravity_roots() {
+            paths.extend(
+                antigravity_candidate_paths(&root)
+                    .into_iter()
+                    .map(|path| ("antigravity".to_string(), path)),
+            );
+        }
+    }
     paths
 }
 

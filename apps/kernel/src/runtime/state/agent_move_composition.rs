@@ -148,7 +148,14 @@ impl KernelRuntimeState {
         identity: &AgentMoveIdentity,
         readiness: &AgentMoveReadiness,
     ) -> Result<AgentMoveCommitReceipt, DaemonError> {
-        let target = self.ensure_agent_move_target_identity(identity)?;
+        let target = self
+            .owned
+            .agent_moves
+            .target(&identity.operation_id)
+            .ok_or_else(|| move_error("Move target is not prepared"))?;
+        if target.capture.identity != *identity {
+            return Err(move_error("Move target generation changed"));
+        }
         if target.composition.readiness.as_ref() != Some(readiness)
             || &readiness.identity != identity
         {
@@ -156,11 +163,27 @@ impl KernelRuntimeState {
                 "Move activation requires its exact verified readiness receipt",
             ));
         }
+        if target.retired {
+            if target.active && target.lease_expired {
+                if let Some(receipt) = target.composition.commit {
+                    // Replay the exact durable commit receipt for an activated target retired by
+                    // lease expiry so Home settles the Move without reopening execution admission.
+                    return Ok(receipt);
+                }
+            }
+            if !target.active && target.composition.commit.is_none() {
+                return Err(move_error(
+                    "Move target lease expired before activation and was retired",
+                ));
+            }
+            return Err(move_error(
+                "This Move target was cancelled; start a new generation",
+            ));
+        }
         if let Some(receipt) = target.composition.commit {
             return Ok(receipt);
         }
         if !target.ready
-            || target.retired
             || (identity.home_kernel_id != identity.target_kernel_id && target.backing.is_none())
         {
             return Err(move_error(
@@ -173,27 +196,47 @@ impl KernelRuntimeState {
             .as_ref()
             .ok_or_else(|| move_error("Move resource requirements are missing"))?
             .clone();
+        #[cfg(test)]
+        self.owned
+            .agent_moves
+            .maybe_pause_activation_for_test()
+            .await;
+        let map_pre_activation_expiry = |error: DaemonError| {
+            if self
+                .owned
+                .agent_moves
+                .target(&identity.operation_id)
+                .is_some_and(|live| {
+                    live.capture.identity == *identity
+                        && live.retired
+                        && !live.active
+                        && live.composition.commit.is_none()
+                })
+            {
+                move_error("Move target lease expired before activation and was retired")
+            } else {
+                error
+            }
+        };
         if let Some(backing) = &target.backing {
             self.prepare_agent_move_capabilities(identity, &backing.leased_agent.id, &requirements)
-                .await?;
+                .await
+                .map_err(map_pre_activation_expiry)?;
         }
         let checked = self
             .finish_agent_move_readiness(identity, &requirements)
-            .await?;
+            .await
+            .map_err(map_pre_activation_expiry)?;
         if &checked != readiness {
             return Err(move_error(
                 "Move resources changed before activation; prepare again",
             ));
         }
-        let mut target = self.ensure_agent_move_target_identity(identity)?;
-        let commit = AgentMoveCommitReceipt {
-            readiness: readiness.clone(),
-            committed_at_ms: crate::session::unix_epoch_ms(),
-        };
-        target.active = true;
-        target.composition.commit = Some(commit.clone());
-        self.owned.agent_moves.save_target(target)?;
-        Ok(commit)
+        self.owned.agent_moves.commit_target_activation(
+            identity,
+            readiness,
+            crate::session::unix_epoch_ms(),
+        )
     }
 }
 

@@ -249,10 +249,19 @@ impl KernelRuntimeState {
                 match receipt {
                     Ok(Some(receipt)) => Ok(Some(receipt)),
                     Ok(None) => {
-                        drop(admission);
                         if wake.kind == super::jobs::KIND {
-                            self.refuse_placed_job(&wake, task, prompt)?;
+                            // The poll stays reserved until the refusal is settled: a poll that
+                            // ran first would report a lost machine, or save the removed job again.
+                            let refused = self.refuse_placed_job(
+                                &wake,
+                                task,
+                                prompt,
+                                &crate::secret_redaction::redact_secrets(&failure.to_string()),
+                            );
+                            drop(admission);
+                            refused?;
                         } else {
+                            drop(admission);
                             self.settle_failed_process_launch(
                                 &wake,
                                 format!(

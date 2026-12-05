@@ -39,6 +39,8 @@ pub struct RuntimeProviderRun {
     pub(crate) resolved_provider_account: Option<crate::account_profile::ResolvedProviderAccount>,
     model: String,
     variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_tier: Option<String>,
     usage_tokens_total: Option<u64>,
     #[serde(default, skip_serializing_if = "ProviderRunTokenUsage::is_empty")]
     usage: ProviderRunTokenUsage,
@@ -196,6 +198,7 @@ impl RuntimeProviderRun {
             resolved_provider_account: request.resolved_provider_account.clone(),
             model: request.model.clone(),
             variant: request.variant.clone(),
+            service_tier: request.service_tier.clone(),
             usage_tokens_total: None,
             usage: ProviderRunTokenUsage::default(),
             turn_accounting_model: None,
@@ -287,6 +290,7 @@ impl RuntimeProviderRun {
             resolved_provider_account: None,
             model: String::new(),
             variant: None,
+            service_tier: None,
             usage_tokens_total: None,
             usage: ProviderRunTokenUsage::default(),
             turn_accounting_model: None,
@@ -387,6 +391,10 @@ impl RuntimeProviderRun {
         self.variant.as_deref()
     }
 
+    pub fn service_tier(&self) -> Option<&str> {
+        self.service_tier.as_deref()
+    }
+
     pub fn control_capabilities(&self) -> &[ControlCapability] {
         &self.control_capabilities
     }
@@ -406,6 +414,13 @@ impl RuntimeProviderRun {
 
     pub fn set_variant(&mut self, variant: Option<String>) {
         self.variant = variant.and_then(|value| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        });
+    }
+
+    pub fn set_service_tier(&mut self, service_tier: Option<String>) {
+        self.service_tier = service_tier.and_then(|value| {
             let value = value.trim();
             (!value.is_empty()).then(|| value.to_string())
         });
@@ -475,18 +490,27 @@ impl RuntimeProviderRun {
         self
     }
 
-    /// Only the provider process receives the agent credential. Keeping it out
-    /// of the stored launch environment also keeps it out of snapshots.
+    /// Only the provider process and the jobs its agent starts receive the agent
+    /// credential. Keeping it out of the stored launch environment also keeps it
+    /// out of snapshots.
     pub(crate) fn process_environment(&self) -> BTreeMap<String, String> {
         let mut environment = self.pty_env.clone();
-        if let Some(endpoint) = &self.agent_cli_endpoint {
-            if let Some(token) = crate::runtime_transport::agent_cli::token_for_run(self) {
-                environment.insert("CHARIOX_KERNEL_URL".into(), endpoint.clone());
-                environment.insert("CHARIOX_AGENT_CLI_TOKEN".into(), token);
-                put_chariox_command_on_path(&mut environment);
-            }
-        }
+        self.add_agent_cli_credential(&mut environment);
         environment
+    }
+
+    /// The run's own way into its kernel: the endpoint, the run's credential and
+    /// the `chariox` command on PATH. Nothing is added for a run without one.
+    pub(crate) fn add_agent_cli_credential(&self, environment: &mut BTreeMap<String, String>) {
+        let Some(endpoint) = &self.agent_cli_endpoint else {
+            return;
+        };
+        let Some(token) = crate::runtime_transport::agent_cli::token_for_run(self) else {
+            return;
+        };
+        environment.insert("CHARIOX_KERNEL_URL".into(), endpoint.clone());
+        environment.insert("CHARIOX_AGENT_CLI_TOKEN".into(), token);
+        put_chariox_command_on_path(environment);
     }
 
     pub(crate) fn requested_provider_env_remove(&self) -> Option<&[String]> {
@@ -681,6 +705,8 @@ impl RuntimeProviderRun {
                     | "XDG_CONFIG_HOME"
                     | "XDG_STATE_HOME"
                     | "OPENCODE_CONFIG_DIR"
+                    | "CHARIOX_ANTIGRAVITY_GEMINI_DIR"
+                    | "GEMINI_HOME"
                     | "TERM"
                     | "COLORTERM"
             )
@@ -1216,7 +1242,7 @@ impl ProviderRunTokenUsage {
 /// command (`CHARIOX_CLI`, with the local access socket): that selection is kept
 /// and its folder still goes on PATH. Otherwise the `chariox` beside the kernel
 /// is named; with none installed, nothing is added.
-fn put_chariox_command_on_path(environment: &mut BTreeMap<String, String>) {
+pub(crate) fn put_chariox_command_on_path(environment: &mut BTreeMap<String, String>) {
     let prepared = environment.get("CHARIOX_CLI").map(PathBuf::from);
     let installed = crate::provider::chariox_cli_command();
     // The folder that names the command: an installed link keeps its own folder

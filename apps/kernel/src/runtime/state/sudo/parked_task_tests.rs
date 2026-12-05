@@ -160,7 +160,7 @@ async fn stop_of_an_idle_agent_with_several_parked_tasks_cancels_them_all() {
     let folded = store.agent_task(&first.task_id).unwrap().unwrap();
     assert_eq!(folded.state, ExecutionState::Done);
     assert!(
-        folded.reason.starts_with("adopted by task"),
+        folded.reason == "adopted by work waiting-turn-2",
         "{}",
         folded.reason
     );
@@ -410,21 +410,21 @@ async fn exact_owner_task_cancellation_preserves_other_waits_and_active_prompt()
     // owner cancels the task that holds the timers; the ended one is refused with its state.
     let refused = cancel_request(
         &f,
-        serde_json::json!({"CancelAgentTask":{
+        serde_json::json!({"CancelAgentWork":{
             "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
-            "task_id": original.task_id, "revision": original.revision,
+            "work_id": original.task_id, "revision": original.revision,
         }}),
     )
     .await
     .unwrap_err()
     .to_string();
-    assert!(refused.contains("already completed"), "{refused}");
+    assert!(refused.contains("already finished"), "{refused}");
     let original = other;
     let response = cancel_request(
         &f,
-        serde_json::json!({"CancelAgentTask":{
+        serde_json::json!({"CancelAgentWork":{
             "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
-            "task_id": original.task_id, "revision": original.revision,
+            "work_id": original.task_id, "revision": original.revision,
         }}),
     )
     .await
@@ -451,9 +451,9 @@ async fn exact_owner_task_cancellation_preserves_other_waits_and_active_prompt()
     let notices = store
         .agent_inbox(&original.room_id, &original.agent_id, 0)
         .unwrap();
-    let notice = notices.iter().find(|e| e.kind == "task_cancelled").unwrap();
+    let notice = notices.iter().find(|e| e.kind == "work_cancelled").unwrap();
     assert_eq!(notice.state, "pending");
-    assert_eq!(notice.payload["cancelled_task_id"], original.task_id);
+    assert_eq!(notice.payload["cancelled_work_id"], original.task_id);
     assert_eq!(notice.payload["reason"], "Stopped by you");
     store
         .agent_lifecycle(Operation::Begin {
@@ -476,7 +476,7 @@ async fn exact_owner_task_cancellation_preserves_other_waits_and_active_prompt()
         "{hint}"
     );
     f.router.dispatch_authenticated_runtime_tool_call("sudo-fixture-bearer", "chariox.events.ack", serde_json::json!({
-        "task_id":"unrelated-turn", "origin_prompt_id":"unrelated-turn", "sequence":notice.sequence, "handled":true,
+        "work_id":"unrelated-turn", "origin_prompt_id":"unrelated-turn", "sequence":notice.sequence, "handled":true,
     })).await.unwrap();
     let hint = f
         .state
@@ -770,9 +770,9 @@ async fn exact_owner_task_cancellation_rejects_stale_revision_and_foreign_owner(
     let original = waiting_task(&f, "protected-wait");
     assert!(cancel_request(
         &f,
-        serde_json::json!({"CancelAgentTask":{
+        serde_json::json!({"CancelAgentWork":{
             "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
-            "task_id": original.task_id, "revision": original.revision - 1,
+            "work_id": original.task_id, "revision": original.revision - 1,
         }})
     )
     .await
@@ -844,8 +844,8 @@ async fn owner_cancellation_rejects_foreign_room_and_attachment() {
         .is_err());
         assert!(cancel_request(
             &f,
-            serde_json::json!({"CancelAgentTask":{
-                "session_id": room, "attachment_id": attachment, "task_id": original.task_id,
+            serde_json::json!({"CancelAgentWork":{
+                "session_id": room, "attachment_id": attachment, "work_id": original.task_id,
                 "revision": original.revision,
             }})
         )
@@ -910,7 +910,7 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once() {
             "sudo-fixture-bearer",
             "chariox.events.timer",
             serde_json::json!({
-                "task_id":original_prompt, "origin_prompt_id":original_prompt,
+                "work_id":original_prompt, "origin_prompt_id":original_prompt,
                 "label":"Unsubscribed review timer", "delay_ms":3_600_000,
             }),
         )
@@ -923,7 +923,7 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once() {
             "sudo-fixture-bearer",
             "chariox.events.unsubscribe",
             serde_json::json!({
-                "task_id":original_prompt, "origin_prompt_id":original_prompt,
+                "work_id":original_prompt, "origin_prompt_id":original_prompt,
                 "registration_id":timer["registration_id"],
             }),
         )
@@ -1014,7 +1014,7 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once() {
                 "sudo-fixture-bearer",
                 "chariox.events.inbox",
                 serde_json::json!({
-                    "task_id":next_prompt, "origin_prompt_id":next_prompt, "after":0,
+                    "work_id":next_prompt, "origin_prompt_id":next_prompt, "after":0,
                 }),
             )
             .await
@@ -1031,7 +1031,9 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once() {
             1,
             "next turn must receive exactly one cancellation receipt"
         );
-        assert_eq!(receipts[0]["payload"]["task_id"], original_prompt);
+        // The agent reads the work its wait belonged to as `work_id` (row 816).
+        assert_eq!(receipts[0]["payload"]["work_id"], original_prompt);
+        assert!(receipts[0]["payload"].get("task_id").is_none());
         assert_eq!(receipts[0]["payload"]["public_answer"]["cancelled"], true);
         cancel_request(&f, request.clone()).await.unwrap();
     }
@@ -1060,7 +1062,7 @@ async fn owner_wait_cancellation_ends_the_wait_without_waking_the_agent_and_the_
             .unwrap()
     };
     assert_eq!(row()["status"], "running");
-    assert_eq!(row()["task_id"], original.task_id.as_str());
+    assert_eq!(row()["work_id"], original.task_id.as_str());
     let waiting = |f: &Fixture| {
         f.state
             .owned
@@ -1076,7 +1078,7 @@ async fn owner_wait_cancellation_ends_the_wait_without_waking_the_agent_and_the_
         .unwrap();
     let request = serde_json::json!({"CancelAgentWait":{
         "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
-        "task_id": original.task_id, "started_at_ms": wait.started_at_ms,
+        "work_id": original.task_id, "started_at_ms": wait.started_at_ms,
     }});
     let LocalDaemonResponse::AgentTaskUpdated { task, .. } =
         cancel_request(&f, request.clone()).await.unwrap()
@@ -1345,9 +1347,9 @@ async fn exact_owner_task_cancellation_preserves_a_wait_the_fold_leaves_alone() 
     );
     let response = cancel_request(
         &f,
-        serde_json::json!({"CancelAgentTask":{
+        serde_json::json!({"CancelAgentWork":{
             "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
-            "task_id": original.task_id, "revision": original.revision,
+            "work_id": original.task_id, "revision": original.revision,
         }}),
     )
     .await

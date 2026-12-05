@@ -52,15 +52,19 @@ impl KernelRuntimeState {
         id
     }
 
-    /// A grant held by `holder`, which may already have exited.
-    pub(crate) fn insert_access_grant_held_by_for_test(&self, holder: ProcessIdentity) -> String {
+    /// A grant of `owner` held by `holder`, which may already have exited.
+    pub(crate) fn insert_access_grant_held_by_for_test(
+        &self,
+        holder: ProcessIdentity,
+        owner: &str,
+    ) -> String {
         let id = format!("held-access-{:016x}", rand::random::<u64>());
         let grant = Grant {
             covered: Vec::new(),
             summary: KernelAccessGrant {
                 covered: Vec::new(),
                 grant_id: id.clone(),
-                owner_user_id: "owner".into(),
+                owner_user_id: owner.into(),
                 holder_pid: holder.pid,
                 holder_executable: holder.executable.clone(),
                 holder_harness: None,
@@ -78,6 +82,19 @@ impl KernelRuntimeState {
             .grants
             .insert(id.clone(), grant);
         id
+    }
+
+    /// Makes the next revocation of grant `id` wait after it took the grant away and before it
+    /// writes the grant's end: the receiver hears it got there, the sender lets it go on.
+    pub(crate) fn pause_grant_teardown_for_test(
+        &self,
+        id: &str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *super::GRANT_TEARDOWN_PAUSE.lock().unwrap() =
+            Some((id.to_string(), reached_tx, release_rx));
+        (reached, release)
     }
 
     pub(crate) fn access_grant_ids_for_test(&self) -> Vec<String> {
@@ -1161,7 +1178,7 @@ async fn a_holder_answers_kernel_decisions_except_one_that_needs_the_passkey() {
             app,
         );
     let grant = state.insert_access_grant_for_test(session.id());
-    for id in ["task-blocked-t1-1", "resource-acquisition-1", "protected-1"] {
+    for id in ["work-blocked-t1-1", "resource-acquisition-1", "protected-1"] {
         let resume = RuntimeInteractionChoice::new("resume", "Resume", "resume", None);
         let (tx, _rx) = tokio::sync::oneshot::channel();
         state
@@ -1200,7 +1217,7 @@ async fn a_holder_answers_kernel_decisions_except_one_that_needs_the_passkey() {
             .unwrap(),
         )
     };
-    for id in ["task-blocked-t1-1", "resource-acquisition-1"] {
+    for id in ["work-blocked-t1-1", "resource-acquisition-1"] {
         state
             .authorize_external_request(&grant, &answer(id))
             .expect("a holder answers a kernel decision for the person");

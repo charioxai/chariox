@@ -440,6 +440,8 @@ impl CommandRouter {
         account_profile: &str,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
+        service_tier_inherited: Option<bool>,
         execution_mode: Option<crate::provider::AgentExecutionMode>,
         permission_level: Option<crate::provider::AgentPermissionLevel>,
         workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
@@ -453,6 +455,8 @@ impl CommandRouter {
             account_profile,
             model,
             effort,
+            service_tier,
+            service_tier_inherited,
             execution_mode,
             permission_level,
             workspace_live_sync_mode,
@@ -491,6 +495,7 @@ impl CommandRouter {
         account_profile: String,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
     ) -> Result<crate::execution_lease::LeasedAgent, DaemonError> {
         relay_peer_runtime::update_relay_leased_agent_profile(
             &self.runtime_state,
@@ -499,6 +504,7 @@ impl CommandRouter {
             account_profile,
             model,
             effort,
+            service_tier,
         )
         .await
     }

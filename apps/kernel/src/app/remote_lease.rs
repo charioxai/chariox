@@ -319,6 +319,15 @@ impl<'a> RemoteLeaseRuntime<'a> {
         };
         let owner = owner
             .or_else(|| {
+                (!self.app.leased_agents.contains_key(leased_agent_id))
+                    .then(|| {
+                        self.app
+                            .agent_moves
+                            .reconcilable_backing_caller(leased_agent_id)
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
                 self.app
                     .worker_steer_receipts
                     .caller_for_leased_agent(leased_agent_id)
@@ -426,6 +435,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
     }
 
     pub(crate) fn destroy_execution_lease(&mut self, lease_id: &str) -> Result<(), DaemonError> {
+        self.destroy_execution_lease_inner(lease_id, false)
+    }
+
+    fn destroy_execution_lease_inner(
+        &mut self,
+        lease_id: &str,
+        expired: bool,
+    ) -> Result<(), DaemonError> {
         if !self.app.execution_leases.contains_key(lease_id) {
             return if self
                 .app
@@ -448,7 +465,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .map(|agent| agent.id.clone())
             .collect::<Vec<_>>();
         for agent_id in agent_ids {
-            self.destroy_leased_agent(&agent_id)?;
+            self.destroy_leased_agent_inner(&agent_id, expired)?;
         }
         self.app.execution_leases.remove(lease_id);
         if let Some(caller) = self.app.execution_lease_callers.remove(lease_id) {
@@ -483,7 +500,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .map(|lease| lease.id.clone())
             .collect::<Vec<_>>();
         for lease_id in &expired_lease_ids {
-            self.destroy_execution_lease(lease_id)?;
+            self.destroy_execution_lease_inner(lease_id, true)?;
         }
         Ok(expired_lease_ids)
     }
@@ -565,6 +582,21 @@ impl<'a> RemoteLeaseRuntime<'a> {
         std::fs::create_dir(folder).map_err(refused)
     }
 
+    /// The fresh folder belongs to the agent: the home keeps it in the binding and names it when it
+    /// renews the lease, so the agent works on there after this worker restarted.
+    pub(crate) fn record_created_folder(
+        &mut self,
+        mut agent: LeasedAgent,
+        folder: &Path,
+    ) -> LeasedAgent {
+        let folder = folder.display().to_string();
+        if let Some(stored) = self.app.leased_agents.get_mut(&agent.id) {
+            stored.created_worktree_id = Some(folder.clone());
+        }
+        agent.created_worktree_id = Some(folder);
+        agent
+    }
+
     /// A refused leased spawn removes the fresh folder it made, unless a backing agent was already
     /// registered in it. A folder that stays is named in the refusal.
     pub(crate) fn remove_unused_fresh_folder(
@@ -594,6 +626,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         clippy::too_many_arguments,
         reason = "Preserve the existing create_leased_agent operation signature and explicit context arguments"
     )]
+    #[cfg(test)]
     pub(crate) fn create_leased_agent(
         &mut self,
         lease_id: &str,
@@ -612,13 +645,50 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 operation: "resolve leased agent working directory",
                 message: error.to_string(),
             })?;
-        self.create_leased_agent_from_base_directory(
+        self.create_leased_agent_from_base_directory_with_service_tier(
             &base_directory,
             lease_id,
             provider,
             account_profile,
             model,
             effort,
+            None,
+            execution_mode,
+            permission_level,
+            workspace_live_sync_mode,
+            worktree_id,
+            worktree_placement,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_leased_agent_with_service_tier(
+        &mut self,
+        lease_id: &str,
+        provider: &str,
+        account_profile: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        service_tier: Option<String>,
+        execution_mode: Option<crate::provider::AgentExecutionMode>,
+        permission_level: Option<crate::provider::AgentPermissionLevel>,
+        workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
+        worktree_id: Option<String>,
+        worktree_placement: Option<GitWorktreePlacement>,
+    ) -> Result<LeasedAgent, DaemonError> {
+        let base_directory =
+            std::env::current_dir().map_err(|error| DaemonError::LocalTransport {
+                operation: "resolve leased agent working directory",
+                message: error.to_string(),
+            })?;
+        self.create_leased_agent_from_base_directory_with_service_tier(
+            &base_directory,
+            lease_id,
+            provider,
+            account_profile,
+            model,
+            effort,
+            service_tier,
             execution_mode,
             permission_level,
             workspace_live_sync_mode,
@@ -662,6 +732,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         clippy::too_many_arguments,
         reason = "Preserve the existing create_leased_agent_from_base_directory operation signature and explicit context arguments"
     )]
+    #[cfg(test)]
     pub(crate) fn create_leased_agent_from_base_directory(
         &mut self,
         base_directory: &Path,
@@ -670,6 +741,41 @@ impl<'a> RemoteLeaseRuntime<'a> {
         account_profile: &str,
         model: Option<String>,
         effort: Option<String>,
+        execution_mode: Option<crate::provider::AgentExecutionMode>,
+        permission_level: Option<crate::provider::AgentPermissionLevel>,
+        workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
+        worktree_id: Option<String>,
+        worktree_placement: Option<GitWorktreePlacement>,
+    ) -> Result<LeasedAgent, DaemonError> {
+        self.create_leased_agent_from_base_directory_with_service_tier(
+            base_directory,
+            lease_id,
+            provider,
+            account_profile,
+            model,
+            effort,
+            None,
+            execution_mode,
+            permission_level,
+            workspace_live_sync_mode,
+            worktree_id,
+            worktree_placement,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing create_leased_agent_from_base_directory operation signature and explicit context arguments"
+    )]
+    fn create_leased_agent_from_base_directory_with_service_tier(
+        &mut self,
+        base_directory: &Path,
+        lease_id: &str,
+        provider: &str,
+        account_profile: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        service_tier: Option<String>,
         execution_mode: Option<crate::provider::AgentExecutionMode>,
         permission_level: Option<crate::provider::AgentPermissionLevel>,
         workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
@@ -743,6 +849,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             account_profile,
             model,
             effort,
+            service_tier,
             execution_mode,
             permission_level,
             workspace_live_sync_mode,
@@ -784,6 +891,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         account_profile: &str,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
         execution_mode: Option<crate::provider::AgentExecutionMode>,
         permission_level: Option<crate::provider::AgentPermissionLevel>,
         workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
@@ -882,6 +990,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .with_worktree(session.worktree_id());
             request.model = model.clone();
             request.effort = effort.clone();
+            request.service_tier = service_tier.clone();
             if let Some(execution_mode) = execution_mode {
                 request = request.with_execution_mode_override(execution_mode);
             }
@@ -926,6 +1035,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             backing_agent.id().to_string(),
             attachment.id().to_string(),
         );
+        agent.service_tier = service_tier;
         agent.created_worktree_id = created_worktree_id;
         let caller = self.app.execution_lease_callers.get(lease_id).cloned();
         if let Some(caller) = caller.as_ref() {
@@ -969,6 +1079,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
         &mut self,
         leased_agent_id: &str,
     ) -> Result<(), DaemonError> {
+        self.destroy_leased_agent_inner(leased_agent_id, false)
+    }
+
+    fn destroy_leased_agent_inner(
+        &mut self,
+        leased_agent_id: &str,
+        expired: bool,
+    ) -> Result<(), DaemonError> {
         let Some(agent) = self.app.leased_agents.get(leased_agent_id).cloned() else {
             return if self
                 .app
@@ -987,7 +1105,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
             candidate.id != leased_agent_id
                 && candidate.backing_session_id == agent.backing_session_id
         });
-        self.app.agent_moves.retire_backing(leased_agent_id)?;
+        if expired {
+            self.app.agent_moves.expire_backing(leased_agent_id)?;
+        } else {
+            self.app.agent_moves.retire_backing(leased_agent_id)?;
+        }
         let mut phase = self
             .app
             .leased_agent_cleanup_phases
@@ -1657,6 +1779,7 @@ mod tests {
     use super::*;
     mod auth_admission;
     mod catalog_admission;
+    mod codex_account_adoption;
     mod profile_admission;
     mod skill_names;
 
@@ -1696,6 +1819,7 @@ mod tests {
                 account.clone(),
                 Some("gpt-6-luna".into()),
                 Some("low".into()),
+                None,
                 false,
             )
             .unwrap();

@@ -165,7 +165,7 @@ trait WakeDriver: Send + Sync {
 
 ## What clients see
 
-`RuntimeSession.agent_tasks` / `agent_wakes` and the `agent_task_updated` event
+`RuntimeSession.agent_work` / `agent_wakes` and the `agent_task_updated` event
 (PROTOCOL.md, local 561 / peer 169). The TUI footer shows a task's wait or block
 and `/agent wakes [agent]` lists wakes with next fire and last receipt. Clients
 only display; every decision is the kernel's.

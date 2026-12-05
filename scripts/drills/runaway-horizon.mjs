@@ -38,14 +38,14 @@ async function until(check, why, ms=30000) {
 async function caller(room,agent,attachment,run){
  const fx=bindProviderMcpFixture(run,{client,requests,sessionId:room,attachmentId:attachment});
  await fx.fixtureMcp.call('fixture/input-digest',{}, {timeoutMs:10000});
- let origin,taskId;
+ let origin,workId;
  return async(name,args,bare)=>{
   for(let attempt=0;attempt<4;attempt++){
    const state=(await rpc({GetSessionState:{session_id:room}})).SessionState;
-   const task=(state.agent_tasks??state.session.agent_tasks??[]).find(t=>t.agent_id===agent&&t.state==='working');assert(task,'active fixture task');
-   if(taskId!==task.task_id){taskId=task.task_id;origin=task.prompt_id}
+   const task=(state.agent_work??state.session.agent_work??[]).find(t=>t.agent_id===agent&&t.state==='working');assert(task,'active fixture task');
+   if(workId!==task.work_id){workId=task.work_id;origin=task.prompt_id}
    let settled=false;
-   const pending=fx.fixtureMcp.call('tools/call',{name,arguments:bare?args:{...args,task_id:taskId,origin_prompt_id:origin}},{timeoutMs:120000,rawEnvelope:true}).finally(()=>{settled=true});
+   const pending=fx.fixtureMcp.call('tools/call',{name,arguments:bare?args:{...args,work_id:workId,origin_prompt_id:origin}},{timeoutMs:120000,rawEnvelope:true}).finally(()=>{settled=true});
    const consent=(async()=>{while(!settled){
     const current=Object.values(await rpc(requests.getProviderRunRequest(run.id)))[0];assert((current.provider_run??current).state==='Running','provider fixture exited during MCP request');
     const state=(await rpc({GetSessionState:{session_id:room}})).SessionState;
@@ -94,7 +94,7 @@ try{
  let run=launch.ProviderRunsLaunchAccepted.provider_runs[0].provider_run;
  await until(async()=>{const r=Object.values(await rpc(requests.getProviderRunRequest(run.id)))[0];const next=r.provider_run??r;if(next.state==='Running'){run=next;return true}return false},'provider fixture running');
  await rpc(requests.submitPromptRequest(room,attachment,agentId,'go',[]));
- await until(async()=>{const s=(await rpc({GetSessionState:{session_id:room}})).SessionState;return(s.agent_tasks??s.session.agent_tasks??[]).some(t=>t.agent_id===agentId&&t.state==='working')},'fixture task working');
+ await until(async()=>{const s=(await rpc({GetSessionState:{session_id:room}})).SessionState;return(s.agent_work??s.session.agent_work??[]).some(t=>t.agent_id===agentId&&t.state==='working')},'fixture task working');
  const tool=await caller(room,agentId,attachment,run);
  beat=setInterval(()=>{rpc({HeartbeatAttachments:{attachments:held}}).catch(()=>{})},3000);
  const terminal=async(operation)=>{const r=await rpc({RoomTerminal:{session_id:room,operation}});return r.RoomTerminal.result};

@@ -270,7 +270,7 @@ pub(crate) fn request_session_scope(
         LocalDaemonRequest::GetSessionState(request) => Some(SessionMembershipScope::SessionId(
             request.session_id.clone(),
         )),
-        LocalDaemonRequest::ListFinishedRoomTasks(request) => Some(
+        LocalDaemonRequest::ListFinishedRoomWork(request) => Some(
             SessionMembershipScope::SessionId(request.session_id.clone()),
         ),
         LocalDaemonRequest::GetMachineRoomResources(request) => Some(
@@ -813,6 +813,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::ListAppAccounts(_)
         | LocalDaemonRequest::StartAppOAuth(_)
         | LocalDaemonRequest::GetAppOAuthStatus(_)
+        | LocalDaemonRequest::CancelAppOAuth(_)
         | LocalDaemonRequest::InspectAppConfirmationInput(_)
         | LocalDaemonRequest::GrantAppStanding(_)
         | LocalDaemonRequest::RevokeAppStanding(_)

@@ -25,7 +25,7 @@ fn body(event: &InboxEvent) -> String {
             return message.to_owned();
         }
     }
-    let mut payload = event.payload.clone();
+    let mut payload = ledger::work_payload(event.payload.clone());
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("attachments");
     }

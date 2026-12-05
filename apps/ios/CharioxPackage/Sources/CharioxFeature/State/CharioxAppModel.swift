@@ -410,8 +410,8 @@ public final class CharioxAppModel {
         return "Cancellation requested."
       case .nothingToStop:
         return "Nothing to stop."
-      case .agentTaskUpdated(let taskID):
-        return "Cancelled task \(taskID)."
+      case .agentTaskUpdated:
+        return "Cancelled the agent's work."
       default:
         throw KernelClientError.unexpectedResponse(String(describing: response))
       }

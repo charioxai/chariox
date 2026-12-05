@@ -65,6 +65,7 @@ fn a_wait_handled_in_a_steer_started_turn_ends_with_that_turn() {
             sequence: event.sequence,
             handled: true,
             now: 6,
+            reader: None,
         });
     }
     sweep(&f, 7);

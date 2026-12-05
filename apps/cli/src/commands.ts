@@ -50,7 +50,7 @@ export type ParsedSlashCommand =
   | { kind: "relay"; raw: string; args: string[] }
   | { kind: "cloud"; raw: string; args: string[] }
   | { kind: "collab"; raw: string; args: string[] }
-  | { kind: "config"; raw: string; args: string[] }
+  | { kind: "config"; raw: string; args: string[]; error?: string }
   | { kind: "workspace"; raw: string; args: string[] }
   | { kind: "worktree"; raw: string; args: string[] }
   | { kind: "workflow"; raw: string; args: string[] }
@@ -269,10 +269,27 @@ export function parseSlashCommand(input: string): ParsedSlashCommand | null {
     }
   }
   if (trimmed.startsWith("/config")) {
+    const rest = trimmed.replace(/^\/config\s*/, "").trim()
+    if (rest === "agents-offload" || /^agents-offload\s/.test(rest)) {
+      try {
+        return {
+          kind: "config",
+          raw: trimmed,
+          args: tokenizeShellLine(rest),
+        }
+      } catch (error) {
+        return {
+          kind: "config",
+          raw: trimmed,
+          args: ["agents-offload"],
+          error: error instanceof Error ? error.message : "invalid quotes in /config agents-offload",
+        }
+      }
+    }
     return {
       kind: "config",
       raw: trimmed,
-      args: trimmed.replace(/^\/config\s*/, "").trim().split(/\s+/).filter(Boolean),
+      args: rest ? rest.split(/\s+/).filter(Boolean) : [],
     }
   }
   if (trimmed.startsWith("/workspace")) {

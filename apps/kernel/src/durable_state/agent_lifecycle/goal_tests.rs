@@ -827,7 +827,7 @@ fn a12_unadmitted_checkin_ack_cannot_consume_a_waiting_goal_deadline() {
         .find(|e| e.kind == "deadline_reached")
         .unwrap();
     for handled in [false, true] {
-        assert!(f.store.agent_lifecycle(Operation::Ack {room:"room".into(),agent:"parent".into(),sequence:event.sequence,handled,now:60006}).is_err(),"an independent turn reading the inbox cannot swallow a not-yet-delivered goal check-in");
+        assert!(f.store.agent_lifecycle(Operation::Ack {room:"room".into(),agent:"parent".into(),sequence:event.sequence,handled,now:60006,reader:None}).is_err(),"an independent turn reading the inbox cannot swallow a not-yet-delivered goal check-in");
     }
     assert_eq!(f.task().state, waiting.state);
     assert_eq!(
@@ -862,6 +862,7 @@ fn a12_unadmitted_checkin_ack_cannot_consume_a_waiting_goal_deadline() {
         sequence: event.sequence,
         handled: true,
         now: 60009,
+        reader: None,
     });
     assert_eq!(f.task().state, ExecutionState::Working);
 }
@@ -945,6 +946,7 @@ fn a12_handled_paused_goal_outcome_preserves_owner_disposition() {
         sequence: event.sequence,
         handled: true,
         now: 60010,
+        reader: None,
     });
     let after = f.task();
     assert_eq!(after.obligations[0].status, "satisfied");

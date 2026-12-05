@@ -192,14 +192,14 @@ pub(crate) fn read_ui_actions(bytes: &[u8], limits: &Limits) -> Result<Vec<UiAct
                 }
                 None => standing.class.is_account_scoped(),
             };
-            let names_a_text_account =
-                action.input_schema["properties"][&standing.account]["type"] == "string"
-                    && (!standing.class.is_account_scoped()
-                        || action.input_schema["required"]
-                            .as_array()
-                            .is_some_and(|required| {
-                                required.iter().any(|name| *name == standing.account)
-                            }));
+            let names_a_text_account = action.input_schema["properties"][&standing.account]["type"]
+                == "string"
+                && (!standing.class.is_account_scoped()
+                    || action.input_schema["required"]
+                        .as_array()
+                        .is_some_and(|required| {
+                            required.iter().any(|name| *name == standing.account)
+                        }));
             if !matches!(
                 action.effect,
                 UiActionEffect::Approval | UiActionEffect::PersonConfirmed

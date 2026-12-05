@@ -156,6 +156,7 @@ async fn assert_deferred_provider_change(cancelled: bool) {
             None,
             Some(NEXT_MODEL.into()),
             None,
+            None,
             crate::runtime::state::agent_settings_change::SettingsContext::person(),
         )
         .await
@@ -499,6 +500,7 @@ async fn agent_profile_turn_end_holds_the_active_process_and_updates_the_next_tu
             None,
             Some(NEXT_MODEL.into()),
             None,
+            None,
             context.clone(),
         )
         .await
@@ -564,6 +566,7 @@ async fn agent_profile_turn_end_holds_the_active_process_and_updates_the_next_tu
             None,
             Some("idle-model".into()),
             None,
+            None,
             context,
         )
         .await
@@ -623,6 +626,7 @@ async fn agent_profile_turn_end_survives_reopening_the_kernel() {
             None,
             None,
             Some(NEXT_MODEL.into()),
+            None,
             None,
             context,
         )
@@ -762,6 +766,7 @@ async fn a_model_switch_between_turns_keeps_the_process_that_runs_a_background_c
             None,
             Some(NEXT_MODEL.into()),
             None,
+            None,
             crate::runtime::state::agent_settings_change::SettingsContext::person(),
         )
         .await
@@ -881,4 +886,379 @@ async fn a_model_switch_between_turns_keeps_the_process_that_runs_a_background_c
             .any(|notice| notice.contains("changed to") && notice.contains(NEXT_MODEL)),
         "{notices:?}"
     );
+}
+
+/// Seeds `models` as the list of the local owner's default Claude account.
+fn seed_claude_models(turn: &FailingTurn, models: &[&str]) {
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let account = turn
+        .runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "claude", "default")
+        .expect("the default Claude account");
+    crate::test_support::seed_account_models(
+        &turn.runtime.owned.provider_catalog_projection,
+        owner,
+        "claude",
+        &account.profile_id,
+        models,
+    );
+}
+
+async fn change_model_at_turn_end(
+    turn: &FailingTurn,
+    model: &str,
+) -> Result<(crate::agent::AgentInstance, crate::local::SettingsApplies), crate::error::DaemonError>
+{
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    // A hang is the failure under test: the bound only turns it into a clear test failure.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        turn.runtime.update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(model.into()),
+            None,
+            None,
+            context,
+        ),
+    )
+    .await
+    .expect("an at-turn-end change answers at once")
+}
+
+async fn assert_applied_at_turn_end(turn: &FailingTurn, model: &str) {
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the turn completes");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.model(), Some(model));
+    assert!(agent.pending_profile().is_none());
+}
+
+/// Row 814: on a busy kernel provider launches and output keep the app lock. A change that waits
+/// for the turn end is a recorded intent and must not queue behind them.
+#[tokio::test]
+async fn an_at_turn_end_model_change_is_recorded_while_the_app_lock_is_held() {
+    let turn = running(failing_turn_on("claude").await).await;
+    seed_claude_models(&turn, &["primary-model", NEXT_MODEL]);
+
+    let held = turn.runtime.app.lock().await;
+    let (agent, applies) = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect("the change is recorded");
+    drop(held);
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(agent.model(), Some("primary-model"));
+    assert_eq!(
+        agent.pending_profile().unwrap().model.as_deref(),
+        Some(NEXT_MODEL)
+    );
+
+    assert_applied_at_turn_end(&turn, NEXT_MODEL).await;
+}
+
+/// The catalog scope a profile change of `turn`'s agent reads for the owner's default account.
+fn default_account_catalog_key(turn: &FailingTurn, provider: &str) -> String {
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let account = turn
+        .runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, provider, "default")
+        .expect("the default account");
+    let family = crate::provider::canonical_provider_family(provider).expect("a catalog");
+    crate::runtime::provider_catalog_control::provider_catalog_cache_key(
+        owner,
+        &crate::local::GetProviderCatalogRequest {
+            provider: Some(provider.into()),
+            account_profiles: std::collections::BTreeMap::from([(
+                family.to_string(),
+                account.profile_id,
+            )]),
+            ..Default::default()
+        },
+    )
+}
+
+/// A model of the offline Claude list discovery answers with when Claude lists no models.
+const OFFLINE_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
+
+/// Row 814: discovering an account's model list can take many seconds. A change that waits for
+/// the turn end never waits for it: with no list held yet it is refused at once, the discovery it
+/// started publishes the list, and the same change is then recorded and applied at turn end.
+#[tokio::test]
+async fn an_at_turn_end_model_change_never_waits_for_model_discovery() {
+    crate::test_support::isolated_env_test!();
+    // A Claude that returns no model metadata: discovery answers with the offline list.
+    let _claude = crate::test_support::TestClaudeExecutable::new();
+    let turn = running(failing_turn_on("claude").await).await;
+    let key = default_account_catalog_key(&turn, "claude");
+    let projection = turn.runtime.owned.provider_catalog_projection.clone();
+    // Discovery of this account cannot finish until the test releases it.
+    let discovering = projection.lock_load(&key).await;
+
+    let refusal = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL)
+        .await
+        .expect_err("no model list is held yet");
+    assert!(
+        refusal.to_string().contains("is still loading"),
+        "{refusal}"
+    );
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.model(), Some("primary-model"));
+    assert!(agent.pending_profile().is_none());
+
+    drop(discovering);
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let seen = projection.change_sequence();
+            if projection.cached_scoped(&key).is_some() {
+                break;
+            }
+            projection.wait_for_change_after(seen).await;
+        }
+    })
+    .await
+    .expect("the discovery the refused change started publishes the list");
+
+    let (agent, applies) = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL)
+        .await
+        .expect("the change is recorded");
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(
+        agent.pending_profile().unwrap().model.as_deref(),
+        Some(OFFLINE_CLAUDE_MODEL)
+    );
+    assert_applied_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL).await;
+}
+
+/// Row 814: a leased agent's turn runs on its worker, so a change for its turn end is refused at
+/// once, and the refusal names the command that does work.
+#[tokio::test]
+async fn an_at_turn_end_change_of_a_leased_agent_is_refused_with_what_to_do() {
+    let turn = running(failing_turn_on("claude").await).await;
+    let mut leased = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    leased.set_remote_execution(Some(crate::agent::RemoteAgentBinding {
+        worker_kernel_id: "worker-kernel".into(),
+        worker_machine_id: "worker-machine".into(),
+        execution_lease_id: "lease-1".into(),
+        leased_agent_id: "leased-agent".into(),
+        active_worker_provider_run_id: None,
+        relay_url: None,
+        relay_token: None,
+        relay_peer_protocol_version: None,
+        worker_worktree_id: None,
+    }));
+    turn.runtime.owned.agent_store.write().restore_agent(leased);
+
+    let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect_err("a leased agent keeps no change for its turn end");
+    let message = refusal.to_string();
+    assert!(message.contains("without --at-turn-end"), "{message}");
+    assert!(message.contains("once its turn has ended"), "{message}");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.model(), Some("primary-model"));
+    assert!(agent.pending_profile().is_none());
+}
+
+/// Row 814 review: discovery that fails ends; a change for the turn end retried after that is
+/// told why, not to wait for a list that is not coming.
+#[tokio::test]
+async fn an_at_turn_end_change_shows_why_model_discovery_failed() {
+    crate::test_support::isolated_env_test!();
+    // No Codex is installed, so every discovery of the Codex list fails.
+    std::env::set_var(
+        "CHARIOX_CODEX_BIN",
+        std::env::temp_dir().join("chariox-no-codex-814"),
+    );
+    let turn = running(failing_turn_on("codex").await).await;
+    let key = default_account_catalog_key(&turn, "codex");
+    let projection = turn.runtime.owned.provider_catalog_projection.clone();
+
+    let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect_err("no model list is held yet");
+    assert!(
+        refusal.to_string().contains("is still loading"),
+        "{refusal}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while projection.load_failure(&key).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the discovery the refused change started ends");
+
+    let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect_err("the Codex list cannot be read");
+    let message = refusal.to_string();
+    assert!(!message.contains("is still loading"), "{message}");
+    assert!(message.contains("could not be read"), "{message}");
+    let failure = projection.load_failure(&key).expect("the failure is kept");
+    assert!(message.contains(&failure), "{message} lacks {failure}");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert!(agent.pending_profile().is_none());
+}
+
+async fn clear_effort_at_turn_end(
+    turn: &FailingTurn,
+    effort: Option<String>,
+) -> Result<(crate::agent::AgentInstance, crate::local::SettingsApplies), crate::error::DaemonError>
+{
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        turn.runtime.update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            None,
+            Some(effort),
+            None,
+            context,
+        ),
+    )
+    .await
+    .expect("an at-turn-end change answers at once")
+}
+
+/// Row 814 review: clearing a running Codex agent's effort for the turn end gives it the variant
+/// its model's list prefers. With no list held yet the change is refused until there is one, not
+/// recorded without that variant: what the clear settles on never depends on the list being held.
+#[tokio::test]
+async fn clearing_effort_at_turn_end_resolves_the_same_with_a_cold_or_a_held_model_list() {
+    crate::test_support::isolated_env_test!();
+    clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(None).await;
+}
+
+/// A blank effort is a clear, so it waits for a held list like `--clear-effort`.
+#[tokio::test]
+async fn a_blank_effort_at_turn_end_resolves_like_clearing_it() {
+    crate::test_support::isolated_env_test!();
+    clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(Some("  ".into())).await;
+}
+
+async fn clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(
+    effort: Option<String>,
+) {
+    // No Codex is installed: only the list the test holds is ever read.
+    std::env::set_var(
+        "CHARIOX_CODEX_BIN",
+        std::env::temp_dir().join("chariox-no-codex-814-effort"),
+    );
+    let turn = running(failing_turn_on("codex").await).await;
+    turn.runtime
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_with_account_profile(
+            &turn.agent_id,
+            "codex",
+            Some("primary-model".into()),
+            Some("low".into()),
+            None,
+            crate::provider::ProviderResumeState::default(),
+        )
+        .unwrap();
+    let key = default_account_catalog_key(&turn, "codex");
+    let projection = turn.runtime.owned.provider_catalog_projection.clone();
+    let discovering = projection.lock_load(&key).await;
+
+    let refusal = clear_effort_at_turn_end(&turn, effort.clone())
+        .await
+        .expect_err("with no model list held, the variant cannot be chosen yet");
+    assert!(
+        refusal.to_string().contains("run the command again"),
+        "{refusal}"
+    );
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert!(agent.pending_profile().is_none());
+
+    let account = turn
+        .runtime
+        .owned
+        .provider_account_profiles
+        .get(crate::session::DEFAULT_LOCAL_USER_ID, "codex", "default")
+        .expect("the default Codex account");
+    crate::test_support::seed_account_models(
+        &projection,
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        "codex",
+        &account.profile_id,
+        &["primary-model"],
+    );
+    let mut catalog = projection.cached_scoped(&key).expect("the list is held");
+    let model = catalog
+        .all
+        .iter_mut()
+        .flat_map(|provider| provider.models.values_mut())
+        .find(|model| model.id == "primary-model")
+        .expect("the agent's model is listed");
+    for variant in ["low", "medium", "high"] {
+        model.variants.insert(variant.into(), serde_json::json!({}));
+    }
+    projection.update_scoped(&key, catalog);
+
+    let (agent, applies) = clear_effort_at_turn_end(&turn, effort)
+        .await
+        .expect("with the list held, the change is recorded");
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(
+        agent.pending_profile().unwrap().effort.as_deref(),
+        Some("high")
+    );
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the turn completes");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.effort(), Some("high"));
+    drop(discovering);
 }

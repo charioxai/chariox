@@ -3,6 +3,7 @@
 //! the watch (the capped `Wait` of the existing Room terminal peer request);
 //! the home only repeats that request until a watch fires, then reports the one
 //! occurrence. No new relay shape, prompt or permission path.
+use super::wake_driver::Recovery;
 use crate::room_terminal::RoomTerminalWaitResult;
 use std::collections::HashMap;
 use std::future::Future;
@@ -25,7 +26,8 @@ pub(super) enum Step {
 
 pub(super) enum Settled {
     Fired(Box<RoomTerminalWaitResult>),
-    Lost(String),
+    /// The watch ended without an answer: the terminal is gone, or only the home's watch of it is.
+    Ended(Recovery),
 }
 
 /// How far a capped wait is taken back, so a watched text that straddles the
@@ -78,13 +80,14 @@ where
                 offset = Some(overlap.next_start(capped.output_offset));
                 last_answer = Instant::now();
             }
-            Step::Gone(reason) => return Settled::Lost(reason),
+            Step::Gone(reason) => return Settled::Ended(Recovery::Lost(reason)),
             Step::Unreachable(reason) => {
+                // A silent worker says nothing about its terminal, which may still be running.
                 if last_answer.elapsed() >= UNREACHABLE_FOR {
-                    return Settled::Lost(format!(
+                    return Settled::Ended(Recovery::Unsupervised(format!(
                         "the worker kernel has not answered for {} s ({reason}); the terminal may still be running there, read it with terminal_read",
                         UNREACHABLE_FOR.as_secs()
-                    ));
+                    )));
                 }
                 tokio::time::sleep(RETRY_AFTER).await;
             }
@@ -292,7 +295,7 @@ mod tests {
             std::future::ready(Step::Unreachable("relay down".into()))
         })
         .await;
-        let Settled::Lost(reason) = settled else {
+        let Settled::Ended(Recovery::Unsupervised(reason)) = settled else {
             panic!("an unreachable worker ends in a definitive outcome");
         };
         assert!(
@@ -320,7 +323,9 @@ mod tests {
             std::future::ready(Step::Gone("lease replaced".into()))
         })
         .await;
-        assert!(matches!(settled, Settled::Lost(reason) if reason == "lease replaced"));
+        assert!(
+            matches!(settled, Settled::Ended(Recovery::Lost(reason)) if reason == "lease replaced")
+        );
     }
 
     #[tokio::test(start_paused = true)]

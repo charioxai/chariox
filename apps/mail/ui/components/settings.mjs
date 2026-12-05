@@ -10,6 +10,87 @@ import {
   validateMailPort,
 } from './utils.mjs';
 
+const OAUTH_PROVIDER_SCOPES = Object.freeze({
+  google: ['https://mail.google.com/'],
+  microsoft: [
+    'offline_access',
+    'https://outlook.office.com/IMAP.AccessAsUser.All',
+    'https://outlook.office.com/SMTP.Send',
+  ],
+  yahoo: ['mail-w'],
+  aol: ['mail-w'],
+});
+
+const OAUTH_PROVIDER_LABELS = Object.freeze({
+  google: 'Google',
+  microsoft: 'Microsoft',
+  yahoo: 'Yahoo',
+  aol: 'AOL',
+});
+
+export function normalizeAccountLabel(raw, fallback = 'mail-acct') {
+  const cleaned = String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  return cleaned || fallback;
+}
+
+export function buildHostOAuthStartPayload({
+  providerId,
+  email,
+  vaultAccountLabel,
+  imap,
+  smtp,
+  scopes,
+}) {
+  const normalizedProvider = String(providerId || '').trim().toLowerCase();
+  const account = normalizeAccountLabel(vaultAccountLabel || email?.split('@')[0], 'mail-acct');
+  const vaultCredentialId = `mail-oauth-${normalizedProvider || 'provider'}-${account}`.slice(0, 128);
+  const resolvedScopes =
+    Array.isArray(scopes) && scopes.length > 0
+      ? scopes
+      : OAUTH_PROVIDER_SCOPES[normalizedProvider] || [];
+  return {
+    provider_id: normalizedProvider,
+    vault_credential_id: vaultCredentialId,
+    scopes: resolvedScopes,
+    tcp_endpoints: [
+      { host: imap.host, port: imap.port, ...(imap.starttls ? { starttls: true } : {}) },
+      { host: smtp.host, port: smtp.port, ...(smtp.starttls ? { starttls: true } : {}) },
+    ],
+    login_hint: email,
+    bind_on_complete: {
+      account,
+      credential: 'mail-account',
+      allow: 'write',
+    },
+  };
+}
+
+export function describeOAuthErrorCode(errorCode, providerId) {
+  const label = OAUTH_PROVIDER_LABELS[providerId] || providerId || 'this provider';
+  switch (errorCode) {
+    case 'cancelled':
+      return 'Sign-in was cancelled. No account credentials were stored.';
+    case 'imap_disabled_by_tenant':
+      return `${label} organization policy has IMAP disabled or requires admin consent. Ask your tenant administrator to enable IMAP/SMTP OAuth or switch to another mailbox.`;
+    case 'redirect_rejected':
+      return `${label} rejected the kernel-local OAuth redirect. Switch Authentication method to App Password / Vault Secret below to connect instead.`;
+    case 'client_not_configured':
+      return `OAuth client configuration for ${label} is not set in Chariox Vault yet. Add the OAuth client entry in Vault or switch to App Password / Vault Secret.`;
+    case 'vault_locked':
+      return 'Chariox Vault is locked. Unlock the Vault in Chariox and try signing in again.';
+    case 'timeout':
+      return `Sign-in with ${label} timed out before completion. Try again when ready.`;
+    case 'reauth_required':
+      return `${label} did not grant offline access. Try signing in again and approve offline mail access.`;
+    default:
+      return `Sign-in with ${label} could not be completed (${errorCode || 'unknown_error'}). Try again or switch to App Password / Vault Secret.`;
+  }
+}
+
 export function createSettingsController({
   modalEl,
   tabsEl,
@@ -21,8 +102,12 @@ export function createSettingsController({
   let activeTab = 'setup';
   let latestDiscovery = null;
   let editingAccountId = null;
+  let activeOAuthCleanup = null;
 
   function setTab(tab) {
+    if (tab !== 'setup') {
+      activeOAuthCleanup?.();
+    }
     activeTab = tab;
     tabsEl?.querySelectorAll('button[data-settings-tab]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.settingsTab === tab);
@@ -40,11 +125,15 @@ export function createSettingsController({
     callbacks.onTabChange?.(btn.dataset.settingsTab);
   });
 
-  closeBtnEl?.addEventListener('click', () => modalEl?.classList.add('hidden'));
+  closeBtnEl?.addEventListener('click', () => {
+    activeOAuthCleanup?.();
+    modalEl?.classList.add('hidden');
+  });
 
   // ---- Tab 1: Setup Wizard (Autoconfig -> OAuth / App Password / Manual with port validation) ----
   function renderSetupTab(panel) {
     if (!panel) return;
+    activeOAuthCleanup?.();
     panel.replaceChildren();
 
     const intro = document.createElement('p');
@@ -85,6 +174,7 @@ export function createSettingsController({
     formWrap.style.gap = '10px';
 
     const showConfigForm = (cfg = {}) => {
+      activeOAuthCleanup?.();
       formWrap.classList.remove('hidden');
       formWrap.replaceChildren();
 
@@ -138,11 +228,96 @@ export function createSettingsController({
       errBox.style.fontSize = 'var(--text-xs)';
       errBox.style.color = 'var(--color-danger)';
 
+      const oauthRow = document.createElement('div');
+      oauthRow.className = 'reader-toolbar-group';
+      const oauthBtn = document.createElement('button');
+      oauthBtn.type = 'button';
+      oauthBtn.className = 'btn-primary';
+      const providerId = (cfg.providerId || '').toLowerCase();
+      const providerLabel = OAUTH_PROVIDER_LABELS[providerId] || 'OAuth';
+      oauthBtn.textContent = `Sign in with ${providerLabel}`;
+      const cancelOAuthBtn = document.createElement('button');
+      cancelOAuthBtn.type = 'button';
+      cancelOAuthBtn.className = 'btn-ghost hidden';
+      cancelOAuthBtn.textContent = 'Cancel sign-in';
+      oauthRow.append(oauthBtn, cancelOAuthBtn);
+
       const saveBtn = document.createElement('button');
       saveBtn.type = 'button';
       saveBtn.className = 'btn-primary';
       saveBtn.textContent = 'Save & register account';
-      saveBtn.addEventListener('click', async () => {
+
+      const syncAuthButtons = () => {
+        const supportsHostOAuth =
+          authSel.value === 'oauth2' && Boolean(OAUTH_PROVIDER_SCOPES[providerId]);
+        oauthRow.classList.toggle('hidden', !supportsHostOAuth);
+        saveBtn.className = supportsHostOAuth ? 'btn-ghost' : 'btn-primary';
+      };
+      authSel.addEventListener('change', syncAuthButtons);
+      syncAuthButtons();
+
+      let activeFlowId = null;
+      let pollTimer = null;
+      let pollInFlight = false;
+      const stopOAuthPoll = () => {
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        pollInFlight = false;
+        activeFlowId = null;
+        oauthBtn.disabled = false;
+        cancelOAuthBtn.classList.add('hidden');
+        if (activeOAuthCleanup === stopOAuthPoll) {
+          activeOAuthCleanup = null;
+        }
+      };
+      activeOAuthCleanup = stopOAuthPoll;
+
+      const registerAccount = async (accountLabelOverride) => {
+        const email = emailInput.value.trim();
+        const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
+        if (!checkImap.ok) throw new Error(`${checkImap.code}: ${checkImap.message}`);
+        const checkSmtp = validateMailPort(Number(smtpPort.inp.value), 'SMTP');
+        if (!checkSmtp.ok) throw new Error(`${checkSmtp.code}: ${checkSmtp.message}`);
+        const id = `acc-${email.replace(/[^a-z0-9]/gi, '-').toLowerCase().slice(0, 48)}`;
+        await callBackend('mail_account_register', {
+          id,
+          email,
+          displayName: displayName.inp.value.trim() || email,
+          color: ACTOR_COLORS[0].hex,
+          authKind: authSel.value,
+          vaultAccountLabel:
+            accountLabelOverride || normalizeAccountLabel(vaultLabel.inp.value, 'mail-default'),
+          providerId: cfg.providerId || 'generic',
+          imap: {
+            host: imapHost.inp.value.trim(),
+            port: checkImap.port,
+            tls: checkImap.port === 993,
+            starttls: checkImap.port === 143,
+            username: email,
+          },
+          smtp: {
+            host: smtpHost.inp.value.trim(),
+            port: checkSmtp.port,
+            tls: checkSmtp.port === 465,
+            starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
+            username: email,
+          },
+        });
+      };
+
+      cancelOAuthBtn.addEventListener('click', async () => {
+        const flowId = activeFlowId;
+        stopOAuthPoll();
+        statusMsg.textContent = 'Cancelling OAuth sign-in…';
+        if (flowId) {
+          await callBackend('chariox.oauth.cancel', { flow_id: flowId }).catch(() => undefined);
+        }
+        statusMsg.textContent = describeOAuthErrorCode('cancelled', providerId);
+      });
+
+      oauthBtn.addEventListener('click', async () => {
         errBox.textContent = '';
         const email = emailInput.value.trim();
         if (!email || !email.includes('@')) {
@@ -159,31 +334,91 @@ export function createSettingsController({
           errBox.textContent = `${checkSmtp.code}: ${checkSmtp.message}`;
           return;
         }
-        const id = `acc-${email.replace(/[^a-z0-9]/gi, '-').toLowerCase().slice(0, 48)}`;
+        const payload = buildHostOAuthStartPayload({
+          providerId,
+          email,
+          vaultAccountLabel: vaultLabel.inp.value,
+          imap: {
+            host: imapHost.inp.value.trim(),
+            port: checkImap.port,
+            starttls: checkImap.port === 143,
+          },
+          smtp: {
+            host: smtpHost.inp.value.trim(),
+            port: checkSmtp.port,
+            starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
+          },
+          scopes: cfg.oauth?.scopes,
+        });
+        oauthBtn.disabled = true;
+        statusMsg.textContent = `Opening ${providerLabel} sign-in in Chariox browser card…`;
         try {
-          await callBackend('mail_account_register', {
-            id,
-            email,
-            displayName: displayName.inp.value.trim() || email,
-            color: ACTOR_COLORS[0].hex,
-            authKind: authSel.value,
-            vaultAccountLabel: vaultLabel.inp.value.trim() || 'mail-default',
-            providerId: cfg.providerId || 'generic',
-            imap: {
-              host: imapHost.inp.value.trim(),
-              port: checkImap.port,
-              tls: checkImap.port === 993,
-              starttls: checkImap.port === 143,
-              username: email,
-            },
-            smtp: {
-              host: smtpHost.inp.value.trim(),
-              port: checkSmtp.port,
-              tls: checkSmtp.port === 465,
-              starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
-              username: email,
-            },
-          });
+          const started = await callBackend('chariox.oauth.start', payload);
+          if (started?.status === 'failed' || !started?.flow_id) {
+            stopOAuthPoll();
+            errBox.textContent = describeOAuthErrorCode(started?.error_code, providerId);
+            return;
+          }
+          activeFlowId = started.flow_id;
+          cancelOAuthBtn.classList.remove('hidden');
+          statusMsg.textContent = `Complete ${providerLabel} sign-in in the live browser card…`;
+          pollTimer = setInterval(async () => {
+            if (!activeFlowId || pollInFlight) return;
+            pollInFlight = true;
+            let flow;
+            try {
+              flow = await callBackend('chariox.oauth.status', { flow_id: activeFlowId });
+            } catch {
+              // Keep polling across transient hiccups until user cancels or flow settles.
+              pollInFlight = false;
+              return;
+            }
+            try {
+              if (!activeFlowId) return;
+              if (flow.status === 'exchanging') {
+                statusMsg.textContent = `Finishing ${providerLabel} token exchange…`;
+              } else if (flow.status === 'failed') {
+                stopOAuthPoll();
+                errBox.textContent = describeOAuthErrorCode(flow.error_code, providerId);
+              } else if (flow.status === 'completed') {
+                if (flow.binding_status === 'awaiting_approval') {
+                  statusMsg.textContent = 'Approve the account binding card to finish connecting.';
+                } else if (flow.binding_status === 'bound') {
+                  stopOAuthPoll();
+                  try {
+                    await registerAccount(flow.bound_account?.account || payload.bind_on_complete.account);
+                    statusMsg.textContent = `Connected ${email} with ${providerLabel} OAuth.`;
+                    callbacks.onAccountsChanged?.();
+                  } catch (regErr) {
+                    errBox.textContent = regErr?.message || 'OAuth succeeded, but registering the mail account failed.';
+                  }
+                } else if (flow.binding_status === 'denied') {
+                  stopOAuthPoll();
+                  errBox.textContent = 'Account binding was denied; no credentials were kept.';
+                } else if (flow.binding_status === 'failed') {
+                  stopOAuthPoll();
+                  errBox.textContent = 'OAuth sign-in succeeded, but binding the account failed. Retry binding.';
+                }
+              }
+            } finally {
+              pollInFlight = false;
+            }
+          }, 800);
+        } catch (err) {
+          stopOAuthPoll();
+          errBox.textContent = describeOAuthErrorCode(err?.code, providerId);
+        }
+      });
+
+      saveBtn.addEventListener('click', async () => {
+        errBox.textContent = '';
+        const email = emailInput.value.trim();
+        if (!email || !email.includes('@')) {
+          errBox.textContent = 'Enter a valid email address.';
+          return;
+        }
+        try {
+          await registerAccount();
           statusMsg.textContent = `Account ${email} registered.`;
           callbacks.onAccountsChanged?.();
         } catch (err) {
@@ -191,7 +426,7 @@ export function createSettingsController({
         }
       });
 
-      formWrap.append(displayName.wrap, vaultLabel.wrap, authField, imapRow, smtpRow, errBox, saveBtn);
+      formWrap.append(displayName.wrap, vaultLabel.wrap, authField, imapRow, smtpRow, errBox, oauthRow, saveBtn);
     };
 
     discoverBtn.addEventListener('click', async () => {
@@ -741,7 +976,10 @@ export function createSettingsController({
   return {
     open,
     render,
-    close: () => modalEl?.classList.add('hidden'),
+    close: () => {
+      activeOAuthCleanup?.();
+      modalEl?.classList.add('hidden');
+    },
     isOpen: () => !modalEl?.classList.contains('hidden'),
   };
 }

@@ -397,7 +397,10 @@ impl ManagedStream {
                 }
                 ReadItem::Data(_) | ReadItem::TlsBoundary => {}
                 ReadItem::Eof | ReadItem::Fenced => {
-                    return Err(("STREAM_CLOSED", "TCP stream closed before STARTTLS".to_string()));
+                    return Err((
+                        "STREAM_CLOSED",
+                        "TCP stream closed before STARTTLS".to_string(),
+                    ));
                 }
                 ReadItem::Error(err) => {
                     return Err(("IO_ERROR", format!("TCP error before STARTTLS: {err}")));
@@ -413,9 +416,12 @@ impl ManagedStream {
                 reply: tx,
             })
             .map_err(|_| ("STREAM_CLOSED", "TCP stream is closed".to_string()))?;
-        reply_rx
-            .await
-            .map_err(|_| ("STREAM_CLOSED", "TCP stream closed during STARTTLS".to_string()))??;
+        reply_rx.await.map_err(|_| {
+            (
+                "STREAM_CLOSED",
+                "TCP stream closed during STARTTLS".to_string(),
+            )
+        })??;
         // Drain up to the FIFO TlsBoundary emitted by the actor right after
         // handshake completion (and before reading any TLS bytes). Any Data
         // item preceding TlsBoundary was pre-TLS plaintext -> fail closed.
@@ -433,14 +439,20 @@ impl ManagedStream {
                 }
                 ReadItem::Data(_) => {}
                 ReadItem::Eof | ReadItem::Fenced => {
-                    return Err(("STREAM_CLOSED", "TCP stream closed during STARTTLS".to_string()));
+                    return Err((
+                        "STREAM_CLOSED",
+                        "TCP stream closed during STARTTLS".to_string(),
+                    ));
                 }
                 ReadItem::Error(err) => {
                     return Err(("IO_ERROR", format!("TCP error during STARTTLS: {err}")));
                 }
             }
         }
-        Err(("STREAM_CLOSED", "TCP stream closed during STARTTLS".to_string()))
+        Err((
+            "STREAM_CLOSED",
+            "TCP stream closed during STARTTLS".to_string(),
+        ))
     }
 
     #[cfg(test)]
@@ -526,7 +538,13 @@ impl ManagedStream {
         self.substitutions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(placeholder, secret, username, &self.peer_host, self.peer_port);
+            .register(
+                placeholder,
+                secret,
+                username,
+                &self.peer_host,
+                self.peer_port,
+            );
         let mut scrubber = self
             .scrubber
             .lock()

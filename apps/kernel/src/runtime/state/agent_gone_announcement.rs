@@ -31,6 +31,22 @@ impl KernelRuntimeOwnedState {
     /// obligation is cancelled, and only work it had really taken settles as failed.
     pub(super) fn announce_agent_gone(&self, room: &str, agent: &str, gone: AgentGone) {
         let actor = self.agent_store.get_agent(agent).ok();
+        // A delegation bound to one of its tasks follows that task, not the agent.
+        let tasks = self
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, %room, %agent, "MP-08: the tasks of a removed agent were not read");
+                Vec::new()
+            })
+            .into_iter()
+            .filter(|task| {
+                !self
+                    .durable_state_store
+                    .agent_task_terminal_recorded(task)
+                    .unwrap_or(false)
+            })
+            .collect::<Vec<_>>();
         for receiver in
             std::iter::once(room).chain(actor.as_ref().and_then(|actor| actor.parent_room_id()))
         {
@@ -44,18 +60,20 @@ impl KernelRuntimeOwnedState {
                 tracing::warn!(%error, %room, %agent, "MP-08: the spawn of a removed agent was not released");
             }
             let now = crate::session::unix_epoch_ms();
-            if let Err(error) = self
-                .durable_state_store
-                .agent_lifecycle(Operation::SourceOutcome {
-                    now,
-                    public_answer: None,
-                    room: receiver.into(),
-                    source: agent.into(),
-                    occurrence: gone.occurrence(agent, now),
-                    success: false,
-                })
-            {
-                tracing::warn!(%error, %room, %agent, "MP-08: followers of a removed agent were not told");
+            for source in std::iter::once(agent).chain(tasks.iter().map(|t| t.task_id.as_str())) {
+                if let Err(error) =
+                    self.durable_state_store
+                        .agent_lifecycle(Operation::SourceOutcome {
+                            now,
+                            public_answer: None,
+                            room: receiver.into(),
+                            source: source.into(),
+                            occurrence: gone.occurrence(agent, now),
+                            success: false,
+                        })
+                {
+                    tracing::warn!(%error, %room, %agent, %source, "MP-08: followers of a removed agent were not told");
+                }
             }
         }
     }

@@ -56,7 +56,7 @@ fn lifecycle_projection_obeys_private_and_transparent_collaboration() {
         Arc::make_mut(&mut session.agents).push(agent);
     }
     for agent in ["own", "peer", "deleted-peer"] {
-        Arc::make_mut(&mut session.agent_tasks).push(
+        Arc::make_mut(&mut session.agent_work).push(
             serde_json::from_value(json!({
                 "task_id": agent, "room_id": "room", "agent_id": agent, "prompt_id": agent,
                 "revision": 1, "state": "waiting", "reason": "private source review",
@@ -84,7 +84,7 @@ fn lifecycle_projection_obeys_private_and_transparent_collaboration() {
         let projected = current.redacted_for_user("member");
         assert_eq!(
             projected
-                .agent_tasks
+                .agent_work
                 .iter()
                 .map(|t| t.agent_id.as_str())
                 .collect::<Vec<_>>(),
@@ -413,7 +413,7 @@ fn copying_a_room_shares_its_agents_and_tasks_until_one_side_changes() {
     room.set_agents(agents);
     let copy = room.clone();
     assert!(Arc::ptr_eq(&room.agents, &copy.agents));
-    assert!(Arc::ptr_eq(&room.agent_tasks, &copy.agent_tasks));
+    assert!(Arc::ptr_eq(&room.agent_work, &copy.agent_work));
     assert!(Arc::ptr_eq(&room.agent_wakes, &copy.agent_wakes));
     assert!(Arc::ptr_eq(
         &room.queued_agent_messages,

@@ -590,13 +590,14 @@ function buildOAuthSteps({
       id: 'kernel_oauth_pkce_authorize',
       kind: 'oauth_authorize',
       title: `Sign in to ${displayName} via kernel-local OAuth`,
-      kernelRequests: ['StartAppOAuth', 'GetAppOAuthStatus'],
-      availability: 'kernel_ipc_ready_host_ui_pending',
+      kernelRequests: ['StartAppOAuth', 'GetAppOAuthStatus', 'CancelAppOAuth'],
+      hostMethods: ['chariox.oauth.start', 'chariox.oauth.status', 'chariox.oauth.cancel'],
+      availability: 'ready',
       description: unverifiedWarning
-        ? 'Kernel StartAppOAuth / GetAppOAuthStatus (RFC 8252 ephemeral loopback PKCE S256) is available over kernel IPC; host browser-card launch and automatic GrantAppAccount handoff land in the Cloud/host OAuth UI batch (until then, use the App Password route or invoke StartAppOAuth via kernel IPC). The owner completes login, 2FA, and the unverified-app warning screen on live browser cards.'
+        ? 'Start OAuth 2.0 PKCE (S256) via Chariox host OAuth (StartAppOAuth / chariox.oauth.start). The kernel opens the sign-in page in its browser via a Cancel-only popup_browser_region card (login, 2FA, unverified-app warning, consent), closes the card and tab on callback, and hands off to app_binding_permission for GrantAppAccount.'
         : portalFallbackGate
-          ? 'Kernel StartAppOAuth / GetAppOAuthStatus (kernel-owned redirect with PKCE S256) is available over kernel IPC; host browser-card launch lands in the Cloud/host OAuth UI batch. If the provider portal rejects kernel-local redirects, fall back cleanly to the app-password flow.'
-          : 'Kernel StartAppOAuth / GetAppOAuthStatus (RFC 8252 loopback PKCE S256) is available over kernel IPC; host browser-card launch and automatic GrantAppAccount handoff land in the Cloud/host OAuth UI batch. Login, 2FA, and consent run on live browser cards.',
+          ? 'Start OAuth 2.0 PKCE (S256) via Chariox host OAuth (StartAppOAuth / chariox.oauth.start) on a live popup_browser_region card. If the provider portal rejects kernel-local redirects, fall back cleanly to the app-password flow.'
+          : 'Start OAuth 2.0 PKCE (S256) via Chariox host OAuth (StartAppOAuth / chariox.oauth.start). The kernel runs login, 2FA, and consent in a Cancel-only popup_browser_region card, then hands off to app_binding_permission for GrantAppAccount.',
       providerId,
       oauthContract: contract,
       loginHint: email,

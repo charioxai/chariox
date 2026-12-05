@@ -16,10 +16,11 @@ pub use provider_import::{
     discover_claude_mcp_candidates_from_config_path,
     discover_codex_mcp_candidates_from_config_path,
     discover_opencode_mcp_candidates_from_config_path, discover_provider_mcp_import_candidates,
-    import_claude_mcp_servers, import_claude_mcp_servers_from_config_path,
-    import_codex_mcp_servers, import_codex_mcp_servers_from_config_path,
-    import_opencode_mcp_servers, import_opencode_mcp_servers_from_config_path, McpImportOutcome,
-    McpImportSkip, ProviderMcpImportCandidate, ProviderMcpImportDiscovery,
+    import_antigravity_mcp_servers, import_claude_mcp_servers,
+    import_claude_mcp_servers_from_config_path, import_codex_mcp_servers,
+    import_codex_mcp_servers_from_config_path, import_opencode_mcp_servers,
+    import_opencode_mcp_servers_from_config_path, McpImportOutcome, McpImportSkip,
+    ProviderMcpImportCandidate, ProviderMcpImportDiscovery,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

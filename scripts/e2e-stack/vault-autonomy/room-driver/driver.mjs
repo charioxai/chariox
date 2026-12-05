@@ -18,7 +18,7 @@ async function track(peer) {
   const state = JSON.stringify({
     agents: session.agents.map(agent => [agent.alias, agent.state, agent.is_processing]),
     prompt: session.active_prompt?.id ?? null,
-    tasks: (session.agent_tasks ?? []).filter(task => !['done', 'cancelled'].includes(task.state)).map(task => [task.task_id, task.state]),
+    tasks: (session.agent_work ?? []).filter(task => !['done', 'cancelled'].includes(task.state)).map(task => [task.task_id, task.state]),
   })
   if (state !== lastState) { lastState = state; await line('agentstate.jsonl', {state: JSON.parse(state)}) }
   const current = new Set()

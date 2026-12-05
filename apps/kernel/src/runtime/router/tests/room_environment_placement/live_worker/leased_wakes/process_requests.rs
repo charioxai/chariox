@@ -50,7 +50,7 @@ impl Turn {
         Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError>,
     > {
         let mut arguments =
-            json!({"task_id":self.task.task_id,"origin_prompt_id":self.task.prompt_id});
+            json!({"work_id":self.task.task_id,"origin_prompt_id":self.task.prompt_id});
         arguments
             .as_object_mut()
             .unwrap()

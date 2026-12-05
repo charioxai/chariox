@@ -47,14 +47,14 @@ async fn local_job_drill(kernel: &Kernel, record: &Path) {
     let project = kernel.scratch.join("project");
     let (room, task) = open_job_room(&mut socket, &project, record).await;
     let started = job_tool(record, "start", "chariox.jobs.run", json!({
-        "task_id": task, "origin_prompt_id": task, "timeout_s": 150, "wait_s": 1,
+        "work_id": task, "origin_prompt_id": task, "timeout_s": 150, "wait_s": 1,
         "command": ["/bin/sh", "-c", "printf 'before\\npartial-'; echo $$ > started; while [ ! -f finish ]; do sleep 0.05; done; printf 'line\\nafter\\n'; exit 7"],
     })).await;
     assert_eq!(started["placement"], "local", "{started}");
     let job = started["job_id"].as_str().unwrap();
     wait_for("the local job starts", || project.join("started").exists()).await;
     let runner_pid = std::fs::read_to_string(project.join("started")).unwrap();
-    let args = json!({ "task_id": task, "origin_prompt_id": task, "job_id": job });
+    let args = json!({ "work_id": task, "origin_prompt_id": task, "job_id": job });
     let running = job_tool(record, "before", "chariox.jobs.status", args.clone()).await;
     assert_eq!(running["state"], "running", "{running}");
     let armed = request(
@@ -138,12 +138,12 @@ async fn local_job_drill(kernel: &Kernel, record: &Path) {
     let wake = job_wake(&final_state, job);
     assert_eq!(wake["id"], wake_id, "{wake}");
     assert_eq!(wake["fire_count"], 1, "{wake}");
-    let tasks = &final_state["SessionState"]["session"]["agent_tasks"];
+    let tasks = &final_state["SessionState"]["session"]["agent_work"];
     let task = tasks
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["task_id"] == task)
+        .find(|row| row["work_id"] == task)
         .unwrap();
     let obligations = task["obligations"].as_array().unwrap();
     assert_eq!(obligations.len(), 1, "{task}");

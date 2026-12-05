@@ -42,6 +42,7 @@ pub(in crate::runtime::state) struct OwnedRemoteAgentProfileUpdate {
     pub(in crate::runtime::state) account_profile: String,
     pub(in crate::runtime::state) model: Option<String>,
     pub(in crate::runtime::state) effort: Option<String>,
+    pub(in crate::runtime::state) service_tier: Option<String>,
 }
 
 pub(in crate::runtime::state) struct OwnedPromptCompletion {

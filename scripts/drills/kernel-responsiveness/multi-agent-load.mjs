@@ -295,7 +295,7 @@ export async function measureMultiAgentLoad({ rpc, connect, root, mcpUrl, pid, s
   out.task_states = countTaskStates(root)
   // Every finished turn settles its task through the kernel; only a turn cut off by the end of the load may remain.
   for (const lane of out.lanes) {
-    const tasks = (await probe.send({ GetSessionState: { session_id: lane.session_id } })).SessionState.session.agent_tasks ?? []
+    const tasks = (await probe.send({ GetSessionState: { session_id: lane.session_id } })).SessionState.session.agent_work ?? []
     lane.unsettled_tasks = tasks.filter(task => task.state !== 'done' && task.state !== 'cancelled').length
   }
   out.stalled_operations = countStalls(logPath)

@@ -234,9 +234,9 @@ impl KernelRuntimeOwnedState {
         } else {
             request = request.with_owner_user_id(session.owner_user_id().to_string());
         }
-        if crate::provider::canonical_provider_family(&request.provider)
-            .is_some_and(|provider| matches!(provider, "codex" | "claude" | "opencode"))
-        {
+        if crate::provider::canonical_provider_family(&request.provider).is_some_and(|provider| {
+            matches!(provider, "codex" | "claude" | "opencode" | "antigravity")
+        }) {
             let account_owner_user_id = match request.provider_account_owner_user_id.clone() {
                 Some(owner) => owner,
                 None => crate::account_profile::provider_account_authority_for_launch(
@@ -489,9 +489,9 @@ impl KernelRuntimeOwnedState {
         {
             return Ok(request);
         }
-        if crate::provider::canonical_provider_family(&request.provider)
-            .is_some_and(|provider| matches!(provider, "codex" | "claude" | "opencode"))
-        {
+        if crate::provider::canonical_provider_family(&request.provider).is_some_and(|provider| {
+            matches!(provider, "codex" | "claude" | "opencode" | "antigravity")
+        }) {
             let config = self.config_projection.snapshot();
             let account_owner_user_id = match request.provider_account_owner_user_id.clone() {
                 Some(owner) => owner,
@@ -1029,6 +1029,7 @@ mod tests {
         let started = crate::app::StartedProviderLaunch {
             run: run.clone(),
             previous_active_run_id: None,
+            older_launches: Vec::new(),
             provider_credential_env: prepared.provider_credential_env.clone(),
         };
         let completed = runtime

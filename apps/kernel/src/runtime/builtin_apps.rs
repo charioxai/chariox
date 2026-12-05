@@ -42,10 +42,7 @@ pub(crate) fn builtin_apps_dir() -> Option<PathBuf> {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for candidate in [
-                dir.join("builtin-apps"),
-                dir.join("../share/chariox/apps"),
-            ] {
+            for candidate in [dir.join("builtin-apps"), dir.join("../share/chariox/apps")] {
                 if candidate.is_dir() {
                     return Some(candidate);
                 }
@@ -125,8 +122,8 @@ async fn install_one_builtin_app(
         public_key: verifying_key,
     };
 
-    let bytes = std::fs::read(archive_path)
-        .map_err(|error| format!("failed to read archive: {error}"))?;
+    let bytes =
+        std::fs::read(archive_path).map_err(|error| format!("failed to read archive: {error}"))?;
     let verified = chariox_app_package::verify_app(
         &bytes,
         &VerificationPolicy::new(LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher.clone()]),
@@ -204,10 +201,12 @@ async fn install_one_builtin_app(
         BuiltinState::NeedsUpgrade {
             installation_id,
             expected_generation,
-        } => Some(crate::durable_state::app_installation_operations::UpdateTarget {
-            installation_id,
-            expected_generation,
-        }),
+        } => Some(
+            crate::durable_state::app_installation_operations::UpdateTarget {
+                installation_id,
+                expected_generation,
+            },
+        ),
     };
 
     // Enroll built-in publisher trust for this owner if not yet enrolled.
@@ -250,7 +249,11 @@ async fn install_one_builtin_app(
     .await;
 
     // Upload the signed package via normal chunked upload.
-    let request_id = format!("builtin-{}-{:08x}", app_id.replace('.', "-"), rand::random::<u32>());
+    let request_id = format!(
+        "builtin-{}-{:08x}",
+        app_id.replace('.', "-"),
+        rand::random::<u32>()
+    );
     let begin_req = LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
         request_id: request_id.clone(),
         expected_size: bytes.len() as u64,
@@ -269,12 +272,13 @@ async fn install_one_builtin_app(
     let mut offset = 0u64;
     for chunk in bytes.chunks(CHUNK_SIZE) {
         let chunk_sha = format!("sha256:{:x}", Sha256::digest(chunk));
-        let put_req = LocalDaemonRequest::PutAppPackageUploadChunk(PutAppPackageUploadChunkRequest {
-            handle: upload.handle.clone(),
-            offset,
-            data_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
-            chunk_sha256: chunk_sha,
-        });
+        let put_req =
+            LocalDaemonRequest::PutAppPackageUploadChunk(PutAppPackageUploadChunkRequest {
+                handle: upload.handle.clone(),
+                offset,
+                data_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                chunk_sha256: chunk_sha,
+            });
         let mut put_cmd = KernelCommand::from_local_request("builtin-chunk", None, None, &put_req);
         put_cmd.caller.user_id = Some(owner.to_owned());
         let _ = control.execute(&put_cmd, &put_req).await;
@@ -324,7 +328,12 @@ async fn install_one_builtin_app(
                 )
                 .map_err(|error| format!("reserve_app_install upgrade failed: {error:?}"))?;
             install_store
-                .complete_app_install_preparation(&install_owner, &install_req_id, candidate, budget())
+                .complete_app_install_preparation(
+                    &install_owner,
+                    &install_req_id,
+                    candidate,
+                    budget(),
+                )
                 .map_err(|error| format!("complete_app_install_preparation failed: {error:?}"))
         } else {
             install_store

@@ -39,7 +39,7 @@ impl Kernel {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let mut args = args;
-        args["task_id"] = task.into();
+        args["work_id"] = task.into();
         args["origin_prompt_id"] = self.prompt.clone().into();
         match self
             .router
@@ -59,7 +59,7 @@ impl Kernel {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let mut args = args;
-        args["task_id"] = task.into();
+        args["work_id"] = task.into();
         args["origin_prompt_id"] = self.prompt.clone().into();
         match self
             .router
@@ -194,7 +194,7 @@ fn a_followed_peer_turn_end_on_another_kernel_reaches_the_follower_as_one_stampe
         let read = a
             .router
             .runtime_state
-            .read_agent_inbox(&a.room, a.agent.id(), &serde_json::json!({}))
+            .read_agent_inbox(&a.room, a.agent.id(), None, &serde_json::json!({}))
             .unwrap();
         let view = read["events"]
             .as_array()
@@ -746,7 +746,7 @@ fn a_follow_kept_past_its_turn_is_listed_and_unsubscribed_in_a_later_turn() {
             .await
             .expect("the later turn lists subscriptions");
         assert!(
-            listed["other_tasks"]
+            listed["other_work"]
                 .as_array()
                 .is_some_and(|f| f.iter().any(|r| r["id"] == id.as_str())),
             "the follow kept past its turn is listed: {listed}"

@@ -1,5 +1,6 @@
 use super::*;
 
+mod all_providers;
 mod vault_login;
 
 use crate::managed_context::kernel::{
@@ -653,6 +654,7 @@ fn provider_account_package_round_trips_replays_without_overwrite_and_rolls_back
     export.provider_accounts = ManagedContextPackageProviderAccounts::Selected {
         materializations: vec![materialization],
         vault_logins: Vec::new(),
+        vault_seed: None,
     };
     assert!(!format!("{export:?}").contains("provider-package-secret"));
     let exported = export_managed_context_package(export).expect("export provider account package");
@@ -774,6 +776,7 @@ fn provider_account_package_rejects_payload_not_selected_by_the_plan() {
     export.provider_accounts = ManagedContextPackageProviderAccounts::Selected {
         materializations: vec![materialization],
         vault_logins: Vec::new(),
+        vault_seed: None,
     };
     let package_path = export.package_path.clone();
     let error = export_managed_context_package(export)
@@ -967,7 +970,7 @@ fn provider_account_rollback_attempts_every_import_after_one_failure() {
         owner_user_id: "owner-a".to_string(),
         config: crate::config::DaemonConfig::for_tests(),
     };
-    rollback_imported_provider_accounts(Some(&target_binding), &imported)
+    rollback_imported_provider_accounts(Some(&target_binding), &imported, None)
         .expect_err("one conflicting receipt must report rollback failure");
     assert!(target
         .get("owner-a", "codex", &receipts[0].profile_id)

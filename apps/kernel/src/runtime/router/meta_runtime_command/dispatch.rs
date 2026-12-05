@@ -810,6 +810,9 @@ impl CommandRouter {
                     .then(|| metaagent.effort().map(str::to_string))
                     .flatten()
             }),
+            service_tier: same_provider
+                .then(|| metaagent.service_tier().map(str::to_string))
+                .flatten(),
             // Omitted, the child takes the parent's effective limit where it is created.
             execution_mode: None,
             permission_level: spawn.permission_level,

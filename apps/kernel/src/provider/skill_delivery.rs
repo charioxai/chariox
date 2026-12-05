@@ -124,7 +124,7 @@ pub(crate) fn prepare_skill_delivery_with_references(
     explicit_selections: &[SkillSelection],
     by_reference: bool,
 ) -> Result<ProviderSkillDelivery, DaemonError> {
-    if !matches!(provider, "codex" | "claude" | "opencode") {
+    if !matches!(provider, "codex" | "claude" | "opencode" | "antigravity") {
         return Err(failure("unsupported native skill provider"));
     }
     let mut hidden_context = context.metadata.clone();

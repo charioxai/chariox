@@ -20,6 +20,7 @@ use crate::provider::{
 };
 use crate::session::unix_epoch_ms;
 
+mod antigravity;
 mod cache;
 mod claude;
 pub(crate) use claude::claude_compaction_turn_id;
@@ -31,6 +32,7 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
+use self::antigravity::*;
 use self::cache::*;
 use self::claude::*;
 use self::codex::*;
@@ -50,7 +52,7 @@ const MAX_OBSERVED_METADATA_OBJECT_FIELDS: usize = 80;
 const MAX_OBSERVED_METADATA_TEXT_CHARS: usize = 16_000;
 const MAX_PROMPT_PREVIEW_CHARS: usize = 240;
 const MAX_TITLE_CHARS: usize = 80;
-const DISCOVERED_EXTERNAL_PROVIDER_IDS: &[&str] = &["codex", "claude", "opencode"];
+const DISCOVERED_EXTERNAL_PROVIDER_IDS: &[&str] = &["codex", "claude", "opencode", "antigravity"];
 
 static PROVIDER_TRANSCRIPT_PATH_INDEX: OnceLock<
     Mutex<BTreeMap<String, ExternalProviderTranscriptIndexEntry>>,
@@ -189,6 +191,7 @@ pub(crate) fn discover_external_provider_sessions_for_profiles(
                 "codex" => discover_codex_external_sessions(root),
                 "claude" => discover_claude_external_sessions(root),
                 "opencode" => discover_opencode_external_sessions(root),
+                "antigravity" => discover_antigravity_external_sessions(root),
                 _ => Vec::new(),
             };
             sessions.extend(discovered.into_iter().map(|mut session| {
@@ -219,6 +222,7 @@ pub(crate) fn external_provider_session_candidate_paths_for_profiles(
                 "codex" => codex_candidate_paths(root),
                 "claude" => claude_candidate_paths(root),
                 "opencode" => opencode_candidate_paths(root),
+                "antigravity" => antigravity_candidate_paths(root),
                 _ => Vec::new(),
             };
             paths.extend(
@@ -249,6 +253,10 @@ pub(crate) fn read_external_provider_observed_turns_for_profile(
             .iter()
             .flat_map(|root| read_opencode_observed_turns(root, provider_session_id))
             .collect::<Vec<_>>(),
+        "antigravity" => roots
+            .iter()
+            .flat_map(|root| read_antigravity_observed_turns(root, provider_session_id))
+            .collect::<Vec<_>>(),
         _ => Vec::new(),
     };
     latest_observed_turns(turns)
@@ -269,6 +277,11 @@ pub(crate) fn discover_external_provider_sessions(
     if provider_matches(provider_filter, "opencode") {
         for root in opencode_roots() {
             sessions.extend(discover_opencode_external_sessions(&root));
+        }
+    }
+    if provider_matches(provider_filter, "antigravity") {
+        for root in antigravity_roots() {
+            sessions.extend(discover_antigravity_external_sessions(&root));
         }
     }
     deduplicate_external_sessions(sessions)
@@ -330,6 +343,10 @@ pub(crate) fn read_external_provider_observed_turns(
         "opencode" => opencode_roots()
             .into_iter()
             .flat_map(|root| read_opencode_observed_turns(&root, provider_session_id))
+            .collect::<Vec<_>>(),
+        "antigravity" => antigravity_roots()
+            .into_iter()
+            .flat_map(|root| read_antigravity_observed_turns(&root, provider_session_id))
             .collect::<Vec<_>>(),
         _ => Vec::new(),
     };

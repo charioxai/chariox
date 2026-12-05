@@ -156,7 +156,9 @@ impl RoomExecService {
             changed: Notify::new(),
             cancel: watch::channel(cancel).0,
             transfer: Some(transfer),
+            root: Mutex::new(None),
         });
+        record.hold_root(streams.as_ref().and_then(|streams| streams.pid()));
         self.inner
             .records
             .lock()

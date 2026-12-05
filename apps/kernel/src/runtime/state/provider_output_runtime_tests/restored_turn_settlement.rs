@@ -500,6 +500,7 @@ async fn a_later_turn_retires_an_interrupted_turn_whose_waited_work_finished() {
                 sequence: event.sequence,
                 handled: true,
                 now: 3,
+                reader: None,
             })
             .unwrap();
     }

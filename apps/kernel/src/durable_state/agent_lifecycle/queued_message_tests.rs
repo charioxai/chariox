@@ -116,6 +116,7 @@ fn a_message_a_read_has_shown_is_no_longer_queued() {
         room: ROOM.into(),
         agent: AGENT.into(),
         sequences: vec![shown.sequence],
+        reader: None,
     });
     assert_eq!(queued(&f), vec![waiting.sequence]);
     let released = f.store.agent_lifecycle(Operation::ReleaseQueuedMessage {
@@ -241,6 +242,7 @@ fn explicitly_read_deferred_urgent_message_waits_only_for_acknowledgement() {
             room: ROOM.into(),
             agent: AGENT.into(),
             sequences: vec![event.sequence],
+            reader: None,
         });
         assert_eq!(
             front(&f),
@@ -251,6 +253,7 @@ fn explicitly_read_deferred_urgent_message_waits_only_for_acknowledgement() {
             room: ROOM.into(),
             agent: AGENT.into(),
             sequences: vec![event.sequence],
+            reader: None,
         });
         let (read, _) = f.store.agent_inbox_event(event.sequence).unwrap().unwrap();
         assert_eq!(read.state, "accepted");

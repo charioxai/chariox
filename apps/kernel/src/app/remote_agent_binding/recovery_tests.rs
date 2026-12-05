@@ -970,4 +970,227 @@ async fn slice_machine_selection_reserved_worker_without_local_record_is_exclude
     fixture.assert_foreign_worker_untouched().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_steer_binding_refresh_commits_dropped_inherited_service_tier_before_next_prompt() {
+    let fixture = Fixture::with_relay_fixture(false, false, false).await;
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let (codex_agent, stale_binding, materialization) = {
+        let mut home = fixture.home.lock().await;
+        let mut presences = fixture.presences.clone();
+        presences[0].available_providers.push("codex".into());
+        home.remote_relay_inventory_projection_store()
+            .update(Default::default(), presences);
+        let materialization = home
+            .provider_account_profile_registry()
+            .export_materialization(owner, "codex", "default")
+            .unwrap();
+        let home_profile_id = materialization.profile.profile_id.clone();
+        let session_id = home
+            .agents()
+            .get_agent(&fixture.agent_id)
+            .unwrap()
+            .session_id()
+            .to_string();
+        let codex_agent = crate::app::KernelSessionService::new(&mut home)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&session_id, "codex")
+                    .with_account_profile(&home_profile_id)
+                    .with_model("worker-model")
+                    .with_service_tier("priority")
+                    .with_service_tier_inherited(true),
+            )
+            .unwrap();
+        update_remote_binding_materialization_status(
+            &home.provider_account_profile_registry(),
+            owner,
+            &codex_agent,
+            crate::account_profile::ProviderAccountMaterializationTargetKind::Worker,
+            &fixture.presences[0].kernel_id,
+            crate::account_profile::ProviderAccountMaterializationState::Materialized,
+            None,
+        )
+        .unwrap();
+        let stale_binding = RemoteAgentBinding {
+            worker_kernel_id: fixture.presences[0].kernel_id.clone(),
+            worker_machine_id: fixture.presences[0].machine_id.clone(),
+            execution_lease_id: "stale-steer-lease".into(),
+            leased_agent_id: "stale-steer-agent".into(),
+            active_worker_provider_run_id: None,
+            relay_url: None,
+            relay_token: None,
+            relay_peer_protocol_version: Some(RELAY_PEER_PROTOCOL_VERSION),
+            worker_worktree_id: Some(fixture.workspace_root.join("a").display().to_string()),
+        };
+        home.agents()
+            .bind_remote_execution(codex_agent.id(), stale_binding.clone())
+            .unwrap();
+        (codex_agent, stale_binding, materialization)
+    };
+    {
+        let worker = fixture.workers[0].lock().await;
+        let worker_registry = worker.provider_account_profile_registry();
+        worker_registry
+            .materialize_replica_with_rollback_state(owner, &materialization)
+            .unwrap();
+        worker_registry
+            .update_observation(
+                owner,
+                "codex",
+                &materialization.profile.profile_id,
+                crate::account_profile::ProviderAccountAuthState::Authenticated,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        worker_registry
+            .mark_materialized_replica_validated(
+                owner,
+                "codex",
+                &materialization.profile.profile_id,
+            )
+            .unwrap();
+        // Stage 1: worker catalog offers worker-model with default effort "high" and Fast tier.
+        let mut variants = std::collections::BTreeMap::new();
+        variants.insert("high".to_string(), serde_json::json!({}));
+        let mut models = std::collections::BTreeMap::new();
+        models.insert(
+            "worker-model".to_string(),
+            crate::provider::OpenCodeProviderModel {
+                id: "worker-model".to_string(),
+                name: "worker-model".to_string(),
+                status: "active".to_string(),
+                aliases: Vec::new(),
+                limit: None,
+                variants,
+                service_tiers: vec![crate::provider::ProviderModelServiceTier {
+                    id: "priority".to_string(),
+                    name: "Fast".to_string(),
+                    description: String::new(),
+                }],
+                default_service_tier: None,
+            },
+        );
+        let stage1_catalog = crate::provider::OpenCodeProviderCatalog {
+            all: vec![crate::provider::OpenCodeProviderInfo {
+                id: "codex".to_string(),
+                name: "codex".to_string(),
+                remote_machine_aliases: Vec::new(),
+                models,
+            }],
+            default: std::collections::BTreeMap::new(),
+            connected: vec!["codex".to_string()],
+        };
+        let cache_request = crate::local::GetProviderCatalogRequest {
+            provider: Some("codex".to_string()),
+            account_profiles: std::collections::BTreeMap::from([(
+                "codex".to_string(),
+                materialization.profile.profile_id.clone(),
+            )]),
+            ..Default::default()
+        };
+        worker.provider_catalog_projection_store().update_scoped(
+            &crate::runtime::provider_catalog_control::provider_catalog_cache_key(
+                owner,
+                &cache_request,
+            ),
+            stage1_catalog,
+        );
+    }
+
+    // First refresh resolves effort None -> Some("high") while retaining inherited "priority".
+    // Home must keep service_tier_inherited = true so a later refresh can still drop Fast.
+    let plan1 = fixture
+        .home
+        .lock()
+        .await
+        .prepare_remote_agent_binding_refresh(codex_agent.id(), &stale_binding)
+        .unwrap();
+    let refresh1 = DaemonApp::execute_remote_agent_binding_refresh(plan1)
+        .await
+        .unwrap();
+    assert_eq!(refresh1.worker_model.as_deref(), Some("worker-model"));
+    assert_eq!(refresh1.worker_effort.as_deref(), Some("high"));
+    assert_eq!(refresh1.worker_service_tier.as_deref(), Some("priority"));
+    let (rebound1, committed1) = fixture
+        .home
+        .lock()
+        .await
+        .commit_remote_agent_binding_refresh(&refresh1);
+    assert!(committed1);
+    let rebound1 = rebound1.unwrap();
+    assert_eq!(rebound1.effort(), Some("high"));
+    assert_eq!(rebound1.service_tier(), Some("priority"));
+    assert!(
+        rebound1.service_tier_inherited(),
+        "retaining the same inherited tier while effort changes must preserve the inherited flag"
+    );
+
+    // Stage 2: worker's refreshed catalog no longer offers Fast, and the binding refreshes again.
+    {
+        let worker = fixture.workers[0].lock().await;
+        crate::test_support::seed_account_models(
+            &worker.provider_catalog_projection_store(),
+            owner,
+            "codex",
+            &materialization.profile.profile_id,
+            &["worker-model"],
+        );
+    }
+    let stage1_binding = rebound1.remote_execution().cloned().unwrap();
+    let plan = fixture
+        .home
+        .lock()
+        .await
+        .prepare_remote_agent_binding_refresh(codex_agent.id(), &stage1_binding)
+        .unwrap();
+    let refresh = DaemonApp::execute_remote_agent_binding_refresh(plan)
+        .await
+        .unwrap();
+    assert_eq!(refresh.worker_model.as_deref(), Some("worker-model"));
+    assert_eq!(refresh.worker_effort.as_deref(), Some("high"));
+    assert_eq!(
+        refresh.worker_service_tier, None,
+        "worker refresh drops an inherited tier that its refreshed catalog no longer offers"
+    );
+
+    let (rebound, committed) = fixture
+        .home
+        .lock()
+        .await
+        .commit_remote_agent_binding_refresh(&refresh);
+    assert!(committed);
+    let rebound = rebound.unwrap();
+    assert_eq!(rebound.service_tier(), None);
+    assert!(!rebound.service_tier_inherited());
+
+    let expected_profile = crate::transport::relay_peer::RelayAgentExecutionProfile::from(&rebound);
+    assert_eq!(expected_profile.service_tier, None);
+    let mut worker = fixture.workers[0].lock().await;
+    let mut lease_runtime = crate::app::RemoteLeaseRuntime::new(&mut worker);
+    let prepared = lease_runtime
+        .prepare_leased_agent_profile(
+            &refresh.remote_execution.leased_agent_id,
+            expected_profile.provider,
+            expected_profile.account_profile,
+            expected_profile.model,
+            expected_profile.effort,
+            expected_profile.service_tier,
+            false,
+        )
+        .unwrap();
+    assert!(
+        !prepared.changed,
+        "next prompt expected profile must match the worker's resolved tier"
+    );
+    let leased_after_prompt = lease_runtime.commit_leased_agent_profile(prepared).unwrap();
+    assert_eq!(leased_after_prompt.service_tier, None);
+    let backing = worker
+        .agents()
+        .get_agent(&leased_after_prompt.backing_agent_id)
+        .unwrap();
+    assert_eq!(backing.service_tier(), None);
+}
+
 mod move_tests;

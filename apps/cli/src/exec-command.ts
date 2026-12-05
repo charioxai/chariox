@@ -45,6 +45,19 @@ function write(stream: Writable, bytes: Buffer, signal: AbortSignal): Promise<vo
   })
 }
 
+type LaunchWait = { reason: "memory" | "disk"; need_bytes: number; free_bytes: number }
+
+// The kernel's own wording for sizes (process_resources/waits.rs `size`).
+function size(bytes: number): string {
+  if (bytes !== 0 && bytes < 1024 ** 3) return `${Math.round(bytes / 1024 ** 2)} MB`
+  const tenths = Math.round(bytes * 10 / 1024 ** 3)
+  return tenths % 10 === 0 ? `${tenths / 10} GB` : `${Math.floor(tenths / 10)}.${tenths % 10} GB`
+}
+
+function waitWords(wait: LaunchWait): string {
+  return `${wait.reason === "disk" ? "disk space" : "memory"} (about ${size(wait.need_bytes)} needed, ${size(wait.free_bytes)} free)`
+}
+
 function recoveryRead<T>(pending: Promise<T>, remaining: number, failure: unknown, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
     const interrupted = () => { cleanup(); reject(new CommandFailure("exec_interrupted", "command interrupted")) }
@@ -175,6 +188,36 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
         if (!stopped) throw error
       }
     })()
+    // A held launch has no output yet; its reason is in the target's command
+    // list. Asked only until the command is seen to start, one lookup at a
+    // time, and beside the read loop: a stalled lookup or a backpressured
+    // stderr must not stop reading output or renewing the reader lease. The
+    // lookup runs apart from the notice write, so `held` stays current while
+    // a notice waits; at most one notice write is in flight.
+    let started = false
+    let held: LaunchWait | undefined
+    let shown: LaunchWait["reason"] | undefined
+    let looking: Promise<void> | undefined
+    let noticing: Promise<void> | undefined
+    let noticeFailure: unknown
+    const lookUpHold = async () => {
+      // Past the deadline the last hold seen is the one the timeout names.
+      const remaining = commandDeadline - Date.now()
+      if (remaining <= 0) return
+      const listed = await recoveryRead(request({ operation: "exec_list" }), remaining, undefined, stopOutput.signal).catch(() => undefined)
+      if (listed?.result !== "exec_listed") return
+      const state = listed.execs.find(exec => exec.exec_id === execId)?.state
+      if (!state || started) return
+      // A launch only starting (placed on another kernel that has not confirmed it) may still be held there.
+      if (state.kind === "starting") return
+      if (state.kind !== "queued") { started = true; return }
+      held = state.wait
+      if (noticing || shown === held.reason) return
+      shown = held.reason
+      noticing = write(io.stderr, Buffer.from(`chariox: the command is waiting to start for ${waitWords(held)} on its kernel; it starts by itself when there is room, or Start now in Machines runs it at once.\n`), stopOutput.signal)
+        .catch(error => { if (!stopped) noticeFailure = error })
+        .finally(() => { noticing = undefined })
+    }
     const reading = (async () => {
       for (;;) {
         const response = await readOutput(1000)
@@ -203,8 +246,15 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
           // Settle an in-flight renewal before the next read acknowledges more.
           await renewing
         }
+        if (noticeFailure !== undefined) throw noticeFailure
         if (output.next_cursor !== cursor) throw new Error("kernel returned an unexpected exec cursor")
         if (output.outcome) return output.outcome
+        if (output.chunks.length > 0) started = true
+        else if (!started && !looking) {
+          looking = lookUpHold()
+            .catch(error => { if (!stopped) noticeFailure = error })
+            .finally(() => { looking = undefined })
+        }
       }
     })()
     // Either pipe can fail first; observe both promises without leaving an
@@ -227,7 +277,7 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
     if (outcome.kind === "memory_limit") throw new CommandFailure("memory_limit", `command stopped at its memory limit (${outcome.limit_bytes} bytes)`)
     if (outcome.kind === "timed_out") {
       const elapsed = `command didn't finish in ${outcome.timeout_ms / 1000} s`
-      if (outcome.exit.kind === "not_started") throw new CommandFailure("exec_timed_out", `${elapsed} and did not start before the deadline`, { outcome })
+      if (outcome.exit.kind === "not_started") throw new CommandFailure("exec_timed_out", `${elapsed} and did not start before the deadline${held ? `: it was last seen waiting for ${waitWords(held)}` : ""}`, { outcome })
       const status = outcome.exit.kind === "exited" ? `exit code ${outcome.exit.code}` : `signal ${outcome.exit.signal}`
       throw new CommandFailure("exec_timed_out", `${elapsed} and was stopped (${status})`, { outcome })
     }

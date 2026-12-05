@@ -64,7 +64,7 @@ test("owner task and timer cancellation address retained work with protocol 987"
   const r = await import("./ipc-terminal-runtime-requests.js")
   assert.equal(r.agentCancellationMinimumProtocolVersion, 987)
   assert.deepEqual(r.cancelAgentTaskRequest("room", "terminal", "task", 8), {
-    CancelAgentTask: { session_id: "room", attachment_id: "terminal", task_id: "task", revision: 8 },
+    CancelAgentWork: { session_id: "room", attachment_id: "terminal", work_id: "task", revision: 8 },
   })
   assert.deepEqual(r.cancelAgentWakeRequest("room", "terminal", "timer"), {
     CancelAgentWake: { session_id: "room", attachment_id: "terminal", wake_id: "timer" },

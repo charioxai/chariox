@@ -385,3 +385,36 @@ fn an_agent_moves_files_to_the_trash_here_and_on_another_machine_and_undoes_it_w
         unlink(&[&a, &b]);
     });
 }
+
+// Row 778 review: the 11-29 replacement machine ran protocol 1014. Its presence is known when the
+// agent names it, so the copy ends at once and that kernel never starts a job it cannot finish.
+#[test]
+fn a_copy_to_a_machine_of_an_older_release_ends_at_once_and_starts_nothing_there() {
+    run_peer_test("files-tools-older", || async {
+        let (a, b) = two_kernels(
+            "files-tools-older",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        machine_link(&a);
+        machine_link(&b);
+        peer_agent_link_for_tests::advertise_local_protocol(&b.id, 1014);
+        let (on_a, on_b) = (scratch("older-a"), scratch("older-b"));
+        plant(&on_a.join("data.bin"), 4096);
+
+        let refused = tool(
+            &a,
+            "chariox.files.copy",
+            serde_json::json!({
+                "source": {"path": on_a.join("data.bin")},
+                "destination": {"machine": b.name, "folder": on_b.path()},
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.contains("older Chariox release"), "{refused}");
+        assert!(b.router.runtime_state.list_file_transfers().is_empty());
+        assert!(!on_b.join("data.bin").exists());
+        unlink(&[&a, &b]);
+    });
+}
