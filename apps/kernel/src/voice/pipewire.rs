@@ -52,7 +52,7 @@ impl PipeWirePlayback {
 
     /// Plays mono signed 16-bit little-endian PCM at `sample_rate_hz` through `pw-play`.
     pub fn play_pcm(&self, pcm: &[u8], sample_rate_hz: u32) -> Result<(), DaemonError> {
-        if sample_rate_hz == 0 || pcm.len() % 2 != 0 {
+        if sample_rate_hz == 0 || !pcm.len().is_multiple_of(2) {
             return Err(refuse(
                 "voice_audio_invalid",
                 "Audio must be mono 16-bit PCM with a non-zero sample rate.",
