@@ -39,6 +39,12 @@ impl ProcessWitness {
         self.root
     }
 
+    /// Drops `pid` from the recorded ownership map so a damaged handover can never target self.
+    pub(crate) fn without_pid(mut self, pid: u32) -> Self {
+        self.owned.remove(&pid);
+        self
+    }
+
     pub(crate) fn into_signals(self) -> OwnedProcessSignals {
         OwnedProcessSignals {
             root: self.root,

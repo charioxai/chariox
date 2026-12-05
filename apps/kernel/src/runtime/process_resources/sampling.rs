@@ -73,6 +73,11 @@ impl Owned {
             .filter(|owned| same_process(owned.identity.pid, &owned.identity))
             .map(|owned| owned.identity.pid)
     }
+
+    /// Drops `pid` so a damaged handover can never target the kernel itself.
+    pub fn without_pid(&mut self, pid: u32) {
+        self.processes.retain(|owned| owned.identity.pid != pid);
+    }
 }
 /// A child started this soon after its parent is part of its launcher
 /// (process ages have one-second resolution).

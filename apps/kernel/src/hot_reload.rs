@@ -908,6 +908,20 @@ fn end_own_child(pid: u32) {
     }
 }
 
+/// Ends a rejected local job's process tree using its recorded birth witness and
+/// launch claim, including detached descendants and background children whose
+/// root already exited, then reaps the root if it is still a child of ours.
+fn end_witness(witness: crate::runtime::owned_process_signals::ProcessWitness) {
+    let pid = witness.pid();
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    let mut signals = witness.without_pid(std::process::id()).into_signals();
+    let _ = signals.kill_group();
+    let _ = signals.kill_owned_processes();
+    end_own_child(pid);
+}
+
 /// Ends and reaps one child tree of this process.
 fn end_child(pid: u32) {
     if pid <= 1 {
