@@ -155,15 +155,19 @@ impl AgentService {
             created_agents.push(agent);
         }
 
-        let focused_agent_id = new_agent_focus_target(&created_agents)
-            .map(|agent| agent.id().to_string())
+        let new_focus_target =
+            new_agent_focus_target(&created_agents).map(|agent| agent.id().to_string());
+        let focused_agent_id = new_focus_target
+            .clone()
             .or_else(|| session.focused_agent_id().map(str::to_string));
         let created_agents = self.store.insert_session_batch_and_apply_layout(
             session.id(),
             created_agents,
             focused_agent_id.as_deref(),
         );
-        sessions.set_focused_agent(session.id(), focused_agent_id)?;
+        if let Some(new_focus_target) = new_focus_target {
+            sessions.set_focused_agent(session.id(), Some(new_focus_target))?;
+        }
 
         for agent in &created_agents {
             self.publish_outside_membership(agent, crate::local::EventSessionState::AgentAdded)?;

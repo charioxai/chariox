@@ -167,7 +167,8 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE INDEX IF NOT EXISTS agent_inbox_occurrence ON agent_inbox(room_id,agent_id,occurrence_id);
     CREATE INDEX IF NOT EXISTS agent_inbox_prompt ON agent_inbox(room_id,agent_id,CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') END);
     CREATE INDEX IF NOT EXISTS agent_inbox_target_prompt ON agent_inbox(room_id,agent_id,CASE WHEN json_valid(payload) THEN json_extract(payload,'$.target_prompt_id') END);
-    CREATE TABLE IF NOT EXISTS peer_agent_requests(sender_kernel_id TEXT NOT NULL,request_id TEXT NOT NULL,answer TEXT NOT NULL,PRIMARY KEY(sender_kernel_id,request_id));").map_err(sql)?;
+    CREATE TABLE IF NOT EXISTS peer_agent_requests(sender_kernel_id TEXT NOT NULL,request_id TEXT NOT NULL,answer TEXT NOT NULL,PRIMARY KEY(sender_kernel_id,request_id));
+    CREATE TABLE IF NOT EXISTS durable_state_metadata(owner_id TEXT NOT NULL,metadata_key TEXT NOT NULL,metadata_value TEXT NOT NULL,updated_at_ms INTEGER NOT NULL,PRIMARY KEY(owner_id,metadata_key));").map_err(sql)?;
     let columns: Vec<String> = db
         .prepare("PRAGMA table_info(agent_source_occurrences)")
         .map_err(sql)?
@@ -193,63 +194,7 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
         )
         .map_err(sql)?;
     }
-    // Local 1023 (row 816): a cancellation notice stored before the rename is the same passive notice after a hot
-    // reload, never a wake. Its kind and key are moved once; a kernel that stored none changes nothing.
-    db.execute_batch(
-        "UPDATE agent_inbox SET payload=json_set(json_remove(payload,'$.payload.cancelled_task_id'),
-             '$.kind','work_cancelled','$.payload.cancelled_work_id',json_extract(payload,'$.payload.cancelled_task_id'))
-         WHERE json_valid(payload) AND json_extract(payload,'$.kind')='task_cancelled'",
-    )
-    .map_err(sql)?;
-    // Row 816: the urgent `child_decision` notice a parent holds for a blocked work's card stored
-    // before the rename names the card, its key and its Cancel choice the old way. The card loads
-    // under the new id and recovery reopens it with the new wording, so the notice is rewritten
-    // once as this kernel writes it: recovery then finds this notice under its key instead of
-    // adding a second, and the parent's answer reaches the one card. Only those rows are read:
-    // the store opens on every start and keeps every settled and current notice, so the old key
-    // is matched before any payload is parsed.
-    let stored: Vec<(i64, String, String)> = db
-        .prepare(
-            "SELECT sequence,occurrence_id,payload FROM agent_inbox
-             WHERE substr(occurrence_id,1,length(?1||?2))=?1||?2 AND json_valid(payload)
-                 AND json_extract(payload,'$.kind')='child_decision'
-                 AND substr(json_extract(payload,'$.payload.interaction_id'),1,length(?2))=?2",
-        )
-        .map_err(sql)?
-        .query_map(
-            params![
-                "child-decision-",
-                crate::session::PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .map_err(sql)?
-        .collect::<Result<_, _>>()
-        .map_err(sql)?;
-    for (sequence, occurrence, payload) in stored {
-        let mut event: serde_json::Value = decode(&payload)?;
-        let old = event["payload"]["interaction_id"]
-            .as_str()
-            .unwrap_or_default();
-        let Some(holder) = occurrence
-            .strip_prefix("child-decision-")
-            .and_then(|key| key.strip_prefix(old))
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        let Some(id) = crate::session::rename_stored_blocked_task_notice(&mut event["payload"])
-        else {
-            continue;
-        };
-        let occurrence = format!("child-decision-{id}{holder}");
-        event["occurrence_id"] = occurrence.clone().into();
-        db.execute(
-            "UPDATE OR IGNORE agent_inbox SET occurrence_id=?1,payload=?2 WHERE sequence=?3",
-            params![occurrence, encode(&event)?, sequence],
-        )
-        .map_err(sql)?;
-    }
+    migrate_inbox_work_rename_once(db)?;
     index_task_lookups(db)?;
     outside::initialize(db)?;
     created_peers::initialize(db)?;
@@ -259,6 +204,122 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     leased_processes::initialize(db)?;
     worker_stops::initialize(db)?;
     workflow_tasks::initialize(db)
+}
+
+const INBOX_WORK_RENAME_MIGRATION_OWNER: &str = "agent_lifecycle";
+const INBOX_WORK_RENAME_MIGRATION_KEY: &str = "inbox_work_rename_1023";
+const INBOX_WORK_RENAME_BATCH_SIZE: i64 = 128;
+
+/// Local 1023 (row 816): rewrites pre-rename `task_cancelled` and `child_decision` inbox notices
+/// once in bounded primary-key batches and persists completion in the same transaction so
+/// subsequent store opens skip scanning `agent_inbox` altogether.
+fn migrate_inbox_work_rename_once(db: &mut Connection) -> Result<(), DaemonError> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    let complete: Option<String> = tx
+        .query_row(
+            "SELECT metadata_value FROM durable_state_metadata WHERE owner_id=?1 AND metadata_key=?2",
+            params![
+                INBOX_WORK_RENAME_MIGRATION_OWNER,
+                INBOX_WORK_RENAME_MIGRATION_KEY
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    if complete.as_deref() == Some("complete") {
+        return Ok(());
+    }
+    let mut cursor = i64::MIN;
+    loop {
+        let batch_end: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(sequence) FROM (
+                     SELECT sequence FROM agent_inbox
+                     WHERE sequence > ?1
+                     ORDER BY sequence
+                     LIMIT ?2
+                 )",
+                params![cursor, INBOX_WORK_RENAME_BATCH_SIZE],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        let Some(batch_end) = batch_end else {
+            break;
+        };
+        tx.execute(
+            "UPDATE agent_inbox SET payload=json_set(json_remove(payload,'$.payload.cancelled_task_id'),
+                 '$.kind','work_cancelled','$.payload.cancelled_work_id',json_extract(payload,'$.payload.cancelled_task_id'))
+             WHERE sequence > ?1 AND sequence <= ?2
+               AND json_valid(payload)
+               AND json_extract(payload,'$.kind')='task_cancelled'",
+            params![cursor, batch_end],
+        )
+        .map_err(sql)?;
+        let stored: Vec<(i64, String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT sequence,occurrence_id,payload FROM agent_inbox
+                     WHERE sequence > ?1 AND sequence <= ?2
+                       AND substr(occurrence_id,1,length(?3||?4))=?3||?4
+                       AND json_valid(payload)
+                       AND json_extract(payload,'$.kind')='child_decision'
+                       AND substr(json_extract(payload,'$.payload.interaction_id'),1,length(?4))=?4",
+                )
+                .map_err(sql)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        cursor,
+                        batch_end,
+                        "child-decision-",
+                        crate::session::PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(sql)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sql)?;
+            rows
+        };
+        for (sequence, occurrence, payload) in stored {
+            let mut event: serde_json::Value = decode(&payload)?;
+            let old = event["payload"]["interaction_id"]
+                .as_str()
+                .unwrap_or_default();
+            let Some(holder) = occurrence
+                .strip_prefix("child-decision-")
+                .and_then(|key| key.strip_prefix(old))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(id) = crate::session::rename_stored_blocked_task_notice(&mut event["payload"])
+            else {
+                continue;
+            };
+            let occurrence = format!("child-decision-{id}{holder}");
+            event["occurrence_id"] = occurrence.clone().into();
+            tx.execute(
+                "UPDATE OR IGNORE agent_inbox SET occurrence_id=?1,payload=?2 WHERE sequence=?3",
+                params![occurrence, encode(&event)?, sequence],
+            )
+            .map_err(sql)?;
+        }
+        cursor = batch_end;
+    }
+    tx.execute(
+        "INSERT INTO durable_state_metadata(owner_id,metadata_key,metadata_value,updated_at_ms)
+         VALUES(?1,?2,'complete',0)
+         ON CONFLICT(owner_id,metadata_key) DO UPDATE SET metadata_value='complete'",
+        params![
+            INBOX_WORK_RENAME_MIGRATION_OWNER,
+            INBOX_WORK_RENAME_MIGRATION_KEY
+        ],
+    )
+    .map_err(sql)?;
+    tx.commit().map_err(sql)
 }
 impl DurableKernelStateStore {
     pub(crate) fn agent_lifecycle(&self, operation: Operation) -> Result<Outcome, DaemonError> {

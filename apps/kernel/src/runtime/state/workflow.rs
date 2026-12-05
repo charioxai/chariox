@@ -39,6 +39,27 @@ impl KernelRuntimeOwnedState {
             .unwrap_or_default()
     }
 
+    pub(super) fn retain_pending_provider_launch_focus_generation(
+        &self,
+        provider_run_id: &str,
+        focus_generation: u64,
+    ) {
+        self.pending_provider_launch_focus_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(provider_run_id.to_string(), focus_generation);
+    }
+
+    pub(super) fn take_pending_provider_launch_focus_generation(
+        &self,
+        provider_run_id: &str,
+    ) -> Option<u64> {
+        self.pending_provider_launch_focus_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(provider_run_id)
+    }
+
     pub(super) fn workflow_agent_has_prompt_work(
         &self,
         session_id: &str,
@@ -259,6 +280,7 @@ impl KernelRuntimeOwnedState {
         let started = self.start_provider_launch(request)?;
         let provider_run_id = started.run.id().to_string();
         let provider_credential_env = started.provider_credential_env;
+        let focus_generation = started.focus_generation;
         // The owned workflow admission path is synchronous, so it cannot use the async app
         // launch helper. Enable the workflow tool surface before the detached launch is spawned;
         // otherwise an idle ordinary provider run can be reused and the workflow prompt is
@@ -274,6 +296,7 @@ impl KernelRuntimeOwnedState {
         };
         self.provider_run_projection.update(run.clone());
         self.retain_pending_provider_launch_credentials(&provider_run_id, provider_credential_env);
+        self.retain_pending_provider_launch_focus_generation(&provider_run_id, focus_generation);
         Ok((provider_run_id, retired_provider_run_id))
     }
 

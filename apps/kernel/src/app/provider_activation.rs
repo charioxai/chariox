@@ -13,6 +13,10 @@ pub(crate) struct StartedProviderLaunch {
     /// A detached launch's Room launches still in their handshake when it started: they are
     /// older, so this launch takes the Room from one of them that went live first.
     pub(crate) older_launches: Vec<String>,
+    /// The session's focus generation captured alongside `previous_active_run_id` (or right when
+    /// this launch set itself active). Explicit focus changes advance the generation and block
+    /// pending launches from taking or reclaiming the session.
+    pub(crate) focus_generation: u64,
     pub(crate) provider_credential_env: crate::provider::ProviderCredentialEnvironment,
 }
 
@@ -169,12 +173,15 @@ impl ProviderRunActivationState {
         }
         let provider_credential_env = std::mem::take(&mut request.provider_credential_env);
         let outcome = app.providers.start_run_provider_only(request)?;
-        app.sessions
-            .set_active_provider_run(&session_id, Some(outcome.run().id().to_string()))?;
+        let (_, focus_generation) = app.sessions.set_active_provider_run_returning_generation(
+            &session_id,
+            Some(outcome.run().id().to_string()),
+        )?;
         Ok(StartedProviderLaunch {
             run: outcome.into_run(),
             previous_active_run_id,
             older_launches: Vec::new(),
+            focus_generation,
             provider_credential_env,
         })
     }

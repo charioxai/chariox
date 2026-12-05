@@ -69,6 +69,9 @@ pub enum CommandExit {
 
 /// How long a list waits for the other kernels to say how they hold the launches placed there.
 const PLACED_STATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long an overlapping list waits to join an already in-flight probe on another kernel, so
+/// unrelated silent peer probes cannot stall a list past a tighter caller deadline.
+const PLACED_OCCUPIED_WAIT: std::time::Duration = std::time::Duration::from_millis(750);
 /// How many other kernels one list asks at a time.
 const PLACED_STATE_ASKS: usize = 8;
 
@@ -556,22 +559,24 @@ impl RoomExecService {
                 (!placed
                     .started_there
                     .load(std::sync::atomic::Ordering::Acquire))
-                .then(|| (placed.asked_at(), row, placed))
+                .then(|| (placed.is_asking(), placed.asked_at(), row, placed))
             })
             .collect::<Vec<_>>();
-        // Ordered by when each was last asked, read once: other lists ask meanwhile.
-        unconfirmed.sort_by_key(|(asked_at, row, _)| (*asked_at, *row));
-        let deadline = tokio::time::Instant::now() + PLACED_STATE_WAIT;
+        // Probe unoccupied targets before already in-flight ones, then least-recently-asked first.
+        unconfirmed.sort_by_key(|(asking, asked_at, row, _)| (*asking, *asked_at, *row));
+        let now = tokio::time::Instant::now();
+        let deadline = now + PLACED_STATE_WAIT;
+        let occupied_deadline = now + PLACED_OCCUPIED_WAIT;
         let asks = unconfirmed
             .iter()
-            .map(|(_, _, placed)| placed.clone())
+            .map(|(_, _, _, placed)| placed.clone())
             .collect::<Vec<_>>();
         futures_util::stream::iter(asks)
-            .map(|placed| async move { placed.ask(listed_at, deadline).await })
+            .map(|placed| async move { placed.ask(listed_at, deadline, occupied_deadline).await })
             .buffer_unordered(PLACED_STATE_ASKS)
             .collect::<Vec<()>>()
             .await;
-        for (_, row, placed) in unconfirmed {
+        for (_, _, row, placed) in unconfirmed {
             match placed.last_seen_there() {
                 Some(held @ ExecState::Queued { .. }) => execs[row].state = held,
                 Some(ExecState::Running | ExecState::Finished) => {}

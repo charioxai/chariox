@@ -1030,6 +1030,7 @@ mod tests {
             run: run.clone(),
             previous_active_run_id: None,
             older_launches: Vec::new(),
+            focus_generation: 0,
             provider_credential_env: prepared.provider_credential_env.clone(),
         };
         let completed = runtime
@@ -2768,6 +2769,101 @@ mod tests {
                 .unwrap()
                 .active_provider_run_id(),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_provider_launch_success_respects_intervening_explicit_focus_change() {
+        let mut app = crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+            .expect("daemon bootstrap");
+        let worktree = crate::test_support::TestWorktree::new("runtime-launch-focus-gen");
+        let (session, agent_a) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session create");
+        let agent_b = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("agent-b"),
+            )
+            .expect("agent B spawn");
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+
+        let started_a = runtime
+            .owned
+            .start_provider_launch(
+                crate::provider::LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent_a.id()),
+            )
+            .expect("launch A should start");
+        assert_eq!(
+            runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .unwrap()
+                .active_provider_run_id(),
+            Some(started_a.run.id()),
+        );
+
+        let started_b = runtime
+            .owned
+            .start_provider_launch(
+                crate::provider::LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent_b.id()),
+            )
+            .expect("launch B should start");
+        let run_b = runtime
+            .owned
+            .finish_provider_launch_success(&started_b, None)
+            .expect("launch B should finish");
+        runtime
+            .owned
+            .focus_agent(
+                session.id(),
+                agent_b.id(),
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            )
+            .expect("explicit focus on agent B should succeed");
+        assert_eq!(
+            runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .unwrap()
+                .active_provider_run_id(),
+            Some(run_b.id()),
+        );
+
+        let completed_a = runtime
+            .owned
+            .finish_provider_launch_success(&started_a, None)
+            .expect("launch A should still transition to Running");
+        assert_eq!(
+            completed_a.state(),
+            crate::provider::ProviderRunState::Running
+        );
+        assert_eq!(
+            runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .unwrap()
+                .active_provider_run_id(),
+            Some(run_b.id()),
+            "completing an older live runtime launch must not overwrite active_provider_run_id after an intervening explicit focus change"
         );
     }
 }
