@@ -242,7 +242,11 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     let cleanup_resource =
         cleanup_request_resource(&request).map(|(code, id)| (code, id.to_string()));
     let expected_public_key = target_public_key.to_string();
-    let (request_id, response_rx, outgoing_tx, encrypted_request) = {
+    let is_peer_direct_signaling = matches!(
+        request,
+        RelayPeerRequest::PeerDirectConnect { .. } | RelayPeerRequest::PeerDirectRenew { .. }
+    );
+    let (request_id, response_rx, outgoing_tx, encrypted_request, peer_direct, router_opt) = {
         let mut guard = state.write().await;
         // No await separates this check from inserting and enqueuing the request.
         authorize()?;
@@ -272,7 +276,14 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         guard
             .pending_peer_requests
             .insert(request_id.clone(), response_tx);
-        (request_id, response_rx, outgoing_tx, encrypted_request)
+        (
+            request_id,
+            response_rx,
+            outgoing_tx,
+            encrypted_request,
+            Arc::clone(&guard.peer_direct),
+            guard.router_weak.as_ref().and_then(|w| w.upgrade()),
+        )
     };
     let trace = RelayPeerRequestTrace::new(
         &request_id,
@@ -283,27 +294,51 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             .map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0),
     );
-    let envelope = RelayEnvelope::DaemonPeerRequest {
-        request_id: request_id.clone(),
-        target,
-        encrypted_request,
+    let sent_direct = !is_peer_direct_signaling
+        && peer_direct.try_send_peer_request(
+            &expected_kernel_id,
+            &expected_public_key,
+            &request_id,
+            &encrypted_request,
+        );
+    let relay_fallback = if sent_direct {
+        Some((target.clone(), encrypted_request.clone(), Instant::now()))
+    } else {
+        None
     };
-    chariox_relay::transport_timing::record(
-        "kernel_peer_enqueue",
-        chariox_relay::transport_timing::envelope_signature(&envelope),
-    );
-    if send_outgoing_envelope(&outgoing_tx, envelope).is_err() {
-        let mut guard = state.write().await;
-        guard.pending_peer_requests.remove(&request_id);
-        trace.log_completed("send_failed", Some("relay is not connected"), None);
-        return Err(DaemonError::LocalTransport {
-            operation: "send relay peer request",
-            message: "relay is not connected".to_string(),
-        });
+    if !sent_direct {
+        if !is_peer_direct_signaling {
+            peer_direct.ensure_direct_channel_background(
+                router_opt,
+                config.clone(),
+                Arc::clone(state),
+                expected_kernel_id.clone(),
+                expected_public_key.clone(),
+            );
+        }
+        let envelope = RelayEnvelope::DaemonPeerRequest {
+            request_id: request_id.clone(),
+            target,
+            encrypted_request,
+        };
+        chariox_relay::transport_timing::record(
+            "kernel_peer_enqueue",
+            chariox_relay::transport_timing::envelope_signature(&envelope),
+        );
+        if send_outgoing_envelope(&outgoing_tx, envelope).is_err() {
+            let mut guard = state.write().await;
+            guard.pending_peer_requests.remove(&request_id);
+            trace.log_completed("send_failed", Some("relay is not connected"), None);
+            return Err(DaemonError::LocalTransport {
+                operation: "send relay peer request",
+                message: "relay is not connected".to_string(),
+            });
+        }
     }
     let response_deadline = response_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     let private_key = config.relay_private_key.clone();
     let state = Arc::clone(state);
+    let fallback_request_id = request_id.clone();
     let pending = PendingPeerRequest {
         state: Arc::clone(&state),
         request_id: request_id.clone(),
@@ -315,25 +350,78 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         owners_kernel: false,
     };
     Ok(RelayPeerResponseWaiter::new(async move {
-        let response = match response_deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, response_rx).await,
-            None => Ok(response_rx.await),
-        };
-        let envelope = match response {
-            Ok(Ok(envelope)) => envelope,
-            Ok(Err(_)) => {
-                trace.log_completed("cancelled", Some("relay peer request was cancelled"), None);
-                return Err(DaemonError::LocalTransport {
-                    operation: "read relay peer response",
-                    message: "relay peer request was cancelled".to_string(),
-                });
+        let mut active_rx = response_rx;
+        let mut fallback = relay_fallback;
+        let envelope = loop {
+            let response = match response_deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, active_rx).await,
+                None => Ok(active_rx.await),
+            };
+            let envelope = match response {
+                Ok(Ok(envelope)) => envelope,
+                Ok(Err(_)) => {
+                    trace.log_completed("cancelled", Some("relay peer request was cancelled"), None);
+                    return Err(DaemonError::LocalTransport {
+                        operation: "read relay peer response",
+                        message: "relay peer request was cancelled".to_string(),
+                    });
+                }
+                Err(_) => {
+                    drop(pending);
+                    let message = relay_peer_response_timeout_message(response_timeout);
+                    trace.log_completed("timeout", Some(&message), None);
+                    return Err(relay_peer_response_timed_out(response_timeout));
+                }
+            };
+            // If a direct peer channel dropped while this command was in flight,
+            // seamlessly replay the exact same encrypted request over the live
+            // relay. The worker deduplicates by (sender, encrypted_request) so
+            // mutations execute at most once while reads and replies complete cleanly.
+            let is_direct_disconnect = envelope
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == "peer_direct_disconnected");
+            if is_direct_disconnect {
+                if let Some((fb_target, fb_encrypted, sent_at)) = fallback.take() {
+                    if sent_at.elapsed() >= super::peer_direct::PEER_DIRECT_REPLAY_WINDOW {
+                        return Err(DaemonError::RelayTransport {
+                            operation: "read relay peer response",
+                            code: "peer_direct_ambiguous_disconnect".into(),
+                            message: "direct peer link dropped past replay retention window; reconcile before retrying".into(),
+                            retryable: false,
+                        });
+                    }
+                    let live_tx = {
+                        let mut guard = state.write().await;
+                        if let Some(tx) = guard.outgoing_tx.clone() {
+                            let (new_tx, new_rx) = oneshot::channel();
+                            guard
+                                .pending_peer_requests
+                                .insert(fallback_request_id.clone(), new_tx);
+                            Some((tx, new_rx))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((tx, new_rx)) = live_tx {
+                        let retry_env = RelayEnvelope::DaemonPeerRequest {
+                            request_id: fallback_request_id.clone(),
+                            target: fb_target,
+                            encrypted_request: fb_encrypted,
+                        };
+                        if send_outgoing_envelope(&tx, retry_env).is_ok() {
+                            active_rx = new_rx;
+                            continue;
+                        }
+                        state
+                            .write()
+                            .await
+                            .pending_peer_requests
+                            .remove(&fallback_request_id);
+                    }
+                }
             }
-            Err(_) => {
-                drop(pending);
-                let message = relay_peer_response_timeout_message(response_timeout);
-                trace.log_completed("timeout", Some(&message), None);
-                return Err(relay_peer_response_timed_out(response_timeout));
-            }
+            break envelope;
         };
         // MP-11: the relay has no peer identity when it refuses a request
         // before dispatch. Preserve that error without authenticating a peer.

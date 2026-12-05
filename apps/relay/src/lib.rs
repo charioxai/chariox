@@ -11,6 +11,7 @@ pub mod revocation_sync;
 pub mod server;
 pub mod stun;
 pub mod transport_timing;
+pub mod turn;
 pub mod usage_report;
 
 pub mod drain_window;

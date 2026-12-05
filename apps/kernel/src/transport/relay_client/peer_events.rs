@@ -53,6 +53,17 @@ pub(super) async fn pump_leased_projection_events(
                     continue;
                 }
             };
+        let peer_direct = Arc::clone(&state.read().await.peer_direct);
+        if peer_direct.try_send_peer_event(&target_daemon_id, &target_public_key, &encrypted_event) {
+            continue;
+        }
+        peer_direct.ensure_direct_channel_background(
+            Some(Arc::clone(router)),
+            config,
+            Arc::clone(state),
+            target_daemon_id.clone(),
+            target_public_key,
+        );
         if let Err(error) = send_outgoing_envelope(
             outgoing_tx,
             RelayEnvelope::DaemonPeerEvent {

@@ -768,6 +768,7 @@ mod tests {
                 _ => RelayEnvelope::ClientConnected {
                     target,
                     daemon_public_key: announced_key,
+                    ice_servers: Vec::new(),
                 },
             };
             socket
@@ -848,6 +849,7 @@ mod tests {
             let connected = RelayEnvelope::ClientConnected {
                 target,
                 daemon_public_key: announced_key,
+                ice_servers: Vec::new(),
             };
             socket
                 .send(Message::Text(
@@ -950,6 +952,7 @@ mod tests {
                 target,
                 daemon_public_key: relay_crypto::public_key_from_private_key_base64(&private)
                     .unwrap(),
+                ice_servers: Vec::new(),
             };
             socket
                 .send(Message::Text(
@@ -1059,6 +1062,7 @@ mod tests {
             let connected = RelayEnvelope::ClientConnected {
                 target,
                 daemon_public_key: public,
+                ice_servers: Vec::new(),
             };
             socket
                 .send(Message::Text(
