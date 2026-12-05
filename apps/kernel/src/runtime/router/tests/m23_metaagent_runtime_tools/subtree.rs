@@ -5,6 +5,7 @@ use crate::transport::runtime_tools::RuntimeToolResult;
 
 mod destructive_children;
 mod owner_delete;
+mod owner_hide;
 mod owner_parent;
 mod reply_size;
 mod waiting_children;

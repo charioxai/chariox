@@ -273,6 +273,7 @@ fn account_copy_wait_is_reported_as_pending_metadata_to_the_agent() {
     let result = super::result::meta_command_success_result(
         "provider accounts copy target --provider claude --account-profile work",
         &response,
+        &test_session(),
         &spawned_agent(),
         false,
     );
@@ -345,4 +346,104 @@ fn account_copy_commands_are_discovered_and_admitted() {
         );
         assert!(crate::runtime::room_tool_admission::command(&tokens).is_ok());
     }
+}
+
+#[test]
+fn meta_agent_list_keeps_working_or_queued_hidden_children_and_leaves_out_idle_ones() {
+    let mut session = test_session();
+    let parent = crate::agent::AgentInstance::new(
+        "meta-1",
+        "meta",
+        session.id(),
+        Some("orch".into()),
+        "codex",
+        None,
+        None,
+        None,
+        crate::agent::GridPosition::new(0, 0, 1, 1),
+    );
+    let make_hidden_child = |id: &str| {
+        let mut child = crate::agent::AgentInstance::new(
+            id,
+            format!("ref-{id}"),
+            session.id(),
+            Some(id.into()),
+            "codex",
+            None,
+            None,
+            None,
+            crate::agent::GridPosition::new(0, 0, 1, 1),
+        );
+        child.set_parent_agent(Some(crate::agent::AgentRef::local(parent.id())));
+        child.set_hidden(true);
+        child
+    };
+    let active_child = make_hidden_child("child-active");
+    let queued_child = make_hidden_child("child-queued");
+    let idle_child = make_hidden_child("child-idle");
+    session.mirror_agent_prompt_state(
+        active_child.id(),
+        Some(crate::session::PromptQueueItem::new(
+            "p-active",
+            "att-1",
+            active_child.id(),
+            "working",
+            crate::session::PromptStatus::Running,
+        )),
+        std::collections::VecDeque::new(),
+    );
+    session.mirror_agent_prompt_state(
+        queued_child.id(),
+        None,
+        std::collections::VecDeque::from([crate::session::PromptQueueItem::new(
+            "p-queued",
+            "att-1",
+            queued_child.id(),
+            "queued",
+            crate::session::PromptStatus::Queued,
+        )]),
+    );
+    let response = LocalDaemonResponse::AgentsListed {
+        agents: vec![
+            parent.clone(),
+            active_child.clone(),
+            queued_child.clone(),
+            idle_child.clone(),
+        ],
+    };
+
+    let default_list = super::result::meta_command_success_result(
+        "agent list",
+        &response,
+        &session,
+        &parent,
+        false,
+    );
+    let rows = default_list.payload["response"]["agents"]
+        .as_array()
+        .unwrap();
+    let find_hidden = |id: &str| {
+        rows.iter()
+            .find(|row| row["id"] == id)
+            .map(|row| row["hidden"] == true)
+    };
+    assert_eq!(find_hidden("child-active"), Some(true));
+    assert_eq!(find_hidden("child-queued"), Some(true));
+    assert_eq!(find_hidden("child-idle"), None);
+
+    let all_list = super::result::meta_command_success_result(
+        "agent list --hidden",
+        &response,
+        &session,
+        &parent,
+        false,
+    );
+    let all_rows = all_list.payload["response"]["agents"].as_array().unwrap();
+    assert_eq!(
+        all_rows
+            .iter()
+            .find(|row| row["id"] == "child-idle")
+            .map(|row| row["hidden"] == true),
+        Some(true)
+    );
 }
