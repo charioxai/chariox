@@ -229,7 +229,7 @@ pub use prompt_signals::{
 };
 pub use registry::{AgentEndpointAdapter, ProviderRegistry};
 #[cfg(test)]
-pub(crate) use run_actor::codex_accounting_runs_for_test;
+pub(crate) use run_actor::{codex_accounting_runs_for_test, ProviderSubmitProbe};
 pub(crate) use run_actor::{
     run_room_commands_on_fresh_claude, setup_turn_origin, CodexApprovalHandover,
     CodexApprovalOutcome, FinishedProviderOutputPollJob, FinishedProviderPromptAbortJob,

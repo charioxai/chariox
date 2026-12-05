@@ -52,6 +52,8 @@ pub(super) fn execute_submit_command(
         "provider prompt dispatch started",
         serde_json::json!({"provider_run_id": run_id, "prompt_id": prompt_id}),
     );
+    #[cfg(test)]
+    test_submit_tracking::record(&run_id, prompt_id);
     // The provider took the prompt but its answer never arrived.
     if run.adapter_key() == "dev-stub" && run.provider() == "lost-ack-structured" {
         thread::sleep(Duration::from_millis(100));
@@ -850,3 +852,105 @@ mod accounting_tests;
 
 #[cfg(test)]
 pub(crate) use accounting_tests::codex_accounting_runs_for_test;
+
+#[cfg(test)]
+mod test_submit_tracking {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct RunProbeEntry {
+        prompt_ids: Vec<String>,
+        notify: Arc<Notify>,
+    }
+
+    static SUBMITS: OnceLock<Mutex<HashMap<String, RunProbeEntry>>> = OnceLock::new();
+
+    fn table() -> &'static Mutex<HashMap<String, RunProbeEntry>> {
+        SUBMITS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn record(run_id: &str, prompt_id: &str) {
+        let notify = {
+            let mut guard = table()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get_mut(run_id).map(|entry| {
+                entry.prompt_ids.push(prompt_id.to_string());
+                Arc::clone(&entry.notify)
+            })
+        };
+        if let Some(notify) = notify {
+            notify.notify_waiters();
+        }
+    }
+
+    /// Tracks prompt IDs submitted to a specific provider run during a test and
+    /// removes the tracking entry on drop.
+    pub(crate) struct ProviderSubmitProbe {
+        run_id: String,
+        notify: Arc<Notify>,
+    }
+
+    impl ProviderSubmitProbe {
+        pub(crate) fn for_run(run_id: impl Into<String>) -> Self {
+            let run_id = run_id.into();
+            let notify = Arc::new(Notify::new());
+            table()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    run_id.clone(),
+                    RunProbeEntry {
+                        prompt_ids: Vec::new(),
+                        notify: Arc::clone(&notify),
+                    },
+                );
+            Self { run_id, notify }
+        }
+
+        pub(crate) fn submitted_prompt_ids(&self) -> Vec<String> {
+            table()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&self.run_id)
+                .map(|entry| entry.prompt_ids.clone())
+                .unwrap_or_default()
+        }
+
+        pub(crate) async fn wait_for_submit_count(&self, expected: usize, timeout: Duration) {
+            tokio::time::timeout(timeout, async {
+                loop {
+                    let notified = self.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.submitted_prompt_ids().len() >= expected {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out waiting for {expected} provider submit(s) on run {} (observed {:?})",
+                    self.run_id,
+                    self.submitted_prompt_ids()
+                )
+            });
+        }
+    }
+
+    impl Drop for ProviderSubmitProbe {
+        fn drop(&mut self) {
+            table()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.run_id);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use test_submit_tracking::ProviderSubmitProbe;

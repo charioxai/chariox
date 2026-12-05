@@ -981,6 +981,11 @@ async fn restart_with_pending_steer(
         "dev-stub",
         "lost-ack-structured",
     );
+    let submit_probe = crate::provider::ProviderSubmitProbe::for_run(run.id());
+    assert!(
+        submit_probe.submitted_prompt_ids().is_empty(),
+        "no provider submit before the trigger fires"
+    );
     let prompt_owner = start_running_turn(&app, &session, &agent);
     let session_store = app.session_state_store();
     let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
@@ -1012,6 +1017,12 @@ async fn restart_with_pending_steer(
     };
 
     // The provider holds the steer and its acknowledgement is still pending.
+    // Wait until the provider run actor has actually received the submit (not
+    // only the earlier queue reservation) so the simulated restart cuts after
+    // the provider write is in flight.
+    submit_probe
+        .wait_for_submit_count(1, std::time::Duration::from_secs(5))
+        .await;
     let in_flight = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let (_, queued) = prompt_owner.state_parts(&session, agent.id());
@@ -1038,6 +1049,28 @@ async fn restart_with_pending_steer(
         .runtime_state
         .end_trigger_firings_as_a_stop_would()
         .await;
+    assert_eq!(
+        submit_probe.submitted_prompt_ids(),
+        vec![in_flight.id().to_string()],
+        "the provider must receive exactly one submit for the steered occurrence before restart"
+    );
+    let pre_restart_trigger = session_store
+        .get_session(session.id())
+        .unwrap()
+        .agent_triggers()
+        .iter()
+        .find(|candidate| candidate.id() == trigger.id())
+        .cloned()
+        .expect("trigger exists before restart");
+    assert_eq!(
+        pre_restart_trigger.fired(),
+        0,
+        "aborted original firing must not have settled the trigger before restart"
+    );
+    assert!(
+        pre_restart_trigger.last_outcome().is_none(),
+        "aborted original firing must leave no settled outcome before restart"
+    );
     let private: crate::session::DurablePromptPrivateState = serde_json::from_value(
         serde_json::to_value(
             crate::session::DurablePromptPrivateState::from_prompt(session.id(), &in_flight)
@@ -1091,6 +1124,11 @@ async fn restart_with_pending_steer(
     // The occurrence the provider may already hold is settled: the scheduler
     // must not admit it a second time once the fence is gone.
     boxed_schedule_future(|| router.runtime_state.fire_due_agent_triggers(due)).await;
+    assert_eq!(
+        submit_probe.submitted_prompt_ids(),
+        vec![in_flight.id().to_string()],
+        "the steered occurrence must be submitted to the provider exactly once across the restart"
+    );
     let (active, queued) = prompt_owner.state_parts(&restored_session, agent.id());
     assert!(
         active.is_none() && queued.is_empty(),
