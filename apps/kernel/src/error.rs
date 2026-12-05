@@ -1,6 +1,6 @@
 use thiserror::Error;
 mod actionable_refusals;
-mod provider_profile_refusal;
+pub(crate) mod provider_profile_refusal;
 pub(crate) mod runtime_tool;
 mod user_domain_refusal;
 pub(crate) use actionable_refusals::{
@@ -68,11 +68,20 @@ pub enum DaemonError {
     ProviderLoginCodeInvalid,
     #[error("This Vault entry is no longer available. Choose another entry or add one in Vault.")]
     ProviderLoginVaultEntryUnavailable,
-    #[error("{provider} account `{account_name}`: {}", .reason.local_message())]
+    #[error(
+        "{}",
+        provider_profile_refusal::format_local_message(
+            requester.as_deref(),
+            provider,
+            account_name,
+            *reason
+        )
+    )]
     ProviderProfileRefused {
         reason: ProviderProfileRefusal,
         provider: String,
         account_name: String,
+        requester: Option<String>,
     },
     #[error("User-domain request refused")]
     UserDomainRefused { reason: UserDomainRefusalReason },
@@ -559,6 +568,19 @@ pub enum DaemonError {
 }
 
 impl DaemonError {
+    /// Names the agent or default that asked for the refused provider account,
+    /// keeping any more specific requester already attached.
+    pub(crate) fn for_provider_profile_requester(mut self, requester: impl Into<String>) -> Self {
+        if let Self::ProviderProfileRefused {
+            requester: slot @ None,
+            ..
+        } = &mut self
+        {
+            *slot = Some(requester.into());
+        }
+        self
+    }
+
     pub(crate) fn workspace_claim_holding_run_id(&self) -> Option<&str> {
         match self {
             Self::WorkspaceClaimConflict {

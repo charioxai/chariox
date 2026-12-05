@@ -168,9 +168,13 @@ impl KernelRuntimeState {
             "dispatch workflow and agent triggers",
             MAINTENANCE_STALL_THRESHOLD,
         );
-        let watchdog_dispatches = self
-            .owned
-            .workflow_collect_due_watchdog_dispatches(crate::session::unix_epoch_ms());
+        let owned_bg = self.owned.clone();
+        let watchdog_now_ms = crate::session::unix_epoch_ms();
+        let watchdog_dispatches = tokio::task::spawn_blocking(move || {
+            owned_bg.workflow_collect_due_watchdog_dispatches(watchdog_now_ms)
+        })
+        .await
+        .unwrap_or_default();
         self.spawn_workflow_prompt_dispatches(watchdog_dispatches);
         self.dispatch_due_agent_triggers(crate::session::unix_epoch_ms());
     }

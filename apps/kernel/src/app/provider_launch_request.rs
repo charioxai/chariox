@@ -151,6 +151,22 @@ impl DaemonApp {
             } else {
                 execution_owner_user_id
             };
+            let account_selection = request
+                .resolved_provider_account
+                .as_ref()
+                .map(|account| account.selection().to_string())
+                .unwrap_or_else(|| request.account_profile.clone());
+            let attach_launch_requester = |error: DaemonError| match agent.as_ref() {
+                Some(agent) => error.for_provider_profile_requester(
+                    crate::error::provider_profile_refusal::launch_requester(
+                        agent,
+                        &request.provider,
+                        Some(&account_selection),
+                        request.turn_substitute.is_some(),
+                    ),
+                ),
+                None => error,
+            };
             let profile = if request.client_interface.is_chariox() {
                 if !adopts_handed_over_turn(&request) {
                     refresh_provider_usage_before_launch(
@@ -168,7 +184,8 @@ impl DaemonApp {
                                 &self.config,
                             )
                         },
-                    )?;
+                    )
+                    .map_err(attach_launch_requester)?;
                 }
                 let admission = self.provider_account_profiles.require_authenticated(
                     &account_owner_user_id,
@@ -190,20 +207,24 @@ impl DaemonApp {
                     }) if provider == "opencode"
                         && !crate::account_profile::is_opencode_go_model(Some(&request.model)) =>
                     {
-                        self.provider_account_profiles.get(
-                            &account_owner_user_id,
-                            &request.provider,
-                            &request.account_profile,
-                        )?
+                        self.provider_account_profiles
+                            .get(
+                                &account_owner_user_id,
+                                &request.provider,
+                                &request.account_profile,
+                            )
+                            .map_err(attach_launch_requester)?
                     }
-                    other => other?,
+                    other => other.map_err(attach_launch_requester)?,
                 }
             } else {
-                self.provider_account_profiles.get(
-                    &account_owner_user_id,
-                    &request.provider,
-                    &request.account_profile,
-                )?
+                self.provider_account_profiles
+                    .get(
+                        &account_owner_user_id,
+                        &request.provider,
+                        &request.account_profile,
+                    )
+                    .map_err(attach_launch_requester)?
             };
             let provider_account_env = self.provider_account_profiles.resolve_environment(
                 &account_owner_user_id,
@@ -1076,6 +1097,126 @@ mod tests {
             prepared.expect("local launch should prepare").skill_cache_roots,
             vec![store],
             "load_skill returns roots under the package store; the confined provider must read them"
+        );
+    }
+
+    #[test]
+    fn launch_refusal_requester_uses_launch_provider_account_and_substitute_context() {
+        crate::test_support::isolated_env_test!();
+        let worktree = crate::test_support::TestWorktree::new("launch-refusal-requester");
+        let mut app =
+            DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).expect("daemon boot");
+        let session = app
+            .sessions_mut()
+            .create_session(CreateSessionRequest::new(
+                worktree.path().to_string_lossy(),
+                worktree.path().to_string_lossy(),
+            ))
+            .expect("session should create");
+        let agent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "claude")
+                    .with_owner_user_id(session.owner_user_id().to_string())
+                    .with_alias("foo")
+                    .with_account_profile("default"),
+            )
+            .expect("primary claude agent should spawn");
+
+        let sub_account = app
+            .provider_account_profiles
+            .create_managed(session.owner_user_id(), "codex", "SubAccount")
+            .expect("codex substitute account should create");
+        app.provider_account_profiles
+            .update_observation(
+                session.owner_user_id(),
+                "codex",
+                &sub_account.profile_id,
+                ProviderAccountAuthState::NotConfigured,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("marking substitute account unauthenticated should succeed");
+        app.provider_account_profiles
+            .set_default(session.owner_user_id(), "codex", &sub_account.profile_id)
+            .expect("setting default codex account should succeed");
+
+        let substitute_error = app
+            .prepare_app_provider_launch_request(
+                LaunchProviderRequest::new(
+                    session.id(),
+                    "codex",
+                    "codex",
+                    &sub_account.profile_id,
+                    "gpt-6.1-sol",
+                )
+                .with_agent_id(agent.id())
+                .with_turn_substitute(Some(crate::provider::TurnSubstitute {
+                    prompt_id: "prompt-1".to_string(),
+                    tried: Vec::new(),
+                })),
+                "launch turn substitute",
+            )
+            .expect_err("unauthenticated substitute account must be refused");
+        let substitute_message = substitute_error.to_string();
+        assert!(
+            substitute_message.contains("substitute for agent `foo`"),
+            "turn-substitute refusal must name substitute context: {substitute_message}"
+        );
+        assert!(
+            substitute_message.contains("needs codex account `SubAccount`"),
+            "turn-substitute refusal must name the launch request account: {substitute_message}"
+        );
+        assert!(
+            !substitute_message.contains("default claude account"),
+            "turn-substitute refusal must not misattribute to primary agent default claude account: {substitute_message}"
+        );
+
+        let explicit_default_error = app
+            .prepare_app_provider_launch_request(
+                LaunchProviderRequest::new(
+                    session.id(),
+                    "codex",
+                    "codex",
+                    "default",
+                    "gpt-6.1-sol",
+                )
+                .with_agent_id(agent.id()),
+                "launch provider run",
+            )
+            .expect_err("unauthenticated explicit launch on default codex account must be refused");
+        let explicit_default_message = explicit_default_error.to_string();
+        assert!(
+            explicit_default_message.contains("agent `foo` (using the default codex account)"),
+            "explicit launch refusal must name launch request default codex account: {explicit_default_message}"
+        );
+        assert!(
+            explicit_default_message.contains("needs codex account `SubAccount`"),
+            "explicit launch refusal must name the target account: {explicit_default_message}"
+        );
+        assert!(
+            !explicit_default_message.contains("default claude account"),
+            "explicit launch refusal must not misattribute to primary agent default claude account: {explicit_default_message}"
+        );
+
+        let explicit_profile_error = app
+            .prepare_app_provider_launch_request(
+                LaunchProviderRequest::new(
+                    session.id(),
+                    "codex",
+                    "codex",
+                    &sub_account.profile_id,
+                    "gpt-6.1-sol",
+                )
+                .with_agent_id(agent.id()),
+                "launch provider run",
+            )
+            .expect_err("unauthenticated explicit launch on named codex account must be refused");
+        let explicit_profile_message = explicit_profile_error.to_string();
+        assert!(
+            explicit_profile_message.contains("agent `foo` needs codex account `SubAccount`"),
+            "explicit named-profile launch refusal must not say using default account: {explicit_profile_message}"
         );
     }
 

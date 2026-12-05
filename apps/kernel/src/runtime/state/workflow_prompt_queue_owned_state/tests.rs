@@ -2486,6 +2486,7 @@ fn unverified_refusal() -> DaemonError {
         reason: crate::error::ProviderProfileRefusal::Unverified,
         provider: "codex".into(),
         account_name: "work".into(),
+        requester: None,
     }
 }
 
@@ -2878,4 +2879,532 @@ fn waiting_reason_is_shown_while_ready_and_cleared_on_dispatch() {
         .is_none());
     node_run.set_waiting_reason(WorkflowNodeWaitingReason::ProviderProfileUnverified);
     assert_eq!(node_run.waiting_reason(), None, "only a Ready node waits");
+}
+
+fn seed_test_opencode_go_catalog(runtime: &KernelRuntimeState, owner: &str, profile_id: &str) {
+    let request = crate::local::GetProviderCatalogRequest {
+        provider: Some("opencode".to_string()),
+        account_profiles: std::collections::BTreeMap::from([(
+            "opencode".to_string(),
+            profile_id.to_string(),
+        )]),
+        ..Default::default()
+    };
+    let key = crate::runtime::provider_catalog_control::provider_catalog_cache_key(owner, &request);
+    let catalog = crate::provider::OpenCodeProviderCatalog {
+        all: vec![crate::provider::OpenCodeProviderInfo {
+            id: "opencode-go".to_string(),
+            name: "opencode-go".to_string(),
+            remote_machine_aliases: Vec::new(),
+            models: std::collections::BTreeMap::from([(
+                "kimi".to_string(),
+                crate::provider::OpenCodeProviderModel {
+                    id: "kimi".to_string(),
+                    name: "kimi".to_string(),
+                    status: "active".to_string(),
+                    aliases: Vec::new(),
+                    limit: None,
+                    variants: std::collections::BTreeMap::new(),
+                    service_tiers: Vec::new(),
+                    default_service_tier: None,
+                },
+            )]),
+        }],
+        default: std::collections::BTreeMap::from([(
+            "opencode-go".to_string(),
+            "kimi".to_string(),
+        )]),
+        connected: vec!["opencode-go".to_string()],
+    };
+    runtime
+        .owned
+        .provider_catalog_projection
+        .update_scoped(&key, catalog);
+}
+
+#[tokio::test]
+async fn gated_workflow_invoke_with_unresolved_unauthenticated_default_agent_accepts_entry() {
+    use crate::durable_state::workflow_gate::{Operation, Outcome};
+    use chariox_app_runtime::workflow_gate as gate;
+
+    let (runtime, session_id, workflow_id, endpoint_id, _root) = runtime_with_idle_workflow();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile = runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "opencode", "default")
+        .expect("default opencode profile should exist");
+    runtime
+        .owned
+        .provider_account_profiles
+        .update_observation(
+            owner,
+            "opencode",
+            &profile.profile_id,
+            crate::account_profile::ProviderAccountAuthState::NotConfigured,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("marking opencode profile unauthenticated should succeed");
+    seed_test_opencode_go_catalog(&runtime, owner, &profile.profile_id);
+
+    // Replace the workflow node's agent with an unresolved (model = None) opencode agent.
+    let agent = {
+        let mut sessions = runtime.owned.session_store.write();
+        runtime
+            .owned
+            .agent_store
+            .create_agent(
+                crate::agent::CreateAgentRequest::new(&session_id, "opencode")
+                    .with_alias("gated-unauth-opencode")
+                    .with_account_profile(profile.profile_id.clone()),
+                &mut sessions,
+            )
+            .expect("spawning unresolved opencode agent should succeed")
+    };
+    assert_eq!(agent.model(), None);
+    let component = b"journal-only gated lazy-model component";
+    let digest = gate::sha256(component);
+    assert!(matches!(
+        runtime
+            .owned
+            .durable_state_store
+            .gate(Operation::Put {
+                owner: owner.into(),
+                digest: digest.clone(),
+                component: component.to_vec(),
+            })
+            .unwrap(),
+        Outcome::Unit
+    ));
+    let new_endpoint_id = {
+        let mut service = runtime.owned.session_store.write();
+        let node = service
+            .add_workflow_node_owned(
+                &session_id,
+                &workflow_id,
+                agent.id(),
+                owner.to_string(),
+                owner.to_string(),
+                "gated-unauth-opencode".to_string(),
+            )
+            .expect("adding unresolved opencode node should succeed");
+        let ep = service
+            .create_workflow_endpoint(
+                &session_id,
+                &workflow_id,
+                node.id(),
+                Some("gated-ep".into()),
+            )
+            .expect("creating gated endpoint should succeed");
+        let mut session = service.get_session(&session_id).unwrap();
+        session
+            .workflow_mut(&workflow_id)
+            .unwrap()
+            .set_gate(Some(gate::Definition {
+                abi: gate::ABI.into(),
+                module_sha256: digest,
+                config: Default::default(),
+                config_sha256: gate::sha256(b"{}"),
+            }));
+        service.restore_session(session);
+        ep.id().to_string()
+    };
+    let _ = endpoint_id;
+    runtime
+        .owned
+        .persist_workflow_runtime_session(&session_id, "gated_unauth_lazy_baseline")
+        .unwrap();
+
+    let (response, _) = runtime
+        .execute_workflow_invoke_endpoint_request(
+            crate::local::InvokeWorkflowEndpointRequest {
+                session_id: session_id.clone(),
+                workflow_ref: workflow_id,
+                endpoint_ref: new_endpoint_id,
+                prompt: Some("gated invoke".into()),
+                queue_ref: None,
+                publication_invocation: None,
+            },
+            owner,
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(response, Ok(LocalDaemonResponse::WorkflowEntryAccepted { .. })),
+        "gated workflow invoke must accept entry at ingress without pre-admission provider refusal: {response:?}"
+    );
+}
+
+#[tokio::test]
+async fn queued_workflow_start_and_resume_preserve_state_and_lazily_resolve_default_agent() {
+    let (runtime, session_id, workflow_id, _endpoint_id, _root) = runtime_with_idle_workflow();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile = runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "opencode", "default")
+        .expect("default opencode profile should exist");
+    runtime
+        .owned
+        .provider_account_profiles
+        .update_observation(
+            owner,
+            "opencode",
+            &profile.profile_id,
+            crate::account_profile::ProviderAccountAuthState::NotConfigured,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("marking opencode profile unauthenticated should succeed");
+    seed_test_opencode_go_catalog(&runtime, owner, &profile.profile_id);
+
+    let unauth_agent = {
+        let mut sessions = runtime.owned.session_store.write();
+        runtime
+            .owned
+            .agent_store
+            .create_agent(
+                crate::agent::CreateAgentRequest::new(&session_id, "opencode")
+                    .with_alias("queued-unauth-opencode")
+                    .with_account_profile(profile.profile_id.clone()),
+                &mut sessions,
+            )
+            .expect("spawning unresolved opencode agent should succeed")
+    };
+    assert_eq!(unauth_agent.model(), None);
+
+    let (unauth_wf_id, unauth_ep_id) = {
+        let mut service = runtime.owned.session_store.write();
+        let wf = service
+            .create_workflow(&session_id, Some("wf-queued-lazy".into()))
+            .expect("creating workflow should succeed");
+        let node = service
+            .add_workflow_node_owned(
+                &session_id,
+                wf.id(),
+                unauth_agent.id(),
+                owner.to_string(),
+                owner.to_string(),
+                "queued-unauth-opencode".to_string(),
+            )
+            .expect("adding node should succeed");
+        let ep = service
+            .create_workflow_endpoint(&session_id, wf.id(), node.id(), Some("queued-ep".into()))
+            .expect("creating endpoint should succeed");
+        (wf.id().to_string(), ep.id().to_string())
+    };
+    let _ = workflow_id;
+    runtime
+        .owned
+        .workflow_admit_prompt_transaction_with_invoker(
+            &session_id,
+            "queued_lazy_baseline",
+            |sessions| {
+                let queued = sessions.enqueue_workflow_prompt(
+                    &session_id,
+                    &unauth_wf_id,
+                    &unauth_ep_id,
+                    Some("background watchdog/pump invoke".into()),
+                    None,
+                    crate::session::WorkflowQueuedPromptSource::Scheduled,
+                    None,
+                )?;
+                Ok(Some((
+                    (),
+                    Some(
+                        crate::durable_state::workflow_invocation_provenance::WorkflowUserInvocation {
+                            queue_item_id: queued.id().to_string(),
+                            user_id: owner.to_string(),
+                        },
+                    ),
+                )))
+            },
+            None,
+        )
+        .expect("admitting scheduled workflow prompt with invoker provenance should succeed");
+
+    // Part A: non-RPC queued start path (watchdog / app-event pump / gate release) must lazily
+    // resolve opencode-go default, refuse unauthenticated, and hold the durable run as Waiting.
+    let err = match runtime
+        .owned
+        .workflow_start_next_queued_prompt_for_response(&session_id)
+    {
+        Ok(_) => panic!("queued workflow start must refuse unauthenticated opencode-go default"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            DaemonError::ProviderProfileRefused {
+                reason: crate::error::ProviderProfileRefusal::Unauthenticated,
+                ..
+            }
+        ),
+        "expected ProviderProfileRefused::Unauthenticated, got: {err:?}"
+    );
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    let held_run = session
+        .workflow_runs()
+        .iter()
+        .find(|run| run.workflow_id() == unauth_wf_id.as_str())
+        .expect("refused queued start must preserve durable WorkflowRun");
+    assert_eq!(
+        held_run.node_runs()[0].waiting_reason(),
+        Some(crate::session::WorkflowNodeWaitingReason::ProviderProfileUnauthenticated)
+    );
+
+    // Part B: resuming a non-resumable (Running) run must return InvalidWorkflowRunState rather
+    // than eagerly failing on provider authentication or template lookup.
+    let (resume_err, _) = runtime
+        .execute_workflow_resume_run_request(crate::local::ResumeWorkflowRunRequest {
+            session_id: session_id.clone(),
+            workflow_run_ref: held_run.id().to_string(),
+        })
+        .await;
+    assert!(
+        matches!(resume_err, Err(DaemonError::InvalidWorkflowRunState { .. })),
+        "resuming non-resumable run must fail with InvalidWorkflowRunState, got: {resume_err:?}"
+    );
+
+    // Part C: removing the template workflow definition after a previously submitted run is
+    // Stopped must NOT fail with WorkflowNotFound, and resuming must resolve the actual
+    // materialized node_run.agent_id() lazily (not the removed template workflow's nodes).
+    let claude_profile = runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "claude", "default")
+        .expect("default claude profile should exist");
+    runtime
+        .owned
+        .provider_account_profiles
+        .update_observation(
+            owner,
+            "claude",
+            &claude_profile.profile_id,
+            crate::account_profile::ProviderAccountAuthState::Authenticated,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("marking claude profile authenticated should succeed");
+    let resumed_agent = {
+        let mut sessions = runtime.owned.session_store.write();
+        runtime
+            .owned
+            .agent_store
+            .create_agent(
+                crate::agent::CreateAgentRequest::new(&session_id, "claude")
+                    .with_alias("materialized-resumed-claude")
+                    .with_account_profile(claude_profile.profile_id.clone()),
+                &mut sessions,
+            )
+            .expect("creating unresolved materialized claude agent should succeed")
+    };
+    assert_eq!(resumed_agent.model(), None);
+    let stopped_run_id = {
+        let mut service = runtime.owned.session_store.write();
+        let mut s = service.get_session(&session_id).unwrap();
+        let stopped_id = format!("{}-stopped-materialized", held_run.id());
+        let nr = held_run.node_runs()[0].clone();
+        let mut node_run = crate::session::WorkflowNodeRun::new(
+            format!("{}-nr", stopped_id),
+            nr.node_id(),
+            resumed_agent.id(),
+            0,
+            crate::session::WorkflowNodeRunStatus::Stopped,
+        );
+        node_run.set_turn_envelope(Some(crate::session::WorkflowTurnEnvelope::new(
+            "workflow-ack:stopped",
+            "resume materialized node".to_string(),
+            None,
+            None,
+        )));
+        let mut custom_run = crate::session::WorkflowRun::new(
+            stopped_id.clone(),
+            &unauth_wf_id,
+            held_run.endpoint_id(),
+            nr.node_id(),
+            Some("resume prompt".to_string()),
+            None,
+            vec![node_run],
+            Vec::new(),
+        )
+        .with_creator(Some(resumed_agent.id().to_string()));
+        custom_run.set_status(crate::session::WorkflowRunStatus::Paused);
+        s.create_workflow_run(custom_run);
+        s.remove_workflow(&unauth_wf_id);
+        service.restore_session(s);
+        stopped_id
+    };
+    runtime
+        .owned
+        .persist_workflow_runtime_session(&session_id, "deleted_def_stopped_run")
+        .unwrap();
+    let (resumed, _) = runtime
+        .execute_workflow_resume_run_request(crate::local::ResumeWorkflowRunRequest {
+            session_id: session_id.clone(),
+            workflow_run_ref: stopped_run_id,
+        })
+        .await;
+    assert!(
+        matches!(resumed, Ok(LocalDaemonResponse::WorkflowRunResumed { .. })),
+        "resuming a Stopped run after deleting template workflow must succeed on node_run.agent_id(): {resumed:?}"
+    );
+    let updated_resumed_agent = runtime
+        .owned
+        .agent_store
+        .get_agent(resumed_agent.id())
+        .expect("materialized resumed agent should exist");
+    let resolved_model = updated_resumed_agent.model().expect(
+        "resuming stopped node run must lazily resolve concrete model on node_run.agent_id()",
+    );
+    assert_ne!(resolved_model, "default");
+    assert!(
+        updated_resumed_agent.effort().is_some(),
+        "resuming stopped node run must lazily resolve concrete effort on node_run.agent_id()"
+    );
+}
+
+#[tokio::test]
+async fn workflow_invoke_offloads_blocking_resolution_and_records_room_list_change() {
+    let (runtime, session_id, _workflow_id, _endpoint_id, _root) = runtime_with_idle_workflow();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+
+    // Part 1: execute_workflow_invoke_endpoint_request must offload synchronous resolution/launch
+    // via spawn_blocking so a slow cold catalog load does not stall sibling tasks on the same
+    // current_thread Tokio runtime.
+    let claude_profile = runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "claude", "default")
+        .expect("default claude profile should exist");
+    runtime
+        .owned
+        .provider_account_profiles
+        .update_observation(
+            owner,
+            "claude",
+            &claude_profile.profile_id,
+            crate::account_profile::ProviderAccountAuthState::Authenticated,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("marking claude profile authenticated should succeed");
+    let mut slow_config = runtime.owned.config_projection.snapshot();
+    slow_config.provider_catalog_read_delay_ms = 250;
+    runtime.owned.config_projection.update(slow_config);
+    let claude_agent = {
+        let mut sessions = runtime.owned.session_store.write();
+        runtime
+            .owned
+            .agent_store
+            .create_agent(
+                crate::agent::CreateAgentRequest::new(&session_id, "claude")
+                    .with_alias("slow-cold-claude")
+                    .with_account_profile(claude_profile.profile_id.clone()),
+                &mut sessions,
+            )
+            .expect("creating unresolved claude agent should succeed")
+    };
+    let (claude_wf_id, claude_ep_id) = {
+        let mut service = runtime.owned.session_store.write();
+        let wf = service
+            .create_workflow(&session_id, Some("wf-slow-catalog".into()))
+            .expect("creating workflow should succeed");
+        let node = service
+            .add_workflow_node_owned(
+                &session_id,
+                wf.id(),
+                claude_agent.id(),
+                owner.to_string(),
+                owner.to_string(),
+                "slow-cold-claude".to_string(),
+            )
+            .expect("adding node should succeed");
+        let ep = service
+            .create_workflow_endpoint(&session_id, wf.id(), node.id(), Some("slow-ep".into()))
+            .expect("creating endpoint should succeed");
+        (wf.id().to_string(), ep.id().to_string())
+    };
+    runtime
+        .owned
+        .persist_workflow_runtime_session(&session_id, "slow_catalog_baseline")
+        .unwrap();
+
+    let sibling_ran_during_invoke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sibling_flag = sibling_ran_during_invoke.clone();
+    let invoke_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let invoke_done_for_sibling = invoke_done.clone();
+    let sibling = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        if !invoke_done_for_sibling.load(std::sync::atomic::Ordering::SeqCst) {
+            sibling_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let _ = runtime
+        .execute_workflow_invoke_endpoint_request(
+            crate::local::InvokeWorkflowEndpointRequest {
+                session_id: session_id.clone(),
+                workflow_ref: claude_wf_id,
+                endpoint_ref: claude_ep_id,
+                prompt: Some("offloaded invoke".into()),
+                queue_ref: None,
+                publication_invocation: None,
+            },
+            owner,
+            None,
+            None,
+        )
+        .await;
+    invoke_done.store(true, std::sync::atomic::Ordering::SeqCst);
+    sibling.await.expect("sibling task should join");
+    assert!(
+        sibling_ran_during_invoke.load(std::sync::atomic::Ordering::SeqCst),
+        "execute_workflow_invoke_endpoint_request must offload blocking catalog/launch work off the Tokio async worker thread"
+    );
+
+    // Part 2: verify_opencode_go_account_sync must record a room list change notification.
+    let mut fast_config = runtime.owned.config_projection.snapshot();
+    fast_config.provider_catalog_read_delay_ms = 0;
+    runtime.owned.config_projection.update(fast_config);
+    let opencode_profile = runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "opencode", "default")
+        .expect("default opencode profile should exist");
+    runtime
+        .owned
+        .provider_account_profiles
+        .update_observation(
+            owner,
+            "opencode",
+            &opencode_profile.profile_id,
+            crate::account_profile::ProviderAccountAuthState::NotConfigured,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("marking opencode profile unauthenticated should succeed");
+    let before_seq = runtime.room_list_change_sequence();
+    let _ = runtime
+        .owned
+        .verify_opencode_go_account_sync(owner, &opencode_profile.profile_id);
+    assert!(
+        runtime.room_list_change_sequence() > before_seq,
+        "verify_opencode_go_account_sync must call record_room_list_change() after updating auth observation"
+    );
 }

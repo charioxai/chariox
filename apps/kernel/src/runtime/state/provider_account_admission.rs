@@ -51,7 +51,9 @@ impl KernelRuntimeOwnedState {
             {
                 Ok(true)
             }
-            Err(refusal) => Err(refusal),
+            Err(refusal) => Err(refusal.for_provider_profile_requester(
+                crate::error::provider_profile_refusal::agent_requester(agent),
+            )),
         }
     }
 
@@ -73,7 +75,7 @@ impl KernelRuntimeOwnedState {
                 .unwrap_or(false)
     }
 
-    fn has_usable_substitute(
+    pub(super) fn has_usable_substitute(
         &self,
         agent: &crate::agent::AgentInstance,
     ) -> Result<bool, DaemonError> {
@@ -185,6 +187,36 @@ impl KernelRuntimeOwnedState {
             agent.provider_account_profile().to_string(),
         )))
     }
+
+    /// Synchronous OpenCode Go verification used when a workflow launch lazily resolves an
+    /// `opencode-go/*` default model on the owned synchronous dispatch path.
+    pub(super) fn verify_opencode_go_account_sync(
+        &self,
+        owner: &str,
+        profile: &str,
+    ) -> Result<(), DaemonError> {
+        let config = self.config_projection.snapshot();
+        let result = (|| {
+            crate::local::provider_requests::refresh_provider_account_auth_with_config(
+                &self.provider_account_profiles,
+                owner,
+                "opencode",
+                profile,
+                &config,
+            )?;
+            self.provider_account_profiles.require_authenticated(
+                owner,
+                "opencode",
+                profile,
+                Some("opencode-go/"),
+                "verify OpenCode Go account",
+            )?;
+            Ok(())
+        })();
+        self.provider_catalog_projection.invalidate();
+        self.runtime_projection_changes.record_change();
+        result
+    }
 }
 
 impl KernelRuntimeState {
@@ -260,7 +292,11 @@ impl KernelRuntimeState {
                     Err(refusal)
                         if crate::substitute_admission::substitute_can_answer(&refusal)
                             && self.owned.has_usable_substitute(&agent)? => {}
-                    verified => verified?,
+                    verified => verified.map_err(|error| {
+                        error.for_provider_profile_requester(
+                            crate::error::provider_profile_refusal::agent_requester(&agent),
+                        )
+                    })?,
                 }
             }
             return Ok(());

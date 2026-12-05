@@ -257,7 +257,16 @@ impl KernelRuntimeState {
                 service_tier,
                 service_tier_source,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                error.for_provider_profile_requester(
+                    crate::error::provider_profile_refusal::spawn_requester(
+                        None,
+                        &provider,
+                        Some(&account_profile),
+                    ),
+                )
+            })?;
         self.with_app_side_effect(move |app| {
             let mut runtime = RemoteLeaseRuntime::new(app);
             // Resolve the folder first: a worker with nowhere to put it refuses before the

@@ -361,6 +361,43 @@ impl AgentServiceStore {
         Ok(updated)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_agent_model_selection_durably(
+        &self,
+        durable_state_store: &DurableKernelStateStore,
+        agent_id: &str,
+        expected_provider: &str,
+        expected_account_profile: &str,
+        expected_model: Option<&str>,
+        expected_effort: Option<&str>,
+        model: Option<String>,
+        effort: Option<String>,
+        service_tier: Option<String>,
+    ) -> Result<AgentInstance, DaemonError> {
+        let mut agents = self.write();
+        let previous = agents.get_agent(agent_id)?;
+        if previous.provider() != expected_provider
+            || previous.provider_account_profile() != expected_account_profile
+            || previous.model() != expected_model
+            || previous.effort() != expected_effort
+        {
+            return Ok(previous);
+        }
+        let updated = agents.set_agent_model_selection(agent_id, model, effort, service_tier)?;
+        if updated == previous {
+            return Ok(updated);
+        }
+        if let Err(error) = durable_state_store.append_event(
+            "agent.runtime_profile_updated",
+            Some(updated.id().to_string()),
+            serde_json::json!({ "agent": &updated }),
+        ) {
+            agents.restore_agent(previous);
+            return Err(error);
+        }
+        Ok(updated)
+    }
+
     /// MP-08 / MP-10 / MP-11: native identity confirmation does not change
     /// the selected provider, model, effort or account, including on workers.
     /// A process launched under another provider or account than the agent now selects (the

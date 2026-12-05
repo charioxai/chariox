@@ -743,6 +743,11 @@ impl KernelRuntimeState {
                 prepared.prompt.target_agent_id(),
             )
             .await?;
+            self.resolve_prompt_agent_selection(
+                &prepared.session_id,
+                prepared.prompt.target_agent_id(),
+            )
+            .await?;
             authorize()?;
             // A submit that may queue never waits for a person: when the Vault is locked the
             // prompt waits in the queue on the Room's unlock card.
