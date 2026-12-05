@@ -95,9 +95,25 @@ impl AgentPromptCommandService {
         &self,
         prepared: KernelPreparedPromptSubmission,
     ) -> Result<KernelPromptSubmission, DaemonError> {
-        self.state
+        let session_id = prepared.session_id.clone();
+        let target_agent_id = prepared.prompt.target_agent_id().to_string();
+        let prompt_id = prepared.prompt.id().to_string();
+        match self
+            .state
             .submit_prepared_prompt_with_external_authority(prepared, self.request_authority())
             .await
+        {
+            Ok(submission) => Ok(submission),
+            Err(error) => {
+                self.state.record_sub_agent_prompt_admission_failure(
+                    &session_id,
+                    &target_agent_id,
+                    &prompt_id,
+                    &error,
+                );
+                Err(error)
+            }
+        }
     }
 
     pub(crate) async fn ensure_attachment_in_session(

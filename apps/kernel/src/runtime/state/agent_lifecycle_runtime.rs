@@ -744,6 +744,12 @@ impl KernelRuntimeState {
                 target.id(),
                 &error.to_string(),
             )?;
+            self.record_sub_agent_prompt_admission_failure(
+                target_room,
+                target.id(),
+                &format!("message-{occurrence}"),
+                &error,
+            );
             return Err(error);
         }
         let mut event = ledger::occurrence(
