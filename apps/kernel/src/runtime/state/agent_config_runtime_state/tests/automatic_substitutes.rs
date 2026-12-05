@@ -1401,3 +1401,92 @@ async fn reordering_substitutes_mid_turn_never_replays_a_tried_one() {
         "{SUBSTITUTE_A} is not tried again"
     );
 }
+
+#[tokio::test]
+async fn a_failing_substitute_whose_process_is_retiring_still_hands_off_to_the_next_one() {
+    let turn = failing_turn(&[
+        ("dev-stub", SUBSTITUTE_A, None),
+        ("dev-stub", SUBSTITUTE_B, None),
+    ])
+    .await;
+    turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await;
+    let first = turn.assert_rerun_on(0, SUBSTITUTE_A);
+    let hold = Arc::new(
+        turn.runtime
+            .with_app_side_effect(|app| app.pty_mut().hold_retirement_for_test(&first))
+            .await
+            .expect("the first substitute has a managed PTY"),
+    );
+    let releaser_hold = Arc::clone(&hold);
+    let releaser = tokio::spawn(async move {
+        releaser_hold.entered().await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        releaser_hold.release();
+    });
+
+    turn.fail_run(&first, "OpenCode error: upstream request failed")
+        .await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), releaser).await;
+    hold.release();
+
+    assert!(
+        hold.was_entered(),
+        "the first substitute retirement hold must be exercised"
+    );
+    let second = turn.assert_rerun_on(1, SUBSTITUTE_B);
+    assert_ne!(second, first);
+    let first_gone = turn
+        .runtime
+        .with_app_side_effect(|app| !app.pty().has_process(&first))
+        .await;
+    assert!(
+        first_gone,
+        "the first substitute process must finish retiring"
+    );
+}
+
+#[tokio::test]
+async fn a_finished_substitute_whose_process_is_retiring_is_replaced_on_a_fresh_target() {
+    let turn = failing_turn(&[("dev-stub", SUBSTITUTE_A, None)]).await;
+    turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await;
+    let substitute = turn.assert_rerun_on(0, SUBSTITUTE_A);
+    turn.runtime
+        .owned
+        .complete_local_prompt_without_advance(&turn.session_id, &turn.agent_id, Some(&substitute))
+        .unwrap();
+    let hold = turn
+        .runtime
+        .with_app_side_effect(|app| app.pty_mut().hold_retirement_for_test(&substitute))
+        .await
+        .expect("the substitute has a managed PTY");
+
+    let next_run = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            app.ensure_prompt_provider_run_for_agent(&turn.session_id, &turn.agent_id)
+        })
+        .await
+        .expect("the next primary run must launch without colliding on the retiring target");
+
+    assert!(
+        hold.was_entered(),
+        "the substitute process must still be retiring during replacement"
+    );
+    assert_ne!(next_run, substitute);
+    let next_record = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&next_run)
+        .unwrap();
+    assert_eq!(next_record.model(), PRIMARY_MODEL);
+    assert!(next_record.turn_substitute().is_none());
+    hold.release();
+    turn.runtime
+        .with_app_side_effect(|app| {
+            crate::test_support::finish_provider_retirements(app);
+            assert!(!app.pty().has_process(&substitute));
+            assert!(app.pty().has_process(&next_run));
+        })
+        .await;
+}
