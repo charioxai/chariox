@@ -1288,3 +1288,76 @@ fn barge_in_detector_preserves_speech_ended_when_onset_and_hangover_share_one_ch
     assert!(detector.is_speaking());
     assert_eq!(detector.feed_pcm(&speech_frame), BargeInEvent::Speaking);
 }
+
+#[test]
+fn streaming_tracker_stitches_left_edge_word_cut_mid_window_edit_and_dropped_period() {
+    let mut tracker = StreamingPartialTracker::default();
+    let now = Instant::now();
+    let w30 = PARTIAL_WINDOW_BYTES as u64;
+
+    // Seed an initial <= 30 s transcript and commit stable_prefix ending with a period ("partials.").
+    let p1 = tracker.record_at(
+        OWNER,
+        "stitch-edge",
+        (1, w30 - 32_000),
+        "we shipped ten fixes this week for streaming dictation partials.",
+        "en",
+        now,
+    );
+    let p2 = tracker.record_at(
+        OWNER,
+        "stitch-edge",
+        (1, w30),
+        "we shipped ten fixes this week for streaming dictation partials.",
+        "en",
+        now,
+    );
+    assert_eq!(
+        p2.stable_prefix,
+        "we shipped ten fixes this week for streaming dictation partials."
+    );
+    assert_eq!(p1.text, p2.text);
+
+    // 1. Cross 30 s with a truncated leading word ("ped" from "shipped"), a mid-window edit
+    //    ("ten" -> "10"), a punctuation edit ("week" -> "week,"), AND the trailing period on
+    //    "partials." dropped as speech continues. Must NOT duplicate the 30 s window!
+    let p3 = tracker.record_at(
+        OWNER,
+        "stitch-edge",
+        (1, w30 + 32_000),
+        "ped 10 fixes this week, for streaming dictation partials across long recordings",
+        "en",
+        now,
+    );
+    assert_eq!(
+        p3.text,
+        "we shipped ten fixes this week for streaming dictation partials. across long recordings"
+    );
+    assert_starts_with_ci(&p3.text, &p3.stable_prefix);
+    assert_eq!(
+        p3.text.matches("dictation").count(),
+        1,
+        "must not duplicate the 30 s overlap window"
+    );
+
+    // 2. Subsequent pass confirms "across long recordings" and adds more words with another
+    //    garbled left-edge cut ("xes" from "fixes") -> stable_prefix must advance past 30 s!
+    let p4 = tracker.record_at(
+        OWNER,
+        "stitch-edge",
+        (1, w30 + 64_000),
+        "xes this week for streaming dictation partials across long recordings without duplicating",
+        "en",
+        now,
+    );
+    assert_eq!(
+        p4.text,
+        "we shipped ten fixes this week for streaming dictation partials. across long recordings without duplicating"
+    );
+    assert_eq!(
+        p4.stable_prefix,
+        "we shipped ten fixes this week for streaming dictation partials. across long recordings"
+    );
+    assert_starts_with_ci(&p4.text, &p4.stable_prefix);
+    assert_eq!(p4.text.matches("dictation").count(), 1);
+}
