@@ -416,6 +416,28 @@ impl DurableKernelStateStore {
         })
     }
 
+    /// The run a queue item became, including one no longer among the Room's live runs.
+    pub(crate) fn workflow_run_of_queue_item(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+        queue_item_id: &str,
+    ) -> Result<Option<WorkflowRun>, DaemonError> {
+        let connection = self.lock_connection("durable_state.workflow_run_of_queue_item")?;
+        connection
+            .query_row(
+                "SELECT payload_json FROM durable_workflow_runs
+                 WHERE owner_id = ?1 AND session_id = ?2
+                   AND json_extract(payload_json, '$.queue_item_id') = ?3",
+                params![owner_id, session_id, queue_item_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| storage_error("resolve workflow run of queue item", error))?
+            .map(|payload_json| decode_workflow_run(&payload_json))
+            .transpose()
+    }
+
     pub(crate) fn resolve_workflow_run(
         &self,
         owner_id: &str,

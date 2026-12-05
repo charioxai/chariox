@@ -2054,9 +2054,10 @@ impl Rig {
     }
 }
 
-// MP-08 / MP-09 / MP-10 / MP-11: an App-notified agent is part of the lineage of the workflows it invokes.
+// Row 599: delivery to an agent is never a loop, so an App-notified agent hears the end of the
+// workflow it starts, whatever lineage that run carries.
 #[tokio::test]
-async fn an_app_notified_agent_cannot_be_notified_back_through_a_workflow_it_invoked() {
+async fn an_app_notified_agent_hears_the_workflow_it_starts() {
     let rig = rig().await;
     rig.app_notification().await;
     let room = rig
@@ -2087,21 +2088,454 @@ async fn an_app_notified_agent_cannot_be_notified_back_through_a_workflow_it_inv
         .owned
         .inherit_agent_notification_ancestry(Some(&rig.agent_id), "entry", None)
         .unwrap();
-    rig.complete_with_invocation(&workflow, "cycle", "done", invocation.clone());
-    rig.pass().await;
     assert!(
-        rig.queued_prompts().is_empty(),
-        "A -> W -> A must be dropped"
+        invocation.is_some(),
+        "the App notification gave the turn a lineage"
     );
-    let mut unrelated = invocation.unwrap();
-    unrelated.input["ancestry"] = serde_json::json!(["agent:someone-else"]);
-    rig.complete_with_invocation(&workflow, "unrelated", "done", Some(unrelated));
+    rig.complete_with_invocation(&workflow, "cycle", "done", invocation);
     rig.pass().await;
+    assert_eq!(rig.queued_prompts().len(), 1, "A -> W -> A reaches A");
+}
+
+// Row 599: an agent woken by W's end may start W again and hears that run too. Its start
+// begins a new loop segment but the lineage keeps counting, so a runaway A -> W -> A stops
+// at the 256 bound: each round adds W and the agent (two entries), the 128th W end is dropped.
+#[tokio::test]
+async fn an_agent_restarting_the_workflow_that_woke_it_hears_each_run_until_the_lineage_bound() {
+    let rig = rig().await;
+    let workflow = rig.workflow_with_exit("pipeline");
+    let source = rig.register(&workflow);
+    rig.runtime
+        .create_agent_trigger(rig.request(&source), "local")
+        .await
+        .unwrap();
+    rig.complete(&workflow, "run-0", "released");
+    rig.pass().await;
+    let mut heard = 0;
+    for round in 1..=256 {
+        assert_eq!(rig.queued_prompts().len(), 1, "round {round}");
+        rig.start_the_queued_notification();
+        let invocation = rig
+            .runtime
+            .owned
+            .inherit_agent_notification_ancestry(Some(&rig.agent_id), "entry", None)
+            .unwrap();
+        rig.complete_with_invocation(&workflow, &format!("run-{round}"), "again", invocation);
+        rig.pass().await;
+        if rig.queued_prompts().is_empty() {
+            break;
+        }
+        heard += 1;
+    }
+    assert_eq!(heard, 127, "the 256 bound stops the ping-pong");
+    let (_, _, diagnostics) = rig
+        .runtime
+        .owned
+        .durable_state_store
+        .notification_inventory("local")
+        .unwrap();
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.code == "workflow_notification_ancestry_limit"));
+}
+
+// Row 599: an agent woken by a notification may start a gated workflow from that turn. The
+// lineage the start carries is no HTTP publication call: the gate admits it as a manual entry.
+#[tokio::test]
+async fn a_notification_woken_agent_starts_a_gated_workflow() {
+    use crate::durable_state::workflow_gate::{Disposition, Operation, Outcome};
+    use chariox_app_runtime::workflow_gate as gate;
+    let rig = rig().await;
+    let pipeline = rig.workflow_with_exit("pipeline");
+    let source = rig.register(&pipeline);
+    rig.runtime
+        .create_agent_trigger(rig.request(&source), "local")
+        .await
+        .unwrap();
+    rig.complete(&pipeline, "run-0", "released");
+    rig.pass().await;
+    rig.start_the_queued_notification();
+    assert!(rig
+        .runtime
+        .owned
+        .inherit_agent_notification_ancestry(Some(&rig.agent_id), "entry", None)
+        .unwrap()
+        .is_some_and(|invocation| invocation.transport == "agent_notification"));
+
+    let component = b"journal-only test component";
+    let digest = gate::sha256(component);
+    assert!(matches!(
+        rig.runtime
+            .owned
+            .durable_state_store
+            .gate(Operation::Put {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                digest: digest.clone(),
+                component: component.to_vec(),
+            })
+            .unwrap(),
+        Outcome::Unit
+    ));
+    let (gated, endpoint) = {
+        let mut sessions = rig.runtime.owned.session_store.write();
+        let workflow = sessions
+            .create_workflow(&rig.session_id, Some("gated".into()))
+            .unwrap();
+        let node = sessions
+            .add_workflow_node(&rig.session_id, workflow.id(), &rig.agent_id)
+            .unwrap();
+        let endpoint = sessions
+            .create_workflow_endpoint(&rig.session_id, workflow.id(), node.id(), None)
+            .unwrap();
+        let mut session = sessions.get_session(&rig.session_id).unwrap();
+        session
+            .workflow_mut(workflow.id())
+            .unwrap()
+            .set_gate(Some(gate::Definition {
+                abi: gate::ABI.into(),
+                module_sha256: digest,
+                config: Default::default(),
+                config_sha256: gate::sha256(b"{}"),
+            }));
+        sessions.restore_session(session);
+        (workflow.id().to_owned(), endpoint.id().to_owned())
+    };
+    rig.runtime
+        .owned
+        .persist_workflow_runtime_session(&rig.session_id, "gate_test_baseline")
+        .unwrap();
+
+    let (response, _) = rig
+        .runtime
+        .execute_workflow_invoke_endpoint_request(
+            crate::local::InvokeWorkflowEndpointRequest {
+                session_id: rig.session_id.clone(),
+                workflow_ref: gated,
+                endpoint_ref: endpoint.clone(),
+                prompt: Some("again".into()),
+                queue_ref: None,
+                publication_invocation: None,
+            },
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some(&rig.agent_id),
+            None,
+        )
+        .await;
+    let LocalDaemonResponse::WorkflowEntryAccepted { entry } = response.unwrap() else {
+        panic!("a gated start is an entry");
+    };
+    assert_eq!(entry.disposition, Disposition::Ready);
+    assert_eq!(entry.binding_id, format!("manual:{endpoint}"));
+}
+
+/// Row 599: a run the agent starts and follows through its notification trigger.
+struct StartedRun {
+    workflow: String,
+    trigger: String,
+    /// What the start's receipt names: the run, or the queue item of a queued start.
+    started: String,
+    queued: bool,
+}
+
+async fn a_followed_run_the_agent_started(rig: &Rig, queued: bool) -> StartedRun {
+    use crate::durable_state::agent_lifecycle::Operation;
+    let started = if queued { "queued-599" } else { "run-599" };
+    let mut config = rig.runtime.owned.config_projection.snapshot();
+    config.room_agent_tools = true;
+    rig.runtime.owned.config_projection.update(config);
+    let workflow = rig.workflow_with_exit("pipeline");
+    let source = rig.register(&workflow);
+    let trigger = rig.trigger_on(&source).await;
+    let store = &rig.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: rig.session_id.clone(),
+            agent: rig.agent_id.clone(),
+            prompt: "starter-599".into(),
+            run: Some(rig.run_id.clone()),
+            now,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner: "local".into(),
+            room: rig.session_id.clone(),
+            agent: rig.agent_id.clone(),
+            prompt: "starter-599".into(),
+            run: Some(rig.run_id.clone()),
+            id: "start-599".into(),
+            kind: "workflow_run".into(),
+            resource: Some(workflow.clone()),
+            now,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::DispatchReceipt {
+            id: "start-599".into(),
+            accepted: true,
+            resource: Some(started.into()),
+        })
+        .unwrap();
+    StartedRun {
+        workflow,
+        trigger,
+        started: started.into(),
+        queued,
+    }
+}
+
+/// The run ends; a queued start's run then leaves the room's live runs.
+fn the_started_run_ends(rig: &Rig, run: &StartedRun) {
+    let store = &rig.runtime.owned.durable_state_store;
+    rig.complete(&run.workflow, "run-599", "done");
+    if run.queued {
+        let mut room = rig
+            .runtime
+            .owned
+            .session_store
+            .get_session(&rig.session_id)
+            .unwrap();
+        room.workflow_run_mut("run-599")
+            .unwrap()
+            .set_invocation_context(0, None, Some(run.started.clone()), 0, None);
+        rig.runtime
+            .owned
+            .session_store
+            .write()
+            .restore_session(room.clone());
+        store
+            .persist_workflow_runtime_transition(&room, "queued start run")
+            .unwrap();
+        rig.runtime
+            .owned
+            .session_store
+            .write()
+            .archive_terminal_workflow_runs(&rig.session_id)
+            .unwrap();
+    }
+}
+
+impl Rig {
+    /// The start's receipts of the run's end in the agent's inbox.
+    fn start_receipts(
+        &self,
+        started: &str,
+    ) -> Vec<crate::durable_state::agent_lifecycle::InboxEvent> {
+        self.runtime
+            .owned
+            .durable_state_store
+            .agent_work_inbox(&self.session_id, &self.agent_id, 0, None)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.source_id == started)
+            .collect()
+    }
+
+    fn start_obligation_status(&self) -> String {
+        self.runtime
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(&self.session_id), Some(&self.agent_id))
+            .unwrap()
+            .into_iter()
+            .find(|task| task.task_id == "starter-599")
+            .unwrap()
+            .obligations[0]
+            .status
+            .clone()
+    }
+
+    async fn switch_trigger(&self, trigger: &str, enabled: bool) {
+        self.runtime
+            .update_agent_trigger(
+                UpdateAgentTriggerRequest {
+                    session_id: self.session_id.clone(),
+                    trigger_id: trigger.into(),
+                    busy_policy: None,
+                    prompt: None,
+                    enabled: Some(enabled),
+                },
+                "local",
+            )
+            .await
+            .unwrap();
+    }
+}
+
+// Row 599: an agent that started a run and follows it is woken once by that run's end: its
+// notification wakes it, and the start's receipt of the same end arrives handled, whichever of
+// the two the kernel reaches first. A queued start finds its run after the run left the room's
+// live runs.
+#[tokio::test]
+async fn an_agent_that_started_a_run_it_follows_is_woken_once_by_its_end() {
+    for (sweep_first, queued) in [(true, false), (false, false), (true, true), (false, true)] {
+        let rig = rig().await;
+        let run = a_followed_run_the_agent_started(&rig, queued).await;
+        the_started_run_ends(&rig, &run);
+        if sweep_first {
+            rig.runtime.sweep_agent_lifecycle().await.unwrap();
+        }
+        rig.pass().await;
+        rig.runtime.sweep_agent_lifecycle().await.unwrap();
+
+        assert_eq!(
+            rig.notification_inbox().len(),
+            1,
+            "sweep_first={sweep_first} queued={queued}"
+        );
+        assert_eq!(
+            rig.queued_prompts().len(),
+            1,
+            "the notification is the wake (sweep_first={sweep_first} queued={queued})"
+        );
+        let receipts = rig.start_receipts(&run.started);
+        assert_eq!(
+            receipts.len(),
+            1,
+            "sweep_first={sweep_first} queued={queued}: {receipts:?}"
+        );
+        assert_eq!(
+            receipts[0].state, "handled",
+            "the start's receipt wakes nobody (sweep_first={sweep_first} queued={queued})"
+        );
+        assert_eq!(
+            rig.start_obligation_status(),
+            "satisfied",
+            "sweep_first={sweep_first} queued={queued}"
+        );
+    }
+}
+
+// Row 599: a switched-off notification trigger brings no notification, so the start's own end
+// wakes the agent, once, at the run's end, whether the sweep reaches the end before or after the
+// router accepted the occurrence into the agent's inbox.
+#[tokio::test]
+async fn an_agent_whose_notification_trigger_is_off_is_woken_once_by_the_start_of_the_run() {
+    for (sweep_first, queued) in [(true, false), (false, false), (true, true), (false, true)] {
+        let rig = rig().await;
+        let run = a_followed_run_the_agent_started(&rig, queued).await;
+        rig.switch_trigger(&run.trigger, false).await;
+        the_started_run_ends(&rig, &run);
+        if sweep_first {
+            rig.runtime.sweep_agent_lifecycle().await.unwrap();
+        }
+        rig.pass().await;
+        rig.runtime.sweep_agent_lifecycle().await.unwrap();
+        rig.pass().await;
+        rig.runtime.sweep_agent_lifecycle().await.unwrap();
+
+        let case = format!("sweep_first={sweep_first} queued={queued}");
+        assert!(
+            rig.queued_prompts().is_empty(),
+            "no notification wake ({case})"
+        );
+        let receipts = rig.start_receipts(&run.started);
+        assert_eq!(receipts.len(), 1, "{case}: {receipts:?}");
+        assert_eq!(
+            receipts[0].state, "pending",
+            "the start's receipt is the wake ({case})"
+        );
+        assert_ne!(rig.start_obligation_status(), "satisfied", "{case}");
+    }
+}
+
+// Row 599: once the start's receipt has woken the agent of a run whose trigger was off, that
+// wake is the one for the run's end: switching the trigger back on admits no notification of it,
+// and the notification stays readable in the agent's inbox, handled, with its payload.
+#[tokio::test]
+async fn a_trigger_switched_back_on_after_the_receipt_woke_the_agent_wakes_it_no_more() {
+    for (sweep_first, queued) in [(true, false), (false, false), (true, true), (false, true)] {
+        let rig = rig().await;
+        let run = a_followed_run_the_agent_started(&rig, queued).await;
+        rig.switch_trigger(&run.trigger, false).await;
+        the_started_run_ends(&rig, &run);
+        if sweep_first {
+            rig.runtime.sweep_agent_lifecycle().await.unwrap();
+        }
+        rig.pass().await;
+        rig.runtime.sweep_agent_lifecycle().await.unwrap();
+        let case = format!("sweep_first={sweep_first} queued={queued}");
+        assert_eq!(rig.start_receipts(&run.started).len(), 1, "{case}");
+
+        rig.switch_trigger(&run.trigger, true).await;
+        // The router tries an accepted occurrence again a second after its last try.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        rig.pass().await;
+        rig.runtime.sweep_agent_lifecycle().await.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        rig.pass().await;
+
+        assert!(
+            rig.queued_prompts().is_empty(),
+            "the receipt was the wake: no notification prompt ({case})"
+        );
+        let receipts = rig.start_receipts(&run.started);
+        assert_eq!(receipts.len(), 1, "{case}: {receipts:?}");
+        assert_eq!(receipts[0].state, "pending", "{case}");
+        // The receipt told the agent of the run's end; the notification, whether the router
+        // reached it before or after the receipt, is in the inbox handled, with its payload.
+        let told = rig.notification_inbox();
+        assert_eq!(told.len(), 1, "{case}: {told:?}");
+        assert_eq!(told[0].state, "handled", "{case}");
+        assert_eq!(told[0].payload["occurrence_id"], "run-599", "{case}");
+        assert_eq!(told[0].payload["output"]["message"], "done", "{case}");
+    }
+}
+
+// Row 599: between the router putting the occurrence in the agent's inbox and its prompt's
+// admission the notification is still on its way: a sweep there neither delivers the start's
+// receipt nor folds it into a notification that has woken nobody yet.
+#[tokio::test]
+async fn a_sweep_before_the_notification_prompt_is_admitted_waits_for_it() {
+    let rig = rig().await;
+    let run = a_followed_run_the_agent_started(&rig, false).await;
+    the_started_run_ends(&rig, &run);
+    // The trigger is mid-firing: the pass accepts the occurrence and admits no prompt.
+    assert!(rig
+        .runtime
+        .owned
+        .session_store
+        .write()
+        .claim_input_agent_trigger(
+            &rig.session_id,
+            &run.trigger,
+            crate::session::TriggerInputKind::Notification,
+            serde_json::json!({}),
+        )
+        .unwrap()
+        .is_some());
+    rig.pass().await;
+    assert_eq!(rig.notification_inbox().len(), 1);
+    assert!(rig.queued_prompts().is_empty());
+    rig.runtime.sweep_agent_lifecycle().await.unwrap();
+    assert!(
+        rig.start_receipts(&run.started).is_empty(),
+        "the start's receipt waits for the notification's prompt: {:?}",
+        rig.start_receipts(&run.started)
+    );
+    assert_eq!(rig.start_obligation_status(), "open");
+
+    rig.runtime
+        .owned
+        .session_store
+        .write()
+        .defer_agent_trigger(&rig.session_id, &run.trigger, 0)
+        .unwrap();
+    // The router tries an accepted occurrence again a second after its last try.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    rig.pass().await;
+    rig.runtime.sweep_agent_lifecycle().await.unwrap();
     assert_eq!(
         rig.queued_prompts().len(),
         1,
-        "another lineage is still notified"
+        "the notification is the wake"
     );
+    let receipts = rig.start_receipts(&run.started);
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    assert_eq!(receipts[0].state, "handled");
+    assert_eq!(rig.start_obligation_status(), "satisfied");
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: an App notification steered into a running turn joins that turn's lineage.
@@ -2969,17 +3403,12 @@ async fn r7_remote_notification_lineage_precedes_a_lost_steer_acknowledgement() 
     let ancestry: Vec<String> =
         serde_json::from_value(invocation.input["ancestry"].clone()).unwrap();
     assert!(ancestry.contains(&format!("agent:{}", rig.agent_id)));
-    rig.complete_with_invocation(
-        &workflow,
-        "remote-loop",
-        "must be dropped",
-        Some(invocation),
-    );
+    rig.complete_with_invocation(&workflow, "remote-loop", "heard", Some(invocation));
     rig.pass().await;
     assert_eq!(
         rig.queued_prompts().len(),
-        1,
-        "the causal loop cannot notify the same agent again"
+        2,
+        "row 599: the run the steered turn started reaches the agent"
     );
     assert_eq!(
         rig.runtime
@@ -3184,7 +3613,7 @@ async fn r7_app_agent_receipts_recognize_local_and_remote_general_steer() {
                 .create_agent_trigger(rig.request(&source), "local")
                 .await
                 .unwrap();
-            rig.assert_the_cycle_is_dropped(&workflow).await;
+            rig.assert_the_start_carries_the_lineage(&workflow).await;
         }
     }
 }
@@ -3236,7 +3665,7 @@ async fn a_steer_before_the_receipt_settles_keeps_the_steered_turn_lineage() {
             )),
             "remote={remote}"
         );
-        rig.assert_the_cycle_is_dropped(&workflow).await;
+        rig.assert_the_start_carries_the_lineage(&workflow).await;
     }
 }
 
@@ -3414,18 +3843,25 @@ impl Rig {
             .unwrap();
     }
 
-    /// The agent invokes `workflow` from its active turn; the completion must not notify it back.
-    async fn assert_the_cycle_is_dropped(&self, workflow: &str) {
+    /// The agent starts `workflow` from its active turn: the run carries the turn's lineage
+    /// with the agent last, and its end reaches the agent (row 599: not a loop).
+    async fn assert_the_start_carries_the_lineage(&self, workflow: &str) {
         let invocation = self
             .runtime
             .owned
             .inherit_agent_notification_ancestry(Some(&self.agent_id), "entry", None)
-            .unwrap();
-        self.complete_with_invocation(workflow, "cycle", "done", invocation);
+            .unwrap()
+            .expect("the active prompt came from a notification");
+        let ancestry: Vec<String> =
+            serde_json::from_value(invocation.input["ancestry"].clone()).unwrap();
+        assert_eq!(ancestry.last(), Some(&format!("agent:{}", self.agent_id)));
+        let queued = self.queued_prompts().len();
+        self.complete_with_invocation(workflow, "cycle", "done", Some(invocation));
         self.pass().await;
-        assert!(
-            self.queued_prompts().is_empty(),
-            "A -> W -> A must be dropped"
+        assert_eq!(
+            self.queued_prompts().len(),
+            queued + 1,
+            "A -> W -> A reaches A"
         );
     }
 }
@@ -3451,7 +3887,7 @@ async fn a_workflow_invoked_before_the_receipt_settles_keeps_the_notification_li
         &rig.session_id,
         &workflow
     )));
-    rig.assert_the_cycle_is_dropped(&workflow).await;
+    rig.assert_the_start_carries_the_lineage(&workflow).await;
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: a crash between admission and settlement keeps the admitted prompt's lineage.
@@ -3521,7 +3957,7 @@ async fn a_restart_between_admission_and_settlement_keeps_the_notification_linea
                 .await
                 .unwrap();
         }
-        rig.assert_the_cycle_is_dropped(&workflow).await;
+        rig.assert_the_start_carries_the_lineage(&workflow).await;
     }
 }
 
@@ -3625,7 +4061,7 @@ async fn an_admitted_app_receipt_is_settled_from_its_prompt() {
 
 // MP-08 / MP-09 / MP-10 / MP-11: an App notification is in the lineage before the router settles its receipt.
 #[tokio::test]
-async fn an_app_notified_workflow_invoked_before_the_receipt_settles_drops_the_cycle() {
+async fn an_app_notified_workflow_invoked_before_the_receipt_settles_carries_the_lineage() {
     let rig = rig().await;
     rig.admit_app_notification_unsettled().await;
     rig.start_the_queued_notification();
@@ -3639,7 +4075,7 @@ async fn an_app_notified_workflow_invoked_before_the_receipt_settles_drops_the_c
         .create_agent_trigger(rig.request(&source), "local")
         .await
         .unwrap();
-    rig.assert_the_cycle_is_dropped(&workflow).await;
+    rig.assert_the_start_carries_the_lineage(&workflow).await;
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: the commit that releases a rejected Steer's queue hold also ends its lineage.

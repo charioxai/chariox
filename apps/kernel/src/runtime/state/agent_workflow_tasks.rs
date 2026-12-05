@@ -33,6 +33,38 @@ impl KernelRuntimeOwnedState {
         }
     }
 
+    /// The run an obligation's source names: the run itself, or the run its queued item
+    /// became.
+    pub(super) fn agent_workflow_run_of(
+        &self,
+        session: &crate::session::RuntimeSession,
+        source: &str,
+    ) -> Result<Option<crate::session::WorkflowRun>, DaemonError> {
+        if let Some(run) = self.agent_workflow_source(session, source)? {
+            return Ok(Some(run));
+        }
+        let reserved = session
+            .workflow_queued_prompts()
+            .iter()
+            .find(|queued| queued.id() == source)
+            .and_then(|queued| queued.workflow_run_id());
+        if let Some(run) = reserved {
+            return self.agent_workflow_source(session, run);
+        }
+        if let Some(run) = session
+            .workflow_runs()
+            .iter()
+            .find(|run| run.queue_item_id() == Some(source))
+        {
+            return Ok(Some(run.clone()));
+        }
+        self.durable_state_store.workflow_run_of_queue_item(
+            session.host_daemon_id(),
+            session.id(),
+            source,
+        )
+    }
+
     /// A01-S01: a run an agent starts while its workflow is busy is admitted
     /// as a queued prompt and its obligation names that queue item. It stays
     /// open while queued, then follows the run promoted from it.
@@ -87,8 +119,14 @@ impl KernelRuntimeOwnedState {
             .iter()
             .find(|queued| queued.id() == source);
         let run = match queued {
-            Some(queued) => match queued.workflow_run_id() {
-                Some(run) => self.agent_workflow_source(session, run)?,
+            // A queued item names its run before the run exists: open until it does.
+            Some(queued) => match queued
+                .workflow_run_id()
+                .map(|run| self.agent_workflow_source(session, run))
+                .transpose()?
+                .flatten()
+            {
+                Some(run) => Some(run),
                 None if queued.status()
                     == crate::session::WorkflowQueuedPromptStatus::Cancelled =>
                 {
@@ -96,13 +134,7 @@ impl KernelRuntimeOwnedState {
                 }
                 None => return Ok(None),
             },
-            None => self.agent_workflow_source(session, source)?.or_else(|| {
-                session
-                    .workflow_runs()
-                    .iter()
-                    .find(|run| run.queue_item_id() == Some(source))
-                    .cloned()
-            }),
+            None => self.agent_workflow_run_of(session, source)?,
         };
         Ok(run.map_or(Some(false), |run| match run.status() {
             crate::session::WorkflowRunStatus::Completed => Some(true),

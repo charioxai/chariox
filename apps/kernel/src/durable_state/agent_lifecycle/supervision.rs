@@ -282,9 +282,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         peers_ended && !obligations_changed,
                     );
                     let told = event(tx, e)?;
-                    // The child's end was already handled through its child_finished, so its
-                    // receipt arrives handled: it settles what it reports as a handled ack does.
-                    if told.state == "handled" && folded_into_handled_child_end(tx, &told)? {
+                    // The child's end was already handled through its child_finished, or the
+                    // run's end told by the agent's notification of it, so its receipt arrives
+                    // handled: it settles what it reports as a handled ack does.
+                    if told.state == "handled"
+                        && (folded_into_handled_child_end(tx, &told)? || run_end_told(tx, &told)?)
+                    {
                         for o in &mut t.obligations {
                             if o.completion_source() == Some(&source)
                                 && matches!(o.status.as_str(), "failed" | "settling")

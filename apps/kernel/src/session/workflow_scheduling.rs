@@ -459,11 +459,20 @@ impl WorkflowQueuedPrompt {
         self.dispatched_at_ms = Some(now);
     }
 
+    /// Back in the queue after a dispatch that created no run; it keeps the run id its
+    /// starter was given.
     pub(crate) fn mark_queued_for_retry(&mut self) {
         self.status = WorkflowQueuedPromptStatus::Queued;
         self.updated_at_ms = unix_epoch_ms();
         self.dispatched_at_ms = None;
-        self.workflow_run_id = None;
+    }
+
+    /// The id of the run this item becomes. It is named when the item is admitted, so a
+    /// queued start returns the run id its starter matches against the run's end; an item
+    /// admitted without one takes `workflow_run_id` when it is claimed.
+    pub(crate) fn reserve_run_id(&mut self, workflow_run_id: &str) -> &str {
+        self.workflow_run_id
+            .get_or_insert_with(|| workflow_run_id.to_string())
     }
 
     pub fn mark_running(&mut self, workflow_run_id: impl Into<String>) {

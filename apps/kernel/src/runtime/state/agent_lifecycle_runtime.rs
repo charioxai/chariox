@@ -2054,10 +2054,38 @@ impl KernelRuntimeState {
                         .flatten(),
                 };
                 let workflow_source = if obligation.tracks_workflow_run() {
-                    self.owned.agent_workflow_source(&session, source)?
+                    self.owned.agent_workflow_run_of(&session, source)?
                 } else {
                     None
                 };
+                // Row 599: an agent that also follows this run is told its end once, by the
+                // run's notification. This receipt waits while a trigger that is on can still
+                // admit it, then arrives handled; with none, the receipt itself is the wake.
+                // Which of the two wakes the agent is one durable claim, taken by the first.
+                if let Some(run) = workflow_source.as_ref() {
+                    let in_transit = self
+                        .owned
+                        .durable_state_store
+                        .agent_run_end_notifications_in_transit(
+                            &task.room_id,
+                            &task.agent_id,
+                            run.id(),
+                        )?;
+                    if session.agent_triggers().iter().any(|trigger| {
+                        trigger.enabled()
+                            && trigger.agent_id() == task.agent_id
+                            && super::agent_trigger_notification::notification_subscription_id(
+                                trigger,
+                            )
+                            .is_some_and(|id| in_transit.iter().any(|s| s == id))
+                    }) || !self
+                        .owned
+                        .durable_state_store
+                        .claim_run_end_wake_for_receipt(&task.room_id, &task.agent_id, run.id())?
+                    {
+                        continue;
+                    }
+                }
                 let public_answer = public_answer.or_else(|| {
                     workflow_source
                         .as_ref()
@@ -2081,7 +2109,9 @@ impl KernelRuntimeState {
                     .unwrap_or_else(|| {
                         if let Some(run) = workflow_source.as_ref() {
                             format!(
-                                "source-terminal-{source}-{}",
+                                "{}{}-{}",
+                                ledger::RUN_END_OCCURRENCE,
+                                run.id(),
                                 run.completed_at_ms().unwrap_or(0)
                             )
                         } else {
