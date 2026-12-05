@@ -501,6 +501,94 @@ fn agy_copy_digest_and_conflict_check_cover_the_bundle() {
 }
 
 #[test]
+fn agy_copy_replace_removes_stale_optional_user_settings() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let previous_bin = std::env::var_os("CHARIOX_ANTIGRAVITY_BIN");
+
+    let root = crate::test_support::TestWorktree::new("agy-copy-replace-drop-optional");
+    let fake_cli = root.path().join("fake-agy-oauth-only");
+    let script = r#"#!/bin/sh
+IFS= read -r _ || exit 1
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"version":"1.5.24"}}}'
+IFS= read -r _ || exit 1
+if [ -s "$GEMINI_HOME/antigravity/oauth_creds.json" ] && grep -q "refresh_token" "$GEMINI_HOME/antigravity/oauth_creds.json"; then
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-4-flash","availableModels":[{"modelId":"gemini-4-flash","name":"Gemini 4 Flash"}]}}}'
+else
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+fi
+"#;
+    fs::write(&fake_cli, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &fake_cli);
+
+    let oauth_v1 = br#"{"refresh_token":"agy-replace-v1","access_token":"a1"}"#;
+    let oauth_v2 = br#"{"refresh_token":"agy-replace-v2","access_token":"a2"}"#;
+    let settings_v1 = b"\x0a\x05old-s";
+
+    let (source_registry, source_id, source_gemini) =
+        antigravity_profile(&root, "source", Some(oauth_v1), Some(settings_v1));
+    let target_registry =
+        ProviderAccountProfileRegistry::open(root.path().join("target/accounts.json")).unwrap();
+    let config = crate::config::DaemonConfig::for_tests();
+
+    let bundle_with_settings = source_registry
+        .export_account_copy_credential(&config, "owner", "antigravity", &source_id)
+        .unwrap();
+    let mut copy_binding = binding("agy-replace-op-1");
+    copy_binding.provider = "antigravity".into();
+    copy_binding.source_profile_id = source_id.clone();
+
+    let installed = target_registry
+        .install_account_copy(&config, "owner", &copy_binding, &bundle_with_settings)
+        .unwrap();
+    let AccountCopyInstall::Fresh(receipt) = installed else {
+        panic!("expected fresh install");
+    };
+    let target_env = target_registry
+        .resolve_environment("owner", "antigravity", &receipt.account_profile)
+        .unwrap();
+    let target_gemini = PathBuf::from(&target_env[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV]);
+    assert_eq!(
+        fs::read(target_gemini.join("antigravity/user_settings.pb")).unwrap(),
+        settings_v1
+    );
+
+    // Replace with a new login that has no user_settings.pb; stale settings must disappear.
+    fs::write(source_gemini.join("antigravity/oauth_creds.json"), oauth_v2).unwrap();
+    fs::remove_file(source_gemini.join("antigravity/user_settings.pb")).unwrap();
+    let bundle_without_settings = source_registry
+        .export_account_copy_credential(&config, "owner", "antigravity", &source_id)
+        .unwrap();
+    let mut replace_binding = copy_binding.clone();
+    replace_binding.operation_id = "agy-replace-op-2".into();
+    replace_binding.replace = true;
+    assert!(matches!(
+        target_registry
+            .install_account_copy(&config, "owner", &replace_binding, &bundle_without_settings)
+            .unwrap(),
+        AccountCopyInstall::Fresh(_)
+    ));
+    assert_eq!(
+        fs::read(target_gemini.join("antigravity/oauth_creds.json")).unwrap(),
+        oauth_v2
+    );
+    assert!(
+        !target_gemini.join("antigravity/user_settings.pb").exists(),
+        "stale user_settings.pb from the replaced Antigravity copy must be removed"
+    );
+
+    match previous_bin {
+        Some(value) => std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", value),
+        None => std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN"),
+    }
+}
+
+#[test]
 fn agy_copy_unsupported_provider_gives_honest_error_while_signed_out_keeps_sign_in_message() {
     crate::test_support::isolated_env_test!();
 

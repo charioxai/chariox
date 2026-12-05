@@ -9,6 +9,11 @@ pub const PROVIDER_ACCOUNT_COPY_CAPABILITY: &str = "provider_account_copy_v1";
 /// A receiver that installs a native OpenCode login. Without it the source
 /// refuses an OpenCode copy before it exports anything.
 pub const PROVIDER_ACCOUNT_COPY_OPENCODE_CAPABILITY: &str = "provider_account_copy_opencode_v1";
+/// A receiver that installs a native Antigravity login bundle. Without it the
+/// source refuses an Antigravity copy before it exports anything, so an older
+/// kernel can never mistake the bundle for a Claude setup token.
+pub const PROVIDER_ACCOUNT_COPY_ANTIGRAVITY_CAPABILITY: &str =
+    "provider_account_copy_antigravity_v1";
 
 /// The most credential text one copy carries, for every provider.
 pub(crate) const MAX_COPY_CREDENTIAL_BYTES: usize = 16 * 1024;
@@ -104,6 +109,7 @@ pub(crate) fn kernel_handles_copy_of(provider: &str, capabilities: &[String]) ->
     let has = |wanted: &str| capabilities.iter().any(|capability| capability == wanted);
     match provider {
         "opencode" => has(PROVIDER_ACCOUNT_COPY_OPENCODE_CAPABILITY),
+        "antigravity" => has(PROVIDER_ACCOUNT_COPY_ANTIGRAVITY_CAPABILITY),
         _ => true,
     }
 }
@@ -304,6 +310,22 @@ mod tests {
         }
         assert!(!kernel_handles_copy_of("opencode", &base));
         assert!(kernel_handles_copy_of("opencode", &with));
+    }
+
+    #[test]
+    fn only_a_kernel_with_the_antigravity_capability_handles_an_antigravity_copy() {
+        let base = vec![PROVIDER_ACCOUNT_COPY_CAPABILITY.to_string()];
+        let opencode_only = vec![
+            PROVIDER_ACCOUNT_COPY_CAPABILITY.to_string(),
+            PROVIDER_ACCOUNT_COPY_OPENCODE_CAPABILITY.to_string(),
+        ];
+        let with = vec![
+            PROVIDER_ACCOUNT_COPY_CAPABILITY.to_string(),
+            PROVIDER_ACCOUNT_COPY_ANTIGRAVITY_CAPABILITY.to_string(),
+        ];
+        assert!(!kernel_handles_copy_of("antigravity", &base));
+        assert!(!kernel_handles_copy_of("antigravity", &opencode_only));
+        assert!(kernel_handles_copy_of("antigravity", &with));
     }
 
     #[test]

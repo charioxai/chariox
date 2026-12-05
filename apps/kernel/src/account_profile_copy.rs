@@ -245,16 +245,19 @@ impl ProviderAccountProfileRegistry {
         let source = self.credential_source_profile_id(owner, provider, profile_id)?;
         if native_login_relative_paths(provider).is_some() {
             let materialization = self
-                .export_managed_context_materialization(owner, provider, &source)
+                .export_managed_context_materialization_checked(owner, provider, &source)
                 .map_err(|error| {
                     #[cfg(test)]
                     if let Some(gate) = &copy_logout_gate {
-                        gate.source_read_failure_for_test(&error);
+                        gate.source_read_failure_for_test(error.as_daemon_error());
                     }
-                    if error.to_string().contains("limit") {
-                        failure("provider_account_copy_credential_too_large")
-                    } else {
-                        failure("provider_account_copy_profile")
+                    match error {
+                        AccountMaterializationExportError::SizeLimit(_) => {
+                            failure("provider_account_copy_credential_too_large")
+                        }
+                        AccountMaterializationExportError::Other(_) => {
+                            failure("provider_account_copy_profile")
+                        }
                     }
                 })?;
             let credential = encode_native_copy_credential(provider, &materialization)?;
@@ -438,6 +441,24 @@ impl ProviderAccountProfileRegistry {
                 let destination =
                     materialization_destination(&locator, relative_path).map_err(map_storage)?;
                 atomic_write_private(&destination, contents).map_err(map_storage)?;
+            }
+            // When replacing an existing native profile with a bundle that omits
+            // an optional file (e.g. Antigravity `user_settings.pb`), remove any
+            // stale file from the previous account so credentials never mix.
+            if let Some(table_paths) = native_login_relative_paths(&binding.provider) {
+                for relative_path in table_paths {
+                    if !files.contains_key(*relative_path) {
+                        let destination = materialization_destination(&locator, relative_path)
+                            .map_err(map_storage)?;
+                        match fs::remove_file(&destination) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => {
+                                return Err(failure("provider_account_copy_install_failed"));
+                            }
+                        }
+                    }
+                }
             }
         }
         let mut next = guard.clone();

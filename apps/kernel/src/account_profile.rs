@@ -3112,17 +3112,32 @@ impl ProviderAccountProfileRegistry {
         provider: &str,
         profile_id: &str,
     ) -> Result<ProviderAccountMaterialization, DaemonError> {
-        let provider = normalize_provider(provider)?;
-        let document = self.read_document()?;
-        let stored = resolve_stored_profile(&document, owner_user_id, provider, profile_id)?;
+        self.export_managed_context_materialization_checked(owner_user_id, provider, profile_id)
+            .map_err(AccountMaterializationExportError::into_daemon_error)
+    }
+
+    pub(crate) fn export_managed_context_materialization_checked(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        profile_id: &str,
+    ) -> Result<ProviderAccountMaterialization, AccountMaterializationExportError> {
+        let provider =
+            normalize_provider(provider).map_err(AccountMaterializationExportError::Other)?;
+        let document = self
+            .read_document()
+            .map_err(AccountMaterializationExportError::Other)?;
+        let stored = resolve_stored_profile(&document, owner_user_id, provider, profile_id)
+            .map_err(AccountMaterializationExportError::Other)?;
         let mut files = Vec::new();
         match &stored.locator {
             ProviderAccountLocator::Claude {
                 claude_config_dir,
                 ambient_default,
             } => {
-                validate_materialization_root(claude_config_dir)?;
-                collect_optional_file_bounded(
+                validate_materialization_root(claude_config_dir)
+                    .map_err(AccountMaterializationExportError::Other)?;
+                collect_optional_file_bounded_checked(
                     claude_config_dir,
                     ".credentials.json",
                     ".credentials.json",
@@ -3135,23 +3150,26 @@ impl ProviderAccountProfileRegistry {
                         claude_config_dir,
                         ambient_default == &Some(true),
                         &mut files,
-                    )?;
+                    )
+                    .map_err(AccountMaterializationExportError::Other)?;
                 }
                 require_managed_materialization_file(
                     &files,
                     ".credentials.json",
                     provider,
                     profile_id,
-                )?;
+                )
+                .map_err(AccountMaterializationExportError::Other)?;
             }
             locator => {
-                let paths = collect_native_login_files_bounded(
+                let paths = collect_native_login_files_bounded_checked(
                     locator,
                     provider,
                     MAX_MANAGED_CONTEXT_MATERIALIZATION_BYTES,
                     &mut files,
                 )?;
-                require_managed_materialization_file(&files, paths[0], provider, profile_id)?;
+                require_managed_materialization_file(&files, paths[0], provider, profile_id)
+                    .map_err(AccountMaterializationExportError::Other)?;
             }
         }
         files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
@@ -5204,6 +5222,25 @@ fn collect_optional_file(
     )
 }
 
+pub(crate) enum AccountMaterializationExportError {
+    SizeLimit(DaemonError),
+    Other(DaemonError),
+}
+
+impl AccountMaterializationExportError {
+    pub(crate) fn into_daemon_error(self) -> DaemonError {
+        match self {
+            Self::SizeLimit(error) | Self::Other(error) => error,
+        }
+    }
+
+    pub(crate) fn as_daemon_error(&self) -> &DaemonError {
+        match self {
+            Self::SizeLimit(error) | Self::Other(error) => error,
+        }
+    }
+}
+
 fn collect_optional_file_bounded(
     root: &Path,
     source_relative_path: &str,
@@ -5211,20 +5248,42 @@ fn collect_optional_file_bounded(
     files: &mut Vec<ProviderAccountMaterializationFile>,
     maximum_bytes: usize,
 ) -> Result<(), DaemonError> {
+    collect_optional_file_bounded_checked(
+        root,
+        source_relative_path,
+        transfer_relative_path,
+        files,
+        maximum_bytes,
+    )
+    .map_err(AccountMaterializationExportError::into_daemon_error)
+}
+
+fn collect_optional_file_bounded_checked(
+    root: &Path,
+    source_relative_path: &str,
+    transfer_relative_path: &str,
+    files: &mut Vec<ProviderAccountMaterializationFile>,
+    maximum_bytes: usize,
+) -> Result<(), AccountMaterializationExportError> {
     let source = root.join(source_relative_path);
     let existing_bytes = materialization_decoded_bytes(files);
     let remaining_bytes = maximum_bytes.saturating_sub(existing_bytes);
-    let Some(contents) =
-        read_bounded_regular_file_no_follow(&source, remaining_bytes, source_relative_path)?
+    let Some(contents) = read_bounded_regular_file_no_follow_checked(
+        &source,
+        remaining_bytes,
+        source_relative_path,
+    )?
     else {
         return Ok(());
     };
     if existing_bytes.saturating_add(contents.len()) > maximum_bytes {
-        return Err(registry_error(
-            "export account profile",
-            format!(
-                "provider account materialization exceeds the {} MiB safety limit",
-                maximum_bytes / (1024 * 1024)
+        return Err(AccountMaterializationExportError::SizeLimit(
+            registry_error(
+                "export account profile",
+                format!(
+                    "provider account materialization exceeds the {} MiB safety limit",
+                    maximum_bytes / (1024 * 1024)
+                ),
             ),
         ));
     }
@@ -5247,6 +5306,15 @@ fn read_bounded_regular_file_no_follow(
     maximum_bytes: usize,
     source_relative_path: &str,
 ) -> Result<Option<Vec<u8>>, DaemonError> {
+    read_bounded_regular_file_no_follow_checked(path, maximum_bytes, source_relative_path)
+        .map_err(AccountMaterializationExportError::into_daemon_error)
+}
+
+fn read_bounded_regular_file_no_follow_checked(
+    path: &Path,
+    maximum_bytes: usize,
+    source_relative_path: &str,
+) -> Result<Option<Vec<u8>>, AccountMaterializationExportError> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -5263,31 +5331,42 @@ fn read_bounded_regular_file_no_follow(
     let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(registry_error("export account profile", error.to_string())),
+        Err(error) => {
+            return Err(AccountMaterializationExportError::Other(registry_error(
+                "export account profile",
+                error.to_string(),
+            )))
+        }
     };
     let metadata = file
         .metadata()
-        .map_err(registry_io("export account profile"))?;
+        .map_err(registry_io("export account profile"))
+        .map_err(AccountMaterializationExportError::Other)?;
     if !metadata.is_file() {
-        return Err(registry_error(
+        return Err(AccountMaterializationExportError::Other(registry_error(
             "export account profile",
             format!("credential file `{source_relative_path}` must be a regular file"),
-        ));
+        )));
     }
     if metadata.len() > maximum_bytes as u64 {
-        return Err(registry_error(
-            "export account profile",
-            "provider account materialization exceeds its safety limit",
+        return Err(AccountMaterializationExportError::SizeLimit(
+            registry_error(
+                "export account profile",
+                "provider account materialization exceeds its safety limit",
+            ),
         ));
     }
     let mut contents = Vec::with_capacity(metadata.len() as usize);
     file.take(maximum_bytes.saturating_add(1) as u64)
         .read_to_end(&mut contents)
-        .map_err(registry_io("export account profile"))?;
+        .map_err(registry_io("export account profile"))
+        .map_err(AccountMaterializationExportError::Other)?;
     if contents.len() > maximum_bytes {
-        return Err(registry_error(
-            "export account profile",
-            "provider account materialization exceeds its safety limit",
+        return Err(AccountMaterializationExportError::SizeLimit(
+            registry_error(
+                "export account profile",
+                "provider account materialization exceeds its safety limit",
+            ),
         ));
     }
     Ok(Some(contents))
@@ -5344,21 +5423,45 @@ fn collect_native_login_files_bounded(
     maximum_bytes: usize,
     files: &mut Vec<ProviderAccountMaterializationFile>,
 ) -> Result<&'static [&'static str], DaemonError> {
-    let paths =
-        native_login_relative_paths(provider).ok_or_else(|| unsupported_provider(provider))?;
+    collect_native_login_files_bounded_checked(locator, provider, maximum_bytes, files)
+        .map_err(AccountMaterializationExportError::into_daemon_error)
+}
+
+fn collect_native_login_files_bounded_checked(
+    locator: &ProviderAccountLocator,
+    provider: &str,
+    maximum_bytes: usize,
+    files: &mut Vec<ProviderAccountMaterializationFile>,
+) -> Result<&'static [&'static str], AccountMaterializationExportError> {
+    let paths = native_login_relative_paths(provider)
+        .ok_or_else(|| AccountMaterializationExportError::Other(unsupported_provider(provider)))?;
     for relative_path in paths {
-        let source = materialization_destination(locator, relative_path)?;
+        let source = materialization_destination(locator, relative_path)
+            .map_err(AccountMaterializationExportError::Other)?;
         let auth_root = source.parent().ok_or_else(|| {
-            registry_error("export account profile", "credential path has no parent")
+            AccountMaterializationExportError::Other(registry_error(
+                "export account profile",
+                "credential path has no parent",
+            ))
         })?;
-        validate_materialization_root(auth_root)?;
+        validate_materialization_root(auth_root)
+            .map_err(AccountMaterializationExportError::Other)?;
         let file_name = source
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| {
-                registry_error("export account profile", "credential file name is invalid")
+                AccountMaterializationExportError::Other(registry_error(
+                    "export account profile",
+                    "credential file name is invalid",
+                ))
             })?;
-        collect_optional_file_bounded(auth_root, file_name, relative_path, files, maximum_bytes)?;
+        collect_optional_file_bounded_checked(
+            auth_root,
+            file_name,
+            relative_path,
+            files,
+            maximum_bytes,
+        )?;
     }
     Ok(paths)
 }
