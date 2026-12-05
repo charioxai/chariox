@@ -1,5 +1,8 @@
 //! Open App view Tabs per session. The kernel, not the page or controller,
 //! decides which owner and installation a view call runs as.
+#[cfg(not(test))]
+use crate::session::AppPanelPlacement;
+#[cfg(test)]
 use crate::session::{AppPanelLayout, AppPanelPlacement};
 mod action_approvals;
 use std::{
@@ -38,6 +41,7 @@ impl Default for PanelRequest {
 }
 
 impl PanelRequest {
+    #[cfg(test)]
     pub(crate) fn from_manifest(panel: Option<&chariox_app_package::AgentPanel>) -> Self {
         use chariox_app_package::PanelPlacement;
         let Some(panel) = panel else {
@@ -59,6 +63,7 @@ impl PanelRequest {
 }
 
 /// The user's panel choice for an App in this session; it wins over the App.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct UserPanel {
     pub(crate) placement: Option<AppPanelPlacement>,
@@ -66,6 +71,7 @@ pub(crate) struct UserPanel {
 }
 
 /// The user's choice, else the App's request (its page's, else its manifest's).
+#[cfg(test)]
 pub(crate) fn resolve_panel(request: PanelRequest, user: UserPanel) -> AppPanelLayout {
     let placement = user.placement.or(request.placement);
     AppPanelLayout {
@@ -80,6 +86,7 @@ struct SessionViews {
     /// Target → (binding, registration number).
     tabs: HashMap<String, (AppViewBinding, u64)>,
     /// Target → the queue its agent actions wait in, one at a time.
+    #[cfg(test)]
     agent_queues: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Background views have no human restore intent after browser loss.
     unprojected: std::collections::HashSet<String>,
@@ -98,8 +105,10 @@ struct SessionViews {
     /// Tabs whose reconnection failed (a Room controller without reload, a
     /// transient Room failure, or a view the host does not own), with when:
     /// answered unbound until the cooldown passes.
+    #[cfg(test)]
     unreloadable: HashMap<String, std::time::Instant>,
     /// Tabs that called since they were (re)opened: their document loaded.
+    #[cfg(test)]
     called: std::collections::HashSet<String>,
     /// View calls still running, by call number.
     in_flight: HashMap<u64, InFlightCall>,
@@ -107,16 +116,20 @@ struct SessionViews {
     /// not bind them again; opening the App again does.
     revoked: std::collections::HashSet<(String, String)>,
     /// Panel placements a Tab's page asked for, over its manifest default.
+    #[cfg(test)]
     panel_requests: HashMap<String, PanelRequest>,
     /// The user's panel choices by installation.
+    #[cfg(test)]
     user_panels: HashMap<String, UserPanel>,
     /// The page size each Tab's controller last got, in CSS pixels.
+    #[cfg(test)]
     sent_pages: HashMap<String, (u32, u32)>,
     /// Tabs being reloaded onto a new generation: until the reload is sent,
     /// the old page's calls are not run against the new backend.
     reconnecting: std::collections::HashSet<String>,
     /// Tabs handed out for reloading after their App updated, until that
     /// reconnect ends: the next polls do not hand them out again.
+    #[cfg(test)]
     refreshing: std::collections::HashSet<String>,
 }
 
@@ -138,6 +151,7 @@ impl SessionViews {
             {
                 self.restoring.push((binding, 0));
             }
+            #[cfg(test)]
             self.called.remove(&target);
         }
         // Dropping senders cancels only the documents proved lost.
@@ -154,9 +168,12 @@ impl SessionViews {
                 .and_then(|(old, _)| old.logical_tab.clone());
         }
         self.registrations += 1;
-        self.called.remove(target);
-        self.panel_requests.remove(target);
-        self.unreloadable.remove(target);
+        #[cfg(test)]
+        {
+            self.called.remove(target);
+            self.panel_requests.remove(target);
+            self.unreloadable.remove(target);
+        }
         self.tabs
             .insert(target.to_owned(), (binding, self.registrations));
     }
@@ -165,6 +182,7 @@ impl SessionViews {
 /// A running view call: dropping its sender cancels it.
 struct InFlightCall {
     target: String,
+    #[cfg(test)]
     document: Option<String>,
     _cancel: tokio::sync::watch::Sender<()>,
 }
@@ -227,6 +245,7 @@ impl Drop for ViewCall {
 pub(crate) struct AppViews(
     Arc<Mutex<HashMap<String, SessionViews>>>,
     /// Sessions whose Room this kernel already swept for leftover views.
+    #[cfg(test)]
     Arc<Mutex<std::collections::HashSet<String>>>,
     /// View call numbers. Never reset: a session's entry can be removed and
     /// recreated while an old call still holds its number.
@@ -234,18 +253,29 @@ pub(crate) struct AppViews(
 );
 
 /// A failed reconnection is not retried sooner than this.
+#[cfg(test)]
 const RELOAD_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl AppViews {
+    fn next_call_number(&self) -> u64 {
+        #[cfg(test)]
+        let counter = &self.2;
+        #[cfg(not(test))]
+        let counter = &self.1;
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
     pub(crate) fn suspend_for_cold_start(&self, session: &str) {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(views) = sessions.get_mut(session) {
             views.suspend_targets(|_| true);
             views.open_tabs = 0;
+            #[cfg(test)]
             views.called.clear();
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn has_missing_targets(&self, session: &str, open: &[String], up_to: u64) -> bool {
         self.0
             .lock()
@@ -286,6 +316,7 @@ impl AppViews {
         views.browser_identity = Some((room_generation, browser_ids.to_vec()));
     }
 
+    #[cfg(test)]
     pub(crate) fn remember_logical_tab(
         &self,
         session: &str,
@@ -301,6 +332,7 @@ impl AppViews {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn cold_start_views(&self, session: &str) -> Vec<AppViewBinding> {
         self.0
             .lock()
@@ -317,6 +349,7 @@ impl AppViews {
 
     /// One restore per poll, rotating past failures so they cannot starve
     /// another view. Only admitted failures spend the three attempts.
+    #[cfg(test)]
     pub(crate) fn next_cold_start_attempt(&self, session: &str) -> Option<AppViewBinding> {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let views = sessions.get_mut(session)?;
@@ -327,6 +360,7 @@ impl AppViews {
         Some(binding)
     }
 
+    #[cfg(test)]
     pub(crate) fn fail_cold_start_view(&self, session: &str, binding: &AppViewBinding) {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(views) = sessions.get_mut(session) {
@@ -338,6 +372,7 @@ impl AppViews {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_cold_start_view(&self, session: &str, binding: &AppViewBinding) {
         if let Some(views) = self
             .0
@@ -381,6 +416,7 @@ impl AppViews {
     /// page. False while that reload is under way, or once the Tab is bound to
     /// this generation: a second reload would find the slice busy with the
     /// first, fail, and unbind the Tab the first one reconnected.
+    #[cfg(test)]
     pub(crate) fn claim_reconnect(
         &self,
         session: &str,
@@ -405,6 +441,7 @@ impl AppViews {
     }
 
     /// The reconnect's reload was sent (or failed): calls run again.
+    #[cfg(test)]
     pub(crate) fn finish_reconnect(&self, session: &str, target: &str) {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(views) = sessions.get_mut(session) {
@@ -414,6 +451,7 @@ impl AppViews {
 
     /// The Tab's binding and whether it is reconnecting, read together.
     /// The Room's open views, for the agent catalog.
+    #[cfg(test)]
     pub(crate) fn bound_views(&self, session: &str) -> Vec<(String, AppViewBinding)> {
         let sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(views) = sessions.get(session) else {
@@ -431,6 +469,7 @@ impl AppViews {
 
     /// The one queue agent actions on this view wait in, so two never run in
     /// the page at once. Queues of closed views are dropped here.
+    #[cfg(test)]
     pub(crate) fn agent_queue(
         &self,
         session: &str,
@@ -467,6 +506,7 @@ impl AppViews {
     /// loaded, so the Room can project its real title and URL.
     /// A call the old page makes while its Tab reconnects is not the reloaded
     /// page's first call.
+    #[cfg(test)]
     pub(crate) fn first_call(&self, session: &str, target: &str) -> bool {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let views = sessions.entry(session.to_owned()).or_default();
@@ -474,6 +514,7 @@ impl AppViews {
     }
 
     /// The Room could not be projected again after this Tab's first call.
+    #[cfg(test)]
     pub(crate) fn forget_call(&self, session: &str, target: &str) {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(views) = sessions.get_mut(session) {
@@ -484,6 +525,7 @@ impl AppViews {
     /// True once per session and kernel: App Tabs outlive a kernel restart in
     /// the Room browser, but their bindings do not; the caller resumes polling
     /// them once the session's Room slice is known.
+    #[cfg(test)]
     pub(crate) fn take_resume(&self, session: &str) -> bool {
         self.1
             .lock()
@@ -494,6 +536,7 @@ impl AppViews {
     /// Polls a session's Room for App Tabs this kernel did not open (left from
     /// before a restart); true when the caller must start the pump. The first
     /// poll reports how many are really open.
+    #[cfg(test)]
     pub(crate) fn begin_pumping(&self, session: &str) -> bool {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let views = sessions.entry(session.to_owned()).or_default();
@@ -507,12 +550,14 @@ impl AppViews {
         if let Some(views) = sessions.get_mut(session) {
             views.tabs.remove(target);
             views.unprojected.remove(target);
+            #[cfg(test)]
             views
                 .unreloadable
                 .insert(target.to_owned(), std::time::Instant::now());
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn reloadable(&self, session: &str, target: &str) -> bool {
         let sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         sessions.get(session).is_none_or(|views| {
@@ -563,6 +608,7 @@ impl AppViews {
     }
 
     /// Registration count to capture before a poll is sent.
+    #[cfg(test)]
     pub(crate) fn registrations(&self, session: &str) -> u64 {
         let sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         sessions.get(session).map_or(0, |views| views.registrations)
@@ -572,6 +618,7 @@ impl AppViews {
     /// crashed or lost on reconnect), so the pump can stop. Only Tabs
     /// registered before the poll (`up_to`) are judged: a view opened while the
     /// poll was in flight is not in its answer yet.
+    #[cfg(test)]
     pub(crate) fn retain_open(&self, session: &str, open_targets: &[String], up_to: u64) {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(views) = sessions.get_mut(session) {
@@ -594,6 +641,7 @@ impl AppViews {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_open_tabs(&self, session: &str, open: usize) {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(views) = sessions.get_mut(session) {
@@ -652,6 +700,7 @@ impl AppViews {
     /// Bound Tabs whose installation now runs a newer generation (`running`)
     /// than the one their page was built for. Each is handed out once, and
     /// not while it reconnects, until `finish_refresh`.
+    #[cfg(test)]
     pub(crate) fn take_outdated(
         &self,
         session: &str,
@@ -678,6 +727,7 @@ impl AppViews {
     }
 
     /// The reload an update asked for ended (sent, failed or not needed).
+    #[cfg(test)]
     pub(crate) fn finish_refresh(&self, session: &str, target: &str) {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(views) = sessions.get_mut(session) {
@@ -686,6 +736,7 @@ impl AppViews {
     }
 
     /// Bound Tabs: target → (installation, resolved panel layout).
+    #[cfg(test)]
     pub(crate) fn layouts(
         &self,
         session: &str,
@@ -717,6 +768,7 @@ impl AppViews {
     }
 
     /// The page asked for another panel placement; false for an unbound Tab.
+    #[cfg(test)]
     pub(crate) fn request_panel(&self, session: &str, target: &str, request: PanelRequest) -> bool {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(views) = sessions
@@ -731,6 +783,7 @@ impl AppViews {
 
     /// The user's choice for an App's panel in this session; returns the new
     /// choice, or None when no view of it is open.
+    #[cfg(test)]
     pub(crate) fn set_user_panel(
         &self,
         session: &str,
@@ -765,6 +818,7 @@ impl AppViews {
     }
 
     /// The page sizes that changed since each Tab's controller last got one.
+    #[cfg(test)]
     pub(crate) fn changed_pages(
         &self,
         session: &str,
@@ -787,6 +841,7 @@ impl AppViews {
     }
 
     /// A layout that did not reach the controller is sent again next time.
+    #[cfg(test)]
     pub(crate) fn forget_page(&self, session: &str, target: &str) {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(views) = sessions.get_mut(session) {
@@ -814,12 +869,15 @@ impl AppViews {
     ) -> ViewCall {
         let (cancel, cancelled) = tokio::sync::watch::channel(());
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let number = self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let number = self.next_call_number();
+        #[cfg(not(test))]
+        let _ = document;
         if let Some(views) = sessions.get_mut(session) {
             views.in_flight.insert(
                 number,
                 InFlightCall {
                     target: target.to_owned(),
+                    #[cfg(test)]
                     document,
                     _cancel: cancel,
                 },
@@ -841,7 +899,7 @@ impl AppViews {
         ViewCall {
             views: self.clone(),
             session: String::new(),
-            number: self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            number: self.next_call_number(),
             cancelled,
             run_fence: None,
             _detached: Some(keep),
@@ -851,6 +909,7 @@ impl AppViews {
     /// Cancels the calls whose Tab closed or whose document the Tab no
     /// longer shows (it reloaded or navigated); returns how many. `None`
     /// (an older controller) judges nothing on that account.
+    #[cfg(test)]
     pub(crate) fn cancel_gone_calls(
         &self,
         session: &str,
@@ -878,6 +937,7 @@ impl AppViews {
 /// Another Room command holds the slice's exclusive operation slot, or its
 /// admission queue timed out before dispatch. Neither ran the view operation,
 /// so retry without consuming the cold-restore failure budget.
+#[cfg(test)]
 pub(crate) fn slice_busy(error: &str) -> bool {
     error.contains("already has an active")
         || error.contains(crate::slice::ENVIRONMENT_USE_ADMISSION_EXPIRED)
@@ -887,6 +947,7 @@ pub(crate) fn slice_busy(error: &str) -> bool {
 /// may hold the slice briefly, so a busy refusal is retried every `pause`
 /// until `window` ends. False when it gave up: the caller un-marks the Tabs,
 /// so their next call tries again.
+#[cfg(test)]
 pub(crate) async fn reproject<F, Fut>(
     mut reconcile: F,
     window: std::time::Duration,

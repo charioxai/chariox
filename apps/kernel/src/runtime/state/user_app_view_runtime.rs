@@ -572,6 +572,7 @@ impl KernelRuntimeState {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn invoke_user_app_view_call(
         &self,

@@ -653,10 +653,12 @@ fn only_a_persons_connection_gives_a_prompt_an_origin() {
     let accepted: crate::local::LocalDaemonResponse = serde_json::from_value(json!({"PromptSubmitted": {"session_id": "room",
         "outcome": {"Started": {"prompt": {"id": "p", "target_agent_id": "a", "status": "Running", "created_at_ms": 0, "updated_at_ms": 0}}}}}))
     .unwrap();
-    let mut person = KernelCaller::default();
-    person.client_id = Some("relay-client-7".into());
-    person.user_id = Some(PERSON.into());
-    person.connection_class = Some(KernelConnectionClass::Terminal);
+    let person = KernelCaller {
+        client_id: Some("relay-client-7".into()),
+        user_id: Some(PERSON.into()),
+        connection_class: Some(KernelConnectionClass::Terminal),
+        ..KernelCaller::default()
+    };
     note(
         KernelCommandSource::RelayClient,
         &person,

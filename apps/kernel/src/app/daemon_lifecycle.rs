@@ -212,6 +212,7 @@ impl DaemonApp {
     }
 
     /// The kernel's lifecycle until `stop` (a signal for the real kernel); `started` sees its router once it exists.
+    #[cfg(test)]
     pub(crate) async fn run_until(
         self,
         listener: Option<TcpListener>,

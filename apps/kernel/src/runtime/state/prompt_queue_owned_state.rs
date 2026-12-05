@@ -553,6 +553,7 @@ impl KernelRuntimeOwnedState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn compare_and_mark_active_prompt_delivery_failure(
         &self,
         session_id: &str,

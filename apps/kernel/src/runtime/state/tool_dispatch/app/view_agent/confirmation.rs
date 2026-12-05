@@ -15,30 +15,8 @@ use crate::runtime::client_app_view_confirm::{
 };
 use crate::runtime::state::runtime_vault_unlock_state::CloseInteractionOnDrop;
 
-/// What a backend's preview may hold, so a card stays readable whatever the App answers.
-const PREVIEW_MAX_ROWS: usize = 12;
-const PREVIEW_MAX_LABEL_CHARS: usize = 48;
-const PREVIEW_MAX_VALUE_CHARS: usize = 400;
-/// How much of the exact input a card carries; the rest is counted, not cut silently.
-const INPUT_MAX_BYTES: usize = 4096;
 const CONFIRM: &str = "confirm";
 const CANCEL: &str = "cancel";
-
-/// The input the kernel will run, as the card states it for every client: sorted keys,
-/// pretty-printed and unmasked: the calling agent supplied it, Confirm runs it as is, and the
-/// person can only approve what they can read. Cut at a character boundary with the byte
-/// count of what is left out.
-pub(super) fn shown_input(input: &Value) -> String {
-    let text = serde_json::to_string_pretty(input).unwrap_or_default();
-    if text.len() <= INPUT_MAX_BYTES {
-        return text;
-    }
-    let mut end = INPUT_MAX_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n… {} more bytes", &text[..end], text.len() - end)
-}
 
 /// The rows a backend answered, within what a card shows: an object with only `rows`, at most
 /// twelve of `{label, value}` plain text with nothing else in them.

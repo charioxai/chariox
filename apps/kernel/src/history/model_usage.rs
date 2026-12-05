@@ -211,6 +211,7 @@ fn claude_prompt_delta(
 }
 
 impl OperationalHistoryStore {
+    #[cfg(test)]
     pub(crate) fn save_model_usage(
         &self,
         session_id: &str,
@@ -255,6 +256,7 @@ impl OperationalHistoryStore {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn save_claude_model_usage(
         &self,
         session_id: &str,

@@ -1385,7 +1385,7 @@ pub(crate) fn replace_program_for_test(children: &[u32]) {
         .map(crate::runtime::process_resources::PendingHandover::leader)
         .collect();
     for pid in children.iter().filter(|pid| !kept.contains(pid)) {
-        end_child(*pid);
+        let _ = end_child(*pid);
     }
     let body = serde_json::to_vec(&handover).expect("the handover is written");
     crate::runtime::process_resources::exec_for_test();

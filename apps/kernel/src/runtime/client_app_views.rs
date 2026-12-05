@@ -142,14 +142,6 @@ impl Default for ClientAppViews {
 }
 
 impl ClientAppViews {
-    pub(crate) fn new(
-        views: AppViews,
-        user_views: UserAppViews,
-        vault: ClientAppViewVaultRegistry,
-    ) -> Self {
-        Self::default().with_vault_views(views, user_views, vault)
-    }
-
     pub(crate) fn with_vault_views(
         mut self,
         views: AppViews,
@@ -164,6 +156,7 @@ impl ClientAppViews {
 
     /// Opens the durable migration-exempt handoff store beside the kernel DB.
     /// Never silently falls back to volatile in-memory storage on failure.
+    #[cfg(test)]
     pub(crate) fn open_durable(db_path: &Path) -> Self {
         Self::open_durable_with_notifier(db_path, None)
     }

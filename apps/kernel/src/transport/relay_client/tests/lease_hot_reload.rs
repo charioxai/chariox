@@ -63,7 +63,7 @@ async fn worker_lease_view(
     crate::agent::AgentInstance,
 ) {
     let mut app = worker.app.lock().await;
-    let mut runtime = RemoteLeaseRuntime::new(&mut app);
+    let runtime = RemoteLeaseRuntime::new(&mut app);
     let lease_count = runtime.execution_lease_count();
     let leased = runtime
         .leased_agent_snapshot_for_test(leased_agent_id)

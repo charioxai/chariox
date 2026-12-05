@@ -423,6 +423,7 @@ async fn resolve_stun_hosts(stun_urls: &[String]) -> Vec<SocketAddr> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_dialer(
     mut rtc: Rtc,
     channel_id: ChannelId,
@@ -470,14 +471,13 @@ async fn drive_dialer(
         reader_tasks.push(tokio::spawn(async move {
             let mut buf = vec![0_u8; MAX_DATAGRAM];
             while let Ok((len, src)) = sock.recv_from(&mut buf).await {
-                if src == server {
-                    if tx
+                if src == server
+                    && tx
                         .send((buf[..len].to_vec(), src, relayed, true))
                         .await
                         .is_err()
-                    {
-                        break;
-                    }
+                {
+                    break;
                 }
             }
         }));
@@ -1025,7 +1025,7 @@ mod tests {
             tracker.record_outbound(relayed, &[0x00, 0x01, 0x00, 0x00]),
             None
         );
-        assert_eq!(tracker.current_state().uses_turn, false);
+        assert!(!tracker.current_state().uses_turn);
 
         // Nominated DTLS handshake (first byte 0x16 = 22) emitted via TURN relay.
         assert_eq!(tracker.record_outbound(relayed, &[0x16, 0xfe, 0xfd]), None);
@@ -1047,7 +1047,7 @@ mod tests {
         );
         // STUN keepalive on old relayed candidate does NOT overwrite nominated host pair.
         assert_eq!(tracker.record_outbound(relayed, &[0x00, 0x01]), None);
-        assert_eq!(tracker.current_state().uses_turn, false);
+        assert!(!tracker.current_state().uses_turn);
 
         // ICE falls back to TURN relay -> emits TURN path with exact allocation expiry.
         assert_eq!(
@@ -1203,8 +1203,8 @@ mod tests {
             .connect(&answer_sdp)
             .await
             .expect("host WebRTC channel must open");
-        assert_eq!(
-            handle.initial_path.uses_turn, false,
+        assert!(
+            !handle.initial_path.uses_turn,
             "host-nominated WebRTC channel must NOT report uses_turn even when TURN is allocated"
         );
         assert_eq!(handle.initial_path.turn_expires_at_ms, None);

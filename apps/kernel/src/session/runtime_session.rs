@@ -1249,6 +1249,7 @@ impl RuntimeSession {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn notification_errors(&self) -> &[AgentSubscriptionError] {
         &self.notification_errors
     }

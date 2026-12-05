@@ -293,6 +293,7 @@ impl SessionService {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn set_room_environment_app_tabs(
         &mut self,
         session_id: &str,

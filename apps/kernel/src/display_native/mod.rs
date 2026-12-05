@@ -24,28 +24,6 @@ pub fn probe_codec() -> Result<(), String> {
     }
     Ok(())
 }
-/// `--display-native-codec-probe`: loads the codec in a child of this same kernel (`--display-native-codec-load`) with
-/// the browser worker's environment and stops it at its deadline; returns the exit status for the probe's caller.
-pub fn probe_codec_bounded() -> i32 {
-    use crate::runtime::browser_controller_process::native_codec::{
-        run_native_codec_probe, NATIVE_CODEC_PROBE_DEADLINE,
-    };
-    use std::io::Write as _;
-    let executable = match std::env::current_exe() {
-        Ok(executable) => executable,
-        Err(error) => {
-            eprintln!("MD-DISPLAY: native codec probe could not run: {error}");
-            return 1;
-        }
-    };
-    let mut load = std::process::Command::new(executable);
-    load.arg("--display-native-codec-load");
-    let (status, stdout, stderr) =
-        run_native_codec_probe(load, std::env::vars_os(), NATIVE_CODEC_PROBE_DEADLINE);
-    let _ = std::io::stdout().write_all(&stdout);
-    let _ = std::io::stderr().write_all(&stderr);
-    status
-}
 pub fn inventory() -> Result<(), String> {
     worker::inventory()
 }

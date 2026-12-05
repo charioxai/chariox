@@ -107,30 +107,6 @@ fn taken(captured: &Captured) -> (Zeroizing<Vec<u8>>, bool) {
     )
 }
 
-#[cfg(target_os = "linux")]
-fn cgroup_vanished_before_exec(
-    exit: &KernelCommandExit,
-    stdout: &[u8],
-    stderr: &[u8],
-    cgroup_path: Option<&Path>,
-) -> bool {
-    let Some(path) = cgroup_path else {
-        return false;
-    };
-    *exit
-        == KernelCommandExit::Exited(
-            crate::runtime::process_resources::RESOURCE_GROUP_UNAVAILABLE_EXIT,
-        )
-        && stdout.is_empty()
-        && std::str::from_utf8(stderr).is_ok_and(|text| {
-            text.contains(crate::runtime::process_resources::RESOURCE_GROUP_UNAVAILABLE_NOTICE)
-        })
-        // Checked while `ProcessDomain` still owns the cgroup: if a real
-        // command happened to print the same notice and exit 125, its cgroup
-        // directory still exists and we must not re-run it.
-        && !path.is_dir()
-}
-
 impl KernelRuntimeState {
     /// Blocking: call from a blocking task. The caller has already checked
     /// the run and its authority; this owns launch, timeout and settlement.

@@ -562,6 +562,7 @@ impl SessionStateStore {
             .room_environment_cancel_app_recovery_focus(session_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn set_room_environment_app_tabs(
         &self,
         session_id: &str,

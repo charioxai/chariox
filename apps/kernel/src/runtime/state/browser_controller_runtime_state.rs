@@ -494,6 +494,7 @@ impl KernelRuntimeState {
 
     /// Recovery activation fulfills the retained intent; it is not a new
     /// user/agent Tab choice. Use the same binding, route and receipt checks.
+    #[cfg(test)]
     pub(crate) async fn restore_browser_environment_tab_focus(
         &self,
         session_id: &str,

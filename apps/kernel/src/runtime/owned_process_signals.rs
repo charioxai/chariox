@@ -1,7 +1,9 @@
 //! Signals require a retained PID/start witness, including every group member.
 #[cfg(target_os = "macos")]
 use crate::runtime::bounded_process::BoundedCommandExt as _;
-use std::{collections::BTreeMap, io, process::Child};
+#[cfg(test)]
+use std::process::Child;
+use std::{collections::BTreeMap, io};
 
 #[derive(Clone, Debug)]
 struct ProcessIdentity {
@@ -20,6 +22,7 @@ pub(crate) struct OwnedProcessSignals {
     owned: BTreeMap<u32, String>,
     claim: Claim,
     /// Set once retirement has stopped anything: from then on no member is handed off.
+    #[cfg(test)]
     retiring: bool,
 }
 
@@ -71,6 +74,7 @@ impl ProcessWitness {
                 marker: self.marker,
                 unmarked: Default::default(),
             },
+            #[cfg(test)]
             retiring: false,
         }
     }
@@ -97,17 +101,12 @@ impl OwnedProcessSignals {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn for_child(child: &Child) -> io::Result<Self> {
         Self::capture(child, false, None)
     }
 
-    /// Only for a child launched with a successful setsid pre_exec hook.
-    /// Retain that launch witness even after macOS clears the exited leader's session flag.
-    pub(crate) fn for_session_child(child: &Child) -> io::Result<Self> {
-        Self::capture(child, true, None)
-    }
-
-    /// `for_session_child` for a child launched with `claim` in `CLAIM_VARIABLE`.
+    /// Captures a child launched in its own session with `claim` in `CLAIM_VARIABLE`.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn for_claimed_session_child(child: &Child, claim: &str) -> io::Result<Self> {
         Self::capture(child, true, Some(claim))
@@ -116,14 +115,6 @@ impl OwnedProcessSignals {
     /// A process this kernel did not just spawn (an orphan found by scanning).
     /// Its identity is only as good as the moment of this snapshot.
     pub(crate) fn for_pid(pid: u32) -> io::Result<Self> {
-        Self::capture_pid(pid, false, None)
-    }
-
-    /// The retained PTY child reserves this PID until its manager reaps it.
-    pub(crate) fn for_pty_child(child: &dyn portable_pty::Child) -> io::Result<Self> {
-        let pid = child
-            .process_id()
-            .ok_or_else(|| io::Error::other("PTY child PID unavailable"))?;
         Self::capture_pid(pid, false, None)
     }
 
@@ -140,27 +131,13 @@ impl OwnedProcessSignals {
         }))
     }
 
+    #[cfg(test)]
     fn capture(
         child: &Child,
         launched_exclusive_session: bool,
         claim: Option<&str>,
     ) -> io::Result<Self> {
         Self::capture_pid(child.id(), launched_exclusive_session, claim)
-    }
-
-    /// The caller launched this async child with a successful setsid hook and `claim` in
-    /// `CLAIM_VARIABLE`.
-    pub(crate) fn for_claimed_tokio_session_child(
-        child: &tokio::process::Child,
-        claim: &str,
-    ) -> io::Result<Self> {
-        Self::capture_pid(
-            child
-                .id()
-                .ok_or_else(|| io::Error::other("child already reaped"))?,
-            true,
-            Some(claim),
-        )
     }
 
     fn capture_pid(
@@ -196,6 +173,7 @@ impl OwnedProcessSignals {
                 marker: claim.map(|claim| format!("{CLAIM_VARIABLE}={claim}").into_bytes()),
                 unmarked: Default::default(),
             },
+            #[cfg(test)]
             retiring: false,
         };
         guard.refresh_from(&rows);
@@ -272,17 +250,7 @@ impl OwnedProcessSignals {
         }
     }
 
-    pub(crate) fn refresh(&mut self) -> io::Result<()> {
-        self.refresh_from(&snapshot()?);
-        Ok(())
-    }
-
-    /// After the resource domain transfers detached jobs to their agent, the
-    /// old provider must no longer signal those jobs through its saved witnesses.
-    pub(crate) fn release_detached_jobs(&mut self) -> io::Result<()> {
-        self.release_detached_from(&snapshot()?)
-    }
-
+    #[cfg(test)]
     fn release_detached_from(&mut self, rows: &[ProcessIdentity]) -> io::Result<()> {
         // A member retirement may have stopped stays its to end, even if it is orphaned since.
         if self.retiring {
@@ -360,21 +328,6 @@ impl OwnedProcessSignals {
         self.kill_owned_with(snapshot, send_process_signal)
     }
 
-    #[cfg(unix)]
-    pub(crate) fn signal_owned_processes(&mut self, signal: i32) -> io::Result<()> {
-        let rows = snapshot()?;
-        self.refresh_from(&rows);
-        for pid in self.parents_first(&rows) {
-            if let Some(row) = snapshot()?
-                .iter()
-                .find(|row| row.pid == pid && self.matches(row))
-            {
-                send_process_signal_with(row, signal)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Freezes the whole tree before ending any member: a waiting parent whose child is killed
     /// first would otherwise resume and run its next command before its own signal arrives.
     /// Frozen parents cannot resume, so descendants end first and the root, whose exit a caller
@@ -409,37 +362,10 @@ impl OwnedProcessSignals {
         Ok(())
     }
 
-    /// One attempt to end a retiring provider's tree that never waits: callers hold the
-    /// kernel's app lock and poll again. Ok(true): every member has exited (a zombie has).
-    /// Ok(false): not yet; every witness stays, and members already frozen stay frozen.
-    pub(crate) fn retire_owned_processes(&mut self) -> io::Result<bool> {
-        Ok(
-            self.retire_with(snapshot, send_process_signal, member_settled)?
-                && !self.has_running_owned_processes()?,
-        )
-    }
-
-    /// Teardown with nobody to poll again: keeps retiring through recoverable errors until the
-    /// tree has ended or `deadline` passes, then ends what is left of the retained tree
-    /// without the stop confirmation.
-    pub(crate) fn end_for_teardown(&mut self, deadline: std::time::Instant) {
-        if retry_until(|| self.retire_owned_processes(), deadline) {
-            return;
-        }
-        let unresolved = self.end_retained_with(member_state, send_process_signal);
-        if !unresolved.is_empty() {
-            // They carry this kernel's owner marker: the next kernel's dead-kernel sweep ends them.
-            crate::logging::warn_with_fields(
-                "daemon.provider",
-                "retiring provider processes left for the dead-kernel leftovers sweep",
-                serde_json::json!({ "root": self.root, "pids": unresolved }),
-            );
-        }
-    }
-
     /// The teardown deadline fallback, from the retained identities alone: each member is read
     /// by its own birth, and only one confirmed stopped is killed. A member still running gets
     /// SIGSTOP and, like one that cannot be read or signalled, is returned unresolved.
+    #[cfg(test)]
     fn end_retained_with(
         &self,
         mut state: impl FnMut(u32, &str) -> io::Result<Option<bool>>,
@@ -475,6 +401,7 @@ impl OwnedProcessSignals {
     /// birth and a following read admits no new member: a stopped tree cannot fork, so no child
     /// is missed. Stops just sent are read back once; Ok(false) when that read still finds a
     /// member running, and nothing was killed.
+    #[cfg(test)]
     fn retire_with(
         &mut self,
         mut inspect: impl FnMut() -> io::Result<Vec<ProcessIdentity>>,
@@ -528,7 +455,7 @@ impl OwnedProcessSignals {
         Ok(true)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", test))]
     pub(crate) fn pin_owned_processes_into(
         &mut self,
         handles: &mut OwnedProcessHandles,
@@ -601,27 +528,7 @@ impl OwnedProcessSignals {
         Ok(())
     }
 
-    /// The launched leader's PID and birth, for a record that outlives this kernel.
-    pub(crate) fn root_birth(&self) -> (u32, String) {
-        (
-            self.root,
-            self.owned.get(&self.root).cloned().unwrap_or_default(),
-        )
-    }
-
-    /// Ends what remains of a tree an earlier kernel launched in its own session with `claim`
-    /// in its environment. Ok(true): nothing of it is left. Ok(false): its members were just
-    /// signalled; ask again. An error means some member could not be inspected, so it may live.
-    pub(crate) fn end_claimed_tree(claim: &str, leader: Option<(u32, &str)>) -> io::Result<bool> {
-        Self::end_claimed_tree_with(
-            claim,
-            leader,
-            snapshot,
-            read_environment,
-            send_process_signal,
-        )
-    }
-
+    #[cfg(test)]
     fn end_claimed_tree_with(
         claim: &str,
         leader: Option<(u32, &str)>,
@@ -682,49 +589,11 @@ impl OwnedProcessSignals {
         guard.kill_owned_with(inspect, send)?;
         Ok(false)
     }
-
-    pub(crate) fn kill_child(&mut self) -> io::Result<bool> {
-        let rows = snapshot()?;
-        let Some(row) = rows.iter().find(|row| row.pid == self.root) else {
-            return Ok(false);
-        };
-        if !self.matches(row) {
-            return Err(io::Error::other("child PID was reused"));
-        }
-        send_process_signal(row, Signal::Kill)?;
-        Ok(true)
-    }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 #[derive(Default)]
 pub(crate) struct OwnedProcessHandles(BTreeMap<u32, std::os::fd::OwnedFd>);
-
-#[cfg(target_os = "linux")]
-impl OwnedProcessHandles {
-    pub(crate) fn signal(&self, signal: i32) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        for (pid, handle) in &self.0 {
-            if *pid <= 1 {
-                return Err(io::Error::other("reserved child signal target"));
-            }
-            send_handle_signal(handle.as_raw_fd(), signal)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn all_exited(&self) -> bool {
-        use std::os::fd::AsRawFd;
-        self.0.values().all(|handle| {
-            let mut fd = libc::pollfd {
-                fd: handle.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            unsafe { libc::poll(&mut fd, 1, 0) == 1 }
-        })
-    }
-}
 
 #[cfg(target_os = "linux")]
 fn pin_process(row: &ProcessIdentity) -> io::Result<Option<std::os::fd::OwnedFd>> {
@@ -1079,6 +948,7 @@ pub(crate) fn linux_ancestors() -> io::Result<std::collections::BTreeSet<u32>> {
 }
 
 /// Repeats `attempt` until it reports done or `deadline` passes; an error is retried too.
+#[cfg(test)]
 fn retry_until(
     mut attempt: impl FnMut() -> io::Result<bool>,
     deadline: std::time::Instant,
@@ -1092,93 +962,6 @@ fn retry_until(
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-}
-
-/// Whether every thread of `pid` is stopped or gone, so it cannot fork any more. A process
-/// that already exited counts as stopped.
-#[cfg(target_os = "linux")]
-fn tasks_stopped(pid: u32) -> io::Result<bool> {
-    let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
-        Ok(tasks) => tasks,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(error),
-    };
-    for task in tasks {
-        let stat = match std::fs::read(task?.path().join("stat")) {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        let state = stat
-            .iter()
-            .rposition(|byte| *byte == b')')
-            .and_then(|end| stat.get(end + 2));
-        if !matches!(state, Some(b'T' | b't' | b'Z' | b'X')) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Whether the member `row` read is stopped or gone, by its birth: a stopped member cannot
-/// fork, and a gone one never will.
-fn member_settled(row: &ProcessIdentity) -> io::Result<bool> {
-    Ok(member_state(row.pid, &row.start)?.unwrap_or(true))
-}
-
-/// A retained member read by its own birth, without a full inventory: None when it is gone
-/// (exited, a zombie, or its PID reused), else whether every thread has stopped.
-#[cfg(target_os = "linux")]
-fn member_state(pid: u32, start: &str) -> io::Result<Option<bool>> {
-    if witnessed_exit(start, witnessed_row(pid)?)? {
-        return Ok(None);
-    }
-    let stopped = tasks_stopped(pid)?;
-    // The PID may have been reused while its threads were read.
-    if witnessed_exit(start, witnessed_row(pid)?)? {
-        return Ok(None);
-    }
-    Ok(Some(stopped))
-}
-
-#[cfg(target_os = "macos")]
-fn member_state(pid: u32, start: &str) -> io::Result<Option<bool>> {
-    // Public Darwin proc.h process states.
-    const SSTOP: u32 = 4;
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of_val(&info) as i32;
-    // arg=1 includes zombie metadata.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid as i32,
-            libc::PROC_PIDTBSDINFO,
-            1,
-            (&mut info as *mut libc::proc_bsdinfo).cast(),
-            size,
-        )
-    };
-    if read != size {
-        let error = io::Error::last_os_error();
-        if read == 0 && error.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(None);
-        }
-        return Err(io::Error::other("member state unavailable"));
-    }
-    if format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec) != start
-        || info.pbi_status == SZOMB
-    {
-        return Ok(None);
-    }
-    Ok(Some(info.pbi_status == SSTOP))
-}
-
-/// Public Darwin proc.h zombie state.
-#[cfg(target_os = "macos")]
-const SZOMB: u32 = 5;
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn member_state(_: u32, _: &str) -> io::Result<Option<bool>> {
-    Err(io::Error::other("owned process inspection unsupported"))
 }
 
 /// A stopped process pinned to its recorded birth. Each orphan must carry its

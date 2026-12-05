@@ -40,7 +40,7 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
             || arg == "--display-native-windows"
     }) {
         if arg == "--display-native-codec-probe" {
-            std::process::exit(chariox_kernel::display_native::probe_codec_bounded());
+            std::process::exit(chariox_kernel::probe_native_display_codec_bounded());
         }
         let result = if arg == "--display-native-codec-load" {
             chariox_kernel::display_native::probe_codec()

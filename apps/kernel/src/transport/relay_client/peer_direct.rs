@@ -138,6 +138,7 @@ pub(super) const PEER_DEDUP_TTL: Duration = Duration::from_secs(300);
 pub(super) const PEER_DIRECT_REPLAY_WINDOW: Duration = Duration::from_secs(240);
 const PEER_DEDUP_MAX_ENTRIES: usize = 2048;
 
+#[allow(clippy::large_enum_variant)]
 enum PeerDedupEntry {
     InFlight(watch::Receiver<Option<RelayRequestOutcome>>),
     Completed {
@@ -242,6 +243,7 @@ impl PeerDirectManager {
             if let Err(denied) = check_auth().await {
                 return denied;
             }
+            #[allow(clippy::large_enum_variant)]
             enum Action {
                 Cached(RelayRequestOutcome),
                 Wait(watch::Receiver<Option<RelayRequestOutcome>>),
@@ -1114,14 +1116,13 @@ async fn run_peer_direct_responder(
         readers.push(tokio::spawn(async move {
             let mut buf = vec![0_u8; MAX_DATAGRAM];
             while let Ok((len, src)) = s.recv_from(&mut buf).await {
-                if src == server {
-                    if tx
+                if src == server
+                    && tx
                         .send((buf[..len].to_vec(), src, relayed, true))
                         .await
                         .is_err()
-                    {
-                        break;
-                    }
+                {
+                    break;
                 }
             }
         }));

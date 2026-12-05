@@ -631,6 +631,7 @@ impl PromptStateOwner {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compare_and_mark_active_prompt_delivery_failure(
         &self,
         session: &RuntimeSession,
@@ -1198,6 +1199,7 @@ impl PromptStateOwner {
         Some(completed)
     }
 
+    #[cfg(test)]
     pub(crate) fn cancel_active_prompt_only(
         &self,
         session: &RuntimeSession,
@@ -1616,35 +1618,6 @@ impl PromptStateOwner {
             });
         }
         Ok(active.clone())
-    }
-
-    pub(crate) fn finalize_active_prompt_cancellation(
-        &self,
-        session: &RuntimeSession,
-        agent_id: &str,
-    ) -> Option<PromptQueueItem> {
-        self.finalize_active_prompt_cancellation_if_matches(session, agent_id, None)
-    }
-
-    pub(crate) fn finalize_active_prompt_cancellation_if_matches(
-        &self,
-        session: &RuntimeSession,
-        agent_id: &str,
-        expected_prompt_id: Option<&str>,
-    ) -> Option<PromptQueueItem> {
-        let mut owner =
-            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = owner.ensure_agent_state(session, agent_id);
-        let active = state.active_prompt.as_ref()?;
-        if active.status() != PromptStatus::Cancelling
-            || expected_prompt_id.is_some_and(|expected| active.id() != expected)
-        {
-            return None;
-        }
-        let mut cancelled = state.take_active_prompt()?;
-        cancelled.set_status(PromptStatus::Cancelled);
-        Some(cancelled)
     }
 
     pub(crate) fn peek_next_queued_prompt(

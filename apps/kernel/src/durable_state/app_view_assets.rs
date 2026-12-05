@@ -12,6 +12,7 @@ pub(crate) enum AppViewAssetsError {
 }
 
 impl AppViewAssetsError {
+    #[cfg(test)]
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::NotFound => "App installation not found for this user. Use /app list to check the installation id.",
@@ -48,6 +49,7 @@ pub(crate) struct AppViewAssets {
 }
 
 impl DurableKernelStateStore {
+    #[cfg(test)]
     pub(crate) fn app_view_assets(
         &self,
         owner: &str,

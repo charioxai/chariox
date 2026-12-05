@@ -949,6 +949,7 @@ impl KernelRuntimeOwnedState {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_prompt_settlement(
         &self,
         session_id: &str,

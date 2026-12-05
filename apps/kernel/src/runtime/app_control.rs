@@ -76,6 +76,7 @@ pub(crate) struct AppControlService {
     user_views: super::user_app_views::UserAppViews,
     client_views: super::client_app_views::ClientAppViews,
     client_view_vault: super::client_app_view_vault::ClientAppViewVaultRegistry,
+    #[cfg(test)]
     vault_config: crate::config::UserCredentialVaultConfig,
     validation_pump: super::app_wake_pump::AppWakePump,
     /// Shown prompts: operation → (owner, the session showing it once known).
@@ -190,6 +191,7 @@ impl AppControlService {
             user_views,
             client_views,
             client_view_vault,
+            #[cfg(test)]
             vault_config,
             validation_pump: Default::default(),
             validation_prompts: Default::default(),
@@ -290,6 +292,7 @@ impl AppControlService {
         &self.client_view_vault
     }
 
+    #[cfg(test)]
     pub(crate) async fn client_view_request(
         &self,
         owner: &str,
