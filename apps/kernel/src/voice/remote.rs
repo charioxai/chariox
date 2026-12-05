@@ -45,6 +45,15 @@ impl CloudVoiceServices {
         }
     }
 
+    /// Creates an adapter with separate loopback URLs for OpenAI and ElevenLabs testing.
+    #[cfg(test)]
+    pub fn for_test_urls(openai_url: String, elevenlabs_url: String) -> Self {
+        Self {
+            openai_url,
+            elevenlabs_url,
+        }
+    }
+
     pub fn synthesize(
         &self,
         provider: VoiceProvider,
@@ -167,7 +176,7 @@ impl CloudVoiceServices {
                 false,
             ));
         }
-        if pcm.len() % 2 != 0 {
+        if !pcm.len().is_multiple_of(2) {
             pcm.pop();
         }
         if pcm.is_empty() {
