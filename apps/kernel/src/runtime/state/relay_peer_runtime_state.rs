@@ -1501,6 +1501,31 @@ impl KernelRuntimeState {
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
     ) -> Result<(), DaemonError> {
+        self.apply_remote_runtime_projection(authority, event, None)
+            .await
+            .map(drop)
+    }
+
+    /// The worker keeps a drained projection until the home acknowledges it. A kernel that has
+    /// begun to stop has interrupted its turns and would refuse the projection, so it leaves it
+    /// with the worker for its next program instead: false when it did, and nothing is to be
+    /// acknowledged.
+    pub(super) async fn project_drained_remote_runtime_projection(
+        &self,
+        authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
+        event: crate::transport::relay_peer::RelayPeerEvent,
+    ) -> Result<bool, DaemonError> {
+        let stopping = std::sync::Arc::clone(&self.owned.kernel_stopping);
+        self.apply_remote_runtime_projection(authority, event, Some(stopping))
+            .await
+    }
+
+    async fn apply_remote_runtime_projection(
+        &self,
+        authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
+        event: crate::transport::relay_peer::RelayPeerEvent,
+        kernel_stopping: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<bool, DaemonError> {
         let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
             home_session_id,
             home_agent_id,
@@ -1537,11 +1562,22 @@ impl KernelRuntimeState {
             .any(|chunk| crate::app::is_work_of_a_turn(&chunk.kind, &chunk.bytes));
         let outcome = self
             .with_app_side_effect_blocking(move |app| {
-                RemoteLeaseRuntime::new(app).project_remote_runtime_projection(authority, event)
+                // Read under the app lock the stop's cleanup takes, so the turns are still there.
+                if kernel_stopping
+                    .is_some_and(|stopping| stopping.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    return Ok(None);
+                }
+                RemoteLeaseRuntime::new(app)
+                    .project_remote_runtime_projection(authority, event)
+                    .map(Some)
             })
             .await?;
+        let Some(outcome) = outcome else {
+            return Ok(false);
+        };
         if !outcome.accepted {
-            return Ok(());
+            return Ok(true);
         }
         if let Some(leased_agent_id) = self
             .owned
@@ -1621,7 +1657,7 @@ impl KernelRuntimeState {
                 state,
             )?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn apply_remote_slice_provider_auth_observation(

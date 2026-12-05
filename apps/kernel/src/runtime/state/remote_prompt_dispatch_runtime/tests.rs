@@ -7000,6 +7000,92 @@ mod projection_acknowledgement {
         let app = DaemonApp::bootstrap(config).expect("the home restarts again");
         assert_eq!(worker_run(&app, &agent_id), None);
     }
+
+    // Row 832 (r8 live, 7b): the home's program is replaced while a drain reply is on its way.
+    // Its stop has interrupted the turn the reply belongs to, so the stopping program cannot
+    // apply it; acknowledging it anyway let the worker drop the turn's last output, and the next
+    // program settled the turn "without a text answer". The projection stays with the worker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopping_home_leaves_a_drained_projection_with_the_worker() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture = delivered_fixture(&relay_url, "ack-stop", "worker-run-ack").await;
+        let worker_id = fixture.worker_id.clone();
+        let worker_machine_id = fixture.worker_machine_id.clone();
+        let worker_public_key = fixture.worker_public_key.clone();
+        let worker_private_key = fixture.worker_private_key.clone();
+        let home_public_key = fixture.home_public_key.clone();
+        let reply = final_text(&fixture, "HRELOAD_PART");
+        let (asked, asked_rx) = tokio::sync::oneshot::channel();
+        let (answer, answer_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let request = receive_fake_worker_peer_request(
+                &listener,
+                &worker_id,
+                &worker_machine_id,
+                &worker_public_key,
+                &worker_private_key,
+                None,
+            )
+            .await;
+            let _ = asked.send(acknowledged(&request.request));
+            let _ = answer_rx.await;
+            send_fake_worker_peer_response(
+                request,
+                &worker_id,
+                &worker_private_key,
+                &home_public_key,
+                reply,
+            )
+            .await;
+        });
+
+        let drain = tokio::spawn({
+            let runtime = fixture.runtime.clone();
+            let (session_id, agent_id) = (fixture.session_id.clone(), fixture.agent_id.clone());
+            async move {
+                runtime
+                    .drain_remote_prompt_projection_once(&session_id, &agent_id)
+                    .await
+            }
+        });
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), asked_rx)
+            .await
+            .expect("the worker is asked for the projection")
+            .expect("the fake worker reports the drain");
+        assert_eq!(asked, 0, "nothing was acknowledged before");
+        // The home stops for its hot reload before the reply arrives.
+        fixture
+            .runtime
+            .shutdown_cleanup()
+            .await
+            .expect("the home stops");
+        let _ = answer.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), drain)
+            .await
+            .expect("the drain ends once the reply arrives");
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("the fake worker answers")
+            .expect("fake worker assertions should hold");
+
+        let acknowledged = fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .load_remote_projection_acknowledgement(&format!(
+                "{}:{}",
+                fixture.worker_id, fixture.leased_agent_id
+            ))
+            .expect("the acknowledgement reads");
+        assert_eq!(
+            acknowledged, 0,
+            "the stopping home acknowledged a projection it could not apply: the worker drops the \
+             turn's last output and the next program never gets it"
+        );
+    }
 }
 
 // A peer's cancel of a remote turn ends the task, not the agent: whichever remote path later

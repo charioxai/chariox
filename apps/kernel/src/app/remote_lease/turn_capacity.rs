@@ -14,12 +14,47 @@ use crate::transport::relay_peer::RemoteGitTurnContext;
 use super::prompt_lifecycle::join_hidden_context;
 use super::RemoteLeaseRuntime;
 
+// A hot reload hands the held turns over in their order, with the steers they took.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LeasedTurnWaitingForCapacity {
     leased_agent_id: String,
     dispatch: KernelPromptDispatch,
     /// Observed when the turn starts, so the git baseline excludes edits
     /// made by other turns while this one waited.
     git_context: Option<RemoteGitTurnContext>,
+    /// Handed over by the previous program: its provider run comes back with restart
+    /// recovery, and until then it holds its place in the queue.
+    waits_for_restart_recovery: bool,
+}
+
+/// A leased turn held for worker capacity, as restart recovery finds it.
+pub(crate) enum HeldTurnRecovery {
+    /// Handed over by the previous program: recovery gives it its provider run, once.
+    AwaitsItsRun,
+    /// It has its run and waits in its place.
+    Waiting,
+}
+
+impl LeasedTurnWaitingForCapacity {
+    pub(crate) fn leased_agent_id(&self) -> &str {
+        &self.leased_agent_id
+    }
+
+    fn is_turn(&self, session_id: &str, agent_id: &str, prompt_id: &str) -> bool {
+        self.dispatch.session_id == session_id
+            && self.dispatch.agent_id == agent_id
+            && self.dispatch.prompt_id == prompt_id
+    }
+
+    /// The turn as the next program takes it over.
+    pub(crate) fn for_hot_reload(&self) -> Self {
+        Self {
+            leased_agent_id: self.leased_agent_id.clone(),
+            dispatch: self.dispatch.clone(),
+            git_context: self.git_context.clone(),
+            waits_for_restart_recovery: true,
+        }
+    }
 }
 
 impl<'a> RemoteLeaseRuntime<'a> {
@@ -63,7 +98,53 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 leased_agent_id: leased_agent_id.to_string(),
                 dispatch,
                 git_context,
+                waits_for_restart_recovery: false,
             });
+    }
+
+    /// What restart recovery does for an accepted prompt that is a leased turn held for worker
+    /// capacity, on every pass: `None` for a prompt that is no such turn.
+    pub(crate) fn held_turn_recovery(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Option<HeldTurnRecovery> {
+        self.app
+            .leased_turns_waiting_for_capacity
+            .iter()
+            .find(|waiting| waiting.is_turn(session_id, agent_id, prompt_id))
+            .map(|waiting| {
+                if waiting.waits_for_restart_recovery {
+                    HeldTurnRecovery::AwaitsItsRun
+                } else {
+                    HeldTurnRecovery::Waiting
+                }
+            })
+    }
+
+    /// Restart recovery gave a handed-over held turn its provider run: the turn waits in its
+    /// place for capacity again.
+    pub(crate) fn resume_held_turn_after_restart(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        provider_run_id: &str,
+    ) {
+        if let Some(waiting) =
+            self.app
+                .leased_turns_waiting_for_capacity
+                .iter_mut()
+                .find(|waiting| {
+                    waiting.waits_for_restart_recovery
+                        && waiting.is_turn(session_id, agent_id, prompt_id)
+                })
+        {
+            waiting.dispatch.provider_run_id = provider_run_id.to_string();
+            waiting.waits_for_restart_recovery = false;
+        }
+        self.admit_leased_turns_waiting_for_capacity();
     }
 
     /// A steer for a turn that has not reached its provider yet is delivered
@@ -100,7 +181,9 @@ impl<'a> RemoteLeaseRuntime<'a> {
     }
 
     /// Starts held turns, oldest first, while running turns are below capacity.
-    /// Turns that settled while waiting, or whose agent is gone, are dropped.
+    /// Turns that settled while waiting, or whose agent is gone, are dropped. A
+    /// handed-over turn whose run restart recovery has not brought back yet keeps
+    /// its place, and the turns behind it wait for it.
     pub(crate) fn admit_leased_turns_waiting_for_capacity(&mut self) {
         for waiting in std::mem::take(&mut self.app.leased_turns_waiting_for_capacity) {
             if self.turn_is_still_held(&waiting) {
@@ -109,13 +192,18 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     .push_back(waiting);
             }
         }
-        while !self.app.leased_turns_waiting_for_capacity.is_empty()
+        while self
+            .app
+            .leased_turns_waiting_for_capacity
+            .front()
+            .is_some_and(|waiting| !waiting.waits_for_restart_recovery)
             && !self.running_turns_at_capacity()
         {
             let Some(LeasedTurnWaitingForCapacity {
                 leased_agent_id,
                 dispatch,
                 git_context,
+                ..
             }) = self.app.leased_turns_waiting_for_capacity.pop_front()
             else {
                 return;

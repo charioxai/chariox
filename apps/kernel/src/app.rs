@@ -15,6 +15,10 @@ mod restored_agent_names_tests;
 mod room_environment_durability_tests;
 pub(crate) use external_provider_session_discovery::find_external_provider_prompt_recovery_match;
 mod agent_move_backing;
+#[cfg(unix)]
+mod lease_handover;
+#[cfg(unix)]
+pub(crate) use lease_handover::LeaseHandover;
 mod external_provider_sessions;
 mod history_access;
 mod history_event_context;
@@ -166,7 +170,7 @@ pub(crate) use provider_processes::{
 };
 pub(crate) use provider_run_read::ProviderRunReadService;
 pub(crate) use remote_lease::{
-    DrainedLeasedProjection, LeaseCallerBinding, PreparedLeasedProviderRun,
+    DrainedLeasedProjection, HeldTurnRecovery, LeaseCallerBinding, PreparedLeasedProviderRun,
     RemoteCompletionHarvest, RemoteLeaseRuntime,
 };
 #[cfg(test)]
@@ -544,6 +548,8 @@ impl DaemonApp {
         app.restore_durable_state()?;
         app.enroll_existing_local_state()?;
         app.restore_agent_move_backings()?;
+        #[cfg(unix)]
+        app.restore_handed_over_leases();
         if app.config.kernel_runtime_role == crate::config::KernelRuntimeRole::RemoteLeaseWorker
             && app
                 .sessions
@@ -713,6 +719,9 @@ impl DaemonApp {
     }
 
     pub(crate) fn update_session_projection(&self, mut session: RuntimeSession) {
+        // The stored Room does not keep its agent list current; readers resolve a prompt's agent
+        // from the published Room.
+        session.set_agents(self.agents.get_session_agents(session.id()));
         session.project_room_interactions();
         session.set_sudo_windows(
             self.sudo_window_projection

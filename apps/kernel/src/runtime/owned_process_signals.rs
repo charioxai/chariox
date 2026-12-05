@@ -45,6 +45,11 @@ impl ProcessWitness {
         self
     }
 
+    /// Every process the witness names: the root and each member.
+    pub(crate) fn pids(&self) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(self.root).chain(self.owned.keys().copied())
+    }
+
     pub(crate) fn into_signals(self) -> OwnedProcessSignals {
         OwnedProcessSignals {
             root: self.root,
@@ -755,7 +760,34 @@ fn send_handle_signal(fd: std::os::fd::RawFd, signal: i32) -> io::Result<()> {
     }
 }
 
+/// Processes whose kill fails as a refused signal does (EPERM): one another user owns, as far as
+/// a test as root can have one.
+#[cfg(test)]
+static REFUSED_KILLS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+pub(crate) fn refuse_kill_for_tests(pid: u32, refuse: bool) {
+    let mut refused = REFUSED_KILLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if refuse {
+        refused.insert(pid);
+    } else {
+        refused.remove(&pid);
+    }
+}
+
 fn send_process_signal(row: &ProcessIdentity, signal: Signal) -> io::Result<()> {
+    #[cfg(test)]
+    if signal == Signal::Kill
+        && REFUSED_KILLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&row.pid)
+    {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
     #[cfg(unix)]
     {
         send_process_signal_with(

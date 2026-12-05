@@ -18,9 +18,14 @@ impl DaemonApp {
     }
 
     pub fn shutdown_cleanup(&mut self) -> Result<(), DaemonError> {
+        #[cfg(unix)]
+        if crate::hot_reload::handing_over() {
+            crate::hot_reload::hand_over_leases(self.lease_handovers());
+        }
+        // Hidden Rooms too: a leased agent's backing Room runs its turn like any other.
         let session_ids = self
             .sessions
-            .list_sessions()
+            .list_non_ended_sessions_including_hidden()
             .into_iter()
             .map(|session| session.id().to_string())
             .collect::<Vec<_>>();
@@ -79,7 +84,7 @@ impl DaemonApp {
     /// Clients attached before a hot reload resume their subscriptions on the
     /// same attachments, and their users keep their focus and grants.
     #[cfg(unix)]
-    fn adopt_handed_over_clients(&self) {
+    pub(crate) fn adopt_handed_over_clients(&self) {
         for attachment in crate::hot_reload::take_attachments() {
             let attachment_id = attachment.id().to_string();
             if let Err(error) = self

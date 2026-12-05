@@ -106,6 +106,8 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
     let local_jobs = parts(&mut document, "local_jobs", &mut unreadable, local_job_part);
     let admission = parts(&mut document, "admission", &mut unreadable, no_part);
     let agent_covered = covers(&mut document, &mut unreadable);
+    let leases = parts(&mut document, "leases", &mut unreadable, lease_part);
+    let retiring = parts(&mut document, "retiring", &mut unreadable, provider_part);
     // What is left is the document's own: descriptors and listeners.
     let mut handover: Handover = serde_json::from_value(document).map_err(|e| e.to_string())?;
     handover.user_domain = user_domain;
@@ -117,6 +119,8 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
     handover.local_jobs = local_jobs;
     handover.admission = admission;
     handover.agent_covered = agent_covered;
+    handover.leases = leases;
+    handover.retiring = retiring;
     Ok(ReadHandover {
         handover,
         unreadable,
@@ -216,6 +220,15 @@ fn number(value: &Value, path: &[&str]) -> Option<i64> {
 
 fn no_part(_: &Value) -> Salvaged {
     Salvaged::default()
+}
+
+fn lease_part(part: &Value) -> Salvaged {
+    Salvaged {
+        name: text(part, &["leased_agent", "id"])
+            .unwrap_or_default()
+            .to_string(),
+        ..Salvaged::default()
+    }
 }
 
 fn terminal_part(part: &Value) -> Salvaged {
@@ -366,9 +379,10 @@ pub(super) fn salvage_document(body: &[u8]) -> Vec<Unreadable> {
         return Vec::new();
     };
     const REASON: &str = "the handover document was refused as a whole";
-    let lists: [(&'static str, Salvage); 5] = [
+    let lists: [(&'static str, Salvage); 6] = [
         ("terminals", terminal_part),
         ("providers", provider_part),
+        ("retiring", provider_part),
         ("released_jobs", released_job_part),
         ("watched", watched_part),
         ("local_jobs", local_job_part),
