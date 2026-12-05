@@ -277,6 +277,9 @@ test("an owner gives, lists and ends a standing permission, 30 days unless told 
   await executeAppCommand(["standing", "grant", "github", "work", "o/r", "merge", "--days", "7"], client)
   await executeAppCommand(["standing", "grant", "github", "work", "o/r", "merge", "--never"], client)
   await executeAppCommand(["standing", "revoke", "github", "standing-1"], client)
+  const sendGrant = await executeAppCommand(["standing", "grant", "mail", "work", "*", "send_message"], client)
+  assert.equal(sendGrant.ok, true, "CLI standing grant accepts send_message")
+  assert.equal((sent[5]!.GrantAppStanding as Record<string, unknown>).class, "send_message")
   const days = (index: number) => Math.round(((sent[index]!.GrantAppStanding!.expires_at_ms as number) - before) / 86_400_000)
   assert.deepEqual([days(1), days(2)], [30, 7])
   assert.equal("expires_at_ms" in sent[3]!.GrantAppStanding!, false, "--never sends no expiry")
@@ -285,4 +288,38 @@ test("an owner gives, lists and ends a standing permission, 30 days unless told 
     ["grant", "github", "work", "o/r", "merge", "--forever"], ["revoke", "github"], ["list"]]) {
     assert.equal((await executeAppCommand(["standing", ...bad], { send: async () => ({}) })).ok, false, bad.join(" "))
   }
+})
+
+test("protocol 1032 App OAuth requests serialize cleanly without secrets", async () => {
+  const { startAppOAuthRequest, getAppOAuthStatusRequest, cancelAppOAuthRequest } = await import("./ipc-app-requests.js")
+  assert.deepEqual(
+    startAppOAuthRequest({
+      installationId: "inst-mail",
+      providerId: "google",
+      vaultCredentialId: "mail-gmail-oauth",
+      scopes: ["https://mail.google.com/"],
+      tcpEndpoints: [{ host: "imap.gmail.com", port: 993 }],
+      loginHint: "alice@gmail.com",
+      presentInSessionId: "room-1",
+      bindOnComplete: { account: "gmail-main", credential: "mail-account", allow: "write" },
+    }),
+    {
+      StartAppOAuth: {
+        installation_id: "inst-mail",
+        provider_id: "google",
+        vault_credential_id: "mail-gmail-oauth",
+        scopes: ["https://mail.google.com/"],
+        tcp_endpoints: [{ host: "imap.gmail.com", port: 993 }],
+        login_hint: "alice@gmail.com",
+        present_in_session_id: "room-1",
+        bind_on_complete: { account: "gmail-main", credential: "mail-account", allow: "write" },
+      },
+    },
+  )
+  assert.deepEqual(getAppOAuthStatusRequest("oauth-123"), {
+    GetAppOAuthStatus: { flow_id: "oauth-123" },
+  })
+  assert.deepEqual(cancelAppOAuthRequest("oauth-123"), {
+    CancelAppOAuth: { flow_id: "oauth-123" },
+  })
 })

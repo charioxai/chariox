@@ -99,6 +99,7 @@ mod app_file_pick_runtime;
 mod app_foreground_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_host_runtime;
+mod app_oauth_presentation;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_validation_pump_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -1584,6 +1585,24 @@ impl KernelRuntimeState {
             .set_skill_prompt_bridge(skills_dispatch::bridge(&runtime));
         runtime.owned.record_managed_activity_transition();
         runtime.recover_sudo_notices();
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let builtin_store = runtime.owned.durable_state_store.clone();
+                let builtin_control = runtime.app_control().clone();
+                let builtin_owner = runtime.owned.config_projection.local_owner_user_id();
+                let builtin_rt = handle.clone();
+                handle.spawn(async move {
+                    crate::runtime::builtin_apps::ensure_builtin_apps_installed(
+                        builtin_store,
+                        builtin_control,
+                        builtin_owner,
+                        builtin_rt,
+                    )
+                    .await;
+                });
+            }
+        }
         // Access grants are process-bound and never survive a kernel restart.
         runtime.retire_notification_grants_at_start();
         runtime

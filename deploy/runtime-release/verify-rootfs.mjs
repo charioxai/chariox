@@ -174,7 +174,7 @@ async function verifyBuilderAttestation(
     ["artifacts", "schemaVersion", "sourceCommit", "sourceTree", "target"],
     "builder attestation",
   )
-  // A release with the App artifact set attests its two App binaries after the runtime binaries,
+  // A release with the App artifact set attests its three App binaries after the runtime binaries,
   // and a release with bundled display codecs attests its pinned FFmpeg libraries and LGPL notices.
   const attestsAppBinaries = verifiedArtifactDigests.has("chariox-app-package")
   const codecNames = ["libavcodec.so.61", "libavutil.so.59", "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt"]
@@ -183,7 +183,7 @@ async function verifyBuilderAttestation(
     fail("release manifest contains an incomplete display codec artifact set")
   }
   const attestsDisplayCodecs = codecCount === codecNames.length
-  const expectedCount = 3 + (attestsAppBinaries ? 2 : 0) + (attestsDisplayCodecs ? codecNames.length : 0)
+  const expectedCount = 3 + (attestsAppBinaries ? 3 : 0) + (attestsDisplayCodecs ? codecNames.length : 0)
   if (
     attestation.schemaVersion !== 1 ||
     attestation.sourceCommit !== manifest.sourceCommit ||
@@ -204,6 +204,7 @@ async function verifyBuilderAttestation(
     ...(attestsAppBinaries ? [
       ["chariox-app-package", verifiedArtifactDigests.get("chariox-app-package")],
       ["chariox-app-wasm-worker", verifiedArtifactDigests.get("chariox-app-wasm-worker")],
+      ["chariox-app-node-worker", verifiedArtifactDigests.get("chariox-app-node-worker")],
     ] : []),
     ...(attestsDisplayCodecs ? codecNames.map((name) => [name, verifiedArtifactDigests.get(name)]) : []),
   ]

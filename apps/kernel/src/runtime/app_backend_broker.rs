@@ -17,6 +17,7 @@ use chariox_app_runtime::{
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "Preserve the existing broker operation signature and explicit context arguments"
@@ -32,6 +33,40 @@ pub(crate) fn broker(
     event_config: super::app_lifecycle::EventConfig,
     routing_host: super::app_event_routing_broker::RoutingHostSlot,
 ) -> Result<Arc<dyn Broker>, AppWorkerError> {
+    let tcp = super::app_tcp::TcpContext {
+        runtime: http.runtime.clone(),
+        vault: Arc::new(super::app_tcp::KernelTcpAccountVault(event_config.clone())),
+    };
+    broker_with_tcp(
+        store,
+        owner,
+        catalog,
+        admission,
+        process,
+        package,
+        http,
+        tcp,
+        event_config,
+        routing_host,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserve the existing broker operation signature and explicit context arguments"
+)]
+pub(crate) fn broker_with_tcp(
+    store: DurableKernelStateStore,
+    owner: String,
+    catalog: Arc<EventCatalog>,
+    admission: Arc<Semaphore>,
+    process: &WorkerProcess,
+    package: &impl VerifiedApp,
+    http: HttpContext,
+    tcp: super::app_tcp::TcpContext,
+    event_config: super::app_lifecycle::EventConfig,
+    routing_host: super::app_event_routing_broker::RoutingHostSlot,
+) -> Result<Arc<dyn Broker>, AppWorkerError> {
     Ok(Arc::new(build(
         store,
         owner,
@@ -40,6 +75,7 @@ pub(crate) fn broker(
         process,
         package,
         http,
+        tcp,
         event_config,
         routing_host,
     )?))
@@ -56,6 +92,7 @@ fn build(
     process: &WorkerProcess,
     package: &impl VerifiedApp,
     http: HttpContext,
+    tcp: super::app_tcp::TcpContext,
     event_config: super::app_lifecycle::EventConfig,
     routing_host: super::app_event_routing_broker::RoutingHostSlot,
 ) -> Result<BackendBroker, AppWorkerError> {
@@ -116,6 +153,15 @@ fn build(
             http,
         )
         .map_err(|_| AppWorkerError::Identity)?,
+        tcp: super::app_tcp::AppTcpBroker::new(
+            store.clone(),
+            owner.clone(),
+            catalog.installation_id().to_owned(),
+            package,
+            data.clone(),
+            tcp,
+        )
+        .map_err(|_| AppWorkerError::Identity)?,
         validation: super::app_validation_broker::AppValidationBroker::new(
             store.clone(),
             owner.clone(),
@@ -147,7 +193,16 @@ fn build(
             data.clone(),
             fence.clone(),
         ),
-        files: AppFilesBroker::new(store, owner, catalog, admission, data),
+        files: AppFilesBroker::new(
+            store.clone(),
+            owner.clone(),
+            catalog.clone(),
+            admission,
+            data,
+        ),
+        publish_store: store,
+        publish_owner: owner,
+        publish_installation: catalog.installation_id().to_owned(),
         fence,
     })
 }
@@ -160,10 +215,14 @@ struct BackendBroker {
     files: AppFilesBroker,
     file_grants: super::app_file_grant_broker::AppFileGrantBroker,
     http: AppHttpBroker,
+    tcp: super::app_tcp::AppTcpBroker,
     snapshots: super::app_snapshot_broker::AppSnapshotBroker,
     connections: super::app_connection_broker::AppConnectionBroker,
     routing: super::app_event_routing_broker::AppEventRoutingBroker,
     workspace: super::app_workspace_broker::AppWorkspaceBroker,
+    publish_store: DurableKernelStateStore,
+    publish_owner: String,
+    publish_installation: String,
     /// SDK writes share it; a quiescent snapshot holds it alone.
     fence: Arc<tokio::sync::RwLock<()>>,
 }
@@ -176,17 +235,29 @@ impl Broker for BackendBroker {
     }
     fn begin_draining(&self) {
         self.http.begin_draining();
+        self.tcp.begin_draining();
     }
     fn drain(&self) -> chariox_app_runtime::worker_peer::BrokerDrainFuture {
         let http = self.http.clone();
+        let tcp = self.tcp.clone();
         Box::pin(async move {
             http.drain().await;
+            tcp.drain().await;
         })
     }
     fn handle(&self, request: BrokerRequest) -> BrokerFuture {
         let delegate = self.clone();
         Box::pin(async move {
             match request.method.as_str() {
+                "events.publish" => {
+                    publish_outgoing_event(
+                        delegate.publish_store.clone(),
+                        delegate.publish_owner.clone(),
+                        delegate.publish_installation.clone(),
+                        request.params,
+                    )
+                    .await
+                }
                 name if name.starts_with("state.")
                     || name.starts_with("events.")
                     || name.starts_with("schedule.")
@@ -195,6 +266,9 @@ impl Broker for BackendBroker {
                     delegate.state.dispatch(request).await
                 }
                 name if name.starts_with("http.") => delegate.http.dispatch(request).await,
+                name if name.starts_with("tcp.") || name.starts_with("dns.") => {
+                    delegate.tcp.dispatch(request).await
+                }
                 "files.atomic_replace" => {
                     let _write = delegate.fence.read().await;
                     delegate.files.dispatch(request).await
@@ -230,6 +304,73 @@ impl Broker for BackendBroker {
     }
 }
 
+async fn publish_outgoing_event(
+    store: DurableKernelStateStore,
+    owner: String,
+    installation: String,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RemoteError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Params {
+        event_name: String,
+        event_version: u32,
+        occurrence_id: String,
+        occurred_at_ms: u64,
+        payload: serde_json::Value,
+    }
+    let params: Params = serde_json::from_value(params).map_err(|_| RemoteError {
+        code: "INVALID_ARGUMENT".into(),
+        message: "Invalid events.publish parameters".into(),
+        retryable: Some(false),
+    })?;
+    let valid_id = {
+        let mut parts = params.occurrence_id.split('.');
+        let p0 = parts.next();
+        let p1 = parts.next();
+        let p2 = parts.next();
+        p0 == Some("evt1")
+            && p1 == Some(params.occurred_at_ms.to_string().as_str())
+            && p2.is_some_and(|h| {
+                h.len() == 64
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            && parts.next().is_none()
+            && params.occurrence_id.len() <= 87
+    };
+    if !valid_id || params.event_name.is_empty() || params.event_version == 0 {
+        return Err(RemoteError {
+            code: "INVALID_ARGUMENT".into(),
+            message: "Invalid evt1 occurrenceId or eventName".into(),
+            retryable: Some(false),
+        });
+    }
+    let now_ms = crate::session::unix_epoch_ms();
+    let published = tokio::task::spawn_blocking(move || {
+        store.publish_outgoing_app_event(
+            &owner,
+            &installation,
+            &params.event_name,
+            &params.occurrence_id,
+            &params.payload,
+            now_ms,
+        )
+    })
+    .await
+    .map_err(|_| RemoteError {
+        code: "STORAGE_UNAVAILABLE".into(),
+        message: "Failed to publish outgoing App event".into(),
+        retryable: Some(true),
+    })?
+    .map_err(|error| RemoteError {
+        code: "STORAGE_UNAVAILABLE".into(),
+        message: error.to_string(),
+        retryable: Some(true),
+    })?;
+    Ok(serde_json::json!({ "published": published }))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
@@ -245,6 +386,10 @@ pub(crate) fn fixture_http(
     http: HttpContext,
     network: Arc<super::app_http::fixture::NetworkFixture>,
 ) -> Result<Arc<dyn Broker>, AppWorkerError> {
+    let tcp = super::app_tcp::TcpContext {
+        runtime: http.runtime.clone(),
+        vault: Arc::new(super::app_tcp::KernelTcpAccountVault(Default::default())),
+    };
     let broker = build(
         store,
         owner,
@@ -253,6 +398,7 @@ pub(crate) fn fixture_http(
         process,
         package,
         http,
+        tcp,
         Default::default(),
         Default::default(),
     )?;

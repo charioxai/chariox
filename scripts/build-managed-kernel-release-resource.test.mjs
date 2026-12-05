@@ -235,6 +235,7 @@ if [ "$1" = buildx ] && [ "$2" = build ]; then
   printf 'relay\\n' > "$destination/chariox-relay"
   printf 'app package\\n' > "$destination/chariox-app-package"
   printf 'app wasm worker\\n' > "$destination/chariox-app-wasm-worker"
+  printf 'app node worker\\n' > "$destination/chariox-app-node-worker"
   printf 'chariox CLI\\n' > "$destination/chariox"
   printf 'libavcodec\\n' > "$destination/libavcodec.so.61"
   printf 'libavutil\\n' > "$destination/libavutil.so.59"
@@ -578,7 +579,7 @@ test("managed release build requires a bounded, already-running Buildx builder b
   assert.deepEqual((await readdir(fixture.output)).sort(), [
     "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt",
     "build-attestation.json", "build-attestation.sig", "builder-public-key",
-    "chariox", "chariox-app-package", "chariox-app-wasm-worker",
+    "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "libavcodec.so.61", "libavutil.so.59",
   ])
@@ -677,7 +678,7 @@ test("a post-rename directory-sync failure retains a prepared barrier for safe r
   assert.deepEqual((await readdir(fixture.output)).sort(), [
     "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt",
     "build-attestation.json", "build-attestation.sig", "builder-public-key",
-    "chariox", "chariox-app-package", "chariox-app-wasm-worker",
+    "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "libavcodec.so.61", "libavutil.so.59",
   ])
@@ -864,7 +865,7 @@ test("managed release restart keeps the builder leased until the exact prior sou
   assert.deepEqual((await readdir(fixture.output)).sort(), [
     "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt",
     "build-attestation.json", "build-attestation.sig", "builder-public-key",
-    "chariox", "chariox-app-package", "chariox-app-wasm-worker",
+    "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "libavcodec.so.61", "libavutil.so.59",
   ])

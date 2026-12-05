@@ -20,6 +20,8 @@ pub(super) struct Context {
     #[cfg(test)]
     pub fixture: Option<start::FixturePlatform>,
     #[cfg(test)]
+    pub node_runtime: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    #[cfg(test)]
     pub start_checkpoint: Option<StartObserver>,
     #[cfg(test)]
     pub claim_checkpoint: Option<Arc<dyn Fn() + Send + Sync>>,

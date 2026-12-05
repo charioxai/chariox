@@ -1,6 +1,23 @@
 // MP-08/MP-10: optional native Linux display worker. Build dependencies are
 // explicit; ordinary kernel builds and non-Linux platforms keep their paths.
 fn main() {
+    println!("cargo:rerun-if-env-changed=CHARIOX_SOURCE_COMMIT");
+    let source_commit = std::env::var("CHARIOX_SOURCE_COMMIT")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=CHARIOX_BUILD_SOURCE_COMMIT={source_commit}");
     for file in [
         "src/display_native/capture.c",
         "src/display_native/x11-runtime.h",

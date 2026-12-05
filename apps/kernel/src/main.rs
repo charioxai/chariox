@@ -83,7 +83,9 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
         }
         kernel_arguments::Command::SourceCommit => {
             // Set by the farm's cargo-slot builds and the release bundle build; a live-drill record checks it against the PR head.
-            match option_env!("CHARIOX_SOURCE_COMMIT") {
+            match option_env!("CHARIOX_SOURCE_COMMIT")
+                .or_else(|| option_env!("CHARIOX_BUILD_SOURCE_COMMIT").filter(|s| *s != "unknown"))
+            {
                 Some(commit) => println!("{commit}"),
                 None => {
                     eprintln!("error: this binary has no recorded source commit; build it with CHARIOX_SOURCE_COMMIT=<commit>");

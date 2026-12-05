@@ -179,7 +179,7 @@ pub(super) fn register(
     if context.control.stopped() {
         return Err(LifecycleError::Stopped);
     }
-    let delegate = crate::runtime::app_backend_broker::broker(
+    let delegate = crate::runtime::app_backend_broker::broker_with_tcp(
         context.store.clone(),
         binding.owner_id().into(),
         events.clone(),
@@ -190,6 +190,12 @@ pub(super) fn register(
             limits: context.http_limits.clone(),
             runtime: context.runtime.clone(),
             vault: std::sync::Arc::new(crate::runtime::app_http::KernelAccountVault(
+                context.event_config.clone(),
+            )),
+        },
+        crate::runtime::app_tcp::TcpContext {
+            runtime: context.runtime.clone(),
+            vault: std::sync::Arc::new(crate::runtime::app_tcp::KernelTcpAccountVault(
                 context.event_config.clone(),
             )),
         },
@@ -246,7 +252,7 @@ fn spawn(
     release: VerifiedReleaseLease,
     migrate_from: Option<u32>,
 ) -> Result<PreparedProcess> {
-    if matches!(verified, VerifiedAppPackage::Wasm(_)) {
+    if let VerifiedAppPackage::Wasm(package) = verified {
         let committed = context
             .store
             .get_app_installation(binding.owner_id(), &binding.token().installation_id)
@@ -260,21 +266,63 @@ fn spawn(
             binding.token().generation,
         )
         .map_err(|_| LifecycleError::Preparation)?;
-        let runtime = chariox_app_runtime::worker_process::wasm::WasmRuntime::beside_kernel()
-            .map_err(|error| {
-                LifecycleError::Wasm(chariox_app_runtime::worker_process::wasm::aot_error_code(
-                    &error,
-                ))
-            })?;
-        let prepared = chariox_app_runtime::worker_process::PreparedWorker::prepare_wasm_update(
-            runtime,
-            release,
-            binding,
-            context.store.path(),
-            migrate_from,
-            committed,
-        )
-        .map_err(wasm_preparation_error)?;
+        let prepared = match &package.manifest().runtime {
+            chariox_app_package::v2::RuntimeV2::Wasm { .. } => {
+                let runtime =
+                    chariox_app_runtime::worker_process::wasm::WasmRuntime::beside_kernel()
+                        .map_err(|error| {
+                            LifecycleError::Wasm(
+                                chariox_app_runtime::worker_process::wasm::aot_error_code(&error),
+                            )
+                        })?;
+                chariox_app_runtime::worker_process::PreparedWorker::prepare_wasm_update(
+                    runtime,
+                    release,
+                    binding,
+                    context.store.path(),
+                    migrate_from,
+                    committed,
+                )
+                .map_err(wasm_preparation_error)?
+            }
+            chariox_app_package::v2::RuntimeV2::Node { .. } => {
+                let runtime = {
+                    #[cfg(test)]
+                    {
+                        match &context.node_runtime {
+                            Some((worker, node)) => {
+                                chariox_app_runtime::worker_process::node::NodeRuntime::open(
+                                    worker, node,
+                                )
+                            }
+                            None => {
+                                chariox_app_runtime::worker_process::node::NodeRuntime::beside_kernel(
+                                )
+                            }
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        chariox_app_runtime::worker_process::node::NodeRuntime::beside_kernel()
+                    }
+                }
+                .map_err(|error| {
+                    LifecycleError::Wasm(chariox_app_runtime::worker_process::wasm::aot_error_code(
+                        &error,
+                    ))
+                })?;
+                chariox_app_runtime::worker_process::PreparedWorker::prepare_node_update(
+                    runtime,
+                    release,
+                    binding,
+                    context.store.path(),
+                    migrate_from,
+                    committed,
+                    chariox_app_runtime::worker_process::WORKER_MEMORY_LIMIT_BYTES,
+                )
+                .map_err(wasm_preparation_error)?
+            }
+        };
         if context.control.stopped() {
             return Err(LifecycleError::Stopped);
         }

@@ -6,6 +6,10 @@ use crate::{
     Result, Ui,
 };
 
+pub const BROKER_CONTRACT_1_0: &str = "1.0.0";
+pub const BROKER_CONTRACT_1_1: &str = "1.1.0";
+pub const BROKER_CONTRACT_1_2: &str = "1.2.0";
+
 /// Kernel features a package needs. The kernel states the set it supports; a
 /// package whose set is not covered is refused with the missing names, never by
 /// a protocol number copied into the package.
@@ -13,6 +17,7 @@ use crate::{
 #[serde(rename_all = "kebab-case")]
 pub enum RequiredFeature {
     WasmComponent,
+    NodeV8,
     UiActions,
     AgentPanel,
     Connections,
@@ -20,20 +25,57 @@ pub enum RequiredFeature {
     CredentialedHttp,
     EventRouting,
     Workspace,
+    TcpTls,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuntimeEngineV2 {
     Wasm,
+    Node,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RuntimeV2 {
-    pub engine: RuntimeEngineV2,
-    /// The portable backend component inside `runtime/`. Never a `.cwasm`.
-    pub component: String,
+#[serde(tag = "engine", rename_all = "lowercase", deny_unknown_fields)]
+pub enum RuntimeV2 {
+    Wasm {
+        /// The portable backend component inside `runtime/`. Never a `.cwasm`.
+        component: String,
+    },
+    Node {
+        /// The backend entry module inside `runtime/` (`.mjs` or `.js`).
+        entry: String,
+    },
+}
+
+impl RuntimeV2 {
+    pub fn engine(&self) -> RuntimeEngineV2 {
+        match self {
+            Self::Wasm { .. } => RuntimeEngineV2::Wasm,
+            Self::Node { .. } => RuntimeEngineV2::Node,
+        }
+    }
+
+    pub fn entry_path(&self) -> &str {
+        match self {
+            Self::Wasm { component } => component,
+            Self::Node { entry } => entry,
+        }
+    }
+
+    pub fn wasm_component(&self) -> Option<&str> {
+        match self {
+            Self::Wasm { component } => Some(component),
+            Self::Node { .. } => None,
+        }
+    }
+
+    pub fn node_entry(&self) -> Option<&str> {
+        match self {
+            Self::Node { entry } => Some(entry),
+            Self::Wasm { .. } => None,
+        }
+    }
 }
 
 /// How the component was built. Informational: backend language is build
@@ -61,8 +103,12 @@ pub struct ManifestV2 {
     pub publisher: Publisher,
     pub app_contract_version: u32,
     pub resource_policy: String,
-    /// Exact world, for example `chariox:app/app@1.0.0`.
-    pub world: String,
+    /// Exact WIT world for `runtime.engine == "wasm"`, for example `chariox:app/app@1.0.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world: Option<String>,
+    /// Broker contract version (`"1.0.0"` or `"1.1.0"`) for `runtime.engine == "node"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_contract: Option<String>,
     /// Exactly the features the content below needs (see `derive_features`).
     pub required_features: Vec<RequiredFeature>,
     /// Only these signed tool names may be replayed once after instance loss.
@@ -84,7 +130,7 @@ pub struct ManifestV2 {
     pub ui_actions: Option<String>,
     #[serde(default)]
     pub capabilities: Capabilities,
-    /// Compiled migration components in the migration world.
+    /// Compiled migration components (WASM) or migration modules (Node).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrations: Option<Migrations>,
 }
@@ -93,7 +139,10 @@ impl ManifestV2 {
     /// The features this content needs; `requiredFeatures` must equal them so a
     /// package cannot understate what it uses.
     pub fn derive_features(&self) -> Vec<RequiredFeature> {
-        let mut features = vec![RequiredFeature::WasmComponent];
+        let mut features = vec![match self.runtime {
+            RuntimeV2::Wasm { .. } => RequiredFeature::WasmComponent,
+            RuntimeV2::Node { .. } => RequiredFeature::NodeV8,
+        }];
         features.extend(self.ui_actions.as_ref().map(|_| RequiredFeature::UiActions));
         features.extend(
             self.ui
@@ -122,6 +171,9 @@ impl ManifestV2 {
         }
         if self.capabilities.workspace.is_some() {
             features.push(RequiredFeature::Workspace);
+        }
+        if self.capabilities.tcp.is_some() {
+            features.push(RequiredFeature::TcpTls);
         }
         features.sort_unstable();
         features
@@ -158,28 +210,75 @@ impl ManifestV2 {
                 "idempotentTools must contain sorted, unique tool names",
             ));
         }
-        WorldId::parse(&self.world)?;
-        if (self.capabilities.event_routing.is_some() || self.capabilities.workspace.is_some())
-            && self.world != super::APP_WORLD_1_1
-        {
-            return Err(invalid(
-                "eventRouting and workspace need the App world chariox:app/app@1.1.0",
-            ));
+        let needs_1_1 =
+            self.capabilities.event_routing.is_some() || self.capabilities.workspace.is_some();
+        let needs_1_2 = self.capabilities.tcp.is_some();
+        match &self.runtime {
+            RuntimeV2::Wasm { component } => {
+                if self.broker_contract.is_some() {
+                    return Err(invalid("wasm runtime must not specify brokerContract"));
+                }
+                if needs_1_2 {
+                    return Err(invalid("tcp capability requires runtime.engine = \"node\""));
+                }
+                let world = self
+                    .world
+                    .as_deref()
+                    .ok_or_else(|| invalid("wasm runtime requires world"))?;
+                WorldId::parse(world)?;
+                if needs_1_1 && world != super::APP_WORLD_1_1 {
+                    return Err(invalid(
+                        "eventRouting and workspace need the App world chariox:app/app@1.1.0",
+                    ));
+                }
+                validate_path(component, limits)?;
+                if !component.starts_with("runtime/") || !component.ends_with(".wasm") {
+                    return Err(invalid(
+                        "runtime component must be a .wasm file inside runtime/",
+                    ));
+                }
+            }
+            RuntimeV2::Node { entry } => {
+                if self.world.is_some() {
+                    return Err(invalid("node runtime must not specify world"));
+                }
+                let contract = self
+                    .broker_contract
+                    .as_deref()
+                    .ok_or_else(|| invalid("node runtime requires brokerContract"))?;
+                if ![
+                    BROKER_CONTRACT_1_0,
+                    BROKER_CONTRACT_1_1,
+                    BROKER_CONTRACT_1_2,
+                ]
+                .contains(&contract)
+                {
+                    return Err(invalid("brokerContract must be 1.0.0, 1.1.0, or 1.2.0"));
+                }
+                if needs_1_2 && contract != BROKER_CONTRACT_1_2 {
+                    return Err(invalid("tcp capability needs brokerContract 1.2.0"));
+                }
+                if needs_1_1 && ![BROKER_CONTRACT_1_1, BROKER_CONTRACT_1_2].contains(&contract) {
+                    return Err(invalid(
+                        "eventRouting and workspace need brokerContract 1.1.0 or newer",
+                    ));
+                }
+                validate_path(entry, limits)?;
+                if !entry.starts_with("runtime/")
+                    || !(entry.ends_with(".mjs") || entry.ends_with(".js"))
+                {
+                    return Err(invalid(
+                        "runtime entry must be a .mjs or .js file inside runtime/",
+                    ));
+                }
+            }
         }
         if self.required_features != self.derive_features() {
             return Err(invalid(
                 "requiredFeatures must list exactly the features the package uses, sorted",
             ));
         }
-        validate_path(&self.runtime.component, limits)?;
         validate_path(&self.ui.entry, limits)?;
-        if !self.runtime.component.starts_with("runtime/")
-            || !self.runtime.component.ends_with(".wasm")
-        {
-            return Err(invalid(
-                "runtime component must be a .wasm file inside runtime/",
-            ));
-        }
         if !self.ui.entry.starts_with("ui/") || !self.ui.entry.ends_with(".html") {
             return Err(invalid("UI entry must be HTML inside ui/"));
         }
@@ -218,7 +317,16 @@ impl ManifestV2 {
         }
         self.capabilities.validate()?;
         if let Some(migrations) = &self.migrations {
-            migrations.validate(limits, |entry| entry.ends_with(".wasm"))?;
+            match self.runtime {
+                RuntimeV2::Wasm { .. } => {
+                    migrations.validate(limits, |entry| entry.ends_with(".wasm"))?;
+                }
+                RuntimeV2::Node { .. } => {
+                    migrations.validate(limits, |entry| {
+                        entry.ends_with(".mjs") || entry.ends_with(".js")
+                    })?;
+                }
+            }
         }
         Ok(())
     }
@@ -231,7 +339,7 @@ impl ManifestV2 {
     }
 
     pub(crate) fn required_paths(&self) -> Vec<&str> {
-        let mut paths = vec![self.runtime.component.as_str(), self.ui.entry.as_str()];
+        let mut paths = vec![self.runtime.entry_path(), self.ui.entry.as_str()];
         paths.extend(self.declaration_paths());
         paths.extend(self.icon.as_deref());
         if let Some(migrations) = &self.migrations {

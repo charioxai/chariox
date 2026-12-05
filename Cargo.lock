@@ -532,6 +532,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "chariox-app-node-worker"
+version = "0.1.0"
+dependencies = [
+ "chariox-app-package",
+ "chariox-app-runtime",
+ "ed25519-dalek",
+ "libc",
+ "rand 0.8.6",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
 name = "chariox-app-package"
 version = "0.1.0"
 dependencies = [

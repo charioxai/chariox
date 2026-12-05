@@ -1,0 +1,362 @@
+//! Verified Node.js LTS worker preparation. The worker enters OS containment
+//! (Linux Landlock + seccomp + cgroup v2; macOS Seatbelt + RSS watchdog)
+//! before executing any guest JavaScript.
+use super::{
+    node_config::{NodeLaunch, NodeMigration, NodeRuntimeIdentity},
+    record::PreparedLaunch,
+    wasm::{compile, domain::OwnedProcess, input_file, snapshot, storage, trusted_runtime},
+    PreparedWorker, ResourceDomain, WorkerError, WORKER_MEMORY_LIMIT_BYTES,
+};
+use crate::{
+    installation::StageTrustBinding,
+    private_fs::Dir,
+    release_store::{aot_cache::AotError, VerifiedReleaseLease},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::{CString, OsStr},
+    fs::File,
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+pub struct NodeRuntime {
+    executable: File,
+    #[cfg(target_os = "macos")]
+    copy: super::wasm::pinned::PrivateCopy,
+    node_binary: PathBuf,
+    identity: NodeRuntimeIdentity,
+}
+
+impl NodeRuntime {
+    /// Open and verify an installed `chariox-app-node-worker` binary together
+    /// with a pinned Node.js LTS executable.
+    pub fn open(program: &Path, node_binary: &Path) -> Result<Self, AotError> {
+        let directory = Dir::open_installed_parent(program.parent().ok_or(AotError::Runtime)?)
+            .map_err(|_| AotError::Runtime)?;
+        let mut installed = directory
+            .open_installed(program.file_name().ok_or(AotError::Runtime)?)
+            .map_err(|_| AotError::Runtime)?;
+        let metadata = installed.metadata()?;
+        if !metadata.is_file()
+            || !trusted_runtime(metadata.uid(), metadata.mode(), unsafe { libc::geteuid() })
+        {
+            return Err(AotError::Runtime);
+        }
+        let canonical_node = std::fs::canonicalize(node_binary).map_err(|_| AotError::Runtime)?;
+        let node_meta = std::fs::metadata(&canonical_node).map_err(|_| AotError::Runtime)?;
+        if !node_meta.is_file() || node_meta.mode() & 0o111 == 0 {
+            return Err(AotError::Runtime);
+        }
+        let expected_node_sha = sha256_file(&canonical_node)?;
+
+        #[cfg(target_os = "linux")]
+        let (executable, build) = {
+            let mut hash = Sha256::new();
+            let mut buffer = [0; 64 * 1024];
+            loop {
+                let size = installed.read(&mut buffer)?;
+                if size == 0 {
+                    break;
+                }
+                hash.update(&buffer[..size]);
+            }
+            (installed, format!("sha256:{:x}", hash.finalize()))
+        };
+        #[cfg(target_os = "macos")]
+        let (executable, copy, build) =
+            super::wasm::pinned::PrivateCopy::create(&mut installed, &std::env::temp_dir())?;
+        #[cfg(target_os = "linux")]
+        let verified = executable_path(std::os::fd::AsRawFd::as_raw_fd(&executable));
+        #[cfg(target_os = "macos")]
+        let verified = copy.path(&executable)?;
+
+        let node_arg = canonical_node.to_str().ok_or(AotError::Runtime)?;
+        let output = compile::run(&verified, &["identity", "--node", node_arg], &[], 16 * 1024)?;
+        let identity: NodeRuntimeIdentity =
+            serde_json::from_slice(&output).map_err(|_| AotError::Incompatible)?;
+        if identity.worker_build != build || identity.node_sha256 != expected_node_sha {
+            return Err(AotError::Integrity);
+        }
+        Ok(Self {
+            executable,
+            #[cfg(target_os = "macos")]
+            copy,
+            node_binary: canonical_node,
+            identity,
+        })
+    }
+
+    /// Open `chariox-app-node-worker` beside the kernel executable, using a
+    /// pinned `node` binary beside it (or `CHARIOX_NODE_BIN` when configured).
+    pub fn beside_kernel() -> Result<Self, AotError> {
+        let kernel = std::env::current_exe()?;
+        let parent = kernel.parent().ok_or(AotError::Incompatible)?;
+        let worker = parent.join("chariox-app-node-worker");
+        let node = std::env::var_os("CHARIOX_NODE_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| parent.join("node"));
+        Self::open(&worker, &node)
+    }
+
+    pub fn identity(&self) -> &NodeRuntimeIdentity {
+        &self.identity
+    }
+
+    pub fn node_binary(&self) -> &Path {
+        &self.node_binary
+    }
+
+    fn program(&self, descriptor: i32) -> Result<PathBuf, AotError> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(executable_path(descriptor))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = descriptor;
+            self.copy.path(&self.executable)
+        }
+    }
+}
+
+struct NodeDomain {
+    descriptors: [File; 2],
+    data: Dir,
+    _runtime: NodeRuntime,
+    _release: VerifiedReleaseLease,
+    process: OwnedProcess,
+}
+
+impl ResourceDomain for NodeDomain {
+    fn private_data_directory(&self) -> Result<File, WorkerError> {
+        self.data.0.try_clone().map_err(|_| WorkerError::Io)
+    }
+    fn setup_descriptors(&self) -> &[File] {
+        &self.descriptors
+    }
+    fn verify_before_continue(&mut self, pid: libc::pid_t) -> Result<(), WorkerError> {
+        self.process.verify(pid)
+    }
+    fn terminate(&mut self, pid: libc::pid_t) {
+        self.process.terminate(pid);
+    }
+    fn reap_domain_blocking(&mut self) {}
+}
+
+impl PreparedWorker {
+    /// Prepare a contained Node.js LTS worker from an installation-derived
+    /// manifest/identity and a verified release lease.
+    pub fn prepare_node(
+        runtime: NodeRuntime,
+        release: VerifiedReleaseLease,
+        binding: &StageTrustBinding,
+        database: &Path,
+    ) -> Result<Self, WorkerError> {
+        Self::prepare_node_update(
+            runtime,
+            release,
+            binding,
+            database,
+            None,
+            Some(binding.token().generation),
+            WORKER_MEMORY_LIMIT_BYTES,
+        )
+    }
+
+    /// Prepare a contained Node.js LTS worker with explicit update/migration
+    /// parameters and memory ceiling.
+    pub fn prepare_node_update(
+        runtime: NodeRuntime,
+        release: VerifiedReleaseLease,
+        binding: &StageTrustBinding,
+        database: &Path,
+        migrate_from: Option<u32>,
+        committed: Option<u64>,
+        memory_limit_bytes: u64,
+    ) -> Result<Self, WorkerError> {
+        if release.package_digest() != binding.package_digest() {
+            return Err(WorkerError::Identity);
+        }
+        let manifest = release
+            .manifest()
+            .wasm()
+            .ok_or(WorkerError::Preparation)?
+            .clone();
+        if manifest.runtime.node_entry().is_none() {
+            return Err(WorkerError::Preparation);
+        }
+        let (_entry_path, entry_digest) = release
+            .verify_node_entry()
+            .map_err(|_| WorkerError::Preparation)?;
+        let mut migrations = Vec::new();
+        if let Some(start) = migrate_from {
+            let mut from = start;
+            for step in manifest
+                .migrations
+                .iter()
+                .flat_map(|m| &m.steps)
+                .filter(|s| s.from >= start)
+            {
+                if step.from != from {
+                    return Err(WorkerError::Preparation);
+                }
+                let digest = release
+                    .verify_node_migration(&step.entry)
+                    .map_err(|_| WorkerError::Preparation)?;
+                migrations.push(NodeMigration {
+                    from: step.from,
+                    to: step.to,
+                    entry: step.entry.clone(),
+                    digest,
+                });
+                from = step.to;
+            }
+            if migrations.is_empty() {
+                return Err(WorkerError::Preparation);
+            }
+        }
+        let generation = binding.token().generation.to_string();
+        let installation = binding.token().installation_id.clone();
+        let release_digest = release.package_digest().to_owned();
+        let root_path = storage::root(database)?;
+        let root = Dir::open_or_create_private_child(
+            root_path.parent().ok_or(WorkerError::Preparation)?,
+            root_path.file_name().ok_or(WorkerError::Preparation)?,
+        )
+        .map_err(|_| WorkerError::Preparation)?;
+        let data_name = storage::installation(&installation);
+        let installation_root = match root.create_child(OsStr::new(&data_name)) {
+            Ok(data) => data,
+            Err(crate::private_fs::FsError::Io(error))
+                if error.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                root.child(OsStr::new(&data_name))
+                    .map_err(|_| WorkerError::Preparation)?
+            }
+            Err(_) => return Err(WorkerError::Preparation),
+        };
+        let metadata = installation_root
+            .0
+            .metadata()
+            .map_err(|_| WorkerError::Preparation)?;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != 0o700 {
+            return Err(WorkerError::Preparation);
+        }
+        let child = |name: &str| match installation_root.create_child(OsStr::new(name)) {
+            Ok(dir) => Ok(dir),
+            Err(crate::private_fs::FsError::Io(error))
+                if error.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                installation_root.child(OsStr::new(name))
+            }
+            Err(error) => Err(error),
+        };
+        let data = child("data").map_err(|_| WorkerError::Preparation)?;
+        let tmp = child("tmp").map_err(|_| WorkerError::Preparation)?;
+        for dir in [&data, &tmp] {
+            let metadata = dir.0.metadata().map_err(|_| WorkerError::Preparation)?;
+            if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != 0o700 {
+                return Err(WorkerError::Preparation);
+            }
+            dir.sync().map_err(|_| WorkerError::Preparation)?;
+        }
+        installation_root
+            .sync()
+            .map_err(|_| WorkerError::Preparation)?;
+        let installation_path = root_path.join(&data_name);
+        let release_root = release
+            .payload_path()
+            .to_str()
+            .ok_or(WorkerError::Preparation)?
+            .to_owned();
+        let node_binary = runtime
+            .node_binary
+            .to_str()
+            .ok_or(WorkerError::Preparation)?
+            .to_owned();
+        let launch = NodeLaunch {
+            generation: generation.clone(),
+            installation_id: installation.clone(),
+            release_digest: release_digest.clone(),
+            manifest,
+            release_root,
+            entry_digest,
+            installation_root: Some(
+                installation_path
+                    .to_str()
+                    .ok_or(WorkerError::Preparation)?
+                    .into(),
+            ),
+            node_binary,
+            memory_limit_bytes: memory_limit_bytes
+                .clamp(32 * 1024 * 1024, WORKER_MEMORY_LIMIT_BYTES),
+            migrations,
+        };
+        let encoded = serde_json::to_vec(&launch).map_err(|_| WorkerError::Preparation)?;
+        if !data.try_lock().map_err(|_| WorkerError::Preparation)? {
+            return Err(WorkerError::ResourceDomain);
+        }
+        data.sync().map_err(|_| WorkerError::Preparation)?;
+        root.sync().map_err(|_| WorkerError::Preparation)?;
+        let config = input_file(&root, &encoded)?;
+        let record = PreparedLaunch::Node {
+            generation,
+            installation,
+            release_digest,
+        };
+        record.encode()?;
+        // Setup descriptors: FD5 = NodeLaunch JSON, FD6 = executable pin.
+        let prepared = Self {
+            program: CString::new(
+                runtime
+                    .program(6)
+                    .map_err(|_| WorkerError::Preparation)?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            )
+            .map_err(|_| WorkerError::Preparation)?,
+            arguments: vec![CString::new("serve-supervised").unwrap()],
+            record,
+            _objects: vec![],
+            domain: Box::new(NodeDomain {
+                descriptors: [
+                    config,
+                    runtime
+                        .executable
+                        .try_clone()
+                        .map_err(|_| WorkerError::Preparation)?,
+                ],
+                data,
+                _runtime: runtime,
+                _release: release,
+                process: OwnedProcess::new(None),
+            }),
+        };
+        let (prepared, result) = prepared.visit_private_data(|data| {
+            snapshot::prepare(&installation_root, data, committed, migrate_from.is_some())
+        })?;
+        result?;
+        Ok(prepared)
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<String, AotError> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(format!("sha256:{:x}", hash.finalize()))
+}
+
+#[cfg(target_os = "linux")]
+fn executable_path(descriptor: i32) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{descriptor}"))
+}

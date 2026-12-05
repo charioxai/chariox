@@ -25,9 +25,12 @@ impl KernelRuntimeState {
         let command = match request {
             LocalDaemonRequest::GrantAppStanding(request) => {
                 let now = crate::session::unix_epoch_ms();
-                if !valid_repo(&request.repo)
-                    || request.expires_at_ms.is_some_and(|expires| expires <= now)
-                {
+                let scope_ok = if request.class.is_account_scoped() {
+                    request.repo == "*"
+                } else {
+                    valid_repo(&request.repo)
+                };
+                if !scope_ok || request.expires_at_ms.is_some_and(|expires| expires <= now) {
                     return Err(AppRequestErrorCode::InvalidRequest);
                 }
                 // A class no action of this release declares has nothing to cover.
@@ -76,14 +79,15 @@ impl KernelRuntimeState {
         };
         let store = self.owned.durable_state_store.clone();
         let permit = self.app_control().try_admit()?;
+        let (list_owner, list_installation) = (owner.clone(), installation.clone());
         let standing = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             if let Some(command) = command {
                 store.app_standing_command(command)?;
             }
             store
-                .app_standing(&owner, &installation)
-                .map(|list| (installation, list))
+                .app_standing(&list_owner, &list_installation)
+                .map(|list| (list_installation, list))
         })
         .await
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)?

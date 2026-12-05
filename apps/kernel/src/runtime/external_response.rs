@@ -146,6 +146,8 @@ response_policies! {
         UserAppViewFrontend,
         UserAppViewCallResult,
         AppViewInspected,
+        AppConfirmationInputChunk,
+        AppOAuthFlow,
         UserAppViewsChanged,
         AppViewPrepareReadyAck,
         AppViewOperation,

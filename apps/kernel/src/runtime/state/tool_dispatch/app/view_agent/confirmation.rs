@@ -122,9 +122,17 @@ impl KernelRuntimeState {
         let session_id = agent.session_id();
         let id = format!("app-confirm-{:032x}", rand::random::<u128>());
         let action_name = frame.action_name.clone();
-        // The exact input the agent supplied is formatted verbatim for the owner: Confirm runs
-        // this exact payload, so the owner must never see a placeholder for an unrelated value
-        // that the action still receives.
+        // Store the exact kernel-held confirmed input JSON for paginated read-only
+        // inspection via `InspectAppConfirmationInput` while this card is live.
+        let full_input = serde_json::to_string_pretty(input).unwrap_or_default();
+        let _input_guard = self.app_control().confirmation_inputs().insert(
+            id.clone(),
+            context.binding.owner.clone(),
+            session_id.to_owned(),
+            full_input,
+        );
+        // The exact input is formatted here once: the card's frame carries it to every client,
+        // and the message below repeats it for one that reads no frame.
         let frame = AppConfirmationFrame {
             input: format_confirmation_input(input, None, None),
             ..frame

@@ -334,13 +334,13 @@ mod tests {
             .app_account_command(AccountCommand::Bind {
                 owner: "alice".into(),
                 installation: "github".into(),
-                binding: AccountBinding {
-                    account: account.into(),
-                    credential: "github".into(),
-                    vault_credential_id: entry.into(),
-                    allow: RouteSafety::Destructive,
-                    bound_at_ms: 1,
-                },
+                binding: AccountBinding::http(
+                    account.into(),
+                    "github".into(),
+                    entry.into(),
+                    RouteSafety::Destructive,
+                    1,
+                ),
             })
             .unwrap();
     }

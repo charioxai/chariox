@@ -183,11 +183,32 @@ export function listAppConnectionsRequest(installationId: string) {
 
 export type AppAccountAllow = "read" | "write" | "destructive"
 
-/** The owner binds one of their Vault entries to a credentialed destination of the App's manifest. */
+export type AppAccountAuthKind = "http_bearer" | "secret" | "oauth2"
+export type AppAccountEndpoint = { host: string; port: number; starttls?: boolean }
+
+/** The owner binds one of their Vault entries to a credentialed destination or TCP/TLS endpoints of the App's manifest. */
 export function grantAppAccountRequest(
-  installationId: string, account: string, credential: string, vaultCredentialId: string, allow: AppAccountAllow,
+  installationId: string,
+  account: string,
+  credential: string,
+  vaultCredentialId: string,
+  allow: AppAccountAllow,
+  options?: {
+    authKind?: AppAccountAuthKind
+    tcpEndpoints?: AppAccountEndpoint[]
+  },
 ) {
-  return { GrantAppAccount: { installation_id: installationId, account, credential, vault_credential_id: vaultCredentialId, allow } }
+  return {
+    GrantAppAccount: {
+      installation_id: installationId,
+      account,
+      credential,
+      vault_credential_id: vaultCredentialId,
+      allow,
+      ...(options?.authKind ? { auth_kind: options.authKind } : {}),
+      ...(options?.tcpEndpoints?.length ? { tcp_endpoints: options.tcpEndpoints } : {}),
+    },
+  }
 }
 
 export function revokeAppAccountRequest(installationId: string, account: string) {
@@ -198,7 +219,7 @@ export function listAppAccountsRequest(installationId: string) {
   return { ListAppAccounts: { installation_id: installationId } }
 }
 
-export type AppStandingClass = "merge" | "close" | "delete_branch" | "review"
+export type AppStandingClass = "merge" | "close" | "delete_branch" | "review" | "send_message"
 
 /** The owner lets an action class run without its card in one repository (`owner/name`), for a bound account. */
 export function grantAppStandingRequest(
@@ -303,6 +324,66 @@ export function answerUserDomainInteractionRequest(options: {
 
 export function inspectAppViewRequest(sessionId: string, targetId?: string) {
   return { InspectAppView: { session_id: sessionId, ...(targetId ? { target_id: targetId } : {}) } }
+}
+
+export function inspectAppConfirmationInputRequest(
+  interactionId: string,
+  offset = 0,
+  limit?: number,
+) {
+  return {
+    InspectAppConfirmationInput: {
+      interaction_id: interactionId,
+      offset,
+      ...(limit === undefined ? {} : { limit }),
+    },
+  }
+}
+
+export function startAppOAuthRequest(options: {
+  installationId: string
+  providerId: string
+  vaultCredentialId: string
+  scopes?: string[]
+  tcpEndpoints?: Array<{ host: string; port: number; starttls?: boolean }>
+  loginHint?: string
+  presentInSessionId?: string
+  bindOnComplete?: {
+    account: string
+    credential: string
+    allow: "read" | "write" | "destructive"
+  }
+}) {
+  return {
+    StartAppOAuth: {
+      installation_id: options.installationId,
+      provider_id: options.providerId,
+      vault_credential_id: options.vaultCredentialId,
+      ...(options.scopes?.length ? { scopes: options.scopes } : {}),
+      ...(options.tcpEndpoints?.length
+        ? {
+            tcp_endpoints: options.tcpEndpoints.map((ep) => ({
+              host: ep.host,
+              port: ep.port,
+              ...(ep.starttls ? { starttls: true } : {}),
+            })),
+          }
+        : {}),
+      ...(options.loginHint ? { login_hint: options.loginHint } : {}),
+      ...(options.presentInSessionId !== undefined
+        ? { present_in_session_id: options.presentInSessionId }
+        : {}),
+      ...(options.bindOnComplete ? { bind_on_complete: options.bindOnComplete } : {}),
+    },
+  }
+}
+
+export function getAppOAuthStatusRequest(flowId: string) {
+  return { GetAppOAuthStatus: { flow_id: flowId } }
+}
+
+export function cancelAppOAuthRequest(flowId: string) {
+  return { CancelAppOAuth: { flow_id: flowId } }
 }
 
 export const clientAppViewMinimumProtocolVersion = 999

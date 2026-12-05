@@ -1,0 +1,1364 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import { discoverMailConfig } from './autoconfig.mjs';
+import { classifyMailAuthError, mailSetupPlan } from './oauth-setup.mjs';
+import { canonicalPinnedMessage, computeMessageDigest, sha256Hex } from './canonical.mjs';
+import { sanitizeHtml } from './html-sanitize.mjs';
+import { generateRfc822MessageId, initRecipientOutcomes } from './outbox.mjs';
+
+/**
+ * Signed UI actions registration list (must match `schemas/ui-actions.json` verbatim).
+ */
+export function loadUiActionsFromDisk(manifestDir) {
+  try {
+    const raw = fs.readFileSync(`${manifestDir}/schemas/ui-actions.json`, 'utf8');
+    return JSON.parse(raw).uiActions ?? [];
+  } catch {
+    return [];
+  }
+}
+
+const ALLOWED_MAIL_PORTS = new Set([143, 465, 587, 993, 2525]);
+
+function assertSupportedPort(port, role) {
+  const num = Number(port);
+  if (!ALLOWED_MAIL_PORTS.has(num)) {
+    const err = new Error(
+      `Unsupported ${role} port ${port}; allowed mail ports are 143, 465, 587, 993, 2525`,
+    );
+    err.code = 'UNSUPPORTED_PORT';
+    throw err;
+  }
+}
+
+export class MailActions {
+  constructor({ db, sync, outbox, dns, fetchFn, log, uiActions }) {
+    this.db = db;
+    this.sync = sync;
+    this.outbox = outbox;
+    this.dns = dns;
+    this.fetchFn = fetchFn;
+    this.log = log;
+    this.uiActions = uiActions ?? [];
+    this.changeSeq = 0;
+    this.changeLog = [];
+  }
+
+  recordChange(kind, detail = {}) {
+    this.changeSeq += 1;
+    this.changeLog.push({ seq: this.changeSeq, delta: { kind, detail, ts: Date.now() } });
+    if (this.changeLog.length > 128) {
+      this.changeLog.splice(0, this.changeLog.length - 128);
+    }
+  }
+
+  // ---- Reserved AV3 backend-served view tools ----
+
+  viewActions() {
+    const prefs = this.db.getPreferences();
+    const disabled = new Set(Array.isArray(prefs.disabledAgentActions) ? prefs.disabledAgentActions : []);
+    return this.uiActions.filter((action) => !disabled.has(action.name));
+  }
+
+  viewState() {
+    const accounts = this.db.listAccounts();
+    const folders = this.db.listFolders();
+    const outbox = this.db.listOutbox(['queued', 'sending', 'partial_failure', 'paused_rebind', 'uncertain', 'failed']);
+    const recent = this.db.searchMessages({ limit: 30 });
+    const prefs = this.db.getPreferences();
+    const disabled = new Set(Array.isArray(prefs.disabledAgentActions) ? prefs.disabledAgentActions : []);
+    return {
+      revision: this.changeSeq,
+      accounts: accounts.map((a) => ({
+        id: a.id,
+        email: a.email,
+        displayName: a.displayName,
+        provider: a.providerId,
+        status: a.status,
+        lastErrorCode: a.lastErrorCode,
+        unreadCount: a.unreadCount,
+      })),
+      folders,
+      recentMessages: recent.map(summarizeMessage),
+      outboxPending: outbox.map((o) => ({
+        id: o.id,
+        accountId: o.accountId,
+        subject: o.snapshot.subject,
+        to: o.snapshot.to,
+        status: o.status,
+        sendAfterMs: o.sendAfterMs || 0,
+        acceptedRecipients: o.acceptedRecipients,
+        rejectedRecipients: o.rejectedRecipients,
+        lastErrorCode: o.lastErrorCode,
+      })),
+      identitiesByAccount: this.db.listAllIdentitiesByAccount(),
+      remoteImageAllowlist: this.db.listRemoteImageAllowlist(),
+      disabledAgentActions: [...disabled].sort(),
+      availableAgentActions: this.uiActions.map((a) => ({
+        name: a.name,
+        effect: a.effect,
+        description: a.description,
+        enabled: !disabled.has(a.name),
+      })),
+    };
+  }
+
+  viewChanges({ since = 0 } = {}) {
+    const earliest = this.changeLog.length > 0 ? this.changeLog[0].seq : this.changeSeq + 1;
+    const dropped = since > 0 && since < earliest - 1;
+    const changes = this.changeLog.filter((c) => c.seq > since).slice(0, 128);
+    return { latest: this.changeSeq, dropped, changes };
+  }
+
+  viewAccount() {
+    const accounts = this.db.listAccounts();
+    return { account: accounts.length === 1 ? accounts[0].id : '' };
+  }
+
+  // ---- Backend confirmation previews (<= 12 plain text rows) ----
+
+  mailSendPreview(input) {
+    const rows = [
+      { label: 'Account', value: clip(input?.accountId || 'unknown', 380) },
+      { label: 'From', value: clip(input?.from || '', 380) },
+      { label: 'To', value: clip((input?.to ?? []).join(', ') || '(none)', 380) },
+    ];
+    if (input?.replyTo) {
+      rows.push({ label: 'Reply-To', value: clip(input.replyTo, 380) });
+    }
+    if (input?.cc?.length) {
+      rows.push({ label: 'Cc', value: clip(input.cc.join(', '), 380) });
+    }
+    if (input?.bcc?.length) {
+      rows.push({ label: 'Bcc', value: clip(input.bcc.join(', '), 380) });
+    }
+    rows.push({ label: 'Subject', value: clip(input?.subject || '(no subject)', 380) });
+    if (input?.parts?.length) {
+      const names = input.parts.map((p) => `${p.filename} (${p.disposition}, ${p.sizeBytes} B)`).join(', ');
+      rows.push({ label: 'Attachments', value: clip(names, 380) });
+    }
+    const bodyPreview = String(input?.textBody || '(empty body)').replace(/[\r\n\t]+/g, ' ').trim();
+    rows.push({ label: 'Body preview', value: clip(bodyPreview || '(empty)', 380) });
+    const sendAfterMs = Number(input?.sendAfterMs ?? 0);
+    if (Number.isFinite(sendAfterMs) && sendAfterMs > 0) {
+      rows.push({ label: 'Scheduled for', value: clip(new Date(sendAfterMs).toISOString(), 380) });
+    }
+    rows.push({ label: 'Digest', value: clip(String(input?.messageDigest || ''), 380) });
+    return { rows: rows.slice(0, 12) };
+  }
+
+  mailDeletePermanentPreview(input) {
+    const ids = Array.isArray(input?.messageIds) ? input.messageIds : [];
+    const subjects = ids
+      .slice(0, 5)
+      .map((id) => this.db.getMessageById(id)?.subject || id)
+      .join('; ');
+    return {
+      rows: [
+        { label: 'Action', value: 'Permanently delete messages (irreversible)' },
+        { label: 'Count', value: String(ids.length) },
+        { label: 'Messages', value: clip(subjects || '(none)', 380) },
+      ],
+    };
+  }
+
+  mailAccountRegisterPreview(input) {
+    return {
+      rows: [
+        { label: 'Action', value: 'Register or update mail account' },
+        { label: 'Account ID', value: clip(String(input?.id || ''), 380) },
+        { label: 'Email', value: clip(String(input?.email || ''), 380) },
+        { label: 'IMAP', value: clip(`${input?.imap?.host || ''}:${input?.imap?.port || ''}`, 380) },
+        { label: 'SMTP', value: clip(`${input?.smtp?.host || ''}:${input?.smtp?.port || ''}`, 380) },
+      ],
+    };
+  }
+
+  mailAccountRemovePreview(input) {
+    return {
+      rows: [
+        { label: 'Action', value: 'Remove mail account and local cache' },
+        { label: 'Account ID', value: clip(String(input?.accountId || ''), 380) },
+      ],
+    };
+  }
+
+  mailOutboxReconcilePreview(input) {
+    return {
+      rows: [
+        { label: 'Action', value: 'Reconcile mail outbox' },
+        { label: 'Outbox ID', value: clip(String(input?.resolveOutboxId || '(all queued)'), 380) },
+        { label: 'Resolution', value: clip(String(input?.resolution || 'retry_queued'), 380) },
+      ],
+    };
+  }
+
+  mailPreferencesPreview(input) {
+    const update = input?.update && typeof input.update === 'object' ? input.update : null;
+    const keys = update ? Object.keys(update) : [];
+    return {
+      rows: [
+        { label: 'Action', value: update ? 'Update Mail settings' : 'Read Mail settings' },
+        { label: 'Changed fields', value: clip(keys.length ? keys.join(', ') : '(read-only)', 380) },
+        ...(Array.isArray(update?.disabledAgentActions)
+          ? [{ label: 'Disabled agent actions', value: clip(update.disabledAgentActions.join(', ') || '(none)', 380) }]
+          : []),
+      ],
+    };
+  }
+
+  // ---- Core Mail Tools & Actions ----
+
+  mailAccounts() {
+    const accounts = this.db.listAccounts();
+    return {
+      accounts: accounts.map((a) => ({
+        id: a.id,
+        email: a.email,
+        displayName: a.displayName,
+        color: a.color,
+        provider: a.providerId,
+        authKind: a.authKind,
+        vaultAccountLabel: a.vaultAccountLabel,
+        status: a.status,
+        lastErrorCode: a.lastErrorCode,
+        unreadCount: a.unreadCount,
+        sendPermitted: true,
+      })),
+    };
+  }
+
+  async mailAccountRegister(input) {
+    assertSupportedPort(input.imap?.port, 'IMAP');
+    assertSupportedPort(input.smtp?.port, 'SMTP');
+    const prev = this.db.getAccount(input.id);
+    if (prev && prev.vaultBindingId && input.vaultBindingId && prev.vaultBindingId !== input.vaultBindingId) {
+      this.sync?.stopIdle?.(input.id);
+    }
+    const account = this.db.upsertAccount({
+      id: input.id,
+      email: input.email,
+      displayName: input.displayName || input.email,
+      color: input.color || '#2563eb',
+      authKind: input.authKind || 'app_password',
+      vaultAccountLabel: input.vaultAccountLabel,
+      vaultBindingId: input.vaultBindingId || '',
+      providerId: input.providerId || 'generic',
+      imap: input.imap,
+      smtp: input.smtp,
+    });
+    // Ensure default INBOX folder row exists immediately so UI can render.
+    this.db.upsertFolder({ accountId: account.id, path: 'INBOX', specialUse: 'inbox' });
+    this.sync?.startIdle?.(account.id);
+    this.recordChange('account_registered', { accountId: account.id });
+    return { account };
+  }
+
+  mailAccountRemove({ accountId }) {
+    this.sync?.stopIdle?.(accountId);
+    this.db.removeAccount(accountId);
+    this.recordChange('account_removed', { accountId });
+    return { removed: true, accountId };
+  }
+
+  mailFolders({ accountId = null } = {}) {
+    return { folders: this.db.listFolders(accountId) };
+  }
+
+  async mailSync({ accountId = null, folder = null } = {}) {
+    if (accountId) {
+      return await this.sync.syncAccount(accountId, folder);
+    }
+    return { results: await this.sync.syncAllAccounts() };
+  }
+
+  mailSearch(input = {}) {
+    const messages = this.db.searchMessages(input);
+    return { messages: messages.map(summarizeMessage) };
+  }
+
+  mailRead(input = {}) {
+    const prefs = this.db.getPreferences();
+    let messages = [];
+    if (input.occurrenceId) {
+      const m = this.db.getMessageByOccurrenceId(input.occurrenceId);
+      if (m) messages = [m];
+    } else if (input.messageId) {
+      const m = this.db.getMessageById(input.messageId);
+      if (m) messages = [m];
+    } else if (input.threadId) {
+      messages = this.db.getThreadMessages(input.threadId);
+    }
+    if (messages.length === 0) {
+      const err = new Error('Message or thread not found');
+      err.code = 'NOT_FOUND';
+      throw err;
+    }
+
+    if (input.markRead) {
+      this.mailFlag({ messageIds: messages.map((m) => m.id), read: true });
+    }
+
+    const MAX_RESPONSE_BYTES = 192 * 1024;
+    const isThreadQuery = !input.occurrenceId && !input.messageId && Boolean(input.threadId);
+    const messageCursor = Math.max(0, Number(input.messageCursor ?? 0));
+    const messageLimit = Math.min(Math.max(1, Number(input.messageLimit ?? 10)), 50);
+    // On multi-message thread queries, per-message section offsets start at 0 for each message;
+    // callers resume any curtailed message independently by passing its `messageId` + section offsets.
+    const bodyOffset = isThreadQuery ? 0 : Math.max(0, Number(input.bodyOffset ?? 0));
+    const requestedBodyLimit = Math.min(Math.max(1, Number(input.bodyLimit ?? 64 * 1024)), 128 * 1024);
+    const htmlOffset = isThreadQuery ? 0 : Math.max(0, Number(input.htmlOffset ?? 0));
+    const requestedHtmlLimit = Math.min(Math.max(1, Number(input.htmlLimit ?? 32 * 1024)), 96 * 1024);
+    const toOffset = isThreadQuery ? 0 : Math.max(0, Number(input.toOffset ?? 0));
+    const toLimit = Math.min(Math.max(1, Number(input.toLimit ?? 20)), 100);
+    const ccOffset = isThreadQuery ? 0 : Math.max(0, Number(input.ccOffset ?? 0));
+    const ccLimit = Math.min(Math.max(1, Number(input.ccLimit ?? 20)), 100);
+    const attachmentOffset = isThreadQuery ? 0 : Math.max(0, Number(input.attachmentOffset ?? 0));
+    const attachmentLimit = Math.min(Math.max(1, Number(input.attachmentLimit ?? 20)), 100);
+
+    const hydrated = [];
+    const wrapperOverhead = 256;
+    let usedBytes = wrapperOverhead;
+    let nextMessageCursor = null;
+
+    for (let idx = messageCursor; idx < messages.length && hydrated.length < messageLimit; idx += 1) {
+      const m = messages[idx];
+      const body = this.db.getMessageBody(m.id);
+      const allAttachments = this.db.getMessageAttachments(m.id);
+      const allTo = Array.isArray(m.to) ? m.to : [];
+      const allCc = Array.isArray(m.cc) ? m.cc : [];
+
+      const entry = {
+        id: m.id,
+        occurrenceId: m.occurrenceId,
+        accountId: m.accountId,
+        folder: clip(m.folder, 256),
+        threadId: m.threadId,
+        subject: clip(m.subject, 512),
+        from: clipAddress(m.from),
+        to: [],
+        toTotal: allTo.length,
+        cc: [],
+        ccTotal: allCc.length,
+        dateMs: m.dateMs,
+        unread: m.unread,
+        starred: m.starred,
+        labels: (m.labels ?? []).slice(0, 32).map((l) => clip(l, 64)),
+        textBody: '',
+        textBodyTotalBytes: 0,
+        sanitizedHtmlExcerpt: '',
+        blockedRemoteImages: 0,
+        listUnsubscribe: m.listUnsubscribe,
+        attachments: [],
+        attachmentsTotal: allAttachments.length,
+      };
+      const entryBudget = MAX_RESPONSE_BYTES - usedBytes - 1024;
+      if (hydrated.length > 0 && entryBudget < 4096) {
+        nextMessageCursor = idx;
+        break;
+      }
+
+      let curBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
+      // Dynamically budget `to` and `cc` independently using actual JSON-encoded bytes so
+      // curtailing one list never skips or replays entries in the other.
+      const maxToBytes = Math.max(2048, Math.floor(entryBudget * 0.16));
+      let toAdded = 0;
+      let toBytes = 0;
+      const maxToCount = Math.min(toLimit, Math.max(0, allTo.length - toOffset));
+      for (let i = 0; i < maxToCount; i += 1) {
+        const nextTo = clipAddress(allTo[toOffset + i]);
+        const delta = Buffer.byteLength(JSON.stringify(nextTo), 'utf8') + 1;
+        if (toAdded > 0 && toBytes + delta > maxToBytes) break;
+        entry.to.push(nextTo);
+        toBytes += delta;
+        curBytes += delta;
+        toAdded += 1;
+      }
+      if (toOffset + toAdded < allTo.length) {
+        entry.nextToOffset = toOffset + toAdded;
+        curBytes += 32;
+      }
+
+      const maxCcBytes = Math.max(2048, Math.floor(entryBudget * 0.16));
+      let ccAdded = 0;
+      let ccBytes = 0;
+      const maxCcCount = Math.min(ccLimit, Math.max(0, allCc.length - ccOffset));
+      for (let i = 0; i < maxCcCount; i += 1) {
+        const nextCc = clipAddress(allCc[ccOffset + i]);
+        const delta = Buffer.byteLength(JSON.stringify(nextCc), 'utf8') + 1;
+        if (ccAdded > 0 && ccBytes + delta > maxCcBytes) break;
+        entry.cc.push(nextCc);
+        ccBytes += delta;
+        curBytes += delta;
+        ccAdded += 1;
+      }
+      if (ccOffset + ccAdded < allCc.length) {
+        entry.nextCcOffset = ccOffset + ccAdded;
+        curBytes += 32;
+      }
+
+      // Dynamically budget attachments using actual JSON-encoded bytes.
+      const maxAttBytes = Math.max(2048, Math.floor(entryBudget * 0.25));
+      let attAdded = 0;
+      let attBytes = 0;
+      const maxAttCount = Math.min(attachmentLimit, Math.max(0, allAttachments.length - attachmentOffset));
+      for (let i = 0; i < maxAttCount; i += 1) {
+        const a = allAttachments[attachmentOffset + i];
+        const fnClip = clipJsonBytes(a.filename, 1024);
+        const ctClip = clipJsonBytes(a.contentType, 256);
+        const cidClip = a.contentId ? clipJsonBytes(a.contentId, 512) : { value: null, truncated: false };
+        const attObj = {
+          id: a.id,
+          filename: fnClip.value,
+          contentType: ctClip.value,
+          sizeBytes: a.sizeBytes,
+          isInline: a.isInline,
+          contentId: cidClip.value,
+          ...(fnClip.truncated || ctClip.truncated || cidClip.truncated ? { truncated: true } : {}),
+        };
+        const delta = Buffer.byteLength(JSON.stringify(attObj), 'utf8') + 1;
+        if (attAdded > 0 && attBytes + delta > maxAttBytes) break;
+        entry.attachments.push(attObj);
+        attBytes += delta;
+        curBytes += delta;
+        attAdded += 1;
+      }
+      if (attachmentOffset + attAdded < allAttachments.length) {
+        entry.nextAttachmentOffset = attachmentOffset + attAdded;
+        curBytes += 40;
+      }
+
+      // Dynamically budget textBody, sanitizedHtmlExcerpt, and optional rawHeaders by actual JSON-encoded size.
+      const fullText = String(body?.text_body ?? '');
+      const textBuf = Buffer.from(fullText, 'utf8');
+      entry.textBodyTotalBytes = textBuf.length;
+      const startByte = idx === messageCursor ? Math.min(bodyOffset, textBuf.length) : 0;
+      const remainingForBody = Math.max(1024, entryBudget - curBytes - 2048);
+      const bodyJsonBudget = Math.min(requestedBodyLimit, Math.floor(remainingForBody * 0.7));
+      let endByte = Math.min(startByte + bodyJsonBudget, textBuf.length);
+      let slicedText = sliceUtf8Clean(textBuf, startByte, endByte);
+      while (Buffer.byteLength(JSON.stringify(slicedText), 'utf8') > bodyJsonBudget && endByte > startByte) {
+        endByte = startByte + Math.floor((endByte - startByte) * 0.75);
+        slicedText = sliceUtf8Clean(textBuf, startByte, endByte);
+      }
+      const actualEndByte = startByte + Buffer.byteLength(slicedText, 'utf8');
+      entry.textBody = slicedText;
+      curBytes += Buffer.byteLength(JSON.stringify(slicedText), 'utf8');
+      if (actualEndByte < textBuf.length) {
+        entry.nextBodyOffset = actualEndByte;
+        curBytes += 32;
+      }
+
+      const sanitized = sanitizeHtml(body?.html_body || '', {
+        blockRemoteImages: prefs.blockRemoteImages,
+      });
+      entry.blockedRemoteImages = sanitized.blockedRemoteImages;
+      const htmlBuf = Buffer.from(sanitized.html || '', 'utf8');
+      entry.sanitizedHtmlTotalBytes = htmlBuf.length;
+      const startHtmlByte = idx === messageCursor ? Math.min(htmlOffset, htmlBuf.length) : 0;
+      const htmlJsonBudget = Math.max(0, Math.min(requestedHtmlLimit, entryBudget - curBytes - 512));
+      if (htmlJsonBudget > 64 && startHtmlByte < htmlBuf.length) {
+        let endHtmlByte = Math.min(startHtmlByte + htmlJsonBudget, htmlBuf.length);
+        let htmlSlice = sliceUtf8Clean(htmlBuf, startHtmlByte, endHtmlByte);
+        while (Buffer.byteLength(JSON.stringify(htmlSlice), 'utf8') > htmlJsonBudget && endHtmlByte > startHtmlByte) {
+          endHtmlByte = startHtmlByte + Math.floor((endHtmlByte - startHtmlByte) * 0.75);
+          htmlSlice = sliceUtf8Clean(htmlBuf, startHtmlByte, endHtmlByte);
+        }
+        const actualHtmlEnd = startHtmlByte + Buffer.byteLength(htmlSlice, 'utf8');
+        entry.sanitizedHtmlExcerpt = htmlSlice;
+        curBytes += Buffer.byteLength(JSON.stringify(htmlSlice), 'utf8');
+        if (actualHtmlEnd < htmlBuf.length) {
+          entry.nextHtmlOffset = actualHtmlEnd;
+          entry.sanitizedHtmlTruncated = true;
+          curBytes += 48;
+        }
+      } else if (startHtmlByte < htmlBuf.length) {
+        entry.nextHtmlOffset = startHtmlByte;
+        entry.sanitizedHtmlTruncated = true;
+      }
+
+      if (input.includeRawHeaders) {
+        const hdrBudget = Math.max(0, Math.min(16 * 1024, entryBudget - curBytes - 256));
+        if (hdrBudget > 64) {
+          let rawHdr = String(body?.raw_headers ?? '').slice(0, hdrBudget);
+          while (Buffer.byteLength(JSON.stringify(rawHdr), 'utf8') > hdrBudget && rawHdr.length > 0) {
+            rawHdr = rawHdr.slice(0, Math.floor(rawHdr.length * 0.75));
+          }
+          entry.rawHeaders = rawHdr;
+        }
+      }
+
+      const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
+      if (hydrated.length > 0 && usedBytes + entryBytes > MAX_RESPONSE_BYTES) {
+        nextMessageCursor = idx;
+        break;
+      }
+      hydrated.push(entry);
+      usedBytes += entryBytes;
+      if (idx + 1 < messages.length && hydrated.length === messageLimit) {
+        nextMessageCursor = idx + 1;
+      }
+    }
+
+    return {
+      threadId: messages[0].threadId,
+      messages: hydrated,
+      ...(nextMessageCursor != null ? { nextMessageCursor } : {}),
+    };
+  }
+
+  mailAttachmentStage(input) {
+    const MAX_CHUNK_BYTES = 256 * 1024;
+    const MAX_TOTAL_BYTES = 25 * 1024 * 1024;
+    const uploadId = input.uploadId || `part-${randomUUID().slice(0, 12)}`;
+    if (!/^[a-zA-Z0-9_-]{4,64}$/.test(uploadId)) {
+      const err = new Error('Invalid uploadId');
+      err.code = 'INVALID_ARGUMENT';
+      throw err;
+    }
+    const chunk = Buffer.from(input.dataBase64 || '', 'base64');
+    if (chunk.length > MAX_CHUNK_BYTES) {
+      const err = new Error('Attachment chunk exceeds 256 KiB limit');
+      err.code = 'CHUNK_TOO_LARGE';
+      throw err;
+    }
+    const blobPath = `${this.db.blobsDir}/${uploadId}.bin`;
+    const currentSize = fs.existsSync(blobPath) ? fs.statSync(blobPath).size : 0;
+    if (input.offset !== currentSize) {
+      const err = new Error(`Expected offset ${currentSize}, got ${input.offset}`);
+      err.code = 'INVALID_OFFSET';
+      throw err;
+    }
+    if (currentSize + chunk.length > MAX_TOTAL_BYTES) {
+      const err = new Error('Attachment exceeds 25 MiB limit');
+      err.code = 'ATTACHMENT_TOO_LARGE';
+      throw err;
+    }
+    if (input.offset === 0) {
+      fs.writeFileSync(blobPath, chunk);
+    } else if (chunk.length > 0) {
+      fs.appendFileSync(blobPath, chunk);
+    }
+    const bytesReceived = currentSize + chunk.length;
+    if (!input.final) {
+      return { uploadId, bytesReceived };
+    }
+    const full = fs.readFileSync(blobPath);
+    return {
+      uploadId,
+      bytesReceived: full.length,
+      part: {
+        id: uploadId,
+        stagedPartId: uploadId,
+        filename: input.filename,
+        contentType: input.contentType,
+        disposition: input.disposition,
+        ...(input.contentId ? { contentId: input.contentId } : {}),
+        sizeBytes: full.length,
+        sha256: sha256Hex(full),
+      },
+    };
+  }
+
+  mailDraft(input) {
+    const account = this.db.getAccount(input.accountId);
+    if (!account) {
+      const err = new Error(`Unknown mail account: ${input.accountId}`);
+      err.code = 'ACCOUNT_UNKNOWN';
+      throw err;
+    }
+    const requestedIdentity = input.identityId ? this.db.getIdentity(input.identityId) : null;
+    const identity =
+      requestedIdentity && requestedIdentity.account_id === account.id
+        ? requestedIdentity
+        : this.db.getDefaultIdentity(account.id);
+    const identityId = identity?.id || input.identityId || `id-${account.id}-default`;
+    const fromEmail = identity?.email || account.email;
+    const from = identity?.name ? `${identity.name} <${fromEmail}>` : fromEmail;
+    const prefs = this.db.getPreferences();
+
+    let inReplyTo = input.inReplyTo ?? undefined;
+    let references = input.references ?? undefined;
+    if (input.replyToMessageId) {
+      const parent = this.db.getMessageById(input.replyToMessageId);
+      if (parent?.messageId) {
+        inReplyTo = parent.messageId;
+        references = [...(parent.references ?? []), parent.messageId];
+      }
+    }
+
+    const MAX_SERIALIZED_DRAFT_RESPONSE_BYTES = 192 * 1024;
+    const parts = [];
+    for (const rawPart of input.parts ?? []) {
+      const stagedId = rawPart.stagedPartId;
+      if (!stagedId || !/^[a-zA-Z0-9_-]{4,64}$/.test(stagedId)) {
+        const err = new Error('Attachments must be staged via mail_attachment_stage and referenced by stagedPartId');
+        err.code = 'STAGED_PART_REQUIRED';
+        throw err;
+      }
+      const blobPath = `${this.db.blobsDir}/${stagedId}.bin`;
+      if (!fs.existsSync(blobPath)) {
+        const err = new Error(`Staged attachment not found: ${stagedId}`);
+        err.code = 'NOT_FOUND';
+        throw err;
+      }
+      const buf = fs.readFileSync(blobPath);
+      parts.push({
+        id: stagedId,
+        filename: rawPart.filename,
+        contentType: rawPart.contentType,
+        disposition: rawPart.disposition,
+        ...(rawPart.contentId ? { contentId: rawPart.contentId } : {}),
+        sizeBytes: buf.length,
+        sha256: sha256Hex(buf),
+      });
+    }
+
+    const hideUserAgent =
+      typeof input.hideUserAgent === 'boolean' ? input.hideUserAgent : Boolean(prefs.hideUserAgent);
+    const hideTimezone =
+      typeof input.hideTimezone === 'boolean' ? input.hideTimezone : Boolean(prefs.hideTimezone);
+
+    const pinned = canonicalPinnedMessage({
+      accountId: account.id,
+      identityId,
+      ...(account.vaultBindingId ? { vaultBindingId: account.vaultBindingId } : {}),
+      from,
+      replyTo: input.replyTo ?? identity?.reply_to ?? undefined,
+      to: input.to ?? [],
+      cc: input.cc ?? [],
+      bcc: input.bcc ?? [],
+      subject: input.subject ?? '',
+      inReplyTo,
+      references,
+      dispositionNotificationTo: input.dispositionNotificationTo,
+      hideUserAgent,
+      hideTimezone,
+      textBody: input.textBody ?? '',
+      htmlBody: input.htmlBody,
+      parts,
+    });
+    const messageDigest = computeMessageDigest(pinned);
+    const draftId = input.draftId || `draft-${randomUUID().slice(0, 12)}`;
+    const previewResponse = {
+      draftId,
+      draftVersion: 1,
+      sendSnapshot: { ...pinned, draftId, draftVersion: 1, messageDigest },
+    };
+    if (Buffer.byteLength(JSON.stringify(previewResponse), 'utf8') > MAX_SERIALIZED_DRAFT_RESPONSE_BYTES) {
+      const err = new Error('Serialized draft response exceeds 192 KiB App view result budget');
+      err.code = 'SNAPSHOT_TOO_LARGE';
+      throw err;
+    }
+    const saved = this.db.saveDraft({
+      id: draftId,
+      accountId: account.id,
+      identityId,
+      envelope: {
+        from: pinned.from,
+        replyTo: pinned.replyTo,
+        to: pinned.to,
+        cc: pinned.cc,
+        bcc: pinned.bcc,
+        subject: pinned.subject,
+        inReplyTo: pinned.inReplyTo,
+        references: pinned.references,
+        dispositionNotificationTo: pinned.dispositionNotificationTo,
+      },
+      hideUserAgent,
+      hideTimezone,
+      textBody: pinned.textBody,
+      htmlBody: pinned.htmlBody ?? null,
+      parts: pinned.parts,
+      messageDigest,
+    });
+
+    this.recordChange('draft_saved', { draftId: saved.id, draftVersion: saved.version });
+    return {
+      draftId: saved.id,
+      draftVersion: saved.version,
+      undoToken: `draft:${saved.id}`,
+      sendSnapshot: {
+        ...pinned,
+        draftId: saved.id,
+        draftVersion: saved.version,
+        messageDigest,
+      },
+    };
+  }
+
+  async mailSend(input) {
+    // 1. Verify canonical RFC 8785 messageDigest and optional draftVersion match.
+    const pinned = canonicalPinnedMessage(input);
+    const computed = computeMessageDigest(pinned);
+    if (computed !== input.messageDigest) {
+      const err = new Error('messageDigest does not match canonical snapshot');
+      err.code = 'DISPATCH_SNAPSHOT_MISMATCH';
+      throw err;
+    }
+    let pinnedRemoteBindingId = null;
+    let pinnedRemoteMailbox = null;
+    let pinnedRemoteUid = null;
+    let pinnedRemoteUidValidity = null;
+    if (input.draftId) {
+      const draft = this.db.getDraft(input.draftId);
+      if (draft && input.draftVersion != null && draft.version !== input.draftVersion) {
+        const err = new Error('Draft version changed after preview');
+        err.code = 'DRAFT_VERSION_MISMATCH';
+        throw err;
+      }
+      if (
+        draft &&
+        draft.remoteDraftBindingId &&
+        draft.remoteMailbox &&
+        draft.remoteUid != null &&
+        draft.remoteUidValidity != null
+      ) {
+        pinnedRemoteBindingId = draft.remoteDraftBindingId;
+        pinnedRemoteMailbox = draft.remoteMailbox;
+        pinnedRemoteUid = draft.remoteUid;
+        pinnedRemoteUidValidity = draft.remoteUidValidity;
+      }
+    }
+
+    // 2. Persist outbox row in SQLite (detaching exact draftVersion, approved vaultBindingId & persisted remote 4-tuple).
+    const account = this.db.getAccount(pinned.accountId);
+    const pinnedBindingId = pinned.vaultBindingId || account?.vaultBindingId || '';
+    const outboxId = `out-${randomUUID().slice(0, 12)}`;
+    const rfc822MessageId = generateRfc822MessageId(pinned.from);
+    const sendAfterMs =
+      input.sendAfterMs != null && Number.isFinite(Number(input.sendAfterMs)) && Number(input.sendAfterMs) > 0
+        ? Math.floor(Number(input.sendAfterMs))
+        : 0;
+    this.db.enqueueOutbox({
+      id: outboxId,
+      accountId: pinned.accountId,
+      identityId: pinned.identityId,
+      vaultBindingId: pinnedBindingId,
+      draftId: input.draftId ?? null,
+      draftVersion: input.draftVersion ?? null,
+      remoteDraftMailbox: pinnedRemoteMailbox,
+      remoteDraftUid: pinnedRemoteUid,
+      remoteDraftUidValidity: pinnedRemoteUidValidity,
+      remoteDraftBindingId: pinnedRemoteBindingId,
+      snapshot: pinned,
+      messageDigest: computed,
+      recipientOutcomes: initRecipientOutcomes(pinned),
+      sendAfterMs,
+      rfc822MessageId,
+      status: 'queued',
+    });
+
+    if (sendAfterMs > Date.now()) {
+      if (input.draftId && input.draftVersion != null) {
+        this.db.deleteDraftIfVersion(input.draftId, input.draftVersion);
+      }
+      this.outbox?.armScheduledTimer?.();
+      this.recordChange('mail_scheduled', { outboxId, sendAfterMs, status: 'queued' });
+      return {
+        outboxId,
+        sent: false,
+        queuedOffline: false,
+        scheduled: true,
+        sendAfterMs,
+        status: 'queued',
+        messageId: rfc822MessageId,
+      };
+    }
+
+    const result = await this.outbox.dispatchOutboxRow(outboxId);
+    this.recordChange('mail_sent', { outboxId, status: result.status });
+    return result;
+  }
+
+  #resolveExistingTargetFolder(accountId, targetFolder) {
+    const norm = String(targetFolder || '').trim();
+    const lower = norm.toLowerCase();
+    const direct =
+      this.db.getFolderByPath(accountId, norm) ||
+      this.db.getFolderBySpecialUse(accountId, lower) ||
+      (lower === 'archive' ? this.db.getFolderBySpecialUse(accountId, 'all') : null);
+    if (direct) return direct;
+    const allFolders = this.db.listFolders(accountId);
+    const ciMatch = allFolders.find((f) => {
+      const p = String(f.path || '').toLowerCase();
+      if (p === lower) return true;
+      if (lower === 'trash' && (p === 'deleted items' || p === 'bin' || p.endsWith('/trash') || p.endsWith('/bin'))) {
+        return true;
+      }
+      if (lower === 'archive' && (p.endsWith('/archive') || p.endsWith('/all mail'))) {
+        return true;
+      }
+      return false;
+    });
+    if (ciMatch) return ciMatch;
+    const err = new Error(`Target folder "${norm}" does not exist on account "${accountId}"`);
+    err.code = 'FOLDER_NOT_FOUND';
+    throw err;
+  }
+
+  mailMove({ messageIds, targetFolder }) {
+    const resolved = [];
+    for (const id of messageIds) {
+      const msg = this.db.getMessageById(id);
+      if (!msg) continue;
+      if (!(Number(msg.uid) > 0)) {
+        const err = new Error(`Message "${msg.id}" has a pending local move without a confirmed server UID yet`);
+        err.code = 'PENDING_MOVE_UID_UNKNOWN';
+        throw err;
+      }
+      const target = this.#resolveExistingTargetFolder(msg.accountId, targetFolder);
+      resolved.push({ msg, target });
+    }
+
+    const moved = [];
+    const byAccount = new Map();
+    const undoToken = `undo-${randomUUID().slice(0, 12)}`;
+    const touchedFolders = new Set();
+
+    this.db.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const { msg, target } of resolved) {
+        // Never copy the source folder's UID onto the destination folder: assign
+        // a unique negative local placeholder UID until IMAP MOVE returns uidMap.
+        const tempUid = this.db.nextLocalTempUid(target.id);
+        this.db.db.prepare('UPDATE messages SET folder_id = ?, uid = ? WHERE id = ?').run(target.id, tempUid, msg.id);
+        touchedFolders.add(msg.folderId);
+        touchedFolders.add(target.id);
+        moved.push(msg.id);
+
+        const key = `${msg.accountId}::${msg.folder}::${target.path}`;
+        if (!byAccount.has(key)) {
+          const srcFolder = this.db.getFolderByPath(msg.accountId, msg.folder);
+          const srcAccount = this.db.getAccount(msg.accountId);
+          byAccount.set(key, {
+            accountId: msg.accountId,
+            sourceBindingId: srcAccount?.vaultBindingId ?? '',
+            sourceFolderId: msg.folderId,
+            sourceFolder: msg.folder,
+            sourceUidValidity: srcFolder?.uid_validity ? Number(srcFolder.uid_validity) : 0,
+            targetFolderId: target.id,
+            targetFolder: target.path,
+            uids: [],
+            messageIds: [],
+            items: [],
+          });
+        }
+        const batch = byAccount.get(key);
+        batch.uids.push(msg.uid);
+        batch.messageIds.push(msg.id);
+        batch.items.push({
+          messageId: msg.id,
+          sourceFolderId: msg.folderId,
+          sourceUid: msg.uid,
+          tempUid,
+        });
+      }
+
+      for (const batch of byAccount.values()) {
+        this.db.recordPendingOp({
+          id: `op-${randomUUID().slice(0, 12)}`,
+          accountId: batch.accountId,
+          opType: 'move',
+          payload: batch,
+          inverse: {
+            opType: 'move',
+            sourceFolderId: batch.sourceFolderId,
+            sourceFolder: batch.sourceFolder,
+            targetFolderId: batch.targetFolderId,
+            targetFolder: batch.targetFolder,
+            messageIds: batch.messageIds,
+            items: batch.items,
+            movedUids: {},
+          },
+          undoToken,
+        });
+      }
+
+      for (const fid of touchedFolders) {
+        this.db.recomputeFolderCounts(fid);
+      }
+      this.db.db.exec('COMMIT');
+    } catch (err) {
+      this.db.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    this.recordChange('mail_moved', { count: moved.length, targetFolder });
+    return { moved: moved.length, undoToken };
+  }
+
+  mailFlag({ messageIds, read, starred }) {
+    let updated = 0;
+    const undoToken = `undo-${randomUUID().slice(0, 12)}`;
+    const inverseItems = [];
+    const byFolder = new Map();
+
+    for (const id of messageIds) {
+      const msg = this.db.getMessageById(id);
+      if (!msg) continue;
+      const prevFlags = [...msg.flags];
+      const next = new Set(msg.flags);
+      const addFlags = [];
+      const removeFlags = [];
+      if (read === true) {
+        next.add('\\Seen');
+        addFlags.push('\\Seen');
+      } else if (read === false) {
+        next.delete('\\Seen');
+        removeFlags.push('\\Seen');
+      }
+      if (starred === true) {
+        next.add('\\Flagged');
+        addFlags.push('\\Flagged');
+      } else if (starred === false) {
+        next.delete('\\Flagged');
+        removeFlags.push('\\Flagged');
+      }
+      this.db.updateMessageFlags(msg.id, [...next]);
+      inverseItems.push({ messageId: msg.id, flags: prevFlags });
+      const key = `${msg.accountId}::${msg.folder}`;
+      if (!byFolder.has(key)) {
+        const srcFolder = this.db.getFolderByPath(msg.accountId, msg.folder);
+        const srcAccount = this.db.getAccount(msg.accountId);
+        byFolder.set(key, {
+          accountId: msg.accountId,
+          sourceBindingId: srcAccount?.vaultBindingId ?? '',
+          folderPath: msg.folder,
+          sourceUidValidity: srcFolder?.uid_validity ? Number(srcFolder.uid_validity) : 0,
+          uids: [],
+          addFlags,
+          removeFlags,
+        });
+      }
+      byFolder.get(key).uids.push(msg.uid);
+      updated += 1;
+    }
+
+    for (const batch of byFolder.values()) {
+      this.db.recordPendingOp({
+        id: `op-${randomUUID().slice(0, 12)}`,
+        accountId: batch.accountId,
+        opType: 'flag',
+        payload: batch,
+        inverse: { opType: 'restore_flags', items: inverseItems },
+        undoToken,
+      });
+    }
+    this.recordChange('mail_flagged', { updated });
+    return { updated, undoToken };
+  }
+
+  mailLabel({ messageIds, add = [], remove = [] }) {
+    let updated = 0;
+    const undoToken = `undo-${randomUUID().slice(0, 12)}`;
+    const inverseItems = [];
+    let primaryAccountId = '';
+    for (const id of messageIds) {
+      const msg = this.db.getMessageById(id);
+      if (!msg) continue;
+      if (!primaryAccountId) primaryAccountId = msg.accountId;
+      inverseItems.push({ messageId: msg.id, labels: [...msg.labels] });
+      const set = new Set(msg.labels);
+      for (const l of add) set.add(l);
+      for (const l of remove) set.delete(l);
+      this.db.updateMessageLabels(msg.id, [...set]);
+      updated += 1;
+    }
+    if (inverseItems.length > 0) {
+      this.db.recordPendingOp({
+        id: `op-${randomUUID().slice(0, 12)}`,
+        accountId: primaryAccountId,
+        opType: 'label',
+        payload: { messageIds, add, remove },
+        inverse: { opType: 'restore_labels', items: inverseItems },
+        undoToken,
+      });
+    }
+    this.recordChange('mail_labeled', { updated });
+    return { updated, undoToken: inverseItems.length > 0 ? undoToken : null };
+  }
+
+  mailArchive({ messageIds }) {
+    return this.mailMove({ messageIds, targetFolder: 'archive' });
+  }
+
+  mailDelete({ messageIds }) {
+    return this.mailMove({ messageIds, targetFolder: 'trash' });
+  }
+
+  mailDeletePermanent({ messageIds }) {
+    let deleted = 0;
+    const byFolder = new Map();
+    for (const id of messageIds) {
+      const msg = this.db.getMessageById(id);
+      if (!msg) continue;
+      if (!(Number(msg.uid) > 0)) {
+        const err = new Error(
+          `Cannot permanently delete message "${msg.id}" before its server UID in "${msg.folder}" is confirmed (sync first)`,
+        );
+        err.code = 'PENDING_MOVE_UID_UNKNOWN';
+        throw err;
+      }
+      const key = `${msg.accountId}::${msg.folder}`;
+      if (!byFolder.has(key)) {
+        const srcFolder = this.db.getFolderByPath(msg.accountId, msg.folder);
+        const srcAccount = this.db.getAccount(msg.accountId);
+        byFolder.set(key, {
+          accountId: msg.accountId,
+          sourceBindingId: srcAccount?.vaultBindingId ?? '',
+          folderId: msg.folderId,
+          folderPath: msg.folder,
+          sourceUidValidity: srcFolder?.uid_validity ? Number(srcFolder.uid_validity) : 0,
+          uids: [],
+        });
+      }
+      byFolder.get(key).uids.push(msg.uid);
+    }
+    for (const batch of byFolder.values()) {
+      deleted += this.db.purgeExpungedUids(batch.folderId, batch.uids);
+      this.db.recordPendingOp({
+        id: `op-${randomUUID().slice(0, 12)}`,
+        accountId: batch.accountId,
+        opType: 'delete_permanent',
+        payload: {
+          sourceBindingId: batch.sourceBindingId,
+          folderPath: batch.folderPath,
+          sourceUidValidity: batch.sourceUidValidity,
+          uids: batch.uids,
+        },
+      });
+    }
+    this.recordChange('mail_deleted_permanent', { deleted });
+    return { deleted };
+  }
+
+  async mailUnsubscribe({ messageId }) {
+    const msg = this.db.getMessageById(messageId);
+    if (!msg) {
+      const err = new Error('Message not found');
+      err.code = 'NOT_FOUND';
+      throw err;
+    }
+    const lu = msg.listUnsubscribe ?? {};
+    if (lu.http && lu.oneClick && this.fetchFn) {
+      const res = await this.fetchFn(lu.http, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: 'List-Unsubscribe=One-Click',
+      });
+      return { unsubscribed: Boolean(res?.ok), method: 'rfc8058_http_post', status: res?.status ?? 0 };
+    }
+    if (lu.http) {
+      return { unsubscribed: false, method: 'link_required', url: lu.http };
+    }
+    return { unsubscribed: false, method: 'none' };
+  }
+
+  async mailSetupDiscover({ email }) {
+    return await discoverMailConfig(email, { fetchFn: this.fetchFn, dns: this.dns });
+  }
+
+  async mailSetupPlan({ email, preferredRoute = null, authError = null, providerId = null } = {}) {
+    const plan = await mailSetupPlan(email, {
+      preferredAuth: preferredRoute,
+      discoverFn: (addr) => discoverMailConfig(addr, { fetchFn: this.fetchFn, dns: this.dns }),
+    });
+    if (authError) {
+      return {
+        ...plan,
+        diagnosis: classifyMailAuthError(authError, {
+          providerId: providerId || plan.providerId || null,
+          authKind: plan.authMode || null,
+          email,
+        }),
+      };
+    }
+    return plan;
+  }
+
+  #markActivityUndoneByToken(undoToken) {
+    if (!undoToken) return;
+    try {
+      this.db.db
+        .prepare('UPDATE mail_agent_activity SET undone_at_ms = ? WHERE undo_token = ? AND undone_at_ms IS NULL')
+        .run(Date.now(), undoToken);
+    } catch {
+      // `mail_agent_activity` table may not be initialized when standing rules are inactive.
+    }
+  }
+
+  mailUndo({ undoToken }) {
+    if (typeof undoToken === 'string' && undoToken.startsWith('draft:')) {
+      const draftId = undoToken.slice('draft:'.length).trim();
+      const deleted = this.db.deleteDraft(draftId);
+      if (deleted) {
+        this.#markActivityUndoneByToken(undoToken);
+        this.recordChange('draft_deleted', { draftId });
+        return { undone: true, kind: 'draft', draftId };
+      }
+      return { undone: false, reason: 'not_found' };
+    }
+    const ops = this.db.listPendingOpsByUndoToken(undoToken);
+    if (!ops.length) return { undone: false, reason: 'not_found' };
+
+    let undoneCount = 0;
+    let deferred = false;
+    for (const snap of ops) {
+      const op = this.db.getPendingOp(snap.id) ?? snap;
+      if (op.status === 'cancelled' || op.status === 'undo_requested') continue;
+
+      if (op.inverse?.opType === 'move') {
+        if (op.status === 'pending' && this.db.cancelPendingOp(op.id)) {
+          // Move never reached the server: cancel op and restore original (folder_id, uid) locally.
+          const touched = new Set();
+          this.db.db.exec('BEGIN IMMEDIATE');
+          try {
+            for (const item of op.inverse.items ?? []) {
+              this.db.db
+                .prepare('UPDATE messages SET folder_id = ?, uid = ? WHERE id = ?')
+                .run(item.sourceFolderId, item.sourceUid, item.messageId);
+              touched.add(item.sourceFolderId);
+              if (op.inverse.targetFolderId) touched.add(op.inverse.targetFolderId);
+            }
+            for (const fid of touched) this.db.recomputeFolderCounts(fid);
+            this.db.db.exec('COMMIT');
+          } catch (err) {
+            this.db.db.exec('ROLLBACK');
+            throw err;
+          }
+          undoneCount += 1;
+          continue;
+        }
+        const curOp = this.db.getPendingOp(op.id) ?? op;
+        if (curOp.status === 'running' && this.db.markPendingOpUndoRequested(curOp.id)) {
+          // Move is currently executing on the server: mark undo_requested so
+          // flushPendingOps queues the real inverse move immediately upon completion
+          // without corrupting the local row's folder/UID mid-flight.
+          undoneCount += 1;
+          deferred = true;
+          continue;
+        }
+        if (curOp.status === 'done') {
+          const movedUids = curOp.inverse.movedUids || {};
+          const reversibleIds = (curOp.inverse.messageIds || []).filter((mid) => Number(movedUids[mid]) > 0);
+          if (reversibleIds.length === 0) {
+            return { undone: false, reason: 'UNDO_UID_UNAVAILABLE' };
+          }
+          // Ensure each message carries its real server UID in targetFolder before issuing inverse move.
+          for (const mid of reversibleIds) {
+            const cur = this.db.getMessageById(mid);
+            if (cur && !(Number(cur.uid) > 0)) {
+              this.db.db.prepare('UPDATE messages SET uid = ? WHERE id = ?').run(Number(movedUids[mid]), mid);
+            }
+          }
+          this.mailMove({
+            messageIds: reversibleIds,
+            targetFolder: curOp.inverse.sourceFolder,
+          });
+          undoneCount += 1;
+          continue;
+        }
+      }
+
+      if (op.inverse?.opType === 'restore_flags') {
+        const items = op.inverse.items ?? [];
+        if (op.status === 'pending' && this.db.cancelPendingOp(op.id)) {
+          // Flag change never reached the server: cancel op and restore SQLite flags.
+          for (const item of items) {
+            this.db.updateMessageFlags(item.messageId, item.flags);
+          }
+          undoneCount += 1;
+          continue;
+        }
+        const curOp = this.db.getPendingOp(op.id) ?? op;
+        if (curOp.status === 'running' && this.db.markPendingOpUndoRequested(curOp.id)) {
+          undoneCount += 1;
+          deferred = true;
+          continue;
+        }
+        if (curOp.status === 'done') {
+          // Already applied on server: restore SQLite flags AND queue inverse server flag op(s).
+          const srcAccount = this.db.getAccount(curOp.accountId);
+          for (const item of items) {
+            const cur = this.db.getMessageById(item.messageId);
+            if (!cur) continue;
+            const prevSet = new Set(item.flags);
+            const curSet = new Set(cur.flags);
+            const addFlags = [...prevSet].filter((f) => !curSet.has(f));
+            const removeFlags = [...curSet].filter((f) => !prevSet.has(f));
+            this.db.updateMessageFlags(item.messageId, item.flags);
+            if ((addFlags.length || removeFlags.length) && Number(cur.uid) > 0) {
+              const srcFolder = this.db.getFolderByPath(cur.accountId, cur.folder);
+              this.db.recordPendingOp({
+                id: `op-${randomUUID().slice(0, 12)}`,
+                accountId: cur.accountId,
+                opType: 'flag',
+                payload: {
+                  accountId: cur.accountId,
+                  sourceBindingId: srcAccount?.vaultBindingId ?? '',
+                  folderPath: cur.folder,
+                  sourceUidValidity: srcFolder?.uid_validity ? Number(srcFolder.uid_validity) : 0,
+                  uids: [cur.uid],
+                  addFlags,
+                  removeFlags,
+                },
+                inverse: {},
+                undoToken: null,
+              });
+            }
+          }
+          undoneCount += 1;
+          continue;
+        }
+      }
+
+      if (op.inverse?.opType === 'restore_labels') {
+        for (const item of op.inverse.items ?? []) {
+          this.db.updateMessageLabels(item.messageId, item.labels ?? []);
+        }
+        this.db.cancelPendingOp(op.id);
+        undoneCount += 1;
+        continue;
+      }
+    }
+
+    if (undoneCount > 0) {
+      this.#markActivityUndoneByToken(undoToken);
+      return { undone: true, ...(deferred ? { deferred: true } : {}) };
+    }
+    return { undone: false };
+  }
+
+  async mailOutboxReconcile({ resolveOutboxId = null, resolution = null } = {}) {
+    if (resolveOutboxId && resolution) {
+      const row = this.db.getOutboxRow(resolveOutboxId);
+      if (!row) return { resolved: false, reason: 'not_found' };
+      if (resolution === 'retry_rejected' || resolution === 'send_again') {
+        const res = await this.outbox.dispatchOutboxRow(resolveOutboxId, {
+          retryRejectedOnly: resolution === 'retry_rejected',
+          confirmRebind: row.status === 'paused_rebind',
+        });
+        this.outbox?.armScheduledTimer?.();
+        this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: res.status });
+        return { resolved: true, ...res };
+      }
+      const next = resolution === 'mark_sent' ? 'sent' : 'failed';
+      this.db.updateOutboxStatus(resolveOutboxId, next, { lastErrorCode: null });
+      this.outbox?.armScheduledTimer?.();
+      this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: next });
+      return { resolved: true, outboxId: resolveOutboxId, status: next };
+    }
+    return { results: await this.outbox.reconcileOutbox({ retryQueued: true, ignoreBackoff: true }) };
+  }
+
+  mailPreferences({ update = null } = {}) {
+    if (update && typeof update === 'object') {
+      const {
+        identitiesByAccount,
+        allowRemoteImageSender,
+        removeRemoteImageSender,
+        ...prefPatch
+      } = update;
+      if (identitiesByAccount && typeof identitiesByAccount === 'object') {
+        for (const [accountId, identities] of Object.entries(identitiesByAccount)) {
+          this.db.replaceAccountIdentities(accountId, identities);
+        }
+      }
+      if (allowRemoteImageSender?.accountId && allowRemoteImageSender?.senderAddress) {
+        this.db.allowRemoteImageSender(
+          allowRemoteImageSender.accountId,
+          allowRemoteImageSender.senderAddress,
+        );
+      }
+      if (removeRemoteImageSender?.accountId && removeRemoteImageSender?.senderAddress) {
+        this.db.removeRemoteImageSender(
+          removeRemoteImageSender.accountId,
+          removeRemoteImageSender.senderAddress,
+        );
+      }
+      const prefs = Object.keys(prefPatch).length > 0
+        ? this.db.updatePreferences(prefPatch)
+        : this.db.getPreferences();
+      this.recordChange('preferences_updated', {});
+      return {
+        preferences: prefs,
+        identitiesByAccount: this.db.listAllIdentitiesByAccount(),
+        remoteImageAllowlist: this.db.listRemoteImageAllowlist(),
+      };
+    }
+    return {
+      preferences: this.db.getPreferences(),
+      identitiesByAccount: this.db.listAllIdentitiesByAccount(),
+      remoteImageAllowlist: this.db.listRemoteImageAllowlist(),
+    };
+  }
+}
+
+function summarizeMessage(m) {
+  return {
+    id: m.id,
+    occurrenceId: m.occurrenceId,
+    threadId: m.threadId,
+    accountId: m.accountId,
+    folder: m.folder,
+    subject: m.subject,
+    from: m.from,
+    to: m.to,
+    dateMs: m.dateMs,
+    snippet: m.snippet,
+    unread: m.unread,
+    starred: m.starred,
+    labels: m.labels,
+    hasAttachments: m.hasAttachments,
+  };
+}
+
+function clipAddress(addr) {
+  if (!addr || typeof addr !== 'object') return { name: '', address: '' };
+  const nameClip = clipJsonBytes(addr.name || '', 512);
+  const addrClip = clipJsonBytes(addr.address || '', 512);
+  return {
+    name: nameClip.value,
+    address: addrClip.value,
+    ...(nameClip.truncated || addrClip.truncated ? { truncated: true } : {}),
+  };
+}
+
+function clipJsonBytes(text, maxJsonBytes) {
+  const s = String(text ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+  if (!s) return { value: '-', truncated: false };
+  if (Buffer.byteLength(JSON.stringify(s), 'utf8') <= maxJsonBytes) {
+    return { value: s, truncated: false };
+  }
+  let lo = 0;
+  let hi = s.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = `${s.slice(0, mid)}…`;
+    if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= maxJsonBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return { value: lo > 0 ? `${s.slice(0, lo)}…` : '…', truncated: true };
+}
+
+function sliceUtf8Clean(buf, start, end) {
+  if (end <= start) return '';
+  let cut = Math.min(end, buf.length);
+  // Avoid splitting a multi-byte UTF-8 sequence across page boundaries.
+  if (cut < buf.length) {
+    while (cut > start && (buf[cut] & 0xc0) === 0x80) {
+      cut -= 1;
+    }
+  }
+  return buf.subarray(start, cut).toString('utf8');
+}
+
+function clip(text, max) {
+  const s = String(text ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+  if (!s) return '-';
+  return s.length <= max ? s : `${s.slice(0, max - 1)}…`;
+}

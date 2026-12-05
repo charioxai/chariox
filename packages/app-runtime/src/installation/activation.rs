@@ -124,6 +124,23 @@ impl AuthoritySet {
                 atoms.insert(format!("harnesses-provider:{provider}"));
             }
         }
+        if let Some(tcp) = &capabilities.tcp {
+            for port in &tcp.allowed_ports {
+                atoms.insert(format!("tcp-port:{port}"));
+            }
+            if tcp.allow_dynamic_hosts {
+                atoms.insert("tcp-dynamic-hosts".into());
+            }
+            for prefix in &tcp.dns_srv_prefixes {
+                atoms.insert(format!("tcp-dns-srv:{prefix}"));
+            }
+            if tcp.require_tls {
+                atoms.insert("tcp-require-tls".into());
+            }
+            if tcp.allow_start_tls {
+                atoms.insert("tcp-start-tls".into());
+            }
+        }
         for action in actions {
             for route in &action.effect_routes {
                 let key = format!(

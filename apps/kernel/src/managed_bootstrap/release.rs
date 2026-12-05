@@ -275,7 +275,11 @@ pub(super) fn verify_release_evidence(
         .map_err(|_| release_error("build attestation signature is invalid"))?;
     let attestation: BuildAttestation = serde_json::from_slice(&attestation_bytes)
         .map_err(|_| release_error("build attestation is invalid"))?;
-    let app_names = ["chariox-app-package", "chariox-app-wasm-worker"];
+    let app_names = [
+        "chariox-app-package",
+        "chariox-app-wasm-worker",
+        "chariox-app-node-worker",
+    ];
     let app_count = manifest
         .artifacts
         .iter()

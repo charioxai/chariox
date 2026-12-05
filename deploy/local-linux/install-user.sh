@@ -17,10 +17,11 @@ umask 077
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 KERNEL=$HOME/.local/bin/chariox-kernel
 CLI=$HOME/.local/bin/chariox
-# The kernel opens its worker only beside itself and trusts it only when it is not writable by its owner.
+# The kernel opens its App workers only beside itself and trusts them only when they are not writable by their owner.
 WORKER=$HOME/.local/bin/chariox-app-wasm-worker
 CODEC_DIR=$HOME/.local/lib/chariox/display-codecs
 CODEC_FILES=(libavcodec.so.61 libavutil.so.59 COPYING.LGPLv2.1 FFMPEG-NOTICE.txt)
+NODE_WORKER=$HOME/.local/bin/chariox-app-node-worker
 START=$HOME/.local/lib/chariox/start-kernel.sh
 UNIT=$HOME/.config/systemd/user/chariox-kernel.service
 SERVICE=chariox-kernel.service
@@ -56,6 +57,8 @@ case "$command" in
     [[ -f "$kernel" && -x "$kernel" ]] || die "$kernel is not an executable file"
     worker=$(dirname -- "$kernel")/chariox-app-wasm-worker
     [[ -f "$worker" && -x "$worker" ]] || die "$worker is missing; an installed kernel cannot run any App without the worker built with it"
+    node_worker=$(dirname -- "$kernel")/chariox-app-node-worker
+    [[ -f "$node_worker" && -x "$node_worker" ]] || die "$node_worker is missing; an installed kernel cannot run Node Apps without the worker built with it"
     cli=$(dirname -- "$kernel")/chariox
     [[ -f "$cli" && -x "$cli" ]] || die "$cli is missing; use the chariox CLI bundled with this kernel"
     bundle_bin=$(dirname -- "$kernel")
@@ -86,6 +89,7 @@ case "$command" in
     for file in "${CODEC_FILES[@]}"; do
       put "$bundle_codecs/$file" "$CODEC_DIR/$file" 0644 && restart=1
     done
+    put "$node_worker" "$NODE_WORKER" 0555 && restart=1
     put "$kernel" "$KERNEL" 0755 && restart=1
     put "$here/start-kernel.sh" "$START" 0755 && restart=1
     if put "$here/chariox-kernel.service" "$UNIT" 0644; then
@@ -112,7 +116,7 @@ case "$command" in
       say "stop and disable $SERVICE"
       systemctl --user disable --now --quiet "$SERVICE"
     fi
-    for path in "$UNIT" "$START" "$KERNEL" "$CLI" "$WORKER" "$CODEC_DIR/libavcodec.so.61" "$CODEC_DIR/libavutil.so.59" "$CODEC_DIR/COPYING.LGPLv2.1" "$CODEC_DIR/FFMPEG-NOTICE.txt"; do
+    for path in "$UNIT" "$START" "$KERNEL" "$CLI" "$WORKER" "$NODE_WORKER" "$CODEC_DIR/libavcodec.so.61" "$CODEC_DIR/libavutil.so.59" "$CODEC_DIR/COPYING.LGPLv2.1" "$CODEC_DIR/FFMPEG-NOTICE.txt"; do
       if [[ -e "$path" ]]; then say "remove $path"; rm -f -- "$path"; fi
     done
     systemctl --user daemon-reload

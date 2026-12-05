@@ -736,4 +736,13 @@ pub use workspace::*;
 /// `AgentLiveness.stop_ends` (what a Stop of the agent ends besides its turn); `CancelActivePrompt.expected_stop_ends`
 /// carries the Stop list the person approved; a Stop whose list changed, or that finds a turn started when it expected
 /// none, cancels nothing and answers `StopScopeChanged` with the current `stop_ends` (and `active_prompt_id` of a running turn).
+/// Local 1027 (the Mail stack, one number): adds generic TCP/TLS App account binding fields (`auth_kind`, `tcp_endpoints`,
+/// `vault_binding_id`) on `GrantAppAccountRequest`/`AppAccountSummary`, `StandingClass::SendMessage`
+/// (account-scoped standing permission), and read-only paginated `InspectAppConfirmationInput` ->
+/// `AppConfirmationInputChunk` for inspecting oversized `person_confirmed` payloads before Confirm.
+/// Also 1027: generic kernel-owned OAuth 2.0 PKCE flow requests (`StartAppOAuth`,
+/// `GetAppOAuthStatus`) -> `AppOAuthFlow` for Vault-backed App accounts.
+/// Local 1032 (Host OAuth UI option (a), peer stays 460): adds optional `present_in_session_id` and
+/// `bind_on_complete` on `StartAppOAuthRequest`, `CancelAppOAuth` request, `binding_status`/`bound_account`
+/// on `AppOAuthFlowSummary`, and owner-only `chariox.oauth.{start,status,cancel}` on `CallUserAppView`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1024;

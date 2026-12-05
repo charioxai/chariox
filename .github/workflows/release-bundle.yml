@@ -107,19 +107,21 @@ jobs:
           CHARIOX_RELEASE_VERSION: ${{ env.VERSION }}
           CHARIOX_SOURCE_COMMIT: ${{ github.sha }}
         run: |
-          # The kernel opens its WASM App worker only beside itself. One cargo invocation builds both, so
-          # they share the profile, the feature set and the dependency features (the worker's seccomp filter
-          # is tested against the tokio the kernel enables).
-          bins=(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker)
-          cargo build --release --locked ${{ matrix.kernel_features }} -p chariox-kernel -p chariox-relay -p chariox-app-package -p chariox-app-wasm-worker "${bins[@]/#/--bin=}"
+          # The kernel opens its App workers only beside itself. One cargo invocation builds them with the
+          # kernel, so they share the profile, the feature set and the dependency features (the workers'
+          # seccomp filters are tested against the tokio the kernel enables).
+          bins=(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker chariox-app-node-worker)
+          cargo build --release --locked ${{ matrix.kernel_features }} -p chariox-kernel -p chariox-relay -p chariox-app-package -p chariox-app-wasm-worker -p chariox-app-node-worker "${bins[@]/#/--bin=}"
           mkdir -p unsigned/bin
-          cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker} unsigned/bin/
+          cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker} unsigned/bin/
           if [[ "${{ matrix.platform }}" == "linux-x64" ]]; then
             mkdir -p unsigned/lib/chariox/display-codecs
             cp "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" "$RUNNER_TEMP/display-codecs/lib/COPYING.LGPLv2.1" "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" unsigned/lib/chariox/display-codecs/
           fi
       - name: Check the WASM App worker starts
         run: unsigned/bin/chariox-app-wasm-worker identity | grep -q "\"workerBuild\""
+      - name: Check the Node App worker starts
+        run: unsigned/bin/chariox-app-node-worker identity --node "$(which node)" | grep -q "\"workerBuild\""
       - name: Check Linux kernel startup without display libraries
         if: matrix.platform == 'linux-x64'
         run: |
@@ -168,6 +170,9 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.prepare.outputs.commit }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -175,6 +180,30 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-linux-x64
+      - name: Bundle built-in Mail (no signing secrets)
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          npm --prefix apps/mail ci --omit=dev --ignore-scripts
+          node scripts/pack-builtin-mail.mjs --bundle-only --stage-out "$RUNNER_TEMP/mail-bundle"
+      - name: Pack and sign built-in Mail
+        env:
+          BUILTIN_APP_KEY: ${{ secrets.CHARIOX_BUILTIN_APP_KEY }}
+          BUILTIN_APP_TRUST: ${{ vars.CHARIOX_BUILTIN_APP_TRUST }}
+        run: |
+          trap 'rm -f "$RUNNER_TEMP/builtin-app.key" "$RUNNER_TEMP/builtin-app.trust.json"' EXIT
+          mkdir -p "$RUNNER_TEMP/executables" && tar -xzf unsigned-linux-x64.tar.gz -C "$RUNNER_TEMP/executables"
+          if [[ -z "$BUILTIN_APP_KEY" || -z "$BUILTIN_APP_TRUST" ]]; then
+            echo "::error::CHARIOX_BUILTIN_APP_KEY and CHARIOX_BUILTIN_APP_TRUST must be configured in the release environment"
+            exit 1
+          fi
+          (umask 077; printf '%s\n' "$BUILTIN_APP_KEY" > "$RUNNER_TEMP/builtin-app.key")
+          printf '%s\n' "$BUILTIN_APP_TRUST" > "$RUNNER_TEMP/builtin-app.trust.json"
+          node scripts/pack-builtin-mail.mjs \
+            --from-stage "$RUNNER_TEMP/mail-bundle" \
+            --key "$RUNNER_TEMP/builtin-app.key" \
+            --trust "$RUNNER_TEMP/builtin-app.trust.json" \
+            --pack-bin "$RUNNER_TEMP/executables/bin/chariox-app-package" \
+            --out-dir "$RUNNER_TEMP/builtin-apps"
       - name: Assemble, sign and verify the bundle
         env:
           RELEASE_KEY: ${{ secrets.CHARIOX_RELEASE_KEY }}
@@ -182,11 +211,11 @@ jobs:
         run: |
           trap 'rm -f "$RUNNER_TEMP/release.pem"' EXIT
           out="$RUNNER_TEMP/out"
-          mkdir "$RUNNER_TEMP/executables" && tar -xzf unsigned-linux-x64.tar.gz -C "$RUNNER_TEMP/executables"
           node scripts/release-bundle.mjs slice-context --source-commit "$COMMIT" --output "$RUNNER_TEMP/slice-build-context"
           node scripts/release-bundle.mjs assemble --platform linux-x64 --version "$VERSION" --source-commit "$COMMIT" \
             --executables "$RUNNER_TEMP/executables" \
             --slice-build-context "$RUNNER_TEMP/slice-build-context" \
+            --builtin-apps-dir "$RUNNER_TEMP/builtin-apps" \
             --output "$out/$BUNDLE"
           (umask 077; printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release.pem")
           node scripts/release-bundle.mjs sign --bundle "$out/$BUNDLE" --signing-key "$RUNNER_TEMP/release.pem"
@@ -222,12 +251,20 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.prepare.outputs.commit }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-darwin-arm64
+      - name: Bundle built-in Mail (no signing secrets, before keychain load)
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          npm --prefix apps/mail ci --omit=dev --ignore-scripts
+          node scripts/pack-builtin-mail.mjs --bundle-only --stage-out "$RUNNER_TEMP/mail-bundle"
       - name: Load the Developer ID identity and notary profile into a temporary keychain
         env:
           P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
@@ -249,8 +286,28 @@ jobs:
           test "$("$RUNNER_TEMP/signed/bin/chariox-kernel" --version)" = "chariox-kernel $VERSION"
           # The kernel's WASM App worker must still start under the hardened runtime with only allow-jit.
           "$RUNNER_TEMP/signed/bin/chariox-app-wasm-worker" identity | grep -q "\"workerBuild\""
+          # The kernel's Node App worker must also start under the hardened runtime.
+          "$RUNNER_TEMP/signed/bin/chariox-app-node-worker" identity --node "$(which node)" | grep -q "\"workerBuild\""
           # MP-07 / MP-11: exercise Setup's JavaScriptCore after signing too.
           test "$("$RUNNER_TEMP/signed/bin/chariox-setup" --version)" = "Chariox Setup $VERSION"
+      - name: Pack and sign built-in Mail
+        env:
+          BUILTIN_APP_KEY: ${{ secrets.CHARIOX_BUILTIN_APP_KEY }}
+          BUILTIN_APP_TRUST: ${{ vars.CHARIOX_BUILTIN_APP_TRUST }}
+        run: |
+          trap 'rm -f "$RUNNER_TEMP/builtin-app.key" "$RUNNER_TEMP/builtin-app.trust.json"' EXIT
+          if [[ -z "$BUILTIN_APP_KEY" || -z "$BUILTIN_APP_TRUST" ]]; then
+            echo "::error::CHARIOX_BUILTIN_APP_KEY and CHARIOX_BUILTIN_APP_TRUST must be configured in the release environment"
+            exit 1
+          fi
+          (umask 077; printf '%s\n' "$BUILTIN_APP_KEY" > "$RUNNER_TEMP/builtin-app.key")
+          printf '%s\n' "$BUILTIN_APP_TRUST" > "$RUNNER_TEMP/builtin-app.trust.json"
+          node scripts/pack-builtin-mail.mjs \
+            --from-stage "$RUNNER_TEMP/mail-bundle" \
+            --key "$RUNNER_TEMP/builtin-app.key" \
+            --trust "$RUNNER_TEMP/builtin-app.trust.json" \
+            --pack-bin "$RUNNER_TEMP/signed/bin/chariox-app-package" \
+            --out-dir "$RUNNER_TEMP/builtin-apps"
       - name: Assemble, sign and verify the bundle
         env:
           RELEASE_KEY: ${{ secrets.CHARIOX_RELEASE_KEY }}
@@ -262,6 +319,7 @@ jobs:
           node scripts/release-bundle.mjs assemble --platform darwin-arm64 --version "$VERSION" --source-commit "$COMMIT" \
             --executables "$RUNNER_TEMP/signed" \
             --slice-build-context "$RUNNER_TEMP/slice-build-context" \
+            --builtin-apps-dir "$RUNNER_TEMP/builtin-apps" \
             --macos-signing-receipt "$RUNNER_TEMP/macos-signing-receipt.json" \
             --output "$out/$BUNDLE"
           (umask 077; printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release.pem")

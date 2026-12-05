@@ -44,6 +44,88 @@ pub(crate) fn emit_in(
     )
 }
 
+/// Outgoing App event storage key (`workflow_id = ""`): `app_inbox.rs` rejects
+/// blank incoming `route_id`s, so `""` is mathematically disjoint from every
+/// valid incoming route (even one named `"outgoing"` or `"$outgoing"`).
+pub(crate) const OUTGOING_ROUTE_ID: &str = "";
+
+pub(crate) fn emit_outgoing_in(
+    tx: &Transaction<'_>,
+    owner_id: &str,
+    installation_id: &str,
+    event_name: &str,
+    occurrence_id: &str,
+    payload: &serde_json::Value,
+    now_ms: u64,
+) -> Result<bool, DaemonError> {
+    let source_json: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM workflow_notification_exit_sources
+             WHERE owner_id=?1 AND session_id=?2 AND workflow_id=?3 AND exit_node_id=?4 AND enabled=1",
+            params![
+                owner_id,
+                installation_id,
+                OUTGOING_ROUTE_ID,
+                exit_key(crate::local::NotificationSourceKind::AppEvent, event_name)
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some(source_json) = source_json else {
+        return Ok(false);
+    };
+    let source: WorkflowNotificationSource = decode(&source_json)?;
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO workflow_notification_occurrences VALUES (?1,?2,NULL)",
+            params![source.source_id, occurrence_id],
+        )
+        .map_err(sql)?;
+    prune_occurrences(tx).map_err(sql)?;
+    if inserted == 0 {
+        return Ok(false);
+    }
+    completion::publish_in(
+        tx,
+        &source,
+        occurrence_id,
+        WorkflowOutputPayload::new(text_of(payload), Vec::new())
+            .with_data(chariox_app_package::option_values(&source.options, payload)),
+        Vec::new(),
+        now_ms,
+    )?;
+    Ok(true)
+}
+
+impl crate::durable_state::DurableKernelStateStore {
+    pub(crate) fn publish_outgoing_app_event(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        event_name: &str,
+        occurrence_id: &str,
+        payload: &serde_json::Value,
+        now_ms: u64,
+    ) -> Result<bool, DaemonError> {
+        let mut connection = self
+            .lock_connection("durable_state.publish_outgoing_app_event")
+            .map_err(|_| error("durable state unavailable"))?;
+        let tx = connection.transaction().map_err(sql)?;
+        let published = emit_outgoing_in(
+            &tx,
+            owner_id,
+            installation_id,
+            event_name,
+            occurrence_id,
+            payload,
+            now_ms,
+        )?;
+        tx.commit().map_err(sql)?;
+        Ok(published)
+    }
+}
+
 /// Where the declared fields are: a generator's typed `data`, or the App event payload itself
 /// for a route the owner feeds.
 fn event_data<'a>(route: &InboxRoute, payload: &'a serde_json::Value) -> &'a serde_json::Value {

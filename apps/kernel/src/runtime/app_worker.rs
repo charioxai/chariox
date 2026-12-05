@@ -239,6 +239,7 @@ impl Admission {
                             | "state.list"
                             | "state.transaction"
                             | "events.emit"
+                            | "events.publish"
                             | "events.status"
                             | "events.automations"
                             | "events.retry"

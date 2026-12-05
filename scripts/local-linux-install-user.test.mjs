@@ -24,7 +24,7 @@ async function harness(t) {
   await stub("python3", "exit 0")
   await stub("systemctl", `echo "$*" >> "${base}/systemctl.log"; case "$*" in *is-active*|*is-enabled*) [ -e "${base}/active" ] ;; esac; case "$*" in *start*) touch "${base}/active" ;; esac`)
   await stub("systemd-run", `printf '%s\\n' "$@" > "${base}/systemd-run.args"; while [ "$#" -gt 0 ]; do case "$1" in -p|--property) shift 2 ;; -*) shift ;; *) break ;; esac; done; exec env -i HOME="$HOME" PATH="$PATH" "$@"`)
-  for (const name of ["chariox", "chariox-kernel", "chariox-app-wasm-worker"]) {
+  for (const name of ["chariox", "chariox-kernel", "chariox-app-wasm-worker", "chariox-app-node-worker"]) {
     await writeFile(join(bundle, name), `#!/bin/sh\necho ${name}\n`)
     await chmod(join(bundle, name), 0o755)
   }
@@ -46,15 +46,20 @@ test("the user install puts the WASM App worker beside the installed kernel, rea
   const result = run("install", "--kernel", join(bundle, "chariox-kernel"))
   assert.equal(result.status, 0, result.stderr)
   const worker = join(home, ".local/bin/chariox-app-wasm-worker")
+  const nodeWorker = join(home, ".local/bin/chariox-app-node-worker")
   assert.equal(await readFile(worker, "utf8"), "#!/bin/sh\necho chariox-app-wasm-worker\n")
-  // The kernel trusts a worker it owns only when the owner cannot write it.
+  assert.equal(await readFile(nodeWorker, "utf8"), "#!/bin/sh\necho chariox-app-node-worker\n")
+  // The kernel trusts workers it owns only when the owner cannot write them.
   assert.equal(await mode(worker), 0o555)
+  assert.equal(await mode(nodeWorker), 0o555)
   assert.equal(await mode(join(home, ".local/bin/chariox-kernel")), 0o755)
   const again = run("install", "--kernel", join(bundle, "chariox-kernel"))
   assert.equal(again.status, 0, again.stderr)
   assert.match(again.stdout, /unchanged .*chariox-app-wasm-worker/)
+  assert.match(again.stdout, /unchanged .*chariox-app-node-worker/)
   assert.equal(run("uninstall").status, 0)
   assert.equal(existsSync(worker), false)
+  assert.equal(existsSync(nodeWorker), false)
 })
 
 test("the user install refuses a kernel without its worker beside it and changes nothing", async t => {

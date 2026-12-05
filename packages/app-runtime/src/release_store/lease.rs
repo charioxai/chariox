@@ -9,6 +9,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::{Path, PathBuf},
 };
 
 type Result<T> = std::result::Result<T, ReleaseStoreError>;
@@ -75,11 +76,13 @@ pub(super) fn stored_archive(store: &Dir, digest: &str) -> Result<StoredReleaseA
 pub struct VerifiedReleaseLease {
     _root: Dir,
     payload: Dir,
+    payload_path: PathBuf,
     package_digest: String,
     manifest: ReleaseManifest,
     declarations: Declarations,
     ui_assets: ui_assets::Inventory,
     component: Option<(String, usize, String)>,
+    node_entry: Option<(String, usize, String)>,
     migrations: std::collections::BTreeMap<String, (usize, String)>,
 }
 impl VerifiedReleaseLease {
@@ -91,6 +94,24 @@ impl VerifiedReleaseLease {
     }
     pub fn declarations(&self) -> &Declarations {
         &self.declarations
+    }
+    /// Immutable, shared-locked payload directory for read-only containment mounts.
+    pub fn payload_path(&self) -> &Path {
+        &self.payload_path
+    }
+
+    /// Verify the Node backend entry still matches its signed size and digest
+    /// inside the held release payload directory.
+    pub fn verify_node_entry(&self) -> Result<(String, String)> {
+        let (path, size, digest) = self
+            .node_entry
+            .as_ref()
+            .ok_or(ReleaseStoreError::InvalidExisting)?;
+        let bytes = self.read_payload_file(path, *size, digest)?;
+        if std::str::from_utf8(&bytes).is_err() {
+            return Err(ReleaseStoreError::InvalidExisting);
+        }
+        Ok((path.clone(), digest.clone()))
     }
 
     /// Re-read through the held directory and compare the exact signed bytes.
@@ -104,7 +125,11 @@ impl VerifiedReleaseLease {
             .manifest
             .wasm()
             .ok_or(ReleaseStoreError::InvalidExisting)?;
-        self.read_component(path, *size, digest, &manifest.world)
+        let world = manifest
+            .world
+            .as_deref()
+            .ok_or(ReleaseStoreError::InvalidExisting)?;
+        self.read_component(path, *size, digest, world)
     }
 
     /// Only signed migration entries retained by this verified lease qualify.
@@ -121,13 +146,20 @@ impl VerifiedReleaseLease {
         )
     }
 
-    fn read_component(
-        &self,
-        path: &str,
-        size: usize,
-        digest: &str,
-        world: &str,
-    ) -> Result<super::aot_cache::VerifiedComponent> {
+    /// Verify a signed Node migration script inside the held payload tree.
+    pub fn verify_node_migration(&self, path: &str) -> Result<String> {
+        let (size, digest) = self
+            .migrations
+            .get(path)
+            .ok_or(ReleaseStoreError::InvalidExisting)?;
+        let bytes = self.read_payload_file(path, *size, digest)?;
+        if std::str::from_utf8(&bytes).is_err() {
+            return Err(ReleaseStoreError::InvalidExisting);
+        }
+        Ok(digest.clone())
+    }
+
+    fn read_payload_file(&self, path: &str, size: usize, digest: &str) -> Result<Vec<u8>> {
         let mut directory = self.payload.child(OsStr::new("."))?;
         let mut parts = path.split('/').peekable();
         let name = loop {
@@ -146,6 +178,17 @@ impl VerifiedReleaseLease {
         if bytes.len() != size || super::aot_cache::digest(&bytes) != digest {
             return Err(ReleaseStoreError::InvalidExisting);
         }
+        Ok(bytes)
+    }
+
+    fn read_component(
+        &self,
+        path: &str,
+        size: usize,
+        digest: &str,
+        world: &str,
+    ) -> Result<super::aot_cache::VerifiedComponent> {
+        let bytes = self.read_payload_file(path, size, digest)?;
         Ok(super::aot_cache::VerifiedComponent::new(
             bytes,
             digest.to_owned(),
@@ -157,6 +200,7 @@ impl VerifiedReleaseLease {
 
 pub(super) fn verified(
     store: &Dir,
+    store_path: &Path,
     package: &impl VerifiedApp,
     archive: &[u8],
 ) -> Result<VerifiedReleaseLease> {
@@ -182,10 +226,26 @@ pub(super) fn verified(
     let manifest = package.release_manifest();
     let component = manifest
         .wasm()
-        .map(|manifest| {
+        .and_then(|manifest| manifest.runtime.wasm_component())
+        .map(|component_path| {
             let (path, bytes) = package
                 .files()
-                .find(|(path, _)| *path == manifest.runtime.component)
+                .find(|(path, _)| *path == component_path)
+                .ok_or(ReleaseStoreError::InvalidExisting)?;
+            Ok::<_, ReleaseStoreError>((
+                path.to_owned(),
+                bytes.len(),
+                super::aot_cache::digest(bytes),
+            ))
+        })
+        .transpose()?;
+    let node_entry = manifest
+        .wasm()
+        .and_then(|manifest| manifest.runtime.node_entry())
+        .map(|entry_path| {
+            let (path, bytes) = package
+                .files()
+                .find(|(path, _)| *path == entry_path)
                 .ok_or(ReleaseStoreError::InvalidExisting)?;
             Ok::<_, ReleaseStoreError>((
                 path.to_owned(),
@@ -213,11 +273,13 @@ pub(super) fn verified(
     Ok(VerifiedReleaseLease {
         _root: root,
         payload,
+        payload_path: store_path.join(name).join("payload"),
         package_digest: digest.into(),
         manifest,
         declarations: package.declarations().clone(),
         ui_assets: ui_assets::inventory(package),
         component,
+        node_entry,
         migrations,
     })
 }

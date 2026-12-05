@@ -130,7 +130,7 @@ export async function executeAppCommand(
     const days = flags.length === 0 ? 30 : flags.length === 2 && flags[0] === "--days" && /^[1-9][0-9]{0,3}$/.test(flags[1]!) ? Number(flags[1]) : flags.length === 1 && flags[0] === "--never" ? null : undefined
     if (verb === "list" && installation && rest.length === 2) request = listAppStandingRequest(installation)
     else if (verb === "revoke" && installation && account && rest.length === 3) request = revokeAppStandingRequest(installation, account)
-    else if (verb === "grant" && installation && account && repo && days !== undefined && (standingClass === "merge" || standingClass === "close" || standingClass === "delete_branch" || standingClass === "review")) {
+    else if (verb === "grant" && installation && account && repo && days !== undefined && (standingClass === "merge" || standingClass === "close" || standingClass === "delete_branch" || standingClass === "review" || standingClass === "send_message")) {
       request = grantAppStandingRequest(installation, account, repo, standingClass as AppStandingClass, days === null ? undefined : Date.now() + days * day)
     } else return { ok: false, message: usage }
   } else if (action === "file" && rest[0] === "revoke" && rest[1] && rest.length <= 3) {

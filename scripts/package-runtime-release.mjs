@@ -8,7 +8,7 @@ import { bootArtifacts } from '../deploy/runtime-release/boot-release.mjs'
 
 // Run on the release signer. Lane drills use an ephemeral TEST key only.
 const options = Object.fromEntries(process.argv.slice(2).reduce((pairs, arg, i, args) => i % 2 ? pairs : [...pairs, [arg, args[i + 1]]], []))
-for (const name of ['kernel', 'bootstrap', 'enrollment-observer', 'bootstrap-unit', 'worker', 'relay', 'avcodec', 'avutil', 'ffmpeg-license', 'ffmpeg-notice', 'signing-key', 'source', 'output']) {
+for (const name of ['kernel', 'bootstrap', 'enrollment-observer', 'bootstrap-unit', 'worker', 'node-worker', 'relay', 'avcodec', 'avutil', 'ffmpeg-license', 'ffmpeg-notice', 'signing-key', 'source', 'output']) {
   if (!options[`--${name}`]) throw new Error(`missing --${name}`)
 }
 const output = resolve(options['--output'])
@@ -26,6 +26,7 @@ const sha = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}
 const kernel = await readFile(options['--kernel'])
 const bootstrap = await readFile(options['--bootstrap'])
 const worker = await readFile(options['--worker'])
+const nodeWorker = await readFile(options['--node-worker'])
 const relay = await readFile(options['--relay'])
 const avcodec = await readFile(options['--avcodec'])
 const avutil = await readFile(options['--avutil'])
@@ -38,7 +39,7 @@ const attestation = Buffer.from(JSON.stringify({ schemaVersion: 1, sourceCommit,
 ] }) + '\n')
 const directory = dirname(fileURLToPath(import.meta.url))
 const contents = new Map([
-  ['chariox-kernel', kernel], ['chariox-managed-bootstrap', bootstrap], ['chariox-app-wasm-worker', worker],
+  ['chariox-kernel', kernel], ['chariox-managed-bootstrap', bootstrap], ['chariox-app-wasm-worker', worker], ['chariox-app-node-worker', nodeWorker],
   ['libavcodec.so.61', avcodec], ['libavutil.so.59', avutil],
   ['COPYING.LGPLv2.1', ffmpegLicense], ['FFMPEG-NOTICE.txt', ffmpegNotice],
   ['chariox-enrollment-observer', await readFile(options['--enrollment-observer'])],

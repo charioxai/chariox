@@ -13,6 +13,7 @@ const inputs = join(root, 'inputs');
 await put(join(inputs, 'chariox-kernel'), '#!/bin/sh\nexit 0\n');
 await put(join(inputs, 'chariox-managed-bootstrap'), '#!/bin/sh\nexit 0\n');
 await put(join(inputs, 'chariox-relay'), '#!/bin/sh\nexit 0\n');
+await put(join(inputs, 'chariox-app-node-worker'), '#!/bin/sh\nexit 0\n');
 await put(join(inputs, 'libavcodec.so.61'), 'test-libavcodec.so.61\n', 0o644);
 await put(join(inputs, 'libavutil.so.59'), 'test-libavutil.so.59\n', 0o644);
 await put(join(inputs, 'COPYING.LGPLv2.1'), 'GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n', 0o644);
@@ -28,7 +29,7 @@ const output = join(root, 'release');
 const packaged = JSON.parse(execFileSync('node', [join(sourceRoot, 'scripts/package-runtime-release.mjs'),
   '--enrollment-observer', join(inputs, 'chariox-managed-bootstrap'), '--bootstrap-unit', join(inputs, 'chariox-managed-bootstrap'),
   '--kernel', join(inputs, 'chariox-kernel'), '--bootstrap', join(inputs, 'chariox-managed-bootstrap'),
-  '--worker', join(inputs, 'chariox-app-wasm-worker'), '--relay', join(inputs, 'chariox-relay'),
+  '--worker', join(inputs, 'chariox-app-wasm-worker'), '--node-worker', join(inputs, 'chariox-app-node-worker'), '--relay', join(inputs, 'chariox-relay'),
   '--avcodec', join(inputs, 'libavcodec.so.61'), '--avutil', join(inputs, 'libavutil.so.59'),
   '--ffmpeg-license', join(inputs, 'COPYING.LGPLv2.1'), '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
   '--signing-key', join(inputs, 'signing-key.pem'), '--source', source, '--output', output], { encoding: 'utf8' }));

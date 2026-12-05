@@ -1,0 +1,66 @@
+{
+  "events": [
+    {
+      "name": "mail_received",
+      "schemaVersion": 1,
+      "direction": "outgoing",
+      "payloadSchema": {
+        "type": "object",
+        "title": "New Mail",
+        "required": [
+          "account",
+          "folder",
+          "messageId",
+          "threadId",
+          "from",
+          "fromDomain",
+          "subject",
+          "snippet",
+          "dateMs",
+          "hasAttachment",
+          "text"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "account": { "type": "string" },
+          "folder": { "type": "string" },
+          "messageId": { "type": "string" },
+          "threadId": { "type": "string" },
+          "from": { "type": "string" },
+          "fromDomain": { "type": "string" },
+          "subject": { "type": "string" },
+          "snippet": { "type": "string" },
+          "dateMs": { "type": "integer" },
+          "hasAttachment": { "type": "boolean" },
+          "text": { "type": "string" }
+        },
+        "x-chariox-options": [
+          {
+            "name": "from_domain",
+            "label": "Sender domain",
+            "type": "text",
+            "field": "fromDomain"
+          },
+          {
+            "name": "account",
+            "label": "Account",
+            "type": "text",
+            "field": "account"
+          },
+          {
+            "name": "folder",
+            "label": "Folder",
+            "type": "text",
+            "field": "folder"
+          },
+          {
+            "name": "has_attachment",
+            "label": "Has attachment",
+            "type": "boolean",
+            "field": "hasAttachment"
+          }
+        ]
+      }
+    }
+  ]
+}
