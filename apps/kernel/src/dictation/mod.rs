@@ -163,7 +163,12 @@ impl DictationService {
                 let received_bytes = {
                     let mut inner = self.lock();
                     match inner.uploads.append(owner, &upload_id, offset, &pcm_base64) {
-                        Ok(received) => received,
+                        Ok(received) => {
+                            if offset == 0 {
+                                inner.partials.clear(owner, &upload_id);
+                            }
+                            received
+                        }
                         Err(error) => {
                             if error == AudioError::TooLong {
                                 inner.partials.clear(owner, &upload_id);
@@ -469,17 +474,18 @@ impl DictationService {
                 false,
             ));
         }
-        let (pcm, language, cached) = {
+        let (generation, language, cached) = {
             let mut inner = self.lock();
-            let pcm = inner
+            let (generation, total_bytes) = inner
                 .uploads
-                .snapshot(owner, upload_id)
-                .map_err(audio_refusal)?;
+                .meta(owner, upload_id)
+                .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
             let language = inner.settings.languages.get(owner).cloned();
-            let cached = inner
-                .partials
-                .cached_if_fresh(owner, upload_id, pcm.len() as u64);
-            (pcm, language, cached)
+            let cached =
+                inner
+                    .partials
+                    .cached_if_fresh(owner, upload_id, generation, total_bytes as u64);
+            (generation, language, cached)
         };
         if let Some(mut hypothesis) = cached {
             if hypothesis.language.is_empty() {
@@ -487,24 +493,61 @@ impl DictationService {
             }
             return Ok(hypothesis);
         }
-        let _permit = self.transcribing.acquire().await.map_err(|_| {
-            refuse(
-                "dictation_busy",
-                "Dictation is shutting down. Try again.",
-                true,
-            )
-        })?;
+        let _permit = match self.transcribing.try_acquire() {
+            Ok(permit) => permit,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                let mut inner = self.lock();
+                let mut hypothesis = inner.partials.latest(owner, upload_id, generation);
+                if hypothesis.language.is_empty() {
+                    hypothesis.language = inner
+                        .settings
+                        .languages
+                        .get(owner)
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                return Ok(hypothesis);
+            }
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                return Err(refuse(
+                    "dictation_busy",
+                    "Dictation is shutting down. Try again.",
+                    true,
+                ));
+            }
+        };
+        let (generation, total_bytes, window_pcm, language) = {
+            let mut inner = self.lock();
+            let (generation, total_bytes) = inner
+                .uploads
+                .meta(owner, upload_id)
+                .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
+            let language = inner.settings.languages.get(owner).cloned();
+            if let Some(mut hypothesis) =
+                inner
+                    .partials
+                    .cached_if_fresh(owner, upload_id, generation, total_bytes as u64)
+            {
+                if hypothesis.language.is_empty() {
+                    hypothesis.language = language.unwrap_or_default();
+                }
+                return Ok(hypothesis);
+            }
+            let (snap_gen, snap_total, window_pcm) = inner
+                .uploads
+                .snapshot_window(owner, upload_id, PARTIAL_WINDOW_BYTES)
+                .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
+            (snap_gen, snap_total as u64, window_pcm, language)
+        };
         self.model_use.fetch_add(1, Ordering::SeqCst);
-        let total_bytes = pcm.len() as u64;
         let service = self.clone();
         let model_language = language.clone();
         let attempt = tokio::task::spawn_blocking(move || {
-            let window = partial_window(&pcm);
             service
                 .engine
                 .transcribe(
                     &service.spec.path(&service.dir),
-                    &pcm16_to_f32(window),
+                    &pcm16_to_f32(&window_pcm),
                     model_language.as_deref(),
                 )
                 .map_err(|message| refuse("dictation_transcription_failed", &message, true))
@@ -520,10 +563,19 @@ impl DictationService {
         })??;
         let cleaned = spoken_text(&heard.text);
         let mut inner = self.lock();
-        if inner.uploads.contains(owner, upload_id) {
-            Ok(inner
-                .partials
-                .record(owner, upload_id, total_bytes, &cleaned, &heard.language))
+        if inner
+            .uploads
+            .meta(owner, upload_id)
+            .is_some_and(|(current_gen, _)| current_gen == generation)
+        {
+            Ok(inner.partials.record(
+                owner,
+                upload_id,
+                generation,
+                total_bytes,
+                &cleaned,
+                &heard.language,
+            ))
         } else {
             Ok(PartialHypothesis {
                 text: cleaned,
