@@ -300,9 +300,23 @@ export function hydrateSessionHistoryOutlineAgentEntries(
   let nextId = 0
   let activeTurnId: number | null = null
 
+  const orderedTurns = orderedSessionHistoryOutlineTurns(agent.turns)
+  const earliestTurnSeq = agent.next_cursor != null && orderedTurns.length > 0
+    ? Math.min(
+        ...orderedTurns.flatMap((turn) => [
+          ...(turn.user_prompt ? [turn.user_prompt.entry_index] : []),
+          ...(turn.entries ?? []).map((entry) => entry.entry_index),
+          ...(turn.blobs ?? []).map((blob) => blob.sequence_start),
+        ]),
+      )
+    : null
+  const scopedRoomNotices = earliestTurnSeq !== null && Number.isFinite(earliestTurnSeq)
+    ? (options.roomNotices ?? []).filter((entry) => entry.entry_index >= earliestTurnSeq)
+    : (options.roomNotices ?? [])
+
   const leadingNotices = deduplicateSortedNoticeEntries([
     ...(agent.notices ?? []),
-    ...(options.roomNotices ?? []),
+    ...scopedRoomNotices,
   ])
   if (leadingNotices.length > 0) {
     for (const entry of hydrateSessionHistoryTranscriptEntries(leadingNotices)) {
@@ -310,7 +324,7 @@ export function hydrateSessionHistoryOutlineAgentEntries(
     }
   }
 
-  orderedSessionHistoryOutlineTurns(agent.turns).forEach((turn, turnIndex) => {
+  orderedTurns.forEach((turn, turnIndex) => {
     const turnId = sessionHistoryOutlineTurnDisplayId(turn, turnIndex)
     const completedAtMs = sessionHistoryOutlineTurnCompletedAtMs(turn)
     const lifecycle = sessionHistoryOutlineTurnLifecycle(turn)

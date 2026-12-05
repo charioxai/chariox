@@ -181,6 +181,7 @@ export function createCliAppProcessRuntimeComposition(
     pumpTerminalOutput: deps.pumpTerminalOutput,
     pollRuntimeNotices: deps.pollRuntimeNotices,
     ...(deps.consumeHydratedNotice ? { consumeHydratedNotice: deps.consumeHydratedNotice } : {}),
+    ...(deps.finishHydratedNoticeCatchup ? { finishHydratedNoticeCatchup: deps.finishHydratedNoticeCatchup } : {}),
     promptInputRefController: deps.promptInputRefController,
     transcriptScrollboxRefController: deps.transcriptScrollboxRefController,
     primaryTranscriptRuntimeStore: deps.primaryTranscriptRuntimeStore,

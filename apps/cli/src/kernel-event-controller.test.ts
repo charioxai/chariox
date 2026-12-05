@@ -608,5 +608,28 @@ test("row325 broadcast runtime notice already hydrated from session outline is s
     notices.map((n) => n.message),
     ["Chariox trusted /work/proj for Claude Code."],
   )
+
+  // After initial catch-up finishes (or expires), a genuine future live notice with matching text is NOT suppressed.
+  dedup.recordFromEntries([
+    { role: "notice", text: "Permission changed to yolo by you.", historyEntryIndex: 9 },
+  ])
+  dedup.finishInitialCatchup()
+  controller.applyRuntimeNotices([
+    { message: "Permission changed to yolo by you." },
+  ] satisfies RuntimeNoticeRecord[])
+  assert.deepEqual(
+    notices.map((n) => n.message),
+    ["Chariox trusted /work/proj for Claude Code.", "Permission changed to yolo by you."],
+  )
+
+  // Window expiry also stops suppressing future live notices even without an explicit poll drain.
+  let clock = 1_000
+  const timed = createHydratedNoticeDeduplicator({ windowMs: 5_000, now: () => clock })
+  timed.recordFromEntries([
+    { role: "notice", text: "Permission changed to yolo by you.", historyEntryIndex: 10 },
+  ])
+  clock = 7_000
+  assert.equal(timed.consume("Permission changed to yolo by you."), false)
+
   controller.disposeConnectionDisplay()
 })

@@ -44,7 +44,7 @@ export type CliPrimaryTranscriptCompositionDeps = {
   setHistoryLoadingState: AnyFn
   setSessionHydratingState: AnyFn
   setEntries: AnyFn
-  onReplaceTranscriptEntries?: (nextEntries: TranscriptEntry[]) => void
+  onPrimeAttachedHistory?: (entries: TranscriptEntry[]) => void
   setPromptHistoryEntries: AnyFn
   promptHistoryEntries?: AnyFn
   promptHistoryIndex?: AnyFn
@@ -249,7 +249,6 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
     restorePrependedHistory: (request) => deps.historyScrollRestoreController.restorePrependedHistory(request),
   })
   const replaceTranscriptEntries = (nextEntries: TranscriptEntry[], agentId?: string | null) => {
-    deps.onReplaceTranscriptEntries?.(nextEntries)
     primaryTranscriptEntryController.replaceEntries(nextEntries, agentId)
   }
   const prependTranscriptEntries = primaryTranscriptEntryController.prependEntries
@@ -263,6 +262,8 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
         && cursorState.agentId === visibleAgentId,
     )
   }
+
+  let pendingRoomNotices: import("@chariox/kernel-client/kernel-types").SessionHistoryPageEntry[] = []
 
   const loadOlderVisibleHistory = async () => {
     const cursorState = deps.nextHistoryCursor()
@@ -287,7 +288,18 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
           ? { agentId: visibleAgentId, cursor: outlineAgent.next_cursor }
           : null,
       )
-      const hydratedOlderEntries = outlineAgent ? hydrateSessionHistoryOutlineAgentEntries(outlineAgent) : []
+      const reachedOldest = !outlineAgent?.next_cursor
+      const oldestRoomNotices = reachedOldest && pendingRoomNotices.length > 0
+        ? pendingRoomNotices.splice(0, pendingRoomNotices.length)
+        : undefined
+      const hydratedOlderEntries = outlineAgent
+        ? hydrateSessionHistoryOutlineAgentEntries(
+            outlineAgent,
+            oldestRoomNotices?.length
+              ? { roomNotices: oldestRoomNotices }
+              : undefined,
+          )
+        : []
       const olderEntries = hydratedOlderEntries
       if (olderEntries.length === 0) {
         return false
@@ -312,7 +324,11 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
   const attachedSessionPrimeController = createAttachedSessionPrimeController({
     splitAgentResponseMode: deps.splitAgentResponseMode,
     maxAgentsPerScreen: deps.maxAgentsPerScreen,
-    loadSessionHistoryOutline: (sessionId, agentIds) => getSessionHistoryOutline(deps.client, sessionId, agentIds, 4),
+    loadSessionHistoryOutline: async (sessionId, agentIds) => {
+      const outline = await getSessionHistoryOutline(deps.client, sessionId, agentIds, 4)
+      pendingRoomNotices = outline.notices ? [...outline.notices] : []
+      return outline
+    },
     setAgentPaneEntries: (agentId, nextEntries) => {
       deps.setAgentPaneEntries((current: any) => ({
         ...current,
@@ -320,7 +336,10 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
       }))
     },
     setAgentPanePreview: deps.setAgentPanePreview,
-    replaceTranscriptEntries,
+    replaceTranscriptEntries: (entries, agentId) => {
+      deps.onPrimeAttachedHistory?.(entries)
+      replaceTranscriptEntries(entries, agentId)
+    },
     setNextHistoryCursor: deps.setNextHistoryCursor,
   })
   const primeAttachedSessionBinding = attachedSessionPrimeController.prime
@@ -364,7 +383,10 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
     },
     setAgentPanePreview: deps.setAgentPanePreview,
     setSessionHydratingState: deps.setSessionHydratingState,
-    replaceTranscriptEntries,
+    replaceTranscriptEntries: (entries, agentId) => {
+      deps.onPrimeAttachedHistory?.(entries)
+      replaceTranscriptEntries(entries, agentId)
+    },
     prependTranscriptEntries,
     logWarning: (message, fields) => {
       deps.appLogger?.warn(message, fields)

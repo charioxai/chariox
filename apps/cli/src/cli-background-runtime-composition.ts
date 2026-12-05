@@ -79,6 +79,7 @@ export type CliBackgroundRuntimeCompositionDeps = {
   updateSessionChrome: AnyFn
   appendNotice: AnyFn
   consumeHydratedNotice?: (message: string) => boolean
+  finishHydratedNoticeCatchup?: () => void
   working: AnyFn
   supportsKernelEventStream: boolean
   recoverProviderRun: AnyFn
@@ -650,6 +651,7 @@ export function createCliBackgroundRuntimeComposition(deps: CliBackgroundRuntime
     synchronizeRoomEnvironmentActivity: roomEnvironmentActivityController.synchronize,
     appendNotice: (message) => deps.appendNotice(message),
     ...(deps.consumeHydratedNotice ? { consumeHydratedNotice: deps.consumeHydratedNotice } : {}),
+    ...(deps.finishHydratedNoticeCatchup ? { finishHydratedNoticeCatchup: deps.finishHydratedNoticeCatchup } : {}),
     getSessionState: deps.getSessionState,
     ...(deps.getWorkspaceLiveSyncStatus && deps.setWorkspaceLiveSyncStatus
       ? {

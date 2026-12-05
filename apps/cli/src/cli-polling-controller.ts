@@ -48,6 +48,7 @@ type CliPollingControllerDeps = {
   synchronizeRoomEnvironmentActivity: () => Promise<unknown>
   appendNotice: (message: string) => void
   consumeHydratedNotice?: (message: string) => boolean
+  finishHydratedNoticeCatchup?: () => void
   getSessionState: (sessionId: string) => Promise<RuntimeSession>
   getWorkspaceLiveSyncStatus?: (sessionId: string) => Promise<WorkspaceLiveSyncStatus>
   setWorkspaceLiveSyncStatus?: (status: WorkspaceLiveSyncStatus | null) => void
@@ -154,6 +155,7 @@ export function createCliPollingController(deps: CliPollingControllerDeps) {
           }
           deps.appendNotice(notice.message)
         }
+        deps.finishHydratedNoticeCatchup?.()
       },
     })
   }

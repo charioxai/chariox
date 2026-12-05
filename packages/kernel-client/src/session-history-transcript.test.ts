@@ -1209,4 +1209,28 @@ test("row325 turn-less agent and room notices hydrate before turns in sequence o
       { role: "assistant", text: "hello" },
     ],
   )
+
+  // When next_cursor is non-null (older turns remain above this page), pre-turn roomNotices older
+  // than the earliest loaded turn are held back so pagination and cached-history reconciliation stay ordered.
+  const pagedEntries = hydrateSessionHistoryOutlineAgentEntries(
+    {
+      agent_id: "agent-1",
+      turns: [outlineTurn(10, "prompt-2", "second", "reply-2")],
+      next_cursor: { before_sequence: 10 },
+    },
+    {
+      roomNotices: [
+        noticePage(3, null, "Pre-turn room notice.", 90),
+        noticePage(15, null, "Recent room notice.", 150),
+      ],
+    },
+  )
+  assert.deepEqual(
+    pagedEntries.map((entry) => ({ role: entry.role, text: entry.text })),
+    [
+      { role: "notice", text: "Recent room notice." },
+      { role: "user", text: "second" },
+      { role: "assistant", text: "reply-2" },
+    ],
+  )
 })

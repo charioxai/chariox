@@ -938,7 +938,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     scheduleTimer: startTimeout,
     isAttached, sessionHydrating, loadingHistory, nextHistoryCursor,
     setNextHistoryCursor, entryCounter, setEntryCounter, setHistoryLoadingState, setSessionHydratingState,
-    onReplaceTranscriptEntries: (nextEntries) => hydratedNotices.recordFromEntries(nextEntries),
+    onPrimeAttachedHistory: (nextEntries) => hydratedNotices.recordFromEntries(nextEntries),
     setEntries: (nextEntries) => {
       setEntries(reconcile(nextEntries))
     },
@@ -1250,6 +1250,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     pumpTerminalOutput: (sessionId: string, attachmentId: string) => pumpTerminalOutput(client, sessionId, attachmentId),
     pollRuntimeNotices: (sessionId: string, attachmentId: string) => pollRuntimeNotices(client, sessionId, attachmentId),
     consumeHydratedNotice: hydratedNotices.consume,
+    finishHydratedNoticeCatchup: hydratedNotices.finishInitialCatchup,
     promptInputRefController, transcriptScrollboxRefController, primaryTranscriptRuntimeStore, syncPromptPlaceholder,
     logViewDebug, footerFlashController, clearPendingPromptDraftPersist, cancelPendingTurnCompletion,
     sessionChromeUpdateController, promptInputHistoryRefreshController, transcriptHistoryAutoloadController, setWorkingAnimationFrame,

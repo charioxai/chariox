@@ -1571,6 +1571,9 @@ CREATE TABLE IF NOT EXISTS history_events (
 
 CREATE INDEX IF NOT EXISTS idx_history_events_session_sequence
     ON history_events(session_id, sequence);
+CREATE INDEX IF NOT EXISTS idx_history_events_session_notices
+    ON history_events(session_id, agent_id, sequence)
+    WHERE kind = 'notice';
 CREATE INDEX IF NOT EXISTS idx_history_events_turn_usage
     ON history_events(session_id, prompt_id, provider_run_id, sequence DESC)
     WHERE json_extract(event_json, '$.metadata.provider_usage_accounting_v1') IS NOT NULL;
