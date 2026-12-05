@@ -576,7 +576,7 @@ async fn offload_job_memory_stop_retains_typed_reason_after_process_and_pipes_se
     let directory = crate::test_support::TestWorktree::new("offload-job-memory-outcome");
     let service = super::queue_tests::limited(96 * 1024 * 1024, u64::MAX / 2);
     let id = service
-        .open_job_as(
+        .open_enveloped_job_as(
             "room",
             crate::session::DEFAULT_LOCAL_USER_ID,
             directory.path(),
@@ -584,6 +584,7 @@ async fn offload_job_memory_stop_retains_typed_reason_after_process_and_pipes_se
             &crate::local::JobNeeds::default(),
             None,
             Some("agent".into()),
+            None,
             None,
         )
         .unwrap();

@@ -787,3 +787,37 @@ fn a_known_heavy_launch_waits_for_an_admitted_predicted_heavy_command_before_it_
         .for_each(|member| member.lock().unwrap().admission.clear());
     assert!(admission.reserve("heavy", &heavy, cwd, false).is_ok());
 }
+
+#[test]
+fn forced_launch_admission_logs_manual_start_now_reason() {
+    let capture = crate::logging::capture::start();
+    let admission = LaunchAdmission::limited(512 * MIB, 1 << 40);
+    let cwd = Path::new("/");
+    let command = vec!["start-now-523-override".into()];
+    let need = 4096 * 1024 * MIB;
+    assert!(admission
+        .reserve_with_memory("exec-523", &command, cwd, false, need)
+        .is_err());
+    let permit = admission
+        .reserve_with_memory("exec-523", &command, cwd, true, need)
+        .expect("forced start_now admits a memory-held launch");
+    drop(permit);
+    let started: Vec<_> = capture
+        .records()
+        .into_iter()
+        .filter(|line| {
+            line.contains("start-now-523-override") && line.contains("admission started (Memory)")
+        })
+        .collect();
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert!(
+        started[0].contains("the person started it now, whatever the room"),
+        "forced override must not claim room is free: {:?}",
+        started[0]
+    );
+    assert!(
+        !started[0].contains("the room it waited for is free"),
+        "{:?}",
+        started[0]
+    );
+}
