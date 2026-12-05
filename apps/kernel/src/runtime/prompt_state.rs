@@ -1129,6 +1129,33 @@ impl PromptStateOwner {
         Some(completed)
     }
 
+    /// Complete the active prompt only once `commit` made its ending durable, while admission
+    /// and cancellation cannot replace it: a failed commit leaves it active for a retry. The
+    /// callback gets the prompt and its queue and must not reenter this owner.
+    pub(crate) fn complete_active_prompt_with_commit(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        expected_prompt_id: Option<&str>,
+        commit: impl FnOnce(&PromptQueueItem, &VecDeque<PromptQueueItem>) -> Result<(), DaemonError>,
+    ) -> Result<Option<PromptQueueItem>, DaemonError> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        let Some(current) = state.active_prompt.as_ref().filter(|prompt| {
+            expected_prompt_id.is_none_or(|expected_prompt_id| prompt.id() == expected_prompt_id)
+        }) else {
+            return Ok(None);
+        };
+        commit(current, &state.queued_prompts)?;
+        let mut completed = state
+            .take_active_prompt()
+            .expect("the active prompt was checked above under this lock");
+        completed.set_status(PromptStatus::Completed);
+        Ok(Some(completed))
+    }
+
     /// Failure cannot take a turn whose physical cancellation owns settlement.
     pub(crate) fn fail_active_prompt_if_matches(
         &self,

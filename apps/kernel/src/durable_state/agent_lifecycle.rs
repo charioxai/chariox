@@ -1580,6 +1580,8 @@ fn for_turn(
 thread_local! {
     /// Virtual machine steps of the last visible-tasks read on this thread.
     pub(crate) static VISIBLE_TASK_STEPS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// Task registration lists loaded on this thread, so a test can bound what one operation reads.
+    pub(crate) static REGISTRATION_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tasks decoded on this thread, so a test can bound what one operation reads.
     pub(crate) static DECODED_TASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Inbox rows decoded by the recipient reads on this thread.
@@ -1956,6 +1958,8 @@ fn tasks_where(
 }
 
 fn registrations(tx: &Connection, task: &str) -> Result<Vec<Registration>, DaemonError> {
+    #[cfg(test)]
+    REGISTRATION_LOADS.with(|n| n.set(n.get() + 1));
     let mut q = tx
         .prepare("SELECT id,payload FROM agent_registrations WHERE task_id=?1")
         .map_err(sql)?;
@@ -2084,6 +2088,11 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
             "source_completed" | "source_lost" | "peer_event"
         ) && p.kind == e.kind
         {
+            // A creator can hear its peer's end through a plain follow before or after its spawn's
+            // follow does: its one receipt carries the answer whichever arrived first.
+            let stored = p.payload.get("public_answer").is_some();
+            let answered =
+                e.kind == "peer_event" && stored != e.payload.get("public_answer").is_some();
             let mut left = p.payload.clone();
             let mut right = e.payload.clone();
             if let (Some(left), Some(right)) = (left.as_object_mut(), right.as_object_mut()) {
@@ -2091,8 +2100,15 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
                 left.remove("task_ids");
                 right.remove("task_id");
                 right.remove("task_ids");
+                if answered {
+                    left.remove("public_answer");
+                    right.remove("public_answer");
+                }
             }
             if left == right {
+                if answered && !stored {
+                    p.payload["public_answer"] = e.payload["public_answer"].clone();
+                }
                 let mut ids = std::collections::BTreeSet::new();
                 for value in [&p.payload, &e.payload] {
                     if let Some(id) = value["task_id"].as_str() {

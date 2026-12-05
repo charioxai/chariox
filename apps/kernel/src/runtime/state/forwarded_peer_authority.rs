@@ -98,7 +98,7 @@ impl KernelRuntimeState {
         &self,
         context: &crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext,
         admitted_prompt_states: &[crate::session::PromptStatus],
-        allow_unbound_native_run: bool,
+        allow_unbound_run: bool,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         self.authorize_current_forwarded_binding()?;
         let agent = self.owned.agent_store.get_agent(&context.home_agent_id)?;
@@ -124,28 +124,35 @@ impl KernelRuntimeState {
                     prompt.id() == expected && admitted_prompt_states.contains(&prompt.status())
                 })
         });
-        // A native composer keeps its process after task completion clears the
-        // active-turn binding. Its next typed or home-submitted hook receipt
-        // can arrive before dispatch restores that binding; home prompt checks
-        // still require the exact admitted turn. Ordinary tools get no exception.
+        // Home binds the worker run only when it settles the submit ACK, and a
+        // completed turn clears it, so a receipt can arrive while it is unbound.
+        // A live run home already projects for the agent pins the receipt to that
+        // process; a native composer keeps its process across turns and reports
+        // even without a home turn. Before home projects this turn's run, the exact
+        // admitted home turn pins it (row 787). Ordinary tools get no exception.
+        let unbound_run_matches = allow_unbound_run
+            && remote.active_worker_provider_run_id.is_none()
+            && match self
+                .owned
+                .provider_run_projection
+                .get_for_agent(&context.home_session_id, agent.id())
+                .filter(|run| run.state() == crate::provider::ProviderRunState::Running)
+            {
+                Some(run) => {
+                    run.id()
+                        == crate::provider::projected_leased_provider_run_id(
+                            &context.leased_agent_id,
+                            &context.worker_provider_run_id,
+                        )
+                        && (context.home_prompt_id.is_some()
+                            || run.client_interface()
+                                == crate::provider::ProviderClientInterface::NativeTui)
+                }
+                None => context.home_prompt_id.is_some(),
+            };
         let run_matches = remote.active_worker_provider_run_id.as_deref()
             == Some(context.worker_provider_run_id.as_str())
-            || (allow_unbound_native_run
-                && remote.active_worker_provider_run_id.is_none()
-                && self
-                    .owned
-                    .provider_run_projection
-                    .get_for_agent(&context.home_session_id, agent.id())
-                    .is_some_and(|run| {
-                        run.id()
-                            == crate::provider::projected_leased_provider_run_id(
-                                &context.leased_agent_id,
-                                &context.worker_provider_run_id,
-                            )
-                            && run.client_interface()
-                                == crate::provider::ProviderClientInterface::NativeTui
-                            && run.state() == crate::provider::ProviderRunState::Running
-                    }));
+            || unbound_run_matches;
         if agent.session_id() != context.home_session_id
             || self.owned.config_projection.snapshot().daemon_id != context.home_kernel_id
             || remote.worker_kernel_id != context.worker_kernel_id

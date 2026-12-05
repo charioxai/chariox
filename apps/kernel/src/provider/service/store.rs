@@ -1133,6 +1133,11 @@ impl ProviderProcessServiceStore {
             .bind_opencode_runtime_for_test(run_id, endpoint, session_id);
     }
 
+    /// Records the skills a provider-accepted prompt delivered. Only a retryable
+    /// durable write fails here, so the delivery settlement retries it. Any other
+    /// failure, such as a leased worker's home refusing or not answering the
+    /// receipt, costs only the skills' Loaded mark: the prompt still becomes
+    /// Delivered, so its output is read and its turn ends (row 787).
     pub(crate) fn acknowledge_skill_prompt_delivery(
         &self,
         session_id: &str,
@@ -1145,11 +1150,30 @@ impl ProviderProcessServiceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Some(bridge) = bridge {
-            let run = self.get_run(provider_run_id)?;
-            bridge.acknowledge_prompt(&run, session_id, agent_id, prompt_id)?;
+        let Some(bridge) = bridge else {
+            return Ok(());
+        };
+        let run = self.get_run(provider_run_id)?;
+        match bridge.acknowledge_prompt(&run, session_id, agent_id, prompt_id) {
+            Err(error) if crate::durable_state::is_retryable_durable_write_error(&error) => {
+                Err(error)
+            }
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.prompt_delivery",
+                    "skill delivery receipt was not recorded; the prompt is delivered",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "prompt_id": prompt_id,
+                        "provider_run_id": provider_run_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                Ok(())
+            }
+            Ok(()) => Ok(()),
         }
-        Ok(())
     }
 
     pub(crate) fn acknowledge_skill_hook_delivery(

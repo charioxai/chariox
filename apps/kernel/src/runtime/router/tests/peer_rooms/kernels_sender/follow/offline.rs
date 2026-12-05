@@ -658,7 +658,9 @@ fn a_spawned_peer_whose_first_turn_ends_before_the_spawn_is_answered_still_reach
 
 /// `kernel` creates the spawned peer for the first spawn, then drops off before the answer is
 /// back; it answers every later request. The peer it created is named in `created`.
-fn link_losing_the_first_spawn_answer(kernel: &Kernel) -> Arc<std::sync::Mutex<Option<String>>> {
+pub(super) fn link_losing_the_first_spawn_answer(
+    kernel: &Kernel,
+) -> Arc<std::sync::Mutex<Option<String>>> {
     let router = kernel.router.clone();
     let created = Arc::new(std::sync::Mutex::new(None));
     let seen = created.clone();
@@ -860,6 +862,7 @@ fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest> {
                 source: source.clone(),
                 occurrence_id: "perm-fence".into(),
                 event: PeerEventKind::TurnEnded,
+                public_answer: None,
             },
         },
         RelayPeerRequest::DeliverPeerAgentOutcome {

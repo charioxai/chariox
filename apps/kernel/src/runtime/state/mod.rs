@@ -560,6 +560,11 @@ struct KernelRuntimeOwnedState {
     remote_prompt_recoveries: remote_prompt_claim_runtime::RemotePromptRecoveryClaimStore,
     remote_steer_receipt_reconciliations:
         Arc<std::sync::Mutex<BTreeSet<(String, String, String)>>>,
+    /// The committed leased endings (session, prompt) one finisher is writing right now.
+    remote_prompt_settlement_finishers: Arc<std::sync::Mutex<BTreeSet<(String, String)>>>,
+    /// Committed leased endings whose end this kernel run already showed (git turn, completion
+    /// message); each leaves when its record is finished.
+    remote_prompt_endings_shown: Arc<std::sync::Mutex<BTreeSet<(String, String)>>>,
     agent_trigger_gateways: agent_trigger_gateway::AgentTriggerGatewayStore,
     workflow_publication_runtimes:
         crate::runtime::state::workflow_publication_runtime_lifecycle::WorkflowPublicationRuntimeProcessStore,
@@ -771,6 +776,7 @@ mod remote_prompt_claim_runtime;
 mod remote_prompt_dispatch_execution_runtime;
 mod remote_prompt_dispatch_runtime;
 mod remote_prompt_dispatch_settlement_runtime;
+mod remote_prompt_ending_runtime;
 mod remote_prompt_lifecycle_runtime;
 mod remote_prompt_owned_state;
 mod remote_prompt_projection_drain_runtime;
@@ -1545,6 +1551,8 @@ impl KernelRuntimeState {
                 remote_steer_receipt_reconciliations: Arc::new(std::sync::Mutex::new(
                     BTreeSet::new(),
                 )),
+                remote_prompt_settlement_finishers: Arc::default(),
+                remote_prompt_endings_shown: Arc::default(),
                 slice_private_relay_connectors,
                 agent_trigger_gateways: Default::default(),
                 workflow_publication_runtimes:
@@ -1730,6 +1738,8 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         capability_name: Option<&str>,
     ) -> Result<(), DaemonError> {
+        #[cfg(test)]
+        crate::agent::agent_write_hook::run(agent.id());
         self.owned.durable_state_store.append_event(
             kind,
             Some(agent.id().to_string()),

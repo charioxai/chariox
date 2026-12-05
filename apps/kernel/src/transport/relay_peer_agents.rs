@@ -61,6 +61,8 @@ pub enum PeerAgentOutcome {
         source: PeerAgentStamp,
         occurrence_id: String,
         event: PeerEventKind,
+        /// The followed agent's final answer, as a follower on its own kernel gets it.
+        public_answer: Option<serde_json::Value>,
     },
     /// The answer to a message the receiving kernel's agent sent with a reply requested.
     Reply {
@@ -201,6 +203,7 @@ mod shapes {
                     source: b.clone(),
                     occurrence_id: "turn-7".into(),
                     event: PeerEventKind::TurnEnded,
+                    public_answer: Some(serde_json::json!({"excerpt": "done"})),
                 },
             },
             RelayPeerRequest::DeliverPeerAgentOutcome {

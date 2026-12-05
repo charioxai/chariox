@@ -23,6 +23,18 @@ pub(crate) struct DurablePromptStateEventPayload {
     /// The turn this state took off the Room whose settlement is not published yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ended_turn: Option<EndedTurnSettlement>,
+    /// A leased turn's ending this state commits, together with its prompt's removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remote_settlement:
+        Option<crate::durable_state::remote_prompt_settlements::RemotePromptSettlement>,
+    /// The agent state this commit leaves, when it changes it: replay applies it in this
+    /// event's place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_state: Option<crate::agent::AgentState>,
+    /// The leased agent's worker run this commit leaves, when it changes it: replay applies it
+    /// in this event's place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) worker_run: Option<CommittedWorkerRun>,
 }
 
 /// A turn taken off the Room and what its settlement publishes: its outcome (failed with
@@ -72,6 +84,31 @@ pub(crate) struct HeldEndedTurn {
     pub(crate) session_id: String,
     pub(crate) agent_id: String,
     pub(crate) ended_turn: EndedTurnSettlement,
+
+
+/// The worker run a prompt commit leaves on a leased agent's binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CommittedWorkerRun {
+    /// The worker accepted the turn on this run.
+    Bound(String),
+    /// The turn ended or never started on the worker.
+    Unbound,
+}
+
+/// The agent fields a prompt commit owns: the agent's state and its leased worker run. Each
+/// commit records the ones it changes in its own prompt-state event and replay restores them in
+/// log order; a whole-agent record (alias, settings, hide) never restores them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CommittedAgentFields {
+    pub(crate) state: Option<crate::agent::AgentState>,
+    pub(crate) worker_run: Option<CommittedWorkerRun>,
+}
+
+impl CommittedAgentFields {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.state.is_none() && self.worker_run.is_none()
+    }
 }
 
 impl DurablePromptStateEventPayload {
@@ -102,6 +139,19 @@ impl DurablePromptStateEventPayload {
         )
     }
 
+    pub(crate) fn capture_from_session(session: &RuntimeSession, agent_id: &str) -> Self {
+        Self::capture_parts(
+            session,
+            agent_id,
+            session.active_prompt_for_agent(agent_id).cloned(),
+            session
+                .queued_prompts_for_agent(agent_id)
+                .cloned()
+                .unwrap_or_default(),
+            None,
+        )
+    }
+
     pub(crate) fn capture_parts(
         session: &RuntimeSession,
         agent_id: &str,
@@ -127,7 +177,24 @@ impl DurablePromptStateEventPayload {
                 .find(|agent| agent.id() == agent_id)
                 .and_then(|agent| agent.last_prompt_sent_at_ms()),
             ended_turn,
+            remote_settlement: None,
+            agent_state: None,
+            worker_run: None,
         }
+    }
+
+    /// The agent fields this event's commit left.
+    pub(crate) fn committed_agent_fields(&self) -> CommittedAgentFields {
+        CommittedAgentFields {
+            state: self.agent_state,
+            worker_run: self.worker_run.clone(),
+        }
+    }
+
+    fn leaving(mut self, agent: CommittedAgentFields) -> Self {
+        self.agent_state = agent.state;
+        self.worker_run = agent.worker_run;
+        self
     }
 
     pub(crate) fn restore_private_states(&mut self) {
@@ -159,6 +226,71 @@ pub(crate) fn append_durable_prompt_state_event(
         DurablePromptStateEventPayload::capture(session, agent_id, prompts),
     )
 }
+
+
+/// The prompt state of `agent_id` and the agent fields its commit leaves, in one append.
+pub(crate) fn append_durable_prompt_state_event_leaving_agent(
+    store: &DurableKernelStateStore,
+    session: &RuntimeSession,
+    agent_id: &str,
+    agent: CommittedAgentFields,
+) -> Result<(), DaemonError> {
+    #[cfg(test)]
+    let leaves_idle = agent.state == Some(crate::agent::AgentState::Idle);
+    let payload = DurablePromptStateEventPayload::capture_from_session(session, agent_id).leaving(agent);
+    append_prompt_state_payload(store, payload)?;
+    #[cfg(test)]
+    if leaves_idle {
+        idle_commit_hook::run(agent_id);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod idle_commit_hook {
+    //! A test runs one step right after the next prompt-state commit that leaves an agent Idle.
+    use std::sync::Mutex;
+
+    type Hook = (String, Box<dyn FnOnce() + Send>);
+    static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+    pub(crate) fn after_next(agent_id: &str, step: impl FnOnce() + Send + 'static) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((agent_id.to_string(), Box::new(step)));
+    }
+
+    pub(super) fn run(agent_id: &str) {
+        let step = {
+            let mut hooks = HOOKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(hooked, _)| hooked == agent_id)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(step) = step {
+            step();
+        }
+    }
+}
+
+/// The prompt state of `agent_id` without its ended leased prompt, that prompt's settlement and
+/// the agent state the ending leaves, in one commit.
+pub(crate) fn append_durable_prompt_state_event_with_remote_settlement(
+    store: &DurableKernelStateStore,
+    session: &RuntimeSession,
+    settlement: crate::durable_state::remote_prompt_settlements::RemotePromptSettlement,
+    agent: CommittedAgentFields,
+) -> Result<(), DaemonError> {
+    let mut payload =
+        DurablePromptStateEventPayload::capture_from_session(session, &settlement.agent_id).leaving(agent);
+    payload.remote_settlement = Some(settlement);
+    append_prompt_state_payload(store, payload)
+}
+
 
 pub(crate) fn append_prompt_state_payload(
     store: &DurableKernelStateStore,

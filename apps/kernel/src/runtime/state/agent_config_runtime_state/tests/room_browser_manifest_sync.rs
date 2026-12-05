@@ -1248,7 +1248,7 @@ async fn paused_prompt_dispatch_and_provider_launch_serialize_with_room_bind_and
         .owned
         .settle_remote_dispatch_if_current(
             &submission.remote_dispatch.unwrap(),
-            Some("provider-run-current"),
+            Ok("provider-run-current"),
         )
         .unwrap();
     let dispatch_session = fixture

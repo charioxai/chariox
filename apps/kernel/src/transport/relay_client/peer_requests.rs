@@ -1505,6 +1505,29 @@ pub(super) async fn handle_daemon_peer_request(
                 };
             }
         },
+        RelayPeerRequest::ReconcileLeasedPromptReceipt {
+            leased_agent_id,
+            home_prompt_id,
+            execution_lease_id,
+        } => match router
+            .relay_reconcile_leased_prompt_receipt(
+                &leased_agent_id,
+                &home_prompt_id,
+                &execution_lease_id,
+            )
+            .await
+        {
+            Ok(receipt) => RelayPeerResponse::LeasedPromptReceiptQueried {
+                receipt: Some(receipt),
+            },
+            Err(error) => {
+                return RelayRequestOutcome {
+                    display_event: None,
+                    encrypted_response: None,
+                    error: Some(map_relay_error(&error)),
+                };
+            }
+        },
         RelayPeerRequest::ReconcileLeasedPromptSteerReceipt {
             leased_agent_id,
             steer_id,
@@ -2755,6 +2778,9 @@ fn lease_resource(request: &RelayPeerRequest) -> Option<LeaseResource<'_>> {
             leased_agent_id, ..
         }
         | RelayPeerRequest::GetLeasedPromptReceipt {
+            leased_agent_id, ..
+        }
+        | RelayPeerRequest::ReconcileLeasedPromptReceipt {
             leased_agent_id, ..
         }
         | RelayPeerRequest::UpdateLeasedSudo {

@@ -113,7 +113,10 @@
           "agent_id": "agent-b"
         },
         "occurrence_id": "turn-7",
-        "event": "turn_ended"
+        "event": "turn_ended",
+        "public_answer": {
+          "excerpt": "done"
+        }
       }
     },
     {

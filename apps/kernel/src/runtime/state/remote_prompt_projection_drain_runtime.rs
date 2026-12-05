@@ -244,9 +244,15 @@ impl KernelRuntimeState {
                             }
                             return;
                         }
-                        tokio::time::sleep(remote_prompt_transport_retry_delay(
-                            transport_retry_attempt,
-                        ))
+                        // A rate-limited Cloud names when to ask again; asking sooner
+                        // only extends the limit.
+                        let retry_hint =
+                            crate::transport::relay_client::cloud_retry_hint(&error.to_string())
+                                .unwrap_or_default();
+                        tokio::time::sleep(
+                            remote_prompt_transport_retry_delay(transport_retry_attempt)
+                                .max(retry_hint),
+                        )
                         .await;
                         continue;
                     }

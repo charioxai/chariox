@@ -842,6 +842,22 @@ impl KernelRuntimeOwnedState {
         }
     }
 
+    /// The same update, or why its record could not be written: a retry writes it again.
+    pub(super) fn write_metaagent_event_prompt_delivery_for_prompt(
+        &self,
+        prompt_id: &str,
+        status: crate::runtime::metaagent_event::MetaagentEventPromptDeliveryStatus,
+        error: Option<String>,
+    ) -> Result<(), DaemonError> {
+        let Some(record) = self
+            .metaagent_events
+            .update_prompt_delivery_status_for_prompt(prompt_id, status, error)
+        else {
+            return Ok(());
+        };
+        self.append_metaagent_event_record("metaagent.event.delivery_updated", &record)
+    }
+
     pub(super) fn retry_pending_metaagent_event_prompts_for_provider_run(
         &self,
         run: &crate::provider::RuntimeProviderRun,
@@ -922,13 +938,7 @@ impl KernelRuntimeOwnedState {
         kind: &'static str,
         record: &crate::runtime::metaagent_event::MetaagentEventRecord,
     ) {
-        if let Err(error) = self.durable_state_store.append_event(
-            kind,
-            Some(record.event_id.clone()),
-            serde_json::json!({
-                "record": record,
-            }),
-        ) {
+        if let Err(error) = self.append_metaagent_event_record(kind, record) {
             crate::logging::warn_with_fields(
                 "metaagent.event",
                 "failed to persist metaagent event record",
@@ -940,6 +950,22 @@ impl KernelRuntimeOwnedState {
                 }),
             );
         }
+    }
+
+    fn append_metaagent_event_record(
+        &self,
+        kind: &'static str,
+        record: &crate::runtime::metaagent_event::MetaagentEventRecord,
+    ) -> Result<(), DaemonError> {
+        self.durable_state_store
+            .append_event(
+                kind,
+                Some(record.event_id.clone()),
+                serde_json::json!({
+                    "record": record,
+                }),
+            )
+            .map(|_| ())
     }
 
     pub(super) fn steer_active_metaagent_prompt(

@@ -950,41 +950,14 @@ impl KernelRuntimeState {
         worker_run: Option<&str>,
         state: &str,
     ) {
-        let (room, agent) = (&dispatch.session_id, &dispatch.agent_id);
-        let result = (|| {
-            let Some(event) = self.owned.durable_state_store.agent_event_for_prompt(
-                room,
-                agent,
-                &dispatch.prompt_id,
-            )?
-            else {
-                return Ok(());
-            };
-            if !matches!(event.state.as_str(), "submitting" | "uncertain" | "blocked") {
-                return Ok(());
-            }
-            if let Some(run) = worker_run.filter(|_| event.state == "submitting") {
-                self.owned
-                    .durable_state_store
-                    .agent_lifecycle(Operation::BindSubmission {
-                        room: room.clone(),
-                        agent: agent.clone(),
-                        sequence: event.sequence,
-                        prompt: dispatch.prompt_id.clone(),
-                        // Leased delivery never steers an active turn.
-                        target: None,
-                        run: crate::provider::projected_leased_provider_run_id(
-                            &dispatch.leased_agent_id,
-                            run,
-                        ),
-                        submit_epoch: 0,
-                        before_send: false,
-                        now: crate::session::unix_epoch_ms(),
-                    })?;
-            }
-            self.record_agent_delivery_receipt(room, agent, event.sequence, state)
-        })();
-        if let Err(error) = result {
+        if let Err(error) = self.record_leased_prompt_event_receipt(
+            &dispatch.session_id,
+            &dispatch.agent_id,
+            &dispatch.prompt_id,
+            &dispatch.leased_agent_id,
+            worker_run,
+            state,
+        ) {
             crate::logging::warn_with_fields(
                 "daemon.agent_lifecycle",
                 "MP-08/MP-09/MP-10/MP-11 A10: leased wake receipt retained for sweep reconciliation",
@@ -1045,6 +1018,43 @@ impl KernelRuntimeState {
             );
         }
         Ok(())
+    }
+pub(super) fn record_leased_prompt_event_receipt(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+        leased_agent_id: &str,
+        worker_run: Option<&str>,
+        state: &str,
+    ) -> Result<(), DaemonError> {
+        let Some(event) = self
+            .owned
+            .durable_state_store
+            .agent_event_for_prompt(room, agent, prompt)?
+        else {
+            return Ok(());
+        };
+        if !matches!(event.state.as_str(), "submitting" | "uncertain" | "blocked") {
+            return Ok(());
+        }
+        if let Some(run) = worker_run.filter(|_| event.state == "submitting") {
+            self.owned
+                .durable_state_store
+                .agent_lifecycle(Operation::BindSubmission {
+                    room: room.to_string(),
+                    agent: agent.to_string(),
+                    sequence: event.sequence,
+                    prompt: prompt.to_string(),
+                    // Leased delivery never steers an active turn.
+                    target: None,
+                    run: crate::provider::projected_leased_provider_run_id(leased_agent_id, run),
+                    submit_epoch: 0,
+                    before_send: false,
+                    now: crate::session::unix_epoch_ms(),
+                })?;
+        }
+        self.record_agent_delivery_receipt(room, agent, event.sequence, state)
     }
     /// The agent could not start for this delivery: it stays pending, says when it tries again,
     /// and the sweep ends it only after the attempts are spent.

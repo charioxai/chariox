@@ -812,6 +812,8 @@ pub(crate) enum Operation {
         room: String,
         agent: String,
         generation: u64,
+        /// The follow came with the spawn that created `agent` for that kernel's agent.
+        creator: bool,
     },
     /// Ends a follow, only for the kernel that holds it and never with an older generation.
     UnfollowPeer {

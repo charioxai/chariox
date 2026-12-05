@@ -661,6 +661,47 @@ impl KernelRuntimeState {
         .await
     }
 
+    /// The query of `query_relay_leased_prompt_receipt`, made final: a prompt the worker never
+    /// received is recorded as not received, under the lock its admission takes.
+    pub(crate) async fn reconcile_relay_leased_prompt_receipt(
+        &self,
+        leased_agent_id: &str,
+        home_prompt_id: &str,
+        execution_lease_id: &str,
+    ) -> Result<crate::transport::relay_peer::LeasedPromptReceipt, DaemonError> {
+        let _operation = self.leased_agent_operations.lock(leased_agent_id).await;
+        let leased_agent_id = leased_agent_id.to_string();
+        let home_prompt_id = home_prompt_id.to_string();
+        let execution_lease_id = execution_lease_id.to_string();
+        // A leased agent this worker no longer holds runs nothing; its answer needs no provider lane.
+        let provider_run_id = match self
+            .with_app_side_effect(|app| {
+                RemoteLeaseRuntime::new(app)
+                    .leased_prompt_receipt_provider_run_id(&leased_agent_id, &home_prompt_id)
+            })
+            .await
+        {
+            Err(DaemonError::LeasedAgentNotFound { .. }) => None,
+            provider_run_id => provider_run_id?,
+        };
+        let _provider_lane = match provider_run_id.as_deref() {
+            Some(provider_run_id) => {
+                Some(self.provider_runtime_lanes.acquire(provider_run_id).await)
+            }
+            None => None,
+        };
+        self.with_app_side_effect(move |app| {
+            let mut runtime = RemoteLeaseRuntime::new(app);
+            runtime.consume_leased_agent_authorization(&leased_agent_id)?;
+            runtime.reconcile_leased_prompt_receipt(
+                &leased_agent_id,
+                &home_prompt_id,
+                &execution_lease_id,
+            )
+        })
+        .await
+    }
+
     pub(crate) async fn reconcile_relay_leased_prompt_steer_receipt(
         &self,
         leased_agent_id: &str,
@@ -1638,15 +1679,23 @@ impl KernelRuntimeState {
         for completion in outcome.completions {
             self.inject_metaagent_turn_completion_event(&session_id, &agent_id, &completion)?;
             if let Some(leased_agent_id) = leased_agent_id.as_deref() {
-                self.settle_leased_agent_task(
-                    &session_id,
-                    &agent_id,
-                    &completion.completed,
-                    leased_agent_id,
-                    &worker_provider_run_id,
-                    outcome.failure.as_ref(),
-                )
-                .await;
+                if let Err(error) = self
+                    .settle_leased_agent_task(
+                        &session_id,
+                        &agent_id,
+                        &completion.completed,
+                        leased_agent_id,
+                        &worker_provider_run_id,
+                        outcome.failure.as_ref(),
+                    )
+                    .await
+                {
+                    crate::logging::warn_with_fields(
+                        "daemon.agent_lifecycle",
+                        "MP-08/MP-09/MP-10/MP-11 A10: leased task settlement retained for sweep",
+                        serde_json::json!({"error": crate::secret_redaction::redact_secrets(&error.to_string())}),
+                    );
+                }
             }
         }
         if let Some((provider, account_profile, state)) = provider_auth_observation {

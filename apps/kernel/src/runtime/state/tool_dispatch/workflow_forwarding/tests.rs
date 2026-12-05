@@ -419,3 +419,87 @@ async fn mp11_forwarded_workflow_receipt_preserves_prompt_replaced_after_release
         Some("worker-run-1")
     );
 }
+
+// Review P1 (#1850 r9): the forwarded final submission ends the home turn, then the workflow
+// node's write fails once. The worker's submission is still answered, and the home completes the
+// exact node by itself, without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forwarded_final_submission_whose_node_write_failed_completes_the_node_without_a_restart()
+{
+    let fixture = Fixture::new();
+    let admitted = fixture.admitted().await;
+    let fault = rusqlite::Connection::open(fixture.runtime.owned.durable_state_store.path())
+        .expect("durable store should open");
+    let result = admitted
+        .dispatch_forwarded_workflow_runtime_tool_call(
+            fixture.context.clone(),
+            VALIDATE_AND_SUBMIT_WORKFLOW_RUN_OUTPUT_TOOL.into(),
+            serde_json::json!({"workflow_output_json": serde_json::json!({"answer": "released"}).to_string()}),
+            |result| {
+                // The output is stored; the node's completion write fails from here on.
+                fault
+                    .execute_batch(
+                        "CREATE TRIGGER fail_node_completion BEFORE INSERT ON durable_state_events
+                         WHEN NEW.kind = 'workflow.runtime.updated'
+                         BEGIN SELECT RAISE(FAIL, 'injected workflow node write failure'); END;",
+                    )
+                    .expect("fault trigger should install");
+                admitted.with_forwarded_binding_operation(|| Ok(result))
+            },
+        )
+        .await
+        .expect("the committed ending answers the worker's final submission");
+    assert!(result.ok && result.payload["submitted"] == true);
+    assert!(
+        fixture.active_prompt().is_none(),
+        "the home turn ended with the submission"
+    );
+    fault
+        .execute_batch("DROP TRIGGER fail_node_completion;")
+        .expect("fault trigger should drop");
+    // Nothing else starts a retry here: the home finishes the recorded ending itself.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let owned = &fixture.runtime.owned;
+        let session = owned
+            .session_store
+            .get_session(&fixture.context.home_session_id)
+            .unwrap();
+        // A completed run leaves the session for its durable archive.
+        let node_status = session
+            .workflow_run(&fixture.context.workflow_run_id)
+            .cloned()
+            .or_else(|| {
+                owned
+                    .durable_state_store
+                    .resolve_workflow_run(
+                        session.host_daemon_id(),
+                        session.id(),
+                        &fixture.context.workflow_run_id,
+                    )
+                    .unwrap()
+            })
+            .and_then(|run| {
+                run.node_runs()
+                    .iter()
+                    .find(|node| node.id() == fixture.context.workflow_node_run_id)
+                    .map(|node| node.status())
+            });
+        let pending = fixture
+            .runtime
+            .owned
+            .durable_state_store
+            .pending_remote_prompt_settlement(&fixture.context.home_session_id, "release-prompt")
+            .unwrap();
+        if node_status == Some(crate::session::WorkflowNodeRunStatus::Completed)
+            && pending.is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the home never completed the node: {node_status:?}, record {pending:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}

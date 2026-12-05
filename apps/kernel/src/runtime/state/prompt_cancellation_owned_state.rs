@@ -987,7 +987,7 @@ impl KernelRuntimeOwnedState {
             .mode
             == crate::config::HistoryArchiveMode::External;
         // Acknowledged: a held turn is let go only once history stored its outcome.
-        let written = match self.operational_history_store.append_prompt_settlement(
+        let appended = self.operational_history_store.append_prompt_settlement(
             archive_enabled,
             session_id,
             agent_id,
@@ -996,22 +996,21 @@ impl KernelRuntimeOwnedState {
             settled_at_ms,
             status.as_str(),
             failure.as_ref(),
-        ) {
-            Ok(written) => written,
-            Err(error) => {
-                crate::logging::warn_with_fields(
-                    "daemon.history",
-                    "failed to persist prompt settlement history event",
-                    serde_json::json!({
-                        "session_id": session_id,
-                        "agent_id": agent_id,
-                        "prompt_id": prompt.id(),
-                        "error": error.to_string(),
-                    }),
-                );
-                return Err(error);
-            }
-        };
+        );
+        if let Err(error) = &appended {
+            crate::logging::warn_with_fields(
+                "daemon.history",
+                "failed to persist prompt settlement history event",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": prompt.id(),
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        // The turn's own settlement is what a worker's projection sends home; it does not wait
+        // for the history row, so a cancellation whose row failed still reaches its home.
         self.completed_git_turn_snapshots
             .record_prompt_settlement_with_termination(
                 session_id,
@@ -1024,7 +1023,7 @@ impl KernelRuntimeOwnedState {
                 provider_termination,
                 failure,
             );
-        Ok(written)
+        appended
     }
 
     #[cfg(test)]

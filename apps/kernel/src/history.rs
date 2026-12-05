@@ -1288,6 +1288,7 @@ impl OperationalHistoryStore {
             metadata,
             context,
         )?;
+        // The event is durable; the archive copy is the archive's own work.
         if archive_enabled {
             if let Err(error) = self.enqueue_archive_events(std::slice::from_ref(&event)) {
                 crate::logging::warn_with_fields(

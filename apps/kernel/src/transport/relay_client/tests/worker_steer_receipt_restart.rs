@@ -1,40 +1,5 @@
 use super::support::*;
 
-fn leased_prompt_submission_request(
-    leased_agent_id: &str,
-    expected_profile: crate::transport::relay_peer::RelayAgentExecutionProfile,
-    home_session_id: &str,
-    home_agent_id: &str,
-    home_prompt_id: &str,
-    prompt: &str,
-) -> RelayPeerRequest {
-    RelayPeerRequest::SubmitLeasedPrompt {
-        leased_agent_id: leased_agent_id.to_string(),
-        expected_profile,
-        provider_resume_state: None,
-        prompt: prompt.to_string(),
-        hidden_system_context: String::new(),
-        attachments: Vec::new(),
-        workflow_context: None,
-        git_context: Some(crate::transport::relay_peer::RemoteGitTurnContext {
-            home_session_id: home_session_id.to_string(),
-            home_agent_id: home_agent_id.to_string(),
-            home_prompt_id: home_prompt_id.to_string(),
-            home_turn_id: format!("home-turn-{home_prompt_id}"),
-            source_attachment_id: None,
-            workspace_live_sync_mode: None,
-            prompt_origin: None,
-            external_provider: None,
-            external_provider_session_id: None,
-            external_provider_turn_id: None,
-            prompt_summary: "worker receipt restart fixture".to_string(),
-        }),
-        required_mcps: Vec::new(),
-        remote_extension_manifest: Default::default(),
-        native_skill_selections: Default::default(),
-    }
-}
-
 fn isolate_test_config(
     mut config: DaemonConfig,
     root: &std::path::Path,

@@ -659,6 +659,14 @@ impl AgentServiceStore {
             .set_remote_execution_active_worker_provider_run_id(agent_id, provider_run_id)
     }
 
+    pub(crate) fn apply_committed_agent_fields(
+        &self,
+        agent_id: &str,
+        fields: &crate::durable_prompt_state::CommittedAgentFields,
+    ) -> Result<(), DaemonError> {
+        self.write().apply_committed_agent_fields(agent_id, fields)
+    }
+
     pub fn clear_remote_execution(&self, agent_id: &str) -> Result<AgentInstance, DaemonError> {
         self.write().clear_remote_execution(agent_id)
     }
@@ -748,5 +756,36 @@ impl AgentServiceStore {
 
     pub fn remove_session_agents(&self, session_id: &str) -> Vec<AgentInstance> {
         self.write().remove_session_agents(session_id)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod agent_write_hook {
+    //! A test runs one step between an owner update's change of the agent and its durable write.
+    use std::sync::Mutex;
+
+    type Hook = (String, Box<dyn FnOnce() + Send>);
+    static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+    pub(crate) fn before_next_write(agent_id: &str, step: impl FnOnce() + Send + 'static) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((agent_id.to_string(), Box::new(step)));
+    }
+
+    pub(crate) fn run(agent_id: &str) {
+        let step = {
+            let mut hooks = HOOKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(hooked, _)| hooked == agent_id)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(step) = step {
+            step();
+        }
     }
 }
