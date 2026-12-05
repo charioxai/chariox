@@ -827,7 +827,7 @@ async fn a_steering_finish_is_not_shown_to_clients_as_a_user_prompt() {
         )
         .unwrap();
     for include_prefetched_content in [false, true] {
-        let crate::local::LocalDaemonResponse::SessionHistoryOutline { agents } =
+        let crate::local::LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
             crate::runtime::history_requests::execute_session_history_outline_request(
                 team.runtime.owned.operational_history_store.clone(),
                 crate::local::GetSessionHistoryOutlineRequest {

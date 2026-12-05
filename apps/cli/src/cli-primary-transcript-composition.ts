@@ -44,6 +44,7 @@ export type CliPrimaryTranscriptCompositionDeps = {
   setHistoryLoadingState: AnyFn
   setSessionHydratingState: AnyFn
   setEntries: AnyFn
+  onReplaceTranscriptEntries?: (nextEntries: TranscriptEntry[]) => void
   setPromptHistoryEntries: AnyFn
   promptHistoryEntries?: AnyFn
   promptHistoryIndex?: AnyFn
@@ -247,7 +248,10 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
     syncVisibleTranscriptPreview: deps.syncVisibleTranscriptPreview,
     restorePrependedHistory: (request) => deps.historyScrollRestoreController.restorePrependedHistory(request),
   })
-  const replaceTranscriptEntries = primaryTranscriptEntryController.replaceEntries
+  const replaceTranscriptEntries = (nextEntries: TranscriptEntry[], agentId?: string | null) => {
+    deps.onReplaceTranscriptEntries?.(nextEntries)
+    primaryTranscriptEntryController.replaceEntries(nextEntries, agentId)
+  }
   const prependTranscriptEntries = primaryTranscriptEntryController.prependEntries
 
   const hasMoreVisibleHistory = () => {

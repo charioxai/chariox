@@ -539,7 +539,7 @@ fn remote_runtime_projection_records_output_and_completion_on_home_session() {
             ),
         )
         .expect("history outline should reload");
-    let crate::local::LocalDaemonResponse::SessionHistoryOutline { agents } = response else {
+    let crate::local::LocalDaemonResponse::SessionHistoryOutline { agents, .. } = response else {
         panic!("history outline response should load");
     };
     let turn = agents

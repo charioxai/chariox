@@ -190,7 +190,7 @@ impl KernelRuntimeState {
             request,
         )
         .await?;
-        let crate::local::LocalDaemonResponse::SessionHistoryOutline { mut agents } = response
+        let crate::local::LocalDaemonResponse::SessionHistoryOutline { mut agents, .. } = response
         else {
             return Err(DaemonError::LocalTransport {
                 operation: "runtime_tool_meta.turn_overview",

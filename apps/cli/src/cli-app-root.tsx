@@ -1,4 +1,5 @@
 import { createCliAppActionsComposition } from "./cli-app-actions-composition.js"
+import { createHydratedNoticeDeduplicator } from "./runtime-notice-filter.js"
 import { createCliUserAppViewsComposition } from "./cli-user-app-views-composition.js"
 import { sessionActivePromptForAgent } from "@chariox/kernel-client/session-prompt-identity"
 import { performQueuedJobAction } from "./queued-job-actions.js"
@@ -923,6 +924,8 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     () => primaryTranscriptRuntimeStore.hasMountedSurface()
       || responseVisibleAgents().some(agent => agentPaneRuntimeStore.hasMountedSurface(agent.id)),
     () => client.requestStats()))
+  const hydratedNotices = createHydratedNoticeDeduplicator()
+  hydratedNotices.recordFromEntries(props.bootstrap.historyEntries)
   const {
     hydrateComposer, hydratePromptInputHistory, mountTranscriptEntry, reconcileMountedTranscript, updateTranscriptEntry, rebuildTranscript, flushDeferredRebuild,
     replaceTranscriptEntries, primeAttachedSessionBinding, bumpHistoryLoadGeneration, transcriptHistoryAutoloadController,
@@ -935,6 +938,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     scheduleTimer: startTimeout,
     isAttached, sessionHydrating, loadingHistory, nextHistoryCursor,
     setNextHistoryCursor, entryCounter, setEntryCounter, setHistoryLoadingState, setSessionHydratingState,
+    onReplaceTranscriptEntries: (nextEntries) => hydratedNotices.recordFromEntries(nextEntries),
     setEntries: (nextEntries) => {
       setEntries(reconcile(nextEntries))
     },
@@ -1245,6 +1249,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     applySlicesChanged, recoverAttachedSessionAfterKernelRestart, sessionBindingRepairInFlight, currentSessionEventBindingReady, syncValidatedKernelEventSubscription, setFatalError,
     pumpTerminalOutput: (sessionId: string, attachmentId: string) => pumpTerminalOutput(client, sessionId, attachmentId),
     pollRuntimeNotices: (sessionId: string, attachmentId: string) => pollRuntimeNotices(client, sessionId, attachmentId),
+    consumeHydratedNotice: hydratedNotices.consume,
     promptInputRefController, transcriptScrollboxRefController, primaryTranscriptRuntimeStore, syncPromptPlaceholder,
     logViewDebug, footerFlashController, clearPendingPromptDraftPersist, cancelPendingTurnCompletion,
     sessionChromeUpdateController, promptInputHistoryRefreshController, transcriptHistoryAutoloadController, setWorkingAnimationFrame,

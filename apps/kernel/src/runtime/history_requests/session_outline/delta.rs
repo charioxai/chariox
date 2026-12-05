@@ -41,13 +41,23 @@ pub(super) fn apply(
     cursor: Option<&SessionHistoryOutlineDeltaCursor>,
 ) -> Result<(), DaemonError> {
     let first_sequence = agent
-        .turns
+        .notices
         .first()
-        .map_or(0, |turn| turn.user_prompt.entry_index as u64);
+        .map(|notice| notice.entry_index as u64)
+        .into_iter()
+        .chain(
+            agent
+                .turns
+                .first()
+                .map(|turn| turn.user_prompt.entry_index as u64),
+        )
+        .min()
+        .unwrap_or(0);
     let after_sequence = agent
-        .turns
+        .notices
         .iter()
-        .map(|turn| {
+        .map(entry_sequence_end)
+        .chain(agent.turns.iter().map(|turn| {
             let last_entry = std::iter::once(&turn.user_prompt)
                 .chain(&turn.summary)
                 .chain(&turn.entries)
@@ -58,7 +68,7 @@ pub(super) fn apply(
                 .iter()
                 .map(|blob| blob.sequence_end)
                 .fold(last_entry, u64::max)
-        })
+        }))
         .max()
         .unwrap_or_default();
     let scope = REVISIONS.hash_one((session_id, &agent.agent_id));

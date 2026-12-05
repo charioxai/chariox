@@ -49,6 +49,8 @@ pub struct SessionHistoryBlobContentPage {
 pub struct SessionHistoryOutlineAgent {
     pub agent_id: String,
     pub turns: Vec<SessionHistoryOutlineTurn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<SessionHistoryPageEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_cursor: Option<SessionHistoryOutlineDeltaCursor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

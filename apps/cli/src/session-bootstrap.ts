@@ -90,7 +90,11 @@ export type BootstrapDeps = {
     sessionId: string,
   ) => Promise<{ entries: PromptInputHistoryEntry[] }>
   resolveVisibleAgentId: (session: RuntimeSession, preferences: CharioxPreferences) => string | null
-  prepareHistoryOutlineAgent: (agent: SessionHistoryOutlineAgent, session: RuntimeSession) => TranscriptEntry[]
+  prepareHistoryOutlineAgent: (
+    agent: SessionHistoryOutlineAgent,
+    session: RuntimeSession,
+    roomNotices?: SessionHistoryOutline["notices"],
+  ) => TranscriptEntry[]
 }
 
 export async function bootstrapSession(
@@ -385,7 +389,11 @@ async function hydrateAttachedHistory(
   ])
   const agentEntries = Object.fromEntries(outline.agents.map((agent) => [
     agent.agent_id,
-    deps.prepareHistoryOutlineAgent(agent, session),
+    deps.prepareHistoryOutlineAgent(
+      agent,
+      session,
+      agent.agent_id === visibleAgentId ? outline.notices : undefined,
+    ),
   ]))
   const historyEntries = visibleAgentId ? agentEntries[visibleAgentId] ?? [] : []
   return {

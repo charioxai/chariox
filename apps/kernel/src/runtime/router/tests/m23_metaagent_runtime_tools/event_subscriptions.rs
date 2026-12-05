@@ -341,7 +341,8 @@ async fn metaagent_turn_overview_and_blob_are_scoped_to_owned_regular_agents_inn
     )
     .await
     .expect("peer history outline should load");
-    let crate::local::LocalDaemonResponse::SessionHistoryOutline { agents } = peer_history else {
+    let crate::local::LocalDaemonResponse::SessionHistoryOutline { agents, .. } = peer_history
+    else {
         panic!("unexpected peer history response");
     };
     let peer_blob_id = agents

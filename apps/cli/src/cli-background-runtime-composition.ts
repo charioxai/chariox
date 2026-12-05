@@ -78,6 +78,7 @@ export type CliBackgroundRuntimeCompositionDeps = {
   setStatusLine: AnyFn
   updateSessionChrome: AnyFn
   appendNotice: AnyFn
+  consumeHydratedNotice?: (message: string) => boolean
   working: AnyFn
   supportsKernelEventStream: boolean
   recoverProviderRun: AnyFn
@@ -320,6 +321,7 @@ export function createCliBackgroundRuntimeComposition(deps: CliBackgroundRuntime
     setStatusLine: deps.setStatusLine,
     updateSessionChrome: deps.updateSessionChrome,
     appendNotice: (message, tone) => deps.appendNotice(message, tone === "warning" ? "warning" : "muted"),
+    ...(deps.consumeHydratedNotice ? { consumeHydratedNotice: deps.consumeHydratedNotice } : {}),
     connectedStatusLine: DEFAULT_CONNECTED_STATUS,
     markAssistantMessageCompleted: deps.markAssistantMessageCompleted,
     handleExternalProviderHistoryUpdated: (agentId) => {
@@ -647,6 +649,7 @@ export function createCliBackgroundRuntimeComposition(deps: CliBackgroundRuntime
     pollRuntimeNotices: deps.pollRuntimeNotices,
     synchronizeRoomEnvironmentActivity: roomEnvironmentActivityController.synchronize,
     appendNotice: (message) => deps.appendNotice(message),
+    ...(deps.consumeHydratedNotice ? { consumeHydratedNotice: deps.consumeHydratedNotice } : {}),
     getSessionState: deps.getSessionState,
     ...(deps.getWorkspaceLiveSyncStatus && deps.setWorkspaceLiveSyncStatus
       ? {

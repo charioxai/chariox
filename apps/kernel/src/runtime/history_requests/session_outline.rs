@@ -38,6 +38,7 @@ use projection::{
 
 const DEFAULT_LATEST_PROMPT_COUNT: usize = 4;
 const MAX_LATEST_PROMPT_COUNT: usize = 20;
+const MAX_OUTLINE_TURNLESS_NOTICES: usize = 64;
 const EXTERNAL_OPEN_OBSERVATION_GRACE_MS: u64 = 5 * 60 * 1_000;
 const MAX_BLOB_CONTENTS_PER_REQUEST: usize = 64;
 
@@ -93,7 +94,12 @@ pub(crate) async fn execute_scoped_session_history_outline_request(
                 &agent_imports,
             )?;
         }
-        Ok(LocalDaemonResponse::SessionHistoryOutline { agents })
+        let notices = if request.cursor.is_none() {
+            load_turnless_room_notices(&operational_history, &request.session_id)?
+        } else {
+            Vec::new()
+        };
+        Ok(LocalDaemonResponse::SessionHistoryOutline { agents, notices })
     })
     .await
     .map_err(|error| DaemonError::LocalTransport {
@@ -278,12 +284,20 @@ fn load_scoped_agent_outline(
         prompts.drain(0..remove_count);
     }
     if prompts.is_empty() {
+        let notices = load_turnless_agent_notices(
+            operational_history,
+            session_id,
+            agent_id,
+            before_sequence,
+            agent_import,
+        )?;
         return Ok(SessionHistoryOutlineAgent {
             agent_id: agent_id.to_string(),
             prefetched_blobs: None,
             delta_cursor: None,
             turn_deltas: None,
             turns: Vec::new(),
+            notices,
             next_cursor: None,
         });
     }
@@ -351,14 +365,68 @@ fn load_scoped_agent_outline(
             .map(|event| SessionHistoryOutlineCursor {
                 before_sequence: event.sequence,
             });
+    let notices = if has_more {
+        Vec::new()
+    } else {
+        load_turnless_agent_notices(
+            operational_history,
+            session_id,
+            agent_id,
+            prompts.first().map(|event| event.sequence),
+            agent_import,
+        )?
+    };
     Ok(SessionHistoryOutlineAgent {
         agent_id: agent_id.to_string(),
         prefetched_blobs: None,
         delta_cursor: None,
         turn_deltas: None,
         turns,
+        notices,
         next_cursor,
     })
+}
+
+fn load_turnless_agent_notices(
+    operational_history: &OperationalHistoryStore,
+    session_id: &str,
+    agent_id: &str,
+    before_sequence: Option<u64>,
+    agent_import: Option<&ExternalProviderImportMetadata>,
+) -> Result<Vec<crate::session_history_page::SessionHistoryPageEntry>, DaemonError> {
+    let events = operational_history.load_agent_notice_events_before(
+        session_id,
+        agent_id,
+        before_sequence,
+        MAX_OUTLINE_TURNLESS_NOTICES,
+    )?;
+    Ok(events
+        .into_iter()
+        .filter(|event| {
+            !event.is_completion_check_turn()
+                && !event.is_internal_prompt_echo()
+                && !event.is_internal_dispatch_diagnostic()
+                && event_belongs_to_external_import(agent_import, event)
+        })
+        .filter_map(|event| page_entry_from_event(&event))
+        .collect())
+}
+
+fn load_turnless_room_notices(
+    operational_history: &OperationalHistoryStore,
+    session_id: &str,
+) -> Result<Vec<crate::session_history_page::SessionHistoryPageEntry>, DaemonError> {
+    let events =
+        operational_history.load_room_notice_events(session_id, MAX_OUTLINE_TURNLESS_NOTICES)?;
+    Ok(events
+        .into_iter()
+        .filter(|event| {
+            !event.is_completion_check_turn()
+                && !event.is_internal_prompt_echo()
+                && !event.is_internal_dispatch_diagnostic()
+        })
+        .filter_map(|event| page_entry_from_event(&event))
+        .collect())
 }
 
 fn load_visible_outline_prompt_events(

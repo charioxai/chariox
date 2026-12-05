@@ -65,6 +65,7 @@ type KernelEventControllerDeps = {
   restartWaitingRoomEventStream: () => void
   onWaitingRoomTransportClosed: () => void
   appendNotice: (message: string, tone?: "default" | "warning") => void
+  consumeHydratedNotice?: (message: string) => boolean
   connectedStatusLine: string
   connectionDisplayTimer?: KernelConnectionDisplayTimer
   markAssistantMessageCompleted: (agentId: string | null | undefined) => void
@@ -278,6 +279,9 @@ export function createKernelEventController(deps: KernelEventControllerDeps) {
     deps.recordDaemonActivity("kernel_runtime_notices")
     for (const notice of notices) {
       if (!runtimeNoticeShouldRenderInAgentPane(notice.message)) {
+        continue
+      }
+      if (deps.consumeHydratedNotice?.(notice.message)) {
         continue
       }
       deps.appendNotice(notice.message)

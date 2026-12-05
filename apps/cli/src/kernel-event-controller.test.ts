@@ -589,3 +589,24 @@ test("binding recovery cannot reuse the subscription invalidated by transport lo
   assert.equal(calls.includes("daemon-disconnected:false"), true)
   controller.disposeConnectionDisplay()
 })
+
+test("row325 broadcast runtime notice already hydrated from session outline is shown once", async () => {
+  const { createHydratedNoticeDeduplicator } = await import("./runtime-notice-filter.js")
+  const dedup = createHydratedNoticeDeduplicator()
+  dedup.recordFromEntries([
+    { role: "notice", text: "Chariox trusted /work/proj for Claude Code.", historyEntryIndex: 4 },
+  ])
+  const { deps, notices } = createDeps({
+    consumeHydratedNotice: dedup.consume,
+  })
+  const controller = createKernelEventController(deps as never)
+  controller.applyRuntimeNotices([
+    { message: "Chariox trusted /work/proj for Claude Code." },
+    { message: "Chariox trusted /work/proj for Claude Code." },
+  ] satisfies RuntimeNoticeRecord[])
+  assert.deepEqual(
+    notices.map((n) => n.message),
+    ["Chariox trusted /work/proj for Claude Code."],
+  )
+  controller.disposeConnectionDisplay()
+})

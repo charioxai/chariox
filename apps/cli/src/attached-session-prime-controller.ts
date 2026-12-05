@@ -52,7 +52,15 @@ export function createAttachedSessionPrimeController(
     const entriesByAgent = new Map(outline.agents.map((agent) => {
       return [
         agent.agent_id,
-        reindexTranscriptEntries(hydrateSessionHistoryOutlineAgentEntries(agent), 0),
+        reindexTranscriptEntries(
+          hydrateSessionHistoryOutlineAgentEntries(
+            agent,
+            agent.agent_id === visibleAgentId && outline.notices?.length
+              ? { roomNotices: outline.notices }
+              : undefined,
+          ),
+          0,
+        ),
       ]
     }))
     for (const [agentId, entries] of entriesByAgent) {

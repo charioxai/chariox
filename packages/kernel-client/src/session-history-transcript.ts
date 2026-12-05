@@ -290,11 +290,25 @@ export function hydrateSessionHistoryOutlineAgentEntries(
     /** Blob contents loaded with the outline: their rows replace the placeholders. */
     readonly loadedBlobs?: readonly SessionHistoryBlobContent[]
   },
+  options: {
+    /** Room-wide turn-less notices from SessionHistoryOutline.notices. */
+    readonly roomNotices?: readonly SessionHistoryPageEntry[]
+  } = {},
 ): SessionHistoryTranscriptEntry[] {
   const loadedBlobs = new Map((agent.loadedBlobs ?? []).map((content) => [content.blob_id, content.entries]))
   const entries: SessionHistoryTranscriptEntry[] = []
   let nextId = 0
   let activeTurnId: number | null = null
+
+  const leadingNotices = deduplicateSortedNoticeEntries([
+    ...(agent.notices ?? []),
+    ...(options.roomNotices ?? []),
+  ])
+  if (leadingNotices.length > 0) {
+    for (const entry of hydrateSessionHistoryTranscriptEntries(leadingNotices)) {
+      entries.push({ ...entry, id: ++nextId })
+    }
+  }
 
   orderedSessionHistoryOutlineTurns(agent.turns).forEach((turn, turnIndex) => {
     const turnId = sessionHistoryOutlineTurnDisplayId(turn, turnIndex)
@@ -348,6 +362,18 @@ export function hydrateSessionHistoryOutlineAgentEntries(
   })
 
   return applyTranscriptDisplayState(entries, [], activeTurnId) as SessionHistoryTranscriptEntry[]
+}
+
+function deduplicateSortedNoticeEntries(
+  entries: readonly SessionHistoryPageEntry[],
+): SessionHistoryPageEntry[] {
+  const bySequence = new Map<number, SessionHistoryPageEntry>()
+  for (const entry of entries) {
+    if (!bySequence.has(entry.entry_index)) {
+      bySequence.set(entry.entry_index, entry)
+    }
+  }
+  return [...bySequence.values()].sort((left, right) => left.entry_index - right.entry_index)
 }
 
 // Placeholders are keyed by blob id: entry ids are renumbered whenever an
