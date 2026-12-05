@@ -43,7 +43,7 @@ impl UsageTurnRecord {
     }
 
     fn fallback_weight(&self) -> u128 {
-        // Weight output tokens higher than cached/input tokens when a model has no price row.
+        // Weight output tokens higher than cached/input tokens when a model has no published unit rate.
         let uncached_input = self
             .tokens
             .input_tokens

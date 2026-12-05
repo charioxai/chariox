@@ -24,6 +24,7 @@ pub(in crate::provider) struct OpenCodeEventDrainResult {
     pub resolved_model_source: Option<&'static str>,
     pub resolved_variant: Option<String>,
     pub resolved_usage_tokens_total: Option<u64>,
+    pub model_usage: Vec<crate::provider::ModelTurnUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +64,7 @@ pub(crate) struct OpenCodeRuntimeState {
     unmatched_session_error: Option<String>,
     unmatched_session_error_idle_since: Option<Instant>,
     pub(super) running_tools: super::stuck_tool::RunningTools,
+    pub(super) active_prompt_message_usage: BTreeMap<String, crate::provider::ModelTurnUsage>,
 }
 
 impl OpenCodeRuntimeState {
@@ -100,6 +102,7 @@ impl OpenCodeRuntimeState {
             unmatched_session_error_idle_since: None,
             native_approval_origin: None,
             running_tools: super::stuck_tool::RunningTools::new(port),
+            active_prompt_message_usage: BTreeMap::new(),
         }
     }
 
@@ -138,6 +141,7 @@ impl OpenCodeRuntimeState {
         self.prompt_submitted_by_run = true;
         self.unmatched_session_error = None;
         self.unmatched_session_error_idle_since = None;
+        self.active_prompt_message_usage.clear();
     }
 
     pub(in crate::provider) fn note_steer_submitted(&mut self, user_message_id: String) {
@@ -227,6 +231,7 @@ impl OpenCodeRuntimeState {
         self.unmatched_session_error = None;
         self.unmatched_session_error_idle_since = None;
         self.running_tools.clear();
+        self.active_prompt_message_usage.clear();
         self.last_status = Some("idle".into());
         self.baseline_existing_messages(messages);
     }
@@ -244,5 +249,49 @@ impl OpenCodeRuntimeState {
             .is_none_or(|parent_id| {
                 self.matches_prompt_parent(Some(active_user_message_id), Some(parent_id))
             })
+    }
+
+    pub(super) fn record_assistant_message_usage(
+        &mut self,
+        info: &crate::provider::OpenCodeMessageInfo,
+    ) {
+        if info.session_id != self.session_id
+            || info.role != "assistant"
+            || self.preexisting_message_ids.contains(&info.id)
+        {
+            return;
+        }
+        if let Some(active_user) = self.active_user_message_id.as_deref() {
+            if !self.matches_prompt_parent(Some(active_user), info.parent_id.as_deref()) {
+                return;
+            }
+        } else {
+            return;
+        }
+        if let Some(usage) = info.model_turn_usage() {
+            self.active_prompt_message_usage
+                .insert(info.id.clone(), usage);
+        }
+    }
+
+    pub(super) fn active_prompt_model_usage(&self) -> Vec<crate::provider::ModelTurnUsage> {
+        let mut by_model: BTreeMap<String, crate::provider::ModelTokenCounts> = BTreeMap::new();
+        for usage in self.active_prompt_message_usage.values() {
+            let entry = by_model.entry(usage.model.clone()).or_default();
+            entry.input_tokens = entry.input_tokens.saturating_add(usage.tokens.input_tokens);
+            entry.output_tokens = entry
+                .output_tokens
+                .saturating_add(usage.tokens.output_tokens);
+            entry.cached_input_tokens = entry
+                .cached_input_tokens
+                .saturating_add(usage.tokens.cached_input_tokens);
+            entry.cache_write_input_tokens = entry
+                .cache_write_input_tokens
+                .saturating_add(usage.tokens.cache_write_input_tokens);
+        }
+        by_model
+            .into_iter()
+            .map(|(model, tokens)| crate::provider::ModelTurnUsage { model, tokens })
+            .collect()
     }
 }

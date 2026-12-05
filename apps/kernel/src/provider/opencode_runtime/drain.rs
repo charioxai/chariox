@@ -97,6 +97,7 @@ pub(in crate::provider) fn drain_opencode_events(
                     if total_tokens > 0 {
                         resolved_usage_tokens_total = Some(total_tokens);
                     }
+                    state.record_assistant_message_usage(&info);
                 }
                 state
                     .message_roles
@@ -461,6 +462,7 @@ pub(in crate::provider) fn drain_opencode_events(
                     resolved_model_source,
                     resolved_variant,
                     resolved_usage_tokens_total,
+                    model_usage: state.active_prompt_model_usage(),
                 });
             }
         };
@@ -619,6 +621,7 @@ pub(in crate::provider) fn drain_opencode_events(
         resolved_model_source,
         resolved_variant,
         resolved_usage_tokens_total,
+        model_usage: state.active_prompt_model_usage(),
     })
 }
 

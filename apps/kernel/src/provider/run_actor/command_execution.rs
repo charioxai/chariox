@@ -765,7 +765,7 @@ pub(super) fn execute_output_poll_command(
         resolved_variant: drain.resolved_variant,
         resolved_usage_tokens_total: drain.resolved_usage_tokens_total,
         resolved_usage: None,
-        model_usage: Vec::new(),
+        model_usage: drain.model_usage,
         account_usage: None,
         resolved_resume_state: None,
         thinking_tokens: None,
