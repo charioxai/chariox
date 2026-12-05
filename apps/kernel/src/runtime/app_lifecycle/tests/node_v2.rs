@@ -15,20 +15,6 @@ use ed25519_dalek::SigningKey;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-fn resolve_node_binary() -> PathBuf {
-    if let Some(explicit) = std::env::var_os("CHARIOX_NODE_BIN") {
-        return PathBuf::from(explicit);
-    }
-    let path_var = std::env::var_os("PATH").expect("PATH must contain node");
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join("node");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!("node binary not found in PATH; set CHARIOX_NODE_BIN or install Node.js LTS");
-}
-
 fn resolve_node_worker_binary() -> PathBuf {
     if let Some(explicit) = std::env::var_os("CHARIOX_APP_NODE_WORKER_BIN") {
         return PathBuf::from(explicit);
@@ -53,9 +39,10 @@ fn stage_trusted_node_worker(scratch_dir: &Path) -> PathBuf {
     fs::create_dir(&bin_dir).unwrap();
     fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
     let dest = bin_dir.join("chariox-app-node-worker");
-    fs::copy(&source, &dest).expect("copy chariox-app-node-worker to trusted 0o500 path");
-    // `NodeRuntime::open` enforces `trusted_runtime`: owner-only execute, non-writable (0o500).
-    fs::set_permissions(&dest, fs::Permissions::from_mode(0o500)).unwrap();
+    fs::copy(&source, &dest).expect("copy chariox-app-node-worker to trusted 0o555 path");
+    // Standard releases stage `chariox-app-node-worker` mode 0555 beside `chariox-kernel`,
+    // without a sibling `node` executable.
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o555)).unwrap();
     dest
 }
 
@@ -244,10 +231,17 @@ export default handlers;
 fn kernel_installs_starts_calls_tool_and_stops_contained_node_v2_app() {
     let scratch = Scratch::new();
     let worker_bin = stage_trusted_node_worker(&scratch.0);
-    let node_bin = resolve_node_binary();
-    // Preflight that `NodeRuntime::open` accepts our staged worker + node binary.
-    chariox_app_runtime::worker_process::node::NodeRuntime::open(&worker_bin, &node_bin)
-        .expect("NodeRuntime::open should accept staged 0o500 chariox-app-node-worker");
+    let bin_dir = worker_bin.parent().unwrap();
+    // Standard release discovery: bin/ contains only chariox-app-node-worker (0555)
+    // with no sibling `node` binary and no CHARIOX_NODE_BIN override; NodeRuntime
+    // discovers supported Node.js LTS (>= v22) from PATH.
+    let discovered = chariox_app_runtime::worker_process::node::NodeRuntime::open_beside_dir(
+        bin_dir,
+        None,
+        std::env::var_os("PATH").as_deref(),
+    )
+    .expect("NodeRuntime::open_beside_dir should discover supported Node LTS on PATH");
+    let node_bin = discovered.node_binary().to_path_buf();
     let runtime = runtime();
     let store = scratch.store();
     let (bytes, publisher) = signed_node_v2_package();

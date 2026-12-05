@@ -84,6 +84,70 @@ fn outside_parts_filter_at_the_producer_and_do_not_enter_session_delivery() {
 }
 
 #[test]
+fn an_unread_completion_stored_before_the_work_rename_reads_its_work_after_a_reload() {
+    let f = Fixture::new();
+    subscribe(&f, "grant", true, vec![target("x", None)]);
+    let mut finished = event("x", "x1");
+    if let OutsideEventValue::Agent { task_state, .. } = &mut finished.value {
+        *task_state = Some(ExecutionState::Done);
+    }
+    finished.refs.task_id = Some("work-1".into());
+    publish(&f, "finished", finished.clone());
+    let cursors = list(&f, "grant")
+        .events
+        .iter()
+        .map(|event| event.cursor)
+        .collect::<Vec<_>>();
+    // The row the program before local 1023 wrote for this completion, unread at the hot reload.
+    let mut previous = serde_json::to_value(&finished).unwrap();
+    previous["refs"] = serde_json::json!({ "task_id": "work-1" });
+    previous["value"]
+        .as_object_mut()
+        .unwrap()
+        .remove("work_state");
+    previous["value"]["task_state"] = "done".into();
+    let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+    let row = |db: &Connection, occurrence: &str| -> serde_json::Value {
+        let payload: String = db
+            .query_row(
+                "SELECT payload FROM agent_inbox WHERE room_id='' AND occurrence_id=?1",
+                [occurrence],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&payload).unwrap()
+    };
+    db.execute(
+        "UPDATE agent_inbox SET payload=?1 WHERE room_id='' AND occurrence_id='finished'",
+        [previous.to_string()],
+    )
+    .unwrap();
+
+    let reopened = DurableKernelStateStore::open(f.root.join("state.sqlite")).unwrap();
+    let batch = reopened.outside_list("grant", None, 1000).unwrap().unwrap();
+    assert_eq!(
+        batch
+            .events
+            .iter()
+            .map(|event| event.cursor)
+            .collect::<Vec<_>>(),
+        cursors
+    );
+    let read = serde_json::to_value(&batch.events[0]).unwrap();
+    assert_eq!(read["refs"]["work_id"], "work-1");
+    assert_eq!(read["value"]["work_state"], "completed");
+
+    // A completion written now keeps the same stored form.
+    reopened
+        .outside_mutate(Mutation::Publish {
+            occurrence: "again".into(),
+            event: Box::new(finished),
+        })
+        .unwrap();
+    assert_eq!(row(&db, "again"), previous);
+}
+
+#[test]
 fn outside_ack_and_merged_high_water_are_durable() {
     let f = Fixture::new();
     subscribe(&f, "grant", true, vec![target("x", None)]);

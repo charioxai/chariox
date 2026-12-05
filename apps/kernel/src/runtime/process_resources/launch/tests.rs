@@ -559,6 +559,60 @@ fn binary_prediction_waits_for_its_receiving_volume_instead_of_its_working_direc
     assert_eq!(wait.free_bytes, 0);
 }
 
+/// A launch held for memory and then, with memory free, for disk keeps no
+/// memory sample: its job is told only what holds it now.
+#[test]
+fn a_launch_held_for_disk_after_memory_keeps_no_memory_hold() {
+    let admission = LaunchAdmission(Arc::new(Pool::with_volume(
+        10 * 1024 * MIB,
+        Box::new(move |path| {
+            Some(admission::Space {
+                id: if path.starts_with("/output") { 2 } else { 1 },
+                free: if path.starts_with("/output") {
+                    128 * MIB
+                } else {
+                    100 * 1024 * MIB
+                },
+                total: 100 * 1024 * MIB,
+            })
+        }),
+    )));
+    let argv = vec!["writer".into(), "--output=/output/result".into()];
+    let seen = admission::seen_argv(0, &argv, Some("/workspace".into()));
+    admission.0.ledger.lock().unwrap().peaks.remember(
+        &seen.key,
+        admission::Peak {
+            writes: 2 * 1024 * MIB,
+            volume_writes: 2 * 1024 * MIB,
+            volume: Some(admission::ReceivingVolume {
+                path: "/output".into(),
+                id: 2,
+            }),
+            exact: seen.exact,
+            ..Default::default()
+        },
+        512 * MIB,
+    );
+    let wait = admission
+        .reserve_with_memory(
+            "writer",
+            &argv,
+            Path::new("/workspace"),
+            false,
+            20 * 1024 * MIB,
+        )
+        .err()
+        .expect("the declared need is larger than the pool");
+    assert_eq!(wait.reason, admission::WaitReason::Memory);
+    assert!(admission.memory_hold("writer").is_some());
+    let wait = admission
+        .reserve_with_memory("writer", &argv, Path::new("/workspace"), false, 1024 * MIB)
+        .err()
+        .expect("the output volume cannot fit the remembered writes");
+    assert_eq!(wait.reason, admission::WaitReason::Disk);
+    assert!(admission.memory_hold("writer").is_none());
+}
+
 #[test]
 fn a_different_exact_binary_command_has_no_known_output_volume() {
     let admission = LaunchAdmission::limited(10 * 1024 * MIB, 0);

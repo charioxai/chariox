@@ -104,10 +104,10 @@ impl WakeDriver for TerminalWakeDriver {
 
     /// Terminals end with a kernel restart, so a watch armed before it has
     /// nothing left to watch. A worker's terminal survives the home, but the
-    /// home's supervision of it does not.
+    /// home's supervision of it does not: it is not reported as work to start again.
     fn recover(&self, wake: &AgentWake) -> Recovery {
         match Self::detail(wake) {
-            Ok(detail) if detail.host_agent.is_some() => Recovery::Lost(
+            Ok(detail) if detail.host_agent.is_some() => Recovery::Unsupervised(
                 "it stopped watching the terminal on the worker machine; the terminal may still be running there, read it with terminal_read".into(),
             ),
             _ => Recovery::Lost("the terminal ended when the kernel restarted".into()),
@@ -120,8 +120,10 @@ impl WakeDriver for TerminalWakeDriver {
                 if self.workers.is_supervised(&wake.id) {
                     Liveness::Live
                 } else {
-                    Liveness::Lost(
-                        "this kernel no longer watches the terminal on the worker machine".into(),
+                    // The watch ended without its outcome (its write failed): the terminal on the
+                    // worker is not known to have ended.
+                    Liveness::Unsupervised(
+                        "this kernel no longer watches the terminal on the worker machine; the terminal may still be running there, read it with terminal_read".into(),
                     )
                 }
             }
@@ -205,9 +207,9 @@ impl TerminalWakeDriver {
                         screen_text: waited.screen_text,
                     },
                 ),
-                Settled::Lost(reason) => {
+                Settled::Ended(ended) => {
                     let now = crate::session::unix_epoch_ms();
-                    if let Err(error) = state.report_lost_wake(&wake, now, &reason) {
+                    if let Err(error) = state.report_ended_wake(&wake, now, ended) {
                         crate::logging::error_with_fields(
                             "room_terminal.event",
                             "a lost terminal watch could not be reported",

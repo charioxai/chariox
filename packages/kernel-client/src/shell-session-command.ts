@@ -10,7 +10,7 @@ import {
   createSessionRequest,
   getSessionStateRequest,
   joinSessionInviteRequest,
-  listFinishedRoomTasksRequest,
+  listFinishedRoomWorkRequest,
   listSlicesRequest,
   listSessionMembersRequest,
   listSessionsRequest,
@@ -72,19 +72,20 @@ export async function executeSessionCommand(
         data: { sessions },
       }
     }
-    case "tasks": {
+    case "work": {
       if (!context.sessionId) {
         return { ok: false, message: "open the Room with `session use <ref>` first" }
       }
       const cursor = args.length === 0 ? null : Number(args[0])
       if (args.length > 1 || (cursor !== null && (!Number.isSafeInteger(cursor) || cursor < 1))) {
-        return { ok: false, message: "usage: session tasks [before]" }
+        return { ok: false, message: "usage: session work [before]" }
       }
-      const response = await deps.client.send(listFinishedRoomTasksRequest(context.sessionId, cursor))
+      const response = await deps.client.send(listFinishedRoomWorkRequest(context.sessionId, cursor))
+      // Each entry is the Room's agent work as the session state carries it, named by `work_id`.
       const page = expectVariant<{
-        tasks: NonNullable<RuntimeSession["agent_tasks"]>
+        work: NonNullable<RuntimeSession["agent_work"]>
         next_before: number | null
-      }>(response, "FinishedRoomTasks")
+      }>(response, "FinishedRoomWork")
       return { ok: true, format: "json", message: JSON.stringify(page, null, 2), data: page }
     }
     case "status":
@@ -306,7 +307,7 @@ export async function executeSessionCommand(
       }
     }
     default:
-      return { ok: false, message: "usage: session list|status|tasks|new|attach|use|members|invites|invite|join|revoke-invite|mode|permissions" }
+      return { ok: false, message: "usage: session list|status|work|new|attach|use|members|invites|invite|join|revoke-invite|mode|permissions" }
   }
 }
 

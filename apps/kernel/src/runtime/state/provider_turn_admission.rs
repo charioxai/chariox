@@ -241,6 +241,7 @@ mod tests {
                     account_profile: leased.account_profile.clone(),
                     model: leased.model.clone(),
                     effort: leased.effort.clone(),
+                    service_tier: None,
                 },
                 None,
                 "Worker turn",

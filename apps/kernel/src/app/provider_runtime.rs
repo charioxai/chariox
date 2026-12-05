@@ -60,28 +60,56 @@ impl DaemonApp {
         self.start_workflow_provider_launch_for_node(request, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn start_workflow_provider_launch_for_node(
         &mut self,
         request: LaunchProviderRequest,
         workflow_node_run_id: Option<&str>,
     ) -> Result<RuntimeProviderRun, DaemonError> {
+        let started =
+            self.begin_workflow_provider_launch_for_node(request, workflow_node_run_id)?;
+        let binding = ProviderProcessService::initialize_runtime_binding_with_credentials(
+            &started.run,
+            &started.provider_credential_env,
+        );
+        self.finish_workflow_provider_launch(&started, binding)
+    }
+
+    /// Starts a workflow-capable run and its process; the provider handshake is still to come.
+    /// A caller that must not hold the app through a slow handshake runs it, then
+    /// [`Self::finish_workflow_provider_launch`].
+    pub(crate) fn begin_workflow_provider_launch_for_node(
+        &mut self,
+        request: LaunchProviderRequest,
+        workflow_node_run_id: Option<&str>,
+    ) -> Result<StartedProviderLaunch, DaemonError> {
         let started = self.start_provider_launch_with_options(request, false, true)?;
         if let Some(workflow_node_run_id) = workflow_node_run_id {
             self.providers
                 .mark_workflow_fresh_context(started.run.id(), workflow_node_run_id)?;
         }
-        let binding = match ProviderProcessService::initialize_runtime_binding_with_credentials(
-            &started.run,
-            &started.provider_credential_env,
-        ) {
-            Ok(binding) => binding,
-            Err(error) => {
-                self.fail_provider_launch(&started, &error);
-                return Err(error);
-            }
-        };
-        if let Err(error) = self.finish_provider_launch(&started, binding) {
-            self.fail_provider_launch(&started, &error);
+        Ok(started)
+    }
+
+    pub(crate) fn finish_workflow_provider_launch(
+        &mut self,
+        started: &StartedProviderLaunch,
+        binding: Result<Option<ProviderRuntimeBinding>, DaemonError>,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        // A handshake run without the app can end after its run did (its agent was stopped):
+        // that end stands, and the handshake's result is dropped.
+        let current = self.providers.get_run(started.run.id())?;
+        if current.state() != crate::provider::ProviderRunState::Starting {
+            return Err(DaemonError::InvalidProviderRunState {
+                provider_run_id: current.id().to_string(),
+                state: current.state(),
+                operation: "finish launch",
+            });
+        }
+        if let Err(error) =
+            binding.and_then(|binding| self.finish_provider_launch(started, binding))
+        {
+            self.fail_provider_launch(started, &error);
             return Err(error);
         }
         self.providers.get_run(started.run.id())
@@ -163,44 +191,37 @@ impl DaemonApp {
                     .providers
                     .terminate_run_provider_only(run.session_id(), run.id())
                 {
-                    clear_active_provider_run_session_pointer(
-                        self,
-                        run.session_id(),
-                        outcome.run().id(),
-                    )?;
                     self.update_provider_run_projection(outcome.into_run());
                 }
-                if let Some(previous_active_run_id) = started.previous_active_run_id.as_deref() {
-                    match ProviderRunActivationState::restore_provider_launch_predecessor(
-                        self,
-                        &run,
-                        previous_active_run_id,
-                    ) {
-                        Ok(Some(resumed_run)) => {
-                            self.record_notice(
+                match ProviderRunActivationState::restore_provider_launch_predecessor(
+                    self,
+                    &run,
+                    started.previous_active_run_id.as_deref(),
+                ) {
+                    Ok(Some(resumed_run)) => {
+                        self.record_notice(
+                            run.session_id(),
+                            Some(resumed_run.id()),
+                            recipients,
+                            format!(
+                                "Provider switch failed for session `{}`. Chariox resumed the previous provider run `{}` automatically.",
                                 run.session_id(),
-                                Some(resumed_run.id()),
-                                recipients,
-                                format!(
-                                    "Provider switch failed for session `{}`. Chariox resumed the previous provider run `{}` automatically.",
-                                    run.session_id(),
-                                    resumed_run.id()
-                                ),
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(resume_error) => {
-                            self.record_notice(
+                                resumed_run.id()
+                            ),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(resume_error) => {
+                        self.record_notice(
+                            run.session_id(),
+                            None,
+                            recipients,
+                            format!(
+                                "Provider switch failed for session `{}` and Chariox could not resume the previous provider run: {}",
                                 run.session_id(),
-                                None,
-                                recipients,
-                                format!(
-                                    "Provider switch failed for session `{}` and Chariox could not resume the previous provider run: {}",
-                                    run.session_id(),
-                                    resume_error
-                                ),
-                            );
-                        }
+                                resume_error
+                            ),
+                        );
                     }
                 }
                 return Err(error);
@@ -325,21 +346,16 @@ impl DaemonApp {
             .providers
             .terminate_run_provider_only(started.run.session_id(), started.run.id())
         {
-            clear_active_provider_run_session_pointer(
-                self,
-                started.run.session_id(),
-                outcome.run().id(),
-            )
-            .ok();
             self.update_provider_run_projection(outcome.into_run());
         }
-        if let Some(previous_active_run_id) = started.previous_active_run_id.as_deref() {
-            let _ = ProviderRunActivationState::resume_provider_run_for_session(
-                self,
-                started.run.session_id(),
-                previous_active_run_id,
-            );
-        }
+        // Only a launch that still holds the Room's active run hands it back to its predecessor:
+        // a later launch in the Room (another agent's recovery) has taken it over and keeps it,
+        // with its process.
+        let previous = started.previous_active_run_id.as_deref().and_then(|id| {
+            ProviderRunActivationState::resumable_provider_run(self, started.run.session_id(), id)
+                .ok()
+        });
+        let _ = ProviderRunActivationState::hand_back_failed_launch(self, &started.run, previous);
         let _ = crate::app::KernelSessionReadService::new(self)
             .session_snapshot(started.run.session_id());
     }
@@ -397,8 +413,8 @@ impl DaemonApp {
         run: &RuntimeProviderRun,
     ) -> Result<RuntimeProviderRun, DaemonError> {
         let run = self.providers.mark_run_running(run.id())?;
-        self.sessions
-            .set_active_provider_run(run.session_id(), Some(run.id().to_string()))?;
+        // The launch made its run the Room's active run when it started.
+        self.publish_launched_run(&run, Some(run.id()), &[])?;
         crate::app::KernelSessionReadService::new(self).session_snapshot(run.session_id())?;
         crate::logging::info_with_fields(
             "daemon.app",
@@ -498,6 +514,7 @@ impl DaemonApp {
         self.providers.get_run(started.run.id())
     }
 
+    #[cfg(test)]
     pub(crate) fn launch_provider_detached(
         &mut self,
         request: LaunchProviderRequest,
@@ -505,11 +522,28 @@ impl DaemonApp {
         self.launch_provider_detached_with_options(request, false)
     }
 
+    #[cfg(test)]
     fn launch_provider_detached_with_options(
+        &mut self,
+        request: LaunchProviderRequest,
+        workflow_tools_enabled: bool,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        let started = self.start_detached_provider_launch(request, workflow_tools_enabled)?;
+        let binding = ProviderProcessService::initialize_runtime_binding_with_credentials(
+            &started.run,
+            &started.provider_credential_env,
+        );
+        self.finish_detached_provider_launch(&started, binding)
+    }
+
+    /// Starts the run and its process; the provider handshake is still to come. A caller that
+    /// must not hold the app through a slow handshake runs it, then
+    /// [`Self::finish_detached_provider_launch`].
+    pub(crate) fn start_detached_provider_launch(
         &mut self,
         mut request: LaunchProviderRequest,
         workflow_tools_enabled: bool,
-    ) -> Result<RuntimeProviderRun, DaemonError> {
+    ) -> Result<StartedProviderLaunch, DaemonError> {
         request = self.prepare_app_provider_launch_request(request, "launch provider run")?;
         let session = self.sessions.get_session(&request.session_id)?;
         let agent = request
@@ -535,9 +569,18 @@ impl DaemonApp {
             );
         }
         let provider_credential_env = std::mem::take(&mut request.provider_credential_env);
+        let older_launches = self
+            .providers
+            .list_runs()
+            .into_iter()
+            .filter(|run| {
+                run.session_id() == request.session_id
+                    && run.state() == crate::provider::ProviderRunState::Starting
+            })
+            .map(|run| run.id().to_owned())
+            .collect();
         let initial_run = self.providers.start_run_provider_only(request)?.into_run();
-        let run_id = initial_run.id().to_string();
-        let launch_result = (|| {
+        let spawned = (|| {
             let mut run = initial_run.clone();
             if workflow_tools_enabled {
                 run = self.providers.enable_workflow_tools(run.id())?;
@@ -547,13 +590,54 @@ impl DaemonApp {
                 ProviderLaunchProcessRuntime::new(self)
                     .spawn_for_launch_with_credentials(&run, &provider_credential_env)?;
             }
-            self.providers
-                .initialize_runtime_with_credentials(&run, &provider_credential_env)?;
+            Ok(run)
+        })();
+        match spawned {
+            Ok(run) => Ok(StartedProviderLaunch {
+                run,
+                // The run becomes the Room's active run once its handshake succeeds, unless a
+                // later launch took the Room over from this one meanwhile.
+                previous_active_run_id: session.active_provider_run_id().map(str::to_owned),
+                older_launches,
+                provider_credential_env,
+            }),
+            Err(error) => {
+                self.fail_detached_provider_launch(initial_run, &error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Applies the provider handshake of a detached launch: the run goes live for its agent, or
+    /// it ends with the handshake's error.
+    pub(crate) fn finish_detached_provider_launch(
+        &mut self,
+        started: &StartedProviderLaunch,
+        binding: Result<Option<ProviderRuntimeBinding>, DaemonError>,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        // A handshake run without the app can end after its run did (its agent was stopped):
+        // that end stands, and the handshake's result is dropped.
+        let current = self.providers.get_run(started.run.id())?;
+        if current.state() != crate::provider::ProviderRunState::Starting {
+            return Err(DaemonError::InvalidProviderRunState {
+                provider_run_id: current.id().to_string(),
+                state: current.state(),
+                operation: "finish launch",
+            });
+        }
+        let launch_result = binding.and_then(|binding| {
+            if let Some(binding) = binding {
+                self.providers
+                    .apply_runtime_binding(started.run.id(), binding)?;
+            }
             // A native checkpoint is imported by runtime initialization.
             // Keep admission in Starting until that binding has been applied.
-            let run = self.providers.mark_run_running(run.id())?;
-            self.sessions
-                .set_active_provider_run(run.session_id(), Some(run.id().to_string()))?;
+            let run = self.providers.mark_run_running(started.run.id())?;
+            self.publish_launched_run(
+                &run,
+                started.previous_active_run_id.as_deref(),
+                &started.older_launches,
+            )?;
             let _ = self.providers.record_run_activity(run.id());
             // A substitute run reruns one turn; it never becomes the agent's profile.
             if let Some(agent_id) = run
@@ -577,19 +661,40 @@ impl DaemonApp {
             }
             self.update_provider_run_projection(run.clone());
             Ok(run)
-        })();
+        });
         if let Err(error) = &launch_result {
-            let started = StartedProviderLaunch {
-                run: self
-                    .providers
-                    .get_run(&run_id)
-                    .unwrap_or_else(|_| initial_run.clone()),
-                previous_active_run_id: None,
-                provider_credential_env: Default::default(),
-            };
-            self.fail_provider_launch(&started, error);
+            self.fail_detached_provider_launch(started.run.clone(), error);
         }
         launch_result
+    }
+
+    /// Makes a launched run the Room's active run unless a newer launch or a run chosen since
+    /// holds the Room. Its handshake ran without the app, so another launch in the Room (another
+    /// agent's recovery) or a person's focus may have taken the Room meanwhile; see
+    /// [`crate::session::SessionService::publish_launched_provider_run`].
+    fn publish_launched_run(
+        &mut self,
+        run: &RuntimeProviderRun,
+        named: Option<&str>,
+        older_launches: &[String],
+    ) -> Result<(), DaemonError> {
+        self.sessions.publish_launched_provider_run(
+            run.session_id(),
+            run.id(),
+            named,
+            older_launches,
+        )?;
+        Ok(())
+    }
+
+    fn fail_detached_provider_launch(&mut self, run: RuntimeProviderRun, error: &DaemonError) {
+        let started = StartedProviderLaunch {
+            run: self.providers.get_run(run.id()).unwrap_or(run),
+            previous_active_run_id: None,
+            older_launches: Vec::new(),
+            provider_credential_env: Default::default(),
+        };
+        self.fail_provider_launch(&started, error);
     }
 }
 

@@ -1,3 +1,5 @@
+#[path = "cancelled_child_notice_tests.rs"]
+mod cancelled_child_notice_tests;
 #[path = "completed_cancellation_tests.rs"]
 mod completed_cancellation_tests;
 #[path = "deadline_cancellation_tests.rs"]

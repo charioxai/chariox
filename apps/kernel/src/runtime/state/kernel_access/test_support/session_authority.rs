@@ -178,6 +178,7 @@ async fn revoked_remote_operation(spawn: bool, discovery_wait: bool) {
             account_profile: None,
             model: None,
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: Some(worktree.path().display().to_string()),

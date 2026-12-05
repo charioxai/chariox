@@ -219,6 +219,7 @@ fn provider_account_root_keys(provider: &str) -> &'static [&'static str] {
             "XDG_STATE_HOME",
             "XDG_CACHE_HOME",
         ],
+        Some("antigravity") => &[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV, "GEMINI_HOME"],
         _ => &[],
     }
 }

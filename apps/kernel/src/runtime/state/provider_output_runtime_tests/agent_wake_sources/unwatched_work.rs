@@ -255,6 +255,80 @@ async fn cell_1_a_command_of_another_kernels_run_with_the_same_id_is_not_adopted
     );
 }
 
+/// Row 740: an adopted command that ended while the kernel was down may have done its work (a
+/// deploy, a migration). Recovery reports it ended unwatched and never tells the agent to run it
+/// again without checking.
+// Adoption reads /proc: the cell is Linux's.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_command_that_ended_while_the_kernel_was_down_is_not_reported_as_work_to_redo() {
+    let team = team_with("nowake-ended-unwatched", None, false).await;
+    let background = Background::start(&team.child_run);
+    say(&team, "Started the migration in the background.").await;
+    end_turn(&team).await.expect("the turn end is accepted");
+    let wake = wakes(&team)
+        .into_iter()
+        .find(|w| w.kind == "adopted_process" && w.pid == Some(background.pid()))
+        .expect("the command is adopted");
+    let driver = team
+        .runtime
+        .adopted_process_wake_driver
+        .clone()
+        .expect("the adopted process driver is registered");
+    // The kernel stops watching (it is down), and the command finishes meanwhile.
+    driver.cancel(&wake).expect("the watch stops");
+    drop(background);
+    let mut ended = false;
+    for _ in 0..100 {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", wake.pid.unwrap()));
+        if stat.map_or(true, |stat| stat.contains(") Z ")) {
+            ended = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(ended, "the background command ended");
+    let recovery = driver.recover(&wake);
+    assert!(
+        matches!(
+            recovery,
+            super::super::super::wake_driver::Recovery::EndedUnwatched(_)
+        ),
+        "{recovery:?}"
+    );
+    team.runtime
+        .report_recovered_wake(&wake, crate::session::unix_epoch_ms(), recovery)
+        .expect("the end is reported");
+    let told = notices(&team);
+    assert!(
+        told.contains("ended while the kernel was down")
+            && told.contains("before running it again"),
+        "the agent is told it ended unwatched and to check first: {told}"
+    );
+    assert!(
+        !told.contains("start it again"),
+        "finished work is not reported as work to start again: {told}"
+    );
+    // The agent is woken through its inbox: the outcome it reads there says the same.
+    let events = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&team.room, &team.child, 0)
+        .unwrap();
+    let outcome = &events
+        .iter()
+        .find(|event| event.source_id == wake.id)
+        .expect("the end is an event for the agent")
+        .payload["public_answer"];
+    assert_eq!(outcome["end"], "lost", "{outcome}");
+    let next = outcome["next"].as_str().unwrap_or_default();
+    assert!(
+        next.contains("may have finished") && next.contains("before running it again"),
+        "the inbox outcome says to check before running it again: {outcome}"
+    );
+}
+
 /// Live finding (drill): the provider's own process and its confinement wrapper carry the run's
 /// marker and are still below the kernel. They are the provider's, never an agent's leftovers.
 // Adoption reads /proc: the cell is Linux's.

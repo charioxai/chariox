@@ -32,6 +32,18 @@ pub fn filesystem_skill_candidates(
         if let Some(config) = claude_config_dir(binding) {
             roots.push(config.join("skills"));
         }
+    } else if binding.provider == "antigravity" {
+        if let Some(gemini_dir) = env_path("CHARIOX_ANTIGRAVITY_GEMINI_DIR")
+            .or_else(|| env_path("GEMINI_HOME"))
+            .or_else(|| home.as_ref().map(|h| h.join(".gemini")))
+        {
+            roots.push(gemini_dir.join("antigravity/skills"));
+            roots.push(gemini_dir.join("skills"));
+        }
+        if let Some(home) = &home {
+            roots.push(home.join(".agents/skills"));
+        }
+        roots.extend_from_slice(configured_skill_roots);
     } else {
         if let Some(config) = env_path("OPENCODE_CONFIG_DIR") {
             roots.extend([config.join("skills"), config.join("skill")]);
@@ -63,6 +75,11 @@ pub fn filesystem_skill_candidates(
     {
         if binding.provider == "claude" {
             roots.push(ancestor.join(".claude/skills"));
+        } else if binding.provider == "antigravity" {
+            roots.extend([
+                ancestor.join(".agents/skills"),
+                ancestor.join(".gemini/skills"),
+            ]);
         } else {
             roots.extend([
                 ancestor.join(".opencode/skills"),

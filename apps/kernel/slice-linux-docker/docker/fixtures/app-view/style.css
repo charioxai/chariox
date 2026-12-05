@@ -1,0 +1,2 @@
+body { font-family: system-ui, -apple-system, sans-serif; margin: 16px; color: #111; background: #fff; }
+input#title { font-family: inherit; border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 10px; width: 260px; }

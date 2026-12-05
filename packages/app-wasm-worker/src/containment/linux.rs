@@ -9,6 +9,10 @@ const KILL: u32 = 0x80000000;
 const ARCH: u32 = 0xc000003e;
 #[cfg(target_arch = "aarch64")]
 const ARCH: u32 = 0xc00000b7;
+// asm-generic `__NR3264_fadvise64`, aarch64's only fadvise; the libc crate
+// does not export it for aarch64 glibc.
+#[cfg(target_arch = "aarch64")]
+const SYS_FADVISE64: libc::c_long = 223;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("App worker containment supports Linux x86_64 and aarch64");
 
@@ -355,7 +359,7 @@ pub(super) fn enter(files: &[std::path::PathBuf], cpu_seconds: Option<u64>) -> i
             case(&mut filter, syscall, &[ret(ALLOW)]);
         }
         #[cfg(target_arch = "aarch64")]
-        case(&mut filter, libc::SYS_fadvise64, &[ret(ALLOW)]);
+        case(&mut filter, SYS_FADVISE64, &[ret(ALLOW)]);
     }
     filter.push(ret(DENY));
     let program = libc::sock_fprog {

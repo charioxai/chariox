@@ -93,6 +93,7 @@ fn a_followed_task_in_another_room_ends_the_follow_and_the_handled_wait() {
         sequence: events[0].sequence,
         handled: true,
         now: 5,
+        reader: None,
     });
     let task = f.task();
     assert_eq!(task.state, ExecutionState::Done, "{task:?}");

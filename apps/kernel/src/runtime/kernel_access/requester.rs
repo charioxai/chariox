@@ -76,6 +76,11 @@ fn provider_harness(executable: &str) -> Option<KernelAccessProviderHarness> {
     {
         return Some(KernelAccessProviderHarness::Opencode);
     }
+    if crate::provider::resolve_antigravity_executable()
+        .is_ok_and(|path| same_executable(executable, &path))
+    {
+        return Some(KernelAccessProviderHarness::Antigravity);
+    }
     None
 }
 
@@ -155,6 +160,7 @@ pub(crate) fn harness_name(harness: Option<KernelAccessProviderHarness>) -> Opti
         Some(KernelAccessProviderHarness::Codex) => Some("Codex"),
         Some(KernelAccessProviderHarness::Claude) => Some("Claude Code"),
         Some(KernelAccessProviderHarness::Opencode) => Some("OpenCode"),
+        Some(KernelAccessProviderHarness::Antigravity) => Some("Antigravity"),
         None => None,
     }
 }

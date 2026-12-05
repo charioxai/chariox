@@ -174,7 +174,7 @@ async fn an_event_for_a_decision_the_agent_no_longer_holds_can_be_acknowledged()
 
     let read = t
         .runtime
-        .read_agent_inbox(&t.room, &t.p, &serde_json::json!({}))
+        .read_agent_inbox(&t.room, &t.p, None, &serde_json::json!({}))
         .unwrap();
     let view = read["events"]
         .as_array()
@@ -189,6 +189,7 @@ async fn an_event_for_a_decision_the_agent_no_longer_holds_can_be_acknowledged()
         .ack_agent_inbox(
             &t.room,
             &t.p,
+            None,
             &serde_json::json!({"sequence": sequence, "handled": true}),
             1,
         )

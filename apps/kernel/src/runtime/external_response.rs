@@ -307,7 +307,7 @@ response_policies! {
         SessionsListed,
         SessionResolved,
         SessionState,
-        FinishedRoomTasks,
+        FinishedRoomWork,
         AgentTaskUpdated,
         RoomEnvironmentState,
         BrowserImportConsent,

@@ -129,7 +129,7 @@ impl KernelRuntimeState {
         if result.is_ok() {
             result = self.owned.durable_state_store.outside_mutate(
                 crate::durable_state::agent_lifecycle::outside::Mutation::Unsubscribe {
-                    id,
+                    id: id.clone(),
                     targets: Vec::new(),
                     all: true,
                     reason: owed.reason.clone(),
@@ -145,15 +145,47 @@ impl KernelRuntimeState {
                 owed.covered.pop();
             }
         }
+        let mut state = self
+            .owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned");
         if result.is_err() {
-            self.owned
+            state.owed_ends.push(owed);
+        }
+        if state.ending.remove(&id) {
+            state.ending_settled.notify_waiters();
+        }
+        drop(state);
+        result
+    }
+
+    /// Waits while a teardown that already took grant `id` away is still writing its end,
+    /// so a writer holding a wait's reply finds the ending receipt that replaces it.
+    pub(crate) async fn kernel_access_end_written(&self, id: &str) {
+        let settled = self
+            .owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned")
+            .ending_settled
+            .clone();
+        loop {
+            let notified = settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self
+                .owned
                 .kernel_access
                 .lock()
                 .expect("access state poisoned")
-                .owed_ends
-                .push(owed);
+                .ending
+                .contains(id)
+            {
+                return;
+            }
+            notified.await;
         }
-        result
     }
 
     /// Finishes the ends that storage refused earlier, for the grants a revoke
@@ -343,6 +375,7 @@ impl KernelRuntimeState {
             .collect::<Vec<_>>();
         for grant in &revoked {
             state.remember_ended(grant, reason);
+            state.ending.insert(grant.summary.grant_id.clone());
         }
         let pending_keys = state
             .pending
@@ -378,6 +411,8 @@ impl KernelRuntimeState {
             state.generation = state.generation.wrapping_add(1);
         }
         drop(state);
+        #[cfg(test)]
+        pause_grant_teardown(&revoked);
         let mut audit_error = sudo_result.err();
         if reach_count > 0 {
             if let Err(error) = self.end_dead_reach_subscriptions() {
@@ -447,6 +482,22 @@ impl KernelRuntimeState {
 
     fn sweep_kernel_access_at(&self, now: Instant) {
         self.sweep_sudo();
+        // A job's grant ends with the run that started the job, whether or not a wait is
+        // pending: its inbox then holds the ending receipt and follows nothing more.
+        let holders = self
+            .owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned")
+            .grants
+            .iter()
+            .map(|(id, grant)| (id.clone(), grant.holder.clone()))
+            .collect::<Vec<_>>();
+        let run_ended = holders
+            .into_iter()
+            .filter(|(_, holder)| self.job_outlived_its_run(holder))
+            .map(|(id, _)| id)
+            .collect::<std::collections::HashSet<_>>();
         let mut state = self
             .owned
             .kernel_access
@@ -456,7 +507,12 @@ impl KernelRuntimeState {
         let expired = state
             .grants
             .iter()
-            .filter_map(|(id, grant)| Some((id.clone(), grant.ended_reason(now)?)))
+            .filter_map(|(id, grant)| {
+                let reason = grant
+                    .ended_reason(now)
+                    .or_else(|| run_ended.contains(id).then_some("run_ended"))?;
+                Some((id.clone(), reason))
+            })
             .collect::<Vec<_>>();
         let removed = expired
             .into_iter()
@@ -464,6 +520,7 @@ impl KernelRuntimeState {
             .collect::<Vec<_>>();
         for (grant, reason) in &removed {
             state.remember_ended(grant, reason);
+            state.ending.insert(grant.summary.grant_id.clone());
         }
         let exited = state
             .grants
@@ -564,21 +621,25 @@ impl KernelRuntimeState {
 
     /// Whether the grant still serves a delivery to `peer`. A peer the OS can't read
     /// just now still does: the next confirmed answer decides.
+    /// A job's grant serves it only while the run that started it is live, as admission does.
     pub(crate) fn access_grant_live(&self, id: &str, peer: &ProcessIdentity) -> bool {
         self.sweep_kernel_access();
-        self.owned
+        let holder = self
+            .owned
             .kernel_access
             .lock()
             .expect("access state poisoned")
             .grants
             .get(id)
-            .is_some_and(|grant| {
+            .filter(|grant| {
                 grant.holder.may_contain(peer)
                     || grant
                         .covered
                         .iter()
                         .any(|process| process.may_contain(peer))
             })
+            .map(|grant| grant.holder.clone());
+        holder.is_some_and(|holder| !self.job_outlived_its_run(&holder))
     }
 
     pub(crate) fn access_grant_summary(&self, id: &str) -> Option<KernelAccessGrant> {
@@ -921,8 +982,21 @@ impl KernelRuntimeState {
             });
         // The follow count reads the grant again under this lock: let go of it first.
         drop(state);
+        // The owner's agent and what runs under it act with the owner's authority and hold no
+        // grant: its status says so, as its access request does (row 776).
+        let agent_access = grant.is_none()
+            && self
+                .reach_for_peer(if holder_pid.is_some() { &holder } else { peer })
+                .is_ok();
         let (state, reason) = match (grant.is_some(), pending, ended) {
             (true, _, _) => (KernelAccessHolderState::Granted, None),
+            (false, None, None) if agent_access => (
+                KernelAccessHolderState::Granted,
+                Some(KernelAccessStatusReason {
+                    code: "kernel_access_agent".into(),
+                    message: "This process runs under the owner's agent and has the owner's access through it; it needs no grant. A background process it starts keeps that access after its shell exits once covered: chariox access cover --pid <pid>.".into(),
+                }),
+            ),
             (false, Some(deadline), _) => (
                 KernelAccessHolderState::Pending,
                 Some(KernelAccessStatusReason {
@@ -1172,7 +1246,7 @@ fn access_request_error(code: &str, message: String) -> DaemonError {
     }
 }
 
-mod cover;
+pub(crate) mod cover;
 mod delegate;
 #[cfg(test)]
 mod owner_authority_tests;
@@ -1282,4 +1356,30 @@ pub(crate) fn grant_inboxes_to_keep(
         })
         .map(|grant| grant.id)
         .collect())
+}
+
+/// A paused teardown: the grant id, the signal that it was reached, and the release.
+#[cfg(test)]
+type GrantTeardownPause = (
+    String,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+/// Test hook: a revocation that took the named grant away waits here, before it writes the
+/// grant's end, until the test lets it go.
+#[cfg(test)]
+static GRANT_TEARDOWN_PAUSE: std::sync::Mutex<Option<GrantTeardownPause>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn pause_grant_teardown(revoked: &[Grant]) {
+    let pause = GRANT_TEARDOWN_PAUSE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_if(|(id, ..)| revoked.iter().any(|grant| &grant.summary.grant_id == id));
+    if let Some((_, reached, release)) = pause {
+        let _ = reached.send(());
+        let _ = release.recv();
+    }
 }

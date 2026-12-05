@@ -15,9 +15,10 @@ test("compilation checks its runtime before building an executable", async () =>
   await assert.rejects(compileCli({ target: "linux-x64", outfile: "unused" }), /requires stable Bun >= 1\.3\.13.*no Bun runtime/)
 })
 
-test("the release targets are exactly the Phase 1 platforms", () => {
-  assert.deepEqual(Object.keys(targets).sort(), ["darwin-arm64", "linux-x64"])
+test("the release targets are exactly the supported platforms", () => {
+  assert.deepEqual(Object.keys(targets).sort(), ["darwin-arm64", "linux-arm64", "linux-x64"])
   assert.equal(targets["linux-x64"].bun, "bun-linux-x64-baseline")
+  assert.equal(targets["linux-arm64"].bun, "bun-linux-arm64")
   assert.equal(targets["darwin-arm64"].bun, "bun-darwin-arm64")
 })
 

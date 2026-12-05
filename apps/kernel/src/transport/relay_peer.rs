@@ -263,7 +263,9 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// credential; a worker launches a leased Claude agent from its own tracked copy of the account. A request that
 /// still carries the field is refused as an unknown field.
 /// Peer 454 carries the recipient's urgent Room message delivery disposition.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 459;
+/// Peer 460 (local 1023, Landing 17): the union's peer shape changes (service tiers on leased-agent profiles,
+/// row 582 managed logins).
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 460;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
 pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
@@ -320,6 +322,8 @@ pub struct RelayAgentExecutionProfile {
     pub account_profile: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 impl From<&crate::agent::AgentInstance> for RelayAgentExecutionProfile {
@@ -329,6 +333,7 @@ impl From<&crate::agent::AgentInstance> for RelayAgentExecutionProfile {
             account_profile: agent.provider_account_profile().to_string(),
             model: agent.model().map(str::to_string),
             effort: agent.effort().map(str::to_string),
+            service_tier: agent.service_tier().map(str::to_string),
         }
     }
 }
@@ -1193,6 +1198,10 @@ pub enum RelayPeerRequest {
         model: Option<String>,
         effort: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier_inherited: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         execution_mode: Option<crate::provider::AgentExecutionMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_level: Option<crate::provider::AgentPermissionLevel>,
@@ -1217,6 +1226,8 @@ pub enum RelayPeerRequest {
         account_profile: String,
         model: Option<String>,
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier: Option<String>,
     },
     UpdateLeasedAgentMetaMode {
         leased_agent_id: String,
@@ -2334,7 +2345,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "cce4d323da079743de7e1aac3e1b2ec343f5b24f76050b73ada96cbfd09f4737",
+            "5b40600930a6634e8f8d06dc92a5bd9c09ee90a1fbdac8c49b726a7a37097c84",
         );
     }
 

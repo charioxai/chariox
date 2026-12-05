@@ -8,6 +8,9 @@ pub(super) struct ProviderRunInFlightState {
     prompt_submissions: Arc<Mutex<std::collections::BTreeMap<String, usize>>>,
     output_polls: Arc<Mutex<BTreeSet<String>>>,
     plan_publications: Arc<Mutex<std::collections::BTreeMap<String, usize>>>,
+    // Per-run count of admitted work on its way to this mailbox (row 741): busy for a planned
+    // reload only, so readers of the prompt count above see nothing until it is queued.
+    reservations: Arc<Mutex<std::collections::BTreeMap<String, usize>>>,
 }
 
 impl ProviderRunInFlightState {
@@ -129,11 +132,68 @@ impl ProviderRunInFlightState {
             .expect("structured output poll set poisoned")
             .remove(run_id);
     }
+
+    pub(super) fn mark_reserved(&self, run_id: String) {
+        *self
+            .reservations
+            .lock()
+            .expect("provider work reservation map poisoned")
+            .entry(run_id)
+            .or_default() += 1;
+    }
+
+    pub(super) fn clear_reserved(&self, run_id: &str) {
+        let mut runs = self
+            .reservations
+            .lock()
+            .expect("provider work reservation map poisoned");
+        if let Some(count) = runs.get_mut(run_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                runs.remove(run_id);
+            }
+        }
+    }
+
+    /// Runs with admitted work reserved or queued. A reservation is let go only after its
+    /// command is queued, so reading reservations first sees work that moves between the two
+    /// while they are read in one of them.
+    pub(super) fn reserved_or_queued_runs(&self) -> Vec<String> {
+        let mut runs: Vec<String> = self
+            .reservations
+            .lock()
+            .expect("provider work reservation map poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        runs.extend(self.prompt_io_in_flight_runs());
+        runs
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Review P2 on #1846: a reserved submit that is queued and lets its reservation go while a
+    // planned reload's safe-point check reads the run is still seen as work.
+    #[test]
+    fn a_reservation_queued_while_the_safe_point_is_read_is_still_work() {
+        let state = ProviderRunInFlightState::default();
+        state.mark_reserved("run".to_string());
+        let reservations = state.reservations.lock().unwrap();
+        let probe = {
+            let state = state.clone();
+            std::thread::spawn(move || state.reserved_or_queued_runs())
+        };
+        // Let the check read whatever it reads before the reservation map.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        state.mark_prompt_io_in_flight("run".to_string());
+        let mut reservations = reservations;
+        reservations.remove("run");
+        drop(reservations);
+        assert_eq!(probe.join().unwrap(), vec!["run".to_string()]);
+    }
 
     #[test]
     fn a_second_queued_command_keeps_the_run_in_flight_when_the_first_completes() {

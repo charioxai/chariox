@@ -1,11 +1,89 @@
 //! Admission for owner-facing interactions. RuntimeInteraction is also wire
 //! data, so possessing a presentation does not authorize publishing it.
 use super::*;
-use crate::session::{RuntimeInteraction, RuntimeSession};
+use crate::session::{
+    bounded_display_text, unix_epoch_ms, NativeInteractionOrigin, RuntimeInteraction,
+    RuntimeInteractionChoice, RuntimeInteractionKind, RuntimeInteractionLevel, RuntimeSession,
+};
 
 mod live_room_interaction;
 mod machine_acquisition;
+mod question;
+mod sudo_task_approval;
 pub(crate) use live_room_interaction::LiveRoomInteraction;
+
+const ANTIGRAVITY_PERMISSION_ARGS_MAX_CHARS: usize = 600;
+
+/// Registered native permission card definition for Antigravity ACP requests.
+pub(crate) fn antigravity_native_permission_card(
+    agent_id: &str,
+    provider_title: Option<&str>,
+    tool_name: &str,
+    args_summary: &str,
+    choices: Vec<RuntimeInteractionChoice>,
+    origin: Option<NativeInteractionOrigin>,
+) -> RuntimeInteraction {
+    let title = provider_title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "Antigravity permission required".to_string());
+    let message = if args_summary.trim().is_empty() {
+        format!("Antigravity wants to run `{tool_name}`.")
+    } else {
+        let truncated =
+            bounded_display_text(args_summary, ANTIGRAVITY_PERMISSION_ARGS_MAX_CHARS, true);
+        format!("Antigravity wants to run `{tool_name}`:\n{truncated}")
+    };
+    RuntimeInteraction::new(
+        format!("antigravity-permission-{}", unix_epoch_ms()),
+        agent_id,
+        RuntimeInteractionKind::Permission,
+        RuntimeInteractionLevel::Warning,
+        Some(title),
+        message,
+        choices,
+        None,
+        None,
+        None,
+    )
+    .with_native_origin(origin)
+}
+
+/// Registered native input/question card definition for Antigravity ACP user questions.
+/// Kept outside the sudo permission prefix and `Permission` kind so questions are never
+/// auto-resolved as command permissions.
+pub(crate) fn antigravity_native_question_card(
+    agent_id: &str,
+    provider_title: Option<&str>,
+    choices: Vec<RuntimeInteractionChoice>,
+    origin: Option<NativeInteractionOrigin>,
+) -> RuntimeInteraction {
+    let title = provider_title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "Antigravity question".to_string());
+    let message = provider_title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "Choose an option to continue.".to_string());
+    RuntimeInteraction::new(
+        format!("antigravity-question-{}", unix_epoch_ms()),
+        agent_id,
+        RuntimeInteractionKind::Choice,
+        RuntimeInteractionLevel::Info,
+        Some(title),
+        message,
+        choices,
+        None,
+        None,
+        None,
+    )
+    .with_card_type("Question")
+    .with_native_origin(origin)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum InteractionSurface {

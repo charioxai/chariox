@@ -17,7 +17,7 @@ mod skills;
 
 pub use catalog::{
     OpenCodeProviderCatalog, OpenCodeProviderInfo, OpenCodeProviderModel,
-    OpenCodeProviderModelLimit,
+    OpenCodeProviderModelLimit, ProviderModelServiceTier,
 };
 pub use defaults::OpenCodeConfiguredDefaults;
 pub use event_subscription::OpenCodeEventSubscription;

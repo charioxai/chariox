@@ -466,6 +466,10 @@ pub enum RelayEnvelope {
     },
 }
 
+/// The `Close` reason a client gets when its `ClientConnect` names a kernel the relay has no
+/// connection to: the connect-time form of a request's `target_not_connected`.
+pub const TARGET_NOT_CONNECTED_REASON: &str = "target daemon is not connected to relay";
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -75,6 +75,7 @@ async fn job_admission_with_no_owned_jobs_ignores_another_agents_active_jobs() {
                 &crate::local::JobNeeds::default(),
                 None,
                 Some("another-agent".into()),
+                None,
             )
             .unwrap();
         held.push(id);

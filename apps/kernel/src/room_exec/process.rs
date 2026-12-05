@@ -57,9 +57,11 @@ pub(super) fn spawn_job(
     argv: &[String],
     permit: &crate::runtime::process_resources::LaunchPermit,
     intent: &super::LaunchIntent,
+    kernel_access: std::collections::BTreeMap<String, String>,
 ) -> Result<Process, DaemonError> {
-    let environment = [
-        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+    // TMPDIR is the agent's own folder, never the kernel's (see the launch).
+    let mut environment: std::collections::BTreeMap<_, _> = [
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
     ]
     .into_iter()
     .filter_map(|key| {
@@ -68,12 +70,19 @@ pub(super) fn spawn_job(
             .map(|value| (key.to_string(), value))
     })
     .collect();
-    let launch = crate::provider::managed_isolated_utility_launch(
+    environment.extend(kernel_access);
+    // The isolation binds the agent's access socket in and names it, as for the agent.
+    let local_access_socket = environment
+        .remove(super::LOCAL_ACCESS_SOCKET_ENV)
+        .map(std::path::PathBuf::from);
+    let launch = crate::provider::managed_isolated_job_launch(
         argv[0].clone(),
         argv[1..].to_vec(),
         environment,
-        Some(cwd.to_path_buf()),
-        "agent-job",
+        cwd.to_path_buf(),
+        local_access_socket,
+        &intent.session_id,
+        intent.acting_agent.as_deref(),
     )?;
     let mut command = vec![launch
         .pty_program
@@ -112,13 +121,19 @@ fn spawn_with_environment(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(environment) = environment {
-        command.env_clear().envs(environment);
+    match environment {
+        // A job's environment is its isolated launch's: the isolation already removed the
+        // kernel's control names, and names the agent's own `chariox` and access socket.
+        Some(environment) => {
+            command.env_clear().envs(environment);
+        }
+        None => {
+            for name in crate::provider::managed_provider_control_env_remove() {
+                command.env_remove(name);
+            }
+        }
     }
     for name in crate::room_terminal::KERNEL_SECRET_ENVIRONMENT {
-        command.env_remove(name);
-    }
-    for name in crate::provider::managed_provider_control_env_remove() {
         command.env_remove(name);
     }
     if let Some(project_environment) = project_environment {

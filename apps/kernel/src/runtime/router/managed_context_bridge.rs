@@ -665,6 +665,7 @@ impl CommandRouter {
                 let rollback_provider_account_target = provider_account_target.clone();
                 let rollback_git_credential_target = git_credential_target.clone();
                 let rollback_event_connection_target = event_connection_target.clone();
+                let rollback_context_id = completion_plan.context_id.clone();
                 if let Err(rollback_error) = self
                     .import_io(move || {
                         // No Project points at the files any more: lift the record so the
@@ -676,6 +677,10 @@ impl CommandRouter {
                             Some(&rollback_provider_account_target),
                             rollback_git_credential_target.as_ref(),
                             Some(&rollback_event_connection_target),
+                        )?;
+                        crate::managed_context::target_vault::rollback_seed_created_target_vault_for_context(
+                            &rollback_provider_account_target.config,
+                            &rollback_context_id,
                         )
                     })
                     .await
@@ -755,6 +760,7 @@ impl CommandRouter {
                 let rollback_provider_account_target = provider_account_target.clone();
                 let rollback_git_credential_target = git_credential_target.clone();
                 let rollback_event_connection_target = event_connection_target.clone();
+                let rollback_context_id = completion_plan.context_id.clone();
                 if let Err(rollback_error) = self
                     .import_io(move || {
                         release_unregistered_managed_context_projects(&rollback_receipt, &[])?;
@@ -764,6 +770,10 @@ impl CommandRouter {
                             Some(&rollback_provider_account_target),
                             rollback_git_credential_target.as_ref(),
                             Some(&rollback_event_connection_target),
+                        )?;
+                        crate::managed_context::target_vault::rollback_seed_created_target_vault_for_context(
+                            &rollback_provider_account_target.config,
+                            &rollback_context_id,
                         )
                     })
                     .await
@@ -808,6 +818,10 @@ impl CommandRouter {
             }
             return Err(commit_error);
         }
+        crate::managed_context::target_vault::finish_seed_created_target_vault(
+            &provider_account_target.config,
+            &completion_plan.context_id,
+        );
         if matches!(
             receipt.event_connections,
             crate::managed_context::package::ManagedContextImportedEventConnections::Selected { .. }

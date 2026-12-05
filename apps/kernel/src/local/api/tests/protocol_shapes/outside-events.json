@@ -1,6 +1,6 @@
 {
   "local_protocol": 1027,
-  "peer_protocol": 459,
+  "peer_protocol": 460,
   "requests": [
     {
       "SubscribeEvents": {
@@ -171,7 +171,7 @@
             "type": "agent",
             "value": {
               "run_state": "idle",
-              "task_state": "blocked",
+              "work_state": "blocked",
               "reason": "needs owner"
             }
           },
@@ -400,7 +400,7 @@
             "agent_id": "agent-a",
             "at_ms": 3,
             "refs": {
-              "task_id": "task-a",
+              "work_id": "task-a",
               "interaction_id": "question-a"
             },
             "summary": "Agent needs your action",

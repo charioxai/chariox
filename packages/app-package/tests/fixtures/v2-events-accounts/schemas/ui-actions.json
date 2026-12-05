@@ -1,0 +1,205 @@
+{
+  "uiActions": [
+    {
+      "name": "list_items",
+      "description": "List service items.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "effect": "read"
+    },
+    {
+      "name": "create_item",
+      "description": "Create service item.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "additionalProperties": false
+      },
+      "effect": "write"
+    },
+    {
+      "name": "open_pull_request",
+      "description": "Open a pull request after owner approval.",
+      "effect": "approval",
+      "approvalReason": "Opens a pull request in the name of the service account",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "repo",
+          "title"
+        ]
+      }
+    },
+    {
+      "name": "approve_pull_request",
+      "description": "Approve a pull request after owner approval.",
+      "effect": "approval",
+      "approvalReason": "Approves the pull request in the name of the service account",
+      "standing": {
+        "class": "review",
+        "repo": "repo",
+        "account": "account"
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,32}$"
+          },
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$"
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          }
+        },
+        "required": [
+          "repo",
+          "number"
+        ]
+      }
+    },
+    {
+      "name": "merge_pull_request",
+      "description": "Merge a pull request after person confirmation.",
+      "effect": "person_confirmed",
+      "confirmationView": "preview_merge_pull_request",
+      "standing": {
+        "class": "merge",
+        "repo": "repo",
+        "account": "account"
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,32}$"
+          },
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$"
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "method": {
+            "enum": [
+              "merge",
+              "squash",
+              "rebase"
+            ]
+          },
+          "sha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          }
+        },
+        "required": [
+          "repo",
+          "number",
+          "method",
+          "sha"
+        ]
+      }
+    },
+    {
+      "name": "close_pull_request",
+      "description": "Close a pull request after person confirmation.",
+      "effect": "person_confirmed",
+      "confirmationView": "preview_close_pull_request",
+      "standing": {
+        "class": "close",
+        "repo": "repo",
+        "account": "account"
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,32}$"
+          },
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$"
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          }
+        },
+        "required": [
+          "repo",
+          "number"
+        ]
+      }
+    },
+    {
+      "name": "delete_branch",
+      "description": "Delete a branch after person confirmation.",
+      "effect": "person_confirmed",
+      "confirmationView": "preview_delete_branch",
+      "standing": {
+        "class": "delete_branch",
+        "repo": "repo",
+        "account": "account"
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,32}$"
+          },
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$"
+          },
+          "branch": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          }
+        },
+        "required": [
+          "repo",
+          "branch"
+        ]
+      }
+    }
+  ]
+}

@@ -172,6 +172,8 @@ async fn ordinary_lease_caller_binding_survives_restart_and_rejects_spoofs_async
             account_profile: "default".to_string(),
             model: Some("native-tui-idle".to_string()),
             effort: None,
+            service_tier: None,
+            service_tier_inherited: None,
             execution_mode: None,
             permission_level: None,
             workspace_live_sync_mode: None,

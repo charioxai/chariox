@@ -33,6 +33,8 @@ fn local_request_api_rejects_config_updates_for_native_tui_provider_agents() {
                 model: Some("gpt-5.5".to_string()),
                 effort: Some("high".to_string()),
                 clear_effort: false,
+                service_tier: None,
+                clear_service_tier: false,
                 reason: None,
             },
         ))
@@ -203,6 +205,7 @@ fn focusing_another_agent_during_a_prompt_keeps_the_working_run_active() {
             provider: Some("claude-code".to_string()),
             model: None,
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,
@@ -395,6 +398,7 @@ fn spawning_agent_during_active_prompt_keeps_snapshot_on_working_run() {
             provider: Some("claude-code".to_string()),
             model: None,
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,
@@ -544,6 +548,8 @@ fn local_request_api_rejects_prompt_for_unavailable_provider_account() {
                 model: Some("gpt-5.4".to_string()),
                 effort: Some("low".to_string()),
                 clear_effort: false,
+                service_tier: None,
+                clear_service_tier: false,
                 reason: None,
             },
         ))
@@ -687,6 +693,8 @@ fn local_request_api_rejects_prompt_for_fresh_exhausted_provider_account() {
                 model: Some("gpt-6-luna".to_string()),
                 effort: Some("low".to_string()),
                 clear_effort: false,
+                service_tier: None,
+                clear_service_tier: false,
                 reason: None,
             },
         ))
@@ -787,6 +795,8 @@ fn local_request_api_rejects_new_prompt_when_busy_agent_account_becomes_unavaila
                 model: Some("gpt-5.4".to_string()),
                 effort: Some("low".to_string()),
                 clear_effort: false,
+                service_tier: None,
+                clear_service_tier: false,
                 reason: None,
             },
         ))

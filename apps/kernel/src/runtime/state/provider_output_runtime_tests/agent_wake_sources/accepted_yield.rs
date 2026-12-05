@@ -41,7 +41,15 @@ async fn accepted_yield_allows_same_turn_inbox_and_ack() {
     .await
     .expect("inbox remains available until the native turn ends");
     assert_eq!(inbox.payload["events"][0]["source"]["id"], wake.id);
-    assert_eq!(inbox.payload["events"][0]["payload"], event.payload);
+    // The agent reads the stored event with work keys (row 816).
+    assert_eq!(
+        inbox.payload["events"][0]["payload"],
+        crate::durable_state::agent_lifecycle::work_payload(event.payload.clone())
+    );
+    assert_eq!(
+        inbox.payload["events"][0]["payload"]["public_answer"]["work_id"],
+        task.task_id.as_str()
+    );
 
     let ack = call(
         &f,

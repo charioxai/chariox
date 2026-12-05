@@ -119,6 +119,7 @@ fn a_handled_reply_registration_is_dropped_from_a_yield_instead_of_refusing_it()
         sequence: reply.sequence,
         handled: true,
         now: 3,
+        reader: None,
     });
     let settled = format!("completion-reply-{}", request.sequence);
     yield_on(&f, &[&settled, "running-reg"]).expect("the settled reply is not a wait source");

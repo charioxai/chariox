@@ -74,6 +74,10 @@ impl Process {
         if self.stopped {
             return Ok(());
         }
+        #[cfg(test)]
+        if let Some(while_cleaning_up) = super::WHILE_CLEANING_UP.with(|hook| hook.take()) {
+            while_cleaning_up();
+        }
         // Exact pipe ownership still identifies escaped writers after setsid
         // or reparenting. Names and parent PIDs alone cannot establish ownership.
         #[cfg(any(target_os = "linux", target_os = "macos"))]

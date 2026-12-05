@@ -296,6 +296,7 @@ fn an_agents_spawn_through_kernel_request_is_its_own_child() {
             account_profile: None,
             model: None,
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,

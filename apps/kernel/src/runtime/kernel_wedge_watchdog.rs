@@ -1,9 +1,12 @@
 //! Row 678 (owner decision, 2026-11-26): the kernel's own watchdog for a wedge it cannot heal.
 //!
 //! Trigger, and nothing else: the app lock held continuously by ONE holder for longer than the
-//! lifetime of the relay token the kernel holds (its `exp - iat`, the token's own number). Many
-//! short holders never add up (each new holder starts a new age), and a Cloud or network failure
-//! never holds the app lock, so neither triggers it.
+//! lifetime of the relay token the kernel holds (its `exp - iat`, the token's own number), or ONE
+//! operation in the stall watchdog's registry open past both that lifetime and its own limit (its
+//! deadline, else its stall threshold), so work that may legitimately run longer is never a wedge.
+//! The registry also sees the std locks (row 813: a registry RwLock froze with the app lock free).
+//! Many short holders never add up (each new holder starts a new age), and a Cloud or network
+//! failure never holds the app lock, so neither triggers it.
 //!
 //! Then: one log line naming the holder, one try of the product's hot reload, and only if that
 //! cannot proceed an exit, and only when something will start the kernel again (a systemd unit
@@ -19,6 +22,7 @@ use std::time::Duration;
 
 use crate::runtime::app_lock::AppLockHolder;
 use crate::runtime::router::CommandRouter;
+use crate::runtime::stall_watchdog::{OpenOperation, Registration};
 
 /// One file per recovery attempt: `kernel-self-restart-<attempt>.json`.
 const MARKER_PREFIX: &str = "kernel-self-restart-";
@@ -30,11 +34,43 @@ const SUPERVISOR_ENV: &str = "CHARIOX_KERNEL_SUPERVISOR";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Healthy,
-    /// One holder has held the app lock past the token lifetime.
+    /// One holder has held the kernel past the token lifetime.
     Wedged {
-        holder: AppLockHolder,
+        holder: Holder,
         token_lifetime: Duration,
     },
+}
+
+/// What held the kernel: the app lock's holder or a registered operation still open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Holder {
+    /// Recovery acts only while this hold stands.
+    pub(crate) hold: Hold,
+    pub(crate) operation: String,
+    pub(crate) thread: String,
+    pub(crate) held: Duration,
+}
+
+/// The hold a recovery was decided on: the app lock's one continuous hold, or one registered
+/// operation at the progress it had made. Anything else holding the kernel later is not it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold {
+    AppLock(u64),
+    Operation(Registration),
+}
+
+impl Hold {
+    /// Runs `act` only while this hold stands, and keeps it from ending (or the operation from
+    /// advancing) until `act` returns, so a check is never stale by the time it acts. `act` must
+    /// be quick and take no other lock.
+    pub(crate) fn while_stands<R>(self, act: impl FnOnce() -> R) -> Option<R> {
+        match self {
+            Self::AppLock(id) => crate::runtime::app_lock::while_held(id, act),
+            Self::Operation(registration) => {
+                crate::runtime::stall_watchdog::while_stalled(registration, act)
+            }
+        }
+    }
 }
 
 /// The relay token's own lifetime, `exp - iat`; none without a readable token.
@@ -46,14 +82,42 @@ pub(crate) fn token_lifetime(token: Option<&str>) -> Option<Duration> {
     Some(Duration::from_secs(lifetime))
 }
 
-pub(crate) fn judge(holder: Option<AppLockHolder>, token_lifetime: Option<Duration>) -> Verdict {
-    match (holder, token_lifetime) {
-        (Some(holder), Some(token_lifetime)) if holder.held > token_lifetime => Verdict::Wedged {
+pub(crate) fn judge(
+    app_lock: Option<AppLockHolder>,
+    open_operations: Vec<OpenOperation>,
+    token_lifetime: Option<Duration>,
+) -> Verdict {
+    let Some(token_lifetime) = token_lifetime else {
+        return Verdict::Healthy;
+    };
+    let app_lock = app_lock
+        .filter(|holder| holder.held > token_lifetime)
+        .map(|holder| Holder {
+            hold: Hold::AppLock(holder.id),
+            operation: holder.operation.to_owned(),
+            thread: holder.thread,
+            held: holder.held,
+        });
+    let operations = open_operations
+        .into_iter()
+        .filter(|operation| operation.open > token_lifetime.max(operation.own_limit))
+        .map(|operation| Holder {
+            hold: Hold::Operation(operation.registration),
+            operation: format!(
+                "{} {} at {}",
+                operation.component, operation.operation, operation.call_site
+            ),
+            thread: operation.thread,
+            held: operation.open,
+        });
+    app_lock
+        .into_iter()
+        .chain(operations)
+        .max_by_key(|holder| holder.held)
+        .map_or(Verdict::Healthy, |holder| Verdict::Wedged {
             holder,
             token_lifetime,
-        },
-        _ => Verdict::Healthy,
-    }
+        })
 }
 
 /// Who starts this kernel again if it exits with a failure; `None` means nobody would.
@@ -184,6 +248,7 @@ fn watch(
         let config = router.relay_config_snapshot();
         let verdict = judge(
             crate::runtime::app_lock::current_holder(),
+            crate::runtime::stall_watchdog::open_operations(),
             token_lifetime(config.relay_token.as_deref()),
         );
         match verdict {
@@ -220,7 +285,7 @@ fn watch(
                 };
                 let record =
                     RestartRecord::new(config.private_runtime_state_root(), attempt_id(), &reason);
-                let reload = |supervisor: &str| try_hot_reload(supervisor, holder.id);
+                let reload = |supervisor: &str| try_hot_reload(supervisor, holder.hold);
                 let exit = |supervisor: &str| {
                     crate::logging::error_with_fields(
                         "kernel.wedge_watchdog",
@@ -228,8 +293,7 @@ fn watch(
                         serde_json::json!({ "restart_supervisor": supervisor }),
                     );
                     // The check and the exit are one step: the hold cannot end in between.
-                    crate::runtime::app_lock::while_held(holder.id, || std::process::exit(1))
-                        .is_some()
+                    holder.hold.while_stands(|| std::process::exit(1)).is_some()
                 };
                 match supervised_recovery(supervision, &record, reload, exit) {
                     WedgeEnd::HoldEnded => crate::logging::warn_with_fields(
@@ -337,15 +401,18 @@ fn supervised_recovery(
     end
 }
 
-/// One try of the product's hot reload for app-lock `hold`; returns when it did not replace the
-/// kernel.
-fn try_hot_reload(supervisor: &str, hold: u64) -> ReloadEnd {
+/// One try of the product's hot reload, committed only while `hold` stands; returns when it did
+/// not replace the kernel.
+fn try_hot_reload(supervisor: &str, hold: Hold) -> ReloadEnd {
     crate::logging::warn_with_fields(
         "kernel.wedge_watchdog",
         "trying a hot reload of the kernel",
         serde_json::json!({ "restart_supervisor": supervisor }),
     );
-    match crate::hot_reload::request_restart_from_thread(hold) {
+    match crate::hot_reload::request_restart_from_thread(
+        Some(hold),
+        "the kernel wedge watchdog".into(),
+    ) {
         Ok(()) => {
             crate::logging::warn_with_fields(
                 "kernel.wedge_watchdog",
@@ -642,13 +709,92 @@ mod tests {
     #[test]
     fn only_one_hold_past_the_token_lifetime_is_a_wedge() {
         let lifetime = Some(Duration::from_secs(300));
-        assert_eq!(judge(Some(holder(299_000)), lifetime), Verdict::Healthy);
+        assert_eq!(
+            judge(Some(holder(299_000)), Vec::new(), lifetime),
+            Verdict::Healthy
+        );
         assert!(matches!(
-            judge(Some(holder(301_000)), lifetime),
+            judge(Some(holder(301_000)), Vec::new(), lifetime),
             Verdict::Wedged { .. }
         ));
-        assert_eq!(judge(None, lifetime), Verdict::Healthy);
-        assert_eq!(judge(Some(holder(10_000_000)), None), Verdict::Healthy);
+        assert_eq!(judge(None, Vec::new(), lifetime), Verdict::Healthy);
+        assert_eq!(
+            judge(Some(holder(10_000_000)), Vec::new(), None),
+            Verdict::Healthy
+        );
+    }
+
+    fn open(open_ms: u64, own_limit_ms: u64) -> OpenOperation {
+        OpenOperation {
+            registration: Registration {
+                id: 0,
+                generation: 0,
+            },
+            component: "account_profile",
+            operation: "lock_wait",
+            call_site: std::panic::Location::caller(),
+            thread: "tokio-rt-worker".into(),
+            open: Duration::from_millis(open_ms),
+            own_limit: Duration::from_millis(own_limit_ms),
+        }
+    }
+
+    /// Row 813: a std lock froze the kernel while the app lock stayed free. An operation still
+    /// open in the stall registry counts like an app lock holder, and is named.
+    #[test]
+    fn an_operation_open_past_the_token_lifetime_is_a_wedge_named_by_it() {
+        let lifetime = Some(Duration::from_secs(300));
+        let lock_wait = |open_ms| open(open_ms, 2_000);
+        assert_eq!(
+            judge(None, vec![lock_wait(299_000)], lifetime),
+            Verdict::Healthy
+        );
+        let Verdict::Wedged { holder, .. } =
+            judge(Some(holder(1_000)), vec![lock_wait(301_000)], lifetime)
+        else {
+            panic!("an operation open past the token lifetime is a wedge");
+        };
+        assert!(
+            holder
+                .operation
+                .starts_with("account_profile lock_wait at "),
+            "{}",
+            holder.operation
+        );
+        assert_eq!(holder.held, Duration::from_millis(301_000));
+        assert_eq!(
+            judge(None, vec![lock_wait(10_000_000)], None),
+            Verdict::Healthy
+        );
+    }
+
+    /// A false wedge exits the kernel: work that may legitimately run past the token lifetime
+    /// (a mutation subprocess may take 30 min) is a wedge only past its own limit, and an older
+    /// operation within its limit never hides a younger one past it.
+    #[test]
+    fn an_operation_within_its_own_limit_is_not_a_wedge() {
+        let lifetime = Some(Duration::from_secs(300));
+        let mutation = 30 * 60_000;
+        assert_eq!(
+            judge(None, vec![open(301_000, mutation)], lifetime),
+            Verdict::Healthy
+        );
+        assert_eq!(
+            judge(None, vec![open(mutation - 1_000, mutation)], lifetime),
+            Verdict::Healthy
+        );
+        let Verdict::Wedged { holder, .. } = judge(
+            None,
+            vec![open(mutation - 1_000, mutation), open(400_000, 2_000)],
+            lifetime,
+        ) else {
+            panic!("a stuck operation past its own limit is a wedge");
+        };
+        assert_eq!(holder.held, Duration::from_millis(400_000));
+        assert!(matches!(
+            judge(None, vec![open(mutation + 1_000, mutation)], lifetime),
+            Verdict::Wedged { .. }
+        ));
     }
 
     #[test]
@@ -734,13 +880,13 @@ mod tests {
 
     /// A hold the reload and the exit compare against in the same step as they act, as
     /// `request_restart_from_thread` and `app_lock::while_held` do.
-    struct Hold {
+    struct TestHold {
         held: AtomicBool,
         reloads: std::sync::atomic::AtomicUsize,
         exits: std::sync::atomic::AtomicUsize,
     }
 
-    impl Hold {
+    impl TestHold {
         fn new() -> Self {
             Self {
                 held: AtomicBool::new(true),
@@ -780,7 +926,7 @@ mod tests {
     #[test]
     fn a_unit_that_stops_restarting_during_the_reload_keeps_the_kernel_up_and_reports_no_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let hold = Hold::new();
+        let hold = TestHold::new();
         let end = supervised_recovery(
             answers(&[Some("chariox.service"), None]),
             &record(&dir, 1, 310_000),
@@ -817,7 +963,7 @@ mod tests {
         let fifo = std::ffi::CString::new(staged.to_str().unwrap()).unwrap();
         // SAFETY: a valid NUL-terminated path; mkfifo has no other preconditions.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let hold = Arc::new(Hold::new());
+        let hold = Arc::new(TestHold::new());
         let saving = std::thread::spawn({
             let (hold, staged) = (Arc::clone(&hold), staged.clone());
             move || {
@@ -845,7 +991,7 @@ mod tests {
     #[test]
     fn a_hold_that_ends_during_the_lookup_before_the_exit_does_not_exit() {
         let dir = tempfile::tempdir().unwrap();
-        let hold = Hold::new();
+        let hold = TestHold::new();
         let lookups = std::sync::atomic::AtomicUsize::new(0);
         let end = supervised_recovery(
             || {
@@ -863,10 +1009,76 @@ mod tests {
         assert!(take_marker(dir.path()).is_none());
     }
 
+    /// The hold a wedge of the registered operation `operation` is decided on, as `watch` sees it.
+    fn stalled(operation: &'static str) -> Hold {
+        let open = crate::runtime::stall_watchdog::open_operations()
+            .into_iter()
+            .find(|open| (open.component, open.operation) == ("wedge_watchdog_test", operation))
+            .expect("the operation is registered");
+        let Verdict::Wedged { holder, .. } = judge(
+            None,
+            vec![OpenOperation {
+                open: Duration::from_secs(301),
+                ..open
+            }],
+            Some(Duration::from_secs(300)),
+        ) else {
+            panic!("an operation open past the token lifetime is a wedge");
+        };
+        holder.hold
+    }
+
+    /// Review P1 (6158077194): a registered operation has no app-lock hold, yet the recovery is
+    /// decided on it. When it finishes or starts a new stage while the reload is tried, the
+    /// kernel does not exit: Rooms it never held keep running. Only the same stall still
+    /// standing exits.
+    #[test]
+    fn a_registered_operation_that_finishes_or_advances_during_recovery_is_not_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        for (attempt, case) in [(1, "finishes"), (2, "advances"), (3, "stays stalled")] {
+            let operation = std::sync::Mutex::new(Some(crate::runtime::stall_watchdog::watch(
+                "wedge_watchdog_test",
+                case,
+            )));
+            let hold = stalled(case);
+            let exits = std::sync::atomic::AtomicUsize::new(0);
+            let end = supervised_recovery(
+                || Some("chariox.service".to_owned()),
+                &record(&dir, attempt, 310_000),
+                |_| {
+                    let mut operation = operation.lock().unwrap();
+                    match case {
+                        "finishes" => drop(operation.take()),
+                        "advances" => operation.as_ref().unwrap().stage(
+                            "next stage",
+                            crate::runtime::stall_watchdog::STALL_THRESHOLD,
+                        ),
+                        _ => {}
+                    }
+                    ReloadEnd::NotReplaced
+                },
+                |_| {
+                    hold.while_stands(|| exits.fetch_add(1, Ordering::SeqCst))
+                        .is_some()
+                },
+            );
+            let exited = exits.load(Ordering::SeqCst);
+            if case == "stays stalled" {
+                assert_eq!((end, exited), (WedgeEnd::Exit("chariox.service".into()), 1));
+            } else {
+                assert_eq!((end, exited), (WedgeEnd::HoldEnded, 0), "{case}: no exit");
+            }
+        }
+        assert!(
+            take_marker(dir.path()).is_some(),
+            "only the exit kept its reason"
+        );
+    }
+
     #[test]
     fn a_failed_lookup_does_not_disable_recovery_for_later_wedges() {
         let dir = tempfile::tempdir().unwrap();
-        let hold = Hold::new();
+        let hold = TestHold::new();
         let first = supervised_recovery(
             answers(&[None]),
             &record(&dir, 1, 310_000),

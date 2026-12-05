@@ -355,7 +355,7 @@ pub(super) fn adopt(
     }
     if terminal(&wake) || wake.state == "cancelling" {
         return Err(error(format!(
-            "Registration `{}` in task `{}` is ending. Read its outcome in chariox.events.inbox and retry with any remaining live registrations.",
+            "Registration `{}` of work_id `{}` is ending. Read its outcome in chariox.events.inbox and retry with any remaining live registrations.",
             registration.id, holder.task_id,
         )));
     }
@@ -395,10 +395,17 @@ fn wakes_in(tx: &Transaction<'_>, states: &[&str]) -> Result<Vec<AgentWake>, Dae
 }
 
 fn terminal(wake: &AgentWake) -> bool {
-    matches!(
-        wake.state.as_str(),
-        "fired" | "exited" | "lost" | "cancelled"
-    )
+    wake.is_terminal()
+}
+
+impl AgentWake {
+    /// The source ended: nothing it started can still run or report.
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "fired" | "exited" | "lost" | "cancelled"
+        )
+    }
 }
 
 /// Records `event` as the latest occurrence of `wake`; receipts restart.
@@ -512,7 +519,7 @@ fn fire_one(
     // A blocked task takes no further paid check-in until its owner decides. Its timer
     // ends here with that reason; left scheduled it would sit past due with no outcome.
     if t.state == ExecutionState::Blocked {
-        let reason = format!("its task is blocked: {}", t.reason);
+        let reason = format!("the agent is waiting: {}", t.reason);
         cancel_settle_because(tx, &mut wake, now, Some(&reason))?;
         return Ok(Some(wake));
     }
@@ -869,7 +876,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             if wake.kind == "interaction" && kind == "interaction_resolved" {
                 let task = load(tx, &wake.task_id)?;
                 if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled) {
-                    return Err(error("asking task ended; question withdrawn"));
+                    return Err(error("the asking agent's work ended; question withdrawn"));
                 }
                 if payload["status"] == "answered"
                     && wake.next_due_ms.is_some_and(|deadline| deadline <= now)
@@ -1013,7 +1020,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
             } else if caller.task_id != wake.task_id || !stop_cancels_wake(&t, &id) {
                 return Err(error(
-                    "only the owning turn or task cancellation cancels a wake",
+                    "only the owning turn or cancelling the agent's work cancels a wake",
                 ));
             }
             if terminal(&wake) {
@@ -1066,7 +1073,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 None => {
                     if !stop_cancels_wake(&t, &id) {
                         return Err(error(
-                            "only the owning turn or task cancellation cancels a wake",
+                            "only the owning turn or cancelling the agent's work cancels a wake",
                         ));
                     }
                     cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
@@ -1129,7 +1136,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 .any(AgentObligation::requires_resolution)
             {
                 return Err(error(
-                    "the task has other open work; stop the task to end it",
+                    "the agent has other open work; cancel the agent's work to end it",
                 ));
             }
             t.wait = None;

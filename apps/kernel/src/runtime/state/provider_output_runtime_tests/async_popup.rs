@@ -485,7 +485,7 @@ async fn async_popup_returns_while_pending_and_uses_the_existing_wake_registry()
             &token,
             "chariox.events.inbox",
             serde_json::json!({
-                "task_id": task.task_id, "origin_prompt_id": f.prompt_id
+                "work_id": task.task_id, "origin_prompt_id": f.prompt_id
             }),
         )
         .await
@@ -1106,6 +1106,7 @@ async fn async_popup_review_failed_turn_stays_blocked_with_question_pending() {
             task: task.task_id.clone(),
             revision: blocked.blocked_revision,
             resume: true,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now: crate::session::unix_epoch_ms(),
         })
         .unwrap();
@@ -1116,6 +1117,7 @@ async fn async_popup_review_failed_turn_stays_blocked_with_question_pending() {
             sequence: receipt.sequence,
             handled: true,
             now: crate::session::unix_epoch_ms(),
+            reader: None,
         })
         .unwrap();
     let resumed = f

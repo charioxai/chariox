@@ -55,6 +55,9 @@ pub struct AgentTreeNode {
     /// The node's effective variant; omitted when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The node's effective service tier (e.g. Fast, Ultrafast); omitted for standard speed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     /// The provider account profile the node runs under; omitted when it uses the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_profile: Option<String>,
@@ -76,6 +79,10 @@ pub struct AgentTreeNode {
     pub needs_user: bool,
     pub deadline_ms: Option<u64>,
     pub created_at_ms: u64,
+    /// Local 1023 (row 816): the prompt the node runs now, omitted while it has none. A client's Stop of the turn the
+    /// person saw names it as `expected_prompt_id`, so a turn that ended first never cancels a successor or parked work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_prompt_id: Option<String>,
     /// The provider usage limit that stopped the node, until it is resumed or left. A sub-agent is
     /// in no Room agent list, so this is where a client reads the stop it decides on.
     #[serde(default, skip_serializing_if = "Option::is_none")]

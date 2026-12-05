@@ -13,6 +13,12 @@ const KILL: u32 = 0x80000000;
 const ARCH: u32 = 0xc000003e;
 #[cfg(target_arch = "aarch64")]
 const ARCH: u32 = 0xc00000b7;
+// asm-generic `__NR3264_fadvise64`, aarch64's only fadvise; the libc crate
+// does not export it for aarch64 glibc.
+#[cfg(target_arch = "aarch64")]
+const SYS_FADVISE64: libc::c_long = 223;
+#[cfg(target_arch = "x86_64")]
+const SYS_FADVISE64: libc::c_long = libc::SYS_fadvise64;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("Node App worker containment supports Linux x86_64 and aarch64");
 
@@ -309,7 +315,7 @@ fn build_seccomp_filter() -> Vec<libc::sock_filter> {
         libc::SYS_statfs,
         libc::SYS_fallocate,
         libc::SYS_flock,
-        libc::SYS_fadvise64,
+        SYS_FADVISE64,
     ] {
         case(&mut filter, syscall, &[ret(ALLOW)]);
     }

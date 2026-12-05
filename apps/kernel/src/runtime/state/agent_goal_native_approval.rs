@@ -73,6 +73,8 @@ impl KernelRuntimeState {
             None,
             prompt.hidden_system_context(),
             super::structured_prompt_dispatch::SteerReceipt::Ignored,
+            // The adopted turn was delivered before the reload.
+            false,
         )
         .await?;
         Ok(())

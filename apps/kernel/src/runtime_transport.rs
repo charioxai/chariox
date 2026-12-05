@@ -824,6 +824,33 @@ where
     let claim_state = router.runtime_state();
     let contended_claim_task =
         tokio::spawn(async move { claim_state.run_contended_claim_retries().await });
+    // The runtime state keeps the driver, and the router owns that state: a strong router here
+    // would keep both, and the durable store's ownership, alive after the server stops.
+    let install_start_router = Arc::downgrade(&router);
+    let install_status_router = Arc::downgrade(&router);
+    let router_stopped = || DaemonError::LocalTransport {
+        operation: "agent_machine_install",
+        message: "the kernel stopped; the install resumes when it starts again".into(),
+    };
+    router.runtime_state().set_agent_install_driver(
+        crate::runtime::agent_machine_install::AgentInstallDriver {
+            start: Arc::new(move |ticket, context| {
+                install_start_router
+                    .upgrade()
+                    .ok_or_else(router_stopped)?
+                    .start_agent_machine_install(ticket, context)
+            }),
+            status: Arc::new(move |context_id| {
+                install_status_router
+                    .upgrade()
+                    .ok_or_else(router_stopped)?
+                    .agent_machine_install_status(context_id)
+            }),
+        },
+    );
+    let machine_notice_state = router.runtime_state();
+    let machine_notice_task =
+        tokio::spawn(async move { machine_notice_state.run_cloud_machine_notices().await });
     let created_peer_router = Arc::clone(&router);
     let created_peer_release_task =
         tokio::spawn(async move { created_peer_router.run_created_peer_release().await });
@@ -839,6 +866,7 @@ where
                 launch_admission_task.abort();
                 wake_scheduler_task.abort();
                 contended_claim_task.abort();
+                machine_notice_task.abort();
                 created_peer_release_task.abort();
                 pump_task.abort();
                 crate::shutdown::stage("provider decisions");
@@ -978,7 +1006,7 @@ async fn handle_kernel_connection(
         &router.kernel_local_socket_path(),
     );
     let mut local_credential = None;
-    let mut agent_run_id = None;
+    let mut agent_holder = None;
     let socket = accept_hdr_async(
         stream,
         |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
@@ -990,10 +1018,10 @@ async fn handle_kernel_connection(
             }
             let authorization = request.headers().get("authorization");
             if peer_addr.is_some_and(|address| address.ip().is_loopback()) {
-                agent_run_id = authorization
+                agent_holder = authorization
                     .and_then(|header| header.to_str().ok())
                     .and_then(|authorization| agent_cli::admit(&router, authorization));
-                if agent_run_id.is_some() {
+                if agent_holder.is_some() {
                     return Ok(response);
                 }
             }
@@ -1033,7 +1061,7 @@ async fn handle_kernel_connection(
         socket,
         connection_class,
         None,
-        agent_run_id,
+        agent_holder,
         peer_addr.is_some_and(|address| address.ip().is_loopback()),
     )
     .await
@@ -1071,7 +1099,7 @@ async fn serve_kernel_socket<S>(
     socket: tokio_tungstenite::WebSocketStream<S>,
     connection_class: KernelConnectionClass,
     peer: Option<crate::runtime::kernel_access::process::ProcessIdentity>,
-    agent_run_id: Option<String>,
+    agent_holder: Option<agent_cli::Holder>,
     same_computer: bool,
 ) -> Result<(), DaemonError>
 where
@@ -1201,8 +1229,8 @@ where
     loop {
         let message_result = tokio::select! {
             message = reader.next() => match message { Some(message) => message, None => break },
-            _ = access_tick.tick(), if peer.is_some() || agent_run_id.is_some() => {
-                if agent_run_id.as_deref().is_some_and(|id| router.active_agent_cli_run(id).is_none()) {
+            _ = access_tick.tick(), if peer.is_some() || agent_holder.is_some() => {
+                if agent_holder.as_ref().is_some_and(|holder| holder.live(&router).is_none()) {
                     break;
                 }
                 if peer.is_some() {
@@ -1239,7 +1267,7 @@ where
                         close_requested: &close_requested,
                         connection_class,
                         peer: peer.as_ref(),
-                        agent_run_id: agent_run_id.as_deref(),
+                        agent_holder: agent_holder.as_ref(),
                         bound_grant: &bound_grant,
                     },
                     payload.as_bytes(),
@@ -1259,7 +1287,7 @@ where
                         close_requested: &close_requested,
                         connection_class,
                         peer: peer.as_ref(),
-                        agent_run_id: agent_run_id.as_deref(),
+                        agent_holder: agent_holder.as_ref(),
                         bound_grant: &bound_grant,
                     },
                     &payload,
@@ -1437,7 +1465,7 @@ struct IncomingConnection<'a> {
     close_requested: &'a Arc<AtomicBool>,
     connection_class: KernelConnectionClass,
     peer: Option<&'a crate::runtime::kernel_access::process::ProcessIdentity>,
-    agent_run_id: Option<&'a str>,
+    agent_holder: Option<&'a agent_cli::Holder>,
     bound_grant: &'a Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -1453,7 +1481,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
         close_requested,
         connection_class,
         peer,
-        agent_run_id,
+        agent_holder,
         ..
     } = connection;
 
@@ -1463,9 +1491,9 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
         return;
     }
 
-    let agent_run = match agent_run_id {
-        Some(run_id) => match router.active_agent_cli_run(run_id) {
-            Some(run) => Some(run),
+    let agent_live = match agent_holder {
+        Some(holder) => match holder.live(router) {
+            Some(live) => Some(live),
             None => {
                 let _ = close_tx.send(ConnectionCloseCommand {
                     reason: "agent CLI credential expired".into(),
@@ -1572,9 +1600,9 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 }
                 return;
             }
-            let caller = match (external_caller, &agent_run) {
+            let caller = match (external_caller, &agent_live) {
                 (Some(caller), _) => caller,
-                (None, Some(run)) => agent_cli::caller(run),
+                (None, Some(live)) => live.caller(),
                 (None, None) if connection_class == KernelConnectionClass::Terminal => {
                     let connection_id = connection_state.lock().await.local_terminal_id.clone();
                     router
@@ -1599,17 +1627,19 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 causation_id.clone(),
                 &request,
             );
-            if let Some(run) = &agent_run {
-                command.provider_run_id = Some(run.id().to_string());
+            if let Some(live) = &agent_live {
+                command.provider_run_id = live.run().map(|run| run.id().to_string());
                 let targeted_session = command.session_id.clone().or_else(|| {
                     command
                         .attachment_id
                         .as_deref()
                         .and_then(|id| router.session_id_for_attachment_access(id))
                 });
-                if targeted_session.is_some_and(|session| session != run.session_id())
-                    && !agent_cli::permits_peer_request(router, run, &request)
-                {
+                let outside = targeted_session.is_some_and(|session| session != live.session_id())
+                    && !live
+                        .run()
+                        .is_some_and(|run| agent_cli::permits_peer_request(router, run, &request));
+                if outside || live.outside_job_room(router, &request).await {
                     let _ = try_send_outgoing_frame(
                         outgoing_tx,
                         close_tx,
@@ -1653,8 +1683,8 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             // any receipt lookup. Reconnects from that same authority share a
             // reservation; another peer or grant has a separate command scope.
             let cache_command_id = peer.map_or_else(
-                || match &agent_run {
-                    Some(run) => format!("agent:{}:{}", run.id(), command.command_id),
+                || match &agent_live {
+                    Some(live) => format!("{}:{}", live.cache_scope(), command.command_id),
                     None => format!("local:{}", command.command_id),
                 },
                 |peer| unix_access::command_cache_id(peer, &command),
@@ -1980,8 +2010,8 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 }
             };
             let scope = kernel_subscription_scope(subscription_scope.as_deref());
-            if agent_run.as_ref().is_some_and(|run| {
-                session_id != run.session_id() || scope == KernelSubscriptionScope::RoomList
+            if agent_live.as_ref().is_some_and(|live| {
+                session_id != live.session_id() || scope == KernelSubscriptionScope::RoomList
             }) {
                 let _ = try_send_outgoing_frame(
                     outgoing_tx,

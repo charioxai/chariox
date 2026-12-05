@@ -442,8 +442,8 @@ impl WorkflowQueuedPrompt {
         self.workflow_run_id.as_deref()
     }
 
-    pub fn set_prompt(&mut self, prompt: Option<String>) {
-        self.prompt = prompt;
+    pub fn set_prompt(&mut self, prompt: String) {
+        self.prompt = Some(prompt);
         self.updated_at_ms = unix_epoch_ms();
     }
 

@@ -1,18 +1,18 @@
 // MP-08 / MP-09 / MP-10 / MP-11: display the kernel's durable task state.
 // Native provider inactivity never settles an unfinished task.
 export type AgentTaskStatus = {
-  state: "working" | "waiting" | "blocked" | "done" | "cancelled"
+  state: "working" | "waiting" | "blocked" | "completed" | "cancelled"
   label: string
   deadline_ms?: number
   tone: "working" | "idle" | "error"
 }
-export type AgentTaskStatusSession = { agent_tasks?: unknown; agent_wakes?: unknown }
+export type AgentTaskStatusSession = { agent_work?: unknown; agent_wakes?: unknown }
 
 function records(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? value.filter((item): item is Record<string, unknown> =>
     item !== null && typeof item === "object" && !Array.isArray(item)) : []
 }
-const STATES = new Set(["working", "waiting", "blocked", "done", "cancelled"])
+const STATES = new Set(["working", "waiting", "blocked", "completed", "cancelled"])
 const ARMED = new Set(["scheduled", "starting", "running", "cancelling"])
 export function agentObligationRequiresResolution(item: { status?: unknown; dispatch_state?: unknown }): boolean {
   return item.status === "open" || item.status === "settling"
@@ -23,9 +23,9 @@ function date(value: unknown): string | null {
     ? new Date(value).toISOString() : null
 }
 export function agentTaskStatus(session: AgentTaskStatusSession | null | undefined, agentId: string): AgentTaskStatus | null {
-  const tasks = records(session?.agent_tasks).filter((task) => task.agent_id === agentId && STATES.has(String(task.state)))
+  const tasks = records(session?.agent_work).filter((task) => task.agent_id === agentId && STATES.has(String(task.state)))
   if (!tasks.length) return null
-  const unfinished = tasks.filter((task) => task.state !== "done" && task.state !== "cancelled")
+  const unfinished = tasks.filter((task) => task.state !== "completed" && task.state !== "cancelled")
   const task = unfinished.find((task) => task.state === "blocked")
     ?? unfinished.find((task) => task.state === "working") ?? unfinished[0] ?? tasks[tasks.length - 1]!
   const open = tasks.flatMap((task) => records(task.obligations))
@@ -48,7 +48,8 @@ export function agentTaskStatus(session: AgentTaskStatusSession | null | undefin
   }
   if (state === "blocked") return { state, label: `BLOCKED: ${reason}${suffix}`, tone: "error" }
   if (state === "working" && waitsForOwner(task)) return { state, label: `WORKING: ${reason}${suffix}`, tone: "working" }
-  return { state, label: `${state.toUpperCase()}${suffix}`, tone: state === "working" ? "working" : "idle" }
+  // The kernel says completed; the person's pane keeps its word for finished work.
+  return { state, label: `${state === "completed" ? "DONE" : state.toUpperCase()}${suffix}`, tone: state === "working" ? "working" : "idle" }
 }
 
 // The kernel pauses a completion check's bound while it waits on the owner (the Vault unlock).

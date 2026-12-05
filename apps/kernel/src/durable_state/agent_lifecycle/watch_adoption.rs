@@ -44,7 +44,7 @@ pub(super) fn adopt(
         let next = if !retry.is_empty() {
             format!("Retry with registration_ids {}.", encode(&retry)?)
         } else if own.iter().any(|r| r.live) {
-            "Use only this task's live registrations from chariox.events.subscriptions if you have work to wait on.".into()
+            "Use only this turn's live registrations from chariox.events.subscriptions if you have work to wait on.".into()
         } else {
             "If you were only waiting on the earlier watches, finish this turn. They keep their owners.".into()
         };
@@ -65,7 +65,7 @@ fn why_unavailable(
     holder: &AgentTaskExecution,
     reg: &Registration,
 ) -> Result<Option<String>, DaemonError> {
-    let watch = format!("`{}` in task `{}`", reg.id, holder.task_id);
+    let watch = format!("`{}` of work_id `{}`", reg.id, holder.task_id);
     if !reg.live {
         return Ok(Some(format!(
             "Registration {watch} has ended. Read its outcome in chariox.events.inbox."
@@ -74,7 +74,7 @@ fn why_unavailable(
     if let Some(wait) = &holder.wait {
         if !settled_waits::sources_settled(tx, holder, wait)? {
             return Ok(Some(format!(
-                "Your earlier task is still waiting. It owns registration {watch}; its wait continues."
+                "Your earlier turn is still waiting. It owns registration {watch}; its wait continues."
             )));
         }
     }
@@ -86,7 +86,7 @@ fn why_unavailable(
         )
     {
         return Ok(Some(format!(
-            "Registration {watch} belongs to a task that still has a turn or owner action pending. Let that task continue."
+            "Registration {watch} belongs to earlier work that still has a turn or owner action pending. Let that work continue."
         )));
     }
     if holder.state == ExecutionState::Waiting
@@ -97,7 +97,7 @@ fn why_unavailable(
         })
     {
         return Ok(Some(format!(
-            "Registration {watch} belongs to a task with work still to settle. Let that task continue."
+            "Registration {watch} belongs to earlier work that still has to settle. Let that work continue."
         )));
     }
     let pending: bool = tx.query_row(
@@ -116,7 +116,7 @@ fn why_unavailable(
     }
     if delegation::unbound(holder, reg) {
         return Ok(Some(format!(
-            "Registration {watch} is still binding its child task. Wait for the earlier task's result and reuse the same registration if it is still live."
+            "Registration {watch} is still binding its child's prompt. Wait for the earlier turn's result and reuse the same registration if it is still live."
         )));
     }
     Ok(None)
@@ -158,7 +158,7 @@ pub(super) fn transfer(
         .map_err(sql)?;
     }
     own.extend(moved);
-    let reason = format!("adopted by task {}", task.task_id);
+    let reason = format!("adopted by work {}", task.task_id);
     if holder.wait.is_some() {
         settled_waits::close(tx, &mut holder, reason)?;
     } else {

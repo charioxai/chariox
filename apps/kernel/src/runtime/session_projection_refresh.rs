@@ -312,9 +312,13 @@ pub(crate) fn response_sessions(response: &LocalDaemonResponse) -> Vec<RuntimeSe
     }
 }
 
+/// The activity `member` (the identity the room stores for the viewer) reads in its redacted
+/// `session`: of the agents it sees, with waits that name no running child it may not see, by the
+/// rule of the sub-agent tree.
 pub(crate) fn redact_agent_activity_for_session(
     mut agent_activity: BTreeMap<String, AgentRuntimeActivity>,
     session: &RuntimeSession,
+    member: &str,
 ) -> BTreeMap<String, AgentRuntimeActivity> {
     agent_activity.retain(|agent_id, _| {
         session
@@ -322,6 +326,18 @@ pub(crate) fn redact_agent_activity_for_session(
             .iter()
             .any(|agent| agent.id() == agent_id.as_str() && agent.visible_in_freeform())
     });
+    let is_viewers = |owner: &str| owner == member;
+    for activity in agent_activity.values_mut() {
+        activity.liveness.hide_children(|child| {
+            crate::runtime::agent_tree_projection::sees_tree_agent(
+                session,
+                member,
+                &is_viewers,
+                &child.owner_user_id,
+                &child.room_id,
+            )
+        });
+    }
     agent_activity
 }
 
@@ -396,7 +412,7 @@ mod tests {
                 ("own".into(), activity.clone()),
                 ("foreign".into(), activity.clone()),
             ]);
-            let visible = redact_agent_activity_for_session(map, &projected);
+            let visible = redact_agent_activity_for_session(map, &projected, "owner");
             assert_eq!(visible.len(), expected);
             assert!(visible.contains_key("own"));
         }
@@ -484,6 +500,7 @@ mod tests {
             provider: None,
             model: None,
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,

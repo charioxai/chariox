@@ -1,16 +1,16 @@
 {
   "protocol_version": 1027,
-  "relay_peer_protocol_version": 459,
+  "relay_peer_protocol_version": 460,
   "shapes": [
     {
-      "ListFinishedRoomTasks": {
+      "ListFinishedRoomWork": {
         "session_id": "room",
         "before": 42
       }
     },
     {
-      "FinishedRoomTasks": {
-        "tasks": [],
+      "FinishedRoomWork": {
+        "work": [],
         "next_before": null
       }
     },

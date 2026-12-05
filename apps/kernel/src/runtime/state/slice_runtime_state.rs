@@ -373,17 +373,10 @@ impl KernelRuntimeState {
                                 .update(outcome.into_run());
                         }
                     }
-                } else if let Some(mut projected_run) =
-                    self.owned.provider_run_projection.get(run_id)
-                {
+                } else if let Some(projected_run) = self.owned.provider_run_projection.get(run_id) {
                     if projected_run.state() != crate::provider::ProviderRunState::Ended {
-                        projected_run.mark_ended();
-                        self.owned.clear_active_provider_run_session_pointer(
-                            &manifest.session_id,
-                            projected_run.id(),
-                        )?;
-                        self.owned.clear_prompt_activity(projected_run.id());
-                        self.owned.provider_run_projection.update(projected_run);
+                        self.owned
+                            .end_projected_provider_run(&manifest.session_id, projected_run)?;
                     }
                 }
                 let (_, process_key) = self

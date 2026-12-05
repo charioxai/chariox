@@ -941,7 +941,7 @@ async fn promoted_mixed_notifications_resume_the_timer_task_and_settle_its_recei
             &run,
             "chariox.events.inbox",
             serde_json::json!({
-                "task_id": parked, "origin_prompt_id": batch.prompt_id, "after": 0,
+                "work_id": parked, "origin_prompt_id": batch.prompt_id, "after": 0,
             }),
         )
         .await
@@ -949,7 +949,7 @@ async fn promoted_mixed_notifications_resume_the_timer_task_and_settle_its_recei
     assert_eq!(result.payload["events"].as_array().unwrap().len(), 5);
     for row in arrived {
         rig.runtime.dispatch_agent_event_tool(&run, "chariox.events.ack", serde_json::json!({
-            "task_id": parked, "origin_prompt_id": batch.prompt_id, "sequence": row.sequence, "handled": true,
+            "work_id": parked, "origin_prompt_id": batch.prompt_id, "sequence": row.sequence, "handled": true,
         })).await.unwrap();
     }
     assert!(inbox().iter().all(|row| row.state == "handled"));

@@ -48,6 +48,8 @@ pub struct SessionAgentDefaults {
     pub model: Option<String>,
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<crate::provider::AgentExecutionMode>,
@@ -61,6 +63,7 @@ impl Default for SessionAgentDefaults {
             provider: "default".to_string(),
             model: None,
             effort: None,
+            service_tier: None,
             account_profile: None,
             execution_mode: None,
             permission_level: None,
@@ -83,6 +86,13 @@ impl SessionAgentDefaults {
 
     pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
         self.effort = Some(effort.into());
+        self
+    }
+
+    pub fn with_service_tier(mut self, service_tier: impl Into<String>) -> Self {
+        let value = service_tier.into();
+        let trimmed = value.trim();
+        self.service_tier = (!trimmed.is_empty()).then(|| trimmed.to_string());
         self
     }
 

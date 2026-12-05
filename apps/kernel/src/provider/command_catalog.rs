@@ -65,5 +65,14 @@ pub fn default_provider_command_catalogs() -> BTreeMap<String, ProviderCommandCa
                 commands: Vec::new(),
             },
         ),
+        (
+            "antigravity".to_string(),
+            ProviderCommandCatalog {
+                provider: "antigravity".to_string(),
+                source: ProviderCommandCatalogSource::Shipped,
+                discovery: ProviderCommandCatalogDiscovery::None,
+                commands: Vec::new(),
+            },
+        ),
     ])
 }

@@ -156,7 +156,11 @@ impl CredentialVaultUnlockPolicy {
 }
 
 fn default_credential_vault_backend() -> CredentialVaultBackend {
-    CredentialVaultBackend::CharioxEncrypted
+    if crate::managed_bootstrap::offload_worker_vault_default_enabled() {
+        CredentialVaultBackend::ProcessMemory
+    } else {
+        CredentialVaultBackend::CharioxEncrypted
+    }
 }
 
 fn default_credential_vault_service() -> String {

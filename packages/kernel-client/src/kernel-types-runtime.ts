@@ -70,7 +70,7 @@ export type AgentWaitEvent = {
   label: string
   since_ms: number
   due_at_ms?: number
-  task_id: string
+  work_id: string
   wait_started_at_ms: number
   cancel_wake_id?: string
 }
@@ -324,7 +324,7 @@ export type KernelAccessRequester = {
   pid: number
   process_start_id: string
   process_exec_version: number
-  provider_harness?: "codex" | "claude" | "opencode" | null
+  provider_harness?: "codex" | "claude" | "opencode" | "antigravity" | null
 }
 
 /** Protocol 568: how long an access grant lasts. `until_holder_exits` has no deadline;
@@ -606,11 +606,13 @@ export type AgentInstance = {
   provider: string
   model: string | null
   effort?: string | null
+  service_tier?: string | null
   account_profile?: string | null
   pending_profile?: {
     provider: string
     model: string | null
     effort: string | null
+    service_tier?: string | null
     account_profile: string
   }
   execution_mode_override?: "build" | "plan" | null
@@ -721,7 +723,7 @@ export type KernelAccessGrant = {
   holder_pid: number
   holder_executable: string
   /** Which provider's harness the kernel recognised the holder as; display only. */
-  holder_harness?: "codex" | "claude" | "opencode"
+  holder_harness?: "codex" | "claude" | "opencode" | "antigravity"
   /** Protocol 568: replaces `lifetime_minutes`. */
   term: KernelAccessTerm
   /** Absent for `until_holder_exits`. */
@@ -737,7 +739,7 @@ export type KernelAccessStatus = {
   state: "granted" | "pending" | "ended" | "not_requested"
   holder_pid: number
   holder_executable: string
-  holder_harness?: "codex" | "claude" | "opencode"
+  holder_harness?: "codex" | "claude" | "opencode" | "antigravity"
   grant?: KernelAccessGrant
   /** Protocol 1012: how many targets and sources the granted holder's event subscription follows; absent without a grant. */
   follows?: number
@@ -788,10 +790,11 @@ export interface AgentTreeNode {
   alias: string | null
   provider: string
   model: string | null
-  /** The mode, permission level and variant the node really runs with; absent when not reported. */
+  /** The mode, permission level, variant and speed tier the node really runs with; absent when not reported. */
   execution_mode?: 'build' | 'plan'
   permission_level?: 'required' | 'yolo'
   effort?: string
+  service_tier?: string | null
   /** What the prompt footer shows of the node besides these; each is absent when the node has none. */
   account_profile?: string
   workspace_id?: string
@@ -805,6 +808,8 @@ export interface AgentTreeNode {
   needs_user: boolean
   deadline_ms: number | null
   created_at_ms: number
+  /** Local 1023 (row 816): the prompt the node runs now; absent while it has none. A Stop of the turn the person saw names it. */
+  active_prompt_id?: string
   /** What the node waits on and its stall; absent when it has nothing to say (idle, or plainly running). */
   liveness?: AgentLiveness
 }

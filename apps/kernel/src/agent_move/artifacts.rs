@@ -222,6 +222,7 @@ impl AgentMoveStore {
             target_account_profile: None,
             backing: None,
             retired: false,
+            lease_expired: false,
             project: None,
         };
         fs::create_dir_all(self.artifact_root(&target.capture.identity.operation_id))

@@ -38,6 +38,8 @@ mod projection;
 mod query;
 mod record;
 pub(super) mod refusal;
+#[cfg(test)]
+mod refused_submission_tests;
 mod remote;
 mod requests;
 #[cfg(test)]
@@ -94,6 +96,9 @@ pub(super) struct JobDriver {
     return_grants: std::sync::Mutex<
         BTreeMap<String, Arc<dyn crate::room_exec::gateway_placement::GrantedSend>>,
     >,
+    /// The job bodies opened, so a test can prove a read path keeps to headers.
+    #[cfg(test)]
+    body_reads: std::sync::Mutex<Vec<String>>,
 }
 
 enum RemoteMove {

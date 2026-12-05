@@ -26,7 +26,7 @@ impl KernelRuntimeState {
             )
         {
             return Err(crate::durable_state::agent_lifecycle::error(
-                "only the room owner terminal can cancel a task or timer",
+                "only the room owner terminal can cancel an agent's wait or timer",
             ));
         }
         Ok(owner)
@@ -49,11 +49,11 @@ impl KernelRuntimeState {
             .into_iter()
             .find(|task| task.task_id == request.task_id)
             .ok_or_else(|| {
-                crate::durable_state::agent_lifecycle::error("task unavailable in this room")
+                crate::durable_state::agent_lifecycle::error("that agent work is not in this room")
             })?;
         if task.state == crate::durable_state::agent_lifecycle::ExecutionState::Done {
             return Err(crate::durable_state::agent_lifecycle::error(
-                "task already completed; reload its current state",
+                "the agent already finished this work; reload its current state",
             ));
         }
         let Outcome::Task(cancelled) =
@@ -130,7 +130,7 @@ impl KernelRuntimeState {
             .into_iter()
             .find(|task| task.task_id == request.task_id)
             .ok_or_else(|| {
-                crate::durable_state::agent_lifecycle::error("task unavailable in this room")
+                crate::durable_state::agent_lifecycle::error("that agent work is not in this room")
             })?;
         let Outcome::Wakes(stopped) =
             self.owned

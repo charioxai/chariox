@@ -262,6 +262,7 @@ async fn other_owner() {
         account_profile: None,
         model: None,
         effort: None,
+        service_tier: None,
         execution_mode: None,
         permission_level: None,
         worktree_id: None,
@@ -467,7 +468,7 @@ fn cross_room_spawn_receives_parent_instructions() {
             .dispatch_authenticated_runtime_tool_call(
                 &token,
                 "chariox.events.inbox",
-                serde_json::json!({"task_id": task.task_id, "origin_prompt_id": task.prompt_id}),
+                serde_json::json!({"work_id": task.task_id, "origin_prompt_id": task.prompt_id}),
             )
             .await
             .unwrap();

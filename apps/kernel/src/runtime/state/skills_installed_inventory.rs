@@ -11,7 +11,7 @@ use crate::provider::skill_inventory::{
 use crate::skill::v2::{NativeSkillEntry, SkillSelection};
 use std::sync::Mutex as StdMutex;
 
-const PROVIDERS: [&str; 3] = ["claude", "codex", "opencode"];
+const PROVIDERS: [&str; 4] = ["claude", "codex", "opencode", "antigravity"];
 const EXECUTION_PREFIX: &str = "installed:";
 
 #[derive(Default)]
@@ -82,6 +82,7 @@ fn installed_executable(provider: &str) -> Result<PathBuf, DaemonError> {
         "claude" => crate::provider::resolve_claude_executable(),
         "codex" => crate::provider::resolve_codex_executable(),
         "opencode" => crate::provider::resolve_opencode_executable(),
+        "antigravity" => crate::provider::resolve_antigravity_executable(),
         _ => Err(failure("this provider has no native skills inventory")),
     }
 }

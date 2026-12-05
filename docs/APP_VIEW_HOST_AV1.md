@@ -397,18 +397,31 @@ Historical round 3/4 results below retain their original, stricter gate labels;
 they are not relabeled as new runs or evidence of acceptance.
 
 From the paired OSS checkout, one command installs pinned Node dependencies,
-builds both references, tests the verifier and Cloud response, builds the real
-Cloud web entry/assets, runs Chromium checks and cleans its processes:
+builds both references from their standalone App checkouts, tests the verifier
+and Cloud response, builds the real Cloud web entry/assets, runs Chromium checks
+and cleans its processes:
 
 ```sh
+CHARIOX_APPS_ROOT=/path/to/standalone-apps \
 bash packages/app-view-host/test/run-av1.sh /root/work/agent-appview-cloud \
   /root/.codex/evidence/browser-resume-20260930/appview/r6-reproduction \
   /root/.chariox/dev/av1-reproduction
 ```
 
-Use new evidence/scratch directories on each run. Keep the scratch path short:
+Use new evidence/scratch directories on each run, placed outside all four
+checkouts (OSS, Cloud, `chariox-app-excalidraw`, and `chariox-app-univer`);
+`run-av1.sh` enforces this restriction before creating any output directories.
+Keep the scratch path short:
 Chrome needs a TMPDIR of at most 60 bytes for its Unix socket. Prerequisites are
+checkouts of `charioxai/chariox-app-excalidraw` and `charioxai/chariox-app-univer`
+in directories named `chariox-app-excalidraw` and `chariox-app-univer` under
+`CHARIOX_APPS_ROOT` (defaults to the OSS checkout's parent directory `..`),
 Corepack/pnpm/Node22, Chrome, strace, tcpdump and the lane's bounded-workload wrapper.
+`run-av1.sh` records the git `HEAD` and `status --porcelain` of OSS, Cloud,
+Excalidraw, and Univer in `source-and-resources.txt` before building; post-extraction
+reference reproductions pair with `charioxai/chariox-app-excalidraw` at `f5286cc05c`
+and `charioxai/chariox-app-univer` at `771e9893fe` (historical Round 4 captures below
+at OSS `f68df518db` predated extraction when both Apps lived under `examples/apps/`).
 
 Round 4 completed captures are in `appview/r4/final-15539/` and
 `appview/r4/final-15579/` beneath the evidence root above. Tested source is OSS

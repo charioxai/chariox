@@ -101,6 +101,12 @@ pub(super) fn start(
                                 "command canceled before start",
                             ));
                         }
+                        // A job reaches its kernel like the agent that started it.
+                        let kernel_access = authority
+                            .as_ref()
+                            .filter(|_| launch.job)
+                            .map(|state| state.job_kernel_access(&launch.intent))
+                            .unwrap_or_default();
                         let environment = if launch.job {
                             None
                         } else {
@@ -157,7 +163,13 @@ pub(super) fn start(
                         }
                         let intent = &launch.intent;
                         if launch.job {
-                            process::spawn_job(&intent.cwd, &launch.launch_command, &permit, intent)
+                            process::spawn_job(
+                                &intent.cwd,
+                                &launch.launch_command,
+                                &permit,
+                                intent,
+                                kernel_access,
+                            )
                         } else {
                             process::spawn_command(
                                 &intent.cwd,
@@ -175,6 +187,9 @@ pub(super) fn start(
                     .await;
                     match spawned {
                         Ok(Ok(Some((child, permit)))) => {
+                            if record.job {
+                                record.hold_root(child.child.id());
+                            }
                             *record.state.lock().expect("exec state poisoned") = ExecState::Running;
                             record.changed.notify_waiters();
                             #[cfg(unix)]

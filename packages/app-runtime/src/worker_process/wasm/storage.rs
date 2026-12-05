@@ -68,11 +68,13 @@ mod tests {
     }
     #[test]
     fn delete_erases_data_tmp_and_metadata_only_after_the_data_lock_releases() {
-        let scratch = std::env::temp_dir().join(format!(
-            "wasm-delete-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
+        let scratch = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "wasm-delete-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
         std::fs::create_dir(&scratch).unwrap();
         let database = scratch.join("kernel.db");
         let path = root(&database).unwrap();

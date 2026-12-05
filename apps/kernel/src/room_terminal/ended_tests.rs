@@ -1,8 +1,10 @@
-//! No terminal limit; a one-command terminal goes when its command is over and read; any other
+//! No terminal limit; a one-command terminal goes when its command is over and read past its end; any other
 //! ended terminal goes after its retention. Real PTYs; the clock jumps over the waiting.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+use base64::Engine as _;
 
 use super::service::{AGENT_ENDED_RETENTION, ONE_COMMAND_UNREAD_RETENTION};
 use super::*;
@@ -86,8 +88,40 @@ async fn a_room_holds_twenty_terminals() {
     service.end_scope(room);
 }
 
+/// Read an ended terminal as its reader does: page by page until an answer says the command
+/// ended at that page's last byte, then once more from there. Returns where the output ends.
+async fn read_all(service: &RoomTerminalService, scope: &TerminalScope, id: &str) -> u64 {
+    let mut offset = 0;
+    loop {
+        let page = service
+            .read_output(scope.clone(), id, offset, Duration::ZERO)
+            .await
+            .unwrap();
+        offset = page.next_offset;
+        let ended = matches!(page.terminal.status, RoomTerminalStatus::Ended { .. });
+        if ended && offset == page.terminal.output_offset {
+            break;
+        }
+    }
+    service
+        .read_output(scope.clone(), id, offset, Duration::ZERO)
+        .await
+        .unwrap();
+    offset
+}
+
+fn exit_code_of(terminal: &RoomTerminalSummary) -> Option<u32> {
+    match &terminal.status {
+        RoomTerminalStatus::Ended {
+            outcome: RoomTerminalOutcome::ProgramExited { exit_code, .. },
+            ..
+        } => *exit_code,
+        other => panic!("terminal not ended by its command: {other:?}"),
+    }
+}
+
 #[tokio::test]
-async fn a_one_command_kernel_terminal_goes_when_its_output_was_read_to_the_end() {
+async fn a_one_command_kernel_terminal_goes_when_its_reader_reads_past_the_end() {
     let root = TestWorktree::new("one-command-read");
     let service = service(root.path());
     let kernel = TerminalScope::Kernel;
@@ -106,9 +140,24 @@ async fn a_one_command_kernel_terminal_goes_when_its_output_was_read_to_the_end(
         .await
         .unwrap();
     assert!(!output.data_base64.is_empty());
+    assert_eq!(
+        ids(&service, &kernel),
+        vec![id.clone()],
+        "removed by the page whose answer the reader may not have"
+    );
+    // The next read starts at the end: the reader has it all, so the terminal goes.
+    let past = service
+        .read_output(kernel.clone(), &id, output.next_offset, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(past.data_base64.is_empty());
+    assert!(
+        matches!(past.terminal.status, RoomTerminalStatus::Ended { .. }),
+        "the last answer does not say the command ended"
+    );
     assert!(
         ids(&service, &kernel).is_empty(),
-        "read to the end, still listed"
+        "read past the end, still listed"
     );
     assert!(!stored(root.path(), &id), "its record stays in the store");
     // The client's own close, after the kernel removed it: a refusal that names the terminal.
@@ -117,7 +166,100 @@ async fn a_one_command_kernel_terminal_goes_when_its_output_was_read_to_the_end(
 }
 
 #[tokio::test]
-async fn a_page_that_stops_short_of_the_end_leaves_the_one_command_terminal_until_the_last_page() {
+async fn a_lost_final_page_of_a_one_command_terminal_is_read_again_with_its_exit_code() {
+    let root = TestWorktree::new("one-command-lost-page");
+    let service = service(root.path());
+    let kernel = TerminalScope::Kernel;
+    let id = open_command(
+        &service,
+        kernel.clone(),
+        root.path(),
+        TerminalActor::User,
+        "printf 'first\\nlast\\n'; exit 7",
+    );
+    until_ended(&service, &kernel, &id).await;
+    let lost = service
+        .read_output(kernel.clone(), &id, 0, Duration::ZERO)
+        .await
+        .unwrap();
+    // That answer never reached the reader (a relay drop): it asks again from the same offset.
+    let again = service
+        .read_output(kernel.clone(), &id, 0, Duration::ZERO)
+        .await
+        .expect("the retry finds the finished command");
+    assert_eq!(again.data_base64, lost.data_base64);
+    assert_eq!(again.next_offset, lost.next_offset);
+    let text = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(&again.data_base64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(text.contains("first") && text.contains("last"), "{text:?}");
+    assert_eq!(exit_code_of(&again.terminal), Some(7));
+    // Exactly once: the read after the page brings no byte again, only the end.
+    let past = service
+        .read_output(kernel.clone(), &id, again.next_offset, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(past.data_base64.is_empty());
+    assert_eq!(exit_code_of(&past.terminal), Some(7));
+    assert!(ids(&service, &kernel).is_empty());
+}
+
+#[tokio::test]
+async fn a_lost_end_after_the_last_page_is_answered_again_with_its_exit_code() {
+    let root = TestWorktree::new("one-command-lost-end");
+    let service = service(root.path());
+    let kernel = TerminalScope::Kernel;
+    let id = open_command(
+        &service,
+        kernel.clone(),
+        root.path(),
+        TerminalActor::User,
+        "printf 'all\\n'; sleep 2; exit 7",
+    );
+    // The reader has every byte while the command still runs.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let running = loop {
+        service.pump_once();
+        let page = service
+            .read_output(kernel.clone(), &id, 0, Duration::ZERO)
+            .await
+            .unwrap();
+        if !page.data_base64.is_empty() {
+            break page;
+        }
+        assert!(Instant::now() < deadline, "no output");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        matches!(running.terminal.status, RoomTerminalStatus::Running),
+        "the command ended before the test read its output"
+    );
+    until_ended(&service, &kernel, &id).await;
+    // The read from the last byte answers the end; that answer is lost and the reader asks again.
+    let end = running.next_offset;
+    let lost = service
+        .read_output(kernel.clone(), &id, end, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(exit_code_of(&lost.terminal), Some(7));
+    let again = service
+        .read_output(kernel.clone(), &id, end, Duration::ZERO)
+        .await
+        .expect("the retry finds the ended command");
+    assert!(again.data_base64.is_empty());
+    assert_eq!(exit_code_of(&again.terminal), Some(7));
+    assert!(
+        ids(&service, &kernel).is_empty(),
+        "asked past the end it was told, still listed"
+    );
+}
+
+#[tokio::test]
+async fn a_page_that_stops_short_of_the_end_leaves_the_one_command_terminal_until_read_past_its_end(
+) {
     let root = TestWorktree::new("one-command-partial");
     let service = service(root.path());
     let kernel = TerminalScope::Kernel;
@@ -143,17 +285,13 @@ async fn a_page_that_stops_short_of_the_end_leaves_the_one_command_terminal_unti
         vec![id.clone()],
         "removed before the last page"
     );
-    let mut offset = first.next_offset;
-    while offset < first.terminal.output_offset {
-        offset = service
-            .read_output(kernel.clone(), &id, offset, Duration::ZERO)
-            .await
-            .unwrap()
-            .next_offset;
-    }
+    assert_eq!(
+        read_all(&service, &kernel, &id).await,
+        first.terminal.output_offset
+    );
     assert!(
         ids(&service, &kernel).is_empty(),
-        "still listed after the last page"
+        "still listed after the read past the last page"
     );
 }
 
@@ -468,7 +606,7 @@ async fn an_unread_one_command_terminal_going_away_leaves_the_job_it_left_runnin
 }
 
 #[tokio::test]
-async fn reading_a_one_command_terminal_to_the_end_leaves_the_job_it_left_running() {
+async fn reading_a_one_command_terminal_past_the_end_leaves_the_job_it_left_running() {
     let root = TestWorktree::new("read-keeps-job-kernel");
     let service = service(root.path());
     let kernel = TerminalScope::Kernel;
@@ -481,13 +619,10 @@ async fn reading_a_one_command_terminal_to_the_end_leaves_the_job_it_left_runnin
         &pid_file,
     )
     .await;
-    service
-        .read_output(kernel.clone(), &id, 0, Duration::ZERO)
-        .await
-        .unwrap();
+    read_all(&service, &kernel, &id).await;
     assert!(
         ids(&service, &kernel).is_empty(),
-        "read to the end, still listed"
+        "read past the end, still listed"
     );
     let alive = job_running(&pid_file);
     kill_job(&pid_file);

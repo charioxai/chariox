@@ -1,23 +1,36 @@
 //! Read-only job discovery for the authenticated agent, without command or sudo authority.
 use super::*;
+use crate::runtime::process_resources::WaitReason;
+use std::collections::BTreeMap;
 
-const WAIT_ACTION: &str = "Wait for memory or disk pressure to clear; queued work starts automatically. To release your own running work, use chariox.jobs.list, then chariox.jobs.cancel with that job_id.";
+pub(super) const WAIT_ACTION: &str = "Wait for memory or disk pressure to clear; queued work starts automatically. To release your own running work, use chariox.jobs.list, then chariox.jobs.cancel with that job_id.";
 
 impl KernelRuntimeState {
     pub(super) fn own_job_list(&self, task: &AgentTaskExecution) -> serde_json::Value {
         use crate::runtime::process_resources::SessionProcessState;
-        let jobs: Vec<_> = self
-            .session_jobs(&task.room_id)
+        let headers = self.own_headers(&task.room_id, &task.agent_id);
+        let held: Vec<_> = self
+            .held_job_processes(&task.room_id, &headers)
             .into_iter()
-            .filter(|job| job.agent_id == task.agent_id)
-            .collect();
-        let waiting: Vec<_> = self.queued_job_processes_for(&task.room_id, Some(&task.agent_id))
-            .into_iter().filter_map(|process| match process.state {
-                SessionProcessState::Held(pressure) => Some(serde_json::json!({
-                    "job_id": process.process.process_id, "pressure": pressure, "next_action": WAIT_ACTION
-                })),
+            .filter_map(|process| match process.state {
+                SessionProcessState::Held(pressure) => Some((process.process.process_id, pressure)),
                 _ => None,
-            }).collect();
+            })
+            .collect();
+        let (jobs, own) = Self::jobs_of(headers);
+        let waiting: Vec<_> = held
+            .into_iter()
+            .map(|(job_id, pressure)| {
+                let exec = own
+                    .iter()
+                    .find(|(_, job)| **job == job_id)
+                    .map(|(exec, _)| exec.as_str());
+                let next_action = self.wait_action(exec, pressure.reason, &own);
+                serde_json::json!({
+                    "job_id": job_id, "pressure": pressure, "next_action": next_action
+                })
+            })
+            .collect();
         serde_json::json!({
             "jobs": jobs,
             "waiting": waiting,
@@ -38,16 +51,18 @@ impl KernelRuntimeState {
                     _ => None,
                 })
         });
-        let running: Vec<_> = wait
-            .as_ref()
-            .map(|_| {
-                self.session_jobs(&record.room_id)
+        let (running, own) = match wait {
+            Some(_) => {
+                let (jobs, own) = self.own_jobs(&record.room_id, &record.agent_id);
+                let running: Vec<_> = jobs
                     .into_iter()
-                    .filter(|job| job.agent_id == record.agent_id && job.state == "running")
+                    .filter(|job| job.state == "running")
                     .map(|job| job.job_id)
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .collect();
+                (running, own)
+            }
+            None => Default::default(),
+        };
         let live_output = if record.result.is_none() {
             // Status stays available while the log cannot be read (not yet written, or
             // being recovered after a restart); the tail is simply absent until it can.
@@ -55,6 +70,9 @@ impl KernelRuntimeState {
         } else {
             None
         };
+        let action = wait
+            .as_ref()
+            .map(|wait| self.wait_action(record.exec_id.as_deref(), wait.reason, &own));
         let limit = self.limit_cancellation(&record);
         let mut value = public_record(record)?;
         if let Some(tail) = live_output {
@@ -66,9 +84,58 @@ impl KernelRuntimeState {
         if let Some(wait) = wait {
             value["waiting"] = serde_json::to_value(wait).expect("launch wait");
             value["running_job_ids"] = serde_json::json!(running);
-            value["next_action"] = WAIT_ACTION.into();
+            value["next_action"] = action.into();
         }
         Ok(value)
+    }
+
+    /// What a queued job's agent reads: while memory holds its `exec`, the sample that holds it
+    /// with what reserves the room (`own`: its agent's live jobs by exec), then what to do.
+    fn wait_action(
+        &self,
+        exec: Option<&str>,
+        reason: WaitReason,
+        own: &BTreeMap<String, String>,
+    ) -> String {
+        let hold = exec
+            .filter(|_| reason == WaitReason::Memory)
+            .and_then(|exec| self.owned.room_execs.memory_hold(exec));
+        match hold {
+            Some(hold) => format!("{} {WAIT_ACTION}", hold.describe(own)),
+            None => WAIT_ACTION.into(),
+        }
+    }
+
+    /// The agent's jobs in `room`, oldest first, with its queued and running ones by the exec that
+    /// runs them. Read from the small saved headers only: no job body is opened, so a job that
+    /// finishes meanwhile never has its saved result loaded here.
+    fn own_jobs(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> (Vec<crate::local::JobView>, BTreeMap<String, String>) {
+        Self::jobs_of(self.own_headers(room, agent))
+    }
+
+    /// The saved job headers of `agent` in `room`.
+    fn own_headers(&self, room: &str, agent: &str) -> Vec<summary::Summary> {
+        summary::read(self, room)
+            .into_iter()
+            .filter(|header| header.view.agent_id == agent)
+            .collect()
+    }
+
+    /// The jobs of `headers`, oldest first, and the job of each live exec.
+    fn jobs_of(
+        headers: Vec<summary::Summary>,
+    ) -> (Vec<crate::local::JobView>, BTreeMap<String, String>) {
+        let execs = headers
+            .iter()
+            .filter_map(|header| Some((header.live_exec()?.to_owned(), header.view.job_id.clone())))
+            .collect();
+        let mut jobs: Vec<_> = headers.into_iter().map(|header| header.view).collect();
+        jobs.sort_by_key(|job| job.started_at_ms);
+        (jobs, execs)
     }
 
     /// TL6: a job cancelled because its agent's time limit ended says so, and when, for the parent

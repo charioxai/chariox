@@ -62,6 +62,12 @@ const EMPTY_PROVIDER_COMMAND_CATALOGS: ProviderCommandCatalogs = {
     // Claude Code CLI commands are not exposed through Chariox forwarding yet.
     commands: [],
   },
+  antigravity: {
+    provider: "antigravity",
+    source: "shipped",
+    discovery: "none",
+    commands: [],
+  },
 }
 
 export {
@@ -98,6 +104,11 @@ export function fallbackProviderCommandCatalogs(
       ...EMPTY_PROVIDER_COMMAND_CATALOGS["claude-p"],
       ...metadata,
       commands: [...EMPTY_PROVIDER_COMMAND_CATALOGS["claude-p"].commands],
+    },
+    antigravity: {
+      ...EMPTY_PROVIDER_COMMAND_CATALOGS.antigravity,
+      ...metadata,
+      commands: [...EMPTY_PROVIDER_COMMAND_CATALOGS.antigravity.commands],
     },
   }
 }

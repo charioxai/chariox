@@ -40,6 +40,11 @@ pub enum ControlPlaneRequest {
     Get {
         allocation_ref: String,
     },
+    /// Row 582: the kernel that acquired a managed machine asks for the ticket that starts its
+    /// own transfer of the owner's logins to it. Only that kernel is answered.
+    ContextTransfer {
+        allocation_ref: String,
+    },
     Release {
         allocation_ref: String,
         capability_revision: String,
@@ -152,6 +157,9 @@ impl ControlPlaneRequest {
 pub enum ControlPlaneResponse {
     JobCancelled {
         job_ref: String,
+    },
+    ContextTransfer {
+        ticket: Box<crate::managed_context::outbound_service::ManagedContextTransferTicket>,
     },
     Capabilities {
         machine_allocation: Option<MachineAllocationCapability>,
@@ -335,6 +343,8 @@ pub struct ControlPlaneMachineRow {
     pub machine_id: Option<String>,
     pub available_actions: Vec<String>,
     /// Opaque status reason supplied by the connected service; absent for an owner-requested stop.
+    /// The service sends a code, never text; the kernel words the codes it knows
+    /// (`MachineEventReason`) for the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The machine's class and region, when the service lists them.
@@ -348,6 +358,30 @@ pub struct ControlPlaneMachineRow {
     /// The service-supplied end of a fixed allocation period, independent of its idle policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_stop_at: Option<String>,
+}
+
+/// The machine events the kernel words for the owner's Inbox, read from the service's opaque
+/// reason code: a failed copy and a hard stop have their own words, any other code on a failed
+/// machine is a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineEventReason {
+    /// A managed copy of the owner's context to the machine failed.
+    CopyFailed,
+    /// The service stopped the machine at the owner's spend or machine limit.
+    HardStop,
+    /// The machine failed for a reason the service names.
+    Failed,
+}
+
+impl MachineEventReason {
+    pub fn of(row: &ControlPlaneMachineRow) -> Option<Self> {
+        match row.reason.as_deref()? {
+            "copy_failed" => Some(Self::CopyFailed),
+            "hard_stop" => Some(Self::HardStop),
+            _ if row.state == "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

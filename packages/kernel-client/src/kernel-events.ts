@@ -59,9 +59,9 @@ export type KernelEvent =
     agent_activity_revision: number
   }
   | {
-    event: "agent_task_updated"
+    event: "agent_work_updated"
     session_id: string
-    task: AgentTaskExecution
+    work: AgentTaskExecution
   }
   | {
     event: "room_workflows_changed"

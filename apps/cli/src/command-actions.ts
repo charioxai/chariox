@@ -504,7 +504,7 @@ export function createCommandActionHandlers(deps: CommandActionDeps) {
     let raw = command.raw
     const control = /^(pause|resume|cancel|interval|edit)(?:\s+([\s\S]*))?$/.exec(command.prompt)
     if (control && !control[2]?.startsWith("goal:")) {
-      const task = deps.sessionState().agent_tasks?.find((t) => t.agent_id === agent.id && t.goal && !["done", "cancelled"].includes(t.state))
+      const task = deps.sessionState().agent_work?.find((t) => t.agent_id === agent.id && t.goal && !["completed", "cancelled"].includes(t.state))
       if (!task?.goal) { deps.flashFooter("no active goal on the focused agent", "error"); return }
       const prefix = /^\/sudo\s+\/goal\s/u.test(command.raw) ? "/sudo /goal" : "/goal"
       raw = `${prefix} ${control[1]} ${task.goal.id} ${task.revision}${control[2] ? ` ${control[2]}` : ""}`

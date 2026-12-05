@@ -62,7 +62,7 @@ try{
  const fx=bindProviderMcpFixture(run,{client,requests,sessionId:room,attachmentId:att});
  await delay(1500);await rpc(requests.submitPromptRequest(room,att,agent,'go',[]));await delay(1000);
  const session=(await rpc({GetSessionState:{session_id:room}})).SessionState;
- const tasks=session.agent_tasks??session.session.agent_tasks??[];out.task_fields=Object.keys(tasks[0]??{});save();
+ const tasks=session.agent_work??session.session.agent_work??[];out.task_fields=Object.keys(tasks[0]??{});save();
  const task=tasks.find(t=>t.agent_id===agent&&t.state==='working')??tasks.find(t=>t.agent_id===agent);assert(task,'running task');
  let origin=task.prompt_id;
  const invoke=async(name,args)=>{
@@ -88,7 +88,7 @@ try{
  assert(bridge&&Object.hasOwn(bridge,'sha256'),'private MCP fixture responds before admission');
  const tool=async(name,args)=>{
   for(let attempt=0;attempt<3;attempt++){
-   const res=await invoke(name,{...args,task_id:task.task_id,origin_prompt_id:origin});
+   const res=await invoke(name,{...args,work_id:task.work_id,origin_prompt_id:origin});
    if(res.error){
     const next=res.error.message?.match(/origin_prompt_id is `([^`]+)`/);
     if(next){origin=next[1];continue}
@@ -101,7 +101,7 @@ try{
  };
  const admission=[];out.admission_attempts=[];
  for(let i=0;i<8;i++){
-  const refresh=rpc({GetSessionState:{session_id:room}});const at=performance.now();out.admission_attempts.push({started_at:new Date().toISOString(),deadline_ms:120000});save();const job=await tool('chariox.jobs.run',{command:['/bin/true'],wait_s:0,task_id:'unused',origin_prompt_id:'unused'});admission.push(performance.now()-at);out.admission_attempts.at(-1).elapsed_ms=admission.at(-1);save();assert(job.job_id);await refresh;
+  const refresh=rpc({GetSessionState:{session_id:room}});const at=performance.now();out.admission_attempts.push({started_at:new Date().toISOString(),deadline_ms:120000});save();const job=await tool('chariox.jobs.run',{command:['/bin/true'],wait_s:0,work_id:'unused',origin_prompt_id:'unused'});admission.push(performance.now()-at);out.admission_attempts.at(-1).elapsed_ms=admission.at(-1);save();assert(job.job_id);await refresh;
  }
  out.admission=dist(admission);
  const opened=await tool('chariox.jobs.status',{job_id:records[0].job_id});assert.equal(opened.result.output_tail,records[0].result.output_tail);out.full_result=true;

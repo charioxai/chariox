@@ -123,12 +123,13 @@ mod file_watch_runtime;
 mod job_compute;
 #[cfg(test)]
 pub(super) use job_compute::stand_in_kernel;
+mod job_kernel_access;
 mod jobs;
 mod kernel_enrollment;
 mod leased_agent_file_serve;
 pub(crate) mod machine_acquisition;
 mod owner_wait;
-pub(crate) use machine_acquisition::Approval;
+pub(crate) use machine_acquisition::{AcquisitionHold, Approval};
 mod machine_files_runtime;
 pub(crate) use file_watch_runtime::{FileWatchPermit, RemoteFileWatch};
 mod machine_files_tools;
@@ -364,6 +365,15 @@ struct KernelRuntimeOwnedState {
     sudo_timers: Arc<std::sync::Mutex<BTreeMap<String, (u64, u64)>>>,
     /// The purpose an agent gave with its machine request, by the service request id, while the owner's card is open.
     acquire_purposes: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+    /// Row 582: machines this kernel acquired that it already asked about while they await their context.
+    agent_install_attempts: Arc<crate::runtime::agent_machine_install::InstallAttempts>,
+    /// Row 582: active per-allocation watchers waiting for newly acquired managed machines to finish installing logins.
+    agent_install_watchers: Arc<crate::runtime::agent_machine_install::InstallWatchers>,
+    /// Row 582: acquiring Room session and preflight launch_id per managed allocation.
+    agent_install_contexts: Arc<crate::runtime::agent_machine_install::AgentInstallContexts>,
+    /// Row 582: how this kernel starts and observes the transfer of its owner's logins to such a machine; set once at spawn.
+    agent_install_driver:
+        Arc<std::sync::OnceLock<crate::runtime::agent_machine_install::AgentInstallDriver>>,
     sudo_timer_changes: Arc<RuntimeChangeSignal>,
     sudo_end_wakes: Arc<std::sync::Mutex<BTreeMap<String, (crate::local::KernelSudoTurn, String)>>>,
     /// What agents are told in their inbox about their commands that wait for room.
@@ -381,6 +391,9 @@ struct KernelRuntimeOwnedState {
     provider_store: ProviderProcessServiceStore,
     agent_moves: crate::agent_move::AgentMoveStore,
     room_setup: crate::session::RoomSetupStore,
+    /// The model lists a settings change resolves against, held here so reading them never waits
+    /// for the app lock that provider launches and output hold.
+    provider_catalog_projection: crate::runtime::projection::ProviderCatalogProjectionStore,
     pending_provider_launch_credentials: Arc<
         std::sync::Mutex<
             BTreeMap<String, crate::provider::ProviderCredentialEnvironment>,
@@ -696,6 +709,8 @@ mod prompt_abort_settlement_runtime;
 mod prompt_activity_owned_state;
 mod prompt_cancellation_owned_state;
 mod prompt_dispatch;
+#[cfg(unix)]
+mod prompt_reload_hold;
 mod resource_register;
 mod room_pin;
 mod session_activity_owned_state;
@@ -772,7 +787,10 @@ mod claude_token_first_use;
 mod provider_login_workflow;
 mod runtime_interaction_owned_state;
 pub(crate) use runtime_interaction_owned_state::interaction_waits;
-pub(crate) use runtime_interaction_owned_state::{InteractionSurface, LiveRoomInteraction};
+pub(crate) use runtime_interaction_owned_state::{
+    antigravity_native_permission_card, antigravity_native_question_card, InteractionSurface,
+    LiveRoomInteraction,
+};
 mod browser_input_log;
 mod browser_region_card;
 mod disk_pressure;
@@ -788,6 +806,8 @@ mod runtime_interaction_state;
 mod runtime_notice_owned_state;
 mod runtime_state_views;
 mod runtime_vault_unlock_state;
+#[cfg(test)]
+pub(crate) use runtime_vault_unlock_state::VaultUnlockGuard;
 mod session;
 mod session_collaboration_state;
 mod session_lifecycle_runtime_state;
@@ -800,9 +820,10 @@ pub(crate) use kernel_restart_gate::restart_refused;
 mod vault_owner_gate;
 mod vault_secret_request;
 pub(crate) use vault_secret_request::{SecretRequest, VAULT_SECRET_OPERATION};
+pub(crate) mod agent_install;
 mod vault_carry_hold;
 mod vault_creation;
-mod vault_unlock_request;
+pub(crate) mod vault_unlock_request;
 mod vault_unlock_requests;
 pub(crate) use slice_runtime_state::SliceAgentRelaunchManifest;
 mod kernel_browser_audience;
@@ -1056,6 +1077,7 @@ impl KernelRuntimeState {
             room_terminals,
             agent_moves,
             room_setup,
+            provider_catalog_projection,
         ) = {
             let started = Instant::now();
             loop {
@@ -1081,6 +1103,7 @@ impl KernelRuntimeState {
                         app.room_terminals(),
                         app.agent_moves.clone(),
                         app.room_setup.clone(),
+                        app.provider_catalog_projection_store(),
                     );
                 }
                 if started.elapsed() >= Duration::from_secs(5) {
@@ -1352,6 +1375,10 @@ impl KernelRuntimeState {
                 agent_auth_registrations: Default::default(),
                 sudo_timers: Default::default(),
                 acquire_purposes: Default::default(),
+                agent_install_attempts: Default::default(),
+                agent_install_watchers: Default::default(),
+                agent_install_contexts: Default::default(),
+                agent_install_driver: Default::default(),
                 sudo_timer_changes: Default::default(),
                 sudo_verified_at: Default::default(),
                 sudo_end_wakes: Default::default(),
@@ -1366,6 +1393,7 @@ impl KernelRuntimeState {
                 provider_store,
                 agent_moves,
                 room_setup,
+                provider_catalog_projection,
                 pending_provider_launch_credentials: Arc::new(std::sync::Mutex::new(
                     BTreeMap::new(),
                 )),
@@ -1657,6 +1685,15 @@ impl KernelRuntimeState {
 
     pub(in crate::runtime) fn provider_login_kernel_id(&self) -> String {
         self.owned.config_projection.snapshot().daemon_id
+    }
+
+    pub(in crate::runtime) fn current_cloud_enrollment(&self) -> Option<(String, String, String)> {
+        let cloud = self.owned.config_projection.snapshot().cloud_relay?;
+        let credential = cloud.kernel_credential.filter(|v| !v.trim().is_empty())?;
+        if cloud.api_url.trim().is_empty() || cloud.account_id.trim().is_empty() {
+            return None;
+        }
+        Some((cloud.api_url, cloud.account_id, credential))
     }
 
     pub(in crate::runtime) fn provider_login_process_store(&self) -> &ProviderLoginProcessStore {

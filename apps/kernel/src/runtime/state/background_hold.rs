@@ -160,6 +160,14 @@ impl KernelRuntimeOwnedState {
             return Ok(false);
         }
         self.background_holds.hold(&task, run);
+        // The provider turn ended even though its task did not: a request it read settles now,
+        // not after the call and the notification turn.
+        self.durable_state_store.agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::EndHeldTurn {
+                task: task.task_id.clone(),
+                prompt: prompt.into(),
+            },
+        )?;
         Ok(true)
     }
 

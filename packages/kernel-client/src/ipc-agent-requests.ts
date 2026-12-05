@@ -24,6 +24,7 @@ export function spawnAgentRequest(
   sliceRef?: string,
   accountProfile?: string | null,
   maxContextTokens?: number | null,
+  serviceTier?: string | null,
 ) {
   return {
     SpawnAgent: {
@@ -33,6 +34,7 @@ export function spawnAgentRequest(
       alias: alias ?? null,
       model: model ?? null,
       effort: effort ?? null,
+      ...(serviceTier ? { service_tier: serviceTier } : {}),
       ...(maxContextTokens ? { max_context_tokens: maxContextTokens } : {}),
       execution_mode: executionMode ?? null,
       permission_level: permissionLevel ?? null,
@@ -51,6 +53,7 @@ export type SpawnAgentBatchItem = {
   model?: string | null
   worktreeId?: string | null
   effort?: string | null
+  serviceTier?: string | null
   maxContextTokens?: number | null
   executionMode?: "build" | "plan" | null
   permissionLevel?: "required" | "yolo" | null
@@ -69,6 +72,7 @@ export function spawnAgentsRequest(sessionId: string, agents: SpawnAgentBatchIte
         alias: agent.alias ?? null,
         model: agent.model ?? null,
         effort: agent.effort ?? null,
+        ...(agent.serviceTier ? { service_tier: agent.serviceTier } : {}),
         ...(agent.maxContextTokens ? { max_context_tokens: agent.maxContextTokens } : {}),
         execution_mode: agent.executionMode ?? null,
         permission_level: agent.permissionLevel ?? null,
@@ -146,6 +150,8 @@ export function updateAgentProfileRequest(options: {
   model?: string | null
   effort?: string | null
   clearEffort?: boolean
+  serviceTier?: string | null
+  clearServiceTier?: boolean
 }) {
   return {
     UpdateAgentProfile: {
@@ -156,6 +162,8 @@ export function updateAgentProfileRequest(options: {
       model: options.model ?? null,
       effort: options.effort ?? null,
       clear_effort: options.clearEffort ?? false,
+      ...(options.serviceTier !== undefined ? { service_tier: options.serviceTier } : {}),
+      ...(options.clearServiceTier ? { clear_service_tier: true } : {}),
     },
   }
 }

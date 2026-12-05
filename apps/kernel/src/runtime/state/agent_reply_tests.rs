@@ -303,6 +303,7 @@ async fn delegate_failed_start_closes_the_delegate_obligation_so_the_parent_turn
                 sequence: event.sequence,
                 handled: true,
                 now: crate::session::unix_epoch_ms(),
+                reader: None,
             })
             .expect("the parent handles the loss");
     }
@@ -530,4 +531,114 @@ async fn a_message_queued_for_a_working_agent_stays_queued() {
         .unwrap()
         .unwrap();
     assert!(!kept.urgent, "{kept:?}");
+}
+
+impl Fixture {
+    /// The child's own turn, during which it reads its inbox.
+    fn begin_child_turn(&self) {
+        self.runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Begin {
+                owner: self.owner.clone(),
+                room: self.room.clone(),
+                agent: self.child.clone(),
+                prompt: "child-turn".into(),
+                run: None,
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+    }
+
+    fn child_tells_parent(&self, text: &str) {
+        let event = InboxEvent {
+            sequence: 0,
+            room_id: self.room.clone(),
+            agent_id: self.parent.clone(),
+            source_id: self.child.clone(),
+            occurrence_id: "child-answer".into(),
+            kind: "message".into(),
+            payload: serde_json::json!({ "message": text }),
+            urgent: false,
+            reply_requested: false,
+            state: "pending".into(),
+            prompt_id: None,
+            target_prompt_id: None,
+            provider_run_id: None,
+            arrived_at_ms: None,
+            attempted_at_ms: None,
+            submit_epoch: None,
+            resumed_at_ms: None,
+        };
+        self.runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Send {
+                task: "child-turn".into(),
+                prompt: "child-turn".into(),
+                event,
+            })
+            .unwrap();
+    }
+}
+
+/// An urgent reply request the child reads with `events.read` during its own turn, acknowledged
+/// or not, is answered by the message that turn sent the asker when the turn ends.
+#[tokio::test]
+async fn an_urgent_request_read_in_a_turn_is_answered_by_the_message_that_turn_sent() {
+    for ack in [None, Some(false), Some(true)] {
+        let f = Fixture::new();
+        f.begin_child_turn();
+        let question = f.message("ask", true, true);
+        let read = f
+            .runtime
+            .read_agent_inbox(&f.room, &f.child, None, &serde_json::json!({}))
+            .unwrap();
+        assert!(
+            read["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["sequence"] == question.sequence),
+            "ack {ack:?}: {read}"
+        );
+        if let Some(handled) = ack {
+            f.runtime
+                .ack_agent_inbox(
+                    &f.room,
+                    &f.child,
+                    None,
+                    &serde_json::json!({"sequence": question.sequence, "handled": handled}),
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+        f.child_tells_parent("Findings: two open, both minor.");
+        f.runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::SourceOutcome {
+                room: f.room.clone(),
+                source: "child-turn".into(),
+                occurrence: "task-terminal-child-turn".into(),
+                success: true,
+                public_answer: Some(serde_json::json!({"excerpt": "private"})),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+        let source = format!("agent-event-{}-{}", f.child, question.sequence);
+        let results: Vec<_> = f
+            .replies()
+            .into_iter()
+            .filter(|event| event.source_id == source)
+            .collect();
+        assert_eq!(results.len(), 1, "ack {ack:?}: {results:?}");
+        assert_eq!(results[0].kind, "source_completed", "ack {ack:?}");
+        assert_eq!(
+            results[0].payload["public_answer"],
+            serde_json::json!({"agent_id": f.child, "excerpt": "Findings: two open, both minor."}),
+            "ack {ack:?}"
+        );
+    }
 }

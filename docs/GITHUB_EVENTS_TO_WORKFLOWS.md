@@ -1,7 +1,7 @@
 # Deliver GitHub events to workflows and agents
 
 This page wires GitHub pull-request, review, issue, check and release events to people,
-agents, Rooms and workflows. It uses the GitHub App (`examples/apps/github`; its window
+agents, Rooms and workflows. It uses the standalone GitHub App (`charioxai/chariox-app-github`; its window
 lists and reads pull requests and holds the Subscriptions tab, see its README) and the
 ordinary kernel pieces: the App's event routes and an `event_based` workflow publication.
 The App holds no GitHub credentials; the kernel adds them to the App's GitHub calls.
@@ -85,8 +85,39 @@ without the leading slash. Example names below (`github`, `review-workflow`,
 
 ### 1. Install the App
 
-Build and install the App from `examples/apps/github` as described in
-[Kernel App development](APPS_DEV_PUSH.md), for example `/app dev "examples/apps/github"`,
+Build the standalone App from `charioxai/chariox-app-github` into a **new** (non-existent)
+absolute directory outside the checkout (the raw checkout has no built `bundle/ui/index.html`
+or bundled icon, and the build script refuses existing paths so it never deletes existing files),
+then install it as described in [Kernel App development](APPS_DEV_PUSH.md):
+
+```sh
+pnpm --dir /path/to/chariox-app-github --ignore-workspace install --frozen-lockfile
+CHARIOX_OSS_ROOT=/path/to/chariox node /path/to/chariox-app-github/scripts/build-package.mjs /absolute/path/to/github-app-build
+```
+
+For a **local** TUI (where the local kernel compiles `app.ts` during dev push), run `/app dev`
+with that expanded absolute path (the TUI does not expand shell variables such as `$HOME`):
+
+```
+/app dev "/absolute/path/to/github-app-build"
+```
+
+For a **remote** TUI, either compile the WASM component into the staged bundle first on the
+client machine — after completing the client-side SDK build setup in
+[App SDK build prerequisites](../packages/app-sdk-tools/README.md) (installing the workspace/SDK
+dependencies including `esbuild` and exporting `CHARIOX_APP_TOOLCHAIN`,
+`CHARIOX_APP_COMPONENT_CHECK`, and `TMPDIR` in that shell) — before running `/app dev`:
+
+```sh
+pnpm --dir /path/to/chariox install --frozen-lockfile
+# Also export CHARIOX_APP_TOOLCHAIN, CHARIOX_APP_COMPONENT_CHECK, and TMPDIR
+# per packages/app-sdk-tools/README.md before running build-js.mjs.
+mkdir -p /absolute/path/to/github-app-build/bundle/runtime
+node /path/to/chariox/packages/app-sdk-tools/build-js.mjs \
+  /absolute/path/to/github-app-build/app.ts \
+  /absolute/path/to/github-app-build/bundle/runtime/app.wasm
+```
+
 or install a signed release with `/app install "github.cxapp"`. A release
 signed by a publisher key the kernel does not trust yet needs the owner to trust that
 key first with `/app publisher enroll "publisher.json"`. `/app list` shows the

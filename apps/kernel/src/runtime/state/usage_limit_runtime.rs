@@ -804,6 +804,7 @@ impl KernelRuntimeState {
                         account_profile: Some(account_profile),
                         model: None,
                         effort: None,
+                        service_tier: None,
                         continue_limit: Some(stop),
                     },
                     super::SettingsContext::person(),

@@ -82,6 +82,7 @@ impl KernelRuntimeState {
                 "codex-exec-command-approval-",
                 "codex-apply-patch-approval-",
                 "opencode-permission-",
+                "antigravity-permission-",
                 "claude-permission-",
                 "claude-native-permission-",
                 "claude-rendered-permission-",

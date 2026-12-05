@@ -16,23 +16,25 @@ impl DaemonApp {
             .map(|account| {
                 let copyable = account.auth_state
                     == crate::account_profile::ProviderAccountAuthState::Authenticated
-                    && (matches!(account.provider.as_str(), "codex" | "opencode")
-                        || (account.provider == "claude"
-                            && self
-                                .provider_account_profiles
-                                .credential_source_profile_id(
+                    && (matches!(
+                        account.provider.as_str(),
+                        "codex" | "opencode" | "antigravity"
+                    ) || (account.provider == "claude"
+                        && self
+                            .provider_account_profiles
+                            .credential_source_profile_id(
+                                crate::session::DEFAULT_LOCAL_USER_ID,
+                                &account.provider,
+                                &account.profile_id,
+                            )
+                            .and_then(|source| {
+                                crate::provider::provider_account_credential_uses_vault(
                                     crate::session::DEFAULT_LOCAL_USER_ID,
                                     &account.provider,
-                                    &account.profile_id,
+                                    &source,
                                 )
-                                .and_then(|source| {
-                                    crate::provider::provider_account_credential_uses_vault(
-                                        crate::session::DEFAULT_LOCAL_USER_ID,
-                                        &account.provider,
-                                        &source,
-                                    )
-                                })
-                                .unwrap_or(false)));
+                            })
+                            .unwrap_or(false)));
                 RelayProviderAccountSummary {
                     provider: account.provider,
                     state: serde_json::to_value(account.auth_state)

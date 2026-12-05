@@ -115,7 +115,7 @@ try {
     row.visible_card_message=live.message
     assert.equal(live.message,'Press Send Code, enter the test code, then select Verify.')
     assert.ok(!/chariox\.|condition_met|attributed result|retained obligations|user_domain_not_granted/.test(await card.innerText()),'the card speaks to the person')
-    const askingTask=(await state()).agent_tasks?.find(task=>task.task_id===live.asking_task_id)
+    const askingTask=(await state()).agent_work?.find(task=>task.task_id===live.asking_task_id)
     if(askingTask?.wait?.deadline_ms) {
       row.wait_remaining_ms=askingTask.wait.deadline_ms-Date.now()
       assert.ok(row.wait_remaining_ms>=60*60*1000,'the person has at least an hour to finish')
@@ -203,7 +203,7 @@ try {
     await waitFor(async()=>{
       const status=await(await fetch(challenge.url+'/status')).json()
       const snapshot=await state()
-      const task=snapshot.agent_tasks?.find(task=>task.task_id===live.asking_task_id)
+      const task=snapshot.agent_work?.find(task=>task.task_id===live.asking_task_id)
       if(status.authenticated_calls===0||task?.state!=='done')return false
       const entries=(await fixture.send({ListCredentials:{}})).CredentialsListed.credentials
       const captures=entries.filter(entry=>entry.metadata?.created_by_id===agentId&&entry.metadata?.session_id===sessionId)
@@ -229,7 +229,7 @@ try {
   errors.push(error.message);process.exitCode=1
   if(challengeUrl)await writeFile(path.join(evidence,'failure-service-status.json'),JSON.stringify(await(await fetch(challengeUrl+'/status')).json(),null,2)+'\n').catch(()=>{})
   if(results.length)results.at(-1).status='FAIL'
-  if(fixture&&sessionId) {try {const snapshot=await state();await writeFile(path.join(evidence,'failure-status.json'),JSON.stringify({agents:snapshot.agents?.map(a=>({id:a.id,is_processing:a.is_processing,state:a.state})),cards:(snapshot.active_interactions??[]).map(c=>({id:c.id,title:c.title,task:c.asking_task_id,region:c.view?.browser_region})),tasks:snapshot.agent_tasks?.map(t=>({id:t.task_id,state:t.state})),wakes:snapshot.agent_wakes?.map(w=>({id:w.id,state:w.state,kind:w.kind}))},null,2)+'\n')}catch{}}
+  if(fixture&&sessionId) {try {const snapshot=await state();await writeFile(path.join(evidence,'failure-status.json'),JSON.stringify({agents:snapshot.agents?.map(a=>({id:a.id,is_processing:a.is_processing,state:a.state})),cards:(snapshot.active_interactions??[]).map(c=>({id:c.id,title:c.title,task:c.asking_task_id,region:c.view?.browser_region})),tasks:snapshot.agent_work?.map(t=>({id:t.task_id,state:t.state})),wakes:snapshot.agent_wakes?.map(w=>({id:w.id,state:w.state,kind:w.kind}))},null,2)+'\n')}catch{}}
   if(fixture&&sessionId&&agentId)try {
     const history=(await fixture.send({GetSessionHistoryOutline:{session_id:sessionId,agent_ids:[agentId],latest_prompt_count:1,include_prefetched_content:false}})).SessionHistoryOutline;
     await writeFile(path.join(evidence,'failure-history.json'),JSON.stringify(history.agents.map(agent=>({agent_id:agent.agent_id,turns:agent.turns.map(turn=>({state:turn.lifecycle,summary:turn.summary?.entry?.text,tools:turn.blobs.filter(blob=>blob.kind==='provider_tool').map(blob=>({id:blob.blob_id,title:blob.title}))}))})),null,2)+'\n')

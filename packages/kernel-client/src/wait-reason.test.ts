@@ -9,7 +9,7 @@ const NOW = Date.parse("2026-11-24T05:00:00Z")
 const ago = (ms: number) => NOW - ms
 const events = (...list: Array<{ kind: "background_command" | "timer" | "source" | "card"; label: string; since: number; due?: number }>): AgentLiveness => ({
   waiting_on: { kind: list[0]!.kind, detail: list[0]!.label, since_ms: list[0]!.since, ...(list[0]!.due ? { due_at_ms: list[0]!.due } : {}) },
-  waiting_events: list.map((e, i) => ({ id: `e${i}`, kind: e.kind, label: e.label, since_ms: e.since, ...(e.due ? { due_at_ms: e.due } : {}), task_id: "t", wait_started_at_ms: e.since })),
+  waiting_events: list.map((e, i) => ({ id: `e${i}`, kind: e.kind, label: e.label, since_ms: e.since, ...(e.due ? { due_at_ms: e.due } : {}), work_id: "t", wait_started_at_ms: e.since })),
 })
 const text = (liveness: AgentLiveness) => waitReasonText(liveness, NOW, { timeZone: "UTC" })
 
@@ -38,19 +38,19 @@ test("W1 a command held or paused for room says which", () => {
 test("W1 a held command keeps its reason and resource when its yielded event is listed too", () => {
   const held: AgentLiveness = {
     waiting_on: { kind: "command_held", detail: "cargo build", resource: "memory", since_ms: ago(3 * MIN) },
-    waiting_events: [{ id: "w", kind: "background_command", label: "command cargo build", since_ms: ago(9 * MIN), task_id: "t", wait_started_at_ms: ago(9 * MIN) }],
+    waiting_events: [{ id: "w", kind: "background_command", label: "command cargo build", since_ms: ago(9 * MIN), work_id: "t", wait_started_at_ms: ago(9 * MIN) }],
   }
   assert.equal(text(held), "waiting: cargo build held for memory (3 min)")
   const paused: AgentLiveness = { ...held, waiting_on: { kind: "command_paused", detail: "cargo build", resource: "disk", since_ms: ago(2 * MIN) } }
   assert.equal(text(paused), "waiting: cargo build paused for disk (2 min)")
-  const more: AgentLiveness = { ...held, waiting_events: [...held.waiting_events!, { id: "s", kind: "source", label: "sub-agent a", since_ms: ago(MIN), task_id: "t", wait_started_at_ms: ago(MIN) }] }
+  const more: AgentLiveness = { ...held, waiting_events: [...held.waiting_events!, { id: "s", kind: "source", label: "sub-agent a", since_ms: ago(MIN), work_id: "t", wait_started_at_ms: ago(MIN) }] }
   assert.equal(text(more), "waiting: cargo build held for memory (3 min)")
   // No count is claimed beside a held command: no event can be tied to it (a labelled wake reads "command build").
   const foreground: AgentLiveness = {
     waiting_on: held.waiting_on!,
     waiting_events: [
-      { id: "t1", kind: "timer", label: "timer check", since_ms: ago(20 * MIN), task_id: "t", wait_started_at_ms: ago(20 * MIN) },
-      { id: "s1", kind: "source", label: "sub-agent a", since_ms: ago(MIN), task_id: "t", wait_started_at_ms: ago(MIN) },
+      { id: "t1", kind: "timer", label: "timer check", since_ms: ago(20 * MIN), work_id: "t", wait_started_at_ms: ago(20 * MIN) },
+      { id: "s1", kind: "source", label: "sub-agent a", since_ms: ago(MIN), work_id: "t", wait_started_at_ms: ago(MIN) },
     ],
   }
   assert.equal(text(foreground), "waiting: cargo build held for memory (3 min)")

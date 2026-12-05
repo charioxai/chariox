@@ -4,10 +4,41 @@ use super::*;
 /// A row nobody reads is given back at most this many times, so it cannot loop.
 const MAX_UNREAD_REVERTS: i64 = 2;
 
+/// Turn `prompt` ended, whether its task finishes, parks, continues or stays held. A row steered
+/// into it that it was never shown goes back to pending now. A row whose receipt is still on its
+/// way does when that receipt accepts it: the task may keep the prompt for its next turn, so the
+/// row itself keeps the end of its target.
+pub(super) fn turn_ended(
+    tx: &Transaction<'_>,
+    room: &str,
+    agent: &str,
+    prompt: &str,
+) -> Result<(), DaemonError> {
+    revert_for_prompt(tx, room, agent, prompt)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO agent_inbox_ended_targets SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.target_prompt_id') END=?3 AND json_extract(payload,'$.state') IN ('submitting','uncertain')",
+        params![room, agent, prompt],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+/// Whether the turn row `sequence` was steered into ended before this receipt resolved the row's
+/// delivery. The mark is spent: a later delivery of the row targets another turn.
+pub(super) fn take_ended_target(tx: &Transaction<'_>, sequence: u64) -> Result<bool, DaemonError> {
+    Ok(tx
+        .execute(
+            "DELETE FROM agent_inbox_ended_targets WHERE sequence=?1",
+            [sql_integer(sequence)?],
+        )
+        .map_err(sql)?
+        > 0)
+}
+
 /// A turn that completes without calling `events_inbox` leaves the rows steered into it `accepted` and
 /// unread: nothing would wake the agent for them. They become ordinary pending rows, delivered by the next
 /// idle sweep as one wake. A row the agent was shown, or that is already settled, is never touched.
-pub(super) fn revert_for_prompt(
+fn revert_for_prompt(
     tx: &Transaction<'_>,
     room: &str,
     agent: &str,
@@ -32,21 +63,24 @@ pub(super) fn revert_for_prompt(
     Ok(())
 }
 
-/// The provider accepted a steer after its turn had already settled: the row was never going to be read.
+/// The provider accepted a steer after its turn had already ended or settled: the row was never going
+/// to be read.
 pub(super) fn revert_late_receipt(
     tx: &Transaction<'_>,
     event: &mut InboxEvent,
+    target_ended: bool,
 ) -> Result<(), DaemonError> {
     let Some(target) = event.target_prompt_id.as_deref() else {
         return Ok(());
     };
     // A Blocked task is held by a delivery decision, not finished: its turn may still read the row.
-    let settled = for_turn(tx, &event.room_id, &event.agent_id, target)?.is_some_and(|task| {
-        matches!(
-            task.state,
-            ExecutionState::Done | ExecutionState::Cancelled | ExecutionState::Waiting
-        )
-    });
+    let settled = target_ended
+        || for_turn(tx, &event.room_id, &event.agent_id, target)?.is_some_and(|task| {
+            matches!(
+                task.state,
+                ExecutionState::Done | ExecutionState::Cancelled | ExecutionState::Waiting
+            )
+        });
     if settled && !shown(tx, event.sequence)? {
         revert(tx, event)?;
     }

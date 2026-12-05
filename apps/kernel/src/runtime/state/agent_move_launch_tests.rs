@@ -310,11 +310,12 @@ async fn mk03_return_native_preparation_keeps_remote_route_and_dispatch_fence() 
         .target(&identity.operation_id)
         .unwrap();
     target.ready = true;
+    // Undo the simulated activation above; a real save refuses to deactivate a target.
     target.active = false;
     runtime
         .owned
         .agent_moves
-        .save_target(target.clone())
+        .replace_target_for_test(target.clone())
         .unwrap();
     let requirements = runtime.agent_move_requirements(&agent).await.unwrap();
     let readiness = runtime

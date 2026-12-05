@@ -123,6 +123,7 @@ fn an_urgent_repeat_from_another_kernel_of_a_message_already_read_says_it_was_de
             .ack_agent_inbox(
                 &rooms.peer_room,
                 rooms.peer.id(),
+                None,
                 &serde_json::json!({"sequence": sequence, "handled": true}),
                 1,
             )
@@ -539,6 +540,7 @@ fn a_peer_spawn_retried_after_its_answer_was_lost_to_a_restart_finds_its_agent()
             account_profile: None,
             model: None,
             effort: None,
+            service_tier: None,
             execution_mode: Some(AgentExecutionMode::Build),
             permission_level: Some(AgentPermissionLevel::Required),
             worktree_id: None,

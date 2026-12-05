@@ -53,7 +53,7 @@ pub(crate) fn read_standing_holders(path: &Path) -> Vec<StandingHolder> {
     if holders.len() != total {
         crate::logging::warn_with_fields(
             "config.kernel_access",
-            "ignored malformed kernel_access.standing_holders entries; each needs harness (codex, claude or opencode) and executable",
+            "ignored malformed kernel_access.standing_holders entries; each needs harness (codex, claude, opencode or antigravity) and executable",
             serde_json::json!({ "ignored": total - holders.len(), "user_config_path": path.display().to_string() }),
         );
     }

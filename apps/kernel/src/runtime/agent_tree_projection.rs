@@ -99,9 +99,24 @@ fn redact_parameters(node: &mut AgentTreeNode) {
     node.usage_limit_stop = None;
 }
 
+/// Whether the viewer of a tree in `session` sees an agent of `owner` that lives in `room_id`: its
+/// own in any Room, another user's only in `session` and once the viewer may view agent traces.
+/// `member` and `is_viewers` are as for [`tree_for_viewer`].
+pub(crate) fn sees_tree_agent(
+    session: &RuntimeSession,
+    member: &str,
+    is_viewers: &dyn Fn(&str) -> bool,
+    owner: &str,
+    room_id: &str,
+) -> bool {
+    is_viewers(owner)
+        || (room_id == session.id() && session.can_view_tree_agent_owned_by(member, owner))
+}
+
 /// What the viewer reads of `tree`, by the rule the session projection applies to agents: an agent
 /// of the viewer is whole; another user's agent shows only to a collaborator who may view traces
-/// and then without provider and model unless the collaborator may view parameters.
+/// and then without provider and model unless the collaborator may view parameters. A node's
+/// waits name no running child the viewer may not see.
 /// `member` is the identity the room stores for the viewer and `is_viewers` says whether an agent
 /// owner is the viewer, so the enrolled owner of a pre-enrollment room reads as its `local` owner.
 pub(crate) fn tree_for_viewer(
@@ -120,16 +135,20 @@ pub(crate) fn tree_for_viewer(
             .find(|agent| agent.id() == agent_id)
             .is_some_and(|agent| is_viewers(agent.owner_user_id()))
     };
+    let sees =
+        |owner: &str, room_id: &str| sees_tree_agent(session, member, is_viewers, owner, room_id);
     tree.nodes.retain(|node| {
         agents
             .iter()
             .find(|agent| agent.id() == node.agent_id)
-            .is_some_and(|agent| {
-                is_viewers(agent.owner_user_id())
-                    || (agent.session_id() == session.id()
-                        && session.can_view_tree_agent_owned_by(member, agent.owner_user_id()))
-            })
+            .is_some_and(|agent| sees(agent.owner_user_id(), agent.session_id()))
     });
+    for node in &mut tree.nodes {
+        node.liveness = node.liveness.take().and_then(|mut liveness| {
+            liveness.hide_children(|child| sees(&child.owner_user_id, &child.room_id));
+            (!liveness.is_quiet()).then_some(liveness)
+        });
+    }
     if !level.can_view_agent_parameters() {
         for node in &mut tree.nodes {
             if !viewers_agent(&node.agent_id) {
@@ -273,6 +292,7 @@ pub(crate) fn project_agent_tree(
             execution_mode: Some(effective.mode),
             permission_level: Some(effective.permission_level),
             effort: agent.effort().map(str::to_owned),
+            service_tier: agent.service_tier().map(str::to_owned),
             account_profile: agent.account_profile().map(str::to_owned),
             // An agent with no place of its own works where its Room does.
             workspace_id: Some(
@@ -301,6 +321,9 @@ pub(crate) fn project_agent_tree(
                 ),
             deadline_ms: deadline.map(|(ms, _)| ms),
             created_at_ms: agent.created_at_ms(),
+            active_prompt_id: room
+                .active_prompt_for_agent(agent.id())
+                .map(|prompt| prompt.id().to_owned()),
             usage_limit_stop: agent.usage_limit_wait().cloned(),
             liveness,
         });
@@ -562,7 +585,7 @@ mod tests {
             "waits" => Some(liveness_json(serde_json::json!({
                 "waiting_on": {"kind": "timer", "detail": "check review", "since_ms": 5, "due_at_ms": 99},
                 "waiting_events": [{"id": "w", "kind": "timer", "label": "timer check review", "since_ms": 5,
-                    "due_at_ms": 99, "task_id": "t", "wait_started_at_ms": 5}]
+                    "due_at_ms": 99, "work_id": "t", "wait_started_at_ms": 5}]
             }))),
             "stalled" => Some(liveness_json(serde_json::json!({
                 "last_activity_at_ms": 1000, "stalled": true,
@@ -672,6 +695,73 @@ mod tests {
         assert_eq!(
             root.waiting_events[0].label,
             "the answer of the agent that holds 'Run the build?'"
+        );
+    }
+
+    /// Reviewer P2 (row 790): an agent waits on an older child the viewer may not see and on a newer
+    /// card it may. The viewer reads the card as the wait, in `waiting_on` and its one-line wait.
+    #[test]
+    fn a_visible_card_names_the_wait_once_an_older_hidden_child_is_dropped() {
+        use crate::runtime::projection::{
+            annotate_cards, annotate_waits, AgentWaitKind, ChildAgent, SourceLabels, YieldedSources,
+        };
+        use crate::session::{
+            RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind,
+            RuntimeInteractionLevel,
+        };
+        let mut session = session(vec![agent("root", None, 1)]);
+        session.add_interaction_fixture(
+            RuntimeInteraction::new(
+                "i-user",
+                "room",
+                RuntimeInteractionKind::Permission,
+                RuntimeInteractionLevel::Warning,
+                Some("Run the build?".to_owned()),
+                "body",
+                vec![RuntimeInteractionChoice::new("ok", "OK", "ok", None)],
+                None,
+                None,
+                None,
+            )
+            .with_agent_id("root"),
+        );
+        let quiet: crate::runtime::projection::AgentRuntimeActivity = serde_json::from_value(
+            serde_json::json!({"status":"idle","prompt_status":"none","busy":false,
+                "active_prompt_count":0,"queued_prompt_count":0}),
+        )
+        .unwrap();
+        let mut activity = std::collections::BTreeMap::from([("root".to_owned(), quiet)]);
+        let sources = YieldedSources {
+            children: vec![ChildAgent {
+                parent_id: "root".into(),
+                agent_id: "w1".into(),
+                task_id: Some("task-w1".into()),
+                room_id: "private".into(),
+                owner_user_id: "owner".into(),
+                label: "sub-agent w1".into(),
+                since_ms: 1_000,
+            }],
+            ..YieldedSources::default()
+        };
+        annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
+        annotate_cards(&mut activity, &session, &std::collections::HashSet::new());
+        let mut liveness = activity["root"].liveness.clone();
+        assert_eq!(
+            liveness.waiting_on.as_ref().unwrap().kind,
+            AgentWaitKind::Source
+        );
+
+        liveness.hide_children(|child| child.room_id != "private");
+        assert_eq!(
+            liveness.waiting_on.as_ref().map(|on| on.kind),
+            Some(AgentWaitKind::Card),
+            "{liveness:?}"
+        );
+        assert!(
+            liveness
+                .wait_line()
+                .is_some_and(|line| line.starts_with("your answer on")),
+            "{liveness:?}"
         );
     }
 
@@ -821,6 +911,48 @@ mod tests {
         );
         assert_eq!(tree.totals.live, 2);
         assert_eq!(tree.totals.running, 1);
+    }
+
+    /// Row 816 (review 1868 P1 #2): a node names the prompt it runs now, which a Stop of that turn names; a node with no
+    /// prompt names none.
+    #[test]
+    fn a_node_names_the_prompt_it_runs_now() {
+        let mut session = session(vec![
+            agent("root", None, 1),
+            agent("busy", Some("root"), 2),
+            agent("idle", Some("root"), 3),
+        ]);
+        session.mirror_agent_prompt_state(
+            "busy",
+            Some(crate::session::PromptQueueItem::new(
+                "turn-busy",
+                "attachment-a",
+                "busy",
+                "work",
+                crate::session::PromptStatus::Running,
+            )),
+            std::collections::VecDeque::new(),
+        );
+        let tree = project_agent_tree(
+            &session,
+            session.agents(),
+            "root",
+            &|_| false,
+            &|_| None,
+            &|_| None,
+        )
+        .unwrap();
+        let prompts = tree
+            .nodes
+            .iter()
+            .map(|node| (node.agent_id.as_str(), node.active_prompt_id.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(prompts, [("busy", Some("turn-busy")), ("idle", None)]);
+        let wire = serde_json::to_value(&tree.nodes[1]).unwrap();
+        assert!(
+            wire.get("active_prompt_id").is_none(),
+            "absent while the node runs nothing"
+        );
     }
 
     fn settings_child(

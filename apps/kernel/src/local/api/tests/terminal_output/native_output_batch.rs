@@ -38,6 +38,7 @@ fn append_native_provider_output_batch_fans_out_and_records_history() {
             provider: Some("dev-stub".to_string()),
             model: Some("slow-structured".to_string()),
             effort: Some("default".to_string()),
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,

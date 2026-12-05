@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::room_terminal::{RoomTerminalService, TerminalHandover};
+use crate::runtime::kernel_wedge_watchdog::Hold;
 use crate::runtime::state::JobHandover;
 
 mod job_state_file;
@@ -71,6 +72,9 @@ struct Handover {
     // Provider runs the owner cut off from the gateway: a handed-over run keeps its
     // id and tool token, so the revocation has to survive the swap with it.
     revoked_reach_runs: Vec<String>,
+    // Background commands the owner's agents covered, by provider run (row 776): a handed-over
+    // run keeps its id, so a command that outlived its shell stays in the run's tree.
+    agent_covered: AgentCovered,
     // A pipe holding the providers' launch credentials: they stay in memory.
     credentials_fd: Option<i32>,
     // A memory file holding the unlocked Vault keys, so a program update does
@@ -92,6 +96,7 @@ impl Handover {
             admission: Vec::new(),
             user_domain: Default::default(),
             revoked_reach_runs: Vec::new(),
+            agent_covered: AgentCovered::new(),
             credentials_fd: None,
             vault_fd: None,
             listeners: lock(&LISTENERS).clone(),
@@ -257,6 +262,9 @@ static RECEIVED_ATTACHMENTS: Mutex<Vec<AttachmentHandover>> = Mutex::new(Vec::ne
 static RECEIVED_USER_DOMAIN: Mutex<Option<crate::runtime::kernel_browser_host::LoadedHandover>> =
     Mutex::new(None);
 static RECEIVED_REVOKED_REACH_RUNS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static RECEIVED_AGENT_COVERED: Mutex<AgentCovered> = Mutex::new(BTreeMap::new());
+
+type AgentCovered = BTreeMap<String, Vec<crate::runtime::kernel_access::process::ProcessIdentity>>;
 // The handed-over runs' tool identities, from the handover until a recovered prompt claims the run:
 // their processes are alive and keep calling the kernel's tools with the token they have.
 static UNCLAIMED_RUNS: Mutex<BTreeMap<String, crate::provider::RuntimeProviderRun>> =
@@ -369,6 +377,7 @@ pub fn receive() {
             "attachments": handover.attachments.len(),
         }),
     );
+    receive_agent_covered(&mut handover);
     *lock(&UNCLAIMED_RUNS) = handover
         .providers
         .iter_mut()
@@ -471,6 +480,28 @@ pub(crate) fn has_received_handover() -> bool {
 
 pub(crate) fn take_user_domain() -> Option<crate::runtime::kernel_browser_host::LoadedHandover> {
     lock(&RECEIVED_USER_DOMAIN).take()
+}
+
+/// Keeps the covers of the runs this program adopts whose commands still run: the same
+/// process by birth identity, which an exec keeps.
+fn receive_agent_covered(handover: &mut Handover) {
+    let mut covered = std::mem::take(&mut handover.agent_covered);
+    covered.retain(|run_id, processes| {
+        processes.retain(|process| {
+            crate::runtime::kernel_access::process::inspect(process.pid)
+                .is_ok_and(|(current, _)| current.same_process(process))
+        });
+        !processes.is_empty()
+            && handover
+                .providers
+                .iter()
+                .any(|provider| &provider.run_id == run_id)
+    });
+    *lock(&RECEIVED_AGENT_COVERED) = covered;
+}
+
+pub(crate) fn take_agent_covered() -> AgentCovered {
+    std::mem::take(&mut *lock(&RECEIVED_AGENT_COVERED))
 }
 
 pub(crate) fn take_revoked_reach_runs() -> std::collections::HashSet<String> {
@@ -897,6 +928,32 @@ pub(crate) fn handing_over() -> bool {
     lock(&PREPARED).is_some()
 }
 
+/// A stop signal arrived while the kernel stops for a hot reload: the person or supervisor that
+/// sent it wants the process to end, so the reload is dropped and the kernel stops as for any
+/// stop. Nothing replaces the program; a supervisor starts the installed one again.
+pub(crate) fn reload_becomes_stop(signal: &str) {
+    // Apart from the prepared swap: once `replace_program` took it to write the final handover,
+    // this is what keeps the program from being replaced.
+    STOP_INSTEAD.store(true, std::sync::atomic::Ordering::SeqCst);
+    let message = format!(
+        "kernel hot reload became a stop: {signal} arrived while it was handing over; the kernel exits within the stop budget"
+    );
+    eprintln!("{message}");
+    crate::logging::warn_with_fields(
+        "hot_reload",
+        &message,
+        serde_json::json!({ "signal": signal }),
+    );
+    crate::shutdown::reload_becomes_stop();
+    if let Some(prepared) = lock(&PREPARED).take() {
+        // Its terminals and stopped kernel state end as on a stop; their drops may block, so off this task.
+        std::thread::spawn(move || drop(prepared));
+    }
+}
+
+/// A stop signal arrived during the hot reload's handover: the program is not replaced.
+static STOP_INSTEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A prepared hot reload (with nothing to hand over) until dropped.
 #[cfg(test)]
 pub(crate) struct PreparedForTests;
@@ -1042,6 +1099,13 @@ pub(crate) fn hand_over_revoked_reach_runs(runs: impl IntoIterator<Item = String
     }
 }
 
+/// Keeps the covers of the owner's agents' background commands for the next program.
+pub(crate) fn hand_over_agent_covered(covered: AgentCovered) {
+    if let Some(prepared) = lock(&PREPARED).as_mut() {
+        prepared.handover.agent_covered = covered;
+    }
+}
+
 /// Keeps the attachments of a stopping session for the next program.
 pub(crate) fn hand_over_attachments(attachments: &[crate::attachment::RuntimeAttachment]) {
     if let Some(prepared) = lock(&PREPARED).as_mut() {
@@ -1147,8 +1211,8 @@ static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
 /// Why a hot reload was not prepared; the kernel keeps running either way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReloadRefusal {
-    /// It was requested to end one app-lock hold, and that hold was no longer the current one
-    /// when the reload would have committed.
+    /// It was requested to end one hold (the app lock's, or a registered operation's), and that
+    /// hold no longer stood when the reload would have committed.
     HoldEnded,
     Refused(String),
 }
@@ -1157,7 +1221,7 @@ impl std::fmt::Display for ReloadRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::HoldEnded => f.write_str(
-                "the operation this reload was requested for finished; nothing was changed and every agent keeps running",
+                "the operation this reload was requested for finished or moved on; nothing was changed and every agent keeps running",
             ),
             Self::Refused(reason) => f.write_str(reason),
         }
@@ -1179,11 +1243,13 @@ impl From<&str> for ReloadRefusal {
 type RestartAnswer = tokio::sync::oneshot::Sender<Result<(), ReloadRefusal>>;
 /// A requested restart with the deadline its requester's wait gives it, fixed when it was enqueued:
 /// time spent behind another reload counts against it. With `hold`, it commits only while that
-/// app-lock hold is still the current one.
+/// hold stands.
 struct RestartRequest {
     answer: RestartAnswer,
     deadline: Instant,
-    hold: Option<u64>,
+    hold: Option<Hold>,
+    /// Who asked, for the kernel log: a reload always names its requester.
+    requester: String,
 }
 static RESTART_REQUESTS: OnceLock<tokio::sync::mpsc::UnboundedSender<RestartRequest>> =
     OnceLock::new();
@@ -1200,6 +1266,7 @@ pub(crate) fn watch_busy_turns(probe: impl Fn() -> Vec<String> + Send + Sync + '
 }
 
 const SAFE_POINT_POLL: Duration = Duration::from_millis(100);
+const SAFE_POINT_STAGE: &str = "wait for running turns to reach a safe point";
 
 /// Where the caller of a reload leaves its deadline, next to the handover.
 /// A request, not a handover: nothing reads it after the signal.
@@ -1230,10 +1297,155 @@ static ADMISSION_CLOSED: std::sync::RwLock<bool> = std::sync::RwLock::new(false)
 const ADMISSION_CLOSED_REASON: &str =
     "the kernel is preparing a planned reload; try again in a moment";
 
-/// Held by a command while it registers its work, so a closing reload sees it.
-pub(crate) fn admit_provider_work(
-) -> Result<std::sync::RwLockReadGuard<'static, bool>, &'static str> {
-    admit_into(&ADMISSION_CLOSED)
+thread_local! {
+    /// Admissions this thread holds: a command admitted once (a queued prompt from its promotion
+    /// to its submit) is not asked again, which with a reload waiting to close would deadlock.
+    static ADMITTED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Held by a command while it registers its work, so a closing reload sees it. Never hold it
+/// across an await: it is a read lock the reload's close waits for. It is taken inside the
+/// provider service lock, never before it: a poll holds that lock while it asks for admission,
+/// and with a reload's close waiting between them each would wait for the other.
+pub(crate) struct ProviderWorkAdmission {
+    _gate: Option<std::sync::RwLockReadGuard<'static, bool>>,
+    #[cfg(test)]
+    _order: Option<crate::runtime::checked_lock::OrderedHold>,
+}
+
+impl ProviderWorkAdmission {
+    /// Lets go of the gate's lock while this thread stays admitted. Only for work the reload's
+    /// busy probe already counts, which no reload commits past: the provider calls that follow
+    /// may take the provider service lock.
+    pub(crate) fn release_gate(mut self) -> Self {
+        self._gate = None;
+        #[cfg(test)]
+        {
+            self._order = None;
+        }
+        self
+    }
+}
+
+impl Drop for ProviderWorkAdmission {
+    fn drop(&mut self) {
+        ADMITTED_HERE.with(|count| count.set(count.get() - 1));
+    }
+}
+
+#[track_caller]
+pub(crate) fn admit_provider_work() -> Result<ProviderWorkAdmission, &'static str> {
+    if ADMITTED_HERE.with(std::cell::Cell::get) > 0 {
+        ADMITTED_HERE.with(|count| count.set(count.get() + 1));
+        return Ok(ProviderWorkAdmission {
+            _gate: None,
+            #[cfg(test)]
+            _order: None,
+        });
+    }
+    #[cfg(test)]
+    let order = crate::runtime::checked_lock::OrderedHold::acquire(
+        "hot_reload_admission",
+        &ADMISSION_CLOSED as *const _ as usize,
+    );
+    let gate = admit_into(&ADMISSION_CLOSED)?;
+    ADMITTED_HERE.with(|count| count.set(count.get() + 1));
+    Ok(ProviderWorkAdmission {
+        _gate: Some(gate),
+        #[cfg(test)]
+        _order: Some(order),
+    })
+}
+
+/// Work a planned reload's closed admission held instead of refusing: an agent's queue head that
+/// was not promoted, or the promoted prompt whose submit the reload refused (it stays active).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeldForReload {
+    pub(crate) session_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) refused_prompt_id: Option<String>,
+}
+
+/// What a reload holds. One that commits leaves it to the next kernel, whose restart recovery
+/// starts idle queues and dispatches active prompts; one that opens admission again starts it here.
+static HELD_FOR_RELOAD: Mutex<Vec<HeldForReload>> = Mutex::new(Vec::new());
+type StartHeld = Box<dyn Fn(Vec<HeldForReload>) + Send + Sync>;
+static START_HELD: Mutex<Option<StartHeld>> = Mutex::new(None);
+
+/// Set by the serving runtime: how held work is started again.
+pub(crate) fn start_held_with(start: impl Fn(Vec<HeldForReload>) + Send + Sync + 'static) {
+    *lock(&START_HELD) = Some(Box::new(start));
+}
+
+/// A planned reload holding admission closed, until dropped.
+#[cfg(test)]
+pub(crate) struct ReloadAdmissionClosedForTests(());
+
+#[cfg(test)]
+impl ReloadAdmissionClosedForTests {
+    pub(crate) fn new() -> Self {
+        set_admission_closed(true);
+        Self(())
+    }
+
+    /// The reload commits: this kernel ends without starting what it held, and the next one
+    /// serves with admission open.
+    pub(crate) fn commit(self) {
+        lock(&HELD_FOR_RELOAD).clear();
+        *lock(&START_HELD) = None;
+        std::mem::forget(self);
+        set_admission_closed(false);
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReloadAdmissionClosedForTests {
+    fn drop(&mut self) {
+        set_admission_closed(false);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn held_for_reload_for_tests() -> Vec<HeldForReload> {
+    lock(&HELD_FOR_RELOAD).clone()
+}
+
+/// Whether the provider's mailbox refused this work because a planned reload closed admission.
+pub(crate) fn refused_for_reload(error: &crate::error::DaemonError) -> bool {
+    matches!(error, crate::error::DaemonError::LocalTransport { message, .. }
+        if message.ends_with(ADMISSION_CLOSED_REASON))
+}
+
+/// The work waits for the reload's outcome instead of being refused. Admission can open again
+/// between the refusal and this call: then the work starts at once instead of waiting for a
+/// reopen that already happened.
+pub(crate) fn hold_for_reload(held: HeldForReload) {
+    if let Some(held) = hold_into(&ADMISSION_CLOSED, &HELD_FOR_RELOAD, held) {
+        start_held(vec![held]);
+    }
+}
+
+/// Registers under the gate's read lock: a reopen takes the write lock before it drains, so it
+/// drains every hold registered while the gate was closed. Returns the work when the gate is open.
+fn hold_into(
+    gate: &std::sync::RwLock<bool>,
+    held_list: &Mutex<Vec<HeldForReload>>,
+    held: HeldForReload,
+) -> Option<HeldForReload> {
+    // A thread holding an admission keeps the gate open, and a second read could deadlock
+    // behind a waiting close.
+    if ADMITTED_HERE.with(std::cell::Cell::get) > 0 {
+        return Some(held);
+    }
+    let closed = gate
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *closed {
+        lock(held_list).push(held);
+        None
+    } else {
+        Some(held)
+    }
 }
 
 fn admit_into(
@@ -1256,6 +1468,18 @@ fn set_admission_closed(closed: bool) {
     // A new attempt starts clean; an opened gate is no longer committed.
     LATE_ABORTS.store(0, std::sync::atomic::Ordering::SeqCst);
     COMMITTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    if !closed {
+        start_held(std::mem::take(&mut *lock(&HELD_FOR_RELOAD)));
+    }
+}
+
+fn start_held(held: Vec<HeldForReload>) {
+    if held.is_empty() {
+        return;
+    }
+    if let Some(start) = lock(&START_HELD).as_ref() {
+        start(held);
+    }
 }
 
 /// Aborts admitted while the gate was closed and the reload not yet committed. An abort is never
@@ -1284,28 +1508,33 @@ fn admit_abort_into<'a>(
     guard
 }
 
-/// The last step before the reload commits, with admission held shut by the write lock: no
-/// abort arrived since the safe point and nothing is busy. Otherwise the safe point was
-/// spoiled: admission opens again and the caller waits for the next one.
+/// How the commit check ended. Every end but `Committed` opens admission again; the work it
+/// held is the caller's to start once the terminals are released.
 #[derive(Debug, PartialEq, Eq)]
-enum SafePoint {
+enum SafePointCommit {
     Committed,
-    /// Work landed or the deadline passed: admission is open again, and a retry may commit.
-    Spoiled,
-    /// The hold the reload was requested for ended: admission is open again, nothing commits.
-    HoldEnded,
+    /// Work landed or the deadline passed: a retry may commit.
+    Spoiled(Vec<HeldForReload>),
+    /// The hold the reload was requested for ended: nothing commits.
+    HoldEnded(Vec<HeldForReload>),
 }
 
-/// A reload requested for one app-lock `hold` commits on that same hold: the commit runs while
-/// the hold cannot end (`app_lock::while_held`), so no check is ever stale by the time it acts.
+/// The last step before the reload commits, with admission held shut by the write lock: no
+/// abort arrived since the safe point and nothing is busy. Otherwise the safe point was
+/// spoiled: admission opens again and the caller waits for the next one. The held work is taken
+/// under the same lock, so a hold registered before the reopen is never left behind.
+///
+/// A reload requested for one `hold` commits on that same hold: the commit runs while the hold
+/// cannot end (`Hold::while_stands`), so no check is ever stale by the time it acts.
 fn commit_safe_point_into(
     gate: &std::sync::RwLock<bool>,
     late: &std::sync::atomic::AtomicUsize,
     committed: &std::sync::atomic::AtomicBool,
+    held: &Mutex<Vec<HeldForReload>>,
     busy: &(dyn Fn() -> Vec<String> + Sync),
     deadline: Option<Instant>,
-    hold: Option<u64>,
-) -> SafePoint {
+    hold: Option<Hold>,
+) -> SafePointCommit {
     let mut closed = gate
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1314,20 +1543,23 @@ fn commit_safe_point_into(
     let spoiled = late.swap(0, std::sync::atomic::Ordering::SeqCst) > 0
         || !busy().is_empty()
         || deadline.is_some_and(|deadline| Instant::now() >= deadline);
-    let commit = || committed.store(true, std::sync::atomic::Ordering::SeqCst);
-    let end = if spoiled {
-        SafePoint::Spoiled
-    } else if let Some(hold) = hold {
-        crate::runtime::app_lock::while_held(hold, commit)
-            .map_or(SafePoint::HoldEnded, |()| SafePoint::Committed)
-    } else {
-        commit();
-        SafePoint::Committed
-    };
-    if end != SafePoint::Committed {
+    if spoiled {
         *closed = false;
+        return SafePointCommit::Spoiled(std::mem::take(&mut *lock(held)));
     }
-    end
+    let commit = || committed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let hold_ended = match hold {
+        Some(hold) => hold.while_stands(commit).is_none(),
+        None => {
+            commit();
+            false
+        }
+    };
+    if hold_ended {
+        *closed = false;
+        return SafePointCommit::HoldEnded(std::mem::take(&mut *lock(held)));
+    }
+    SafePointCommit::Committed
 }
 
 /// Waits until no running turn is held by a command, or the caller's deadline
@@ -1336,12 +1568,17 @@ fn commit_safe_point_into(
 /// only with admission closed and a second probe empty, so work admitted
 /// between the first probe and the close is seen; an expired deadline is
 /// never accepted, even by an empty probe.
+///
+/// Each completed poll is progress on `progress`: a planned reload without a deadline (systemd's
+/// `ExecReload` sends SIGUSR2) may wait as long as turns stay busy and is never taken for a wedged
+/// kernel, while a poll that stops returning still ages.
 async fn wait_for_safe_point(
     busy: &(dyn Fn() -> Vec<String> + Sync),
     deadline: Option<Instant>,
     poll: Duration,
     close_admission: &(dyn Fn() + Sync),
     open_admission: &(dyn Fn() + Sync),
+    progress: &crate::runtime::stall_watchdog::Watch,
 ) -> Result<(), String> {
     loop {
         let mut expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
@@ -1369,6 +1606,7 @@ async fn wait_for_safe_point(
                 )
             });
         }
+        progress.stage(SAFE_POINT_STAGE, requested_reload_patience());
         tokio::time::sleep(poll).await;
     }
 }
@@ -1398,9 +1636,18 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
         // A request answers within the requester's own wait: its deadline was fixed when it was
         // enqueued, so a reload it was told "did not prepare in time" never commits behind its back,
         // and a request that waited behind another reload past its deadline is refused unprepared.
+        let requester = answer.as_ref().map_or_else(
+            || "SIGUSR2".to_string(),
+            |request| request.requester.clone(),
+        );
         let (answer, requested_deadline, hold) = match answer {
             Some(request) => {
                 if Instant::now() >= request.deadline || request.answer.is_closed() {
+                    crate::logging::warn_with_fields(
+                        "hot_reload",
+                        "hot reload refused unprepared: its requester's wait had ended",
+                        serde_json::json!({ "requester": request.requester }),
+                    );
                     let _ = request.answer.send(Err(
                         "the hot reload did not prepare in time; nothing was changed and every agent keeps running".into(),
                     ));
@@ -1409,7 +1656,7 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
                 // Its hold already ended: nothing to prepare (the commit checks it again).
                 if request
                     .hold
-                    .is_some_and(|hold| crate::runtime::app_lock::while_held(hold, || ()).is_none())
+                    .is_some_and(|hold| hold.while_stands(|| ()).is_none())
                 {
                     let _ = request.answer.send(Err(ReloadRefusal::HoldEnded));
                     continue;
@@ -1418,7 +1665,15 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
             }
             None => (None, None, None),
         };
-        match prepare(&terminals, &handover_path, requested_deadline, hold).await {
+        match prepare(
+            &terminals,
+            &handover_path,
+            requested_deadline,
+            hold,
+            &requester,
+        )
+        .await
+        {
             Ok(terminals) => {
                 *PREPARED.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Prepared::new(terminals, handover_path));
@@ -1432,7 +1687,7 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
                 crate::logging::error_with_fields(
                     "hot_reload",
                     "hot reload refused; the kernel keeps running",
-                    serde_json::json!({ "reason": reason.to_string() }),
+                    serde_json::json!({ "reason": reason.to_string(), "requester": requester }),
                 );
                 if let Some(answer) = answer {
                     let _ = answer.send(Err(reason));
@@ -1445,11 +1700,11 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
 
 /// A person's or agent's request to restart this kernel (row 551): the same preparation as a SIGUSR2, answered. `Ok` means the
 /// hot reload is prepared and the kernel is stopping; `Err` is why it was refused and the kernel keeps running.
-pub async fn request_restart() -> Result<(), String> {
+pub async fn request_restart(requester: String) -> Result<(), String> {
     let Some(requests) = RESTART_REQUESTS.get() else {
         return Err("hot reload is unavailable on this kernel".into());
     };
-    let reply = enqueue_restart(requests, None)?;
+    let reply = enqueue_restart(requests, None, requester)?;
     match tokio::time::timeout(request_wait(), reply).await {
         Ok(Ok(result)) => result.map_err(|refusal| refusal.to_string()),
         Ok(Err(_)) => Err("the kernel is already stopping".into()),
@@ -1458,13 +1713,16 @@ pub async fn request_restart() -> Result<(), String> {
 }
 
 /// `request_restart` for a thread outside the runtime (the kernel's own watchdog): the same
-/// request and wait, to end app-lock `hold`, so it commits only while that hold still stands. It
-/// cannot use the runtime's timer, which may be what stopped advancing.
-pub(crate) fn request_restart_from_thread(hold: u64) -> Result<(), ReloadRefusal> {
+/// request and wait, to end the `hold` that held the kernel, so it commits only while that hold
+/// still stands. It cannot use the runtime's timer, which may be what stopped advancing.
+pub(crate) fn request_restart_from_thread(
+    hold: Option<Hold>,
+    requester: String,
+) -> Result<(), ReloadRefusal> {
     let Some(requests) = RESTART_REQUESTS.get() else {
         return Err("hot reload is unavailable on this kernel".into());
     };
-    let mut reply = enqueue_restart(requests, Some(hold))?;
+    let mut reply = enqueue_restart(requests, hold, requester)?;
     let deadline = Instant::now() + request_wait();
     loop {
         match reply.try_recv() {
@@ -1489,7 +1747,8 @@ pub(crate) fn reload_patience() -> Duration {
 /// Queues a restart request with its deadline, fixed now.
 fn enqueue_restart(
     requests: &tokio::sync::mpsc::UnboundedSender<RestartRequest>,
-    hold: Option<u64>,
+    hold: Option<Hold>,
+    requester: String,
 ) -> Result<tokio::sync::oneshot::Receiver<Result<(), ReloadRefusal>>, String> {
     let (answer, reply) = tokio::sync::oneshot::channel();
     requests
@@ -1497,6 +1756,7 @@ fn enqueue_restart(
             answer,
             deadline: Instant::now() + requested_reload_patience(),
             hold,
+            requester,
         })
         .map_err(|_| "hot reload is unavailable on this kernel".to_string())?;
     Ok(reply)
@@ -1517,12 +1777,16 @@ async fn prepare(
     terminals: &RoomTerminalService,
     handover_path: &std::path::Path,
     requested_deadline: Option<Instant>,
-    hold: Option<u64>,
+    hold: Option<Hold>,
+    requester: &str,
 ) -> Result<Vec<(TerminalHandover, OwnedFd)>, ReloadRefusal> {
     crate::logging::info_with_fields(
         "hot_reload",
         "hot reload requested; preparing",
-        serde_json::json!({ "deadline_ms": requested_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()).as_millis()) }),
+        serde_json::json!({
+            "requester": requester,
+            "deadline_ms": requested_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()).as_millis()),
+        }),
     );
     // Row 678: a preparation that stops advancing is named from the stall watchdog's own thread,
     // so a reload that cannot proceed is never silent, even when this task is no longer polled.
@@ -1540,10 +1804,7 @@ async fn prepare(
     };
     verify(start).await?;
     loop {
-        progress.stage(
-            "wait for running turns to reach a safe point",
-            requested_reload_patience(),
-        );
+        progress.stage(SAFE_POINT_STAGE, requested_reload_patience());
         if let Some(busy) = BUSY_TURNS.get() {
             wait_for_safe_point(
                 busy.as_ref(),
@@ -1551,6 +1812,7 @@ async fn prepare(
                 SAFE_POINT_POLL,
                 &|| set_admission_closed(true),
                 &|| set_admission_closed(false),
+                &progress,
             )
             .await?;
         }
@@ -1569,34 +1831,39 @@ async fn prepare(
                 return Err(error.to_string().into());
             }
         };
-        let committed = match BUSY_TURNS.get() {
+        let commit = match BUSY_TURNS.get() {
             Some(busy) => commit_safe_point_into(
                 &ADMISSION_CLOSED,
                 &LATE_ABORTS,
                 &COMMITTED,
+                &HELD_FOR_RELOAD,
                 busy.as_ref(),
                 deadline,
                 hold,
             ),
             None => match hold {
-                Some(hold) if crate::runtime::app_lock::while_held(hold, || ()).is_none() => {
-                    SafePoint::HoldEnded
+                Some(hold) if hold.while_stands(|| ()).is_none() => {
+                    SafePointCommit::HoldEnded(Vec::new())
                 }
-                _ => SafePoint::Committed,
+                _ => SafePointCommit::Committed,
             },
         };
-        match committed {
-            SafePoint::Committed => return Ok(handed),
-            SafePoint::HoldEnded => {
+        let held = match commit {
+            SafePointCommit::Committed => return Ok(handed),
+            SafePointCommit::HoldEnded(held) => {
                 terminals.release_handover();
+                drop(handed);
+                start_held(held);
                 return Err(ReloadRefusal::HoldEnded);
             }
-            SafePoint::Spoiled => {}
-        }
+            SafePointCommit::Spoiled(held) => held,
+        };
         // An abort (or other work) landed during terminal preparation: that safe point is
-        // spoiled. Nothing was committed; prepare again within the caller's deadline.
+        // spoiled. Nothing was committed; prepare again within the caller's deadline. What
+        // the closed admission held starts once the terminals run on here.
         terminals.release_handover();
         drop(handed);
+        start_held(held);
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("the reload's deadline passed before the kernel reached a safe point; nothing was changed and every agent keeps running".into());
         }
@@ -1605,7 +1872,7 @@ async fn prepare(
 
 /// After the kernel stopped for a prepared hot reload: replaces this program
 /// with the installed one, handing over the terminals. Returns `None` when no
-/// hot reload was prepared, or why the new program could not start.
+/// hot reload was prepared or a stop signal ended it, or why the new program could not start.
 pub fn finish() -> Option<String> {
     let error = replace_program()?;
     // Nothing took over the jobs workloads left running: it was a restart.
@@ -1707,11 +1974,22 @@ fn replace_program() -> Option<String> {
         .env_clear()
         .envs(start.env.iter().map(|(name, value)| (name, value)))
         .env(HANDOVER_ENV, &prepared.path);
-    let error = crate::process_spawn::exec_in_place(command, inherited);
+    // Decided where the exec runs, after the waits for the children and the process owner: a
+    // stop that arrived up to then must not be lost to the new program.
+    let error = crate::process_spawn::exec_in_place(command, inherited, || {
+        STOP_INSTEAD.load(std::sync::atomic::Ordering::SeqCst)
+    });
     let _ = std::fs::remove_file(&prepared.path);
     if let Some(path) = &token_file {
         let _ = std::fs::remove_file(path);
     }
+    let Some(error) = error else {
+        // A stop arrived during the handover. The stop budget already runs, so what the handover
+        // holds ends here as on a stop, and what it released as after a failed exec.
+        drop(prepared);
+        crate::runtime::process_resources::end_owner(None, None);
+        return None;
+    };
     Some(error.to_string())
 }
 
@@ -1825,7 +2103,60 @@ mod tests {
         deadline: Option<Instant>,
         poll: Duration,
     ) -> Result<(), String> {
-        wait_for_safe_point(busy, deadline, poll, &|| {}, &|| {}).await
+        wait_for_safe_point(busy, deadline, poll, &|| {}, &|| {}, &test_progress()).await
+    }
+
+    fn test_progress() -> crate::runtime::stall_watchdog::Watch {
+        crate::runtime::stall_watchdog::progress_watch(
+            "hot_reload_test",
+            "safe_point",
+            requested_reload_patience(),
+        )
+    }
+
+    /// Row 813 review: a planned reload without a deadline waits for busy turns as long as they
+    /// run. Each completed poll restarts the wait's age, so the wedge watchdog never counts it.
+    #[tokio::test]
+    async fn each_completed_safe_point_poll_restarts_the_age_of_the_reload_wait() {
+        let progress = crate::runtime::stall_watchdog::progress_watch(
+            "hot_reload_safe_point_age_test",
+            "safe_point",
+            requested_reload_patience(),
+        );
+        let started = Instant::now();
+        let ages = std::sync::Mutex::new(Vec::new());
+        let busy = || {
+            ages.lock().unwrap().push(
+                crate::runtime::stall_watchdog::open_operations()
+                    .into_iter()
+                    .find(|open| open.component == "hot_reload_safe_point_age_test")
+                    .map(|open| open.open),
+            );
+            if started.elapsed() < Duration::from_millis(600) {
+                vec!["run-a".to_string()]
+            } else {
+                Vec::new()
+            }
+        };
+        wait_for_safe_point(
+            &busy,
+            None,
+            Duration::from_millis(10),
+            &|| {},
+            &|| {},
+            &progress,
+        )
+        .await
+        .expect("the turn finished");
+        let age = ages
+            .into_inner()
+            .unwrap()
+            .last()
+            .copied()
+            .flatten()
+            .expect("the reload wait is a registered operation");
+        assert!(started.elapsed() >= Duration::from_millis(600));
+        assert!(age < Duration::from_millis(300), "{age:?}");
     }
 
     #[tokio::test]
@@ -1851,6 +2182,7 @@ mod tests {
                 closed.store(false, std::sync::atomic::Ordering::SeqCst);
                 reopened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
+            &test_progress(),
         )
         .await
         .expect("the work finished, the next probe pair is empty");
@@ -1875,6 +2207,7 @@ mod tests {
             Duration::from_millis(10),
             &|| closed.store(true, std::sync::atomic::Ordering::SeqCst),
             &|| {},
+            &test_progress(),
         )
         .await
         .expect_err("the caller has begun its own rollback: do not commit");
@@ -1898,6 +2231,7 @@ mod tests {
                 closed.store(true, std::sync::atomic::Ordering::SeqCst);
             },
             &|| closed.store(false, std::sync::atomic::Ordering::SeqCst),
+            &test_progress(),
         )
         .await
         .expect_err("the deadline passed before the safe point was accepted");
@@ -1914,13 +2248,22 @@ mod tests {
         let gate = std::sync::RwLock::new(true);
         let late = AtomicUsize::new(0);
         let committed = AtomicBool::new(false);
+        let no_holds = Mutex::new(Vec::new());
         let nothing_busy = || Vec::<String>::new();
         // An abort is never refused while the gate is closed, but it is counted.
         drop(admit_abort_into(&gate, &late, &committed));
         assert_eq!(late.load(Ordering::SeqCst), 1);
         assert_eq!(
-            commit_safe_point_into(&gate, &late, &committed, &nothing_busy, None, None),
-            SafePoint::Spoiled
+            commit_safe_point_into(
+                &gate,
+                &late,
+                &committed,
+                &no_holds,
+                &nothing_busy,
+                None,
+                None
+            ),
+            SafePointCommit::Spoiled(Vec::new())
         );
         assert!(
             !*gate.read().unwrap(),
@@ -1930,8 +2273,16 @@ mod tests {
         // The next attempt, with no late abort and nothing busy, commits and stays closed.
         *gate.write().unwrap() = true;
         assert_eq!(
-            commit_safe_point_into(&gate, &late, &committed, &nothing_busy, None, None),
-            SafePoint::Committed
+            commit_safe_point_into(
+                &gate,
+                &late,
+                &committed,
+                &no_holds,
+                &nothing_busy,
+                None,
+                None
+            ),
+            SafePointCommit::Committed
         );
         assert!(*gate.read().unwrap());
         assert!(committed.load(Ordering::SeqCst));
@@ -1946,12 +2297,21 @@ mod tests {
         let gate = std::sync::RwLock::new(true);
         let late = AtomicUsize::new(0);
         let committed = AtomicBool::new(false);
+        let no_holds = Mutex::new(Vec::new());
         let nothing_busy = || Vec::<String>::new();
         // Terminal preparation used the caller's time up: the last probe is empty, too late.
         let expired = Instant::now() - Duration::from_millis(1);
         assert_eq!(
-            commit_safe_point_into(&gate, &late, &committed, &nothing_busy, Some(expired), None),
-            SafePoint::Spoiled
+            commit_safe_point_into(
+                &gate,
+                &late,
+                &committed,
+                &no_holds,
+                &nothing_busy,
+                Some(expired),
+                None
+            ),
+            SafePointCommit::Spoiled(Vec::new())
         );
         assert!(!*gate.read().unwrap(), "admission is open again");
         assert!(!committed.load(Ordering::SeqCst));
@@ -1961,12 +2321,62 @@ mod tests {
                 &gate,
                 &late,
                 &committed,
+                &no_holds,
                 &nothing_busy,
                 Some(Instant::now() + Duration::from_secs(30)),
                 None
             ),
-            SafePoint::Committed
+            SafePointCommit::Committed
         );
+    }
+
+    /// Review P1 (6158077194): a reload the wedge watchdog requested for a stalled registered
+    /// operation commits only on that same stall. Once the operation finished, or started a new
+    /// stage, between the verdict and the commit, nothing commits.
+    #[test]
+    fn a_reload_for_a_registered_operation_that_moved_on_does_not_commit() {
+        use crate::runtime::stall_watchdog::{open_operations, watch, STALL_THRESHOLD};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let late = AtomicUsize::new(0);
+        let committed = AtomicBool::new(false);
+        let no_holds = Mutex::new(Vec::new());
+        let nothing_busy = || Vec::<String>::new();
+        let stalled = |operation: &str| {
+            open_operations()
+                .into_iter()
+                .find(|open| {
+                    (open.component, open.operation) == ("hot_reload_stall_test", operation)
+                })
+                .map(|open| Hold::Operation(open.registration))
+                .expect("the operation is registered")
+        };
+        let commit = |hold| {
+            let gate = std::sync::RwLock::new(true);
+            commit_safe_point_into(
+                &gate,
+                &late,
+                &committed,
+                &no_holds,
+                &nothing_busy,
+                None,
+                Some(hold),
+            )
+        };
+        let finishing = watch("hot_reload_stall_test", "finishes");
+        let decided = stalled("finishes");
+        drop(finishing);
+        assert_eq!(commit(decided), SafePointCommit::HoldEnded(Vec::new()));
+        let advancing = watch("hot_reload_stall_test", "advances");
+        let decided = stalled("advances");
+        advancing.stage("next stage", STALL_THRESHOLD);
+        assert_eq!(commit(decided), SafePointCommit::HoldEnded(Vec::new()));
+        assert!(!committed.load(Ordering::SeqCst), "nothing committed");
+        assert_eq!(
+            commit(stalled("advances")),
+            SafePointCommit::Committed,
+            "the same stall still standing commits"
+        );
+        assert!(committed.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1975,6 +2385,7 @@ mod tests {
         let gate = std::sync::RwLock::new(true);
         let late = AtomicUsize::new(0);
         let committed = AtomicBool::new(false);
+        let holds = Mutex::new(vec![held("agent-a")]);
         let nothing_busy = || Vec::<String>::new();
         // No hold ever gets this id: the hold the watchdog decided on is gone at the commit.
         assert_eq!(
@@ -1982,14 +2393,19 @@ mod tests {
                 &gate,
                 &late,
                 &committed,
+                &holds,
                 &nothing_busy,
                 None,
-                Some(u64::MAX)
+                Some(Hold::AppLock(u64::MAX))
             ),
-            SafePoint::HoldEnded
+            SafePointCommit::HoldEnded(vec![held("agent-a")])
         );
         assert!(!*gate.read().unwrap(), "admission is open again");
         assert!(!committed.load(Ordering::SeqCst), "nothing committed");
+        assert!(
+            lock(&holds).is_empty(),
+            "the reopen hands back what it held"
+        );
     }
 
     #[test]
@@ -1998,20 +2414,89 @@ mod tests {
         let gate = std::sync::RwLock::new(true);
         let late = AtomicUsize::new(0);
         let committed = AtomicBool::new(false);
+        let no_holds = Mutex::new(Vec::new());
         let busy = || vec!["run-a".to_string()];
         assert_eq!(
-            commit_safe_point_into(&gate, &late, &committed, &busy, None, None),
-            SafePoint::Spoiled
+            commit_safe_point_into(&gate, &late, &committed, &no_holds, &busy, None, None),
+            SafePointCommit::Spoiled(Vec::new())
         );
         assert!(!*gate.read().unwrap());
+    }
+
+    fn held(agent: &str) -> HeldForReload {
+        HeldForReload {
+            session_id: "room-1".into(),
+            agent_id: agent.into(),
+            refused_prompt_id: Some(format!("prompt-{agent}")),
+        }
+    }
+
+    #[test]
+    fn a_spoiled_commit_hands_back_the_work_held_while_admission_was_closed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let gate = std::sync::RwLock::new(true);
+        let late = AtomicUsize::new(0);
+        let committed = AtomicBool::new(false);
+        let holds = Mutex::new(Vec::new());
+        let busy = || vec!["run-a".to_string()];
+        assert!(admit_into(&gate).is_err());
+        assert_eq!(hold_into(&gate, &holds, held("agent-a")), None);
+        assert_eq!(
+            commit_safe_point_into(&gate, &late, &committed, &holds, &busy, None, None),
+            SafePointCommit::Spoiled(vec![held("agent-a")]),
+            "the reopen takes what was held, for the caller to start"
+        );
+        assert!(!*gate.read().unwrap());
+        assert!(lock(&holds).is_empty());
+    }
+
+    #[test]
+    fn a_hold_registered_after_admission_reopened_starts_at_once() {
+        let gate = std::sync::RwLock::new(true);
+        let holds = Mutex::new(Vec::new());
+        // The refusal and the hold are not one step: the reload reopens admission between them,
+        // and its drain finds nothing yet.
+        assert!(admit_into(&gate).is_err());
+        *gate.write().unwrap() = false;
+        assert!(std::mem::take(&mut *lock(&holds)).is_empty());
+        assert_eq!(
+            hold_into(&gate, &holds, held("agent-a")),
+            Some(held("agent-a")),
+            "the hold is not parked behind a reopen that already happened"
+        );
+        assert!(lock(&holds).is_empty());
+    }
+
+    #[test]
+    fn a_hold_racing_a_reopen_is_either_drained_by_it_or_started_at_once() {
+        let gate = std::sync::Arc::new(std::sync::RwLock::new(true));
+        for _ in 0..200 {
+            *gate.write().unwrap() = true;
+            let holds = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let reopen = {
+                let (gate, holds) = (gate.clone(), holds.clone());
+                std::thread::spawn(move || {
+                    *gate.write().unwrap() = false;
+                    std::mem::take(&mut *lock(&holds))
+                })
+            };
+            let started = hold_into(&gate, &holds, held("agent-a"));
+            let drained = reopen.join().unwrap();
+            assert_eq!(
+                usize::from(started.is_some()) + drained.len(),
+                1,
+                "the held work is started exactly once"
+            );
+            assert!(lock(&holds).is_empty());
+        }
     }
 
     #[tokio::test]
     async fn a_requests_deadline_is_fixed_when_it_is_enqueued_not_when_it_is_dequeued() {
         let (requests, mut queue) = tokio::sync::mpsc::unbounded_channel::<RestartRequest>();
         let before = Instant::now();
-        let _first = enqueue_restart(&requests, None).unwrap();
-        let _second = enqueue_restart(&requests, None).unwrap();
+        let _first = enqueue_restart(&requests, None, "test".into()).unwrap();
+        let _second = enqueue_restart(&requests, None, "test".into()).unwrap();
         // Another reload holds the queue; the second request is dequeued much later.
         tokio::time::sleep(Duration::from_millis(60)).await;
         let first = queue.recv().await.unwrap();
@@ -2279,5 +2764,166 @@ mod tests {
         let json = serde_json::to_string(&handover).unwrap();
         assert!(json.contains("\"vault_fd\":9"));
         assert!(!json.contains("key"));
+    }
+
+    /// The program a reload in these tests would replace the test with: it only says so.
+    fn start_a_program_that_reports_it_replaced_the_kernel() {
+        let _ = START.set(Start {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo the-program-was-replaced >&2; exit 3".into(),
+            ],
+            env: Vec::new(),
+        });
+    }
+
+    /// Runs `name` alone in a child process with `child` set, for a test that ends its process.
+    /// The child's temporary directory is `temp`: a process that ends skips its own cleanup, so
+    /// the caller owns and removes what the child leaves there.
+    fn run_child(
+        name: &str,
+        child: &str,
+        temp: &std::path::Path,
+    ) -> (std::process::Output, String) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.split_once("::").unwrap().1, "--exact", "--nocapture"])
+            .env(child, "1")
+            .env("TMPDIR", temp)
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output, diagnostic)
+    }
+
+    #[test]
+    fn a_stop_signal_while_the_final_handover_is_written_ends_the_reload_within_the_stop_budget() {
+        const CHILD: &str = "CHARIOX_RELOAD_HANDOVER_WRITE_STOP_TEST";
+        let name = concat!(
+            module_path!(),
+            "::a_stop_signal_while_the_final_handover_is_written_ends_the_reload_within_the_stop_budget"
+        );
+        if std::env::var_os(CHILD).is_some() {
+            use std::os::unix::ffi::OsStrExt as _;
+            let _watchdog = crate::shutdown::ShutdownWatchdog::install().unwrap();
+            start_a_program_that_reports_it_replaced_the_kernel();
+            // The handover write waits for a reader that never comes, as on a stalled filesystem.
+            let path = std::env::temp_dir().join("handover.json");
+            let partial =
+                std::ffi::CString::new(path.with_extension("partial").as_os_str().as_bytes())
+                    .unwrap();
+            assert_eq!(unsafe { libc::mkfifo(partial.as_ptr(), 0o600) }, 0);
+            *lock(&PREPARED) = Some(Prepared::new(Vec::new(), path));
+            crate::shutdown::begin_hot_reload();
+            let writing = std::thread::spawn(replace_program);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!writing.is_finished(), "the handover write did not wait");
+            eprintln!("stop-requested");
+            reload_becomes_stop("SIGTERM");
+            std::thread::sleep(Duration::from_secs(30));
+            panic!("the stop did not end the hot reload");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let (output, diagnostic) = run_child(name, CHILD, temp.path());
+        assert!(output.status.success(), "{diagnostic}");
+        assert!(started.elapsed() < Duration::from_secs(25), "{diagnostic}");
+        let stop = diagnostic.find("stop-requested").expect(&diagnostic);
+        assert!(diagnostic[stop..].contains("abandoning"), "{diagnostic}");
+        assert!(diagnostic.contains("exiting 0"), "{diagnostic}");
+        // The stop exits the child without its drops: what it made is here, for this test to end.
+        let left: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["handover.partial"]);
+    }
+
+    #[test]
+    fn a_stop_signal_that_arrived_during_the_final_handover_write_keeps_the_program() {
+        const CHILD: &str = "CHARIOX_RELOAD_STOP_BEFORE_EXEC_TEST";
+        let name = concat!(
+            module_path!(),
+            "::a_stop_signal_that_arrived_during_the_final_handover_write_keeps_the_program"
+        );
+        if std::env::var_os(CHILD).is_some() {
+            start_a_program_that_reports_it_replaced_the_kernel();
+            let path = std::env::temp_dir().join("handover.json");
+            *lock(&PREPARED) = Some(Prepared::new(Vec::new(), path.clone()));
+            // `replace_program` already holds the swap, as during its handover write.
+            let prepared = lock(&PREPARED).take();
+            reload_becomes_stop("SIGTERM");
+            *lock(&PREPARED) = prepared;
+            assert_eq!(replace_program(), None);
+            assert!(!path.exists(), "the dropped handover was left behind");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let (output, diagnostic) = run_child(name, CHILD, temp.path());
+        assert!(output.status.success(), "{diagnostic}");
+        assert!(
+            !diagnostic.contains("the-program-was-replaced"),
+            "{diagnostic}"
+        );
+    }
+
+    /// Holds the process-spawn owner until released, as a slow spawn ahead of the exec does.
+    struct HeldSpawn {
+        held: std::sync::mpsc::Sender<()>,
+        released: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl portable_pty::SlavePty for HeldSpawn {
+        fn spawn_command(
+            &self,
+            _command: portable_pty::CommandBuilder,
+        ) -> anyhow::Result<Box<dyn portable_pty::Child + Send + Sync>> {
+            let _ = self.held.send(());
+            let _ = self.released.recv();
+            anyhow::bail!("the held spawn was released")
+        }
+    }
+
+    #[test]
+    fn a_stop_signal_while_the_exec_waits_for_the_process_owner_keeps_the_program() {
+        const CHILD: &str = "CHARIOX_RELOAD_STOP_WHILE_EXEC_WAITS_TEST";
+        let name = concat!(
+            module_path!(),
+            "::a_stop_signal_while_the_exec_waits_for_the_process_owner_keeps_the_program"
+        );
+        if std::env::var_os(CHILD).is_some() {
+            start_a_program_that_reports_it_replaced_the_kernel();
+            let path = std::env::temp_dir().join("handover.json");
+            *lock(&PREPARED) = Some(Prepared::new(Vec::new(), path.clone()));
+            let (held, holding) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let spawn = std::thread::spawn(move || {
+                crate::process_spawn::spawn_pty(
+                    Box::new(HeldSpawn { held, released }),
+                    portable_pty::CommandBuilder::new("/bin/true"),
+                )
+            });
+            holding.recv().unwrap();
+            let (queued, exec_waits) = std::sync::mpsc::channel();
+            crate::process_spawn::notify_next_queued_for_tests(queued);
+            let replacing = std::thread::spawn(replace_program);
+            // The handover is written and the children are ended: the exec waits for the owner.
+            exec_waits
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the exec never waited for the process owner");
+            reload_becomes_stop("SIGTERM");
+            release.send(()).unwrap();
+            assert!(spawn.join().unwrap().is_err());
+            assert_eq!(replacing.join().unwrap(), None);
+            assert!(!path.exists(), "the dropped handover was left behind");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let (output, diagnostic) = run_child(name, CHILD, temp.path());
+        assert!(output.status.success(), "{diagnostic}");
+        assert!(
+            !diagnostic.contains("the-program-was-replaced"),
+            "{diagnostic}"
+        );
     }
 }

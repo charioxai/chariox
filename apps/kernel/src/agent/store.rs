@@ -226,6 +226,28 @@ impl AgentStore {
             .collect()
     }
 
+    /// The sub-agents, in any Room, of the agents of `session_id`.
+    pub(crate) fn sub_agents_of_session(&self, session_id: &str) -> Vec<AgentInstance> {
+        let parents = self
+            .session_agent_ids(session_id)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        if parents.is_empty() {
+            return Vec::new();
+        }
+        self.agents
+            .values()
+            .filter(|agent| {
+                agent
+                    .parent_agent_id()
+                    .is_some_and(|parent| parents.contains(parent))
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn all(&self) -> impl Iterator<Item = &AgentInstance> {
         self.agents.values()
     }

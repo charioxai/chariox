@@ -94,6 +94,10 @@ fn portable_account_paths(provider: &str) -> Result<Vec<PathBuf>, DaemonError> {
         // Claude's credential backend owns its auth-file refresh transaction.
         "claude" => Vec::new(),
         "opencode" => vec![PathBuf::from("data/opencode/auth.json")],
+        "antigravity" => vec![
+            PathBuf::from("antigravity/oauth_creds.json"),
+            PathBuf::from("antigravity/user_settings.pb"),
+        ],
         _ => return Err(unsupported_provider(provider)),
     };
     Ok(paths)

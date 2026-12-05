@@ -39,6 +39,7 @@ fn a_request_read_by_a_busy_peer_does_not_reply_with_that_turns_answer() {
             .read_agent_inbox(
                 &rooms.peer_room,
                 rooms.peer.id(),
+                None,
                 &serde_json::json!({"sequence": sequence}),
             )
             .unwrap();
@@ -50,6 +51,7 @@ fn a_request_read_by_a_busy_peer_does_not_reply_with_that_turns_answer() {
             .ack_agent_inbox(
                 &rooms.peer_room,
                 rooms.peer.id(),
+                None,
                 &serde_json::json!({"sequence": sequence, "handled": true}),
                 crate::session::unix_epoch_ms(),
             )
@@ -117,7 +119,12 @@ fn a_message_reaches_an_agent_of_another_room_once_with_the_sender_stamped() {
         let view = rooms
             .router
             .runtime_state
-            .read_agent_inbox(&rooms.peer_room, rooms.peer.id(), &serde_json::json!({}))
+            .read_agent_inbox(
+                &rooms.peer_room,
+                rooms.peer.id(),
+                None,
+                &serde_json::json!({}),
+            )
             .expect("the peer reads its inbox");
         let event = view["events"]
             .as_array()

@@ -36,6 +36,7 @@ pub(super) struct Requested<'a> {
 pub(super) struct AgentModelChoice {
     pub model: String,
     pub effort: Option<String>,
+    pub service_tier: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,6 +44,12 @@ pub(super) enum ModelRefusal {
     NoModelOffered,
     /// The caller named a model the account's catalog does not list.
     NotOffered {
+        wanted: String,
+        available: Vec<String>,
+    },
+    /// The caller named a speed/service tier that the resolved model does not offer.
+    ServiceTierUnsupported {
+        model: String,
         wanted: String,
         available: Vec<String>,
     },
@@ -55,11 +62,31 @@ struct Offered<'a> {
     model: &'a OpenCodeProviderModel,
 }
 
+#[cfg(test)]
 pub(super) fn choose(
     catalog: &OpenCodeProviderCatalog,
     provider: &str,
     model: Requested<'_>,
     effort: Requested<'_>,
+) -> Result<AgentModelChoice, ModelRefusal> {
+    choose_with_service_tier(
+        catalog,
+        provider,
+        model,
+        effort,
+        Requested {
+            value: None,
+            source: Source::Inherited,
+        },
+    )
+}
+
+pub(super) fn choose_with_service_tier(
+    catalog: &OpenCodeProviderCatalog,
+    provider: &str,
+    model: Requested<'_>,
+    effort: Requested<'_>,
+    service_tier: Requested<'_>,
 ) -> Result<AgentModelChoice, ModelRefusal> {
     let offered = offered_models(catalog, provider);
     // `default` asks for the account's own default model, whoever asks.
@@ -109,9 +136,53 @@ pub(super) fn choose(
             }
         }
     };
+    let requested_service_tier = service_tier
+        .value
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "default");
+    let service_tier = match requested_service_tier {
+        None => None,
+        // "standard" is always valid: it explicitly clears any provider profile default.
+        Some("standard") => Some("standard".to_string()),
+        Some(wanted_tier) => match entry {
+            Some(entry) => {
+                if entry
+                    .model
+                    .service_tiers
+                    .iter()
+                    .any(|tier| tier.id == wanted_tier)
+                {
+                    Some(wanted_tier.to_string())
+                } else if service_tier.source == Source::Named {
+                    return Err(ModelRefusal::ServiceTierUnsupported {
+                        model: model_id,
+                        wanted: wanted_tier.to_string(),
+                        available: entry
+                            .model
+                            .service_tiers
+                            .iter()
+                            .map(|tier| tier.id.clone())
+                            .collect(),
+                    });
+                } else {
+                    None
+                }
+            }
+            None if service_tier.source == Source::Named => {
+                return Err(ModelRefusal::ServiceTierUnsupported {
+                    model: model_id,
+                    wanted: wanted_tier.to_string(),
+                    available: Vec::new(),
+                });
+            }
+            None if service_tier.source == Source::Kept => Some(wanted_tier.to_string()),
+            None => None,
+        },
+    };
     Ok(AgentModelChoice {
         model: model_id,
         effort,
+        service_tier,
     })
 }
 
@@ -199,11 +270,12 @@ fn belongs(info: &OpenCodeProviderInfo, provider: &str) -> bool {
         provider.trim(),
     ) {
         (Some("codex"), _) => info.id == "codex",
+        (Some("antigravity"), _) => info.id == "antigravity",
         (Some("claude"), "claude-headless") => info.id == "claude-headless",
         (Some("claude"), _) => info.id == "claude-p" || info.id == "claude",
         (Some("opencode"), _) => !matches!(
             info.id.as_str(),
-            "codex" | "claude" | "claude-headless" | "claude-p"
+            "codex" | "claude" | "claude-headless" | "claude-p" | "antigravity"
         ),
         _ => false,
     }
@@ -265,6 +337,8 @@ mod tests {
                 .iter()
                 .map(|variant| (variant.to_string(), serde_json::json!({})))
                 .collect(),
+            service_tiers: Vec::new(),
+            default_service_tier: None,
         }
     }
 
@@ -493,5 +567,85 @@ mod tests {
             choose(&catalog(), "claude-headless", NONE, NONE),
             Err(ModelRefusal::NoModelOffered)
         );
+    }
+
+    #[test]
+    fn service_tier_rejects_unsupported_named_tiers_and_filters_inherited_tiers() {
+        let mut catalog = catalog();
+        if let Some(codex) = catalog.all.iter_mut().find(|p| p.id == "codex") {
+            if let Some(sol) = codex.models.get_mut("gpt-6.1-sol") {
+                sol.service_tiers = vec![crate::provider::ProviderModelServiceTier {
+                    id: "priority".into(),
+                    name: "Fast".into(),
+                    description: "Fast".into(),
+                }];
+            }
+        }
+        // Named unsupported tier on Claude is rejected
+        let err = choose_with_service_tier(
+            &catalog,
+            "claude-p",
+            named("claude-sonnet-5-5"),
+            NONE,
+            named("ultrafast"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ModelRefusal::ServiceTierUnsupported {
+                model: "claude-sonnet-5-5".into(),
+                wanted: "ultrafast".into(),
+                available: vec![],
+            }
+        );
+
+        // Named supported tier on Codex is accepted
+        let ok = choose_with_service_tier(
+            &catalog,
+            "codex",
+            named("gpt-6.1-sol"),
+            NONE,
+            named("priority"),
+        )
+        .unwrap();
+        assert_eq!(ok.service_tier.as_deref(), Some("priority"));
+
+        // Explicit "standard" is accepted on any model
+        let std_ok = choose_with_service_tier(
+            &catalog,
+            "claude-p",
+            named("claude-sonnet-5-5"),
+            NONE,
+            named("standard"),
+        )
+        .unwrap();
+        assert_eq!(std_ok.service_tier.as_deref(), Some("standard"));
+
+        // Inherited tier is dropped when the resolved model does not offer it, kept when it does
+        let dropped = choose_with_service_tier(
+            &catalog,
+            "codex",
+            named("gpt-6-luna"),
+            NONE,
+            Requested {
+                value: Some("priority"),
+                source: Source::Inherited,
+            },
+        )
+        .unwrap();
+        assert_eq!(dropped.service_tier, None);
+
+        let kept_inherited = choose_with_service_tier(
+            &catalog,
+            "codex",
+            named("gpt-6.1-sol"),
+            NONE,
+            Requested {
+                value: Some("priority"),
+                source: Source::Inherited,
+            },
+        )
+        .unwrap();
+        assert_eq!(kept_inherited.service_tier.as_deref(), Some("priority"));
     }
 }

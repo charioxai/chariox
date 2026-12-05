@@ -144,6 +144,7 @@ impl SessionSnapshotProjection {
             crate::runtime::session_projection_refresh::redact_agent_activity_for_session(
                 self.agent_activity,
                 &self.session,
+                user_id,
             );
         if self
             .provider_run
@@ -222,7 +223,11 @@ impl SessionSnapshotProjection {
         super::annotate_waits(
             &mut agent_activity,
             &processes,
-            &super::YieldedSources::of_room(&app.durable_state_store(), session_id),
+            &super::YieldedSources::of_room(
+                &app.durable_state_store(),
+                session_id,
+                &app.agents().get_session_sub_agents(session_id),
+            ),
             &super::SourceLabels::of_session(&session),
         );
         annotate_deadline_ends(&mut agent_activity, &app.durable_state_store(), session_id)?;

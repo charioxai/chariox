@@ -174,6 +174,8 @@ impl CodexPromptFixture {
                     model: Some("gpt-6-luna".into()),
                     effort: Some("low".into()),
                     clear_effort: false,
+                    service_tier: None,
+                    clear_service_tier: false,
                     reason: None,
                 },
             ))

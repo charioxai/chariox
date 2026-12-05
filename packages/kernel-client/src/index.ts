@@ -95,3 +95,4 @@ export * from "./user-domain-refusal.js"
 export * from "./provider-account-copy.js"
 
 export * from "./shell-workflow-gate-command.js"
+export { agentsOffloadUsage, formatAgentsOffloadSummary, parseAgentsOffloadChange } from "./shell-config-command.js"

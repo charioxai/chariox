@@ -118,7 +118,8 @@ async fn load(
 
 /// Backends' own providers: a client can still offer them through a slice's
 /// account although this host has not connected them.
-const BACKEND_PROVIDERS: [&str; 6] = [
+const BACKEND_PROVIDERS: [&str; 7] = [
+    "antigravity",
     "claude",
     "claude-headless",
     "claude-p",
