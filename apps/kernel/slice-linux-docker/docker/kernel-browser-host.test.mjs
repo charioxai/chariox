@@ -4069,44 +4069,160 @@ test('row 667: cold restart minimizes the keepalive popup and activates the pers
     'first restored person tab is activated even when active_tab_id was unset');
 }));
 
-test('row 667: keepalive replacement minimizes an isolated window without touching a shared user window', () => using(async ({ host, connection, pages }) => {
+test('row 667: keepalive replacement opens an isolated popup and never minimizes a normal window', () => using(async ({ host, connection, pages }) => {
   const send = connection.send;
   const bounds = new Map();
-  let isolatedReplacement = true;
+  let blockPopup = false;
+  let forceSharedWindow = false;
+  let nextPopupWindow = 9;
+  const popupWindows = new Map();
   const windowOf = targetId => {
-    if (fixture.popups.includes(targetId)) return 9;
-    if (isolatedReplacement && targetId === host.keepaliveTarget) return 10;
+    if (forceSharedWindow && targetId === fixture.popups.at(-1)) return 7;
+    if (fixture.popups.includes(targetId)) {
+      if (!popupWindows.has(targetId)) popupWindows.set(targetId, nextPopupWindow++);
+      return popupWindows.get(targetId);
+    }
+    // Non-popup targets (created via Target.createTarget) always live in Chrome's normal tabbed window (7).
     return 7;
   };
+  const ensureBounds = windowId => {
+    if (!bounds.has(windowId)) bounds.set(windowId, { width: 1280, height: windowId === 7 ? 888 : 921, windowState: 'normal' });
+    return bounds.get(windowId);
+  };
   connection.send = async (method, params, session) => {
+    if (method === 'Runtime.evaluate' && params.expression.includes("'popup") && blockPopup) {
+      return { result: { value: false } };
+    }
     if (method === 'Browser.getWindowForTarget') {
       const windowId = windowOf(params.targetId);
-      if (!bounds.has(windowId)) bounds.set(windowId, { width: 1280, height: 921, windowState: 'normal' });
-      return { windowId, bounds: { ...bounds.get(windowId) } };
+      return { windowId, bounds: { ...ensureBounds(windowId) } };
     }
     if (method === 'Browser.setWindowBounds') {
-      const current = bounds.get(params.windowId) ?? { width: 1280, height: 921, windowState: 'normal' };
-      bounds.set(params.windowId, { ...current, ...params.bounds });
+      Object.assign(ensureBounds(params.windowId), params.bounds);
       return {};
     }
     return send(method, params, session);
   };
   await host.request({ op: 'start' });
-  // Subcase A: replacement opens in its own isolated window (10) -> minimized, adopted tab's window (9) untouched.
+
+  // Subcase A: no normal window exists yet; replacement opens a new isolated popup window (10) -> minimized,
+  // while both the adopted tab's window (9) and Chrome's normal tabbed window (7) remain untouched.
   const firstKeepalive = host.keepaliveTarget;
   bounds.set(9, { width: 1280, height: 888, windowState: 'normal' });
+  bounds.set(7, { width: 1280, height: 888, windowState: 'normal' });
   pages.set(firstKeepalive, { url: 'https://example.com/adopted', document_id: 'doc-adopted' });
+  const keepaliveUpdates = [];
+  host.tabGroups = { active: async () => null, sync: async () => true, close() {}, keepalive: async target => { keepaliveUpdates.push(target); }, viewport: () => null };
   await host.request({ op: 'state' });
-  assert.equal(bounds.get(10)?.windowState, 'minimized', 'isolated replacement keepalive window is minimized');
-  assert.equal(bounds.get(10)?.width, 64);
+  const replacementPopup = host.keepaliveTarget;
+  assert.ok(fixture.popups.includes(replacementPopup), 'replacement keepalive opens in a popup window');
+  assert.deepEqual(keepaliveUpdates, [null, replacementPopup], 'popup folding pauses while the replacement popup opens');
+  const replacementWindow = windowOf(replacementPopup);
+  assert.notEqual(replacementWindow, 7);
+  assert.equal(bounds.get(replacementWindow)?.windowState, 'minimized', 'isolated replacement popup window is minimized');
+  assert.equal(bounds.get(replacementWindow)?.width, 64);
   assert.equal(bounds.get(9)?.windowState, 'normal', 'adopted user tab window is not minimized');
+  assert.equal(bounds.get(7)?.windowState, 'normal', 'normal tabbed window is never minimized');
+  assert.equal(bounds.get(7)?.width, 1280);
 
-  // Subcase B: replacement shares the tabbed user window (7) -> must NOT minimize the person's window.
-  isolatedReplacement = false;
+  // Subcase A2: popup open is blocked when no normal window exists -> falls back to Target.createTarget
+  // in the normal tabbed window (7) WITHOUT shrinking or minimizing it.
+  blockPopup = true;
   const secondKeepalive = host.keepaliveTarget;
   bounds.set(7, { width: 1280, height: 888, windowState: 'normal' });
-  pages.set(secondKeepalive, { url: 'https://example.com/adopted-2', document_id: 'doc-adopted-2' });
+  pages.set(secondKeepalive, { url: 'https://example.com/adopted-fallback', document_id: 'doc-adopted-fallback' });
+  await host.request({ op: 'state' });
+  assert.notEqual(host.keepaliveTarget, secondKeepalive);
+  assert.equal(fixture.popups.includes(host.keepaliveTarget), false, 'falls back to background Target.createTarget');
+  assert.equal(bounds.get(7)?.windowState, 'normal', 'fallback normal tabbed window is never minimized');
+  assert.equal(bounds.get(7)?.width, 1280);
+
+  // Subcase A3: tabGroups cannot confirm popup folding is paused -> falls back without minimizing the normal window.
+  blockPopup = false;
+  const thirdKeepalive = host.keepaliveTarget;
+  bounds.set(7, { width: 1280, height: 888, windowState: 'normal' });
+  host.tabGroups = { active: async () => null, sync: async () => true, close() {}, keepalive: async target => { if (target === null) throw new Error('extension unavailable'); }, viewport: () => null };
+  pages.set(thirdKeepalive, { url: 'https://example.com/adopted-unpaused', document_id: 'doc-adopted-unpaused' });
+  await host.request({ op: 'state' });
+  assert.notEqual(host.keepaliveTarget, thirdKeepalive);
+  assert.equal(fixture.popups.includes(host.keepaliveTarget), false, 'does not open a foldable popup when tabGroups cannot pause folding');
+  assert.equal(bounds.get(7)?.windowState, 'normal', 'normal tabbed window stays normal when folding pause fails');
+  assert.equal(bounds.get(7)?.width, 1280);
+
+  // Subcase B: replacement popup shares the tabbed user window (7) -> must NOT minimize the person's window.
+  host.tabGroups = null;
+  forceSharedWindow = true;
+  const fourthKeepalive = host.keepaliveTarget;
+  bounds.set(7, { width: 1280, height: 888, windowState: 'normal' });
+  pages.set(fourthKeepalive, { url: 'https://example.com/adopted-shared', document_id: 'doc-adopted-shared' });
   await host.request({ op: 'state' });
   assert.equal(bounds.get(7)?.windowState, 'normal', 'shared user window is never minimized');
   assert.equal(bounds.get(7)?.width, 1280);
+}));
+
+test('row 667: settleKeepaliveWindow checks live targets outside state.tabs and fails closed on CDP errors', () => using(async ({ host, connection, pages }) => {
+  const send = connection.send;
+  const bounds = new Map();
+  let failOtherTarget = false;
+  let sharedWindowId = 10;
+  const adopted = new Set();
+  const ensureBounds = windowId => {
+    if (!bounds.has(windowId)) bounds.set(windowId, { width: 1280, height: 921, windowState: 'normal' });
+    return bounds.get(windowId);
+  };
+  connection.send = async (method, params, session) => {
+    if (method === 'Browser.getWindowForTarget') {
+      if (params.targetId === 'target-bg-app') {
+        if (failOtherTarget) throw new Error('transient CDP error');
+        return { windowId: sharedWindowId, bounds: { ...ensureBounds(sharedWindowId) } };
+      }
+      const windowId = adopted.has(params.targetId) ? 9
+        : (fixture.popups.includes(params.targetId) || params.targetId === host.keepaliveTarget) ? 10 : 7;
+      return { windowId, bounds: { ...ensureBounds(windowId) } };
+    }
+    if (method === 'Browser.setWindowBounds') {
+      Object.assign(ensureBounds(params.windowId), params.bounds);
+      return {};
+    }
+    return send(method, params, session);
+  };
+  await host.request({ op: 'start' });
+
+  // Simulate a background App tab / concurrent target visible to Target.getTargets() but omitted from browser.reconcile().
+  const rawReconcile = host.browser.reconcile;
+  host.browser.reconcile = async (...args) => {
+    const state = await rawReconcile(...args);
+    return { ...state, tabs: state.tabs.filter(tab => tab.target_id !== 'target-bg-app') };
+  };
+  pages.set('target-bg-app', { url: 'https://app.example.test' });
+
+  // Case 1: background App tab shares window 10 with the replacement keepalive -> must NOT minimize window 10.
+  const firstKeepalive = host.keepaliveTarget;
+  adopted.add(firstKeepalive);
+  bounds.set(10, { width: 1280, height: 888, windowState: 'normal' });
+  pages.set(firstKeepalive, { url: 'https://example.com/adopted-app', document_id: 'doc-adopted-app' });
+  await host.request({ op: 'state' });
+  assert.equal(bounds.get(10)?.windowState, 'normal', 'window shared with a background App tab outside state.tabs is never minimized');
+  assert.equal(bounds.get(10)?.width, 1280);
+
+  // Case 2: Browser.getWindowForTarget throws transiently for another live target -> fails closed (no minimize).
+  failOtherTarget = true;
+  sharedWindowId = 7;
+  const secondKeepalive = host.keepaliveTarget;
+  adopted.add(secondKeepalive);
+  bounds.set(10, { width: 1280, height: 921, windowState: 'normal' });
+  pages.set(secondKeepalive, { url: 'https://example.com/adopted-err', document_id: 'doc-adopted-err' });
+  await host.request({ op: 'state' });
+  assert.equal(bounds.get(10)?.windowState, 'normal', 'transient Browser.getWindowForTarget error on another target fails closed');
+  assert.equal(bounds.get(10)?.width, 1280);
+
+  // Case 3 (control): once target-bg-app is in window 7 and CDP succeeds, the isolated popup window 10 settles cleanly.
+  failOtherTarget = false;
+  const thirdKeepalive = host.keepaliveTarget;
+  adopted.add(thirdKeepalive);
+  bounds.set(10, { width: 1280, height: 921, windowState: 'normal' });
+  pages.set(thirdKeepalive, { url: 'https://example.com/adopted-isolated', document_id: 'doc-adopted-isolated' });
+  await host.request({ op: 'state' });
+  assert.equal(bounds.get(10)?.windowState, 'minimized', 'verified isolated popup window settles once every other live target is in another window');
+  assert.equal(bounds.get(10)?.width, 64);
 }));
